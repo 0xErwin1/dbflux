@@ -1367,7 +1367,10 @@ fn a_plain_connect_for_a_profile_that_has_a_connect_task_is_refused(cx: &mut Tes
     fixture.state.read_with(cx, |state, _| {
         assert_eq!(connect_attempts(state).len(), 1, "no second attempt");
         assert!(!state.connections().contains_key(&profile_id));
-        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
+        assert!(
+            state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)),
+            "the first task keeps its claim"
+        );
     });
     assert!(recorded(&fixture.passwords).is_empty());
 }
