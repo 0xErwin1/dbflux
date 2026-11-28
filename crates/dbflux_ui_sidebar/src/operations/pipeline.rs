@@ -377,13 +377,7 @@ fn register_connect_stages(
         has_post_connect_hooks: hooks.post_connect.iter().any(|hook| hook.enabled),
     });
 
-    ConnectAttempt::register(
-        state,
-        attempt_task.id(),
-        attempt_task.token(),
-        input.profile.id,
-        plan,
-    )
+    ConnectAttempt::register(state, attempt_task.id(), input.profile.id, plan)
 }
 
 /// Follows the pipeline's progress: every state is a detail line of the
@@ -607,6 +601,34 @@ fn record_connect_failure_audit(
     });
 }
 
+fn record_connect_cancelled_audit(
+    app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
+    profile_id: Uuid,
+    profile_name: &str,
+    driver_name: String,
+    cx: &mut gpui::AsyncApp,
+) {
+    let cancelled_at_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
+    cx.update(|cx| {
+        let audit_service = app_state.read(cx).audit_service().clone();
+        let mut event = dbflux_core::observability::EventRecord::new(
+            cancelled_at_ms,
+            dbflux_core::observability::EventSeverity::Info,
+            dbflux_core::observability::EventCategory::Connection,
+            dbflux_core::observability::EventOutcome::Cancelled,
+        );
+        event.action = CONNECTION_CONNECT.as_str().to_string();
+        event.actor_type = dbflux_core::observability::EventActorType::User;
+        event.source_id = dbflux_core::observability::EventSourceId::Local;
+        event.connection_id = Some(profile_id.to_string());
+        event.driver_id = Some(driver_name);
+        event.summary = format!("Connection to '{}' cancelled", profile_name);
+        if let Err(e) = audit_service.record(event) {
+            log::warn!("Failed to record connect cancelled audit event: {}", e);
+        }
+    });
+}
+
 /// What the connect worker needs, shared by its phases. A phase that stops
 /// the attempt settles it itself, through `fail_connect`, `cancel_connect` or
 /// the completion in `install_connection`, and returns `None`, so every path
@@ -644,10 +666,12 @@ struct RegisteredConnection {
 }
 
 /// A driver connection opened by the worker, with what it holds.
-struct ConnectedDriver {
+pub(in crate::operations) struct ConnectedDriver {
     profile: dbflux_core::ConnectionProfile,
     connection: Box<dyn Connection>,
     schema: Option<SchemaSnapshot>,
+    /// Why the schema fetch failed; the connection works without a schema.
+    schema_error: Option<String>,
     tunnel_handle: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -655,7 +679,7 @@ struct ConnectedDriver {
 /// interrupt them. A cancel that arrives while the driver connects skips the
 /// schema fetch; the caller drops the connection and its tunnel and the
 /// stage reads `Cancelled` only then.
-fn connect_driver_blocking(
+pub(in crate::operations) fn connect_driver_blocking(
     driver: &dyn dbflux_core::DbDriver,
     mut profile: dbflux_core::ConnectionProfile,
     overrides: &dbflux_core::ConnectionOverrides,
@@ -663,6 +687,10 @@ fn connect_driver_blocking(
     state_tx: &dbflux_core::StateSender,
     cancel_token: &dbflux_core::CancelToken,
 ) -> Result<ConnectedDriver, String> {
+    if cancel_token.is_cancelled() {
+        return Err("Connect was cancelled before the driver connected".to_string());
+    }
+
     publish_state(
         state_tx,
         PipelineState::Connecting {
@@ -680,6 +708,7 @@ fn connect_driver_blocking(
         .connect_with_overrides(&profile, overrides)
         .map_err(|e| e.to_string())?;
 
+    let mut schema_error = None;
     let schema = if cancel_token.is_cancelled() {
         None
     } else {
@@ -689,6 +718,7 @@ fn connect_driver_blocking(
             Ok(schema) => Some(schema),
             Err(e) => {
                 log::error!("Pipeline: Failed to fetch schema: {:?}", e);
+                schema_error = Some(e.to_string());
                 None
             }
         }
@@ -705,6 +735,7 @@ fn connect_driver_blocking(
         profile,
         connection,
         schema,
+        schema_error,
         tunnel_handle,
     })
 }
@@ -877,23 +908,18 @@ impl ConnectRun {
 
         let error_msg = pipeline_error.to_string();
 
+        // A cancelled login is a cancel the user asked for: audited as
+        // cancelled, with no failure state and no toast.
         if pipeline_error.stage == "cancelled" {
             publish_state(&self.state_tx, PipelineState::Cancelled);
-            record_connect_failure_audit(
+            record_connect_cancelled_audit(
                 &self.app_state,
                 self.profile_id,
                 &self.profile_name,
                 driver_name.to_string(),
-                &error_msg,
                 cx,
             );
-            cancel_connect(
-                &self.app_state,
-                &self.sidebar,
-                &self.attempt,
-                Some(error_msg),
-                cx,
-            );
+            cancel_connect(&self.app_state, &self.sidebar, &self.attempt, None, cx);
             return None;
         }
 
@@ -1029,6 +1055,18 @@ impl ConnectRun {
             return None;
         }
 
+        // The connection works without an initial schema, so the attempt goes
+        // on; the stage says what failed instead of reading as a success.
+        if let Some(error) = &connected.schema_error {
+            cx.update(|cx| {
+                self.app_state.update(cx, |state, cx| {
+                    self.attempt
+                        .fail_stage(state, ConnectStage::FetchingSchema, error);
+                    cx.emit(dbflux_ui_base::AppStateChanged);
+                });
+            });
+        }
+
         Some(connected)
     }
 
@@ -1119,6 +1157,7 @@ impl ConnectRun {
             connection,
             schema,
             tunnel_handle,
+            schema_error: _,
         } = connected;
         let profile_id = self.profile_id;
         let app_state = &self.app_state;

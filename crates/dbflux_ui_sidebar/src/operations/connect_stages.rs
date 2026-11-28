@@ -6,16 +6,16 @@
 //! when the next one begins or the attempt ends. Cancelling the parent
 //! cascades through the task hierarchy: the running stage waits for the worker
 //! (`Cancelling`), and the stages that never started read `Skipped`.
-//! Cancelling a stage cancels the attempt: every stage's cancel hook cancels
-//! the attempt's token, which is the one the pipeline watches.
+//! Cancelling a stage cancels the attempt: stages are registered with
+//! `cancels_parent`, so `AppStateEntity::request_cancel_task` on a stage
+//! cancels the parent, whose token is the one the pipeline watches.
 
 use dbflux_core::{
-    AccessKind, CancelOutcome, CancelPolicy, CancelToken, ConnectionProfile, PipelineState, TaskId,
-    TaskKind, TaskRequest, TaskStatus,
+    AccessKind, CancelPolicy, ConnectionProfile, PipelineState, TaskId, TaskKind, TaskRequest,
+    TaskStatus,
 };
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::hook_phase_runner::DetachedHookScope;
-use std::sync::Arc;
 use uuid::Uuid;
 
 /// The stages of a connect, in the order the flow reaches them.
@@ -128,29 +128,24 @@ pub(super) struct ConnectAttempt {
 }
 
 impl ConnectAttempt {
-    /// Registers every planned stage as a pending child of `task_id`.
-    /// `attempt_token` is the token the pipeline watches; a cancel of any
-    /// stage cancels it, so cancelling a part stops everything after it.
+    /// Registers every planned stage as a pending child of `task_id`. A user's
+    /// cancel of any stage cancels the attempt, so cancelling a part stops
+    /// everything after it.
     pub(super) fn register(
         state: &mut AppStateEntity,
         task_id: TaskId,
-        attempt_token: &CancelToken,
         profile_id: Uuid,
         plan: Vec<(ConnectStage, String)>,
     ) -> Self {
         let stages = plan
             .into_iter()
             .map(|(stage, label)| {
-                let attempt_token = attempt_token.clone();
                 let handle = state.start_task_handle(
                     TaskRequest::new(TaskKind::Connect, label)
                         .parent(task_id)
                         .pending()
                         .policy(CancelPolicy::WorkerAcknowledged)
-                        .cancel_hook(Arc::new(move || {
-                            attempt_token.cancel();
-                            CancelOutcome::Requested
-                        })),
+                        .cancels_parent(),
                 );
                 (stage, handle.id())
             })
@@ -201,6 +196,16 @@ impl ConnectAttempt {
 
         if let Some(id) = self.stage_task(stage) {
             state.activate_task(id);
+        }
+    }
+
+    /// Fails one stage of an attempt that goes on: a failed schema fetch
+    /// leaves a connection that works, so the attempt still completes. The
+    /// stage stays failed when the attempt settles or a later stage starts.
+    pub(super) fn fail_stage(&self, state: &mut AppStateEntity, stage: ConnectStage, error: &str) {
+        if let Some(id) = self.stage_task(stage) {
+            state.activate_task(id);
+            state.fail_task(id, error);
         }
     }
 
@@ -266,12 +271,12 @@ impl ConnectAttempt {
                         state.activate_task(*id);
                         state.fail_task(*id, error);
                     } else {
-                        state.request_cancel_task(*id);
+                        state.settle_task_discarded(*id);
                     }
                 }
                 (Some(TaskStatus::Running), None) => state.fail_task(*id, error),
                 (Some(TaskStatus::Pending), None) => {
-                    state.request_cancel_task(*id);
+                    state.settle_task_discarded(*id);
                 }
                 _ => {}
             }
@@ -411,8 +416,7 @@ mod tests {
                     .policy(CancelPolicy::WorkerAcknowledged),
             )
             .expect("attempt starts");
-        let attempt =
-            ConnectAttempt::register(&mut state, parent.id(), parent.token(), profile_id, plan);
+        let attempt = ConnectAttempt::register(&mut state, parent.id(), profile_id, plan);
         (state, attempt, profile_id, parent.token().clone())
     }
 
@@ -568,9 +572,18 @@ mod tests {
             "the pipeline watches the attempt's token, so a stage cancel must reach it"
         );
         assert_eq!(
-            statuses(&state, &attempt)[0],
-            TaskStatus::Cancelling,
-            "the stage waits for the worker like the attempt"
+            statuses(&state, &attempt),
+            vec![
+                TaskStatus::Cancelling,
+                TaskStatus::Skipped,
+                TaskStatus::Skipped
+            ],
+            "the stage waits for the worker and the later stages never start"
+        );
+        assert_eq!(
+            state.tasks().get(attempt.task_id).map(|task| task.status),
+            Some(TaskStatus::Cancelling),
+            "the attempt reads Cancelling at once, like a cancel from its own row"
         );
 
         attempt.finish(&mut state, ConnectOutcome::Cancelled);
@@ -634,6 +647,32 @@ mod tests {
                 TaskStatus::Skipped,
                 TaskStatus::Skipped
             ]
+        );
+    }
+
+    #[test]
+    fn a_failed_schema_stage_stays_failed_while_the_attempt_completes() {
+        let (mut state, attempt, _) = state_with_attempt(three_stages());
+        attempt.enter(&mut state, ConnectStage::FetchingSchema);
+
+        attempt.fail_stage(&mut state, ConnectStage::FetchingSchema, "denied");
+        // The post-connect phase starts after the schema stage and settles
+        // every earlier stage; it must not turn the failure into a success.
+        attempt.enter(&mut state, ConnectStage::PostConnectHooks);
+        attempt.finish(&mut state, ConnectOutcome::Completed);
+
+        assert_eq!(
+            statuses(&state, &attempt),
+            vec![
+                TaskStatus::Completed,
+                TaskStatus::Completed,
+                TaskStatus::Failed("denied".to_string())
+            ]
+        );
+        assert_eq!(
+            state.tasks().get(attempt.task_id).map(|task| task.status),
+            Some(TaskStatus::Completed),
+            "the connection is registered, so the attempt completed"
         );
     }
 

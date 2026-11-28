@@ -2229,8 +2229,11 @@ impl AppState {
         self.facade.tasks.activate(id)
     }
 
+    /// A user's cancel of a task; a part that cancels its parent, such as a
+    /// stage of a connect, cancels the whole operation. See
+    /// [`dbflux_core::TaskManager::request_cancel_with_parent`].
     pub fn request_cancel_task(&mut self, id: TaskId) -> dbflux_core::CancelRequestOutcome {
-        self.facade.tasks.request_cancel(id)
+        self.facade.tasks.request_cancel_with_parent(id)
     }
 
     pub fn acknowledge_task_cancelled(&mut self, id: TaskId) -> bool {

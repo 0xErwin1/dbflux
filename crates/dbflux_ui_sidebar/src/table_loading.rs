@@ -1105,6 +1105,11 @@ pub(crate) mod object_tree_adapter_tests {
             Arc::clone(&self.primary_schema_calls)
         }
 
+        /// Makes the next `schema()` fail.
+        pub(crate) fn fail_next_primary_schema(&self) {
+            self.primary_schema_failures.store(1, Ordering::SeqCst);
+        }
+
         fn single_database() -> Arc<Self> {
             let mut connection = Self::lazy();
             let fake = Arc::get_mut(&mut connection).expect("new fake is unshared");

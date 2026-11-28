@@ -78,11 +78,18 @@ fn connection_toast_keys_resolve_in_both_locales() {
 
 #[test]
 fn connected_toast_differs_between_locales() {
-    let english = crate::labels::connected_toast_label("prod-db", 0);
-    let spanish_key = dbflux_i18n::t!("sidebar.toast.connected.plain", locale = "es");
+    // `t!` takes arguments or a locale, never both, so the name is filled in
+    // from the catalog entry of each locale.
+    let render = |locale: &str| {
+        dbflux_i18n::translate_in(locale, "sidebar.toast.connected.plain")
+            .replace("%{name}", "prod-db")
+    };
+    let english = render("en");
+    let spanish = render("es");
 
-    assert_ne!(english, spanish_key);
-    assert!(english.contains("prod-db"));
+    assert!(english.contains("prod-db"), "{english}");
+    assert!(spanish.contains("prod-db"), "{spanish}");
+    assert_ne!(english, spanish);
 }
 
 #[gpui::test]
@@ -228,6 +235,7 @@ struct PasswordRecordingDriver {
 struct ConnectScript {
     on_connect: Arc<Mutex<Option<ConnectHook>>>,
     schema_fetches: Arc<Mutex<Vec<Arc<std::sync::atomic::AtomicUsize>>>>,
+    schema_fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type ConnectHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
@@ -282,6 +290,13 @@ impl dbflux_core::DbDriver for PasswordRecordingDriver {
         }
 
         let fake = AdapterFakeConnection::lazy();
+        if self
+            .script
+            .schema_fails
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            fake.fail_next_primary_schema();
+        }
         self.script
             .schema_fetches
             .lock()
@@ -525,15 +540,6 @@ fn double_click_row(item_id: &str, cx: &mut VisualTestContext) {
     }
 }
 
-fn last_toast_title(cx: &mut VisualTestContext) -> Option<String> {
-    cx.update(|_, cx| {
-        cx.global::<dbflux_ui_base::toast::ToastGlobal>()
-            .host
-            .read(cx)
-            .last_toast_title()
-    })
-}
-
 /// The number of toasts on the stack and the title of the newest.
 fn toast_stack(cx: &mut VisualTestContext) -> (usize, Option<String>) {
     cx.update(|_, cx| {
@@ -550,7 +556,6 @@ fn double_click_on_a_connection_connects_once_without_an_error(cx: &mut TestAppC
     let (fixture, cx) = password_fixture(true, cx);
     let profile_id = fixture.profile_id;
     let item_id = dbflux_core::SchemaNodeId::Profile { profile_id }.to_string();
-    let pending_title = crate::labels::connection_already_pending_toast_label();
 
     cx.run_until_parked();
 
@@ -563,29 +568,42 @@ fn double_click_on_a_connection_connects_once_without_an_error(cx: &mut TestAppC
     });
     assert!(recorded(&fixture.passwords).is_empty());
 
-    double_click_row(&item_id, cx);
+    let (baseline_count, _) = toast_stack(cx);
+    let ((), duplicate_events) =
+        dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            double_click_row(&item_id, cx);
+        });
     fixture.state.read_with(cx, |state, _| {
         assert!(
             state.is_operation_pending(profile_id, None),
             "the second request met the first attempt's pending slot"
         );
     });
-    let (during_count, during_title) = toast_stack(cx);
-    assert_ne!(during_title, Some(pending_title.clone()));
+    assert!(
+        duplicate_events.is_empty(),
+        "the duplicate request reports no error: {duplicate_events:?}"
+    );
+    assert_eq!(
+        toast_stack(cx).0,
+        baseline_count,
+        "the duplicate request shows no toast of any title"
+    );
 
-    cx.run_until_parked();
+    let ((), connect_events) =
+        dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            cx.run_until_parked();
+        });
 
+    assert!(connect_events.is_empty(), "{connect_events:?}");
     assert_eq!(recorded(&fixture.passwords).len(), 1);
     fixture.state.read_with(cx, |state, _| {
         assert!(state.connections().contains_key(&profile_id));
     });
     // An earlier error toast would sit under the success one, so the
     // whole stack is counted, not only its top.
-    let (count, title) = toast_stack(cx);
-    assert_ne!(title, Some(pending_title));
     assert_eq!(
-        count,
-        during_count + 1,
+        toast_stack(cx).0,
+        baseline_count + 1,
         "only the success toast was added; no error hides beneath it"
     );
 }
@@ -599,14 +617,15 @@ fn double_click_while_a_connect_is_in_flight_reports_nothing(cx: &mut TestAppCon
     fixture.state.update(cx, |state, _| {
         assert!(state.start_pending_operation(profile_id, None));
     });
-    double_click_row(&item_id, cx);
-    cx.run_until_parked();
+    let (baseline_count, _) = toast_stack(cx);
+    let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+        double_click_row(&item_id, cx);
+        cx.run_until_parked();
+    });
 
     assert!(recorded(&fixture.passwords).is_empty());
-    assert_ne!(
-        last_toast_title(cx),
-        Some(crate::labels::connection_already_pending_toast_label())
-    );
+    assert!(events.is_empty(), "no error is reported: {events:?}");
+    assert_eq!(toast_stack(cx).0, baseline_count, "no toast of any title");
 }
 
 #[gpui::test]
@@ -617,16 +636,17 @@ fn connect_requested_while_pending_reports_nothing(cx: &mut TestAppContext) {
     fixture.state.update(cx, |state, _| {
         assert!(state.start_pending_operation(profile_id, None));
     });
-    fixture
-        .sidebar
-        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
-    cx.run_until_parked();
+    let (baseline_count, _) = toast_stack(cx);
+    let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+        fixture
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+        cx.run_until_parked();
+    });
 
     assert!(recorded(&fixture.passwords).is_empty());
-    assert_ne!(
-        last_toast_title(cx),
-        Some(crate::labels::connection_already_pending_toast_label())
-    );
+    assert!(events.is_empty(), "no error is reported: {events:?}");
+    assert_eq!(toast_stack(cx).0, baseline_count, "no toast of any title");
 }
 
 // --- The connect pipeline as a parent task with its stages as children ---
@@ -1105,4 +1125,155 @@ fn a_driver_failure_fails_its_stage_and_is_reported_once(cx: &mut TestAppContext
         assert!(state.connect_failure(fixture.profile_id).is_some());
         assert!(!state.is_operation_pending(fixture.profile_id, None));
     });
+}
+
+/// The connect audit rows recorded so far, as (action, outcome).
+fn connect_audit_rows(
+    fixture: &PasswordFixture,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, String)> {
+    fixture.state.read_with(cx, |state, _| {
+        state
+            .audit_service()
+            .query_extended(&Default::default())
+            .expect("audit query")
+            .into_iter()
+            .filter_map(|event| Some((event.action?, event.outcome?)))
+            .filter(|(action, _)| action.starts_with("connection_connect"))
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_cancel_before_the_driver_connect_never_opens_a_connection(cx: &mut TestAppContext) {
+    let (fixture, cx) = pipeline_fixture(false, |_| {}, cx);
+    let profile_id = fixture.profile_id;
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+    let token = fixture.state.read_with(cx, |state, _| {
+        let attempt = connect_attempts(state).remove(0).id;
+        state.tasks().cancel_token(attempt).expect("attempt token")
+    });
+    token.cancel();
+
+    let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+        cx.run_until_parked();
+    });
+
+    assert!(
+        recorded(&fixture.passwords).is_empty(),
+        "the driver must not connect for an attempt the user cancelled"
+    );
+    assert!(events.is_empty(), "a cancel is not an error: {events:?}");
+    assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelled);
+    fixture.state.read_with(cx, |state, _| {
+        assert!(!state.connections().contains_key(&profile_id));
+        assert!(!state.is_operation_pending(profile_id, None));
+    });
+}
+
+#[gpui::test]
+fn a_schema_fetch_failure_fails_its_stage_but_the_connection_registers(cx: &mut TestAppContext) {
+    let (fixture, cx) = pipeline_fixture(false, |_| {}, cx);
+    fixture
+        .script
+        .schema_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let profile_id = fixture.profile_id;
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+    cx.run_until_parked();
+
+    let rows = stage_rows(&fixture, cx);
+    let statuses = statuses(&rows);
+    assert_eq!(statuses[0], TaskStatus::Completed);
+    assert_eq!(statuses[1], TaskStatus::Completed, "the driver connected");
+    assert!(
+        matches!(&statuses[2], TaskStatus::Failed(error) if !error.is_empty()),
+        "the schema stage reports its failure: {statuses:?}"
+    );
+    assert_eq!(attempt_status(&fixture, cx), TaskStatus::Completed);
+    fixture.state.read_with(cx, |state, _| {
+        assert!(
+            state.connections().contains_key(&profile_id),
+            "the connection registers without an initial schema"
+        );
+        assert!(!state.is_operation_pending(profile_id, None));
+    });
+}
+
+#[gpui::test]
+fn cancelling_a_blocked_login_records_no_failure_and_shows_no_error(cx: &mut TestAppContext) {
+    let (fixture, cx) = pipeline_fixture(true, |_| {}, cx);
+    let profile_id = fixture.profile_id;
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+    cx.run_until_parked();
+
+    let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+        fixture.state.update(cx, |state, _| {
+            state.cancel_running_connect_tasks_for_profile(profile_id);
+        });
+        cx.run_until_parked();
+    });
+
+    assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelled);
+    assert!(events.is_empty(), "a cancel is not an error: {events:?}");
+    fixture.sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.pending_toast.is_none(), "no error toast");
+    });
+    let rows = connect_audit_rows(&fixture, cx);
+    assert!(
+        rows.iter().all(|(_, outcome)| outcome != "failure"),
+        "no failure audit for a cancel: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(_, outcome)| outcome == "cancelled"),
+        "the cancel is audited as cancelled: {rows:?}"
+    );
+}
+
+#[test]
+fn the_driver_connect_does_not_start_for_an_attempt_cancelled_before_it() {
+    let passwords: RecordedPasswords = Arc::new(Mutex::new(Vec::new()));
+    let driver = PasswordRecordingDriver {
+        metadata: dbflux_core::DriverMetadataBuilder::new(
+            "sidebar-password-test",
+            "SidebarPasswordTest",
+            dbflux_core::DatabaseCategory::Relational,
+            dbflux_core::QueryLanguage::Sql,
+        )
+        .capabilities(dbflux_core::DriverCapabilities::AUTHENTICATION)
+        .build(),
+        passwords: passwords.clone(),
+        script: ConnectScript::default(),
+    };
+    let (state_tx, state_watcher) = dbflux_core::pipeline_state_channel();
+    let token = CancelToken::new();
+    token.cancel();
+
+    let result = super::super::pipeline::connect_driver_blocking(
+        &driver,
+        dbflux_core::ConnectionProfile::new("orders", dbflux_core::DbConfig::default_postgres()),
+        &dbflux_core::ConnectionOverrides::new(None),
+        dbflux_core::AccessHandle::direct(),
+        &state_tx,
+        &token,
+    );
+
+    assert!(result.is_err(), "a cancelled attempt does not connect");
+    assert!(
+        recorded(&passwords).is_empty(),
+        "the driver connect must not start"
+    );
+    assert!(
+        matches!(*state_watcher.borrow(), dbflux_core::PipelineState::Idle),
+        "no Connecting state is published"
+    );
 }
