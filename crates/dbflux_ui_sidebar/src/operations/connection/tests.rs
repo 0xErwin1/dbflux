@@ -290,6 +290,7 @@ impl dbflux_core::DbDriver for PasswordRecordingDriver {
         }
 
         let fake = AdapterFakeConnection::lazy();
+        fake.resolve_empty_current_database("app");
         if self
             .script
             .schema_fails
@@ -886,10 +887,16 @@ fn a_successful_connect_completes_every_stage_and_registers_the_connection(
         .detach();
     });
 
-    fixture
-        .sidebar
-        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
-    cx.run_until_parked();
+    let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+        fixture
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+        cx.run_until_parked();
+    });
+    assert!(
+        events.is_empty(),
+        "a successful connect reports nothing: {events:?}"
+    );
 
     let rows = stage_rows(&fixture, cx);
     assert_eq!(
@@ -1183,11 +1190,24 @@ fn a_schema_fetch_failure_fails_its_stage_but_the_connection_registers(cx: &mut 
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let profile_id = fixture.profile_id;
 
-    fixture
-        .sidebar
-        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
-    cx.run_until_parked();
+    let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+        fixture
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+        cx.run_until_parked();
+    });
 
+    assert_eq!(
+        events.len(),
+        1,
+        "the schema failure is reported exactly once: {events:?}"
+    );
+    assert_eq!(events[0].get("kind").map(String::as_str), Some("driver"));
+    let message = events[0].get("message").expect("reported message");
+    assert!(
+        message.contains("schema") && !message.contains("snapshot"),
+        "the report names the schema fetch, not a follow-on snapshot capture: {message}"
+    );
     let rows = stage_rows(&fixture, cx);
     let statuses = statuses(&rows);
     assert_eq!(statuses[0], TaskStatus::Completed);

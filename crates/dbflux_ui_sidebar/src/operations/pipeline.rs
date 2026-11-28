@@ -1064,6 +1064,14 @@ impl ConnectRun {
                         .fail_stage(state, ConnectStage::FetchingSchema, error);
                     cx.emit(dbflux_ui_base::AppStateChanged);
                 });
+                report_error(
+                    UserFacingError::new(
+                        ErrorKind::Driver,
+                        crate::labels::load_schema_failed_label(error),
+                    )
+                    .with_cause(error.clone()),
+                    cx,
+                );
             });
         }
 
@@ -1157,7 +1165,7 @@ impl ConnectRun {
             connection,
             schema,
             tunnel_handle,
-            schema_error: _,
+            schema_error,
         } = connected;
         let profile_id = self.profile_id;
         let app_state = &self.app_state;
@@ -1181,7 +1189,12 @@ impl ConnectRun {
             .as_ref()
             .and_then(|s| s.current_database().map(str::to_string));
 
-        let capture_ctx = if capture_category == dbflux_core::DatabaseCategory::Relational {
+        // Without an initial schema there is nothing to capture; attempting it
+        // would add a second, misleading storage report for the failure that
+        // `connect_driver` already reported.
+        let capture_ctx = if capture_category == dbflux_core::DatabaseCategory::Relational
+            && schema_error.is_none()
+        {
             Some(cx.update(|cx| {
                 let state = app_state.read(cx);
                 (

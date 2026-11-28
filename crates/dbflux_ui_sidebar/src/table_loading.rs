@@ -1105,6 +1105,17 @@ pub(crate) mod object_tree_adapter_tests {
             Arc::clone(&self.primary_schema_calls)
         }
 
+        /// Makes the connection resolve `database` as its current, empty
+        /// database, so the connect-time schema capture has something to read.
+        pub(crate) fn resolve_empty_current_database(&self, database: &str) {
+            *self.primary_snapshot.lock().expect("fake snapshot") =
+                Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                    name: database.to_string(),
+                    is_current: true,
+                }]));
+            self.set_schema(database, fake_db_schema(database, Vec::new()));
+        }
+
         /// Makes the next `schema()` fail.
         pub(crate) fn fail_next_primary_schema(&self) {
             self.primary_schema_failures.store(1, Ordering::SeqCst);
