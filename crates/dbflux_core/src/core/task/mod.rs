@@ -205,6 +205,7 @@ pub struct TaskRequest {
     supersede_key: Option<String>,
     target_label: Option<String>,
     claims_target: bool,
+    cancels_parent: bool,
 }
 
 impl TaskRequest {
@@ -220,6 +221,7 @@ impl TaskRequest {
             supersede_key: None,
             target_label: None,
             claims_target: false,
+            cancels_parent: false,
         }
     }
 
@@ -249,6 +251,15 @@ impl TaskRequest {
     /// outcome of its own policy. Under a running parent nothing changes.
     pub fn parent(mut self, parent: TaskId) -> Self {
         self.parent = Some(parent);
+        self
+    }
+
+    /// Makes a cancel requested on this task through
+    /// `TaskManager::request_cancel_with_parent` cancel its parent instead,
+    /// for a part of an operation that cannot stop on its own, such as a
+    /// stage of a connect.
+    pub fn cancels_parent(mut self) -> Self {
+        self.cancels_parent = true;
         self
     }
 
@@ -431,6 +442,8 @@ pub struct Task {
     supersede_key: Option<String>,
     /// See `TaskRequest::claims_target`.
     claims_target: bool,
+    /// See `TaskRequest::cancels_parent`.
+    cancels_parent: bool,
     /// Start order, stable where two `Instant`s tie.
     sequence: u64,
     /// Set when a cancel request on a parent could not settle it because a
@@ -639,6 +652,7 @@ impl TaskManager {
             cancel_hook: request.cancel_hook,
             supersede_key: request.supersede_key,
             claims_target: request.claims_target,
+            cancels_parent: request.cancels_parent,
             sequence: self.next_sequence,
             settles_with_children: false,
             settles_as: TaskStatus::Cancelled,
@@ -804,6 +818,26 @@ impl TaskManager {
         self.cancel_subtree(id)
     }
 
+    /// A user's cancel of a task: [`TaskManager::request_cancel`], except that
+    /// a task made with `TaskRequest::cancels_parent` whose parent is still in
+    /// flight cancels that parent, so the whole operation reads cancelled at
+    /// once and its later parts are skipped. Internal settling keeps using
+    /// `request_cancel`, which only ever touches the task it names.
+    pub fn request_cancel_with_parent(&mut self, id: TaskId) -> CancelRequestOutcome {
+        let parent = self
+            .tasks
+            .get(&id)
+            .filter(|task| task.cancels_parent)
+            .and_then(|task| task.parent_id)
+            .filter(|parent| {
+                self.tasks
+                    .get(parent)
+                    .is_some_and(|task| !task.status.is_terminal())
+            });
+
+        self.request_cancel(parent.unwrap_or(id))
+    }
+
     /// Cancels the children first, passing through terminal ones so their
     /// in-flight descendants are reached, then the task itself.
     fn cancel_subtree(&mut self, id: TaskId) -> CancelRequestOutcome {
@@ -915,6 +949,13 @@ impl TaskManager {
 
     pub fn get(&self, id: TaskId) -> Option<TaskSnapshot> {
         self.tasks.get(&id).map(TaskSnapshot::from)
+    }
+
+    /// The token the task's worker observes. Cancelling it wakes the worker
+    /// but does not change the task status or cancel descendants; to cancel
+    /// the task, call `TaskManager::request_cancel`.
+    pub fn cancel_token(&self, id: TaskId) -> Option<CancelToken> {
+        self.tasks.get(&id).map(|task| task.cancel_token.clone())
     }
 
     pub fn running_tasks(&self) -> Vec<TaskSnapshot> {

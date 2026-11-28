@@ -1532,3 +1532,86 @@ fn in_flight_descendants_are_reported_publicly() {
 
     assert!(!manager.has_in_flight_descendants(parent));
 }
+
+#[test]
+fn a_cancel_from_a_part_cancels_its_whole_parent() {
+    let mut manager = TaskManager::new();
+    let parent = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "Connect").policy(CancelPolicy::WorkerAcknowledged),
+    );
+    let first = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "auth")
+            .parent(parent.id())
+            .policy(CancelPolicy::WorkerAcknowledged)
+            .cancels_parent(),
+    );
+    let later = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "driver")
+            .parent(parent.id())
+            .pending()
+            .policy(CancelPolicy::WorkerAcknowledged)
+            .cancels_parent(),
+    );
+
+    let outcome = manager.request_cancel_with_parent(first.id());
+
+    assert_eq!(outcome, CancelRequestOutcome::Cancelling);
+    assert_eq!(
+        manager.get(parent.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelling)
+    );
+    assert!(parent.is_cancelled(), "the worker watches the parent token");
+    assert_eq!(
+        manager.get(first.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelling)
+    );
+    assert_eq!(
+        manager.get(later.id()).map(|task| task.status),
+        Some(TaskStatus::Skipped)
+    );
+}
+
+#[test]
+fn a_part_without_the_escalation_cancels_only_itself() {
+    let mut manager = TaskManager::new();
+    let parent = manager.start_handle(TaskRequest::new(TaskKind::Connect, "Connect"));
+    let hook = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "hook")
+            .parent(parent.id())
+            .policy(CancelPolicy::WorkerAcknowledged),
+    );
+
+    manager.request_cancel_with_parent(hook.id());
+
+    assert_eq!(
+        manager.get(hook.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelling)
+    );
+    assert_eq!(
+        manager.get(parent.id()).map(|task| task.status),
+        Some(TaskStatus::Running)
+    );
+}
+
+#[test]
+fn a_cancel_from_a_part_of_a_finished_parent_cancels_only_the_part() {
+    let mut manager = TaskManager::new();
+    let parent = manager.start_handle(TaskRequest::new(TaskKind::Connect, "Connect"));
+    let part = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "late")
+            .parent(parent.id())
+            .cancels_parent(),
+    );
+    manager.complete(parent.id());
+
+    manager.request_cancel_with_parent(part.id());
+
+    assert_eq!(
+        manager.get(parent.id()).map(|task| task.status),
+        Some(TaskStatus::Completed)
+    );
+    assert_eq!(
+        manager.get(part.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelled)
+    );
+}

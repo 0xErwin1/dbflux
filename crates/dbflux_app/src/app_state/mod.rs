@@ -2206,8 +2206,11 @@ impl AppState {
         self.facade.tasks.activate(id)
     }
 
+    /// A user's cancel of a task; a part that cancels its parent, such as a
+    /// stage of a connect, cancels the whole operation. See
+    /// [`dbflux_core::TaskManager::request_cancel_with_parent`].
     pub fn request_cancel_task(&mut self, id: TaskId) -> dbflux_core::CancelRequestOutcome {
-        self.facade.tasks.request_cancel(id)
+        self.facade.tasks.request_cancel_with_parent(id)
     }
 
     pub fn acknowledge_task_cancelled(&mut self, id: TaskId) -> bool {
@@ -2555,7 +2558,7 @@ impl AppState {
     /// The attempt owns its stages and detached hooks as child tasks, so the
     /// request reaches them through the task hierarchy. The attempt turns
     /// `Cancelled` once its worker stops, and only then is the profile free
-    /// for a retry, so nothing is released here.
+    /// for a retry, so nothing is released for it here.
     ///
     /// Returns how many attempts accepted the request.
     pub fn cancel_running_connect_tasks_for_profile(&mut self, profile_id: Uuid) -> usize {
@@ -2572,10 +2575,15 @@ impl AppState {
             .map(|task| task.id)
             .collect();
 
-        attempts
-            .into_iter()
-            .filter(|task_id| self.facade.tasks.cancel(*task_id))
-            .count()
+        let mut accepted = 0;
+
+        for task_id in attempts {
+            if self.facade.tasks.cancel(task_id) {
+                accepted += 1;
+            }
+        }
+
+        accepted
     }
 
     pub fn connections_mut(&mut self) -> &mut HashMap<Uuid, ConnectedProfile> {
