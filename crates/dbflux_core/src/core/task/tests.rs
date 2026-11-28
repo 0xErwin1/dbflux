@@ -138,6 +138,35 @@ fn cleanup_keeps_failed_tasks_until_they_are_removed() {
 }
 
 #[test]
+fn cleanup_keeps_a_finished_parent_while_its_child_still_runs() {
+    let mut manager = TaskManager::new();
+    let parent = manager.start_handle(TaskRequest::new(TaskKind::Connect, "Connect"));
+    let child = manager.start_handle(
+        TaskRequest::new(
+            TaskKind::Hook {
+                phase: HookPhase::PreConnect,
+            },
+            "tunnel",
+        )
+        .parent(parent.id()),
+    );
+    manager.complete(parent.id());
+
+    manager.cleanup_completed(0);
+
+    assert!(
+        manager.get(parent.id()).is_some(),
+        "the running child would lose its parent row"
+    );
+
+    manager.complete(child.id());
+    manager.cleanup_completed(0);
+
+    assert!(manager.get(parent.id()).is_none());
+    assert!(manager.get(child.id()).is_none());
+}
+
+#[test]
 fn cleanup_removes_completed_and_cancelled_tasks_past_the_retention_window() {
     let mut manager = TaskManager::new();
     let (completed_id, _token) = manager.start(TaskKind::Query, "SELECT 1");
@@ -1403,4 +1432,87 @@ fn in_flight_descendants_are_reported_publicly() {
     manager.complete(child);
 
     assert!(!manager.has_in_flight_descendants(parent));
+}
+
+#[test]
+fn a_cancel_from_a_part_cancels_its_whole_parent() {
+    let mut manager = TaskManager::new();
+    let parent = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "Connect").policy(CancelPolicy::WorkerAcknowledged),
+    );
+    let first = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "auth")
+            .parent(parent.id())
+            .policy(CancelPolicy::WorkerAcknowledged)
+            .cancels_parent(),
+    );
+    let later = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "driver")
+            .parent(parent.id())
+            .pending()
+            .policy(CancelPolicy::WorkerAcknowledged)
+            .cancels_parent(),
+    );
+
+    let outcome = manager.request_cancel_with_parent(first.id());
+
+    assert_eq!(outcome, CancelRequestOutcome::Cancelling);
+    assert_eq!(
+        manager.get(parent.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelling)
+    );
+    assert!(parent.is_cancelled(), "the worker watches the parent token");
+    assert_eq!(
+        manager.get(first.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelling)
+    );
+    assert_eq!(
+        manager.get(later.id()).map(|task| task.status),
+        Some(TaskStatus::Skipped)
+    );
+}
+
+#[test]
+fn a_part_without_the_escalation_cancels_only_itself() {
+    let mut manager = TaskManager::new();
+    let parent = manager.start_handle(TaskRequest::new(TaskKind::Connect, "Connect"));
+    let hook = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "hook")
+            .parent(parent.id())
+            .policy(CancelPolicy::WorkerAcknowledged),
+    );
+
+    manager.request_cancel_with_parent(hook.id());
+
+    assert_eq!(
+        manager.get(hook.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelling)
+    );
+    assert_eq!(
+        manager.get(parent.id()).map(|task| task.status),
+        Some(TaskStatus::Running)
+    );
+}
+
+#[test]
+fn a_cancel_from_a_part_of_a_finished_parent_cancels_only_the_part() {
+    let mut manager = TaskManager::new();
+    let parent = manager.start_handle(TaskRequest::new(TaskKind::Connect, "Connect"));
+    let part = manager.start_handle(
+        TaskRequest::new(TaskKind::Connect, "late")
+            .parent(parent.id())
+            .cancels_parent(),
+    );
+    manager.complete(parent.id());
+
+    manager.request_cancel_with_parent(part.id());
+
+    assert_eq!(
+        manager.get(parent.id()).map(|task| task.status),
+        Some(TaskStatus::Completed)
+    );
+    assert_eq!(
+        manager.get(part.id()).map(|task| task.status),
+        Some(TaskStatus::Cancelled)
+    );
 }
