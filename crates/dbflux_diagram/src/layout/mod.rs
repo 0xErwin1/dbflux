@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f32::consts::PI as PI_F32;
 
 use petgraph::Direction as EdgeDirection;
+use petgraph::algo::tarjan_scc;
 use petgraph::prelude::{DiGraph, NodeIndex};
-use petgraph::visit::EdgeRef;
+use petgraph::visit::{EdgeRef, NodeFiltered};
 
 /// Horizontal gutter between two layers of the layered layout. Each layer starts
 /// after the widest node of the previous one, so a wide node can never overlap
@@ -244,10 +245,10 @@ fn assign_layers(graph: &Graph<'_>) -> BTreeMap<usize, Vec<NodeIndex>> {
             }
         }
 
-        // No source left: everything unplaced sits inside a cycle. Cut it at the
-        // first key still standing and treat the edges that closed the cycle as
-        // back edges.
-        let Some(&cut) = remaining.iter().find(|idx| !placed.contains(*idx)) else {
+        // No source left: every unplaced node sits inside a cycle or behind one.
+        // Cut a cycle nothing else points into, so the nodes behind it are still
+        // placed after it, and treat the edges that closed it as back edges.
+        let Some(cut) = cycle_cut(graph, &remaining, &placed) else {
             break;
         };
         pending_incoming.insert(cut, 0);
@@ -265,6 +266,47 @@ fn assign_layers(graph: &Graph<'_>) -> BTreeMap<usize, Vec<NodeIndex>> {
     }
 
     layers
+}
+
+/// The node to cut a cycle open at when no unplaced node is a source.
+///
+/// The unplaced nodes are split into strongly connected components, and the cut
+/// is the first node, in key order, of a component that no other unplaced
+/// component points into. Cutting anywhere else would place that node before a
+/// cycle that still points at it, leaving a backward edge the cut did not need.
+fn cycle_cut(
+    graph: &Graph<'_>,
+    remaining: &[NodeIndex],
+    placed: &HashSet<NodeIndex>,
+) -> Option<NodeIndex> {
+    let unplaced = NodeFiltered::from_fn(&graph.graph, |idx| !placed.contains(&idx));
+    let mut component_of: HashMap<NodeIndex, usize> = HashMap::new();
+    for (component, members) in tarjan_scc(&unplaced).into_iter().enumerate() {
+        for idx in members {
+            component_of.insert(idx, component);
+        }
+    }
+
+    let mut entered: HashSet<usize> = HashSet::new();
+    for edge in graph.graph.edge_references() {
+        if let (Some(from), Some(to)) = (
+            component_of.get(&edge.source()),
+            component_of.get(&edge.target()),
+        ) && from != to
+        {
+            entered.insert(*to);
+        }
+    }
+
+    remaining
+        .iter()
+        .copied()
+        .find(|idx| {
+            component_of
+                .get(idx)
+                .is_some_and(|component| !entered.contains(component))
+        })
+        .or_else(|| remaining.iter().copied().find(|idx| !placed.contains(idx)))
 }
 
 /// Reorders the nodes inside each layer to reduce edge crossings.

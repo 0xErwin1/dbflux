@@ -168,6 +168,51 @@ fn a_cycle_is_cut_open_instead_of_collapsing_into_one_layer() {
 }
 
 #[test]
+fn a_cycle_reachable_from_outside_is_cut_inside_the_cycle() {
+    // b -> c, c -> b, c -> a. Nothing is a source, and `a` sorts first, but `a` is
+    // not in the cycle: cutting there would put it left of `c` and leave `c -> a`
+    // pointing backwards.
+    let nodes = vec![
+        node("a", 50.0, 20.0),
+        node("b", 50.0, 20.0),
+        node("c", 50.0, 20.0),
+    ];
+    let edges = vec![edge(1, 2), edge(2, 1), edge(2, 0)];
+
+    let layout = layered_left_right(&nodes, &edges);
+
+    assert!(
+        layout.nodes[1].x < layout.nodes[2].x,
+        "b -> c points forward"
+    );
+    assert!(
+        layout.nodes[2].x < layout.nodes[0].x,
+        "c -> a points forward"
+    );
+}
+
+#[test]
+fn a_cycle_is_cut_at_the_first_key_of_a_source_component() {
+    // Two cycles, x <-> y and p <-> q, with y -> p linking them. Only the x/y
+    // cycle has no edge coming in from the rest of the graph, so the cut lands
+    // there even though `p` sorts first.
+    let nodes = vec![
+        node("p", 50.0, 20.0),
+        node("q", 50.0, 20.0),
+        node("x", 50.0, 20.0),
+        node("y", 50.0, 20.0),
+    ];
+    let edges = vec![edge(0, 1), edge(1, 0), edge(2, 3), edge(3, 2), edge(3, 0)];
+
+    let layout = layered_left_right(&nodes, &edges);
+
+    let column = |index: usize| layout.nodes[index].x;
+    assert!(column(2) < column(3), "x -> y points forward");
+    assert!(column(3) < column(0), "y -> p points forward");
+    assert!(column(0) < column(1), "p -> q points forward");
+}
+
+#[test]
 fn the_same_input_always_lays_out_the_same_way() {
     let (nodes, edges) = small_tree();
 
