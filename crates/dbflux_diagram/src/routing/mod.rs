@@ -417,9 +417,9 @@ fn clear_lane(
 /// one whose vertical leg is clear, then the first free one at all, and only
 /// when every position is taken the preferred one.
 ///
-/// `gaps` are tried after the usual candidates, so they never change a lane the
-/// candidates already place; they only keep an edge off a taken lane when the
-/// fixed candidates have run out.
+/// `gaps` are tried only when no usual candidate is free, so they never change a
+/// lane the candidates already place; they only keep an edge off a taken lane
+/// when the fixed candidates have run out.
 fn fallback_lane(
     preferred: f32,
     search: &LaneSearch,
@@ -427,13 +427,14 @@ fn fallback_lane(
     is_free: &dyn Fn(f32) -> bool,
     gaps: &[f32],
 ) -> f32 {
-    let mut candidates = lane_candidates(preferred, search, obstacles);
-    candidates.extend_from_slice(gaps);
-    candidates
-        .iter()
-        .copied()
-        .find(|&x| is_free(x) && !search.vertical_blocked(x, obstacles))
-        .or_else(|| candidates.iter().copied().find(|&x| is_free(x)))
+    let first_free = |list: &[f32]| {
+        list.iter()
+            .copied()
+            .find(|&x| is_free(x) && !search.vertical_blocked(x, obstacles))
+            .or_else(|| list.iter().copied().find(|&x| is_free(x)))
+    };
+    first_free(&lane_candidates(preferred, search, obstacles))
+        .or_else(|| first_free(gaps))
         .unwrap_or(preferred)
 }
 

@@ -545,3 +545,24 @@ fn a_bundle_uses_a_free_gap_before_sharing_a_lane() {
         }
     }
 }
+
+#[test]
+fn a_gap_never_replaces_a_free_candidate() {
+    let source = bounds(0.0, 0.0, 123.52, 103.432);
+    let target = bounds(190.8934, -17.759995, 130.696, 84.772);
+    let obstacles = [
+        source,
+        target,
+        bounds(137.99329, 23.231026, 5.46125, 113.7012),
+        bounds(128.91519, -5.143635, 10.5254, 91.5532),
+        bounds(197.22372, 118.64674, 4.3759, 101.7256),
+        bounds(123.45435, 15.620964, 19.957901, 10.0564),
+        bounds(184.57205, 54.26922, 6.2771, 142.6504),
+    ];
+
+    let lane = lane_x(&route_edge(
+        source, target, 97.89944, 16.522366, 4, 5, &obstacles,
+    ));
+
+    assert!((lane - 140.8934).abs() < 1e-3, "{lane}");
+}
