@@ -229,7 +229,7 @@ The MCP server reads the setting from `dbflux.db` on every call, so a change mad
 When the MCP client cancels a request (`notifications/cancelled`), the server stops the tool call as far as the database allows, and never answers that it stopped work that keeps running:
 
 - **Nothing sent yet.** A call cancelled before its statement reaches the database sends nothing and answers `Cancelled before anything was sent to the database.`
-- **Reads and metadata.** A running read is stopped through the driver's query cancellation only when the call runs on its own isolated session. On a connection shared with other requests (PostgreSQL, MySQL and SQLite today), cancelling could stop another request's statement, so the read runs until the database finishes it and the call returns its result.
+- **Reads and metadata.** Most reads (`select_data`, `count_records`, the schema tools, `explain_query`) run on the connection every request shares, on every driver, so cancelling could stop another request's statement: they run until the database finishes them and the call returns their result. Only a read that runs on its own isolated session (DuckDB today) is stopped through the driver's query cancellation.
 - **Writes, DDL, destructive calls and write scripts.** Once the statement is sent there is no going back: the statement, and any remaining statements of the same operation, run until the database finishes them, and the call returns their result.
 
 The server logs the outcome of every cancel.

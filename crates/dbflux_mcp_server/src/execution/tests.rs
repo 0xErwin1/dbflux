@@ -129,7 +129,7 @@ async fn cancel_after_a_mutation_was_sent_reports_not_supported_and_waits() {
     assert!(execution.is_past_point_of_no_return());
 
     execution.cancel();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for(|| execution.cancel_outcome().is_some()).await;
     assert!(!running.is_finished(), "the mutation must keep running");
     call.release.send(()).expect("release the call");
 

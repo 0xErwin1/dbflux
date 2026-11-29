@@ -325,7 +325,7 @@ El servidor MCP lee el ajuste de `dbflux.db` en cada llamada, así que un cambio
 Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el servidor detiene la llamada hasta donde la base de datos lo permite, y nunca responde que detuvo un trabajo que sigue en ejecución:
 
 - **Aún no se envió nada.** Una llamada cancelada antes de que su sentencia llegue a la base de datos no envía nada y responde `Cancelled before anything was sent to the database.`
-- **Lecturas y metadatos.** Una lectura en curso se detiene con la cancelación de consultas del driver solo cuando la llamada se ejecuta en su propia sesión aislada. En una conexión compartida con otras peticiones (hoy PostgreSQL, MySQL y SQLite), cancelar podría detener la sentencia de otra petición, así que la lectura sigue hasta que la base de datos la termina y la llamada devuelve su resultado.
+- **Lecturas y metadatos.** La mayoría de las lecturas (`select_data`, `count_records`, las tools de esquema, `explain_query`) se ejecutan en la conexión que comparten todas las peticiones, con cualquier driver, así que cancelar podría detener la sentencia de otra petición: siguen hasta que la base de datos las termina y la llamada devuelve su resultado. Solo una lectura que se ejecuta en su propia sesión aislada (hoy DuckDB) se detiene con la cancelación de consultas del driver.
 - **Escrituras, DDL, llamadas destructivas y scripts de escritura.** Una vez enviada la sentencia no hay vuelta atrás: la sentencia, y las sentencias restantes de la misma operación, se ejecutan hasta que la base de datos las termina, y la llamada devuelve su resultado.
 
 El servidor registra en el log el resultado de cada cancelación.

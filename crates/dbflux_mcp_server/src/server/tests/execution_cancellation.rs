@@ -541,7 +541,11 @@ async fn cancel_while_the_session_opens_sends_nothing_and_reads_stopped() {
     execution.cancel();
     // Handle the cancel while `open()` is still blocked, so the outcome is not
     // decided by whichever branch of the race resolves first.
-    let _intermediate = wait_for_cancel_outcome(&execution).await;
+    let intermediate = wait_for_cancel_outcome(&execution).await;
+    assert!(
+        matches!(&intermediate, CancelOutcome::NotSupported { reason } if reason.contains("shared connection")),
+        "while the session opens the target is still shared: {intermediate:?}"
+    );
     release_open.send(()).expect("release the session open");
 
     let result = running.await.expect("the tool task should join");
@@ -554,10 +558,10 @@ async fn cancel_while_the_session_opens_sends_nothing_and_reads_stopped() {
         "the cancelled call must not send anything"
     );
     assert_eq!(execution.cancel_outcome(), Some(CancelOutcome::Stopped));
-    assert!(
-        session_driver.stats().cancel_active_calls <= 1,
-        "the session holds no statement to cancel: {}",
-        session_driver.stats().cancel_active_calls
+    assert_eq!(
+        session_driver.stats().cancel_active_calls,
+        0,
+        "the session was not yet owned when the cancel arrived"
     );
     assert_eq!(
         root_driver.stats().cancel_active_calls,
