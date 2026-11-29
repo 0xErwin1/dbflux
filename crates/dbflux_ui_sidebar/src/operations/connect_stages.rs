@@ -411,6 +411,7 @@ mod tests {
                         profile_id,
                         database: None,
                     })
+                    .claims_target()
                     .policy(CancelPolicy::WorkerAcknowledged),
             )
             .expect("attempt starts");
@@ -488,6 +489,10 @@ mod tests {
             state.tasks().get(attempt.task_id).map(|task| task.status),
             Some(TaskStatus::Cancelling),
             "the attempt reads Cancelled only once its worker stopped"
+        );
+        assert!(
+            state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)),
+            "a cancelling attempt still holds its claim"
         );
 
         attempt.finish(&mut state, ConnectOutcome::Cancelled);

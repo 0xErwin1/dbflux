@@ -279,6 +279,19 @@ fn build_drop_task_details(target: &SchemaDropTarget, released_database: Option<
 }
 
 impl Sidebar {
+    /// The target is already busy with another drop or a switch; say so
+    /// instead of ignoring the request silently.
+    fn report_drop_refused(&mut self, busy: &dbflux_core::TaskBusy, cx: &mut Context<Self>) {
+        log::info!("Drop refused: {busy}");
+        report_error(
+            UserFacingError::new(
+                ErrorKind::User,
+                crate::labels::drop_target_busy_toast_label(),
+            ),
+            cx,
+        );
+    }
+
     fn build_drop_operation(&self, item_id: &str, cx: &App) -> Option<SidebarDropOperation> {
         let node_id = parse_node_id(item_id)?;
         let profile_id = node_id.profile_id()?;
@@ -557,14 +570,7 @@ impl Sidebar {
         let (task_id, cancel_token) = match started {
             Ok(started) => started,
             Err(busy) => {
-                // The target is already busy with another drop or a switch;
-                // say so instead of ignoring the request silently.
-                log::info!("Drop refused: {busy}");
-                self.pending_toast = Some(PendingToast {
-                    message: crate::labels::drop_target_busy_toast_label(),
-                    is_error: true,
-                });
-                cx.notify();
+                self.report_drop_refused(&busy, cx);
                 return;
             }
         };
@@ -1363,6 +1369,7 @@ mod tests {
         let (sidebar, cx) =
             cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx));
         let run = drop_run(&state, &sidebar, cx);
+        let mut refused_busy = None;
 
         state.update(cx, |state, _| {
             let first = super::start_drop_task(state, &run.operation).expect("first drop starts");
@@ -1370,6 +1377,7 @@ mod tests {
                 .err()
                 .expect("same target is busy");
             assert_eq!(refused.existing, first.id());
+            refused_busy = Some(refused);
 
             state.request_cancel_task(first.id());
             assert_eq!(
@@ -1383,6 +1391,19 @@ mod tests {
 
             assert!(state.acknowledge_task_cancelled(first.id()));
             assert!(super::start_drop_task(state, &run.operation).is_ok());
+        });
+
+        let busy = refused_busy.expect("the second drop was refused");
+        sidebar.update(cx, |sidebar, cx| sidebar.report_drop_refused(&busy, cx));
+
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.unread_error_count, 1, "reported exactly once");
+        });
+        sidebar.read_with(cx, |sidebar, _| {
+            assert!(
+                sidebar.pending_toast.is_none(),
+                "the central reporter owns the toast"
+            );
         });
     }
 
