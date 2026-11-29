@@ -279,6 +279,19 @@ fn build_drop_task_details(target: &SchemaDropTarget, released_database: Option<
 }
 
 impl Sidebar {
+    /// The target is already busy with another drop or a switch; say so
+    /// instead of ignoring the request silently.
+    fn report_drop_refused(&mut self, busy: &dbflux_core::TaskBusy, cx: &mut Context<Self>) {
+        log::info!("Drop refused: {busy}");
+        report_error(
+            UserFacingError::new(
+                ErrorKind::User,
+                crate::labels::drop_target_busy_toast_label(),
+            ),
+            cx,
+        );
+    }
+
     fn build_drop_operation(&self, item_id: &str, cx: &App) -> Option<SidebarDropOperation> {
         let node_id = parse_node_id(item_id)?;
         let profile_id = node_id.profile_id()?;
@@ -548,15 +561,19 @@ impl Sidebar {
             return;
         }
 
-        let (task_id, cancel_token) = self.app_state.update(cx, |state, cx| {
-            let handle = state.start_task_handle(
-                TaskRequest::new(TaskKind::SchemaDrop, operation.task_description.clone())
-                    .target(operation.task_target.clone())
-                    .policy(CancelPolicy::WorkerAcknowledged),
-            );
+        let started = self.app_state.update(cx, |state, cx| {
+            let handle = start_drop_task(state, &operation)?;
             cx.emit(AppStateChanged);
-            (handle.id(), handle.token().clone())
+            Ok::<_, dbflux_core::TaskBusy>((handle.id(), handle.token().clone()))
         });
+
+        let (task_id, cancel_token) = match started {
+            Ok(started) => started,
+            Err(busy) => {
+                self.report_drop_refused(&busy, cx);
+                return;
+            }
+        };
 
         self.refresh_tree(cx);
 
@@ -572,6 +589,20 @@ impl Sidebar {
 
         self.track_operation_task(task_id, operation_task);
     }
+}
+
+/// Starts the task of a drop. A second drop on the same target is refused
+/// while one is in flight, `Cancelling` included: a cancelled DDL that has
+/// not stopped yet may still change the schema.
+fn start_drop_task(
+    state: &mut AppStateEntity,
+    operation: &SidebarDropOperation,
+) -> Result<dbflux_core::TaskHandle, dbflux_core::TaskBusy> {
+    state.try_start_task(
+        TaskRequest::new(TaskKind::SchemaDrop, operation.task_description.clone())
+            .target(operation.task_target.clone())
+            .policy(CancelPolicy::WorkerAcknowledged),
+    )
 }
 
 /// One running `DROP`: the steps that release resources, send the statement
@@ -1321,6 +1352,52 @@ mod tests {
             assert_eq!(state.unread_error_count, 1, "reported exactly once");
             let task = state.tasks().get(task_id).expect("task");
             assert!(matches!(task.status, dbflux_core::TaskStatus::Failed(_)));
+        });
+        sidebar.read_with(cx, |sidebar, _| {
+            assert!(
+                sidebar.pending_toast.is_none(),
+                "the central reporter owns the toast"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_second_drop_on_the_same_target_is_refused_until_the_first_stops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let state = crate::table_loading::object_tree_adapter_tests::test_app_state(cx);
+        let (sidebar, cx) =
+            cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let run = drop_run(&state, &sidebar, cx);
+        let mut refused_busy = None;
+
+        state.update(cx, |state, _| {
+            let first = super::start_drop_task(state, &run.operation).expect("first drop starts");
+            let refused = super::start_drop_task(state, &run.operation)
+                .err()
+                .expect("same target is busy");
+            assert_eq!(refused.existing, first.id());
+            refused_busy = Some(refused);
+
+            state.request_cancel_task(first.id());
+            assert_eq!(
+                state.tasks().get(first.id()).expect("task").status,
+                dbflux_core::TaskStatus::Cancelling
+            );
+            assert!(
+                super::start_drop_task(state, &run.operation).is_err(),
+                "a cancelling DDL may still change the schema"
+            );
+
+            assert!(state.acknowledge_task_cancelled(first.id()));
+            assert!(super::start_drop_task(state, &run.operation).is_ok());
+        });
+
+        let busy = refused_busy.expect("the second drop was refused");
+        sidebar.update(cx, |sidebar, cx| sidebar.report_drop_refused(&busy, cx));
+
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.unread_error_count, 1, "reported exactly once");
         });
         sidebar.read_with(cx, |sidebar, _| {
             assert!(

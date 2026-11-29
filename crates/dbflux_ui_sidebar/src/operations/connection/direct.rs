@@ -61,7 +61,7 @@ fn admit_direct_connect(
     password: Option<SecretString>,
     cx: &mut Context<dbflux_ui_base::AppStateEntity>,
 ) -> Result<DirectConnect, DirectStop> {
-    if state.is_operation_pending(profile_id, None) {
+    if state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)) {
         return Err(DirectStop::Refused(PrepareStop::Skipped(
             crate::labels::connection_already_pending_toast_label(),
         )));

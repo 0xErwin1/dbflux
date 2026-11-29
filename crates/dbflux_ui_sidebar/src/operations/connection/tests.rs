@@ -414,7 +414,7 @@ fn connect_asks_for_an_unsaved_password_before_connecting(cx: &mut TestAppContex
     );
     fixture.state.read_with(cx, |state, _| {
         assert!(!state.connections().contains_key(&profile_id));
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
 }
 
@@ -565,7 +565,7 @@ fn double_click_on_a_connection_connects_once_without_an_error(cx: &mut TestAppC
     // slot while the second double click arrives.
     double_click_row(&item_id, cx);
     fixture.state.read_with(cx, |state, _| {
-        assert!(state.is_operation_pending(profile_id, None));
+        assert!(state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
     assert!(recorded(&fixture.passwords).is_empty());
 
@@ -576,7 +576,7 @@ fn double_click_on_a_connection_connects_once_without_an_error(cx: &mut TestAppC
         });
     fixture.state.read_with(cx, |state, _| {
         assert!(
-            state.is_operation_pending(profile_id, None),
+            state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)),
             "the second request met the first attempt's pending slot"
         );
     });
@@ -616,7 +616,7 @@ fn double_click_while_a_connect_is_in_flight_reports_nothing(cx: &mut TestAppCon
     let item_id = dbflux_core::SchemaNodeId::Profile { profile_id }.to_string();
 
     fixture.state.update(cx, |state, _| {
-        assert!(state.start_pending_operation(profile_id, None));
+        crate::test_claims::claim_target(state, dbflux_core::TaskTarget::connection(profile_id));
     });
     let (baseline_count, _) = toast_stack(cx);
     let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
@@ -635,7 +635,7 @@ fn connect_requested_while_pending_reports_nothing(cx: &mut TestAppContext) {
     let profile_id = fixture.profile_id;
 
     fixture.state.update(cx, |state, _| {
-        assert!(state.start_pending_operation(profile_id, None));
+        crate::test_claims::claim_target(state, dbflux_core::TaskTarget::connection(profile_id));
     });
     let (baseline_count, _) = toast_stack(cx);
     let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
@@ -913,7 +913,7 @@ fn a_successful_connect_completes_every_stage_and_registers_the_connection(
     assert_eq!(attempt_status(&fixture, cx), TaskStatus::Completed);
     fixture.state.read_with(cx, |state, _| {
         assert!(state.connections().contains_key(&profile_id));
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
     assert_eq!(recorded(&fixture.passwords).len(), 1);
 
@@ -977,7 +977,7 @@ fn cancelling_during_authentication_skips_the_later_stages_and_connects_nothing(
     assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelled);
     fixture.state.read_with(cx, |state, _| {
         assert!(!state.connections().contains_key(&profile_id));
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
     assert!(recorded(&fixture.passwords).is_empty());
 }
@@ -989,17 +989,17 @@ fn a_connect_for_a_profile_that_has_a_connect_task_is_refused_by_the_task_manage
     let (fixture, cx) = pipeline_fixture(false, |_| {}, cx);
     let profile_id = fixture.profile_id;
 
-    // Only the task is registered; the pending-operation set stays empty,
-    // so a refusal can only come from the task manager.
+    // Only the task is registered, so a refusal can only come from the task
+    // manager's claim.
     fixture.state.update(cx, |state, _| {
         state
             .try_start_task(
-                dbflux_core::TaskRequest::new(TaskKind::Connect, "connecting").target(
-                    dbflux_core::TaskTarget {
+                dbflux_core::TaskRequest::new(TaskKind::Connect, "connecting")
+                    .target(dbflux_core::TaskTarget {
                         profile_id,
                         database: None,
-                    },
-                ),
+                    })
+                    .claims_target(),
             )
             .expect("first connect task starts");
     });
@@ -1068,7 +1068,9 @@ fn a_cancel_during_the_driver_connect_skips_the_schema_fetch(cx: &mut TestAppCon
     assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelled);
     fixture.state.read_with(cx, |state, _| {
         assert!(!state.connections().contains_key(&fixture.profile_id));
-        assert!(!state.is_operation_pending(fixture.profile_id, None));
+        assert!(
+            !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(fixture.profile_id))
+        );
     });
 }
 
@@ -1096,7 +1098,9 @@ fn a_driver_error_after_a_cancel_reads_cancelled_and_reports_no_failure(cx: &mut
             None,
             "the sidebar must not show the cancelled connect as failed"
         );
-        assert!(!state.is_operation_pending(fixture.profile_id, None));
+        assert!(
+            !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(fixture.profile_id))
+        );
     });
 }
 
@@ -1130,7 +1134,9 @@ fn a_driver_failure_fails_its_stage_and_is_reported_once(cx: &mut TestAppContext
     });
     fixture.state.read_with(cx, |state, _| {
         assert!(state.connect_failure(fixture.profile_id).is_some());
-        assert!(!state.is_operation_pending(fixture.profile_id, None));
+        assert!(
+            !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(fixture.profile_id))
+        );
     });
 }
 
@@ -1177,7 +1183,7 @@ fn a_cancel_before_the_driver_connect_never_opens_a_connection(cx: &mut TestAppC
     assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelled);
     fixture.state.read_with(cx, |state, _| {
         assert!(!state.connections().contains_key(&profile_id));
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
 }
 
@@ -1222,7 +1228,7 @@ fn a_schema_fetch_failure_fails_its_stage_but_the_connection_registers(cx: &mut 
             state.connections().contains_key(&profile_id),
             "the connection registers without an initial schema"
         );
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
 }
 
@@ -1328,7 +1334,7 @@ fn a_plain_profile_connects_through_a_parent_task_with_driver_stages(cx: &mut Te
     assert_eq!(attempt_status(&fixture, cx), TaskStatus::Completed);
     fixture.state.read_with(cx, |state, _| {
         assert!(state.connections().contains_key(&profile_id));
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
     assert_eq!(recorded(&fixture.passwords).len(), 1);
 }
@@ -1338,17 +1344,17 @@ fn a_plain_connect_for_a_profile_that_has_a_connect_task_is_refused(cx: &mut Tes
     let (fixture, cx) = password_fixture(true, cx);
     let profile_id = fixture.profile_id;
 
-    // Only the task is registered; the pending-operation set stays empty,
-    // so a refusal can only come from the task manager.
+    // Only the task is registered, so a refusal can only come from the task
+    // manager's claim.
     fixture.state.update(cx, |state, _| {
         state
             .try_start_task(
-                dbflux_core::TaskRequest::new(TaskKind::Connect, "connecting").target(
-                    dbflux_core::TaskTarget {
+                dbflux_core::TaskRequest::new(TaskKind::Connect, "connecting")
+                    .target(dbflux_core::TaskTarget {
                         profile_id,
                         database: None,
-                    },
-                ),
+                    })
+                    .claims_target(),
             )
             .expect("first connect task starts");
     });
@@ -1361,7 +1367,10 @@ fn a_plain_connect_for_a_profile_that_has_a_connect_task_is_refused(cx: &mut Tes
     fixture.state.read_with(cx, |state, _| {
         assert_eq!(connect_attempts(state).len(), 1, "no second attempt");
         assert!(!state.connections().contains_key(&profile_id));
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(
+            state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)),
+            "the first task keeps its claim"
+        );
     });
     assert!(recorded(&fixture.passwords).is_empty());
 }
@@ -1420,7 +1429,7 @@ fn cancelling_during_the_driver_connect_drops_the_connection_and_marks_the_schem
             !state.connections().contains_key(&profile_id),
             "a cancelled connect registers nothing"
         );
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     });
 }
 

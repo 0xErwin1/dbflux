@@ -244,7 +244,6 @@ fn prepare_connect_attempt(
     // A failed preparation leaves no trace in the panel.
     let abandon = |state: &mut dbflux_ui_base::AppStateEntity| {
         state.tasks_mut().remove(task_id);
-        state.finish_pending_operation(profile_id, None);
     };
 
     let (input, profile_name, driver) =
@@ -303,8 +302,8 @@ fn prepare_connect_attempt(
 }
 
 /// Checks the profile can connect now and starts its Connect task, named by
-/// `task_label` from the profile's name. The sidebar spinner still reads the
-/// pending-operation set, so that is claimed too.
+/// `task_label` from the profile's name. The task claims the connection
+/// target, so the sidebar spinner and the retry guards read the same record.
 pub(super) fn admit_connect(
     state: &mut dbflux_ui_base::AppStateEntity,
     profile_id: Uuid,
@@ -326,7 +325,7 @@ pub(super) fn admit_connect(
         return Err(PrepareStop::Failed(error));
     };
 
-    if state.is_task_busy(TaskKind::Connect, &target) {
+    if state.is_task_target_claimed(&target) {
         return Err(PrepareStop::Skipped(
             crate::labels::connection_already_pending_toast_label(),
         ));
@@ -340,13 +339,13 @@ pub(super) fn admit_connect(
         .try_start_task(
             TaskRequest::new(TaskKind::Connect, task_label(&profile_name))
                 .target(target)
-                .policy(CancelPolicy::WorkerAcknowledged),
+                .policy(CancelPolicy::WorkerAcknowledged)
+                .claims_target(),
         )
         .map_err(|_| {
             PrepareStop::Skipped(crate::labels::connection_already_pending_toast_label())
         })?;
 
-    state.start_pending_operation(profile_id, None);
     state.clear_connect_failure(profile_id);
 
     Ok(handle)

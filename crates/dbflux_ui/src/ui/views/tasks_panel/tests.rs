@@ -904,12 +904,10 @@ fn cancelling_a_direct_connect_from_the_panel_waits_for_its_worker(cx: &mut Test
         &app_state,
         TaskRequest::new(TaskKind::Connect, "Connecting to local")
             .target(target_of(profile_id))
-            .policy(dbflux_core::CancelPolicy::WorkerAcknowledged),
+            .policy(dbflux_core::CancelPolicy::WorkerAcknowledged)
+            .claims_target(),
         window,
     );
-    app_state.update(window, |state, _| {
-        assert!(state.start_pending_operation(profile_id, None));
-    });
     notify(&app_state, window);
 
     click_cancel(connect, window);
@@ -920,7 +918,7 @@ fn cancelling_a_direct_connect_from_the_panel_waits_for_its_worker(cx: &mut Test
     );
     assert!(
         app_state.read_with(window, |state, _| state
-            .is_operation_pending(profile_id, None)),
+            .is_task_target_claimed(&target_of(profile_id))),
         "the profile stays busy until the worker stops"
     );
 

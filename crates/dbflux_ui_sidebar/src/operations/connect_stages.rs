@@ -232,8 +232,6 @@ impl ConnectAttempt {
             }
             ConnectOutcome::Failed { .. } | ConnectOutcome::Cancelled => self.cancel_all(state),
         }
-
-        state.finish_pending_operation(self.profile_id, None);
     }
 
     fn complete_all(&self, state: &mut AppStateEntity) {
@@ -413,6 +411,7 @@ mod tests {
                         profile_id,
                         database: None,
                     })
+                    .claims_target()
                     .policy(CancelPolicy::WorkerAcknowledged),
             )
             .expect("attempt starts");
@@ -491,6 +490,10 @@ mod tests {
             Some(TaskStatus::Cancelling),
             "the attempt reads Cancelled only once its worker stopped"
         );
+        assert!(
+            state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)),
+            "a cancelling attempt still holds its claim"
+        );
 
         attempt.finish(&mut state, ConnectOutcome::Cancelled);
 
@@ -506,7 +509,7 @@ mod tests {
             state.tasks().get(attempt.task_id).map(|task| task.status),
             Some(TaskStatus::Cancelled)
         );
-        assert!(!state.is_operation_pending(profile_id, None));
+        assert!(!state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id)));
     }
 
     #[test]

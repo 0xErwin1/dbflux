@@ -157,7 +157,7 @@ impl Sidebar {
         let (prompt, remembered_password) = {
             let state = self.app_state.read(cx);
             let idle = !state.connections().contains_key(&profile_id)
-                && !state.is_operation_pending(profile_id, None);
+                && !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id));
 
             match state.remembered_connection_password(profile_id) {
                 Some(password) => (None, Some(password)),
@@ -180,7 +180,7 @@ impl Sidebar {
     /// Disconnect a live session and reconnect once the connection has fully
     /// cleared. Used by the "Reconnect now" prompt that fires after the user
     /// edits a profile that is currently connected — the new settings only take
-    /// effect on a fresh connect, but the pending-operation map blocks a
+    /// effect on a fresh connect, but the target claim blocks a
     /// back-to-back call, so we wait for the disconnect to drain first.
     pub fn reconnect_profile_after_edit(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
         if !self
@@ -210,7 +210,9 @@ impl Sidebar {
                 let cleared = cx.update(|cx| {
                     let still_connected =
                         app_state.read(cx).connections().contains_key(&profile_id);
-                    let still_pending = app_state.read(cx).is_operation_pending(profile_id, None);
+                    let still_pending = app_state
+                        .read(cx)
+                        .is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id));
                     !still_connected && !still_pending
                 });
 
