@@ -110,7 +110,9 @@ impl Sidebar {
         if !stale {
             return;
         }
-        self.table_details_requests.remove(item_id);
+        let Some(request) = self.table_details_requests.remove(item_id) else {
+            return;
+        };
         self.table_details_post_cancel_actions.remove(item_id);
         self.loading_items.remove(item_id);
         let original_action = self.table_details_actions.remove(item_id);
@@ -118,11 +120,53 @@ impl Sidebar {
             self.pending_actions.remove(item_id);
         }
         if let Some((task_id, _)) = self.table_refresh_tasks.remove(item_id) {
-            self.app_state.update(cx, |state, cx| {
-                state.settle_task_discarded(task_id);
-                cx.emit(AppStateChanged);
-            });
+            self.abandon_table_refresh(task_id, request, cx);
         }
+    }
+
+    /// Asks the task of an abandoned table-details request to cancel and keeps
+    /// it `Cancelling` until the coordinator work behind its request has
+    /// returned: the blocking driver call cannot be interrupted, so the task
+    /// must not read `Cancelled` while it may still run.
+    fn abandon_table_refresh(
+        &mut self,
+        task_id: TaskId,
+        request: SessionRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_state.update(cx, |state, cx| {
+            state.request_cancel_task(task_id);
+            cx.emit(AppStateChanged);
+        });
+        self.abandoned_table_refreshes.push((task_id, request));
+        self.release_returned_table_refreshes(cx);
+    }
+
+    /// Settles every abandoned table-details task whose work has stopped: no
+    /// cancelled attempt of its request still has a worker in flight, and no
+    /// pending attempt of the session it was requested in is still running.
+    fn release_returned_table_refreshes(&mut self, cx: &mut Context<Self>) {
+        if self.abandoned_table_refreshes.is_empty() {
+            return;
+        }
+        let state = self.app_state.read(cx);
+        let (returned, running): (Vec<_>, Vec<_>) = self
+            .abandoned_table_refreshes
+            .drain(..)
+            .partition(|(_, (key, generation))| {
+                !state.object_tree_has_returning_worker(key)
+                    && state.object_tree_pending_session_generation(key) != Some(Some(*generation))
+            });
+        self.abandoned_table_refreshes = running;
+        if returned.is_empty() {
+            return;
+        }
+        self.app_state.update(cx, |state, cx| {
+            for (task_id, _) in returned {
+                state.settle_task_discarded(task_id);
+            }
+            cx.emit(AppStateChanged);
+        });
     }
 
     pub(super) fn refresh_table_details_via_coordinator(
@@ -201,7 +245,11 @@ impl Sidebar {
                     cx.emit(AppStateChanged);
                     (handle.id(), handle.token().clone())
                 });
-                self.table_refresh_tasks.insert(item_id.to_string(), task);
+                if let Some((replaced, _)) =
+                    self.table_refresh_tasks.insert(item_id.to_string(), task)
+                {
+                    self.abandon_table_refresh(replaced, (key.clone(), generation), cx);
+                }
                 self.table_details_requests
                     .insert(item_id.to_string(), (key, generation));
                 self.loading_items.insert(item_id.to_string());
@@ -690,6 +738,12 @@ impl Sidebar {
     }
 
     pub(super) fn settle_table_details(&mut self, event: &ObjectTreeEvent, cx: &mut Context<Self>) {
+        self.release_returned_table_refreshes(cx);
+        if matches!(event.outcome, ObjectTreeOutcome::WorkerReturned) {
+            // Abandoned work stopped; the request it belonged to already
+            // settled, so nothing else changes.
+            return;
+        }
         let generation = self
             .app_state
             .read(cx)
@@ -7097,13 +7151,272 @@ pub(crate) mod object_tree_adapter_tests {
                 assert!(!sidebar.table_refresh_tasks.contains_key(&table_id));
             })
             .expect("sidebar alive");
+        // The retire requests the cancel, so the task reads `Cancelling` from
+        // then on: its driver call may still be running, and only the
+        // coordinator's `WorkerReturned` for that attempt settles it.
+        assert_eq!(
+            task_status(&state, cx, old_task),
+            Some(dbflux_core::TaskStatus::Cancelling),
+            "a retired refresh must not read Cancelled before its worker returns"
+        );
         cx.run_until_parked();
         assert_eq!(
-            state.read_with(cx, |state, _| state
-                .tasks()
-                .get(old_task)
-                .map(|task| task.status)),
+            task_status(&state, cx, old_task),
             Some(dbflux_core::TaskStatus::Cancelled)
+        );
+    }
+
+    /// Advances the deterministic test scheduler one runnable at a time until
+    /// the fake connection's `table_details` call has run, leaving the
+    /// coordinator's foreground settle queued. The abandoned attempt is then
+    /// still observed, so its `WorkerReturned` is still to come: exactly the
+    /// window a retire has to cover. A blocking gate inside the fake would
+    /// deadlock, because the test dispatcher forbids parking.
+    fn run_until_details_worker_ran(fake: &AdapterFakeConnection, cx: &mut TestAppContext) {
+        while fake.details_calls.load(Ordering::SeqCst) == 0 {
+            assert!(
+                cx.executor().tick(),
+                "the table-details worker must reach the driver call"
+            );
+        }
+    }
+
+    fn schema_refresh_task_id(
+        state: &Entity<AppStateEntity>,
+        cx: &mut TestAppContext,
+        exclude: Option<dbflux_core::TaskId>,
+    ) -> dbflux_core::TaskId {
+        state.read_with(cx, |state, _| {
+            state
+                .tasks()
+                .running_tasks()
+                .into_iter()
+                .find(|task| {
+                    task.kind == dbflux_core::TaskKind::SchemaRefresh && Some(task.id) != exclude
+                })
+                .expect("schema refresh task")
+                .id
+        })
+    }
+
+    fn task_status(
+        state: &Entity<AppStateEntity>,
+        cx: &mut TestAppContext,
+        task_id: dbflux_core::TaskId,
+    ) -> Option<dbflux_core::TaskStatus> {
+        state.read_with(cx, |state, _| {
+            state.tasks().get(task_id).map(|task| task.status)
+        })
+    }
+
+    /// A table-details refresh the sidebar abandoned while the old session's
+    /// driver call was still running, plus the replacement refresh of the same
+    /// item under a new profile session.
+    struct RetiredTableRefresh {
+        state: Entity<AppStateEntity>,
+        window: gpui::WindowHandle<crate::Sidebar>,
+        table_id: String,
+        key: ObjectTreeRequestKey,
+        retired_task: dbflux_core::TaskId,
+        fresh_task: dbflux_core::TaskId,
+    }
+
+    impl RetiredTableRefresh {
+        fn start(cx: &mut TestAppContext) -> Self {
+            let state = test_app_state(cx);
+            let profile_id = Uuid::new_v4();
+            let fake = AdapterFakeConnection::single_database();
+            connect_profile(
+                &state,
+                cx,
+                profile_id,
+                fake.clone(),
+                Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                    name: "app".into(),
+                    is_current: true,
+                }])),
+            );
+            let table_id = SchemaNodeId::Table {
+                profile_id,
+                database: Some("app".into()),
+                schema: "public".into(),
+                name: "users".into(),
+            }
+            .to_string();
+            let key = ObjectTreeRequestKey::TableDetails {
+                profile_id,
+                database: "app".into(),
+                schema: Some("public".into()),
+                table: "users".into(),
+            };
+            let window = cx.add_window(|window, cx| crate::Sidebar::new(state.clone(), window, cx));
+            window
+                .update(cx, |sidebar, _, cx| {
+                    sidebar.refresh_schema_object(&table_id, cx)
+                })
+                .expect("sidebar alive");
+            let retired_task = schema_refresh_task_id(&state, cx, None);
+            run_until_details_worker_ran(&fake, cx);
+            assert!(
+                state.read_with(cx, |state, _| state.object_tree_is_pending(&key)),
+                "the attempt is still observed when it is abandoned"
+            );
+
+            // A replaced profile session retires the request of the old one,
+            // so the next refresh starts a fresh attempt under a new one.
+            state.update(cx, |state, _| {
+                let mut profile = dbflux_core::ConnectionProfile::new(
+                    "replacement",
+                    dbflux_core::DbConfig::default_postgres(),
+                );
+                profile.id = profile_id;
+                state.apply_connect_profile(
+                    profile,
+                    fake.clone(),
+                    Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                        name: "app".into(),
+                        is_current: true,
+                    }])),
+                    None,
+                    false,
+                    dbflux_core::WritePrivilege::Unknown,
+                );
+            });
+            window
+                .update(cx, |sidebar, _, cx| {
+                    sidebar.refresh_schema_object(&table_id, cx)
+                })
+                .expect("sidebar alive");
+            let fresh_task = schema_refresh_task_id(&state, cx, Some(retired_task));
+
+            Self {
+                state,
+                window,
+                table_id,
+                key,
+                retired_task,
+                fresh_task,
+            }
+        }
+
+        fn item_task(&self, cx: &mut TestAppContext) -> Option<dbflux_core::TaskId> {
+            self.window
+                .update(cx, |sidebar, _, _| {
+                    sidebar
+                        .table_refresh_tasks
+                        .get(&self.table_id)
+                        .map(|(task_id, _)| *task_id)
+                })
+                .expect("sidebar alive")
+        }
+    }
+
+    /// S6: a table-details refresh retired as stale reads `Cancelling` while
+    /// the driver call behind its abandoned attempt may still run, and turns
+    /// `Cancelled` only once the coordinator reports that worker's return.
+    #[gpui::test]
+    fn stale_generation_retire_keeps_the_table_refresh_cancelling_until_its_worker_returns(
+        cx: &mut TestAppContext,
+    ) {
+        let refresh = RetiredTableRefresh::start(cx);
+        let state = refresh.state.clone();
+
+        assert_eq!(
+            task_status(&state, cx, refresh.retired_task),
+            Some(dbflux_core::TaskStatus::Cancelling),
+            "a retired refresh must not read Cancelled while its driver call may still run"
+        );
+        refresh
+            .window
+            .update(cx, |sidebar, _, _| {
+                assert_eq!(
+                    sidebar.abandoned_table_refreshes.len(),
+                    1,
+                    "the retired task waits for its worker's return"
+                );
+            })
+            .expect("sidebar alive");
+
+        cx.run_until_parked();
+
+        assert_eq!(
+            task_status(&state, cx, refresh.retired_task),
+            Some(dbflux_core::TaskStatus::Cancelled),
+            "the abandoned worker's return settles the retired refresh"
+        );
+        assert_eq!(
+            task_status(&state, cx, refresh.fresh_task),
+            Some(dbflux_core::TaskStatus::Completed),
+            "the replacement refresh completes normally"
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state
+                .object_tree_outcome(&refresh.key)
+                .cloned()),
+            Some(ObjectTreeOutcome::Applied)
+        );
+        refresh
+            .window
+            .update(cx, |sidebar, _, _| {
+                assert!(
+                    sidebar.abandoned_table_refreshes.is_empty(),
+                    "a settled retire leaves nothing parked"
+                );
+                assert!(!sidebar.loading_items.contains(&refresh.table_id));
+                assert!(!sidebar.table_refresh_tasks.contains_key(&refresh.table_id));
+            })
+            .expect("sidebar alive");
+    }
+
+    /// S6: the retired attempt's late `WorkerReturned` settles only its own
+    /// task; the replacement refresh keeps its task until its own work stops.
+    #[gpui::test]
+    fn a_retired_attempts_worker_return_does_not_discard_the_replacement_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        let refresh = RetiredTableRefresh::start(cx);
+        let state = refresh.state.clone();
+
+        let mut retired_settled = false;
+        while !retired_settled
+            || task_status(&state, cx, refresh.fresh_task)
+                .is_none_or(|status| !status.is_terminal())
+        {
+            assert!(
+                cx.executor().tick(),
+                "the abandoned worker and the replacement attempt must still be runnable"
+            );
+            let fresh = task_status(&state, cx, refresh.fresh_task);
+            assert_ne!(
+                fresh,
+                Some(dbflux_core::TaskStatus::Cancelled),
+                "the retired attempt's worker return must not discard the replacement refresh"
+            );
+            if fresh == Some(dbflux_core::TaskStatus::Running) {
+                assert_eq!(
+                    refresh.item_task(cx),
+                    Some(refresh.fresh_task),
+                    "the replacement keeps the item's task slot while it runs"
+                );
+            }
+            retired_settled = task_status(&state, cx, refresh.retired_task)
+                == Some(dbflux_core::TaskStatus::Cancelled);
+        }
+
+        assert_eq!(
+            task_status(&state, cx, refresh.retired_task),
+            Some(dbflux_core::TaskStatus::Cancelled)
+        );
+        assert_eq!(
+            task_status(&state, cx, refresh.fresh_task),
+            Some(dbflux_core::TaskStatus::Completed),
+            "the replacement completes instead of being discarded with the old attempt"
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state
+                .object_tree_outcome(&refresh.key)
+                .cloned()),
+            Some(ObjectTreeOutcome::Applied)
         );
     }
 

@@ -1,5 +1,5 @@
 use super::{
-    ProfileRootSections, RootSectionListing, build_root_section_children,
+    ProfileRootSections, RootSectionFetchKey, RootSectionListing, build_root_section_children,
     build_root_section_folder, section_folder_label,
 };
 use crate::table_loading::object_tree_adapter_tests::test_app_state;
@@ -13,7 +13,7 @@ use dbflux_core::{
 use dbflux_ui_base::AppStateEntity;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -245,6 +245,79 @@ struct SourceLog {
     actions: Vec<(String, String, String)>,
 }
 
+/// A gate on the fixture's `list_items`: once armed, the next listing
+/// announces that it entered the driver call and waits to be released, so a
+/// test can act in the window between the driver call returning and the
+/// fetch's foreground settle running. A relay thread, started when the gate is
+/// armed, releases the gate as soon as a listing enters it, so the scheduler
+/// thread that runs the listing never parks inside it.
+struct ListingGate {
+    armed: AtomicBool,
+    entered: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// The relay's ends of both channels, taken when the gate is armed.
+    relay_ends: Mutex<Option<(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)>>,
+}
+
+/// How long a gated listing waits for its release, so a gate whose relay never
+/// answers fails the listing instead of wedging the suite.
+const LISTING_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl ListingGate {
+    /// An unarmed gate.
+    fn new() -> Arc<Self> {
+        let (entered, entered_by_listing) = std::sync::mpsc::channel();
+        let (released, release) = std::sync::mpsc::channel();
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            entered,
+            release: Mutex::new(release),
+            relay_ends: Mutex::new(Some((entered_by_listing, released))),
+        })
+    }
+
+    /// Gates the next listing and starts the relay that releases it. The
+    /// relay's wait starts here, so its deadline covers only the armed
+    /// listing, not the fixture setup before it. The relay's result says
+    /// whether a listing entered the gate; a gate armed twice yields `false`.
+    fn arm(&self) -> std::thread::JoinHandle<bool> {
+        let relay_ends = self
+            .relay_ends
+            .lock()
+            .ok()
+            .and_then(|mut relay_ends| relay_ends.take());
+        self.armed.store(true, Ordering::SeqCst);
+
+        std::thread::spawn(move || {
+            let Some((entered_by_listing, released)) = relay_ends else {
+                return false;
+            };
+            if entered_by_listing.recv_timeout(LISTING_GATE_WAIT).is_err() {
+                return false;
+            }
+
+            released.send(()).is_ok()
+        })
+    }
+
+    /// Whether this listing is the armed one, which it then holds until the
+    /// relay releases it. Returns whether it was released.
+    fn hold_armed(&self) -> bool {
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+
+        if self.entered.send(()).is_err() {
+            return false;
+        }
+
+        self.release
+            .lock()
+            .map(|release| release.recv_timeout(LISTING_GATE_WAIT).is_ok())
+            .unwrap_or(false)
+    }
+}
+
 struct SectionConnection {
     metadata: dbflux_core::DriverMetadata,
     sections: Vec<RootSectionDef>,
@@ -253,6 +326,7 @@ struct SectionConnection {
     failing_listings: AtomicUsize,
     fail_actions: bool,
     has_object_store: bool,
+    gate: Option<Arc<ListingGate>>,
     log: Arc<Mutex<SourceLog>>,
 }
 
@@ -280,8 +354,16 @@ impl SectionConnection {
             failing_listings: AtomicUsize::new(0),
             fail_actions: false,
             has_object_store: true,
+            gate: None,
             log: log.clone(),
         }
+    }
+
+    /// Gates the next `list_items` call, which then returns a page nothing else
+    /// lists, so a test can tell it apart from a later page.
+    fn gated(mut self, gate: Arc<ListingGate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     fn failing_actions(mut self) -> Self {
@@ -339,6 +421,19 @@ impl RootSectionSource for SectionConnection {
         if let Ok(mut log) = self.log.lock() {
             log.listings
                 .push((section_id.to_string(), page_token.map(str::to_string)));
+        }
+
+        if let Some(gate) = &self.gate
+            && gate.armed.load(Ordering::SeqCst)
+        {
+            if !gate.hold_armed() {
+                return Err(DbError::query_failed("the listing gate was not released"));
+            }
+
+            return Ok(RootSectionPage {
+                items: items(&["gated"]),
+                next_page_token: None,
+            });
         }
 
         if take_failure(&self.failing_listings) {
@@ -783,6 +878,67 @@ fn listing_task(
     })
 }
 
+/// The page listings in flight, newest first: `Cancelling` counts, since a
+/// cancelled listing stays in flight until its worker returns.
+fn in_flight_listing_tasks(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut VisualTestContext,
+) -> Vec<dbflux_core::TaskSnapshot> {
+    let state = app_state(sidebar, cx);
+    cx.read(|cx| {
+        state
+            .read(cx)
+            .running_tasks()
+            .into_iter()
+            .filter(|task| task.kind == dbflux_core::TaskKind::LoadSchema)
+            .collect()
+    })
+}
+
+fn task_status(
+    sidebar: &Entity<Sidebar>,
+    task_id: dbflux_core::TaskId,
+    cx: &mut VisualTestContext,
+) -> dbflux_core::TaskStatus {
+    let state = app_state(sidebar, cx);
+    cx.read(|cx| {
+        state
+            .read(cx)
+            .tasks()
+            .get(task_id)
+            .expect("the listing task is registered")
+            .status
+    })
+}
+
+/// The task id of the `buckets` fetch the sidebar holds, if any.
+fn pending_buckets_fetch(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut VisualTestContext,
+) -> Option<dbflux_core::TaskId> {
+    sidebar.update(cx, |sidebar, _| {
+        sidebar
+            .pending_root_section_fetches
+            .get(&RootSectionFetchKey {
+                profile_id: PROFILE_ID,
+                section_id: Some("buckets".to_string()),
+            })
+            .and_then(|pending| pending.load_task_id)
+    })
+}
+
+/// Ticks the deterministic scheduler one runnable at a time until the fixture
+/// recorded `expected` driver listings, which stops after that listing returned
+/// and before the fetch's foreground settle ran.
+fn run_until_listings(log: &Arc<Mutex<SourceLog>>, expected: usize, cx: &mut VisualTestContext) {
+    while log.lock().expect("source log").listings.len() < expected {
+        assert!(
+            cx.executor().tick(),
+            "the listing worker must reach the driver call"
+        );
+    }
+}
+
 #[gpui::test]
 async fn a_finished_page_listing_task_completes(cx: &mut TestAppContext) {
     let log = Arc::default();
@@ -1158,29 +1314,117 @@ async fn a_failed_listing_shows_a_retry_row_that_lists_again(cx: &mut TestAppCon
     assert_eq!(log.lock().expect("source log").listings.len(), 2);
 }
 
-/// A refresh that replaces a fetch still in flight settles that fetch's
-/// task, so no listing task is left running.
+/// A refresh abandons the listing in flight: its task reads `Cancelling` until
+/// its driver call returns and `Cancelled` only then, and the page it loads is
+/// discarded instead of replacing the fetch that replaced it.
 #[gpui::test]
-async fn a_refresh_settles_the_task_of_the_fetch_it_replaces(cx: &mut TestAppContext) {
+async fn a_refresh_settles_the_task_of_the_fetch_it_replaces_once_its_worker_returns(
+    cx: &mut TestAppContext,
+) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let gate = ListingGate::new();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log).gated(gate.clone()), cx);
+
+    let relay = gate.arm();
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.refresh_root_section(PROFILE_ID, "buckets", cx)
+    });
+    let replaced = listing_task(&sidebar, cx);
+    run_until_listings(&log, 2, cx);
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.refresh_root_section(PROFILE_ID, "buckets", cx)
+    });
+
+    let in_flight = in_flight_listing_tasks(&sidebar, cx);
+    assert!(
+        in_flight.iter().any(|task| task.id == replaced.id),
+        "a cancelling fetch stays in flight until its worker returns"
+    );
+    assert_eq!(
+        task_status(&sidebar, replaced.id, cx),
+        dbflux_core::TaskStatus::Cancelling,
+        "the replaced fetch waits for its completion to acknowledge the cancel"
+    );
+    let replacement = in_flight
+        .iter()
+        .find(|task| task.id != replaced.id)
+        .expect("the replacement fetch is in flight");
+    assert_eq!(replacement.status, dbflux_core::TaskStatus::Running);
+    assert_eq!(
+        pending_buckets_fetch(&sidebar, cx),
+        Some(replacement.id),
+        "the replacement owns the entry while the replaced fetch settles"
+    );
+
+    cx.run_until_parked();
+
+    assert_eq!(
+        task_status(&sidebar, replaced.id, cx),
+        dbflux_core::TaskStatus::Cancelled
+    );
+    assert_eq!(
+        task_status(&sidebar, replacement.id, cx),
+        dbflux_core::TaskStatus::Completed
+    );
+    assert_eq!(
+        cached_ids(&sidebar, cx),
+        vec!["alpha"],
+        "the page the replaced fetch loaded is discarded"
+    );
+    assert_eq!(pending_buckets_fetch(&sidebar, cx), None);
+    assert!(
+        relay.join().expect("relay thread"),
+        "the replaced fetch asked the driver for its page before it was abandoned"
+    );
+}
+
+/// Clearing the cache abandons the listing it drops: its task reads
+/// `Cancelling` until its driver call returns, and what it then loads does not
+/// repopulate the cleared cache.
+#[gpui::test]
+async fn a_clear_settles_the_task_of_the_fetch_it_drops_once_its_worker_returns(
+    cx: &mut TestAppContext,
+) {
     let log: Arc<Mutex<SourceLog>> = Arc::default();
     let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
 
+    load_more_buckets(&sidebar, cx);
+    let dropped = listing_task(&sidebar, cx);
+    assert_eq!(
+        dropped.status,
+        dbflux_core::TaskStatus::Running,
+        "the page listing is in flight"
+    );
+
     sidebar.update(cx, |sidebar, cx| {
-        sidebar.refresh_root_section(PROFILE_ID, "buckets", cx);
-        sidebar.refresh_root_section(PROFILE_ID, "buckets", cx);
+        sidebar.clear_root_section_cache(PROFILE_ID, cx)
     });
+
+    assert_eq!(
+        task_status(&sidebar, dropped.id, cx),
+        dbflux_core::TaskStatus::Cancelling,
+        "the dropped listing waits for its worker"
+    );
+    assert_eq!(pending_buckets_fetch(&sidebar, cx), None);
+    assert_eq!(cached_section_ids(&sidebar, cx), None);
+
     cx.run_until_parked();
 
-    let state = app_state(&sidebar, cx);
-    let running: Vec<String> = state.update(cx, |state, _| {
-        state
-            .running_tasks()
-            .into_iter()
-            .map(|task| task.description)
-            .collect()
-    });
-    assert!(running.is_empty(), "tasks left running: {running:?}");
-    assert_eq!(cached_ids(&sidebar, cx), vec!["alpha"]);
+    assert_eq!(
+        task_status(&sidebar, dropped.id, cx),
+        dbflux_core::TaskStatus::Cancelled
+    );
+    assert_eq!(
+        cached_section_ids(&sidebar, cx),
+        None,
+        "the dropped listing does not repopulate a cleared cache"
+    );
+    assert_eq!(
+        log.lock().expect("source log").listings.len(),
+        1,
+        "the worker saw the cancel before it asked the driver for the page"
+    );
 }
 
 /// A read-only connection refuses every action above `Read` before asking
