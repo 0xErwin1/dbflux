@@ -1297,3 +1297,165 @@ fn the_driver_connect_does_not_start_for_an_attempt_cancelled_before_it() {
         "no Connecting state is published"
     );
 }
+
+// --- The direct connect path (no auth provider, value refs or access) ---
+
+#[gpui::test]
+fn a_plain_profile_connects_through_a_parent_task_with_driver_stages(cx: &mut TestAppContext) {
+    let (fixture, cx) = password_fixture(true, cx);
+    let profile_id = fixture.profile_id;
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+
+    let rows = stage_rows(&fixture, cx);
+    assert_eq!(
+        rows.iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["Connecting driver", "Fetching schema"]
+    );
+    assert_eq!(statuses(&rows), vec![TaskStatus::Pending; 2]);
+    assert_eq!(attempt_status(&fixture, cx), TaskStatus::Running);
+
+    cx.run_until_parked();
+
+    assert_eq!(
+        statuses(&stage_rows(&fixture, cx)),
+        vec![TaskStatus::Completed; 2]
+    );
+    assert_eq!(attempt_status(&fixture, cx), TaskStatus::Completed);
+    fixture.state.read_with(cx, |state, _| {
+        assert!(state.connections().contains_key(&profile_id));
+        assert!(!state.is_operation_pending(profile_id, None));
+    });
+    assert_eq!(recorded(&fixture.passwords).len(), 1);
+}
+
+#[gpui::test]
+fn a_plain_connect_for_a_profile_that_has_a_connect_task_is_refused(cx: &mut TestAppContext) {
+    let (fixture, cx) = password_fixture(true, cx);
+    let profile_id = fixture.profile_id;
+
+    // Only the task is registered; the pending-operation set stays empty,
+    // so a refusal can only come from the task manager.
+    fixture.state.update(cx, |state, _| {
+        state
+            .try_start_task(
+                dbflux_core::TaskRequest::new(TaskKind::Connect, "connecting").target(
+                    dbflux_core::TaskTarget {
+                        profile_id,
+                        database: None,
+                    },
+                ),
+            )
+            .expect("first connect task starts");
+    });
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+    cx.run_until_parked();
+
+    fixture.state.read_with(cx, |state, _| {
+        assert_eq!(connect_attempts(state).len(), 1, "no second attempt");
+        assert!(!state.connections().contains_key(&profile_id));
+        assert!(!state.is_operation_pending(profile_id, None));
+    });
+    assert!(recorded(&fixture.passwords).is_empty());
+}
+
+#[gpui::test]
+fn cancelling_during_the_driver_connect_drops_the_connection_and_marks_the_schema_row_skipped(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, cx) = password_fixture(true, cx);
+    let profile_id = fixture.profile_id;
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+
+    // Let the foreground reach the blocking driver connect, which the
+    // test scheduler has queued but not run.
+    for _ in 0..50 {
+        let driver_stage_running = fixture.state.read_with(cx, |state, _| {
+            state.tasks().recent_tasks(usize::MAX).iter().any(|task| {
+                task.description == "Connecting driver" && task.status == TaskStatus::Running
+            })
+        });
+        if driver_stage_running {
+            break;
+        }
+        cx.executor().tick();
+    }
+    assert!(
+        recorded(&fixture.passwords).is_empty(),
+        "the driver connect is still in flight"
+    );
+
+    fixture.state.update(cx, |state, _| {
+        assert_eq!(
+            state.cancel_running_connect_tasks_for_profile(profile_id),
+            1
+        );
+    });
+    assert_eq!(
+        statuses(&stage_rows(&fixture, cx)),
+        [TaskStatus::Cancelling, TaskStatus::Skipped],
+        "the Fetching schema row is marked skipped"
+    );
+    assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelling);
+
+    cx.run_until_parked();
+
+    assert_eq!(
+        statuses(&stage_rows(&fixture, cx)),
+        [TaskStatus::Cancelled, TaskStatus::Skipped]
+    );
+    assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelled);
+    fixture.state.read_with(cx, |state, _| {
+        assert!(
+            !state.connections().contains_key(&profile_id),
+            "a cancelled connect registers nothing"
+        );
+        assert!(!state.is_operation_pending(profile_id, None));
+    });
+}
+
+/// A direct connect whose preparation fails (here, its driver is gone)
+/// reports through the user-error seam, as the pipeline path does, instead of
+/// queueing a plain toast.
+#[gpui::test]
+fn a_direct_connect_preparation_failure_is_reported_through_the_error_seam(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, cx) = password_fixture(true, cx);
+    let profile_id = fixture.profile_id;
+    fixture.state.update(cx, |state, _| {
+        state.inner.facade.connections.drivers.remove("postgres");
+    });
+    let errors_before = fixture
+        .state
+        .read_with(cx, |state, _| state.unread_error_count);
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        fixture
+            .state
+            .read_with(cx, |state, _| state.unread_error_count),
+        errors_before + 1,
+        "the preparation failure is reported once"
+    );
+    assert!(
+        fixture
+            .sidebar
+            .read_with(cx, |sidebar, _| sidebar.pending_toast.is_none()),
+        "no plain toast is queued besides the report"
+    );
+}

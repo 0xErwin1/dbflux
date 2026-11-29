@@ -893,7 +893,7 @@ fn dismissing_a_finished_connect_keeps_a_detached_hook_that_still_runs(cx: &mut 
 }
 
 #[gpui::test]
-fn cancelling_a_direct_connect_from_the_panel_frees_its_profile(cx: &mut TestAppContext) {
+fn cancelling_a_direct_connect_from_the_panel_waits_for_its_worker(cx: &mut TestAppContext) {
     let app_state = test_app_state(cx);
     let (_, window) = cx.add_window_view({
         let app_state = app_state.clone();
@@ -902,7 +902,9 @@ fn cancelling_a_direct_connect_from_the_panel_frees_its_profile(cx: &mut TestApp
     let profile_id = add_profile(&app_state, "local", window);
     let connect = start_request(
         &app_state,
-        TaskRequest::new(TaskKind::Connect, "Connecting to local").target(target_of(profile_id)),
+        TaskRequest::new(TaskKind::Connect, "Connecting to local")
+            .target(target_of(profile_id))
+            .policy(dbflux_core::CancelPolicy::WorkerAcknowledged),
         window,
     );
     app_state.update(window, |state, _| {
@@ -914,12 +916,21 @@ fn cancelling_a_direct_connect_from_the_panel_frees_its_profile(cx: &mut TestApp
 
     assert_eq!(
         status_of(&app_state, connect, window),
-        TaskStatus::Cancelled
+        TaskStatus::Cancelling
     );
     assert!(
-        !app_state.read_with(window, |state, _| state
+        app_state.read_with(window, |state, _| state
             .is_operation_pending(profile_id, None)),
-        "a direct connect has no worker confirmation to wait for, so the profile is free at once"
+        "the profile stays busy until the worker stops"
+    );
+
+    app_state.update(window, |state, _| {
+        assert!(state.acknowledge_task_cancelled(connect));
+    });
+
+    assert_eq!(
+        status_of(&app_state, connect, window),
+        TaskStatus::Cancelled
     );
 }
 

@@ -14,8 +14,8 @@ use dbflux_ui_base::toast::PendingToast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error, report_error_async};
 use std::sync::Arc;
 
-/// Why a pipeline connect stopped before it started.
-enum PrepareStop {
+/// Why a connect stopped before it started.
+pub(super) enum PrepareStop {
     /// A benign concurrency skip, logged only.
     Skipped(String),
     /// A preparation failure the caller still has to show.
@@ -234,7 +234,11 @@ fn prepare_connect_attempt(
     password: Option<dbflux_core::secrecy::SecretString>,
     cx: &mut Context<dbflux_ui_base::AppStateEntity>,
 ) -> Result<PreparedConnect, PrepareStop> {
-    let handle = admit_connect(state, profile_id)?;
+    let handle = admit_connect(
+        state,
+        profile_id,
+        crate::labels::pipeline_connecting_task_label,
+    )?;
     let task_id = handle.id();
 
     // A failed preparation leaves no trace in the panel.
@@ -271,7 +275,18 @@ fn prepare_connect_attempt(
     };
 
     let hooks = state.resolve_profile_hooks(&input.profile);
-    let attempt = register_connect_stages(state, &input, &hooks, &handle);
+    let auth_provider = input
+        .auth_profile
+        .as_ref()
+        .and(input.auth_provider.as_deref())
+        .map(|provider| provider.display_name().to_string());
+    let attempt = register_connect_stages(
+        state,
+        &input.profile,
+        auth_provider.as_deref(),
+        &hooks,
+        &handle,
+    );
     let hook_context = HookContext::from_profile(&input.profile);
     cx.emit(dbflux_ui_base::AppStateChanged);
 
@@ -287,12 +302,13 @@ fn prepare_connect_attempt(
     })
 }
 
-/// Checks the profile can connect now and starts its Connect task. The
-/// sidebar spinner still reads the pending-operation set, so that is claimed
-/// too.
-fn admit_connect(
+/// Checks the profile can connect now and starts its Connect task, named by
+/// `task_label` from the profile's name. The sidebar spinner still reads the
+/// pending-operation set, so that is claimed too.
+pub(super) fn admit_connect(
     state: &mut dbflux_ui_base::AppStateEntity,
     profile_id: Uuid,
+    task_label: fn(&str) -> String,
 ) -> Result<dbflux_core::TaskHandle, PrepareStop> {
     let target = TaskTarget {
         profile_id,
@@ -322,12 +338,9 @@ fn admit_connect(
 
     let handle = state
         .try_start_task(
-            TaskRequest::new(
-                TaskKind::Connect,
-                crate::labels::pipeline_connecting_task_label(&profile_name),
-            )
-            .target(target)
-            .policy(CancelPolicy::WorkerAcknowledged),
+            TaskRequest::new(TaskKind::Connect, task_label(&profile_name))
+                .target(target)
+                .policy(CancelPolicy::WorkerAcknowledged),
         )
         .map_err(|_| {
             PrepareStop::Skipped(crate::labels::connection_already_pending_toast_label())
@@ -359,25 +372,21 @@ fn resolve_connect_password(
 
 /// Registers the stages that apply to the profile as children of the
 /// attempt's task.
-fn register_connect_stages(
+pub(super) fn register_connect_stages(
     state: &mut dbflux_ui_base::AppStateEntity,
-    input: &dbflux_core::PipelineInput,
+    profile: &dbflux_core::ConnectionProfile,
+    auth_provider: Option<&str>,
     hooks: &dbflux_core::ConnectionHooks,
     attempt_task: &dbflux_core::TaskHandle,
 ) -> ConnectAttempt {
-    let auth_provider = input
-        .auth_profile
-        .as_ref()
-        .and(input.auth_provider.as_deref())
-        .map(|provider| provider.display_name().to_string());
     let plan = plan_stages(&StagePlanInput {
-        profile: &input.profile,
-        auth_provider: auth_provider.as_deref(),
+        profile,
+        auth_provider,
         has_pre_connect_hooks: hooks.pre_connect.iter().any(|hook| hook.enabled),
         has_post_connect_hooks: hooks.post_connect.iter().any(|hook| hook.enabled),
     });
 
-    ConnectAttempt::register(state, attempt_task.id(), input.profile.id, plan)
+    ConnectAttempt::register(state, attempt_task.id(), profile.id, plan)
 }
 
 /// Follows the pipeline's progress: every state is a detail line of the
@@ -417,7 +426,7 @@ async fn follow_pipeline_stages(
     }
 }
 
-fn start_stage(
+pub(super) fn start_stage(
     app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
     attempt: &ConnectAttempt,
     stage: ConnectStage,
@@ -446,7 +455,7 @@ fn finish_stage(
 }
 
 /// Why a connect attempt failed, as the task and the user see it.
-struct ConnectFailure {
+pub(super) struct ConnectFailure {
     kind: ErrorKind,
     /// The failure the Connect task records.
     error: String,
@@ -461,7 +470,7 @@ struct ConnectFailure {
 }
 
 impl ConnectFailure {
-    fn new(kind: ErrorKind, error: impl Into<String>) -> Self {
+    pub(super) fn new(kind: ErrorKind, error: impl Into<String>) -> Self {
         Self {
             kind,
             error: error.into(),
@@ -471,24 +480,24 @@ impl ConnectFailure {
         }
     }
 
-    fn message(mut self, message: impl Into<String>) -> Self {
+    pub(super) fn message(mut self, message: impl Into<String>) -> Self {
         self.message = Some(message.into());
         self
     }
 
-    fn at(mut self, stage: ConnectStage) -> Self {
+    pub(super) fn at(mut self, stage: ConnectStage) -> Self {
         self.stage = Some(stage);
         self
     }
 
-    fn forgetting_password(mut self) -> Self {
+    pub(super) fn forgetting_password(mut self) -> Self {
         self.forget_password = true;
         self
     }
 }
 
 /// The kind of error a pipeline stage failure is reported as.
-fn error_kind_of_stage(stage: &str) -> ErrorKind {
+pub(super) fn error_kind_of_stage(stage: &str) -> ErrorKind {
     match stage {
         "authentication" => ErrorKind::Auth,
         "access" => ErrorKind::Network,
@@ -499,7 +508,7 @@ fn error_kind_of_stage(stage: &str) -> ErrorKind {
 
 /// Tells the watchers of the pipeline where it stands. Nobody watching is
 /// not an error: the attempt settles whether or not anyone follows it.
-fn publish_state(state_tx: &dbflux_core::StateSender, state: PipelineState) {
+pub(super) fn publish_state(state_tx: &dbflux_core::StateSender, state: PipelineState) {
     if state_tx.send(state).is_err() {
         log::debug!("Pipeline: no observer left for the connect state");
     }
@@ -507,7 +516,7 @@ fn publish_state(state_tx: &dbflux_core::StateSender, state: PipelineState) {
 
 /// Records the failure, settles the attempt and its stages, and tells the
 /// user once, through the central error report.
-fn fail_connect(
+pub(super) fn fail_connect(
     app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
     sidebar: &gpui::Entity<Sidebar>,
     attempt: &ConnectAttempt,
@@ -546,7 +555,7 @@ fn fail_connect(
 
 /// Settles an attempt the user cancelled: its worker has stopped, so the
 /// stage and the attempt read `Cancelled` and the profile is free again.
-fn cancel_connect(
+pub(super) fn cancel_connect(
     app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
     sidebar: &gpui::Entity<Sidebar>,
     attempt: &ConnectAttempt,
@@ -571,11 +580,11 @@ fn cancel_connect(
     });
 }
 
-fn record_connect_failure_audit(
+pub(super) fn record_connect_failure_audit(
     app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
     profile_id: Uuid,
     profile_name: &str,
-    driver_name: String,
+    driver_id: Option<String>,
     error: &str,
     cx: &mut gpui::AsyncApp,
 ) {
@@ -592,7 +601,7 @@ fn record_connect_failure_audit(
         event.actor_type = dbflux_core::observability::EventActorType::User;
         event.source_id = dbflux_core::observability::EventSourceId::Local;
         event.connection_id = Some(profile_id.to_string());
-        event.driver_id = Some(driver_name);
+        event.driver_id = driver_id;
         event.summary = format!("Connection to '{}' failed: {}", profile_name, error);
         event.error_message = Some(error.to_string());
         if let Err(e) = audit_service.record(event) {
@@ -633,19 +642,19 @@ fn record_connect_cancelled_audit(
 /// the attempt settles it itself, through `fail_connect`, `cancel_connect` or
 /// the completion in `install_connection`, and returns `None`, so every path
 /// releases the attempt in one place.
-struct ConnectRun {
-    app_state: gpui::Entity<dbflux_ui_base::AppStateEntity>,
-    sidebar: gpui::Entity<Sidebar>,
-    attempt: ConnectAttempt,
-    state_tx: dbflux_core::StateSender,
-    cancel_token: dbflux_core::CancelToken,
-    profile_id: Uuid,
-    profile_name: String,
-    hook_context: HookContext,
+pub(super) struct ConnectRun {
+    pub(super) app_state: gpui::Entity<dbflux_ui_base::AppStateEntity>,
+    pub(super) sidebar: gpui::Entity<Sidebar>,
+    pub(super) attempt: ConnectAttempt,
+    pub(super) state_tx: dbflux_core::StateSender,
+    pub(super) cancel_token: dbflux_core::CancelToken,
+    pub(super) profile_id: Uuid,
+    pub(super) profile_name: String,
+    pub(super) hook_context: HookContext,
 }
 
 /// What differs between the pre- and post-connect hook phases.
-struct HookStage {
+pub(super) struct HookStage {
     phase: HookPhase,
     stage: ConnectStage,
     /// The stage identifier the pipeline state reports a failure under.
@@ -657,12 +666,40 @@ struct HookStage {
     cancelled_toast_label: String,
 }
 
+impl HookStage {
+    pub(super) fn pre_connect() -> Self {
+        Self {
+            phase: HookPhase::PreConnect,
+            stage: ConnectStage::PreConnectHooks,
+            failure_stage: "pre_connect_hook",
+            finish_on_success: true,
+            cancelled_task_label: crate::labels::connection_hook_cancelled_task_label(),
+            cancelled_toast_label: crate::labels::connection_cancelled_by_hook_toast_label(),
+        }
+    }
+
+    pub(super) fn post_connect() -> Self {
+        Self {
+            phase: HookPhase::PostConnect,
+            stage: ConnectStage::PostConnectHooks,
+            failure_stage: "post_connect_hook",
+            finish_on_success: false,
+            cancelled_task_label: crate::labels::post_connect_hook_cancelled_task_label(),
+            cancelled_toast_label:
+                crate::labels::connection_cancelled_by_post_connect_hook_toast_label(),
+        }
+    }
+}
+
 /// A connection ready to register, with what keeps it alive.
-struct RegisteredConnection {
-    profile: dbflux_core::ConnectionProfile,
-    connection: Arc<dyn Connection>,
-    schema: Option<SchemaSnapshot>,
-    tunnel_handle: Option<Box<dyn std::any::Any + Send + Sync>>,
+pub(super) struct RegisteredConnection {
+    pub(super) profile: dbflux_core::ConnectionProfile,
+    pub(super) connection: Arc<dyn Connection>,
+    pub(super) schema: Option<SchemaSnapshot>,
+    pub(super) tunnel_handle: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// The write-privilege probe, when the connect already ran it; otherwise
+    /// registering probes the connection.
+    pub(super) probe: Option<dbflux_core::WritePrivilege>,
 }
 
 /// A driver connection opened by the worker, with what it holds.
@@ -763,15 +800,10 @@ impl ConnectRun {
         let driver_name = driver.display_name().to_string();
         let mut hook_warnings = Vec::new();
 
-        let pre_connect = HookStage {
-            phase: HookPhase::PreConnect,
-            stage: ConnectStage::PreConnectHooks,
-            failure_stage: "pre_connect_hook",
-            finish_on_success: true,
-            cancelled_task_label: crate::labels::connection_hook_cancelled_task_label(),
-            cancelled_toast_label: crate::labels::connection_cancelled_by_hook_toast_label(),
-        };
-        let Some(warnings) = self.run_hooks(pre_connect, pre_connect_hooks, cx).await else {
+        let Some(warnings) = self
+            .run_hooks(HookStage::pre_connect(), pre_connect_hooks, cx)
+            .await
+        else {
             return;
         };
         hook_warnings.extend(warnings);
@@ -787,16 +819,10 @@ impl ConnectRun {
             return;
         };
 
-        let post_connect = HookStage {
-            phase: HookPhase::PostConnect,
-            stage: ConnectStage::PostConnectHooks,
-            failure_stage: "post_connect_hook",
-            finish_on_success: false,
-            cancelled_task_label: crate::labels::post_connect_hook_cancelled_task_label(),
-            cancelled_toast_label:
-                crate::labels::connection_cancelled_by_post_connect_hook_toast_label(),
-        };
-        let Some(warnings) = self.run_hooks(post_connect, post_connect_hooks, cx).await else {
+        let Some(warnings) = self
+            .run_hooks(HookStage::post_connect(), post_connect_hooks, cx)
+            .await
+        else {
             return;
         };
         hook_warnings.extend(warnings);
@@ -821,7 +847,7 @@ impl ConnectRun {
 
     /// Runs one hook phase. `None` when the phase stopped the attempt, which
     /// is settled by then; otherwise the warnings the hooks raised.
-    async fn run_hooks(
+    pub(super) async fn run_hooks(
         &self,
         spec: HookStage,
         hooks: Vec<dbflux_core::ConnectionHook>,
@@ -947,7 +973,7 @@ impl ConnectRun {
             &self.app_state,
             self.profile_id,
             &self.profile_name,
-            driver_name.to_string(),
+            Some(driver_name.to_string()),
             &error_msg,
             cx,
         );
@@ -1023,7 +1049,7 @@ impl ConnectRun {
                     &self.app_state,
                     self.profile_id,
                     &self.profile_name,
-                    driver_name,
+                    Some(driver_name),
                     &error,
                     cx,
                 );
@@ -1080,7 +1106,7 @@ impl ConnectRun {
 
     /// Registers the connection with the app state, settles the attempt and
     /// tells the user. Returns the token of the schema capture it began.
-    fn register_connection(
+    pub(super) fn register_connection(
         &self,
         registered: RegisteredConnection,
         hook_warnings: &[String],
@@ -1095,6 +1121,7 @@ impl ConnectRun {
             connection,
             schema,
             tunnel_handle,
+            probe,
         } = registered;
         let profile_id = self.profile_id;
         let connected_name = profile.name.clone();
@@ -1105,7 +1132,7 @@ impl ConnectRun {
                 log::warn!("{}", warning);
             }
 
-            let probe = connection.probe_write_privilege();
+            let probe = probe.unwrap_or_else(|| connection.probe_write_privilege());
 
             self.app_state.update(cx, |state, cx| {
                 self.attempt.finish(state, ConnectOutcome::Completed);
@@ -1212,6 +1239,7 @@ impl ConnectRun {
                 connection,
                 schema,
                 tunnel_handle,
+                probe: None,
             },
             &hook_warnings,
             session_password,
@@ -1242,7 +1270,7 @@ impl ConnectRun {
     }
 }
 
-fn record_connect_success_audit(
+pub(super) fn record_connect_success_audit(
     app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
     profile_id: Uuid,
     profile_name: &str,
@@ -1347,7 +1375,7 @@ impl Sidebar {
     }
 
     /// Tells the user why a connect did not start, when it is theirs to know.
-    fn settle_prepare_stop(&mut self, stop: PrepareStop, cx: &mut Context<Self>) {
+    pub(super) fn settle_prepare_stop(&mut self, stop: PrepareStop, cx: &mut Context<Self>) {
         match stop {
             // A real preparation failure is actionable (e.g. a missing auth
             // profile) and must reach the user, not just logs.
@@ -1383,7 +1411,7 @@ impl Sidebar {
 /// Settles a connect whose task was cancelled after the connection opened:
 /// the attempt reads `Cancelled` and the profile is released, so the sidebar
 /// never reports a connection the user cancelled as connected.
-fn abandon_cancelled_connect(
+pub(super) fn abandon_cancelled_connect(
     app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
     sidebar: &gpui::Entity<Sidebar>,
     attempt: &ConnectAttempt,

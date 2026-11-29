@@ -299,25 +299,10 @@ impl TasksPanel {
 
     /// Every cancel goes through the task hierarchy: a connect attempt
     /// cancels its stages and detached hooks with it, and frees its profile
-    /// once its worker stops. A connect attempt is cancelled by profile, which
-    /// also frees the profile of a direct connect, whose task has no worker
-    /// confirmation to wait for.
+    /// once its worker stops.
     fn cancel_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            let attempt_profile = state
-                .tasks()
-                .get(task_id)
-                .filter(|task| task.kind == TaskKind::Connect && task.parent_id.is_none())
-                .and_then(|task| task.profile_id);
-
-            match attempt_profile {
-                Some(profile_id) => {
-                    state.cancel_running_connect_tasks_for_profile(profile_id);
-                }
-                None => {
-                    state.request_cancel_task(task_id);
-                }
-            }
+            state.request_cancel_task(task_id);
             cx.emit(AppStateChanged);
         });
     }
