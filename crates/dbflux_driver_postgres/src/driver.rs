@@ -1661,7 +1661,8 @@ impl CancelState {
     }
 
     /// Records a `ROLLBACK` owed by a statement loop that stopped itself
-    /// inside the user's transaction, whatever becomes of the cancel send.
+    /// inside the user's transaction and could not roll it back, whatever
+    /// becomes of the cancel send.
     fn owe_rollback(&self) {
         self.record().rollback_owed = true;
     }
@@ -6255,10 +6256,20 @@ fn execute_bounded_batch(
         if cancelled.targets(query_id) {
             match block {
                 BatchBlock::Implicit => rollback_implicit_block(client),
-                // The cancel that stopped the batch may still be in flight
-                // and fail to send, which would record nothing; the stop
-                // itself leaves the user's block with partial work in it.
-                BatchBlock::Explicit => cancelled.owe_rollback(),
+                // The stop leaves the user's block healthy with the batch's
+                // partial work in it, and the cancel that caused it may never
+                // reach the server. Rolling back here, while the client is
+                // still held, keeps a queued request from settling it and a
+                // later COMMIT from keeping that work.
+                BatchBlock::Explicit => {
+                    if let Err(error) = client.batch_execute("ROLLBACK") {
+                        log::warn!(
+                            "[QUERY] ROLLBACK of a cancelled bounded batch failed: {}",
+                            error
+                        );
+                        cancelled.owe_rollback();
+                    }
+                }
                 BatchBlock::None => {}
             }
             log::info!("[QUERY] Batch query {} was cancelled", query_id);
@@ -7186,6 +7197,55 @@ mod tests {
             state.owes_rollback(),
             "a batch stopped inside the user's transaction must still be rolled back"
         );
+    }
+
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn local_cancel_stop_rolls_back_the_users_block_before_releasing_the_client() {
+        dbflux_test_support::containers::with_postgres_url(|url| {
+            let mut client = postgres::Client::connect(&url, postgres::NoTls)
+                .map_err(|e| DbError::ConnectionFailed(e.to_string().into()))?;
+            let setup = |client: &mut postgres::Client, sql: &str| {
+                client
+                    .batch_execute(sql)
+                    .map_err(|e| DbError::QueryFailed(e.to_string().into()))
+            };
+            setup(&mut client, "CREATE TABLE stopped_batch (id int)")?;
+            setup(&mut client, "BEGIN; INSERT INTO stopped_batch VALUES (1)")?;
+
+            let state = super::CancelState::default();
+            let query_id = Uuid::new_v4();
+            let _in_flight = state.begin_send(query_id);
+            let sql = "INSERT INTO stopped_batch VALUES (2); SELECT 1";
+            let statements = vec![
+                "INSERT INTO stopped_batch VALUES (2)".to_string(),
+                "SELECT 1".to_string(),
+            ];
+
+            let outcome = super::execute_bounded_batch(
+                &mut client,
+                sql,
+                &statements,
+                super::BatchBlock::Explicit,
+                query_id,
+                std::time::Instant::now(),
+                10,
+                &state,
+            );
+            assert!(matches!(outcome, Err(DbError::Cancelled)), "{outcome:?}");
+
+            setup(&mut client, "COMMIT")?;
+            let count: i64 = client
+                .query_one("SELECT count(*) FROM stopped_batch", &[])
+                .map_err(|e| DbError::QueryFailed(e.to_string().into()))?
+                .get(0);
+            assert_eq!(
+                count, 0,
+                "the stopped block was committed instead of rolled back"
+            );
+            Ok::<_, DbError>(())
+        })
+        .expect("live test");
     }
 
     #[test]
