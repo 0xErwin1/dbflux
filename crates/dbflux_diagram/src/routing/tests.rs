@@ -216,3 +216,45 @@ fn three_parallel_self_edges_get_three_lanes() {
 
     assert_eq!(lanes, vec![-24.0, -38.0, -52.0]);
 }
+
+#[test]
+fn a_detour_around_touching_nodes_rises_above_other_nodes() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(100.0, 20.0, 100.0, 80.0);
+    let obstacle = bounds(40.0, -35.0, 120.0, 20.0);
+
+    let route = route_edge(source, target, 40.0, 40.0, 0, 1, &[obstacle]);
+
+    assert!(
+        !crosses(&route, obstacle) && !crosses(&route, source) && !crosses(&route, target),
+        "the detour must stay clear of every node, {route:?}"
+    );
+    assert_ends_have_a_direction(&route, "touching detour");
+}
+
+#[test]
+fn a_detour_without_obstacles_keeps_its_height() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(100.0, 20.0, 100.0, 80.0);
+
+    let route = route_edge(source, target, 40.0, 40.0, 0, 1, &[]);
+
+    assert_eq!(route.points.get(2).map(|point| point.y), Some(-24.0));
+}
+
+#[test]
+fn a_lane_search_retries_with_shorter_end_legs_before_crossing_a_node() {
+    // With the normal 8 px end legs every lane falls inside the obstacle's width;
+    // a lane just past the exit anchor clears it.
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(300.0, 100.0, 100.0, 80.0);
+    let obstacle = bounds(112.0, 50.0, 176.0, 30.0);
+
+    let route = route_edge(source, target, 20.0, 20.0, 0, 1, &[obstacle]);
+
+    assert!(
+        !crosses(&route, obstacle),
+        "the route must clear the obstacle, {route:?}"
+    );
+    assert_ends_have_a_direction(&route, "shorter end legs");
+}

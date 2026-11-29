@@ -198,7 +198,15 @@ fn between_columns_route(
     };
     let gutter = (target_side - source_side) * toward_target;
     if gutter <= 0.0 {
-        return around_pair_route(source, target, source_y, target_y, lane, target_is_right);
+        return around_pair_route(
+            source,
+            target,
+            source_y,
+            target_y,
+            lane,
+            target_is_right,
+            obstacles,
+        );
     }
 
     // Nodes dragged close together can leave less room than the anchor gap. The
@@ -230,7 +238,17 @@ fn between_columns_route(
             source,
             target,
         };
-        free_lane(preferred, &search, obstacles)
+        // When the reserved end legs leave no clear lane, retry with end legs that
+        // are only just positive before settling for a lane that crosses a node.
+        let retry_leg = MIN_RETRY_END_LEG.min((corridor_high - corridor_low) / 4.0);
+        let wide = LaneSearch {
+            corridor_low: corridor_low + retry_leg,
+            corridor_high: corridor_high - retry_leg,
+            ..search
+        };
+        clear_lane(preferred, &search, obstacles)
+            .or_else(|| clear_lane(preferred, &wide, obstacles))
+            .unwrap_or_else(|| fallback_lane(preferred, &search, obstacles))
     } else {
         midpoint
     };
@@ -308,15 +326,13 @@ impl LaneSearch {
     }
 }
 
-/// Returns the first lane position whose three segments all avoid other nodes.
+/// Lane positions to try, nearest to the preferred one first.
 ///
 /// The preferred lane is the middle of the corridor, which is where a layout keeps
-/// its gaps, so this only earns its keep when a dragged node or a radial layout
-/// left something standing there. Candidates step outwards from the preferred
-/// position and stay inside the corridor. When none clears every segment, the
-/// first one that clears the vertical leg wins, and when even that fails the
-/// preferred position is used, which is no worse than before this check existed.
-fn free_lane(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> f32 {
+/// its gaps, so the search only earns its keep when a dragged node or a radial
+/// layout left something standing there. Candidates step outwards from the
+/// preferred position, stay inside the corridor and end with its two edges.
+fn lane_candidates(preferred: f32, search: &LaneSearch) -> Vec<f32> {
     let mut candidates = vec![preferred];
     let mut step = LANE_RETRY_STEP;
     while step <= search.corridor_high - search.corridor_low {
@@ -327,28 +343,39 @@ fn free_lane(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> f
         }
         step += LANE_RETRY_STEP;
     }
-
+    candidates.extend([search.corridor_low, search.corridor_high]);
     candidates
-        .iter()
-        .copied()
-        .find(|&x| {
-            !search.vertical_blocked(x, obstacles) && !search.horizontal_blocked(x, obstacles)
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|&x| !search.vertical_blocked(x, obstacles))
-        })
+}
+
+/// The first lane position whose three segments all avoid other nodes.
+fn clear_lane(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> Option<f32> {
+    lane_candidates(preferred, search).into_iter().find(|&x| {
+        !search.vertical_blocked(x, obstacles) && !search.horizontal_blocked(x, obstacles)
+    })
+}
+
+/// The lane used when no position clears every segment: the first one whose
+/// vertical leg is clear, or the preferred position, which is no worse than
+/// before the search existed.
+fn fallback_lane(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> f32 {
+    lane_candidates(preferred, search)
+        .into_iter()
+        .find(|&x| !search.vertical_blocked(x, obstacles))
         .unwrap_or(preferred)
 }
 
 /// How far the lane search steps away from the preferred position.
 const LANE_RETRY_STEP: f32 = 18.0;
+/// End leg the lane search falls back to when the normal one leaves no clear lane.
+const MIN_RETRY_END_LEG: f32 = 1.0;
 
 /// Route between two nodes whose facing sides touch, so no lane fits between
 /// them: leave the source on its far side, pass above both nodes and enter the
 /// target on its far side.
+///
+/// The upper segment rises above any other node it would run through. When the
+/// route still crosses a node after that (a node beside one of the vertical
+/// legs), the route at the normal height is used.
 fn around_pair_route(
     source: NodeBounds,
     target: NodeBounds,
@@ -356,9 +383,9 @@ fn around_pair_route(
     target_y: f32,
     lane: Lane,
     target_is_right: bool,
+    obstacles: &[NodeBounds],
 ) -> OrthogonalRoute {
     let clearance = lane.clearance();
-    let top = source.y.min(target.y) - clearance;
     let (exit_x, source_outside_x, target_outside_x, entry_x) = if target_is_right {
         (
             source.left() - EDGE_ANCHOR_GAP,
@@ -374,33 +401,88 @@ fn around_pair_route(
             target.left() - EDGE_ANCHOR_GAP,
         )
     };
+    let route_at = |top: f32| {
+        OrthogonalRoute::two_ended(vec![
+            RoutePoint {
+                x: exit_x,
+                y: source_y,
+            },
+            RoutePoint {
+                x: source_outside_x,
+                y: source_y,
+            },
+            RoutePoint {
+                x: source_outside_x,
+                y: top,
+            },
+            RoutePoint {
+                x: target_outside_x,
+                y: top,
+            },
+            RoutePoint {
+                x: target_outside_x,
+                y: target_y,
+            },
+            RoutePoint {
+                x: entry_x,
+                y: target_y,
+            },
+        ])
+    };
 
-    OrthogonalRoute::two_ended(vec![
-        RoutePoint {
-            x: exit_x,
-            y: source_y,
-        },
-        RoutePoint {
-            x: source_outside_x,
-            y: source_y,
-        },
-        RoutePoint {
-            x: source_outside_x,
-            y: top,
-        },
-        RoutePoint {
-            x: target_outside_x,
-            y: top,
-        },
-        RoutePoint {
-            x: target_outside_x,
-            y: target_y,
-        },
-        RoutePoint {
-            x: entry_x,
-            y: target_y,
-        },
-    ])
+    let others: Vec<NodeBounds> = obstacles
+        .iter()
+        .copied()
+        .filter(|node| *node != source && *node != target)
+        .collect();
+    let normal_top = source.y.min(target.y) - clearance;
+    let mut top = normal_top;
+    // Each raise lifts the segment above one more node and never lowers it, so
+    // every node causes at most one raise.
+    for _ in 0..=others.len() {
+        let route = route_at(top);
+        if !others.iter().any(|node| route_crosses_node(&route, *node)) {
+            return route;
+        }
+        let upper = (
+            RoutePoint {
+                x: source_outside_x,
+                y: top,
+            },
+            RoutePoint {
+                x: target_outside_x,
+                y: top,
+            },
+        );
+        let Some(highest) = others
+            .iter()
+            .filter(|node| segment_crosses_node(upper.0, upper.1, **node))
+            .map(|node| node.y)
+            .reduce(f32::min)
+        else {
+            break;
+        };
+        top = highest - clearance;
+    }
+
+    route_at(normal_top)
+}
+
+/// Whether any segment of `route` passes through the inside of `node`.
+fn route_crosses_node(route: &OrthogonalRoute, node: NodeBounds) -> bool {
+    route.points.windows(2).any(|pair| match pair {
+        [from, to] => segment_crosses_node(*from, *to, node),
+        _ => false,
+    })
+}
+
+/// Whether the axis-aligned segment from `from` to `to` passes through the
+/// inside of `node`; running along its border does not count.
+fn segment_crosses_node(from: RoutePoint, to: RoutePoint, node: NodeBounds) -> bool {
+    from.x.max(to.x) > node.left()
+        && from.x.min(to.x) < node.right()
+        && from.y.max(to.y) > node.y
+        && from.y.min(to.y) < node.y + node.height
 }
 
 /// Route between two nodes that overlap horizontally: leave and enter on the same
