@@ -558,6 +558,16 @@ fn handle_connection<S: io::Read + io::Write>(
             },
             counter_reply_timeout,
         ),
+        // A build without telemetry declares these messages only to keep the
+        // wire positions fixed; it answers that telemetry is unavailable.
+        #[cfg(not(feature = "telemetry"))]
+        IpcMessage::BeginMcpToolUsage { .. } => {
+            IpcResponse::McpToolUsageCapability { capability: None }
+        }
+        #[cfg(not(feature = "telemetry"))]
+        IpcMessage::FinishMcpToolUsage { .. } => {
+            IpcResponse::McpToolUsageFinished { accepted: false }
+        }
         IpcMessage::Ping => IpcResponse::Pong {
             version: env!("CARGO_PKG_VERSION").to_string(),
         },

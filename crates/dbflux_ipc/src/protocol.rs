@@ -11,14 +11,14 @@ pub enum IpcMessage {
     },
     Focus,
     // App-control variant positions are the wire identity: postcard writes the
-    // index, so a new message is appended and no variant is ever reordered or
-    // removed. The optional `telemetry` block keeps its own positions; both
-    // peers of one app-control conversation are built from the same binary.
-    #[cfg(feature = "telemetry")]
+    // index, so a new message is appended and no variant is ever reordered,
+    // removed or compiled out. The GUI and `dbflux mcp` may come from builds with
+    // different features and share one socket, so every build declares every
+    // variant; a build without `telemetry` answers the telemetry messages with
+    // their unavailable replies.
     BeginMcpToolUsage {
         session_nonce: uuid::Uuid,
     },
-    #[cfg(feature = "telemetry")]
     FinishMcpToolUsage {
         session_nonce: uuid::Uuid,
         capability: uuid::Uuid,
@@ -114,11 +114,9 @@ pub enum IpcResponse {
     Error {
         message: String,
     },
-    #[cfg(feature = "telemetry")]
     McpToolUsageCapability {
         capability: Option<uuid::Uuid>,
     },
-    #[cfg(feature = "telemetry")]
     McpToolUsageFinished {
         accepted: bool,
     },
@@ -219,7 +217,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "telemetry")]
     #[test]
     fn telemetry_variants_append_and_roundtrip() {
         let session_nonce = uuid::Uuid::new_v4();
@@ -268,9 +265,10 @@ mod tests {
     }
 
     #[test]
-    fn mcp_execution_messages_append_after_the_optional_block_and_roundtrip() {
-        // Positions 3 and 4 belong to the telemetry block, which this test
-        // build compiles in, so the execution messages start at 5.
+    fn mcp_execution_messages_append_after_the_telemetry_messages_and_roundtrip() {
+        // Positions 3 and 4 belong to the telemetry messages, which every build
+        // declares, so the execution messages start at 5 with or without the
+        // `telemetry` feature.
         let poll = IpcMessage::PollMcpExecution {
             execution_id: uuid::Uuid::now_v7(),
             state: McpExecutionState::PastPointOfNoReturn,

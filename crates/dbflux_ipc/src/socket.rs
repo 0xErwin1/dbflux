@@ -18,17 +18,17 @@ fn app_control_logical_name() -> String {
 }
 
 /// Native Tokio pipe opening avoids interprocess's blocking connection waiter.
-#[cfg(all(windows, feature = "telemetry"))]
+#[cfg(all(windows, feature = "app-control-client"))]
 pub fn app_control_named_pipe_path() -> String {
     named_pipe_path(&app_control_logical_name())
 }
 
-#[cfg(all(feature = "telemetry", any(windows, test)))]
+#[cfg(all(feature = "app-control-client", any(windows, test)))]
 fn named_pipe_path(logical_name: &str) -> String {
     format!(r"\\.\pipe\{logical_name}")
 }
 
-#[cfg(all(feature = "telemetry", test))]
+#[cfg(all(feature = "app-control-client", test))]
 mod tests {
     #[test]
     fn native_pipe_mapping_preserves_logical_name() {
