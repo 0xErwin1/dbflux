@@ -135,7 +135,15 @@ impl Sidebar {
                 return;
             }
             Err(DirectStop::Failed(toast)) => {
-                self.pending_toast = Some(toast);
+                // Same seam as the pipeline's preparation failures: one
+                // report with its audit row and status-bar badge.
+                dbflux_ui_base::user_error::report_error(
+                    dbflux_ui_base::user_error::UserFacingError::new(
+                        dbflux_ui_base::user_error::ErrorKind::Config,
+                        toast.message,
+                    ),
+                    cx,
+                );
                 self.refresh_tree(cx);
                 cx.notify();
                 return;
