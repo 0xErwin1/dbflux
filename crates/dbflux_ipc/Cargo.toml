@@ -9,7 +9,10 @@ homepage.workspace = true
 license.workspace = true
 
 [features]
-telemetry = ["interprocess/tokio"]
+# Client transport for the app-control socket. The MCP process needs it to show
+# and cancel executions in the running GUI, so it is not behind `telemetry`.
+app-control-client = ["interprocess/tokio"]
+telemetry = ["app-control-client"]
 
 [dependencies]
 tokio = { workspace = true, features = ["sync", "net", "io-util", "time"] }

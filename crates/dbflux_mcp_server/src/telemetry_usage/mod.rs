@@ -1,22 +1,19 @@
 //! Best-effort app-control permission transport; no standalone telemetry owner.
+use crate::app_control::AppControlClient;
 use dbflux_ipc::{
-    APP_CONTROL_VERSION,
-    framing::{recv_telemetry_msg, send_telemetry_msg},
-    protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse},
+    APP_CONTROL_TELEMETRY_MINOR,
+    protocol::{IpcMessage, IpcResponse},
 };
-use std::{future::Future, io, time::Duration};
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::future::Future;
 use uuid::Uuid;
 
-const TRANSACTION_TIMEOUT: Duration = Duration::from_millis(250);
 const FINISH_ATTEMPTS: usize = 2;
 
 pub(crate) struct McpToolUsageClient {
     session_nonce: Uuid,
+    client: AppControlClient,
     #[cfg(test)]
     acknowledged_begins: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    fixture: Option<std::sync::Mutex<std::collections::VecDeque<tokio::io::DuplexStream>>>,
 }
 
 /// Consumed by finish, including explicit cancellation via finish(false).
@@ -30,17 +27,16 @@ impl McpToolUsageClient {
     pub(crate) fn new() -> Self {
         Self {
             session_nonce: Uuid::new_v4(),
+            client: AppControlClient::default(),
             #[cfg(test)]
             acknowledged_begins: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            fixture: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn fixture(streams: Vec<tokio::io::DuplexStream>) -> Self {
         let mut client = Self::new();
-        client.fixture = Some(std::sync::Mutex::new(streams.into()));
+        client.client = AppControlClient::fixture(streams);
         client
     }
 
@@ -107,93 +103,7 @@ impl McpToolUsageClient {
     }
 
     async fn request(&self, body: IpcMessage) -> Option<IpcResponse> {
-        #[cfg(test)]
-        if let Some(fixture) = &self.fixture {
-            let stream = fixture.lock().ok()?.pop_front()?;
-            return transaction(
-                async { Ok(stream) },
-                Some(tests::TOKEN.into()),
-                body,
-                TRANSACTION_TIMEOUT,
-            )
-            .await;
-        }
-        // Resolve authentication only at use, never during construction. Missing
-        // GUI/permission is an ordinary skip, not a tool failure or log payload.
-        // The token file may sit on a slow filesystem, so its read runs on a
-        // blocking thread that the same deadline bounds.
-        let token = tokio::time::timeout(
-            TRANSACTION_TIMEOUT,
-            tokio::task::spawn_blocking(dbflux_ipc::read_app_control_token),
-        )
-        .await
-        .ok()?
-        .ok()?
-        .ok()?;
-        transaction(connect(), Some(token), body, TRANSACTION_TIMEOUT).await
-    }
-}
-
-async fn transaction<S, F>(
-    connection: F,
-    token: Option<String>,
-    body: IpcMessage,
-    deadline: Duration,
-) -> Option<IpcResponse>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    F: Future<Output = io::Result<S>>,
-{
-    let token = token?;
-    tokio::time::timeout(deadline, async move {
-        let stream = connection.await.ok()?;
-        let request = AppControlRequest::new(Uuid::new_v4().as_u128() as u64, Some(token), body);
-        exchange(stream, &request).await
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    request: &AppControlRequest,
-) -> Option<IpcResponse> {
-    send_telemetry_msg(&mut stream, request).await.ok()?;
-    let response: AppControlResponse = recv_telemetry_msg(&mut stream).await.ok()?;
-    if !response
-        .protocol_version
-        .is_compatible_with(APP_CONTROL_VERSION)
-        || response.protocol_version.minor < 1
-        || response.request_id != request.request_id
-    {
-        return None;
-    }
-    Some(response.body)
-}
-
-#[cfg(unix)]
-async fn connect() -> io::Result<interprocess::local_socket::tokio::Stream> {
-    use interprocess::local_socket::tokio::{Stream, prelude::*};
-    Stream::connect(dbflux_ipc::socket_name()?).await
-}
-
-#[cfg(windows)]
-async fn connect() -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    // Win32 ERROR_PIPE_BUSY. Only this condition merits cooperative waiting;
-    // the encompassing transaction deadline includes every retry and all I/O.
-    // This bounds waiting/async I/O, not the duration of the native open syscall.
-    const ERROR_PIPE_BUSY: i32 = 231;
-    let path = dbflux_ipc::socket::app_control_named_pipe_path();
-    loop {
-        match ClientOptions::new().open(&path) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(error) => return Err(error),
-        }
+        self.client.request(body, APP_CONTROL_TELEMETRY_MINOR).await
     }
 }
 

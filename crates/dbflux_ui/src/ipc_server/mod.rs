@@ -561,6 +561,18 @@ fn handle_connection<S: io::Read + io::Write>(
         IpcMessage::Ping => IpcResponse::Pong {
             version: env!("CARGO_PKG_VERSION").to_string(),
         },
+        // The GUI does not track MCP executions yet, so it answers the
+        // unavailable form of each reply and the MCP process behaves as it does
+        // without a GUI. Claiming nothing is what keeps that honest.
+        IpcMessage::RegisterMcpExecution { .. } => {
+            IpcResponse::McpExecutionRegistered { accepted: false }
+        }
+        IpcMessage::PollMcpExecution { .. } => {
+            IpcResponse::McpExecutionCancelRequested { cancel: false }
+        }
+        IpcMessage::FinishMcpExecution { .. } => {
+            IpcResponse::McpExecutionFinished { accepted: false }
+        }
         IpcMessage::OpenScript { path } => {
             let path = path.canonicalize().unwrap_or(path);
             if cmd_tx.send(IpcCommand::OpenScript { path }).is_ok() {

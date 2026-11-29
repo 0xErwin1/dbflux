@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use dbflux_core::{CancelOutcome, Connection, DbError, DriverCapabilities};
 use dbflux_policy::ExecutionClassification;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub(crate) mod report;
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +65,8 @@ enum Phase {
 
 /// The cancellation state of one MCP tool call.
 pub(crate) struct ToolExecution {
+    /// The identity the GUI knows this execution by.
+    execution_id: Uuid,
     token: CancellationToken,
     phase: Mutex<Phase>,
     cancel_outcome: Mutex<Option<CancelOutcome>>,
@@ -70,10 +75,16 @@ pub(crate) struct ToolExecution {
 impl ToolExecution {
     pub(crate) fn new(token: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
+            execution_id: Uuid::now_v7(),
             token,
             phase: Mutex::new(Phase::Idle),
             cancel_outcome: Mutex::new(None),
         })
+    }
+
+    /// The identity the GUI knows this execution by.
+    pub(crate) fn execution_id(&self) -> Uuid {
+        self.execution_id
     }
 
     /// Runs `future` with this execution as the current one, so the driver
@@ -82,8 +93,8 @@ impl ToolExecution {
         CURRENT_EXECUTION.scope(self, future).await
     }
 
-    // Used by the IPC cancel path that T2 adds.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Fires the same token the MCP client's own cancellation fires, so a
+    /// cancel asked for in the GUI stops the call exactly as the client's does.
     pub(crate) fn cancel(&self) {
         self.token.cancel();
     }
@@ -93,8 +104,6 @@ impl ToolExecution {
     }
 
     /// What the last cancel of this execution achieved, if one was requested.
-    // Read by the IPC messages that T2 adds; today only the execution tests assert it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cancel_outcome(&self) -> Option<CancelOutcome> {
         lock(&self.cancel_outcome).clone()
     }

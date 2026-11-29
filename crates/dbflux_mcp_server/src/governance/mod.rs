@@ -19,6 +19,7 @@ use rmcp::model::ContentBlock;
 use rmcp::model::{CallToolResult, ErrorData as McpError};
 use std::future::Future;
 
+use crate::execution::report::{ExecutionTracking, McpExecutionReporter};
 use crate::state::ServerState;
 
 /// Optional audit details that a tool handler can return alongside its result.
@@ -122,6 +123,8 @@ pub struct GovernanceMiddleware {
     pub(crate) state: ServerState,
     #[cfg(feature = "telemetry")]
     pub(crate) usage_client: std::sync::Arc<crate::telemetry_usage::McpToolUsageClient>,
+    /// Shows a running call in the GUI when one is running; never fails it.
+    pub(crate) execution_reporter: std::sync::Arc<McpExecutionReporter>,
 }
 
 impl GovernanceMiddleware {
@@ -130,6 +133,7 @@ impl GovernanceMiddleware {
             state,
             #[cfg(feature = "telemetry")]
             usage_client: std::sync::Arc::new(crate::telemetry_usage::McpToolUsageClient::new()),
+            execution_reporter: std::sync::Arc::new(McpExecutionReporter::for_build()),
         }
     }
 
@@ -218,7 +222,7 @@ impl GovernanceMiddleware {
         }
 
         let (result, audit_result) = self
-            .execute_and_audit(tool_id, connection_id, &outcome, handler)
+            .execute_and_audit(tool_id, connection_id, classification, &outcome, handler)
             .await;
         audit_result?;
         result
@@ -232,6 +236,7 @@ impl GovernanceMiddleware {
         &self,
         tool_id: &str,
         connection_id: Option<&str>,
+        classification: ExecutionClassification,
         outcome: &AuthorizationOutcome,
         handler: F,
     ) -> (Result<CallToolResult, McpError>, Result<(), McpError>)
@@ -252,6 +257,12 @@ impl GovernanceMiddleware {
         #[cfg(feature = "telemetry")]
         let evidence = evidence.filter(|_| capability.is_some());
 
+        // Registered before the handler runs and finished after it answers, so a
+        // GUI that cancels reaches the same token the client's cancellation does.
+        let tracking = self
+            .track_execution(tool_id, connection_id, classification)
+            .await;
+
         let operation = handler();
         #[cfg(feature = "telemetry")]
         let operation = crate::telemetry_usage::OPERATION.scope(evidence.clone(), async {
@@ -271,6 +282,13 @@ impl GovernanceMiddleware {
         let audit_result = self
             .audit_execution_with_details(tool_id, connection_id, &result, outcome, &audit_details)
             .await;
+
+        if let Some(tracking) = tracking {
+            let failed = result
+                .as_ref()
+                .map_or(true, |result| result.is_error == Some(true));
+            tracking.finish(failed);
+        }
 
         #[cfg(feature = "telemetry")]
         if let Some(capability) = capability {
@@ -320,6 +338,29 @@ impl GovernanceMiddleware {
             handler().await.map(|r| (r, AuditDetails::default()))
         })
         .await
+    }
+
+    /// Shows the authorized call in the running GUI, when this request carries
+    /// an execution. Calls outside a tool request (tests, direct handler use)
+    /// have none and are not reported.
+    async fn track_execution(
+        &self,
+        tool_id: &str,
+        connection_id: Option<&str>,
+        classification: ExecutionClassification,
+    ) -> Option<ExecutionTracking> {
+        let execution = crate::execution::current()?;
+        Some(
+            self.execution_reporter
+                .track(
+                    &self.state,
+                    execution,
+                    tool_id,
+                    connection_id,
+                    classification,
+                )
+                .await,
+        )
     }
 
     /// Audit a tool execution after authorization succeeds.

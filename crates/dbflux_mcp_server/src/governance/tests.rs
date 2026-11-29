@@ -170,7 +170,7 @@ where
     use dbflux_core::observability::usage::{UsageController, UsageFeature};
     use dbflux_ipc::{
         AppControlRequest, AppControlResponse,
-        framing::{recv_telemetry_msg, send_telemetry_msg},
+        framing::{recv_app_control_msg, send_app_control_msg},
         protocol::{IpcMessage, IpcResponse},
     };
     let mut middleware = GovernanceMiddleware::new(state);
@@ -193,7 +193,7 @@ where
         let mut finishes = Vec::new();
         while let Some(mut stream) = owner_streams.pop_front() {
             let request: AppControlRequest = tokio::select! {
-                request = recv_telemetry_msg(&mut stream) => match request {
+                request = recv_app_control_msg(&mut stream) => match request {
                     Ok(request) => request,
                     Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(error) => panic!("private request: {error}"),
@@ -228,7 +228,7 @@ where
                 }
                 _ => panic!("unexpected private request"),
             };
-            send_telemetry_msg(
+            send_app_control_msg(
                 &mut stream,
                 &AppControlResponse::ok(request.request_id, body),
             )
@@ -260,7 +260,7 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
     use dbflux_core::observability::usage::{UsageController, UsageFeature};
     use dbflux_ipc::{
         AppControlRequest, AppControlResponse,
-        framing::{recv_telemetry_msg, send_telemetry_msg},
+        framing::{recv_app_control_msg, send_app_control_msg},
         protocol::{IpcMessage, IpcResponse},
     };
     use rmcp::{ServiceExt, model::CallToolRequestParams};
@@ -288,7 +288,7 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
         let mut steps = Vec::new();
         while let Some(mut stream) = owner_streams.pop_front() {
             let request: AppControlRequest = tokio::select! {
-                request = recv_telemetry_msg(&mut stream) => request.expect("private request"),
+                request = recv_app_control_msg(&mut stream) => request.expect("private request"),
                 _ = &mut stop_receive => break,
             };
             assert_eq!(request.auth_token.as_deref(), Some("private-fixture-auth"));
@@ -353,7 +353,7 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
                 }
                 _ => panic!("unexpected private message"),
             };
-            send_telemetry_msg(
+            send_app_control_msg(
                 &mut stream,
                 &AppControlResponse::ok(request.request_id, body),
             )

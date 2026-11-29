@@ -1,19 +1,16 @@
 use super::*;
 use dbflux_ipc::envelope::ProtocolVersion;
+use dbflux_ipc::framing::{recv_app_control_msg, send_app_control_msg};
+use dbflux_ipc::{AppControlRequest, AppControlResponse};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const TOKEN: &str = "private-fixture-auth";
 
-fn begin_body() -> IpcMessage {
-    IpcMessage::BeginMcpToolUsage {
-        session_nonce: Uuid::new_v4(),
-    }
-}
-
 async fn reply(peer: &mut tokio::io::DuplexStream, body: IpcResponse) {
-    let request: AppControlRequest = recv_telemetry_msg(peer).await.unwrap();
+    let request: AppControlRequest = recv_app_control_msg(peer).await.unwrap();
     assert_eq!(request.auth_token.as_deref(), Some(TOKEN));
-    send_telemetry_msg(peer, &AppControlResponse::ok(request.request_id, body))
+    send_app_control_msg(peer, &AppControlResponse::ok(request.request_id, body))
         .await
         .unwrap();
 }
@@ -26,13 +23,13 @@ async fn authenticated_begin_and_finish_closed_roundtrip() {
         let client = McpToolUsageClient::fixture(vec![begin, finish]);
         let capability = Uuid::new_v4();
         let server = async {
-            let request: AppControlRequest = recv_telemetry_msg(&mut begin_peer).await.unwrap();
+            let request: AppControlRequest = recv_app_control_msg(&mut begin_peer).await.unwrap();
             assert_eq!(request.auth_token.as_deref(), Some(TOKEN));
-            assert_eq!(request.protocol_version, ProtocolVersion::new(1, 1));
+            assert_eq!(request.protocol_version, ProtocolVersion::new(1, 2));
             assert!(matches!(request.body,
                 IpcMessage::BeginMcpToolUsage { session_nonce }
                 if session_nonce == client.session_nonce));
-            send_telemetry_msg(
+            send_app_control_msg(
                 &mut begin_peer,
                 &AppControlResponse::ok(
                     request.request_id,
@@ -48,14 +45,14 @@ async fn authenticated_begin_and_finish_closed_roundtrip() {
         let handle = handle.unwrap();
         assert_eq!(handle.capability, capability);
         let server = async {
-            let request: AppControlRequest = recv_telemetry_msg(&mut finish_peer).await.unwrap();
+            let request: AppControlRequest = recv_app_control_msg(&mut finish_peer).await.unwrap();
             assert_eq!(request.auth_token.as_deref(), Some(TOKEN));
             assert!(matches!(request.body,
                 IpcMessage::FinishMcpToolUsage {
                     session_nonce, capability: received, success: received_success
                 } if session_nonce == client.session_nonce
                     && received == capability && received_success == success));
-            send_telemetry_msg(
+            send_app_control_msg(
                 &mut finish_peer,
                 &AppControlResponse::ok(
                     request.request_id,
@@ -76,7 +73,7 @@ async fn old_major_mismatched_and_unavailable_replies_skip() {
         let (stream, mut peer) = tokio::io::duplex(4096);
         let client = McpToolUsageClient::fixture(vec![stream]);
         let server = async {
-            let request: AppControlRequest = recv_telemetry_msg(&mut peer).await.unwrap();
+            let request: AppControlRequest = recv_app_control_msg(&mut peer).await.unwrap();
             let mut response = AppControlResponse::ok(
                 request.request_id,
                 IpcResponse::McpToolUsageCapability {
@@ -96,7 +93,7 @@ async fn old_major_mismatched_and_unavailable_replies_skip() {
                 5 => response.body = IpcResponse::Ok,
                 _ => response.body = IpcResponse::McpToolUsageFinished { accepted: false },
             }
-            send_telemetry_msg(&mut peer, &response).await.unwrap();
+            send_app_control_msg(&mut peer, &response).await.unwrap();
         };
         let (response, ()) = tokio::join!(client.begin(), server);
         assert!(response.is_none());
@@ -140,132 +137,13 @@ async fn malformed_oversized_short_and_closed_replies_skip() {
         let (stream, mut peer) = tokio::io::duplex(4096);
         let client = McpToolUsageClient::fixture(vec![stream]);
         let server = async {
-            let _: AppControlRequest = recv_telemetry_msg(&mut peer).await.unwrap();
+            let _: AppControlRequest = recv_app_control_msg(&mut peer).await.unwrap();
             peer.write_all(&bytes).await.unwrap();
             drop(peer);
         };
         let (result, ()) = tokio::join!(client.begin(), server);
         assert!(result.is_none());
     }
-}
-
-#[tokio::test]
-async fn missing_token_does_not_poll_connection_and_missing_owner_skips() {
-    let connection = std::future::poll_fn(
-        |_| -> std::task::Poll<io::Result<tokio::io::DuplexStream>> {
-            panic!("missing auth must not connect");
-        },
-    );
-    assert!(
-        transaction(connection, None, begin_body(), TRANSACTION_TIMEOUT)
-            .await
-            .is_none()
-    );
-    let missing =
-        async { Err::<tokio::io::DuplexStream, _>(io::Error::from(io::ErrorKind::NotFound)) };
-    assert!(
-        transaction(
-            missing,
-            Some(TOKEN.into()),
-            begin_body(),
-            TRANSACTION_TIMEOUT
-        )
-        .await
-        .is_none()
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn single_deadline_includes_connect_and_read_and_closes_resource() {
-    let (stream, mut peer) = tokio::io::duplex(4096);
-    let connection = async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        Ok(stream)
-    };
-    let server = async {
-        let _: AppControlRequest = recv_telemetry_msg(&mut peer).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut byte = [0];
-        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
-    };
-    let operation = async {
-        let started = tokio::time::Instant::now();
-        let result = transaction(
-            connection,
-            Some(TOKEN.into()),
-            begin_body(),
-            TRANSACTION_TIMEOUT,
-        )
-        .await;
-        assert!(result.is_none());
-        assert_eq!(started.elapsed(), TRANSACTION_TIMEOUT);
-    };
-    tokio::join!(operation, server);
-}
-
-#[tokio::test(start_paused = true)]
-async fn single_deadline_includes_backpressured_write_and_reply_read() {
-    let (stream, mut peer) = tokio::io::duplex(1);
-    let server = async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let _: AppControlRequest = recv_telemetry_msg(&mut peer).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut byte = [0];
-        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
-    };
-    let operation = async {
-        let started = tokio::time::Instant::now();
-        assert!(
-            transaction(
-                async { Ok(stream) },
-                Some(TOKEN.into()),
-                begin_body(),
-                TRANSACTION_TIMEOUT,
-            )
-            .await
-            .is_none()
-        );
-        assert_eq!(started.elapsed(), TRANSACTION_TIMEOUT);
-    };
-    tokio::join!(operation, server);
-}
-
-#[tokio::test(start_paused = true)]
-async fn blocked_write_uses_same_deadline_and_drops_stream() {
-    let (stream, mut peer) = tokio::io::duplex(1);
-    let started = tokio::time::Instant::now();
-    assert!(
-        transaction(
-            async { Ok(stream) },
-            Some(TOKEN.into()),
-            begin_body(),
-            TRANSACTION_TIMEOUT,
-        )
-        .await
-        .is_none()
-    );
-    assert_eq!(started.elapsed(), TRANSACTION_TIMEOUT);
-    let mut remaining = Vec::new();
-    peer.read_to_end(&mut remaining).await.unwrap();
-    assert_eq!(remaining.len(), 1);
-}
-
-#[tokio::test]
-async fn cancel_read_drops_stream_without_cleanup_task() {
-    let (stream, mut peer) = tokio::io::duplex(4096);
-    let mut operation = Box::pin(transaction(
-        async { Ok(stream) },
-        Some(TOKEN.into()),
-        begin_body(),
-        TRANSACTION_TIMEOUT,
-    ));
-    tokio::select! {
-        result = &mut operation => panic!("unexpected completion: {}", result.is_some()),
-        request = recv_telemetry_msg::<_, AppControlRequest>(&mut peer) => { request.unwrap(); }
-    }
-    drop(operation);
-    let mut byte = [0];
-    assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
 }
 
 async fn successful_after(tool: &str, response: serde_json::Value) -> bool {

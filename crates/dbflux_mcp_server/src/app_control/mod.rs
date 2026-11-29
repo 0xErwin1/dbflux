@@ -1,0 +1,161 @@
+//! Best-effort client of the running GUI's app-control socket.
+//!
+//! Two callers share it: the telemetry usage counter (`telemetry` feature) and
+//! the reporter that shows a running MCP tool execution in the GUI. Neither may
+//! change the tool it describes: a missing GUI, an old GUI or a dropped reply
+//! returns `None`, and the caller carries on as if there were no GUI at all.
+//!
+//! A request holds three bounds in one deadline: the authentication token read,
+//! the connect, and the reply.
+
+use dbflux_ipc::{
+    APP_CONTROL_VERSION,
+    framing::{recv_app_control_msg, send_app_control_msg},
+    protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse},
+};
+use std::{future::Future, io, time::Duration};
+use tokio::io::{AsyncRead, AsyncWrite};
+use uuid::Uuid;
+
+/// Upper bound for one request, from the token read to the reply.
+pub(crate) const TRANSACTION_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// A client of the GUI's app-control socket.
+#[derive(Default)]
+pub(crate) struct AppControlClient {
+    #[cfg(test)]
+    fixture: Option<std::sync::Mutex<std::collections::VecDeque<tokio::io::DuplexStream>>>,
+}
+
+impl AppControlClient {
+    #[cfg(test)]
+    pub(crate) fn fixture(streams: Vec<tokio::io::DuplexStream>) -> Self {
+        Self {
+            fixture: Some(std::sync::Mutex::new(streams.into())),
+        }
+    }
+
+    /// A client whose fixture is already exhausted: every request returns
+    /// `None` without any I/O, like a process with no GUI running.
+    #[cfg(test)]
+    pub(crate) fn unavailable() -> Self {
+        Self::fixture(Vec::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_fixture_streams(&self) -> usize {
+        self.fixture
+            .as_ref()
+            .and_then(|fixture| fixture.lock().ok().map(|streams| streams.len()))
+            .unwrap_or_default()
+    }
+
+    /// Sends `body` and returns the reply, accepting only a GUI that speaks at
+    /// least app-control minor `minimum_minor`. `None` means no GUI answered.
+    pub(crate) async fn request(
+        &self,
+        body: IpcMessage,
+        minimum_minor: u16,
+    ) -> Option<IpcResponse> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            let stream = fixture.lock().ok()?.pop_front()?;
+            return transaction(
+                async { Ok(stream) },
+                Some(tests::TOKEN.into()),
+                body,
+                TRANSACTION_TIMEOUT,
+                minimum_minor,
+            )
+            .await;
+        }
+        // Resolve authentication only at use, never during construction. Missing
+        // GUI/permission is an ordinary skip, not a tool failure or log payload.
+        // The token file may sit on a slow filesystem, so its read runs on a
+        // blocking thread that the same deadline bounds.
+        let token = tokio::time::timeout(
+            TRANSACTION_TIMEOUT,
+            tokio::task::spawn_blocking(dbflux_ipc::read_app_control_token),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .ok()?;
+        transaction(
+            connect(),
+            Some(token),
+            body,
+            TRANSACTION_TIMEOUT,
+            minimum_minor,
+        )
+        .await
+    }
+}
+
+async fn transaction<S, F>(
+    connection: F,
+    token: Option<String>,
+    body: IpcMessage,
+    deadline: Duration,
+    minimum_minor: u16,
+) -> Option<IpcResponse>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = io::Result<S>>,
+{
+    let token = token?;
+    tokio::time::timeout(deadline, async move {
+        let stream = connection.await.ok()?;
+        let request = AppControlRequest::new(Uuid::new_v4().as_u128() as u64, Some(token), body);
+        exchange(stream, &request, minimum_minor).await
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    request: &AppControlRequest,
+    minimum_minor: u16,
+) -> Option<IpcResponse> {
+    send_app_control_msg(&mut stream, request).await.ok()?;
+    let response: AppControlResponse = recv_app_control_msg(&mut stream).await.ok()?;
+    if !response
+        .protocol_version
+        .is_compatible_with(APP_CONTROL_VERSION)
+        || response.protocol_version.minor < minimum_minor
+        || response.request_id != request.request_id
+    {
+        return None;
+    }
+    Some(response.body)
+}
+
+#[cfg(unix)]
+async fn connect() -> io::Result<interprocess::local_socket::tokio::Stream> {
+    use interprocess::local_socket::tokio::{Stream, prelude::*};
+    Stream::connect(dbflux_ipc::socket_name()?).await
+}
+
+#[cfg(windows)]
+async fn connect() -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    // Win32 ERROR_PIPE_BUSY. Only this condition merits cooperative waiting;
+    // the encompassing transaction deadline includes every retry and all I/O.
+    // This bounds waiting/async I/O, not the duration of the native open syscall.
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let path = dbflux_ipc::socket::app_control_named_pipe_path();
+    loop {
+        match ClientOptions::new().open(&path) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
