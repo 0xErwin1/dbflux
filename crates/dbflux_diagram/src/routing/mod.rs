@@ -88,6 +88,8 @@ const EDGE_ANCHOR_GAP: f32 = 6.0;
 const LANE_SPACING: f32 = 14.0;
 /// How far a route that goes around a node pair stays outside the node border.
 const CORRIDOR_CLEARANCE: f32 = 24.0;
+/// Shortest first or last segment the lane leaves, so both keep a direction.
+const MIN_END_LEG: f32 = 8.0;
 /// Vertical split applied to a self reference whose ends land on the same row.
 const SELF_ROW_SPLIT: f32 = 5.0;
 
@@ -120,33 +122,18 @@ pub fn route_edge(
 ) -> OrthogonalRoute {
     let source_y = source.y + source_row_y;
     let target_y = target.y + target_row_y;
-    let lane_offset = lane_offset(lane_rank, lane_count);
+    let lane = Lane::new(lane_rank, lane_count);
+    let lane_offset = lane.offset(LANE_SPACING);
 
     if source == target {
         return self_route(source, source_y, target_y, lane_offset);
     }
 
     if source.right() <= target.left() {
-        return between_columns_route(
-            source,
-            target,
-            source_y,
-            target_y,
-            lane_offset,
-            true,
-            obstacles,
-        );
+        return between_columns_route(source, target, source_y, target_y, lane, true, obstacles);
     }
     if target.right() <= source.left() {
-        return between_columns_route(
-            source,
-            target,
-            source_y,
-            target_y,
-            lane_offset,
-            false,
-            obstacles,
-        );
+        return between_columns_route(source, target, source_y, target_y, lane, false, obstacles);
     }
 
     let use_left_side = source.center_x() <= target.center_x();
@@ -160,12 +147,37 @@ pub fn route_edge(
     )
 }
 
-/// Signed offset for one edge of a bundle, centred on zero so a single edge runs
-/// straight down the middle of its corridor.
-fn lane_offset(lane_rank: usize, lane_count: usize) -> f32 {
-    let count = lane_count.max(1);
-    let rank = lane_rank.min(count.saturating_sub(1));
-    (rank as f32 - (count.saturating_sub(1) as f32 / 2.0)) * LANE_SPACING
+/// One edge of a bundle of parallel edges between the same pair of nodes.
+#[derive(Debug, Clone, Copy)]
+struct Lane {
+    rank: usize,
+    count: usize,
+}
+
+impl Lane {
+    fn new(rank: usize, count: usize) -> Self {
+        let count = count.max(1);
+        Self {
+            rank: rank.min(count - 1),
+            count,
+        }
+    }
+
+    /// Signed offset of this edge, centred on zero so a single edge runs straight
+    /// down the middle of its corridor.
+    fn offset(self, spacing: f32) -> f32 {
+        (self.rank as f32 - (self.count - 1) as f32 / 2.0) * spacing
+    }
+
+    /// The spacing that fits the whole bundle in `width`, never wider than the
+    /// normal one, so a narrow corridor squeezes its lanes instead of stacking the
+    /// outer ones on its edges.
+    fn spacing_within(self, width: f32) -> f32 {
+        if self.count < 2 {
+            return LANE_SPACING;
+        }
+        LANE_SPACING.min(width.max(0.0) / (self.count - 1) as f32)
+    }
 }
 
 /// Route between two nodes that face each other, running the vertical leg in the
@@ -176,7 +188,7 @@ fn between_columns_route(
     target: NodeBounds,
     source_y: f32,
     target_y: f32,
-    lane_offset: f32,
+    lane: Lane,
     target_is_right: bool,
     obstacles: &[NodeBounds],
 ) -> OrthogonalRoute {
@@ -199,18 +211,19 @@ fn between_columns_route(
     // Keep the lane inside the corridor, but only when there is one: nodes dragged
     // close together can leave less room than the anchor gap, and an inverted range
     // makes `clamp` panic. In that case the leg runs down the midpoint instead.
+    //
+    // The lane also stays a short leg away from both anchors: a lane on an anchor
+    // gives the first or last segment no length, and the arrowhead and crow's foot
+    // take their direction from those segments.
     let midpoint = (exit_x + entry_x) / 2.0;
-    let lane_x = if corridor_low <= corridor_high {
-        let preferred = (midpoint + lane_offset).clamp(corridor_low, corridor_high);
+    let lane_x = if corridor_low < corridor_high {
+        let end_leg = MIN_END_LEG.min((corridor_high - corridor_low) / 4.0);
+        let lane_low = corridor_low + end_leg;
+        let lane_high = corridor_high - end_leg;
+        let spacing = lane.spacing_within(lane_high - lane_low);
+        let preferred = (midpoint + lane.offset(spacing)).clamp(lane_low, lane_high);
         free_lane(
-            preferred,
-            corridor_low,
-            corridor_high,
-            source_y,
-            target_y,
-            source,
-            target,
-            obstacles,
+            preferred, lane_low, lane_high, source_y, target_y, source, target, obstacles,
         )
     } else {
         midpoint
@@ -377,3 +390,6 @@ fn self_route(node: NodeBounds, source_y: f32, target_y: f32, lane_offset: f32) 
         },
     ])
 }
+
+#[cfg(test)]
+mod tests;
