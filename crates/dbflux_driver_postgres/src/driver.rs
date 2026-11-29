@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 use std::time::Instant;
 
@@ -1277,8 +1276,7 @@ impl PostgresDriver {
                 ssh_tunnel: None,
                 cancel_token,
                 active_query: Arc::new(RwLock::new(None)),
-                cancelled_query: Arc::default(),
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel_state: Arc::default(),
             }));
         }
 
@@ -1306,8 +1304,7 @@ impl PostgresDriver {
             ssh_tunnel: None,
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
-            cancelled_query: Arc::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_state: Arc::default(),
         }))
     }
 
@@ -1335,8 +1332,7 @@ impl PostgresDriver {
             ssh_tunnel: None,
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
-            cancelled_query: Arc::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_state: Arc::default(),
         }))
     }
 
@@ -1397,8 +1393,7 @@ impl PostgresDriver {
             ssh_tunnel: Some(tunnel),
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
-            cancelled_query: Arc::default(),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_state: Arc::default(),
         }))
     }
 }
@@ -1510,15 +1505,13 @@ pub struct PostgresConnection {
     ssh_tunnel: Option<SshTunnel>,
     cancel_token: PgCancelToken,
     active_query: Arc<RwLock<Option<Uuid>>>,
-    cancelled_query: Arc<CancelledQuery>,
-    cancelled: Arc<AtomicBool>,
+    cancel_state: Arc<CancelState>,
 }
 
 struct PostgresCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_token: PgCancelToken,
-    cancelled_query: Arc<CancelledQuery>,
-    cancelled: Arc<AtomicBool>,
+    cancel_state: Arc<CancelState>,
 }
 
 impl QueryCancelHandle for PostgresCancelHandle {
@@ -1527,16 +1520,14 @@ impl QueryCancelHandle for PostgresCancelHandle {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
         };
-        self.cancelled_query.mark(query_id);
-
-        send_cancel(&self.cancel_token, &self.cancelled)?;
+        send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
 
         log::info!("[CANCEL] PostgreSQL cancel request sent");
         Ok(())
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancel_state.owes_rollback()
     }
 }
 
@@ -1554,55 +1545,121 @@ fn running_query_id(active_query: &RwLock<Option<Uuid>>) -> Result<Option<Uuid>,
     Ok(*active)
 }
 
-/// Sends a server cancel and records that it owes a `ROLLBACK`.
+/// Sends a server cancel for `query_id` through `state`.
 ///
-/// Only a cancel that reached the server owes one: the flag is set before the
-/// request goes out, so the cleanup that follows the cancelled statement
-/// always sees it, and put back when the request could not be sent. An idle
-/// cancel never calls this, so it can never make a later cleanup roll back a
-/// transaction no cancel touched.
-fn send_cancel(cancel_token: &PgCancelToken, cancelled: &AtomicBool) -> Result<(), DbError> {
-    let already_owed = cancelled.swap(true, Ordering::SeqCst);
+/// The send counts as in flight before the request goes out, so the cleanup
+/// that follows the cancelled statement always sees it. Only a send that
+/// succeeded is recorded; a failed one just leaves the in-flight set, so it
+/// can never erase what another sender recorded. An idle cancel never calls
+/// this, so it can never make a later cleanup roll back a transaction no
+/// cancel touched.
+fn send_cancel(
+    cancel_token: &PgCancelToken,
+    state: &CancelState,
+    query_id: Uuid,
+) -> Result<(), DbError> {
+    let send = state.begin_send(query_id);
+    let sent = cancel_token.cancel_query(NoTls);
+    state.finish_send(send, sent.is_ok());
 
-    cancel_token.cancel_query(NoTls).map_err(|e| {
-        if !already_owed {
-            cancelled.store(false, Ordering::SeqCst);
-        }
+    sent.map_err(|e| {
         log::error!("[CANCEL] Failed to cancel query: {}", e);
         DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
     })
 }
 
 impl PostgresConnection {
-    /// Called when a statement succeeded, while its active-query marker is
-    /// still set.
+    /// Called when a statement succeeded, after its active-query marker is
+    /// cleared and while the client is still held.
     ///
     /// A successful statement means the session is not in an aborted
     /// transaction, so a cancel sent earlier no longer owes a `ROLLBACK`,
-    /// even when its caller never ran `cleanup_after_cancel`. Running before
-    /// the marker clears keeps it from erasing a cancel sent for the next
-    /// statement.
+    /// even when its caller never ran `cleanup_after_cancel`. Clearing the
+    /// marker waits for every cancel being sent for this statement, so none
+    /// can begin after this settles; holding the client keeps the next
+    /// statement, and any cancel for it, from starting before it does.
     fn settle_owed_rollback(&self) {
-        self.cancelled.store(false, Ordering::SeqCst);
+        self.cancel_state.settle();
     }
 }
 
-/// The query the last cancel was sent for.
+/// What the cancels sent on a connection still owe.
 ///
-/// Statement loops stop only when it names their own query, so a cancel of
-/// an earlier query never aborts the one that ran after it. The
-/// connection-wide `cancelled` flag is separate: it records that a cancel
-/// still owes a `ROLLBACK`, and only `cleanup_after_cancel` clears it.
+/// Statement loops stop only for a cancel aimed at their own query, so a
+/// cancel of an earlier query never aborts the one that ran after it. A
+/// `ROLLBACK` is owed while a cancel is being sent or after one was sent,
+/// until a statement succeeds or `cleanup_after_cancel` runs. A send that
+/// started before that point owes nothing even when it finishes after it:
+/// the statement it targeted succeeded, so the cancel aborted nothing.
 #[derive(Default)]
-struct CancelledQuery(Mutex<Option<Uuid>>);
+struct CancelState(Mutex<CancelRecord>);
 
-impl CancelledQuery {
-    fn mark(&self, query_id: Uuid) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(query_id);
+#[derive(Default)]
+struct CancelRecord {
+    in_flight: Vec<CancelSend>,
+    sent_for: Option<Uuid>,
+    rollback_owed: bool,
+    settlements: u64,
+}
+
+/// One cancel request being sent, and how many times the obligation had
+/// been settled when it started.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CancelSend {
+    query_id: Uuid,
+    settlements: u64,
+}
+
+impl CancelState {
+    fn record(&self) -> std::sync::MutexGuard<'_, CancelRecord> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin_send(&self, query_id: Uuid) -> CancelSend {
+        let mut record = self.record();
+        let send = CancelSend {
+            query_id,
+            settlements: record.settlements,
+        };
+        record.in_flight.push(send);
+        send
+    }
+
+    fn finish_send(&self, send: CancelSend, sent: bool) {
+        let mut record = self.record();
+        if let Some(position) = record.in_flight.iter().position(|entry| *entry == send) {
+            record.in_flight.swap_remove(position);
+        }
+        if sent {
+            record.sent_for = Some(send.query_id);
+            if send.settlements == record.settlements {
+                record.rollback_owed = true;
+            }
+        }
     }
 
     fn targets(&self, query_id: Uuid) -> bool {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) == Some(query_id)
+        let record = self.record();
+        record.sent_for == Some(query_id)
+            || record
+                .in_flight
+                .iter()
+                .any(|send| send.query_id == query_id)
+    }
+
+    fn owes_rollback(&self) -> bool {
+        let record = self.record();
+        record.rollback_owed
+            || record
+                .in_flight
+                .iter()
+                .any(|send| send.settlements == record.settlements)
+    }
+
+    fn settle(&self) {
+        let mut record = self.record();
+        record.rollback_owed = false;
+        record.settlements += 1;
     }
 }
 
@@ -2092,7 +2149,7 @@ impl Connection for PostgresConnection {
                 req.limit,
                 query_id,
                 start,
-                &self.cancelled_query,
+                &self.cancel_state,
             ))
         } else if req.limit.is_none() && QueryLanguage::Sql.statement_count(&req.sql) > 1 {
             // A multi-statement batch cannot use the extended (prepared)
@@ -2115,19 +2172,21 @@ impl Connection for PostgresConnection {
                     query_id,
                     start,
                     limit,
-                    &self.cancelled_query,
+                    &self.cancel_state,
                 )
             })
         };
 
         if let Some(outcome) = routed {
             let notices = self.notices.take();
-            return outcome
-                .map(|mut result| {
-                    result.set_server_notices(notices);
-                    result
-                })
-                .inspect(|_| self.settle_owed_rollback());
+            drop(active_query_guard);
+            if outcome.is_ok() {
+                self.settle_owed_rollback();
+            }
+            return outcome.map(|mut result| {
+                result.set_server_notices(notices);
+                result
+            });
         }
 
         let (columns, rows) = {
@@ -2168,8 +2227,8 @@ impl Connection for PostgresConnection {
         };
 
         let notices = self.notices.take();
-        self.settle_owed_rollback();
         drop(active_query_guard);
+        self.settle_owed_rollback();
         drop(client);
 
         let query_time = start.elapsed();
@@ -2231,11 +2290,9 @@ impl Connection for PostgresConnection {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
         };
-        self.cancelled_query.mark(query_id);
-
         log::info!("[CANCEL] Sending cancel request for the running query");
 
-        send_cancel(&self.cancel_token, &self.cancelled)?;
+        send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
 
         log::info!("[CANCEL] Cancel request sent successfully");
         Ok(())
@@ -2247,10 +2304,9 @@ impl Connection for PostgresConnection {
 
     fn cancel_if_running(&self, query: &QueryHandle) -> Result<(), DbError> {
         cancel_while_running(&self.active_query, query, || {
-            self.cancelled_query.mark(query.id);
             log::info!("[CANCEL] Sending cancel request for query {}", query.id);
 
-            send_cancel(&self.cancel_token, &self.cancelled)
+            send_cancel(&self.cancel_token, &self.cancel_state, query.id)
         })
     }
 
@@ -2258,22 +2314,27 @@ impl Connection for PostgresConnection {
         Arc::new(PostgresCancelHandle {
             active_query: self.active_query.clone(),
             cancel_token: self.cancel_token.clone(),
-            cancelled_query: self.cancelled_query.clone(),
-            cancelled: self.cancelled.clone(),
+            cancel_state: self.cancel_state.clone(),
         })
     }
 
     fn cleanup_after_cancel(&self) -> Result<(), DbError> {
-        if !self.cancelled.load(Ordering::SeqCst) {
+        if !self.cancel_state.owes_rollback() {
             return Ok(());
         }
-
-        log::info!("[CLEANUP] Running ROLLBACK after cancelled query");
 
         let mut client = self
             .client
             .lock()
             .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
+
+        // A request that ran while this waited for the client may have
+        // settled the cancel; rolling back now would discard its work.
+        if !self.cancel_state.owes_rollback() {
+            return Ok(());
+        }
+
+        log::info!("[CLEANUP] Running ROLLBACK after cancelled query");
 
         if let Err(e) = client.simple_query("ROLLBACK") {
             log::warn!(
@@ -2282,7 +2343,7 @@ impl Connection for PostgresConnection {
             );
         }
 
-        self.cancelled.store(false, Ordering::SeqCst);
+        self.cancel_state.settle();
 
         log::info!("[CLEANUP] Connection cleanup complete");
         Ok(())
@@ -5636,7 +5697,7 @@ fn execute_read_only_request(
     limit: Option<u32>,
     query_id: Uuid,
     start: Instant,
-    cancelled: &CancelledQuery,
+    cancelled: &CancelState,
 ) -> Result<QueryResult, DbError> {
     ensure_outside_transaction_block(client)?;
 
@@ -5810,7 +5871,7 @@ fn execute_bounded_request(
     query_id: Uuid,
     start: Instant,
     limit: u32,
-    cancelled: &CancelledQuery,
+    cancelled: &CancelState,
 ) -> Result<QueryResult, DbError> {
     let statements: Vec<String> = QueryLanguage::Sql
         .split_statements(sql)
@@ -6179,7 +6240,7 @@ fn execute_bounded_batch(
     query_id: Uuid,
     start: Instant,
     limit: u32,
-    cancelled: &CancelledQuery,
+    cancelled: &CancelState,
 ) -> Result<QueryResult, DbError> {
     let controls: Vec<TransactionControl> = statements
         .iter()
@@ -6997,20 +7058,133 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_query_targets_only_the_query_the_cancel_was_sent_for() {
-        let cancelled = super::CancelledQuery::default();
+    fn cancel_state_targets_only_the_query_a_cancel_was_sent_for() {
+        let state = super::CancelState::default();
         let cancelled_query = Uuid::new_v4();
         let next_query = Uuid::new_v4();
 
-        assert!(!cancelled.targets(cancelled_query));
+        assert!(!state.targets(cancelled_query));
+        assert!(!state.owes_rollback());
 
-        cancelled.mark(cancelled_query);
+        let send = state.begin_send(cancelled_query);
+        assert!(state.targets(cancelled_query), "an in-flight cancel counts");
+        assert!(state.owes_rollback(), "an in-flight cancel counts");
 
-        assert!(cancelled.targets(cancelled_query));
+        state.finish_send(send, true);
+        assert!(state.targets(cancelled_query));
+        assert!(state.owes_rollback());
         assert!(
-            !cancelled.targets(next_query),
+            !state.targets(next_query),
             "a cancel of an earlier query must not stop the next one"
         );
+    }
+
+    #[test]
+    fn cancel_state_forgets_a_failed_send() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        state.finish_send(send, false);
+
+        assert!(!state.targets(query));
+        assert!(!state.owes_rollback());
+    }
+
+    #[test]
+    fn cancel_state_keeps_a_sent_cancel_when_an_overlapping_send_fails() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let failing = state.begin_send(query);
+        let succeeding = state.begin_send(query);
+        state.finish_send(succeeding, true);
+        state.finish_send(failing, false);
+
+        assert!(state.targets(query), "the failed send erased the sent one");
+        assert!(
+            state.owes_rollback(),
+            "the failed send erased the obligation"
+        );
+    }
+
+    #[test]
+    fn cancel_state_settle_clears_the_obligation_only() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        state.finish_send(send, true);
+        state.settle();
+
+        assert!(!state.owes_rollback());
+        assert!(state.targets(query));
+    }
+
+    #[test]
+    fn cancel_state_owes_nothing_for_a_send_its_statement_outlived() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        state.settle();
+        assert!(
+            !state.owes_rollback(),
+            "the statement succeeded while the cancel was being sent"
+        );
+
+        state.finish_send(send, true);
+        assert!(
+            !state.owes_rollback(),
+            "a cancel that reached an idle session must not owe a ROLLBACK"
+        );
+        assert!(state.targets(query));
+    }
+
+    #[test]
+    fn cancel_state_owes_nothing_for_a_cancel_sent_while_its_statement_ran() {
+        let state = super::CancelState::default();
+        let marker = RwLock::new(None);
+        let query_id = Uuid::new_v4();
+        let guard = super::ActiveQueryGuard::activate(&marker, query_id).expect("activate");
+
+        super::cancel_while_running(&marker, &dbflux_core::QueryHandle { id: query_id }, || {
+            let send = state.begin_send(query_id);
+            state.finish_send(send, true);
+            Ok(())
+        })
+        .expect("send");
+        drop(guard);
+        state.settle();
+
+        assert!(
+            !state.owes_rollback(),
+            "the statement succeeded after the cancel, so it aborted nothing"
+        );
+        assert!(
+            super::cancel_while_running(
+                &marker,
+                &dbflux_core::QueryHandle { id: query_id },
+                || { panic!("no cancel may be sent once the marker is cleared") }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn cancel_state_owes_for_a_send_started_after_a_settle() {
+        let state = super::CancelState::default();
+        let earlier = Uuid::new_v4();
+        let later = Uuid::new_v4();
+
+        let first = state.begin_send(earlier);
+        state.finish_send(first, true);
+        state.settle();
+
+        let second = state.begin_send(later);
+        state.finish_send(second, true);
+
+        assert!(state.owes_rollback());
     }
 
     #[test]
