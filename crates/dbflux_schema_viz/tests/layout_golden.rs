@@ -227,23 +227,23 @@ edge ring_c->ring_a from=(768, 463) to=(1704, 227)
 total w=2272 h=502"#;
 
 const SNOWFLAKE: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=850 w=520 h=102
-node employees x=408 y=850 w=218 h=102
-node isolated x=816 y=850 w=200 h=78
+node employees x=568 y=850 w=218 h=102
+node isolated x=1136 y=850 w=200 h=78
 node public.customers x=385.5 y=49 w=229 h=102
 node public.order_items x=307 y=625 w=386 h=150
 node public.orders x=387.5 y=349 w=225 h=102
-node public.products x=1224 y=850 w=221 h=102
-node ring_a x=0 y=976 w=200 h=78
-node ring_b x=408 y=976 w=200 h=78
-node ring_c x=816 y=976 w=200 h=78
-edge employees->employees from=(626, 901) to=(408, 901)
+node public.products x=1704 y=850 w=221 h=102
+node ring_a x=0 y=1000 w=200 h=78
+node ring_b x=568 y=1000 w=200 h=78
+node ring_c x=1136 y=1000 w=200 h=78
+edge employees->employees from=(786, 901) to=(568, 901)
 edge order_items->orders from=(693, 700) to=(387.5, 400)
-edge order_items->products from=(693, 700) to=(1224, 901)
+edge order_items->products from=(693, 700) to=(1704, 901)
 edge orders->customers from=(612.5, 400) to=(385.5, 100)
-edge ring_a->ring_b from=(200, 1015) to=(408, 1015)
-edge ring_b->ring_c from=(608, 1015) to=(816, 1015)
-edge ring_c->ring_a from=(1016, 1015) to=(0, 1015)
-total w=1545 h=1154"#;
+edge ring_a->ring_b from=(200, 1039) to=(568, 1039)
+edge ring_b->ring_c from=(768, 1039) to=(1136, 1039)
+edge ring_c->ring_a from=(1336, 1039) to=(0, 1039)
+total w=2025 h=1178"#;
 
 const SNOWFLAKE_NO_FOCAL: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=102
 node employees x=0 y=166 w=218 h=102

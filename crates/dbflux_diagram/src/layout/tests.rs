@@ -168,6 +168,51 @@ fn a_cycle_is_cut_open_instead_of_collapsing_into_one_layer() {
 }
 
 #[test]
+fn a_cycle_reachable_from_outside_is_cut_inside_the_cycle() {
+    // b -> c, c -> b, c -> a. Nothing is a source, and `a` sorts first, but `a` is
+    // not in the cycle: cutting there would put it left of `c` and leave `c -> a`
+    // pointing backwards.
+    let nodes = vec![
+        node("a", 50.0, 20.0),
+        node("b", 50.0, 20.0),
+        node("c", 50.0, 20.0),
+    ];
+    let edges = vec![edge(1, 2), edge(2, 1), edge(2, 0)];
+
+    let layout = layered_left_right(&nodes, &edges);
+
+    assert!(
+        layout.nodes[1].x < layout.nodes[2].x,
+        "b -> c points forward"
+    );
+    assert!(
+        layout.nodes[2].x < layout.nodes[0].x,
+        "c -> a points forward"
+    );
+}
+
+#[test]
+fn a_cycle_is_cut_at_the_first_key_of_a_source_component() {
+    // Two cycles, x <-> y and p <-> q, with y -> p linking them. Only the x/y
+    // cycle has no edge coming in from the rest of the graph, so the cut lands
+    // there even though `p` sorts first.
+    let nodes = vec![
+        node("p", 50.0, 20.0),
+        node("q", 50.0, 20.0),
+        node("x", 50.0, 20.0),
+        node("y", 50.0, 20.0),
+    ];
+    let edges = vec![edge(0, 1), edge(1, 0), edge(2, 3), edge(3, 2), edge(3, 0)];
+
+    let layout = layered_left_right(&nodes, &edges);
+
+    let column = |index: usize| layout.nodes[index].x;
+    assert!(column(2) < column(3), "x -> y points forward");
+    assert!(column(3) < column(0), "y -> p points forward");
+    assert!(column(0) < column(1), "p -> q points forward");
+}
+
+#[test]
 fn the_same_input_always_lays_out_the_same_way() {
     let (nodes, edges) = small_tree();
 
@@ -240,6 +285,38 @@ fn the_radial_layout_centres_the_focal_node() {
     assert_eq!(first.y + first.height / 2.0, 100.0);
     // A node outside the neighbourhood goes in the grid below the circle.
     assert_eq!((layout.nodes[3].x, layout.nodes[3].y), (0.0, 850.0));
+}
+
+fn overlaps(a: PlacedNode, b: PlacedNode) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+#[test]
+fn the_radial_grid_places_unrelated_nodes_from_their_real_sizes() {
+    // Nothing joins the hub, so every other node goes in the four-column grid. The
+    // first one is tall and the second wider than a cell; a fixed stride stacked
+    // the fifth node into the first and the third into the second.
+    let nodes = vec![
+        node("hub", 100.0, 40.0),
+        node("a", 100.0, 200.0),
+        node("b", 500.0, 20.0),
+        node("c", 100.0, 20.0),
+        node("d", 100.0, 20.0),
+        node("e", 100.0, 20.0),
+    ];
+
+    let layout = radial(&nodes, &[], 0);
+
+    for (first, placed) in layout.nodes.iter().enumerate() {
+        for (second, other) in layout.nodes.iter().enumerate().skip(first + 1) {
+            assert!(
+                !overlaps(*placed, *other),
+                "node {first} {placed:?} overlaps node {second} {other:?}"
+            );
+        }
+    }
+    // The grid still starts at the left edge, below the circle.
+    assert_eq!((layout.nodes[1].x, layout.nodes[1].y), (0.0, 850.0));
 }
 
 #[test]
@@ -411,4 +488,39 @@ fn a_deep_tree_chain_runs_one_column_per_level() {
 #[test]
 fn an_empty_tree_is_an_empty_layout() {
     assert_eq!(layered_tree_right(&[], &[]), DiagramLayout::empty());
+}
+
+#[test]
+fn edges_between_cycles_always_point_forward() {
+    // A source feeds a cycle, which feeds a second cycle, which feeds a node with
+    // only a self edge. Every edge that leaves a cycle must point to the right.
+    let nodes: Vec<LayoutNode> = (0..6)
+        .map(|index| node(&format!("k{}", (index * 37) % 101), 50.0, 20.0))
+        .collect();
+    let edges = vec![
+        edge(5, 0),
+        edge(0, 1),
+        edge(1, 0),
+        edge(1, 2),
+        edge(2, 3),
+        edge(3, 2),
+        edge(3, 4),
+        edge(4, 4),
+    ];
+
+    let layout = layered_left_right(&nodes, &edges);
+
+    let column = |index: usize| layout.nodes[index].x;
+    assert!(
+        column(5) < column(0),
+        "the source sits before the first cycle"
+    );
+    assert!(
+        column(1) < column(2),
+        "the first cycle sits before the second"
+    );
+    assert!(
+        column(3) < column(4),
+        "the second cycle sits before the self edge"
+    );
 }

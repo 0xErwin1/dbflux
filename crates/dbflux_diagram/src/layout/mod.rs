@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f32::consts::PI as PI_F32;
 
 use petgraph::Direction as EdgeDirection;
+use petgraph::algo::tarjan_scc;
 use petgraph::prelude::{DiGraph, NodeIndex};
-use petgraph::visit::EdgeRef;
+use petgraph::visit::{EdgeRef, NodeFiltered};
 
 /// Horizontal gutter between two layers of the layered layout. Each layer starts
 /// after the widest node of the previous one, so a wide node can never overlap
@@ -22,6 +23,8 @@ const NODE_SPACING_Y: f32 = 64.0;
 const CELL_WIDTH: f32 = 360.0;
 const COMPACT_CELL_SPACING_X: f32 = 48.0;
 const COMPACT_CELL_SPACING_Y: f32 = 48.0;
+/// Columns of the grid that holds the nodes a radial layout does not ring.
+const RADIAL_GRID_COLUMNS: usize = 4;
 
 /// A box to place: its size and the key that breaks every ordering tie.
 #[derive(Clone, Debug, PartialEq)]
@@ -244,10 +247,10 @@ fn assign_layers(graph: &Graph<'_>) -> BTreeMap<usize, Vec<NodeIndex>> {
             }
         }
 
-        // No source left: everything unplaced sits inside a cycle. Cut it at the
-        // first key still standing and treat the edges that closed the cycle as
-        // back edges.
-        let Some(&cut) = remaining.iter().find(|idx| !placed.contains(*idx)) else {
+        // No source left: every unplaced node sits inside a cycle or behind one.
+        // Cut a cycle nothing else points into, so the nodes behind it are still
+        // placed after it, and treat the edges that closed it as back edges.
+        let Some(cut) = cycle_cut(graph, &remaining, &placed) else {
             break;
         };
         pending_incoming.insert(cut, 0);
@@ -265,6 +268,47 @@ fn assign_layers(graph: &Graph<'_>) -> BTreeMap<usize, Vec<NodeIndex>> {
     }
 
     layers
+}
+
+/// The node to cut a cycle open at when no unplaced node is a source.
+///
+/// The unplaced nodes are split into strongly connected components, and the cut
+/// is the first node, in key order, of a component that no other unplaced
+/// component points into. Cutting anywhere else would place that node before a
+/// cycle that still points at it, leaving a backward edge the cut did not need.
+fn cycle_cut(
+    graph: &Graph<'_>,
+    remaining: &[NodeIndex],
+    placed: &HashSet<NodeIndex>,
+) -> Option<NodeIndex> {
+    let unplaced = NodeFiltered::from_fn(&graph.graph, |idx| !placed.contains(&idx));
+    let mut component_of: HashMap<NodeIndex, usize> = HashMap::new();
+    for (component, members) in tarjan_scc(&unplaced).into_iter().enumerate() {
+        for idx in members {
+            component_of.insert(idx, component);
+        }
+    }
+
+    let mut entered: HashSet<usize> = HashSet::new();
+    for edge in graph.graph.edge_references() {
+        if let (Some(from), Some(to)) = (
+            component_of.get(&edge.source()),
+            component_of.get(&edge.target()),
+        ) && from != to
+        {
+            entered.insert(*to);
+        }
+    }
+
+    remaining
+        .iter()
+        .copied()
+        .find(|idx| {
+            component_of
+                .get(idx)
+                .is_some_and(|component| !entered.contains(component))
+        })
+        .or_else(|| remaining.iter().copied().find(|idx| !placed.contains(idx)))
 }
 
 /// Reorders the nodes inside each layer to reduce edge crossings.
@@ -401,15 +445,37 @@ pub fn compact_grid(nodes: &[LayoutNode], edges: &[LayoutEdge]) -> DiagramLayout
     }
 
     let cols = ((count as f32).sqrt().ceil() as usize).max(1);
-    let rows = count.div_ceil(cols);
 
     let mut sorted: Vec<NodeIndex> = graph.graph.node_indices().collect();
     graph.sort_by_key(&mut sorted);
 
+    let mut positions: HashMap<NodeIndex, (f32, f32)> = HashMap::new();
+    let (total_width, total_height) =
+        place_in_grid(&graph, &sorted, cols, (0.0, 0.0), &mut positions);
+
+    graph.into_layout(&positions, total_width, total_height)
+}
+
+/// Places `nodes` row by row in `cols` columns from `origin`, and returns the
+/// width and height of the grid.
+///
+/// Every row is as tall as its tallest node and every column as wide as the
+/// widest node (at least [`CELL_WIDTH`]), so no two nodes overlap whatever their
+/// sizes.
+fn place_in_grid(
+    graph: &Graph<'_>,
+    nodes: &[NodeIndex],
+    cols: usize,
+    origin: (f32, f32),
+    positions: &mut HashMap<NodeIndex, (f32, f32)>,
+) -> (f32, f32) {
+    let cols = cols.max(1);
+    let rows = nodes.len().div_ceil(cols);
+
     // First pass: per-row max heights and the widest node.
     let mut row_max_heights = vec![0.0_f32; rows];
     let mut max_node_width = 0.0_f32;
-    for (i, &idx) in sorted.iter().enumerate() {
+    for (i, &idx) in nodes.iter().enumerate() {
         let (width, height) = graph.size(idx);
         if let Some(slot) = row_max_heights.get_mut(i / cols) {
             *slot = slot.max(height);
@@ -431,15 +497,14 @@ pub fn compact_grid(nodes: &[LayoutNode], edges: &[LayoutEdge]) -> DiagramLayout
     // Cell width based on the widest node.
     let cell_width = max_node_width.max(CELL_WIDTH);
 
-    let mut positions: HashMap<NodeIndex, (f32, f32)> = HashMap::new();
-    for (i, &idx) in sorted.iter().enumerate() {
+    for (i, &idx) in nodes.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
-        let x = col as f32 * (cell_width + COMPACT_CELL_SPACING_X);
+        let x = origin.0 + col as f32 * (cell_width + COMPACT_CELL_SPACING_X);
         let Some(&y) = row_y_offsets.get(row) else {
             continue;
         };
-        positions.insert(idx, (x, y));
+        positions.insert(idx, (x, origin.1 + y));
     }
 
     let total_width = cols as f32 * (cell_width + COMPACT_CELL_SPACING_X);
@@ -448,7 +513,7 @@ pub fn compact_grid(nodes: &[LayoutNode], edges: &[LayoutEdge]) -> DiagramLayout
         .map(|&y| y + row_max_heights.last().copied().unwrap_or(0.0))
         .unwrap_or(0.0_f32);
 
-    graph.into_layout(&positions, total_width, total_height)
+    (total_width, total_height)
 }
 
 /// Radial layout: the `focal` node at the centre, the nodes it shares an edge
@@ -521,19 +586,13 @@ pub fn radial(nodes: &[LayoutNode], edges: &[LayoutEdge], focal: usize) -> Diagr
     graph.sort_by_key(&mut other_indices);
 
     let grid_start_y = cy + radius + 150.0;
-    let grid_cols = 4;
-    for (i, &idx) in other_indices.iter().enumerate() {
-        let height = graph.size(idx).1;
-        let col = i % grid_cols;
-        let row = i / grid_cols;
-        positions.insert(
-            idx,
-            (
-                col as f32 * (CELL_WIDTH + COMPACT_CELL_SPACING_X),
-                grid_start_y + row as f32 * (height + COMPACT_CELL_SPACING_Y),
-            ),
-        );
-    }
+    place_in_grid(
+        &graph,
+        &other_indices,
+        RADIAL_GRID_COLUMNS,
+        (0.0, grid_start_y),
+        &mut positions,
+    );
 
     // Bounding box of every node plus a 100px margin.
     let rects: Vec<(f32, f32, f32, f32)> = positions
