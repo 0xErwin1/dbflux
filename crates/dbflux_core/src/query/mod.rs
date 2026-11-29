@@ -88,7 +88,7 @@ pub use time_macros::{contains_time_macros, substitute_time_macros};
 pub use transfer::TransferColumn;
 pub use tx_vocab::TransactionVocab;
 pub use types::{
-    ColumnKind, ColumnMeta, QueryHandle, QueryRequest, QueryResult, QueryResultShape,
+    ActiveQuery, ColumnKind, ColumnMeta, QueryHandle, QueryRequest, QueryResult, QueryResultShape,
     ResolvedWindow, Row, SERVER_NOTICES_METADATA_KEY, ServerNotice,
 };
 pub use visual_query::AggregateSpec as VisualAggregateSpec;

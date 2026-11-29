@@ -4,17 +4,17 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CodeGenCapabilities, CodeGenerator, CollectionBrowseRequest, CollectionChildrenPage,
-    CollectionChildrenRequest, CollectionCountRequest, CollectionRef, ConnectionProfile,
-    CrudResult, CustomTypeInfo, DatabaseInfo, DbConfig, DbError, DbKind, DbSchemaInfo,
-    DescribeRequest, DocumentDelete, DocumentInsert, DocumentUpdate, DriverCapabilities,
-    DriverFormDef, DriverMetadata, EventPage, EventQuery, ExplainRequest, ExportFieldHint,
-    FormFieldKind, FormValues, LanguageService, NoOpCodeGenerator, QueryHandle, QueryLanguage,
-    QueryRequest, QueryResult, RelationRef, RoutineInfo, RowDelete, RowInsert, RowPatch,
-    SchemaColumnInfo, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaSnapshot, SemanticPlan,
-    SemanticPlanner, SemanticRequest, SqlDialect, SqlGenerationRequest, SqlLanguageService,
-    TableAlterPlanner, TableBrowseRequest, TableCountRequest, TableCreationMetadata, TableInfo,
-    Value, ViewInfo,
+    ActiveQuery, CodeGenCapabilities, CodeGenerator, CollectionBrowseRequest,
+    CollectionChildrenPage, CollectionChildrenRequest, CollectionCountRequest, CollectionRef,
+    ConnectionProfile, CrudResult, CustomTypeInfo, DatabaseInfo, DbConfig, DbError, DbKind,
+    DbSchemaInfo, DescribeRequest, DocumentDelete, DocumentInsert, DocumentUpdate,
+    DriverCapabilities, DriverFormDef, DriverMetadata, EventPage, EventQuery, ExplainRequest,
+    ExportFieldHint, FormFieldKind, FormValues, LanguageService, NoOpCodeGenerator, QueryHandle,
+    QueryLanguage, QueryRequest, QueryResult, RelationRef, RoutineInfo, RowDelete, RowInsert,
+    RowPatch, SchemaColumnInfo, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaSnapshot,
+    SemanticPlan, SemanticPlanner, SemanticRequest, SqlDialect, SqlGenerationRequest,
+    SqlLanguageService, TableAlterPlanner, TableBrowseRequest, TableCountRequest,
+    TableCreationMetadata, TableInfo, Value, ViewInfo,
     config::DriverKey,
     data::key_value::{
         HashDeleteRequest, HashSetRequest, KeyBulkGetRequest, KeyDeleteRequest, KeyExistsRequest,
@@ -1229,6 +1229,23 @@ pub trait Connection: Send + Sync {
         Err(DbError::NotSupported(
             "Query cancellation not supported".to_string(),
         ))
+    }
+
+    /// The statement this connection is running right now.
+    ///
+    /// A driver that reports `Running` must also implement
+    /// `cancel_if_running`, so a delayed cancel stops only that statement.
+    fn active_query(&self) -> ActiveQuery {
+        ActiveQuery::Untracked
+    }
+
+    /// Cancel `query` only while it is still the running statement.
+    ///
+    /// Returns `Ok(())` without contacting the server when `query` already
+    /// finished. The default cancels whatever is running, for drivers that
+    /// report `ActiveQuery::Untracked`.
+    fn cancel_if_running(&self, _query: &QueryHandle) -> Result<(), DbError> {
+        self.cancel_active()
     }
 
     /// Get a cancel handle for this connection.

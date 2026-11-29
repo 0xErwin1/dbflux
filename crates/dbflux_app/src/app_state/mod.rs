@@ -2433,15 +2433,15 @@ impl AppState {
     /// connection lock held by the running query) and callers run on the UI
     /// thread. The query's own task reports the cancellation when it ends.
     ///
-    /// Only `cancel_active` is called. Calling the cancel handle as well
-    /// sends a second server cancel request, which the server may apply to
-    /// the next statement run on the same connection.
+    /// Only the statement running at this call is cancelled; see
+    /// `dispatch_driver_cancel`.
     pub fn cancel_query_for_target(&self, target: &dbflux_core::TaskTarget) {
         if let Some(connection) = self.facade.connections.connection_for_task_target(target) {
             let driver = connection.metadata().display_name.clone();
+            let statement = connection.active_query();
 
             if let Err(error) =
-                dispatch_driver_cancel(connection, self.cancel_dispatch_failures.clone())
+                dispatch_driver_cancel(connection, statement, self.cancel_dispatch_failures.clone())
             {
                 record_cancel_failure(&self.cancel_dispatch_failures, driver, error);
             }
@@ -3568,19 +3568,36 @@ fn record_cancel_failure(sink: &CancelFailureSink, driver: String, error: String
 /// Returns an error only when the thread cannot start. A failure of the
 /// driver call itself happens later, on that thread, and lands in `sink`.
 ///
-/// Only `cancel_active` is called. Calling the cancel handle as well sends a
-/// second server cancel request, which the server may apply to the next
-/// statement run on the same connection.
+/// `statement` is what the connection was running when the cancel was
+/// requested. A running statement is cancelled only while it still runs, so
+/// a cancel that reaches the driver late cannot stop the next statement. An
+/// idle connection gets no cancel. A driver that does not track its
+/// statement gets `cancel_active`.
+///
+/// The cancel handle is never called as well: it sends a second server
+/// cancel request, which the server may apply to the next statement run on
+/// the same connection.
 fn dispatch_driver_cancel(
     connection: Arc<dyn dbflux_core::Connection>,
+    statement: dbflux_core::ActiveQuery,
     sink: CancelFailureSink,
 ) -> Result<(), String> {
+    let query = match statement {
+        dbflux_core::ActiveQuery::Idle => return Ok(()),
+        dbflux_core::ActiveQuery::Running(query) => Some(query),
+        dbflux_core::ActiveQuery::Untracked => None,
+    };
     let driver = connection.metadata().display_name.clone();
 
     std::thread::Builder::new()
         .name("dbflux-query-cancel".to_string())
         .spawn(move || {
-            if let Err(error) = connection.cancel_active() {
+            let cancelled = match &query {
+                Some(query) => connection.cancel_if_running(query),
+                None => connection.cancel_active(),
+            };
+
+            if let Err(error) = cancelled {
                 record_cancel_failure(&sink, driver, error.to_string());
             }
         })
@@ -3602,7 +3619,11 @@ fn driver_cancel_hook_with(
     connection: Option<Arc<dyn dbflux_core::Connection>>,
     sink: CancelFailureSink,
     messages: CancelMessages,
-    dispatch: impl Fn(Arc<dyn dbflux_core::Connection>, CancelFailureSink) -> Result<(), String>
+    dispatch: impl Fn(
+        Arc<dyn dbflux_core::Connection>,
+        dbflux_core::ActiveQuery,
+        CancelFailureSink,
+    ) -> Result<(), String>
     + Send
     + Sync
     + 'static,
@@ -3619,7 +3640,9 @@ fn driver_cancel_hook_with(
             };
         }
 
-        match dispatch(connection, sink.clone()) {
+        let statement = connection.active_query();
+
+        match dispatch(connection, statement, sink.clone()) {
             Ok(()) => dbflux_core::CancelOutcome::Requested,
             Err(error) => dbflux_core::CancelOutcome::DeliveryFailed {
                 reason: (messages.not_sent)(&driver, &error),
