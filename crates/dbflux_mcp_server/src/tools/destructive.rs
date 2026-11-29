@@ -242,11 +242,15 @@ impl DbFluxServer {
         if connection.metadata().category == DatabaseCategory::Document {
             let delete =
                 DocumentDelete::new(table.to_string(), DocumentFilter::new(filter.clone())).many();
-            let result = Self::execute_connection_blocking(connection.clone(), move |connection| {
-                connection
-                    .delete_document(&delete)
-                    .map_err(|e| format!("Delete error: {}", e))
-            })
+            let result = Self::execute_connection_blocking(
+                connection.clone(),
+                crate::execution::DriverWork::PointOfNoReturn,
+                move |connection| {
+                    connection
+                        .delete_document(&delete)
+                        .map_err(|e| format!("Delete error: {}", e))
+                },
+            )
             .await?;
 
             return Ok((serde_json::json!({ "deleted": result.affected_rows }), None));
@@ -255,21 +259,25 @@ impl DbFluxServer {
         let mutation = Self::build_relational_delete_mutation(table, filter, returning)?;
         let semantic_request = SemanticRequest::Mutation(mutation);
 
-        let result = Self::execute_connection_blocking(connection.clone(), move |c| {
-            let plan = c
-                .plan_semantic_request(&semantic_request)
-                .map_err(|e| format!("Delete planning error: {}", e))?;
-            let sql_text = plan.primary_query().map(|q| q.text.clone());
-            let planned_query = plan
-                .primary_query()
-                .cloned()
-                .ok_or_else(|| "driver returned no executable query".to_string())?;
-            let request = planned_query.into_query_request();
-            let result = c
-                .execute(&request)
-                .map_err(|e| format!("Delete error: {}", e))?;
-            Ok((result, sql_text))
-        })
+        let result = Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |c| {
+                let plan = c
+                    .plan_semantic_request(&semantic_request)
+                    .map_err(|e| format!("Delete planning error: {}", e))?;
+                let sql_text = plan.primary_query().map(|q| q.text.clone());
+                let planned_query = plan
+                    .primary_query()
+                    .cloned()
+                    .ok_or_else(|| "driver returned no executable query".to_string())?;
+                let request = planned_query.into_query_request();
+                let result = c
+                    .execute(&request)
+                    .map_err(|e| format!("Delete error: {}", e))?;
+                Ok((result, sql_text))
+            },
+        )
         .await?;
 
         let (query_result, sql_text) = result;
@@ -316,16 +324,20 @@ impl DbFluxServer {
         let sql_for_audit = sql.clone();
 
         let request = QueryRequest::new(&sql);
-        Self::execute_connection_blocking(connection.clone(), move |connection| {
-            connection
-                .execute(&request)
-                .map_err(|e| format!("Truncate error: {}", e))
-                .map(|result| {
-                    #[cfg(feature = "telemetry")]
-                    crate::helper::observe_query_result(&result);
-                    drop(result);
-                })
-        })
+        Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |connection| {
+                connection
+                    .execute(&request)
+                    .map_err(|e| format!("Truncate error: {}", e))
+                    .map(|result| {
+                        #[cfg(feature = "telemetry")]
+                        crate::helper::observe_query_result(&result);
+                        drop(result);
+                    })
+            },
+        )
         .await?;
 
         Ok((
@@ -370,16 +382,20 @@ impl DbFluxServer {
         let sql_for_audit = sql.clone();
 
         let request = QueryRequest::new(&sql);
-        Self::execute_connection_blocking(connection.clone(), move |connection| {
-            connection
-                .execute(&request)
-                .map_err(|e| format!("Drop table error: {}", e))
-                .map(|result| {
-                    #[cfg(feature = "telemetry")]
-                    crate::helper::observe_query_result(&result);
-                    drop(result);
-                })
-        })
+        Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |connection| {
+                connection
+                    .execute(&request)
+                    .map_err(|e| format!("Drop table error: {}", e))
+                    .map(|result| {
+                        #[cfg(feature = "telemetry")]
+                        crate::helper::observe_query_result(&result);
+                        drop(result);
+                    })
+            },
+        )
         .await?;
 
         Ok((
@@ -407,16 +423,20 @@ impl DbFluxServer {
         let sql_for_audit = sql.clone();
 
         let request = QueryRequest::new(&sql);
-        Self::execute_connection_blocking(connection.clone(), move |connection| {
-            connection
-                .execute(&request)
-                .map_err(|e| format!("Drop database error: {}", e))
-                .map(|result| {
-                    #[cfg(feature = "telemetry")]
-                    crate::helper::observe_query_result(&result);
-                    drop(result);
-                })
-        })
+        Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |connection| {
+                connection
+                    .execute(&request)
+                    .map_err(|e| format!("Drop database error: {}", e))
+                    .map(|result| {
+                        #[cfg(feature = "telemetry")]
+                        crate::helper::observe_query_result(&result);
+                        drop(result);
+                    })
+            },
+        )
         .await?;
 
         Ok((

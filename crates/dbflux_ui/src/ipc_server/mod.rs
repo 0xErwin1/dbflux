@@ -1,3 +1,4 @@
+use crate::app::AppStateChanged;
 use crate::ui::views::workspace::Workspace;
 use dbflux_ipc::{
     APP_CONTROL_VERSION, framing,
@@ -5,11 +6,18 @@ use dbflux_ipc::{
 };
 use gpui::*;
 use interprocess::local_socket::{Listener as IpcListener, traits::Listener as _};
+use mcp_executions::{McpExecutionRegistration, McpExecutions};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod mcp_executions;
+
+#[cfg(all(test, unix, not(feature = "telemetry")))]
+mod no_telemetry_tests;
 
 #[cfg(feature = "telemetry")]
 use dbflux_core::observability::usage::{UsageFeature, UsageTicket};
@@ -17,12 +25,9 @@ use dbflux_core::observability::usage::{UsageFeature, UsageTicket};
 use dbflux_ui_base::AppStateEntity;
 #[cfg(feature = "telemetry")]
 use std::sync::{
-    Arc,
     atomic::{AtomicU8, AtomicUsize, Ordering},
     mpsc::SyncSender,
 };
-#[cfg(feature = "telemetry")]
-use std::time::Instant;
 #[cfg(feature = "telemetry")]
 use uuid::Uuid;
 
@@ -381,25 +386,33 @@ impl IpcServer {
         cx: &mut App,
     ) {
         let (cmd_tx, cmd_rx): (Sender<IpcCommand>, Receiver<IpcCommand>) = mpsc::channel();
+        let executions = Arc::new(McpExecutions::new());
 
         #[cfg(feature = "telemetry")]
         let (counter_tx, counter_rx) = mpsc::sync_channel(COUNTER_CAPACITY);
 
-        thread::spawn(move || {
-            accept_loop(
-                listener,
-                cmd_tx,
-                std::sync::Arc::new(auth_token),
-                #[cfg(feature = "telemetry")]
-                counter_tx,
-            );
+        thread::spawn({
+            let executions = executions.clone();
+            move || {
+                accept_loop(
+                    listener,
+                    cmd_tx,
+                    Arc::new(auth_token),
+                    executions,
+                    #[cfg(feature = "telemetry")]
+                    counter_tx,
+                );
+            }
         });
+
+        let rows = ExecutionRows::new(executions.clone(), workspace.read(cx).app_state().clone());
 
         cx.spawn(async move |cx| {
             process_commands(
                 cmd_rx,
                 workspace,
                 window,
+                rows,
                 #[cfg(feature = "telemetry")]
                 counter_rx,
                 #[cfg(feature = "telemetry")]
@@ -421,7 +434,8 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 fn accept_loop(
     listener: IpcListener,
     cmd_tx: Sender<IpcCommand>,
-    auth_token: std::sync::Arc<String>,
+    auth_token: Arc<String>,
+    executions: Arc<McpExecutions>,
     #[cfg(feature = "telemetry")] counter_tx: SyncSender<CounterCommand>,
 ) {
     #[cfg(feature = "telemetry")]
@@ -434,9 +448,10 @@ fn accept_loop(
                     let cmd_tx = cmd_tx.clone();
                     let auth_token = auth_token.clone();
                     let counter_tx = counter_tx.clone();
+                    let executions = executions.clone();
                     let in_flight = in_flight.clone();
                     thread::spawn(move || {
-                        serve_connection(stream, &cmd_tx, &auth_token, &counter_tx);
+                        serve_connection(stream, &cmd_tx, &auth_token, &executions, &counter_tx);
                         in_flight.fetch_sub(1, Ordering::AcqRel);
                     });
                     continue;
@@ -447,6 +462,7 @@ fn accept_loop(
                     stream,
                     &cmd_tx,
                     &auth_token,
+                    &executions,
                     #[cfg(feature = "telemetry")]
                     &counter_tx,
                 );
@@ -466,12 +482,14 @@ fn serve_connection<S: io::Read + io::Write>(
     stream: S,
     cmd_tx: &Sender<IpcCommand>,
     auth_token: &str,
+    executions: &McpExecutions,
     #[cfg(feature = "telemetry")] counter_tx: &SyncSender<CounterCommand>,
 ) {
     if let Err(error) = handle_connection(
         stream,
         cmd_tx,
         auth_token,
+        executions,
         #[cfg(feature = "telemetry")]
         counter_tx,
         #[cfg(feature = "telemetry")]
@@ -485,6 +503,7 @@ fn handle_connection<S: io::Read + io::Write>(
     mut stream: S,
     cmd_tx: &Sender<IpcCommand>,
     expected_auth_token: &str,
+    executions: &McpExecutions,
     #[cfg(feature = "telemetry")] counter_tx: &SyncSender<CounterCommand>,
     #[cfg(feature = "telemetry")] counter_reply_timeout: Duration,
 ) -> io::Result<()> {
@@ -558,8 +577,55 @@ fn handle_connection<S: io::Read + io::Write>(
             },
             counter_reply_timeout,
         ),
+        // A build without telemetry declares these messages only to keep the
+        // wire positions fixed; it answers that telemetry is unavailable.
+        #[cfg(not(feature = "telemetry"))]
+        IpcMessage::BeginMcpToolUsage { .. } => {
+            IpcResponse::McpToolUsageCapability { capability: None }
+        }
+        #[cfg(not(feature = "telemetry"))]
+        IpcMessage::FinishMcpToolUsage { .. } => {
+            IpcResponse::McpToolUsageFinished { accepted: false }
+        }
         IpcMessage::Ping => IpcResponse::Pong {
             version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        // The registration is tracked here, on the socket thread, so the answer
+        // is only `true` once the panel really holds the execution: a reply that
+        // promises tracking it does not have stops the process from reporting
+        // the call at all.
+        IpcMessage::RegisterMcpExecution {
+            execution_id,
+            client_id,
+            tool,
+            connection_id,
+            profile_name,
+            classification: _,
+        } => IpcResponse::McpExecutionRegistered {
+            accepted: executions.register(
+                McpExecutionRegistration {
+                    execution_id,
+                    client_id,
+                    tool,
+                    connection_id,
+                    profile_name,
+                },
+                Instant::now(),
+            ),
+        },
+        IpcMessage::PollMcpExecution {
+            execution_id,
+            state,
+            cancel_outcome,
+        } => IpcResponse::McpExecutionCancelRequested {
+            cancel: executions.poll(execution_id, state, cancel_outcome, Instant::now()),
+        },
+        IpcMessage::FinishMcpExecution {
+            execution_id,
+            status,
+            cancel_outcome,
+        } => IpcResponse::McpExecutionFinished {
+            accepted: executions.finish(execution_id, status, cancel_outcome),
         },
         IpcMessage::OpenScript { path } => {
             let path = path.canonicalize().unwrap_or(path);
@@ -607,10 +673,41 @@ fn handle_connection<S: io::Read + io::Write>(
     Ok(())
 }
 
+/// The MCP tool executions the window shows, and the state whose tasks panel
+/// lists them.
+struct ExecutionRows {
+    executions: Arc<McpExecutions>,
+    owner: Entity<crate::app::AppStateEntity>,
+}
+
+impl ExecutionRows {
+    fn new(executions: Arc<McpExecutions>, owner: Entity<crate::app::AppStateEntity>) -> Self {
+        Self { executions, owner }
+    }
+
+    /// Turns every execution the socket thread tracks into a task the panel
+    /// shows, and settles the ones that ended or stopped reporting.
+    ///
+    /// This runs on the UI thread, so a task and the registry entry it follows
+    /// are never mutated at the same time by two threads.
+    fn follow(&self, cx: &mut App) {
+        self.owner.update(cx, |state, cx| {
+            if self
+                .executions
+                .sync(state.tasks_mut(), Instant::now())
+                .changed()
+            {
+                cx.emit(AppStateChanged);
+            }
+        });
+    }
+}
+
 async fn process_commands(
     cmd_rx: Receiver<IpcCommand>,
     workspace: Entity<Workspace>,
     window: AnyWindowHandle,
+    rows: ExecutionRows,
     #[cfg(feature = "telemetry")] counter_rx: Receiver<CounterCommand>,
     #[cfg(feature = "telemetry")] app_state: WeakEntity<AppStateEntity>,
     cx: AsyncApp,
@@ -618,9 +715,10 @@ async fn process_commands(
     #[cfg(feature = "telemetry")]
     let mut ledger = CounterLedger::new();
     loop {
-        #[cfg(feature = "telemetry")]
         cx.update(|cx| {
-            process_counter_commands(&counter_rx, &app_state, &mut ledger, Instant::now(), cx)
+            #[cfg(feature = "telemetry")]
+            process_counter_commands(&counter_rx, &app_state, &mut ledger, Instant::now(), cx);
+            rows.follow(cx);
         });
         match cmd_rx.try_recv() {
             Ok(cmd) => {

@@ -170,7 +170,7 @@ where
     use dbflux_core::observability::usage::{UsageController, UsageFeature};
     use dbflux_ipc::{
         AppControlRequest, AppControlResponse,
-        framing::{recv_telemetry_msg, send_telemetry_msg},
+        framing::{recv_app_control_msg, send_app_control_msg},
         protocol::{IpcMessage, IpcResponse},
     };
     let mut middleware = GovernanceMiddleware::new(state);
@@ -193,7 +193,7 @@ where
         let mut finishes = Vec::new();
         while let Some(mut stream) = owner_streams.pop_front() {
             let request: AppControlRequest = tokio::select! {
-                request = recv_telemetry_msg(&mut stream) => match request {
+                request = recv_app_control_msg(&mut stream) => match request {
                     Ok(request) => request,
                     Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(error) => panic!("private request: {error}"),
@@ -228,7 +228,7 @@ where
                 }
                 _ => panic!("unexpected private request"),
             };
-            send_telemetry_msg(
+            send_app_control_msg(
                 &mut stream,
                 &AppControlResponse::ok(request.request_id, body),
             )
@@ -260,7 +260,7 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
     use dbflux_core::observability::usage::{UsageController, UsageFeature};
     use dbflux_ipc::{
         AppControlRequest, AppControlResponse,
-        framing::{recv_telemetry_msg, send_telemetry_msg},
+        framing::{recv_app_control_msg, send_app_control_msg},
         protocol::{IpcMessage, IpcResponse},
     };
     use rmcp::{ServiceExt, model::CallToolRequestParams};
@@ -288,7 +288,7 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
         let mut steps = Vec::new();
         while let Some(mut stream) = owner_streams.pop_front() {
             let request: AppControlRequest = tokio::select! {
-                request = recv_telemetry_msg(&mut stream) => request.expect("private request"),
+                request = recv_app_control_msg(&mut stream) => request.expect("private request"),
                 _ = &mut stop_receive => break,
             };
             assert_eq!(request.auth_token.as_deref(), Some("private-fixture-auth"));
@@ -353,7 +353,7 @@ async fn telemetry_normal_dispatch_credits_fresh_completed_calls() {
                 }
                 _ => panic!("unexpected private message"),
             };
-            send_telemetry_msg(
+            send_app_control_msg(
                 &mut stream,
                 &AppControlResponse::ok(request.request_id, body),
             )
@@ -1720,4 +1720,26 @@ fn watch_command_on_windows_is_a_powershell_call() {
         command_prefix(r"C:\Program Files\DBFlux's\dbflux.exe", true),
         r"& 'C:\Program Files\DBFlux''s\dbflux.exe'"
     );
+}
+
+/// A call whose audit write failed answers the client an error, so the panel
+/// must not show it as completed: both failures and successes are reported.
+#[test]
+fn an_audit_failure_is_reported_as_a_failed_call() {
+    let served = CallToolResult::success(vec![ContentBlock::text("rows")]);
+    let audited: Result<(), McpError> = Ok(());
+    let audit_failed: Result<(), McpError> =
+        Err(McpError::internal_error("audit store unavailable", None));
+    let handler_failed: Result<CallToolResult, McpError> =
+        Err(McpError::internal_error("handler failed", None));
+
+    assert!(
+        !reported_as_failed(&Ok(served.clone()), &audited),
+        "a call the handler and the audit both completed is reported as completed"
+    );
+    assert!(
+        reported_as_failed(&Ok(served), &audit_failed),
+        "the client receives the audit error, so the call failed"
+    );
+    assert!(reported_as_failed(&handler_failed, &audited));
 }

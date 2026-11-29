@@ -492,15 +492,17 @@ async fn run_script_query(
         read_only,
     };
 
-    let outcome = DbFluxServer::execute_connection_blocking(connection, move |connection| {
-        match connection.execute(&request) {
+    let outcome = DbFluxServer::execute_connection_blocking(
+        connection,
+        crate::execution::DriverWork::for_classification(classification),
+        move |connection| match connection.execute(&request) {
             Ok(result) => Ok(Ok(result)),
             Err(DbError::NotSupported(reason)) if request.read_only.is_required() => {
                 Ok(Err(reason))
             }
             Err(error) => Err(format!("Query execution failed: {}", error)),
-        }
-    })
+        },
+    )
     .await?;
 
     let result = match outcome {

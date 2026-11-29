@@ -320,6 +320,20 @@ Cuando el perfil de una conexión tiene **Solo lectura** activado en el Connecti
 
 El servidor MCP lee el ajuste de `dbflux.db` en cada llamada, así que un cambio hecho en la GUI se aplica a la siguiente llamada sin reiniciar el servidor. Si el servidor no puede leer el archivo, trata la conexión como de solo lectura.
 
+### Cancelar una llamada a una tool
+
+Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el servidor detiene la llamada hasta donde la base de datos lo permite, y nunca responde que detuvo un trabajo que sigue en ejecución:
+
+- **Aún no se envió nada.** Una llamada cancelada antes de que su sentencia llegue a la base de datos no envía nada y responde `Cancelled before anything was sent to the database.`
+- **Lecturas y metadatos.** La mayoría de las lecturas (`select_data`, `count_records`, las tools de esquema, `explain_query`) se ejecutan en la conexión que comparten todas las peticiones, con cualquier driver, así que cancelar podría detener la sentencia de otra petición: siguen hasta que la base de datos las termina y la llamada devuelve su resultado. Solo una lectura que se ejecuta en su propia sesión aislada (hoy DuckDB) se detiene con la cancelación de consultas del driver.
+- **Escrituras, DDL, llamadas destructivas y scripts de escritura.** Una vez enviada la sentencia no hay vuelta atrás: la sentencia, y las sentencias restantes de la misma operación, se ejecutan hasta que la base de datos las termina, y la llamada devuelve su resultado.
+
+Mientras la ventana de DBFlux está abierta, una llamada en ejecución aparece también en su panel de tareas en segundo plano, y el botón Cancelar de esa fila sigue las mismas reglas: una llamada que aún no envió nada se detiene, mientras que una llamada sobre una conexión compartida o después de su punto de no retorno responde que no se puede cancelar y muestra el motivo en la fila. La fila muestra **Cancelando** desde la solicitud hasta que el proceso informa qué logró la cancelación, incluso para una llamada que se negará a detener: una cancelación que rechaza (una conexión compartida, una llamada después de su punto de no retorno o una petición que no pudo entregar) devuelve la fila a **En ejecución** con ese motivo mientras la llamada continúa, y nunca muestra **Cancelada** mientras el trabajo sigue en ejecución.
+
+La fila es best effort. Aparece solo cuando la ventana abierta acepta el registro, que se envía en segundo plano, así que una llamada muy corta puede terminar antes de que aparezca su fila. En cualquier caso la llamada se ejecuta exactamente igual; solo falta la fila.
+
+El servidor registra en el log el resultado de cada cancelación.
+
 ## 6. Policies y roles integrados
 
 Se incluyen tres policies y tres roles como built-ins inmutables. Siempre están

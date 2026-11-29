@@ -68,6 +68,10 @@ pub enum TaskKind {
     /// A connection probe run from the connection form. Interactive like a
     /// query, so it does not count toward the background task cap.
     TestConnection,
+    /// One tool call the standalone `dbflux mcp` process reports to the
+    /// running window. The description names the tool, so the row reads
+    /// "MCP · select_data".
+    McpTool,
 }
 
 impl TaskKind {
@@ -89,6 +93,7 @@ impl TaskKind {
             TaskKind::KeyMutation => "Key Mutation",
             TaskKind::DumpAnalysis => "Dump Analysis",
             TaskKind::TestConnection => "Test Connection",
+            TaskKind::McpTool => "MCP",
         }
     }
 
@@ -160,8 +165,10 @@ pub enum CancelOutcome {
     Requested,
     /// The work cannot be stopped.
     NotSupported { reason: String },
-    /// The stop could not be delivered this time. The task stays as it was,
-    /// cancellable, so the user can try again.
+    /// The stop could not be delivered this time. The manager leaves the task
+    /// as it was, cancellable, so the user can try again. A hook whose delivery
+    /// cannot be retried keeps that fact itself and answers `NotSupported` for
+    /// every later request instead of accepting one it cannot deliver.
     DeliveryFailed { reason: String },
 }
 
@@ -688,12 +695,21 @@ impl TaskManager {
     /// statement already sent) and records why, so the UI can show the reason
     /// next to the disabled cancel control. Later cancel requests are refused
     /// and leave the task and its token untouched.
+    ///
+    /// A task that already reads `Cancelling` goes back to `Running`: nothing
+    /// is being stopped after all, so claiming a cancel is in progress would
+    /// be a lie. This is how a remote worker that answers a cancel request
+    /// with `NotSupported` settles the row (an MCP tool call on a shared
+    /// connection, for example).
     pub fn mark_point_of_no_return(&mut self, id: TaskId, reason: impl Into<String>) {
         if let Some(task) = self.tasks.get_mut(&id)
             && !task.status.is_terminal()
         {
             task.accepts_cancel = false;
             task.cancel_unavailable_reason = Some(reason.into());
+            if task.status == TaskStatus::Cancelling {
+                task.status = TaskStatus::Running;
+            }
         }
     }
 
@@ -885,6 +901,23 @@ impl TaskManager {
                     task.settles_with_children = true;
                     return false;
                 }
+                task.finish(TaskStatus::Cancelled);
+                self.settle_ancestors(id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Settles a task as `Cancelled` from its worker's final report, whether
+    /// or not the panel asked for the cancel. A cancel that came from outside
+    /// the panel (the MCP client's own cancellation, for example) leaves the
+    /// task `Running`, and it must not keep reading `Running` once the work is
+    /// gone. Returns `false` and changes nothing for a task that already
+    /// finished.
+    pub fn settle_cancelled(&mut self, id: TaskId) -> bool {
+        match self.tasks.get_mut(&id) {
+            Some(task) if !task.status.is_terminal() => {
                 task.finish(TaskStatus::Cancelled);
                 self.settle_ancestors(id);
                 true

@@ -246,21 +246,24 @@ impl DbFluxServer {
 
         let conn = connection.clone();
         let connection_id = connection_id.to_string();
-        let databases = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            #[allow(clippy::large_enum_variant)]
-            conn.list_databases().map_err(|e| {
-                error_messages::schema_operation_error(
-                    "list databases",
-                    &connection_id,
-                    None,
-                    None,
-                    None,
-                    e,
-                )
-            })
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?;
+        let databases = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || -> Result<_, String> {
+                #[allow(clippy::large_enum_variant)]
+                conn.list_databases().map_err(|e| {
+                    error_messages::schema_operation_error(
+                        "list databases",
+                        &connection_id,
+                        None,
+                        None,
+                        None,
+                        e,
+                    )
+                })
+            },
+        )
+        .await?;
 
         let databases = databases?;
         let items: Vec<serde_json::Value> = databases
@@ -297,21 +300,24 @@ impl DbFluxServer {
         let conn = connection.clone();
         let connection_id = connection_id.to_string();
         let database = database.map(|d| d.to_string());
-        let snapshot = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            #[allow(clippy::large_enum_variant)]
-            conn.schema().map_err(|e| {
-                error_messages::schema_operation_error(
-                    "list schemas",
-                    &connection_id,
-                    database.as_deref(),
-                    None,
-                    None,
-                    e,
-                )
-            })
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?;
+        let snapshot = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || -> Result<_, String> {
+                #[allow(clippy::large_enum_variant)]
+                conn.schema().map_err(|e| {
+                    error_messages::schema_operation_error(
+                        "list schemas",
+                        &connection_id,
+                        database.as_deref(),
+                        None,
+                        None,
+                        e,
+                    )
+                })
+            },
+        )
+        .await?;
 
         let snapshot = snapshot?;
 
@@ -341,10 +347,13 @@ impl DbFluxServer {
         let conn = connection.clone();
         let db_name = database.to_string();
         #[allow(clippy::result_large_err)]
-        let db_schema = tokio::task::spawn_blocking(move || conn.schema_for_database(&db_name))
-            .await
-            .map_err(|e| format!("Blocking task failed: {}", e))?
-            .map_err(|e| format!("Schema error: {}", e))?;
+        let db_schema = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || conn.schema_for_database(&db_name),
+        )
+        .await?
+        .map_err(|e| format!("Schema error: {}", e))?;
 
         let collections: Vec<serde_json::Value> = db_schema
             .tables
@@ -393,21 +402,24 @@ impl DbFluxServer {
         let database = database.map(|d| d.to_string());
         let schema_str = schema.map(|s| s.to_string());
         let schema_for_closure = schema_str.clone();
-        let schema_snapshot = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            #[allow(clippy::large_enum_variant)]
-            conn.schema().map_err(|e| {
-                error_messages::schema_operation_error(
-                    "list tables",
-                    &connection_id,
-                    database.as_deref(),
-                    schema_for_closure.as_deref(),
-                    None,
-                    e,
-                )
-            })
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?;
+        let schema_snapshot = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || -> Result<_, String> {
+                #[allow(clippy::large_enum_variant)]
+                conn.schema().map_err(|e| {
+                    error_messages::schema_operation_error(
+                        "list tables",
+                        &connection_id,
+                        database.as_deref(),
+                        schema_for_closure.as_deref(),
+                        None,
+                        e,
+                    )
+                })
+            },
+        )
+        .await?;
 
         let schema_snapshot = schema_snapshot?;
 
@@ -513,22 +525,25 @@ impl DbFluxServer {
         let error_schema = schema.map(str::to_string);
         let error_name = name.to_string();
 
-        let outcome = tokio::task::spawn_blocking(move || {
-            conn.describe_table(&request).map_err(|e| {
-                let message = error_messages::schema_operation_error(
-                    "describe object",
-                    &error_connection_id,
-                    error_database.as_deref(),
-                    error_schema.as_deref(),
-                    Some(&error_name),
-                    &e,
-                );
+        let outcome = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || {
+                conn.describe_table(&request).map_err(|e| {
+                    let message = error_messages::schema_operation_error(
+                        "describe object",
+                        &error_connection_id,
+                        error_database.as_deref(),
+                        error_schema.as_deref(),
+                        Some(&error_name),
+                        &e,
+                    );
 
-                CallFailure::from_driver(message, &e)
-            })
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?;
+                    CallFailure::from_driver(message, &e)
+                })
+            },
+        )
+        .await?;
 
         match outcome {
             Ok(result) => Ok(serialize_query_result(&result)),

@@ -779,6 +779,7 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - **取消钩子**：可选的 `CancelHook` 在 `request_cancel` 内运行（不得阻塞），返回 `CancelOutcome`：`Stopped`（工作已停止）、`Requested`（已请求停止，由工作线程确认）或 `NotSupported { reason }`（任务保持 `Running`，面板显示原因，例如驱动无法取消正在运行的命令）。
 - **不可回退点**：工作线程在执行无法撤销的步骤（如发送 DDL）之前调用 `enter_point_of_no_return(id, reason)`。此后取消被拒绝，面板会禁用取消并显示原因。
 - **阶段**：带有 `parent` 的 `TaskRequest` 会注册子任务；`pending()` 将其注册为 `Pending`，直到 `activate`。取消父任务会取消其子任务，从未开始的子任务以 `Skipped` 结束，显示为“未开始”。
+- **MCP 执行**：窗口打开期间，独立的 `dbflux mcp` 进程通过 app control 注册每个正在运行的调用（`crates/dbflux_ui/src/ipc_server/mcp_executions/`）。IPC 循环为每次调用持有一个 `TaskKind::McpTool` 任务（`MCP · select_data`），其取消钩子请求进程停止该调用。从请求取消到进程报告取消结果期间，该行显示 `Cancelling`，即使进程将拒绝停止该调用也是如此：进程拒绝的取消——所有请求共享的连接、已越过不可回退点的调用，或无法投递的请求——会把该行连同原因恢复为 `Running`，调用继续运行；只有进程报告调用在发送任何内容之前结束时才显示 `Cancelled`。轮询中断的调用会以该原因标记为失败，而不会一直列为运行中。注册是尽力而为的：只有打开的窗口接受注册时才会出现该行，而在注册到达之前就结束的短调用根本没有行；无论哪种情况，调用的执行都完全相同。
 - **规则**：在 `WorkerAcknowledged` 下，只有当工作确实停止时，任务才显示为 `Cancelled`；工作可能仍在运行时，状态是 `Cancelling`，或带原因的 `Running`，绝不是 `Cancelled`。`Immediate` 是旧策略：它立即显示为 `Cancelled`，并不确认工作已停止，因此只用于工作会被丢弃或无人观察的场景，或尚未迁移到 `WorkerAcknowledged` 的任务。
 
 ```mermaid
@@ -792,6 +793,7 @@ stateDiagram-v2
     Running --> Cancelled: Immediate, or hook reports Stopped
     Running --> Cancelling: WorkerAcknowledged, or hook reports Requested
     Running --> Running: NotSupported or point of no return (cancel refused with a reason)
+    Cancelling --> Running: the work refuses the cancel, with the reason
     Cancelling --> Cancelled: worker acknowledges
     Cancelling --> Completed: work finished anyway
     Cancelling --> Failed

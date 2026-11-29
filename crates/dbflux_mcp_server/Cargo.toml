@@ -13,7 +13,7 @@ name = "dbflux_mcp_server"
 path = "src/lib.rs"
 
 [features]
-telemetry = ["dbflux_core/telemetry", "dbflux_ipc/telemetry", "dep:interprocess", "interprocess/tokio", "tokio/net", "tokio/time"]
+telemetry = ["dbflux_core/telemetry", "dbflux_ipc/telemetry"]
 sqlite = ["dbflux_driver_sqlite"]
 postgres = ["dbflux_driver_postgres"]
 mysql = ["dbflux_driver_mysql"]
@@ -34,8 +34,10 @@ dbflux_policy = { workspace = true }
 dbflux_approval = { workspace = true }
 dbflux_audit = { workspace = true }
 dbflux_storage = { workspace = true }
-dbflux_ipc = { workspace = true }
-interprocess = { workspace = true, optional = true }
+dbflux_ipc = { workspace = true, features = ["app-control-client"] }
+# The app-control client, which shows and cancels executions in the running GUI,
+# is core behaviour and not part of the `telemetry` feature.
+interprocess = { workspace = true }
 
 # Optional driver crates
 dbflux_driver_sqlite = { workspace = true, optional = true }
@@ -60,7 +62,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 # Async runtime
-tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "sync", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "net", "sync", "macros", "time"] }
+tokio-util = "0.7"
 
 # Utilities
 uuid = { workspace = true }

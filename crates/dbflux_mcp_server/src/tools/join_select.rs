@@ -688,10 +688,13 @@ impl DbFluxServer {
     ) -> Result<QueryResult, CallFailure> {
         let conn = connection.clone();
         #[allow(clippy::result_large_err)]
-        let result = tokio::task::spawn_blocking(move || conn.execute(&query_request))
-            .await
-            .map_err(|e| format!("Blocking task failed: {}", e))?
-            .map_err(|e| CallFailure::from_driver(format!("Select error: {}", e), &e))?;
+        let result = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || conn.execute(&query_request),
+        )
+        .await?
+        .map_err(|e| CallFailure::from_driver(format!("Select error: {}", e), &e))?;
 
         Ok(result)
     }
