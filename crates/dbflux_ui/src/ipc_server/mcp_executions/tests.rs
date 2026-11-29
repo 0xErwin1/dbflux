@@ -276,7 +276,8 @@ fn a_cancel_that_cannot_be_delivered_is_shown_and_never_reads_cancelled() {
         CancelOutcome::NotSupported {
             reason: reason.to_string()
         },
-        "the process never retries a delivery it already lost"
+        "the MCP cancel token is one-shot, so a delivery it already lost is never retried and \
+         the row stays non-cancellable"
     );
 }
 

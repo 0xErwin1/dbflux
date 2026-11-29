@@ -18,13 +18,15 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 
 use dbflux_core::{
-    CancelOutcome, DriverCapabilities, DriverMetadata, ExecutionSession, ExecutionSessionFactory,
-    QueryResult, TableBrowseRequest,
+    CancelOutcome, ColumnInfo, DriverCapabilities, DriverMetadata, ExecutionSession,
+    ExecutionSessionFactory, PreparedTableAlter, QueryResult, TableAlterOutcome, TableAlterPlanner,
+    TableAlterPreview, TableAlterRequest, TableAlterRoute, TableBrowseRequest, TableInfo,
 };
 use dbflux_mcp::{
     ConnectionPolicyAssignmentDto, ToolPolicyDto, TrustedClientDto, builtin_policies, builtin_roles,
 };
 use dbflux_policy::{ConnectionPolicyAssignment, PolicyBindingScope};
+use dbflux_test_support::FakeTableDetails;
 use rmcp::model::{CallToolRequestParams, RequestId};
 use rmcp::service::{RequestContext, serve_directly};
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -584,9 +586,9 @@ async fn cancel_while_the_session_opens_sends_nothing_and_reads_stopped() {
 
     execution.cancel();
     // While `open()` is blocked the worker has not reached its dispatch point,
-    // so the cancel must not read as a refusal: nothing is recorded until the
-    // worker skips the statement.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // so the cancel must not read as a refusal: nothing is recorded once the
+    // runner has read the cancel, and the worker skips the statement.
+    execution.cancel_decided().await;
     assert_eq!(
         execution.cancel_outcome(),
         None,
@@ -837,6 +839,304 @@ async fn cancel_during_preparation_sends_nothing_and_closes_the_session() {
         "the session is finished exactly once"
     );
     assert_eq!(session_driver.stats().cancel_active_calls, 0);
+}
+
+/// A connection whose ALTER plan the test observes and gates, while every other
+/// call goes to the fake driver. The real `alter_table` tool path runs its own
+/// metadata lookup and preparation through this connection, so a cancel can be
+/// placed exactly between the preparation and the statement it sends.
+struct PlannedAlterRoot {
+    inner: Arc<dyn Connection>,
+    planner: GatedAlterPlanner,
+}
+
+impl Connection for PlannedAlterRoot {
+    fn metadata(&self) -> &DriverMetadata {
+        self.inner.metadata()
+    }
+
+    fn ping(&self) -> Result<(), DbError> {
+        self.inner.ping()
+    }
+
+    fn close(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn execute(&self, request: &QueryRequest) -> Result<QueryResult, DbError> {
+        self.inner.execute(request)
+    }
+
+    fn cancel(&self, handle: &QueryHandle) -> Result<(), DbError> {
+        self.inner.cancel(handle)
+    }
+
+    fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+        self.inner.schema()
+    }
+
+    fn kind(&self) -> DbKind {
+        self.inner.kind()
+    }
+
+    fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+        self.inner.schema_loading_strategy()
+    }
+
+    fn dialect(&self) -> &dyn SqlDialect {
+        self.inner.dialect()
+    }
+
+    fn table_details(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<TableInfo, DbError> {
+        self.inner.table_details(database, schema, table)
+    }
+
+    fn table_alter_planner(&self) -> Option<&dyn TableAlterPlanner> {
+        let planner: &dyn TableAlterPlanner = &self.planner;
+        Some(planner)
+    }
+}
+
+/// The driver-owned half of the plan: it reports that it prepared and then
+/// blocks the dispatch point until the test releases it, recording any
+/// statement the plan actually sends.
+struct GatedAlterPlanner {
+    prepared: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+    executed: Arc<Mutex<Vec<String>>>,
+}
+
+/// The test's half of a gated ALTER plan: what it observes, what it releases and
+/// the statements the plan sent.
+struct GatedAlter {
+    planner: GatedAlterPlanner,
+    prepared: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+    executed: Arc<Mutex<Vec<String>>>,
+}
+
+impl GatedAlter {
+    fn new() -> Self {
+        let (prepared, prepared_receiver) = mpsc::channel();
+        let (release, release_receiver) = mpsc::channel::<()>();
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        Self {
+            planner: GatedAlterPlanner {
+                prepared: Mutex::new(Some(prepared)),
+                release: Mutex::new(Some(release_receiver)),
+                executed: Arc::clone(&executed),
+            },
+            prepared: prepared_receiver,
+            release,
+            executed,
+        }
+    }
+}
+
+impl GatedAlterPlanner {
+    fn take_release(&self) -> Option<mpsc::Receiver<()>> {
+        self.release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+impl TableAlterPlanner for GatedAlterPlanner {
+    fn prepare(
+        &self,
+        _request: &TableAlterRequest,
+    ) -> Result<Box<dyn PreparedTableAlter>, DbError> {
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(prepared) = prepared {
+            prepared.send(()).map_err(|_| {
+                DbError::query_failed("the test stopped watching the prepared plan")
+            })?;
+        }
+
+        Ok(Box::new(GatedPreparedAlter {
+            preview: TableAlterPreview {
+                route: TableAlterRoute::Native,
+                statements: vec![GATED_ALTER.to_string()],
+                warnings: Vec::new(),
+                table_atomic: true,
+                driver_managed: false,
+            },
+            release: Mutex::new(self.take_release()),
+            executed: Arc::clone(&self.executed),
+        }))
+    }
+}
+
+/// The statement the gate records when the plan is executed.
+const GATED_ALTER: &str = "ALTER TABLE items DROP COLUMN note";
+
+struct GatedPreparedAlter {
+    preview: TableAlterPreview,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+    executed: Arc<Mutex<Vec<String>>>,
+}
+
+impl PreparedTableAlter for GatedPreparedAlter {
+    fn preview(&self) -> &TableAlterPreview {
+        let release = self
+            .release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(release) = release {
+            release
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the test should release the prepared plan");
+        }
+        &self.preview
+    }
+
+    fn execute(self: Box<Self>) -> Result<TableAlterOutcome, DbError> {
+        let Self {
+            preview, executed, ..
+        } = *self;
+        executed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(preview.statements);
+        Ok(TableAlterOutcome {
+            statement_count: 1,
+            table_atomic: true,
+        })
+    }
+}
+
+fn items_table() -> TableInfo {
+    TableInfo {
+        name: "items".to_string(),
+        schema: None,
+        columns: Some(vec![ColumnInfo {
+            name: "note".to_string(),
+            type_name: "TEXT".to_string(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            enum_values: None,
+        }]),
+        indexes: None,
+        foreign_keys: None,
+        constraints: None,
+        sample_fields: None,
+        presentation: Default::default(),
+        child_items: None,
+        storage_hints: None,
+        pseudo_columns: Box::default(),
+    }
+}
+
+/// Runs `alter_table` through the tool's own entry point on a connection whose
+/// plan waits between its preparation and its dispatch point. `cancel` fires the
+/// request's token while the plan waits there. Returns the tool's answer and
+/// every statement the plan sent.
+async fn alter_table_while_the_plan_waits(
+    cancel: bool,
+) -> (
+    Result<rmcp::model::CallToolResult, rmcp::model::ErrorData>,
+    Vec<String>,
+) {
+    let profile = fake_postgres_profile();
+    let connection_id = profile.id.to_string();
+    let driver = FakeDriver::new(DbKind::Postgres)
+        .with_table_details("items", FakeTableDetails::Info(Box::new(items_table())));
+    let inner = driver.connect_arc(&profile).expect("the fake connects");
+    let GatedAlter {
+        planner,
+        prepared,
+        release,
+        executed,
+    } = GatedAlter::new();
+
+    let state = test_state_with_driver(
+        "postgres",
+        Arc::new(driver.clone()) as Arc<dyn DbDriver>,
+        profile.clone(),
+    );
+    allow_every_tool(&state, &connection_id).await;
+    cache_connection(
+        &state,
+        &connection_id,
+        Arc::new(PlannedAlterRoot { inner, planner }),
+    )
+    .await;
+
+    let token = CancellationToken::new();
+    let arguments = serde_json::json!({
+        "connection_id": connection_id,
+        "table": "items",
+        "operations": [{ "action": "drop_column", "column": "note" }],
+    });
+    let running = tokio::spawn({
+        let token = token.clone();
+        async move { call_tool_with_token(&state, "alter_table", arguments, token).await }
+    });
+
+    tokio::task::block_in_place(|| prepared.recv_timeout(Duration::from_secs(5)))
+        .expect("the tool should prepare its ALTER plan");
+    assert_eq!(
+        driver.table_details_calls(),
+        1,
+        "the tool reads the table before it plans the change"
+    );
+    if cancel {
+        token.cancel();
+    }
+    release.send(()).expect("release the prepared plan");
+
+    let result = running.await.expect("the tool task should join");
+    let executed = executed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    (result, executed)
+}
+
+/// S3: a cancel that lands after the statement was prepared and before the tool
+/// dispatches it sends nothing. The gate in `alter_table_impl` is what decides
+/// that, so this exercises it instead of reading the source for its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_after_preparation_sends_no_alter_table() {
+    let (result, executed) = alter_table_while_the_plan_waits(true).await;
+
+    let error = result.expect_err("a cancelled ALTER TABLE must fail");
+    assert!(
+        error
+            .message
+            .contains(crate::execution::CANCELLED_BEFORE_SEND),
+        "the call must say it sent nothing: {error:?}"
+    );
+    assert!(
+        executed.is_empty(),
+        "no ALTER may reach the driver after a cancel: {executed:?}"
+    );
+}
+
+/// The same fixture without a cancel sends the prepared statement, so the test
+/// above fails on a gate that refuses everything rather than on the cancel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_alter_table_without_a_cancel_reaches_the_driver() {
+    let (result, executed) = alter_table_while_the_plan_waits(false).await;
+
+    result.expect("an uncancelled ALTER TABLE runs");
+    assert_eq!(
+        executed,
+        vec![GATED_ALTER.to_string()],
+        "the prepared statement reaches the driver once the call is not cancelled"
+    );
 }
 
 /// D: a cancel that lands after the database lookup and before the version probe

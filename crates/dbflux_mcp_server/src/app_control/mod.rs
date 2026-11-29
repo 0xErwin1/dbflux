@@ -8,7 +8,8 @@
 //! A request holds one absolute deadline: the authentication token read, the
 //! connect, the write and the reply all share it, so a slow token read leaves a
 //! GUI no fresh budget and the whole request still fits in
-//! [`TRANSACTION_TIMEOUT`].
+//! [`TRANSACTION_TIMEOUT`]. The transport is handed that same instant and skips
+//! any step it can no longer start, so an expired budget cannot still write.
 
 use dbflux_ipc::{
     APP_CONTROL_VERSION,
@@ -107,15 +108,23 @@ where
         .await
         .ok()?
         .ok()?;
-    let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
-    transaction(connection, Some(token), body, budget, minimum_minor).await
+    transaction(connection, Some(token), body, deadline, minimum_minor).await
 }
 
+/// Whether the request's one deadline is spent, so there is no time left to
+/// start a step of it.
+fn spent(deadline: tokio::time::Instant) -> bool {
+    tokio::time::Instant::now() >= deadline
+}
+
+/// One request on the transport, bound by the same absolute `deadline`: a step
+/// that only starts once the deadline is spent is not started at all, because
+/// the timer would otherwise poll a ready future first and let it through.
 async fn transaction<S, F>(
     connection: F,
     token: Option<String>,
     body: IpcMessage,
-    deadline: Duration,
+    deadline: tokio::time::Instant,
     minimum_minor: u16,
 ) -> Option<IpcResponse>
 where
@@ -123,23 +132,41 @@ where
     F: Future<Output = io::Result<S>>,
 {
     let token = token?;
-    tokio::time::timeout(deadline, async move {
-        let stream = connection.await.ok()?;
-        let request = AppControlRequest::new(Uuid::new_v4().as_u128() as u64, Some(token), body);
-        exchange(stream, &request, minimum_minor).await
-    })
-    .await
-    .ok()
-    .flatten()
+    if spent(deadline) {
+        return None;
+    }
+
+    let stream = tokio::time::timeout_at(deadline, connection)
+        .await
+        .ok()?
+        .ok()?;
+    if spent(deadline) {
+        return None;
+    }
+
+    let request = AppControlRequest::new(Uuid::new_v4().as_u128() as u64, Some(token), body);
+    exchange(stream, &request, minimum_minor, deadline).await
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     request: &AppControlRequest,
     minimum_minor: u16,
+    deadline: tokio::time::Instant,
 ) -> Option<IpcResponse> {
-    send_app_control_msg(&mut stream, request).await.ok()?;
-    let response: AppControlResponse = recv_app_control_msg(&mut stream).await.ok()?;
+    tokio::time::timeout_at(deadline, send_app_control_msg(&mut stream, request))
+        .await
+        .ok()?
+        .ok()?;
+    let response: AppControlResponse =
+        tokio::time::timeout_at(deadline, recv_app_control_msg(&mut stream))
+            .await
+            .ok()?
+            .ok()?;
+    // A reply only read once the budget was spent is not a reply in time.
+    if spent(deadline) {
+        return None;
+    }
     if !response
         .protocol_version
         .is_compatible_with(APP_CONTROL_VERSION)

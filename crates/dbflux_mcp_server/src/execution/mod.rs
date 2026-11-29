@@ -97,6 +97,10 @@ pub(crate) struct ToolExecution {
     /// Whether any driver call of this execution was sent. A cancel only means
     /// "nothing was sent" while this is `false`.
     dispatched: AtomicBool,
+    /// Test-only signal: fires once the runner of a cancelled call read the
+    /// token and decided what it may do about the worker.
+    #[cfg(test)]
+    cancel_decided: tokio::sync::Notify,
 }
 
 impl ToolExecution {
@@ -107,6 +111,8 @@ impl ToolExecution {
             phase: Mutex::new(Phase::Idle),
             cancel_outcome: Mutex::new(None),
             dispatched: AtomicBool::new(false),
+            #[cfg(test)]
+            cancel_decided: tokio::sync::Notify::new(),
         })
     }
 
@@ -176,6 +182,28 @@ impl ToolExecution {
     pub(crate) fn record(&self, outcome: CancelOutcome) {
         log::info!("MCP tool execution cancel outcome: {outcome:?}");
         *lock(&self.cancel_outcome) = Some(outcome);
+    }
+
+    /// Test hook: waits until a cancel of this execution reached its runner and
+    /// the runner decided what it may do about the worker. A test that slept
+    /// instead would only hope the runner got there before it looked.
+    #[cfg(test)]
+    pub(crate) async fn cancel_decided(&self) {
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.cancel_decided.notified(),
+        )
+        .await;
+        assert!(
+            waited.is_ok(),
+            "the runner never read the cancel of its execution"
+        );
+    }
+
+    /// Wakes a test waiting in [`ToolExecution::cancel_decided`].
+    #[cfg(test)]
+    fn mark_cancel_decided(&self) {
+        self.cancel_decided.notify_one();
     }
 }
 
@@ -420,6 +448,8 @@ where
             reason: POINT_OF_NO_RETURN_REASON.to_string(),
         });
     }
+    #[cfg(test)]
+    execution.mark_cancel_decided();
     settle(join_result(handle.await)?, Some(&execution))
 }
 
@@ -451,6 +481,8 @@ where
     if started.has_started() {
         execution.record(request_driver_cancel(target).await);
     }
+    #[cfg(test)]
+    execution.mark_cancel_decided();
     settle(join_result(handle.await)?, Some(&execution))
 }
 

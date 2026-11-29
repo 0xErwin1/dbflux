@@ -4,6 +4,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) const TOKEN: &str = "private-fixture-auth";
 
+/// Asserts that the GUI side of `peer` observes no request at all: the read
+/// either times out or ends at the closed stream, and only a message fails.
+async fn assert_no_request_written(peer: &mut tokio::io::DuplexStream) {
+    let read = tokio::time::timeout(
+        Duration::from_millis(1),
+        recv_app_control_msg::<_, AppControlRequest>(peer),
+    )
+    .await;
+    assert!(
+        !matches!(read, Ok(Ok(_))),
+        "no request may be written once the deadline is spent"
+    );
+}
+
+/// The absolute instant a request starting now must finish by.
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + TRANSACTION_TIMEOUT
+}
+
 fn ping() -> IpcMessage {
     IpcMessage::Ping
 }
@@ -109,17 +128,64 @@ async fn missing_token_does_not_poll_connection_and_missing_owner_skips() {
         },
     );
     assert!(
-        transaction(connection, None, ping(), TRANSACTION_TIMEOUT, 1)
+        transaction(connection, None, ping(), deadline(), 1)
             .await
             .is_none()
     );
     let missing =
         async { Err::<tokio::io::DuplexStream, _>(io::Error::from(io::ErrorKind::NotFound)) };
     assert!(
-        transaction(missing, Some(TOKEN.into()), ping(), TRANSACTION_TIMEOUT, 1)
+        transaction(missing, Some(TOKEN.into()), ping(), deadline(), 1)
             .await
             .is_none()
     );
+}
+
+/// A deadline that is already spent must not even connect: the transport starts
+/// no step it has no time left for, even when the connection is ready at once.
+#[tokio::test(start_paused = true)]
+async fn a_spent_deadline_never_connects() {
+    let connection = std::future::poll_fn(
+        |_| -> std::task::Poll<io::Result<tokio::io::DuplexStream>> {
+            panic!("a spent deadline must not connect");
+        },
+    );
+    assert!(
+        transaction(
+            connection,
+            Some(TOKEN.into()),
+            ping(),
+            tokio::time::Instant::now(),
+            1,
+        )
+        .await
+        .is_none()
+    );
+}
+
+/// A connection that only opens once the budget is spent must not send: the
+/// request has already failed its deadline, and the reply it would get is not
+/// one in time.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_opens_after_the_deadline_never_sends() {
+    let (stream, mut peer) = tokio::io::duplex(4096);
+    let result = transaction(
+        async move {
+            tokio::time::sleep(TRANSACTION_TIMEOUT).await;
+            Ok(stream)
+        },
+        Some(TOKEN.into()),
+        ping(),
+        deadline(),
+        1,
+    )
+    .await;
+
+    assert!(
+        result.is_none(),
+        "a connection that opens after the deadline answers nothing"
+    );
+    assert_no_request_written(&mut peer).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -137,14 +203,7 @@ async fn single_deadline_includes_connect_and_read_and_closes_resource() {
     };
     let operation = async {
         let started = tokio::time::Instant::now();
-        let result = transaction(
-            connection,
-            Some(TOKEN.into()),
-            ping(),
-            TRANSACTION_TIMEOUT,
-            1,
-        )
-        .await;
+        let result = transaction(connection, Some(TOKEN.into()), ping(), deadline(), 1).await;
         assert!(result.is_none());
         assert_eq!(started.elapsed(), TRANSACTION_TIMEOUT);
     };
@@ -168,7 +227,7 @@ async fn single_deadline_includes_backpressured_write_and_reply_read() {
                 async { Ok(stream) },
                 Some(TOKEN.into()),
                 ping(),
-                TRANSACTION_TIMEOUT,
+                deadline(),
                 1,
             )
             .await
@@ -188,7 +247,7 @@ async fn blocked_write_uses_same_deadline_and_drops_stream() {
             async { Ok(stream) },
             Some(TOKEN.into()),
             ping(),
-            TRANSACTION_TIMEOUT,
+            deadline(),
             1,
         )
         .await
@@ -207,7 +266,7 @@ async fn cancel_read_drops_stream_without_cleanup_task() {
         async { Ok(stream) },
         Some(TOKEN.into()),
         ping(),
-        TRANSACTION_TIMEOUT,
+        deadline(),
         1,
     ));
     tokio::select! {
@@ -217,6 +276,44 @@ async fn cancel_read_drops_stream_without_cleanup_task() {
     drop(operation);
     let mut byte = [0];
     assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+}
+
+/// A token read that spends the whole budget must not open a request.
+///
+/// The deadline is absolute, so authentication that takes all of it leaves the
+/// transport no time at all: a connection that could be used at once must not
+/// be used, and no request may be written after the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_token_read_that_spends_the_budget_never_starts_the_transport() {
+    let (stream, mut peer) = tokio::io::duplex(4096);
+    let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let result = request_within(
+        async {
+            tokio::time::sleep(TRANSACTION_TIMEOUT).await;
+            Ok(TOKEN.to_string())
+        },
+        {
+            let connected = connected.clone();
+            async move {
+                connected.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(stream)
+            }
+        },
+        ping(),
+        1,
+    )
+    .await;
+
+    assert!(
+        result.is_none(),
+        "a deadline spent on authentication leaves no request to make"
+    );
+    assert!(
+        !connected.load(std::sync::atomic::Ordering::SeqCst),
+        "the transport must not start once the deadline is spent"
+    );
+    assert_no_request_written(&mut peer).await;
 }
 
 /// The token read and the transport share one absolute deadline, so a slow
@@ -243,5 +340,43 @@ async fn authentication_and_transport_share_one_deadline() {
         started.elapsed(),
         TRANSACTION_TIMEOUT,
         "authentication and transport spend one budget instead of one each"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_read_once_the_deadline_is_spent_is_not_visible() {
+    let (stream, mut peer) = tokio::io::duplex(4096);
+    let server = async move {
+        let request: AppControlRequest = recv_app_control_msg(&mut peer)
+            .await
+            .expect("the fixture should read the request");
+        tokio::time::sleep(TRANSACTION_TIMEOUT).await;
+        send_app_control_msg(
+            &mut peer,
+            &AppControlResponse::ok(
+                request.request_id,
+                IpcResponse::Pong {
+                    version: "late".into(),
+                },
+            ),
+        )
+        .await
+        .expect("the fixture should write the late reply");
+    };
+
+    let (reply, ()) = tokio::join!(
+        transaction(
+            async { Ok(stream) },
+            Some(TOKEN.into()),
+            ping(),
+            deadline(),
+            1
+        ),
+        server
+    );
+
+    assert!(
+        reply.is_none(),
+        "a reply read at the deadline is not in time"
     );
 }

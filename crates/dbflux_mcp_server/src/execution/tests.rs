@@ -409,8 +409,12 @@ fn a_read_cancelled_while_queued_never_runs() {
         let (started_tx, started) = mpsc::channel();
         let (release, release_rx) = mpsc::channel::<()>();
         let occupying = tokio::task::spawn_blocking(move || {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            started_tx
+                .send(())
+                .expect("the pool fixture should report that it is busy");
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the test should release the pool fixture");
         });
         tokio::task::block_in_place(|| started.recv_timeout(Duration::from_secs(5)))
             .expect("the pool thread should be busy");
@@ -428,9 +432,9 @@ fn a_read_cancelled_while_queued_never_runs() {
 
         execution.cancel();
         // The read waits for a thread and never reaches its dispatch point, so
-        // it sends nothing: a poll taken now must not show a refusal for a
-        // statement that never runs.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // it sends nothing: a poll taken once the runner read the cancel must
+        // not show a refusal for a statement that never runs.
+        execution.cancel_decided().await;
         assert_eq!(
             execution.cancel_outcome(),
             None,
@@ -492,7 +496,7 @@ async fn a_read_cancelled_before_its_dispatch_point_reports_nothing_until_it_ski
         .expect("the read should reach its preparation");
 
     execution.cancel();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    execution.cancel_decided().await;
     assert_eq!(
         execution.cancel_outcome(),
         None,
@@ -568,7 +572,9 @@ fn tools_run_driver_calls_through_run_driver_work() {
 /// The guard reads call expressions, so explaining in a comment why a tool must
 /// not use `spawn_blocking`, or naming it in a diagnostic message, is not a call
 /// and neither the comment nor the message may fail it. The name and its
-/// argument list may also sit on different lines.
+/// argument list may also sit on different lines. A call made through a local
+/// import alias is the same call, and an identifier that merely ends in the
+/// name is another function entirely.
 #[test]
 fn the_spawn_blocking_guard_reads_call_expressions_only() {
     let source = r#"
@@ -586,6 +592,13 @@ fn split_across_lines() {
     tokio::task::spawn_blocking
         (move || 1);
 }
+use tokio::task::spawn_blocking as blocking_pool;
+fn through_an_alias() {
+    blocking_pool(move || 1);
+}
+fn merely_named_like_it() {
+    not_spawn_blocking(move || 1);
+}
 let lifetime: &'static str = "\"";
 "#;
 
@@ -595,26 +608,82 @@ let lifetime: &'static str = "\"";
             "fixture.rs:7".to_string(),
             "fixture.rs:10".to_string(),
             "fixture.rs:13".to_string(),
+            "fixture.rs:18".to_string(),
         ],
-        "only the three real calls are reported, with the line their name is on"
+        "only the real calls are reported, with the line their name is on"
     );
 }
 
-/// The lines of `source` that call `spawn_blocking`, as `path:line` of the name.
+/// The lines of `source` that call the blocking pool, as `path:line` of the
+/// call, whether it names the function directly or through a local alias.
 fn spawn_blocking_calls(path: &str, source: &str) -> Vec<String> {
     let code = code_without_comments_or_literals(source);
 
     let mut calls = Vec::new();
-    let mut cursor = 0;
-    while let Some(found) = code[cursor..].find(SPAWN_BLOCKING) {
-        let name = cursor + found;
-        cursor = name + SPAWN_BLOCKING.len();
-        if starts_a_call(&code[cursor..]) {
-            calls.push(format!("{path}:{}", line_at(&code, name)));
+    for name in blocking_pool_names(&code) {
+        let mut cursor = 0;
+        while let Some(found) = code[cursor..].find(name) {
+            let start = cursor + found;
+            cursor = start + name.len();
+            // Another function whose name merely ends this way is not a call.
+            if continues_identifier(&code, start) {
+                continue;
+            }
+            if starts_a_call(&code[cursor..]) {
+                calls.push((
+                    line_at(&code, start),
+                    format!("{path}:{}", line_at(&code, start)),
+                ));
+            }
         }
     }
 
-    calls
+    calls.sort_by_key(|(line, _)| *line);
+    calls.into_iter().map(|(_, call)| call).collect()
+}
+
+/// Every name the blocking pool is called by in `code`: its own name and each
+/// local alias a `use tokio::task::spawn_blocking as name;` declares, which a
+/// scan for the function's name alone would miss.
+fn blocking_pool_names(code: &str) -> Vec<&str> {
+    let mut names = vec![SPAWN_BLOCKING];
+
+    for line in code.lines() {
+        let declaration = line.trim();
+        if !declaration.starts_with("use ") || !declaration.contains(SPAWN_BLOCKING) {
+            continue;
+        }
+        let Some((path, alias)) = declaration.trim_end_matches(';').rsplit_once(" as ") else {
+            continue;
+        };
+        let alias = alias.trim();
+        if path.trim_end().ends_with(SPAWN_BLOCKING)
+            && is_identifier(alias)
+            && !names.contains(&alias)
+        {
+            names.push(alias);
+        }
+    }
+
+    names
+}
+
+/// Whether `text` is one Rust identifier, as an import alias must be.
+fn is_identifier(text: &str) -> bool {
+    let mut characters = text.chars();
+    let starts = characters
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_');
+    starts && characters.all(|character| character.is_alphanumeric() || character == '_')
+}
+
+/// Whether the character before `index` continues the identifier found there,
+/// so the name is the tail of a longer one such as `not_spawn_blocking`.
+fn continues_identifier(code: &str, index: usize) -> bool {
+    code[..index]
+        .chars()
+        .next_back()
+        .is_some_and(|previous| previous.is_alphanumeric() || previous == '_')
 }
 
 const SPAWN_BLOCKING: &str = "spawn_blocking";
@@ -970,7 +1039,7 @@ async fn cancel_during_write_preparation_after_read_is_not_reported_as_running()
     tokio::task::block_in_place(|| started.recv_timeout(Duration::from_secs(5)))
         .expect("the write should reach its preparation");
     execution.cancel();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    execution.cancel_decided().await;
     release.send(()).expect("release");
 
     let (read, write) = running.await.expect("join");
@@ -1032,8 +1101,13 @@ async fn cancel_after_dispatch_reports_not_supported() {
         CancelTarget::default(),
         DriverWork::PointOfNoReturn,
         move || {
-            let _sent = sent_tx.send(());
-            release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            sent_tx
+                .send(())
+                .expect("the mutation should report that it was sent");
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the test should release the mutation");
+            Ok::<(), String>(())
         },
     )));
     tokio::task::block_in_place(|| sent_rx.recv_timeout(Duration::from_secs(5))).expect("sent");
@@ -1041,7 +1115,7 @@ async fn cancel_after_dispatch_reports_not_supported() {
     execution.cancel();
     wait_for(|| execution.cancel_outcome().is_some()).await;
     release.send(()).expect("release");
-    assert_eq!(running.await.expect("join"), Ok(true));
+    assert_eq!(running.await.expect("join"), Ok(Ok(())));
     assert!(
         matches!(execution.cancel_outcome(), Some(CancelOutcome::NotSupported { reason }) if reason.contains("already sent statements"))
     );

@@ -165,8 +165,10 @@ pub enum CancelOutcome {
     Requested,
     /// The work cannot be stopped.
     NotSupported { reason: String },
-    /// The stop could not be delivered this time. The task stays as it was,
-    /// cancellable, so the user can try again.
+    /// The stop could not be delivered this time. The manager leaves the task
+    /// as it was, cancellable, so the user can try again. A hook whose delivery
+    /// cannot be retried keeps that fact itself and answers `NotSupported` for
+    /// every later request instead of accepting one it cannot deliver.
     DeliveryFailed { reason: String },
 }
 
