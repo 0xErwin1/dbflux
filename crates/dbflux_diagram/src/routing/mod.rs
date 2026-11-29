@@ -359,7 +359,10 @@ fn bundle_lane(
             .or_else(|| clear_lane(preferred, retry, obstacles, &is_free))
             .or_else(|| clear_lane(preferred, normal, obstacles, &is_tightly_free))
             .or_else(|| clear_lane(preferred, retry, obstacles, &is_tightly_free))
-            .unwrap_or_else(|| fallback_lane(preferred, normal, obstacles, &is_free));
+            .unwrap_or_else(|| {
+                let gaps = gaps_between(&taken, normal);
+                fallback_lane(preferred, normal, obstacles, &is_free, &gaps)
+            });
         taken.push(chosen);
     }
     taken.last().copied().unwrap_or(midpoint)
@@ -410,22 +413,50 @@ fn clear_lane(
         })
 }
 
-/// The lane used when no position clears every segment: the first free one
-/// whose vertical leg is clear, then the first free one at all, and only when
-/// every candidate is taken the preferred position.
+/// The lane used when no free position clears every segment: the first free
+/// one whose vertical leg is clear, then the first free one at all, and only
+/// when every position is taken the preferred one.
+///
+/// `gaps` are tried only when no usual candidate is free, so they never change a
+/// lane the candidates already place; they only keep an edge off a taken lane
+/// when the fixed candidates have run out.
 fn fallback_lane(
     preferred: f32,
     search: &LaneSearch,
     obstacles: &[NodeBounds],
     is_free: &dyn Fn(f32) -> bool,
+    gaps: &[f32],
 ) -> f32 {
-    let candidates = lane_candidates(preferred, search, obstacles);
-    candidates
+    let first_free = |list: &[f32]| {
+        list.iter()
+            .copied()
+            .find(|&x| is_free(x) && !search.vertical_blocked(x, obstacles))
+            .or_else(|| list.iter().copied().find(|&x| is_free(x)))
+    };
+    first_free(&lane_candidates(preferred, search, obstacles))
+        .or_else(|| first_free(gaps))
+        .unwrap_or(preferred)
+}
+
+/// The middle of every gap between the lanes already taken and the edges of the
+/// corridor, widest gap first.
+fn gaps_between(taken: &[f32], search: &LaneSearch) -> Vec<f32> {
+    let mut bounds: Vec<f32> = taken
         .iter()
         .copied()
-        .find(|&x| is_free(x) && !search.vertical_blocked(x, obstacles))
-        .or_else(|| candidates.iter().copied().find(|&x| is_free(x)))
-        .unwrap_or(preferred)
+        .filter(|&x| x > search.corridor_low && x < search.corridor_high)
+        .collect();
+    bounds.extend([search.corridor_low, search.corridor_high]);
+    bounds.sort_by(f32::total_cmp);
+    let mut gaps: Vec<(f32, f32)> = bounds
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [low, high] if high > low => Some((high - low, (low + high) / 2.0)),
+            _ => None,
+        })
+        .collect();
+    gaps.sort_by(|a, b| b.0.total_cmp(&a.0));
+    gaps.into_iter().map(|(_, middle)| middle).collect()
 }
 
 /// How far the lane search steps away from the preferred position.

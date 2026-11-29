@@ -520,3 +520,49 @@ fn a_bundle_that_fits_at_half_spacing_keeps_its_normal_spacing() {
         }
     }
 }
+
+#[test]
+fn a_bundle_uses_a_free_gap_before_sharing_a_lane() {
+    // Every stepped, edge and node-side candidate is taken by rank 4, but the gap
+    // between the lanes at 118 and 126 is still free.
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(144.0, 100.0, 100.0, 80.0);
+    let obstacles = [
+        bounds(100.0, 30.0, 18.0, 20.0),
+        bounds(118.0, 30.0, 8.0, 20.0),
+        bounds(126.0, 30.0, 4.0, 20.0),
+        bounds(130.0, 30.0, 14.0, 20.0),
+    ];
+
+    let lanes: Vec<f32> = (0..5)
+        .map(|rank| lane_x(&route_edge(source, target, 20.0, 20.0, rank, 5, &obstacles)))
+        .collect();
+
+    assert_eq!(&lanes[..4], &[130.0, 118.0, 126.0, 114.0], "{lanes:?}");
+    for (index, lane) in lanes.iter().enumerate() {
+        for other in lanes.iter().skip(index + 1) {
+            assert!((lane - other).abs() >= 2.0, "{lanes:?}");
+        }
+    }
+}
+
+#[test]
+fn a_gap_never_replaces_a_free_candidate() {
+    let source = bounds(0.0, 0.0, 123.52, 103.432);
+    let target = bounds(190.8934, -17.759995, 130.696, 84.772);
+    let obstacles = [
+        source,
+        target,
+        bounds(137.99329, 23.231026, 5.46125, 113.7012),
+        bounds(128.91519, -5.143635, 10.5254, 91.5532),
+        bounds(197.22372, 118.64674, 4.3759, 101.7256),
+        bounds(123.45435, 15.620964, 19.957901, 10.0564),
+        bounds(184.57205, 54.26922, 6.2771, 142.6504),
+    ];
+
+    let lane = lane_x(&route_edge(
+        source, target, 97.89944, 16.522366, 4, 5, &obstacles,
+    ));
+
+    assert!((lane - 140.8934).abs() < 1e-3, "{lane}");
+}
