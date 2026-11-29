@@ -189,3 +189,30 @@ fn a_single_exterior_or_self_edge_keeps_its_clearance() {
     let own = route_edge(source, source, 20.0, 50.0, 0, 1, &[]);
     assert_eq!(lane_x(&own), -24.0);
 }
+
+#[test]
+fn gutters_narrower_than_the_anchor_gap_keep_anchors_and_legs() {
+    for gap in [0.001_f32, 0.5, 3.0, 12.0, 23.9] {
+        let left = bounds(0.0, 0.0, 100.0, 80.0);
+        let right = bounds(100.0 + gap, 20.0, 100.0, 80.0);
+        for (source, target) in [(left, right), (right, left)] {
+            let route = route_edge(source, target, 40.0, 40.0, 0, 1, &[]);
+            assert_ends_have_a_direction(&route, &format!("gap {gap}"));
+            assert!(
+                !crosses(&route, source) && !crosses(&route, target),
+                "gap {gap}: the route must stay outside both nodes, {route:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn three_parallel_self_edges_get_three_lanes() {
+    let node = bounds(0.0, 0.0, 120.0, 80.0);
+
+    let lanes: Vec<f32> = (0..3)
+        .map(|rank| lane_x(&route_edge(node, node, 20.0, 50.0, rank, 3, &[])))
+        .collect();
+
+    assert_eq!(lanes, vec![-24.0, -38.0, -52.0]);
+}

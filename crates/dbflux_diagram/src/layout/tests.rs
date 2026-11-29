@@ -489,3 +489,38 @@ fn a_deep_tree_chain_runs_one_column_per_level() {
 fn an_empty_tree_is_an_empty_layout() {
     assert_eq!(layered_tree_right(&[], &[]), DiagramLayout::empty());
 }
+
+#[test]
+fn edges_between_cycles_always_point_forward() {
+    // A source feeds a cycle, which feeds a second cycle, which feeds a node with
+    // only a self edge. Every edge that leaves a cycle must point to the right.
+    let nodes: Vec<LayoutNode> = (0..6)
+        .map(|index| node(&format!("k{}", (index * 37) % 101), 50.0, 20.0))
+        .collect();
+    let edges = vec![
+        edge(5, 0),
+        edge(0, 1),
+        edge(1, 0),
+        edge(1, 2),
+        edge(2, 3),
+        edge(3, 2),
+        edge(3, 4),
+        edge(4, 4),
+    ];
+
+    let layout = layered_left_right(&nodes, &edges);
+
+    let column = |index: usize| layout.nodes[index].x;
+    assert!(
+        column(5) < column(0),
+        "the source sits before the first cycle"
+    );
+    assert!(
+        column(1) < column(2),
+        "the first cycle sits before the second"
+    );
+    assert!(
+        column(3) < column(4),
+        "the second cycle sits before the self edge"
+    );
+}
