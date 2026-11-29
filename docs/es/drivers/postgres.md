@@ -26,7 +26,7 @@ Base de datos relacional open-source avanzada.
   window) en el árbol de schema con un visor de definición de solo lectura.
 - Soporta autenticación, SSL, túnel SSH, y modos de conexión URI/manual. Como en libpq, `verify-ca` valida solo la cadena de certificados y `verify-full` además comprueba el nombre del host.
 - Archivos de certificado TLS: los campos de certificado raíz, certificado de cliente y clave de cliente del Connection Manager, o los parámetros URI de libpq `sslrootcert`, `sslcert` y `sslkey` (por ejemplo `postgresql://user@host/db?sslmode=verify-full&sslrootcert=/path/ca.pem`). Con `verify-ca` y `verify-full` el certificado raíz se agrega a las raíces de confianza; los demás modos no validan la cadena y lo ignoran. El certificado y la clave de cliente se presentan para TLS mutuo en todos los modos excepto `disable`. Los archivos son PEM; la clave de cliente debe ser PKCS#8. Un archivo inexistente, ilegible o inválido, o un certificado de cliente sin su clave (o al revés), hace fallar la conexión con un error que nombra el archivo, antes de cualquier intento de conexión. Con `sslmode=disable` los archivos se ignoran.
-- Soporta cancelación de queries a través de los cancel tokens de PostgreSQL. Una cancelación detiene solo la sentencia que estaba en ejecución cuando se pidió; si llega al driver cuando esa sentencia ya terminó, no se envía. PostgreSQL aplica la cancelación de forma asíncrona, así que una solicitud enviada justo cuando la sentencia termina todavía puede alcanzar la siguiente.
+- Soporta cancelación de queries a través de los cancel tokens de PostgreSQL. Una cancelación apunta a la query que estaba en ejecución cuando se pidió; si llega al driver cuando esa query ya terminó, no se envía. PostgreSQL aplica la cancelación de forma asíncrona, así que una solicitud enviada justo cuando la sentencia termina todavía puede alcanzar la siguiente.
 - Plan de query estructurado (`Connection::query_plan`): ejecuta `EXPLAIN
   (FORMAT JSON)` sobre exactamente un statement, sin `ANALYZE` salvo que se pida un plan analizado, así que el
   statement no se ejecuta, y mapea el árbol del plan (operación, relación,
@@ -166,6 +166,10 @@ Expone snapshots tabulares del estado del servidor en ejecución:
   es de solo lectura.
 - La cancelación es best effort y depende del estado del servidor/sesión en el
   momento de la cancelación.
+- Una cancelación apunta a la solicitud completa, no a una sentencia: en una
+  ejecución de varias sentencias con límite de filas, una cancelación pedida
+  durante una sentencia puede detener una sentencia posterior de la misma
+  ejecución.
 - La generación de código apunta solo a construcciones de PostgreSQL soportadas;
   los IDs de generador no soportados devuelven `NotSupported`.
 - Aplicación de solo lectura: una petición que DBFlux ejecuta sin supervisión como lectura (scripts de `execute_script` en MCP clasificados `Read` o `Metadata`, auto-refresh del editor) se ejecuta en `BEGIN READ ONLY` y se revierte, y se rechaza dentro de una transacción abierta. PostgreSQL rechaza entonces la modificación de datos en la sesión, salvo en las tablas `TEMPORARY`, que una transacción de solo lectura todavía puede modificar, y no impide las funciones con efectos externos como `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend` o los advisory locks; las credenciales de base de datos con privilegios mínimos siguen siendo el límite real. Para detectar una transacción abierta, el driver ejecuta primero una prueba con `SAVEPOINT`, que fuera de una transacción falla con SQLSTATE `25P01` (no hay transacción activa), así que el servidor registra un `ERROR` por cada petición de solo lectura que se ejecuta fuera de una transacción, incluido cada ciclo del auto-refresh del editor.

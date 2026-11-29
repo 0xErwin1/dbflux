@@ -20,7 +20,7 @@ AWS 托管的数据仓库，与 PostgreSQL 线协议兼容。只读。
 - 基于 `information_schema` 的 Schema 探查，覆盖数据库、schema、表、视图与列，并用 `ColumnKind` 分类（时间戳/整数/浮点/文本），与标准 PostgreSQL 的 OID 对应。
 - Redshift 专属的扩展类型（`SUPER`、`VARBYTE`、`GEOMETRY`、`GEOGRAPHY`、`HLLSKETCH`）归类为 `ColumnKind::Text` 并按文本渲染；其他任何无法识别的 OID 都会回退为防御性的 UTF-8 文本解码，而不是直接崩溃。
 - 表详情通过通用的 `TableInfo.storage_hints` 接缝呈现 Redshift 特有的存储元数据（读取自 `SVV_TABLE_INFO` 与 `PG_TABLE_DEF`）：分布键（`KEY`/`EVEN`/`ALL`/`AUTO`，并在适用时给出键列）与排序键（复合或交错，并给出其有序的列）。已声明的主键、外键与唯一约束仍通过标准的核心元数据结构呈现，但每一项都标注为建议性/非强制 —— Redshift 接受但从不强制执行这些约束，也不会据此虚构出索引列表。
-- 查询执行（`SELECT`/浏览）通过标准的 `Connection::execute` 路径返回带类型的列；查询取消通过线协议客户端的取消令牌支持。取消只会停止请求时正在执行的语句；如果取消在该语句结束后才到达驱动，则不会发送。服务器异步应用取消请求，因此在语句结束的瞬间发送的请求仍可能作用于下一条语句。
+- 查询执行（`SELECT`/浏览）通过标准的 `Connection::execute` 路径返回带类型的列；查询取消通过线协议客户端的取消令牌支持。取消针对的是请求时正在执行的语句；如果取消在该语句结束后才到达驱动，则不会发送。服务器异步应用取消请求，因此在语句结束的瞬间发送的请求仍可能作用于下一条语句。
 - `RedshiftErrorFormatter` 把常见的连接与查询失败（超时、连接被拒、认证失败、集群不可达、带 `SQLSTATE` 的查询错误）映射为清晰的、由驱动程序格式化的消息，而不是原始的调试输出。
 - 每次连接都上报 `application_name` 为 `dbflux/<version>`，除非连接 URI 自己设置了 `application_name` 查询参数。
 - 表视图（`TableViewFeatures`）：表的“列”视图从 `pg_attribute` 读取每列的编码（`format_encoding`）、在排序键中的位置（复合或交错）以及分布键，并从 `svv_table_info` 读取表的分布方式、行数、大小（按 1 MB 块计）和未排序比例。“数据”视图增加列选择器，查询中只列出所选的列。参见[列与分区](../TABLE_VIEWS.md)。

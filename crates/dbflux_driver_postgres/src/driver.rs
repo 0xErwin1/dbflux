@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -1277,6 +1277,7 @@ impl PostgresDriver {
                 ssh_tunnel: None,
                 cancel_token,
                 active_query: Arc::new(RwLock::new(None)),
+                cancelled_query: Arc::default(),
                 cancelled: Arc::new(AtomicBool::new(false)),
             }));
         }
@@ -1305,6 +1306,7 @@ impl PostgresDriver {
             ssh_tunnel: None,
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
+            cancelled_query: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }))
     }
@@ -1333,6 +1335,7 @@ impl PostgresDriver {
             ssh_tunnel: None,
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
+            cancelled_query: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }))
     }
@@ -1394,6 +1397,7 @@ impl PostgresDriver {
             ssh_tunnel: Some(tunnel),
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
+            cancelled_query: Arc::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }))
     }
@@ -1506,28 +1510,26 @@ pub struct PostgresConnection {
     ssh_tunnel: Option<SshTunnel>,
     cancel_token: PgCancelToken,
     active_query: Arc<RwLock<Option<Uuid>>>,
+    cancelled_query: Arc<CancelledQuery>,
     cancelled: Arc<AtomicBool>,
 }
 
 struct PostgresCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_token: PgCancelToken,
+    cancelled_query: Arc<CancelledQuery>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl QueryCancelHandle for PostgresCancelHandle {
     fn cancel(&self) -> Result<(), DbError> {
-        self.cancelled.store(true, Ordering::SeqCst);
-
-        if !has_active_query(&self.active_query)? {
+        let Some(query_id) = running_query_id(&self.active_query)? else {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
-        }
+        };
+        self.cancelled_query.mark(query_id);
 
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel query: {}", e);
-            DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-        })?;
+        send_cancel(&self.cancel_token, &self.cancelled)?;
 
         log::info!("[CANCEL] PostgreSQL cancel request sent");
         Ok(())
@@ -1544,12 +1546,64 @@ impl QueryCancelHandle for PostgresCancelHandle {
 /// when it arrives, so a cancel is only sent while the marker is set. Other
 /// calls that hold the client mutex, such as `ping` or schema loads, never
 /// set it and are therefore never cancelled.
-fn has_active_query(active_query: &RwLock<Option<Uuid>>) -> Result<bool, DbError> {
+fn running_query_id(active_query: &RwLock<Option<Uuid>>) -> Result<Option<Uuid>, DbError> {
     let active = active_query
         .read()
         .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
 
-    Ok(active.is_some())
+    Ok(*active)
+}
+
+/// Sends a server cancel and records that it owes a `ROLLBACK`.
+///
+/// Only a cancel that reached the server owes one: the flag is set before the
+/// request goes out, so the cleanup that follows the cancelled statement
+/// always sees it, and put back when the request could not be sent. An idle
+/// cancel never calls this, so it can never make a later cleanup roll back a
+/// transaction no cancel touched.
+fn send_cancel(cancel_token: &PgCancelToken, cancelled: &AtomicBool) -> Result<(), DbError> {
+    let already_owed = cancelled.swap(true, Ordering::SeqCst);
+
+    cancel_token.cancel_query(NoTls).map_err(|e| {
+        if !already_owed {
+            cancelled.store(false, Ordering::SeqCst);
+        }
+        log::error!("[CANCEL] Failed to cancel query: {}", e);
+        DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
+    })
+}
+
+impl PostgresConnection {
+    /// Called when a statement succeeded, while its active-query marker is
+    /// still set.
+    ///
+    /// A successful statement means the session is not in an aborted
+    /// transaction, so a cancel sent earlier no longer owes a `ROLLBACK`,
+    /// even when its caller never ran `cleanup_after_cancel`. Running before
+    /// the marker clears keeps it from erasing a cancel sent for the next
+    /// statement.
+    fn settle_owed_rollback(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The query the last cancel was sent for.
+///
+/// Statement loops stop only when it names their own query, so a cancel of
+/// an earlier query never aborts the one that ran after it. The
+/// connection-wide `cancelled` flag is separate: it records that a cancel
+/// still owes a `ROLLBACK`, and only `cleanup_after_cancel` clears it.
+#[derive(Default)]
+struct CancelledQuery(Mutex<Option<Uuid>>);
+
+impl CancelledQuery {
+    fn mark(&self, query_id: Uuid) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(query_id);
+    }
+
+    fn targets(&self, query_id: Uuid) -> bool {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) == Some(query_id)
+    }
 }
 
 /// The statement `execute` is running, as a cancel request records it.
@@ -1993,10 +2047,6 @@ impl Connection for PostgresConnection {
             }
         };
 
-        // Reset only once this statement owns the client: a cancel of the
-        // statement it waited behind must not leave the flag set for it.
-        self.cancelled.store(false, Ordering::SeqCst);
-
         // Declared after `client` so it drops first: the marker must be cleared
         // before the connection is released, or a cancel arriving in between
         // would land on the next statement run on this connection.
@@ -2042,7 +2092,7 @@ impl Connection for PostgresConnection {
                 req.limit,
                 query_id,
                 start,
-                &self.cancelled,
+                &self.cancelled_query,
             ))
         } else if req.limit.is_none() && QueryLanguage::Sql.statement_count(&req.sql) > 1 {
             // A multi-statement batch cannot use the extended (prepared)
@@ -2065,17 +2115,19 @@ impl Connection for PostgresConnection {
                     query_id,
                     start,
                     limit,
-                    &self.cancelled,
+                    &self.cancelled_query,
                 )
             })
         };
 
         if let Some(outcome) = routed {
             let notices = self.notices.take();
-            return outcome.map(|mut result| {
-                result.set_server_notices(notices);
-                result
-            });
+            return outcome
+                .map(|mut result| {
+                    result.set_server_notices(notices);
+                    result
+                })
+                .inspect(|_| self.settle_owed_rollback());
         }
 
         let (columns, rows) = {
@@ -2116,6 +2168,7 @@ impl Connection for PostgresConnection {
         };
 
         let notices = self.notices.take();
+        self.settle_owed_rollback();
         drop(active_query_guard);
         drop(client);
 
@@ -2174,19 +2227,15 @@ impl Connection for PostgresConnection {
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
-        self.cancelled.store(true, Ordering::SeqCst);
-
-        if !has_active_query(&self.active_query)? {
+        let Some(query_id) = running_query_id(&self.active_query)? else {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
-        }
+        };
+        self.cancelled_query.mark(query_id);
 
         log::info!("[CANCEL] Sending cancel request for the running query");
 
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel query: {}", e);
-            DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-        })?;
+        send_cancel(&self.cancel_token, &self.cancelled)?;
 
         log::info!("[CANCEL] Cancel request sent successfully");
         Ok(())
@@ -2198,13 +2247,10 @@ impl Connection for PostgresConnection {
 
     fn cancel_if_running(&self, query: &QueryHandle) -> Result<(), DbError> {
         cancel_while_running(&self.active_query, query, || {
-            self.cancelled.store(true, Ordering::SeqCst);
+            self.cancelled_query.mark(query.id);
             log::info!("[CANCEL] Sending cancel request for query {}", query.id);
 
-            self.cancel_token.cancel_query(NoTls).map_err(|e| {
-                log::error!("[CANCEL] Failed to cancel query: {}", e);
-                DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-            })
+            send_cancel(&self.cancel_token, &self.cancelled)
         })
     }
 
@@ -2212,6 +2258,7 @@ impl Connection for PostgresConnection {
         Arc::new(PostgresCancelHandle {
             active_query: self.active_query.clone(),
             cancel_token: self.cancel_token.clone(),
+            cancelled_query: self.cancelled_query.clone(),
             cancelled: self.cancelled.clone(),
         })
     }
@@ -5589,7 +5636,7 @@ fn execute_read_only_request(
     limit: Option<u32>,
     query_id: Uuid,
     start: Instant,
-    cancelled: &AtomicBool,
+    cancelled: &CancelledQuery,
 ) -> Result<QueryResult, DbError> {
     ensure_outside_transaction_block(client)?;
 
@@ -5763,7 +5810,7 @@ fn execute_bounded_request(
     query_id: Uuid,
     start: Instant,
     limit: u32,
-    cancelled: &AtomicBool,
+    cancelled: &CancelledQuery,
 ) -> Result<QueryResult, DbError> {
     let statements: Vec<String> = QueryLanguage::Sql
         .split_statements(sql)
@@ -6132,7 +6179,7 @@ fn execute_bounded_batch(
     query_id: Uuid,
     start: Instant,
     limit: u32,
-    cancelled: &AtomicBool,
+    cancelled: &CancelledQuery,
 ) -> Result<QueryResult, DbError> {
     let controls: Vec<TransactionControl> = statements
         .iter()
@@ -6148,7 +6195,7 @@ fn execute_bounded_batch(
 
     for ((statement, control), opens) in statements.iter().zip(&controls).zip(opens_implicit_block)
     {
-        if cancelled.load(Ordering::SeqCst) {
+        if cancelled.targets(query_id) {
             if block == BatchBlock::Implicit {
                 rollback_implicit_block(client);
             }
@@ -6932,17 +6979,38 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn has_active_query_reports_false_when_nothing_is_running() {
+    fn running_query_id_reports_none_when_nothing_is_running() {
         let marker = RwLock::new(None);
 
-        assert!(!super::has_active_query(&marker).expect("read marker"));
+        assert_eq!(super::running_query_id(&marker).expect("read marker"), None);
     }
 
     #[test]
-    fn has_active_query_reports_true_while_a_query_is_marked() {
-        let marker = RwLock::new(Some(Uuid::new_v4()));
+    fn running_query_id_reports_the_marked_query() {
+        let query_id = Uuid::new_v4();
+        let marker = RwLock::new(Some(query_id));
 
-        assert!(super::has_active_query(&marker).expect("read marker"));
+        assert_eq!(
+            super::running_query_id(&marker).expect("read marker"),
+            Some(query_id)
+        );
+    }
+
+    #[test]
+    fn cancelled_query_targets_only_the_query_the_cancel_was_sent_for() {
+        let cancelled = super::CancelledQuery::default();
+        let cancelled_query = Uuid::new_v4();
+        let next_query = Uuid::new_v4();
+
+        assert!(!cancelled.targets(cancelled_query));
+
+        cancelled.mark(cancelled_query);
+
+        assert!(cancelled.targets(cancelled_query));
+        assert!(
+            !cancelled.targets(next_query),
+            "a cancel of an earlier query must not stop the next one"
+        );
     }
 
     #[test]

@@ -2579,6 +2579,120 @@ fn postgres_bounded_batch_ignores_trailing_comments_and_semicolons() -> Result<(
     })
 }
 
+/// Runs a long statement on another thread, cancels it once the driver
+/// reports it running, and checks that it ended as cancelled.
+fn cancel_a_running_query(connection: &dyn dbflux_core::Connection) -> Result<(), DbError> {
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| connection.execute(&QueryRequest::new("SELECT pg_sleep(10)")));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let query = loop {
+            if let dbflux_core::ActiveQuery::Running(query) = connection.active_query() {
+                break query;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the statement never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The marker is set just before the statement is sent, and the server
+        // drops a cancel that reaches an idle backend.
+        std::thread::sleep(Duration::from_millis(200));
+        connection.cancel_if_running(&query)?;
+
+        let outcome = running.join().expect("query thread panicked");
+        assert!(
+            matches!(outcome, Err(DbError::Cancelled)),
+            "the running statement was not cancelled: {outcome:?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_idle_cancel_owes_no_rollback() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.cancel_active()?;
+        connection.cancel_handle().cancel()?;
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        connection.execute(&QueryRequest::new("CREATE TEMP TABLE kept (x int)"))?;
+        connection.cleanup_after_cancel()?;
+
+        let kept = connection.execute(&QueryRequest::new("SELECT count(*) FROM kept"));
+        assert!(
+            kept.is_ok(),
+            "cleanup rolled back a transaction no cancel touched: {kept:?}"
+        );
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_successful_statement_settles_a_cancel_without_cleanup() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        cancel_a_running_query(&*connection)?;
+        connection.execute(&QueryRequest::new("SELECT 1"))?;
+
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        connection.execute(&QueryRequest::new("CREATE TEMP TABLE kept (x int)"))?;
+        connection.cleanup_after_cancel()?;
+
+        let kept = connection.execute(&QueryRequest::new("SELECT count(*) FROM kept"));
+        assert!(
+            kept.is_ok(),
+            "a settled cancel rolled back a later transaction: {kept:?}"
+        );
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_cleanup_rolls_back_after_a_later_request_took_the_connection() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        cancel_a_running_query(&*connection)?;
+
+        let later = connection.execute(&QueryRequest::new("SELECT 1").with_limit(10));
+        assert!(
+            later.is_err(),
+            "the cancel aborted the open transaction, so the next request must fail: {later:?}"
+        );
+
+        connection.cleanup_after_cancel()?;
+        connection.execute(&QueryRequest::new("SELECT 1"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_cancel_of_an_earlier_query_does_not_stop_a_row_limited_batch() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        cancel_a_running_query(&*connection)?;
+
+        let batch = connection.execute(&QueryRequest::new("SELECT 1; SELECT 2").with_limit(10));
+        assert!(
+            batch.is_ok(),
+            "a cancel of an earlier query stopped the next batch: {batch:?}"
+        );
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires Docker daemon"]
 fn postgres_query_safety_refusal_preserves_existing_cancel_signal() -> Result<(), DbError> {
@@ -2586,7 +2700,7 @@ fn postgres_query_safety_refusal_preserves_existing_cancel_signal() -> Result<()
         let (connection, _) = connect_postgres(uri)?;
         let cancel_handle = connection.cancel_handle();
 
-        cancel_handle.cancel()?;
+        cancel_a_running_query(&*connection)?;
         assert!(cancel_handle.is_cancelled());
 
         let mut timeout_request = QueryRequest::new("SELECT 1");
