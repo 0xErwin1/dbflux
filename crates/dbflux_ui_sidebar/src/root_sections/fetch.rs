@@ -1,5 +1,5 @@
 use dbflux_core::{
-    CancelPolicy, Connection, DbError, DriverCapabilities, RootSectionDef, RootSectionPage,
+    CancelPolicy, Connection, DbError, DriverCapabilities, RootSectionDef, RootSectionPage, TaskId,
     TaskKind, TaskRequest, TaskTarget,
 };
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -155,7 +155,7 @@ impl Sidebar {
         self.pending_root_section_fetches.insert(
             key,
             PendingRootSectionFetch {
-                _task: task,
+                completion: Some(task),
                 load_task_id: None,
             },
         );
@@ -169,11 +169,13 @@ impl Sidebar {
         result: Result<DeclaredSections, DbError>,
         cx: &mut Context<Self>,
     ) {
-        self.pending_root_section_fetches
-            .remove(&RootSectionFetchKey {
+        self.release_root_section_fetch(
+            &RootSectionFetchKey {
                 profile_id,
                 section_id: None,
-            });
+            },
+            None,
+        );
 
         match result {
             Ok(declared) => {
@@ -320,7 +322,7 @@ impl Sidebar {
                 });
 
                 if let Err(error) = this.update(cx, |sidebar, cx| {
-                    sidebar.pending_root_section_fetches.remove(&key);
+                    sidebar.release_root_section_fetch(&key, Some(load_task_id));
                     if cancelled {
                         return;
                     }
@@ -335,10 +337,28 @@ impl Sidebar {
         self.pending_root_section_fetches.insert(
             key,
             PendingRootSectionFetch {
-                _task: task,
+                completion: Some(task),
                 load_task_id: Some(load_task_id),
             },
         );
+    }
+
+    /// Clears the map entry of the fetch that owns `load_task_id`, and leaves a
+    /// newer fetch of the same key alone: a fetch whose driver call returns
+    /// after it was abandoned must not drop the entry that replaced it.
+    fn release_root_section_fetch(
+        &mut self,
+        key: &RootSectionFetchKey,
+        load_task_id: Option<TaskId>,
+    ) {
+        let owns_entry = self
+            .pending_root_section_fetches
+            .get(key)
+            .is_some_and(|pending| pending.load_task_id == load_task_id);
+
+        if owns_entry {
+            self.pending_root_section_fetches.remove(key);
+        }
     }
 
     /// Stores a listed page. A failed first page of a section with nothing
@@ -406,7 +426,8 @@ impl Sidebar {
 
     /// Lists `section_id` again from its first page, replacing the cached
     /// items once the page arrives. A fetch of that section still in flight
-    /// is abandoned and its task settled.
+    /// is abandoned: its task stays `Cancelling` until its driver call returns
+    /// and the page it then loads is discarded.
     pub(crate) fn refresh_root_section(
         &mut self,
         profile_id: Uuid,
@@ -417,9 +438,7 @@ impl Sidebar {
             profile_id,
             section_id: Some(section_id.to_string()),
         };
-        if let Some(abandoned) = self.pending_root_section_fetches.remove(&key) {
-            self.settle_abandoned_root_section_fetch(abandoned, cx);
-        }
+        self.abandon_root_section_fetch(&key, cx);
         if let Some(cached) = self.root_section_cache.get_mut(&profile_id) {
             cached.listing_errors.remove(section_id);
         }
@@ -427,21 +446,29 @@ impl Sidebar {
         self.spawn_fetch_root_section_page(profile_id, section_id, None, cx);
     }
 
-    /// Settles the tasks panel entry of a fetch whose completion was dropped,
-    /// so nobody is left to acknowledge a cancel. The listing is read-only:
-    /// a blocking driver call that already started runs to its end with no
-    /// effect and its result is discarded, so the entry is acknowledged here
-    /// instead of staying `Cancelling` for good.
-    fn settle_abandoned_root_section_fetch(
-        &mut self,
-        abandoned: PendingRootSectionFetch,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(task_id) = abandoned.load_task_id {
-            self.app_state.update(cx, |state, _| {
-                state.request_cancel_task(task_id);
-                state.acknowledge_task_cancelled(task_id);
-            });
+    /// Abandons the fetch of `key`, which a newer fetch replaces.
+    ///
+    /// A page fetch's task is only asked to cancel: its completion is kept
+    /// alive, so the task reads `Cancelling` until the blocking driver call
+    /// returns and `Cancelled` when it does, rather than claiming a stop that
+    /// has not happened. That late completion discards the page it loads and
+    /// leaves the newer fetch's map entry alone. A declaration fetch has no
+    /// task to settle, so dropping its completion is enough.
+    fn abandon_root_section_fetch(&mut self, key: &RootSectionFetchKey, cx: &mut Context<Self>) {
+        let Some(mut abandoned) = self.pending_root_section_fetches.remove(key) else {
+            return;
+        };
+
+        let Some(task_id) = abandoned.load_task_id else {
+            return;
+        };
+
+        self.app_state.update(cx, |state, _| {
+            state.request_cancel_task(task_id);
+        });
+
+        if let Some(completion) = abandoned.completion.take() {
+            completion.detach();
         }
     }
 
@@ -478,7 +505,8 @@ impl Sidebar {
     }
 
     /// Drops the root sections of `profile_id`, so the next expansion loads
-    /// them again, and settles the fetches it abandons.
+    /// them again, and abandons the fetches it drops: their tasks settle once
+    /// their driver calls return, and nothing they load is cached.
     pub(crate) fn clear_root_section_cache(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
         self.root_section_cache.remove(&profile_id);
         self.pending_root_section_activations.remove(&profile_id);
@@ -490,9 +518,7 @@ impl Sidebar {
             .cloned()
             .collect();
         for key in abandoned_keys {
-            if let Some(abandoned) = self.pending_root_section_fetches.remove(&key) {
-                self.settle_abandoned_root_section_fetch(abandoned, cx);
-            }
+            self.abandon_root_section_fetch(&key, cx);
         }
     }
 }
