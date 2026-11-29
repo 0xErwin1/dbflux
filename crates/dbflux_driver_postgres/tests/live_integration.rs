@@ -2661,6 +2661,10 @@ fn postgres_idle_cancel_owes_no_rollback() -> Result<(), DbError> {
 
         connection.cancel_active()?;
         connection.cancel_handle().cancel()?;
+        assert!(
+            !connection.cancel_handle().is_cancelled(),
+            "an idle cancel must not owe a ROLLBACK"
+        );
         connection.execute(&QueryRequest::new("BEGIN"))?;
         connection.execute(&QueryRequest::new("CREATE TEMP TABLE kept (x int)"))?;
         connection.cleanup_after_cancel()?;
@@ -2683,6 +2687,10 @@ fn postgres_successful_statement_settles_a_cancel_without_cleanup() -> Result<()
 
         cancel_a_running_query(&*connection)?;
         connection.execute(&QueryRequest::new("SELECT 1"))?;
+        assert!(
+            !connection.cancel_handle().is_cancelled(),
+            "a successful statement must settle the cancel"
+        );
 
         connection.execute(&QueryRequest::new("BEGIN"))?;
         connection.execute(&QueryRequest::new("CREATE TEMP TABLE kept (x int)"))?;

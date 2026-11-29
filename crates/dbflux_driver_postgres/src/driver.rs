@@ -1660,6 +1660,12 @@ impl CancelState {
                 .any(|send| send.settlements == record.settlements)
     }
 
+    /// Records a `ROLLBACK` owed by a statement loop that stopped itself
+    /// inside the user's transaction, whatever becomes of the cancel send.
+    fn owe_rollback(&self) {
+        self.record().rollback_owed = true;
+    }
+
     fn settle(&self) {
         let mut record = self.record();
         record.rollback_owed = false;
@@ -6247,8 +6253,13 @@ fn execute_bounded_batch(
     for ((statement, control), opens) in statements.iter().zip(&controls).zip(opens_implicit_block)
     {
         if cancelled.targets(query_id) {
-            if block == BatchBlock::Implicit {
-                rollback_implicit_block(client);
+            match block {
+                BatchBlock::Implicit => rollback_implicit_block(client),
+                // The cancel that stopped the batch may still be in flight
+                // and fail to send, which would record nothing; the stop
+                // itself leaves the user's block with partial work in it.
+                BatchBlock::Explicit => cancelled.owe_rollback(),
+                BatchBlock::None => {}
             }
             log::info!("[QUERY] Batch query {} was cancelled", query_id);
             return Err(DbError::Cancelled);
@@ -7158,6 +7169,22 @@ mod tests {
                 || { panic!("no cancel may be sent once the marker is cleared") }
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn cancel_state_keeps_a_local_stop_owed_when_the_send_fails() {
+        let state = super::CancelState::default();
+        let query = Uuid::new_v4();
+
+        let send = state.begin_send(query);
+        assert!(state.targets(query));
+        state.owe_rollback();
+        state.finish_send(send, false);
+
+        assert!(
+            state.owes_rollback(),
+            "a batch stopped inside the user's transaction must still be rolled back"
         );
     }
 
