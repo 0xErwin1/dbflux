@@ -123,10 +123,9 @@ pub fn route_edge(
     let source_y = source.y + source_row_y;
     let target_y = target.y + target_row_y;
     let lane = Lane::new(lane_rank, lane_count);
-    let lane_offset = lane.offset(LANE_SPACING);
 
     if source == target {
-        return self_route(source, source_y, target_y, lane_offset);
+        return self_route(source, source_y, target_y, lane);
     }
 
     if source.right() <= target.left() {
@@ -137,14 +136,7 @@ pub fn route_edge(
     }
 
     let use_left_side = source.center_x() <= target.center_x();
-    exterior_route(
-        source,
-        target,
-        source_y,
-        target_y,
-        lane_offset,
-        use_left_side,
-    )
+    exterior_route(source, target, source_y, target_y, lane, use_left_side)
 }
 
 /// One edge of a bundle of parallel edges between the same pair of nodes.
@@ -167,6 +159,13 @@ impl Lane {
     /// down the middle of its corridor.
     fn offset(self, spacing: f32) -> f32 {
         (self.rank as f32 - (self.count - 1) as f32 / 2.0) * spacing
+    }
+
+    /// How far outside the node border this edge runs when it goes around the
+    /// outside of a pair: each rank takes its own step, and the first keeps the
+    /// plain corridor clearance.
+    fn clearance(self) -> f32 {
+        CORRIDOR_CLEARANCE + self.rank as f32 * LANE_SPACING
     }
 
     /// The spacing that fits the whole bundle in `width`, never wider than the
@@ -358,7 +357,7 @@ fn around_pair_route(
     lane: Lane,
     target_is_right: bool,
 ) -> OrthogonalRoute {
-    let clearance = CORRIDOR_CLEARANCE + lane.rank as f32 * LANE_SPACING;
+    let clearance = lane.clearance();
     let top = source.y.min(target.y) - clearance;
     let (exit_x, source_outside_x, target_outside_x, entry_x) = if target_is_right {
         (
@@ -411,13 +410,14 @@ fn exterior_route(
     target: NodeBounds,
     source_y: f32,
     target_y: f32,
-    lane_offset: f32,
+    lane: Lane,
     use_left_side: bool,
 ) -> OrthogonalRoute {
+    let clearance = lane.clearance();
     let outside_x = if use_left_side {
-        source.left().min(target.left()) - CORRIDOR_CLEARANCE - lane_offset.abs()
+        source.left().min(target.left()) - clearance
     } else {
-        source.right().max(target.right()) + CORRIDOR_CLEARANCE + lane_offset.abs()
+        source.right().max(target.right()) + clearance
     };
     let (exit_x, entry_x) = if use_left_side {
         (
@@ -453,14 +453,14 @@ fn exterior_route(
 
 /// Self reference: leave the left border, loop away from the node and come back
 /// to the other row.
-fn self_route(node: NodeBounds, source_y: f32, target_y: f32, lane_offset: f32) -> OrthogonalRoute {
+fn self_route(node: NodeBounds, source_y: f32, target_y: f32, lane: Lane) -> OrthogonalRoute {
     let split = if (source_y - target_y).abs() < f32::EPSILON {
         SELF_ROW_SPLIT
     } else {
         0.0
     };
     let anchor_x = node.left() - EDGE_ANCHOR_GAP;
-    let outside_x = node.left() - CORRIDOR_CLEARANCE - lane_offset.abs();
+    let outside_x = node.left() - lane.clearance();
 
     OrthogonalRoute::two_ended(vec![
         RoutePoint {

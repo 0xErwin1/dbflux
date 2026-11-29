@@ -154,3 +154,38 @@ fn horizontal_legs_avoid_nodes_beside_the_lane() {
         "the lane must stop short of the node, {route:?}"
     );
 }
+
+#[test]
+fn parallel_exterior_edges_get_distinct_lanes() {
+    let source = bounds(0.0, 0.0, 120.0, 80.0);
+    let target = bounds(20.0, 240.0, 120.0, 80.0);
+
+    let lanes: Vec<f32> = (0..2)
+        .map(|rank| lane_x(&route_edge(source, target, 20.0, 20.0, rank, 2, &[])))
+        .collect();
+
+    assert_ne!(lanes.first(), lanes.get(1), "lanes coincide: {lanes:?}");
+}
+
+#[test]
+fn parallel_self_edges_get_distinct_lanes() {
+    let node = bounds(0.0, 0.0, 120.0, 80.0);
+
+    let lanes: Vec<f32> = (0..2)
+        .map(|rank| lane_x(&route_edge(node, node, 20.0, 50.0, rank, 2, &[])))
+        .collect();
+
+    assert_ne!(lanes.first(), lanes.get(1), "lanes coincide: {lanes:?}");
+}
+
+#[test]
+fn a_single_exterior_or_self_edge_keeps_its_clearance() {
+    let source = bounds(0.0, 0.0, 120.0, 80.0);
+    let target = bounds(20.0, 240.0, 120.0, 80.0);
+
+    let exterior = route_edge(source, target, 20.0, 20.0, 0, 1, &[]);
+    assert_eq!(lane_x(&exterior), -24.0);
+
+    let own = route_edge(source, source, 20.0, 50.0, 0, 1, &[]);
+    assert_eq!(lane_x(&own), -24.0);
+}
