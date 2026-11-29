@@ -320,6 +320,16 @@ Cuando el perfil de una conexión tiene **Solo lectura** activado en el Connecti
 
 El servidor MCP lee el ajuste de `dbflux.db` en cada llamada, así que un cambio hecho en la GUI se aplica a la siguiente llamada sin reiniciar el servidor. Si el servidor no puede leer el archivo, trata la conexión como de solo lectura.
 
+### Cancelar una llamada a una tool
+
+Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el servidor detiene la llamada hasta donde la base de datos lo permite, y nunca responde que detuvo un trabajo que sigue en ejecución:
+
+- **Aún no se envió nada.** Una llamada cancelada antes de que su sentencia llegue a la base de datos no envía nada y responde `Cancelled before anything was sent to the database.`
+- **Lecturas y metadatos.** Una lectura en curso se detiene con la cancelación de consultas del driver solo cuando la llamada se ejecuta en su propia sesión aislada. En una conexión compartida con otras peticiones (hoy PostgreSQL, MySQL y SQLite), cancelar podría detener la sentencia de otra petición, así que la lectura sigue hasta que la base de datos la termina y la llamada devuelve su resultado.
+- **Escrituras, DDL, llamadas destructivas y scripts de escritura.** Una vez enviada la sentencia no hay vuelta atrás: la sentencia, y las sentencias restantes de la misma operación, se ejecutan hasta que la base de datos las termina, y la llamada devuelve su resultado.
+
+El servidor registra en el log el resultado de cada cancelación.
+
 ## 6. Policies y roles integrados
 
 Se incluyen tres policies y tres roles como built-ins inmutables. Siempre están

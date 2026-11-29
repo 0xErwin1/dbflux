@@ -61,6 +61,7 @@ serde_json.workspace = true
 
 # Async runtime
 tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "sync", "macros", "time"] }
+tokio-util = "0.7"
 
 # Utilities
 uuid = { workspace = true }

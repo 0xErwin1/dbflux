@@ -224,6 +224,16 @@ When a connection's profile has **Read-only** switched on in the Connection Mana
 
 The MCP server reads the setting from `dbflux.db` on every call, so a change made in the GUI applies to the next call without restarting the server. If the server cannot read the file, it treats the connection as read-only.
 
+### Cancelling a tool call
+
+When the MCP client cancels a request (`notifications/cancelled`), the server stops the tool call as far as the database allows, and never answers that it stopped work that keeps running:
+
+- **Nothing sent yet.** A call cancelled before its statement reaches the database sends nothing and answers `Cancelled before anything was sent to the database.`
+- **Reads and metadata.** A running read is stopped through the driver's query cancellation only when the call runs on its own isolated session. On a connection shared with other requests (PostgreSQL, MySQL and SQLite today), cancelling could stop another request's statement, so the read runs until the database finishes it and the call returns its result.
+- **Writes, DDL, destructive calls and write scripts.** Once the statement is sent there is no going back: the statement, and any remaining statements of the same operation, run until the database finishes them, and the call returns their result.
+
+The server logs the outcome of every cancel.
+
 ## 6. Built-in Policies and Roles
 
 Three policies and three roles are shipped as immutable built-ins. They are always present regardless of what is persisted on disk, and cannot be deleted or modified.

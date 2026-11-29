@@ -26,6 +26,7 @@ use crate::{
 
 mod connect_deadline;
 
+use crate::execution::{CancelTarget, DriverWork, ToolExecution, run_driver_work};
 use connect_deadline::{ConnectDeadlines, connect_with_deadline, run_with_stage_deadline};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1742,45 +1743,11 @@ impl DbFluxServer {
         }
     }
 
-    /// Execute a blocking operation in a spawned thread
-    #[allow(dead_code)]
-    pub(crate) async fn execute_blocking<F, T, E>(f: F) -> Result<T, String>
-    where
-        F: FnOnce() -> Result<T, E> + Send + 'static,
-        T: Send + 'static,
-        E: std::fmt::Display + Send + 'static,
-    {
-        tokio::task::spawn_blocking(move || f().map_err(|e| format!("{}", e)))
-            .await
-            .map_err(|e| format!("Blocking task failed: {}", e))?
-    }
-
-    /// Get connection and execute a query in a blocking context
-    /// This is the preferred method for tools that need to execute queries
-    #[allow(dead_code)]
-    pub(crate) async fn get_connected_query<F, T>(
-        state: ServerState,
-        connection_id: &str,
-        f: F,
-    ) -> Result<T, String>
-    where
-        F: FnOnce(Arc<dyn Connection>) -> Result<T, String> + Send + 'static,
-        T: Send + 'static,
-    {
-        let connection = Self::get_or_connect(state, connection_id).await?;
-
-        tokio::task::spawn_blocking(move || {
-            let mut scope = dbflux_core::ExecutionSessionScope::new(connection)
-                .map_err(|error| error.to_string())?;
-            let result = f(scope.connection()).map_err(dbflux_core::DbError::query_failed);
-            scope.finish(result).map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?
-    }
-
+    /// Runs `f` on an isolated session of `connection` for the current tool
+    /// execution; `work` decides what a cancel of the MCP request may do.
     pub(crate) async fn execute_connection_blocking<F, T>(
         connection: Arc<dyn Connection>,
+        work: DriverWork,
         f: F,
     ) -> Result<T, String>
     where
@@ -1792,10 +1759,30 @@ impl DbFluxServer {
             .try_with(Clone::clone)
             .ok()
             .flatten();
-        tokio::task::spawn_blocking(move || {
+        let root = connection.clone();
+        let target = CancelTarget::shared(connection);
+        let execution = crate::execution::current();
+        let worker_execution = execution.clone();
+        let result = run_driver_work(target.clone(), work, move || {
             let execute = || {
-                let mut scope = dbflux_core::ExecutionSessionScope::new(connection)
+                let mut scope = dbflux_core::ExecutionSessionScope::new(root.clone())
                     .map_err(|error| error.to_string())?;
+                let session = scope.connection();
+                if !Arc::ptr_eq(&session, &root) {
+                    target.set_owned_session(session);
+                }
+                if work == DriverWork::Cancellable
+                    && worker_execution.as_ref().is_some_and(|execution| {
+                        execution.is_cancelled() && !execution.is_past_point_of_no_return()
+                    })
+                {
+                    // A cancel that landed while the session was acquired must
+                    // stop the statement before it is sent.
+                    scope
+                        .finish::<()>(Ok(()))
+                        .map_err(|error| error.to_string())?;
+                    return Err(crate::execution::CANCELLED_BEFORE_SEND.to_string());
+                }
                 let result = f(scope.connection()).map_err(dbflux_core::DbError::query_failed);
                 scope.finish(result).map_err(|error| error.to_string())
             };
@@ -1805,8 +1792,17 @@ impl DbFluxServer {
             #[cfg(not(feature = "telemetry"))]
             execute()
         })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?
+        .await?;
+
+        // The gate above stopped the statement before it was sent; record that
+        // only now, after `run_cancellable` recorded what the driver cancel did.
+        if let (Err(error), Some(execution)) = (&result, execution)
+            && error == crate::execution::CANCELLED_BEFORE_SEND
+            && !execution.is_past_point_of_no_return()
+        {
+            execution.record(dbflux_core::CancelOutcome::Stopped);
+        }
+        result
     }
 
     /// Get or establish a connection for the given connection_id
@@ -2232,10 +2228,11 @@ impl ServerHandler for DbFluxServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let arguments = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+        let execution = ToolExecution::new(context.ct.child_token());
         let tool_call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
 
         let call = crate::governance::TOOL_CALL_ARGUMENTS
-            .scope(arguments, self.tool_router.call(tool_call));
+            .scope(arguments, execution.scope(self.tool_router.call(tool_call)));
         #[cfg(feature = "telemetry")]
         let call = crate::telemetry_usage::scope_call(call);
         call.await
@@ -2276,6 +2273,7 @@ mod tests {
 
     #[cfg(feature = "aws")]
     mod access;
+    mod execution_cancellation;
     mod shutdown;
 
     use dbflux_core::secrecy::{ExposeSecret, SecretString};

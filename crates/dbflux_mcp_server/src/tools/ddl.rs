@@ -726,11 +726,15 @@ async fn lookup_postgres_custom_type_kind(
     let sql = build_postgres_custom_type_kind_sql(type_ref);
     let request = QueryRequest::new(sql);
 
-    DbFluxServer::execute_connection_blocking(connection, move |connection| {
-        connection
-            .execute(&request)
-            .map_err(|e| format!("Create type existence check error: {}", e))
-    })
+    DbFluxServer::execute_connection_blocking(
+        connection,
+        crate::execution::DriverWork::Cancellable,
+        move |connection| {
+            connection
+                .execute(&request)
+                .map_err(|e| format!("Create type existence check error: {}", e))
+        },
+    )
     .await
     .and_then(|result| {
         #[cfg(feature = "telemetry")]
@@ -1395,16 +1399,20 @@ impl DbFluxServer {
 
         let sql_for_audit = sql.clone();
         let request = QueryRequest::new(&sql);
-        Self::execute_connection_blocking(connection.clone(), move |connection| {
-            connection
-                .execute(&request)
-                .map_err(|e| format!("Create table error: {}", e))
-                .map(|result| {
-                    #[cfg(feature = "telemetry")]
-                    observe_query_result(&result);
-                    drop(result);
-                })
-        })
+        Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |connection| {
+                connection
+                    .execute(&request)
+                    .map_err(|e| format!("Create table error: {}", e))
+                    .map(|result| {
+                        #[cfg(feature = "telemetry")]
+                        observe_query_result(&result);
+                        drop(result);
+                    })
+            },
+        )
         .await?;
 
         Ok((
@@ -1480,7 +1488,7 @@ impl DbFluxServer {
         // Keep BEGIN, every ALTER, and COMMIT inside one blocking closure. The helper acquires
         // exactly one ExecutionSessionScope, so a factory-backed connection retains one child
         // across the entire transaction while legacy connections keep their existing ordering.
-        Self::execute_connection_blocking(connection, move |connection| {
+        Self::execute_connection_blocking(connection, crate::execution::DriverWork::PointOfNoReturn, move |connection| {
             connection
                 .execute(&QueryRequest::new("BEGIN"))
                 .inspect(|result| {
@@ -1614,8 +1622,10 @@ impl DbFluxServer {
             for stmt in &stmts {
                 let stmt_owned = stmt.clone();
                 let request = QueryRequest::new(&stmt_owned);
-                if let Err(exec_err) =
-                    Self::execute_connection_blocking(connection.clone(), move |c| {
+                if let Err(exec_err) = Self::execute_connection_blocking(
+                    connection.clone(),
+                    crate::execution::DriverWork::PointOfNoReturn,
+                    move |c| {
                         c.execute(&request)
                             .map(|result| {
                                 #[cfg(feature = "telemetry")]
@@ -1623,8 +1633,9 @@ impl DbFluxServer {
                                 drop(result);
                             })
                             .map_err(|e| format!("ALTER TABLE error: {}", e))
-                    })
-                    .await
+                    },
+                )
+                .await
                 {
                     aborted_at = Some(i);
                     all_succeeded = false;
@@ -1667,37 +1678,41 @@ impl DbFluxServer {
             let table_ref = TableRef::from_qualified(table);
             let operations = operations.to_vec();
             let table_name = table.to_string();
-            let value = Self::execute_connection_blocking(connection, move |connection| {
-                let table_details = connection
-                    .table_details("", table_ref.schema.as_deref(), &table_ref.name)
-                    .map_err(|error| format!("ALTER TABLE metadata lookup failed: {error}"))?;
-                let columns = table_details.columns.ok_or_else(|| {
-                    "ALTER TABLE metadata lookup returned no column details".to_string()
-                })?;
-                let request = selected_table_alter_request(
-                    table_ref,
-                    &operations,
-                    &columns,
-                    connection.dialect(),
-                )?;
-                let planner = connection
-                    .table_alter_planner()
-                    .ok_or_else(|| "ALTER TABLE planner is no longer available".to_string())?;
-                let prepared = planner
-                    .prepare(&request)
-                    .map_err(|error| format!("ALTER TABLE preparation failed: {error}"))?;
-                let preview = prepared.preview().clone();
-                let outcome = prepared
-                    .execute()
-                    .map_err(|error| format!("ALTER TABLE execution failed: {error}"))?;
+            let value = Self::execute_connection_blocking(
+                connection,
+                crate::execution::DriverWork::PointOfNoReturn,
+                move |connection| {
+                    let table_details = connection
+                        .table_details("", table_ref.schema.as_deref(), &table_ref.name)
+                        .map_err(|error| format!("ALTER TABLE metadata lookup failed: {error}"))?;
+                    let columns = table_details.columns.ok_or_else(|| {
+                        "ALTER TABLE metadata lookup returned no column details".to_string()
+                    })?;
+                    let request = selected_table_alter_request(
+                        table_ref,
+                        &operations,
+                        &columns,
+                        connection.dialect(),
+                    )?;
+                    let planner = connection
+                        .table_alter_planner()
+                        .ok_or_else(|| "ALTER TABLE planner is no longer available".to_string())?;
+                    let prepared = planner
+                        .prepare(&request)
+                        .map_err(|error| format!("ALTER TABLE preparation failed: {error}"))?;
+                    let preview = prepared.preview().clone();
+                    let outcome = prepared
+                        .execute()
+                        .map_err(|error| format!("ALTER TABLE execution failed: {error}"))?;
 
-                Ok(planner_alter_response(
-                    &table_name,
-                    &operations,
-                    preview,
-                    outcome,
-                ))
-            })
+                    Ok(planner_alter_response(
+                        &table_name,
+                        &operations,
+                        preview,
+                        outcome,
+                    ))
+                },
+            )
             .await?;
 
             return Ok((value, String::new()));
@@ -1751,16 +1766,20 @@ impl DbFluxServer {
 
         let sql_for_audit = sql.clone();
         let request = QueryRequest::new(&sql);
-        Self::execute_connection_blocking(connection.clone(), move |connection| {
-            connection
-                .execute(&request)
-                .map_err(|e| format!("Create index error: {}", e))
-                .map(|result| {
-                    #[cfg(feature = "telemetry")]
-                    observe_query_result(&result);
-                    drop(result);
-                })
-        })
+        Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |connection| {
+                connection
+                    .execute(&request)
+                    .map_err(|e| format!("Create index error: {}", e))
+                    .map(|result| {
+                        #[cfg(feature = "telemetry")]
+                        observe_query_result(&result);
+                        drop(result);
+                    })
+            },
+        )
         .await?;
 
         Ok((
@@ -1793,16 +1812,20 @@ impl DbFluxServer {
         let sql_for_audit = sql.clone();
 
         let request = QueryRequest::new(&sql);
-        Self::execute_connection_blocking(connection.clone(), move |connection| {
-            connection
-                .execute(&request)
-                .map_err(|e| format!("Drop index error: {}", e))
-                .map(|result| {
-                    #[cfg(feature = "telemetry")]
-                    observe_query_result(&result);
-                    drop(result);
-                })
-        })
+        Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |connection| {
+                connection
+                    .execute(&request)
+                    .map_err(|e| format!("Drop index error: {}", e))
+                    .map(|result| {
+                        #[cfg(feature = "telemetry")]
+                        observe_query_result(&result);
+                        drop(result);
+                    })
+            },
+        )
         .await?;
 
         Ok((
@@ -1864,16 +1887,20 @@ impl DbFluxServer {
 
         let sql_for_audit = sql.clone();
         let query_request = QueryRequest::new(sql);
-        match Self::execute_connection_blocking(connection.clone(), move |connection| {
-            connection
-                .execute(&query_request)
-                .map_err(|e| format!("Create type error: {}", e))
-                .map(|result| {
-                    #[cfg(feature = "telemetry")]
-                    observe_query_result(&result);
-                    drop(result);
-                })
-        })
+        match Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |connection| {
+                connection
+                    .execute(&query_request)
+                    .map_err(|e| format!("Create type error: {}", e))
+                    .map(|result| {
+                        #[cfg(feature = "telemetry")]
+                        observe_query_result(&result);
+                        drop(result);
+                    })
+            },
+        )
         .await
         {
             Ok(()) => {}
