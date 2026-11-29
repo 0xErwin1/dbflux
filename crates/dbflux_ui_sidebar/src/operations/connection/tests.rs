@@ -1367,7 +1367,7 @@ fn a_plain_connect_for_a_profile_that_has_a_connect_task_is_refused(cx: &mut Tes
 }
 
 #[gpui::test]
-fn cancelling_during_the_driver_connect_drops_the_connection_and_skips_the_schema(
+fn cancelling_during_the_driver_connect_drops_the_connection_and_marks_the_schema_row_skipped(
     cx: &mut TestAppContext,
 ) {
     let (fixture, cx) = password_fixture(true, cx);
@@ -1404,7 +1404,7 @@ fn cancelling_during_the_driver_connect_drops_the_connection_and_skips_the_schem
     assert_eq!(
         statuses(&stage_rows(&fixture, cx)),
         [TaskStatus::Cancelling, TaskStatus::Skipped],
-        "the stage waits for the blocking call; the schema never starts"
+        "the Fetching schema row is marked skipped"
     );
     assert_eq!(attempt_status(&fixture, cx), TaskStatus::Cancelling);
 
@@ -1422,4 +1422,40 @@ fn cancelling_during_the_driver_connect_drops_the_connection_and_skips_the_schem
         );
         assert!(!state.is_operation_pending(profile_id, None));
     });
+}
+
+/// A direct connect whose preparation fails (here, its driver is gone)
+/// reports through the user-error seam, as the pipeline path does, instead of
+/// queueing a plain toast.
+#[gpui::test]
+fn a_direct_connect_preparation_failure_is_reported_through_the_error_seam(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, cx) = password_fixture(true, cx);
+    let profile_id = fixture.profile_id;
+    fixture.state.update(cx, |state, _| {
+        state.inner.facade.connections.drivers.remove("postgres");
+    });
+    let errors_before = fixture
+        .state
+        .read_with(cx, |state, _| state.unread_error_count);
+
+    fixture
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        fixture
+            .state
+            .read_with(cx, |state, _| state.unread_error_count),
+        errors_before + 1,
+        "the preparation failure is reported once"
+    );
+    assert!(
+        fixture
+            .sidebar
+            .read_with(cx, |sidebar, _| sidebar.pending_toast.is_none()),
+        "no plain toast is queued besides the report"
+    );
 }
