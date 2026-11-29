@@ -287,6 +287,38 @@ fn the_radial_layout_centres_the_focal_node() {
     assert_eq!((layout.nodes[3].x, layout.nodes[3].y), (0.0, 850.0));
 }
 
+fn overlaps(a: PlacedNode, b: PlacedNode) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+#[test]
+fn the_radial_grid_places_unrelated_nodes_from_their_real_sizes() {
+    // Nothing joins the hub, so every other node goes in the four-column grid. The
+    // first one is tall and the second wider than a cell; a fixed stride stacked
+    // the fifth node into the first and the third into the second.
+    let nodes = vec![
+        node("hub", 100.0, 40.0),
+        node("a", 100.0, 200.0),
+        node("b", 500.0, 20.0),
+        node("c", 100.0, 20.0),
+        node("d", 100.0, 20.0),
+        node("e", 100.0, 20.0),
+    ];
+
+    let layout = radial(&nodes, &[], 0);
+
+    for (first, placed) in layout.nodes.iter().enumerate() {
+        for (second, other) in layout.nodes.iter().enumerate().skip(first + 1) {
+            assert!(
+                !overlaps(*placed, *other),
+                "node {first} {placed:?} overlaps node {second} {other:?}"
+            );
+        }
+    }
+    // The grid still starts at the left edge, below the circle.
+    assert_eq!((layout.nodes[1].x, layout.nodes[1].y), (0.0, 850.0));
+}
+
 #[test]
 fn the_radial_layout_without_that_focal_node_is_the_layered_one() {
     let (nodes, edges) = small_tree();
