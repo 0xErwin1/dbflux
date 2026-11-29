@@ -227,7 +227,6 @@ fn between_columns_route(
         let lane_low = corridor_low + end_leg;
         let lane_high = corridor_high - end_leg;
         let spacing = lane.spacing_within(lane_high - lane_low);
-        let preferred = (midpoint + lane.offset(spacing)).clamp(lane_low, lane_high);
         let search = LaneSearch {
             corridor_low: lane_low,
             corridor_high: lane_high,
@@ -240,15 +239,13 @@ fn between_columns_route(
         };
         // When the reserved end legs leave no clear lane, retry with end legs that
         // are only just positive before settling for a lane that crosses a node.
-        let retry_leg = MIN_RETRY_END_LEG.min((corridor_high - corridor_low) / 4.0);
+        let retry_leg = MIN_RETRY_END_LEG.min((corridor_high - corridor_low) / 8.0);
         let wide = LaneSearch {
             corridor_low: corridor_low + retry_leg,
             corridor_high: corridor_high - retry_leg,
             ..search
         };
-        clear_lane(preferred, &search, obstacles)
-            .or_else(|| clear_lane(preferred, &wide, obstacles))
-            .unwrap_or_else(|| fallback_lane(preferred, &search, obstacles))
+        bundle_lane(lane, spacing, midpoint, [&search, &wide], obstacles)
     } else {
         midpoint
     };
@@ -326,56 +323,111 @@ impl LaneSearch {
     }
 }
 
+/// The lane of one edge, found by placing its bundle in rank order.
+///
+/// Each lower rank takes its lane first and no later rank may settle within half
+/// a lane spacing of it, so two parallel edges never share a lane while another
+/// one is free. Every edge of the bundle runs the same placement, so they agree
+/// on it. `searches` holds the normal range first and the retry range second.
+fn bundle_lane(
+    lane: Lane,
+    spacing: f32,
+    midpoint: f32,
+    searches: [&LaneSearch; 2],
+    obstacles: &[NodeBounds],
+) -> f32 {
+    let [normal, retry] = searches;
+    let separation = spacing / 2.0;
+    let mut taken: Vec<f32> = Vec::with_capacity(lane.rank + 1);
+    for rank in 0..=lane.rank {
+        let member = Lane {
+            rank,
+            count: lane.count,
+        };
+        let preferred =
+            (midpoint + member.offset(spacing)).clamp(normal.corridor_low, normal.corridor_high);
+        let is_free = |x: f32| taken.iter().all(|other| (x - other).abs() >= separation);
+        let chosen = clear_lane(preferred, normal, obstacles, &is_free)
+            .or_else(|| clear_lane(preferred, retry, obstacles, &is_free))
+            .unwrap_or_else(|| fallback_lane(preferred, normal, obstacles, &is_free));
+        taken.push(chosen);
+    }
+    taken.last().copied().unwrap_or(midpoint)
+}
+
 /// Lane positions to try, nearest to the preferred one first.
 ///
 /// The preferred lane is the middle of the corridor, which is where a layout keeps
 /// its gaps, so the search only earns its keep when a dragged node or a radial
 /// layout left something standing there. Candidates step outwards from the
-/// preferred position, stay inside the corridor and end with its two edges.
-fn lane_candidates(preferred: f32, search: &LaneSearch) -> Vec<f32> {
+/// preferred position and stay inside the corridor, then come its two edges and
+/// the sides of every other node inside it, where a lane just clears that node.
+fn lane_candidates(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> Vec<f32> {
+    let in_range = |x: f32| x >= search.corridor_low && x <= search.corridor_high;
     let mut candidates = vec![preferred];
     let mut step = LANE_RETRY_STEP;
     while step <= search.corridor_high - search.corridor_low {
         for candidate in [preferred - step, preferred + step] {
-            if candidate >= search.corridor_low && candidate <= search.corridor_high {
+            if in_range(candidate) {
                 candidates.push(candidate);
             }
         }
         step += LANE_RETRY_STEP;
     }
     candidates.extend([search.corridor_low, search.corridor_high]);
+    candidates.extend(
+        search
+            .others(obstacles)
+            .flat_map(|node| [node.left(), node.right()])
+            .filter(|&x| in_range(x)),
+    );
     candidates
 }
 
-/// The first lane position whose three segments all avoid other nodes.
-fn clear_lane(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> Option<f32> {
-    lane_candidates(preferred, search).into_iter().find(|&x| {
-        !search.vertical_blocked(x, obstacles) && !search.horizontal_blocked(x, obstacles)
-    })
+/// The first free lane position whose three segments all avoid other nodes.
+fn clear_lane(
+    preferred: f32,
+    search: &LaneSearch,
+    obstacles: &[NodeBounds],
+    is_free: &dyn Fn(f32) -> bool,
+) -> Option<f32> {
+    lane_candidates(preferred, search, obstacles)
+        .into_iter()
+        .find(|&x| {
+            is_free(x)
+                && !search.vertical_blocked(x, obstacles)
+                && !search.horizontal_blocked(x, obstacles)
+        })
 }
 
-/// The lane used when no position clears every segment: the first one whose
-/// vertical leg is clear, or the preferred position, which is no worse than
-/// before the search existed.
-fn fallback_lane(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> f32 {
-    lane_candidates(preferred, search)
+/// The lane used when no position clears every segment: the first free one
+/// whose vertical leg is clear, or the preferred position, which is no worse
+/// than before the search existed.
+fn fallback_lane(
+    preferred: f32,
+    search: &LaneSearch,
+    obstacles: &[NodeBounds],
+    is_free: &dyn Fn(f32) -> bool,
+) -> f32 {
+    lane_candidates(preferred, search, obstacles)
         .into_iter()
-        .find(|&x| !search.vertical_blocked(x, obstacles))
+        .find(|&x| is_free(x) && !search.vertical_blocked(x, obstacles))
         .unwrap_or(preferred)
 }
 
 /// How far the lane search steps away from the preferred position.
 const LANE_RETRY_STEP: f32 = 18.0;
 /// End leg the lane search falls back to when the normal one leaves no clear lane.
-const MIN_RETRY_END_LEG: f32 = 1.0;
+const MIN_RETRY_END_LEG: f32 = 0.25;
 
 /// Route between two nodes whose facing sides touch, so no lane fits between
 /// them: leave the source on its far side, pass above both nodes and enter the
 /// target on its far side.
 ///
-/// The upper segment rises above any other node it would run through. When the
-/// route still crosses a node after that (a node beside one of the vertical
-/// legs), the route at the normal height is used.
+/// A node in the way moves the part of the detour it blocks: the upper segment
+/// rises above it, and a vertical leg moves outwards past it. A node on one of
+/// the short end segments cannot be avoided this way; the route at the normal
+/// height and width is used then.
 fn around_pair_route(
     source: NodeBounds,
     target: NodeBounds,
@@ -386,41 +438,41 @@ fn around_pair_route(
     obstacles: &[NodeBounds],
 ) -> OrthogonalRoute {
     let clearance = lane.clearance();
-    let (exit_x, source_outside_x, target_outside_x, entry_x) = if target_is_right {
-        (
-            source.left() - EDGE_ANCHOR_GAP,
-            source.left() - clearance,
-            target.right() + clearance,
-            target.right() + EDGE_ANCHOR_GAP,
-        )
+    // The source leaves on the side away from the target, the target is entered
+    // on the side away from the source.
+    let source_outward = if target_is_right { -1.0 } else { 1.0 };
+    let (source_side, target_side) = if target_is_right {
+        (source.left(), target.right())
     } else {
-        (
-            source.right() + EDGE_ANCHOR_GAP,
-            source.right() + clearance,
-            target.left() - clearance,
-            target.left() - EDGE_ANCHOR_GAP,
-        )
+        (source.right(), target.left())
     };
-    let route_at = |top: f32| {
+    let exit_x = source_side + EDGE_ANCHOR_GAP * source_outward;
+    let entry_x = target_side - EDGE_ANCHOR_GAP * source_outward;
+    let normal = Detour {
+        source_x: source_side + clearance * source_outward,
+        target_x: target_side - clearance * source_outward,
+        top: source.y.min(target.y) - clearance,
+    };
+    let route_at = |detour: Detour| {
         OrthogonalRoute::two_ended(vec![
             RoutePoint {
                 x: exit_x,
                 y: source_y,
             },
             RoutePoint {
-                x: source_outside_x,
+                x: detour.source_x,
                 y: source_y,
             },
             RoutePoint {
-                x: source_outside_x,
-                y: top,
+                x: detour.source_x,
+                y: detour.top,
             },
             RoutePoint {
-                x: target_outside_x,
-                y: top,
+                x: detour.target_x,
+                y: detour.top,
             },
             RoutePoint {
-                x: target_outside_x,
+                x: detour.target_x,
                 y: target_y,
             },
             RoutePoint {
@@ -435,37 +487,52 @@ fn around_pair_route(
         .copied()
         .filter(|node| *node != source && *node != target)
         .collect();
-    let normal_top = source.y.min(target.y) - clearance;
-    let mut top = normal_top;
-    // Each raise lifts the segment above one more node and never lowers it, so
-    // every node causes at most one raise.
-    for _ in 0..=others.len() {
-        let route = route_at(top);
-        if !others.iter().any(|node| route_crosses_node(&route, *node)) {
-            return route;
-        }
-        let upper = (
-            RoutePoint {
-                x: source_outside_x,
-                y: top,
-            },
-            RoutePoint {
-                x: target_outside_x,
-                y: top,
-            },
-        );
-        let Some(highest) = others
+    let mut detour = normal;
+    // Every move pushes one part of the detour past one node and never back, so
+    // each node moves each of the three parts at most once.
+    for _ in 0..=others.len() * 3 {
+        let route = route_at(detour);
+        let Some(blocking) = others
             .iter()
-            .filter(|node| segment_crosses_node(upper.0, upper.1, **node))
-            .map(|node| node.y)
-            .reduce(f32::min)
+            .copied()
+            .find(|node| route_crosses_node(&route, *node))
         else {
-            break;
+            return route;
         };
-        top = highest - clearance;
+        let segment = |index: usize| match (route.points.get(index), route.points.get(index + 1)) {
+            (Some(from), Some(to)) => segment_crosses_node(*from, *to, blocking),
+            _ => false,
+        };
+        if segment(1) {
+            let past = if target_is_right {
+                blocking.left()
+            } else {
+                blocking.right()
+            };
+            detour.source_x = past + clearance * source_outward;
+        } else if segment(2) {
+            detour.top = blocking.y - clearance;
+        } else if segment(3) {
+            let past = if target_is_right {
+                blocking.right()
+            } else {
+                blocking.left()
+            };
+            detour.target_x = past - clearance * source_outward;
+        } else {
+            break;
+        }
     }
 
-    route_at(normal_top)
+    route_at(normal)
+}
+
+/// Where the three moving parts of a detour around touching nodes run.
+#[derive(Debug, Clone, Copy)]
+struct Detour {
+    source_x: f32,
+    target_x: f32,
+    top: f32,
 }
 
 /// Whether any segment of `route` passes through the inside of `node`.

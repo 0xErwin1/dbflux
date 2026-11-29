@@ -303,3 +303,71 @@ fn a_touching_detour_for_a_higher_rank_clears_the_obstacle() {
     assert!(!crosses(&route, obstacle), "{route:?}");
     assert_eq!(route.points.get(2).map(|point| point.y), Some(-122.0));
 }
+
+#[test]
+fn parallel_edges_keep_distinct_lanes_when_an_obstacle_crowds_the_corridor() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(300.0, 100.0, 100.0, 80.0);
+
+    for obstacle in [
+        bounds(112.0, 50.0, 176.0, 30.0),
+        bounds(120.0, 50.0, 160.0, 30.0),
+    ] {
+        let lanes: Vec<f32> = (0..3)
+            .map(|rank| {
+                lane_x(&route_edge(
+                    source,
+                    target,
+                    20.0,
+                    20.0,
+                    rank,
+                    3,
+                    &[obstacle],
+                ))
+            })
+            .collect();
+
+        for (index, lane) in lanes.iter().enumerate() {
+            for other in lanes.iter().skip(index + 1) {
+                assert!(
+                    (lane - other).abs() >= 1.0,
+                    "obstacle {obstacle:?}: parallel edges share a lane, {lanes:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lane_search_reaches_a_lane_just_past_a_close_anchor() {
+    // The only clear lanes sit within half a pixel of the exit anchor.
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(110.0, 200.0, 100.0, 80.0);
+    let obstacle = bounds(103.0, 120.0, 200.0, 30.0);
+
+    let route = route_edge(source, target, 40.0, 40.0, 0, 1, &[obstacle]);
+
+    assert!(!crosses(&route, obstacle), "{route:?}");
+    assert_ends_have_a_direction(&route, "close anchor");
+}
+
+#[test]
+fn a_touching_detour_moves_its_legs_outwards_past_nodes_beside_them() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(100.0, 20.0, 100.0, 80.0);
+
+    for obstacle in [
+        bounds(-60.0, -10.0, 50.0, 30.0),
+        bounds(-50.0, -40.0, 350.0, 30.0),
+        bounds(210.0, -10.0, 50.0, 30.0),
+    ] {
+        for (from, to) in [(source, target), (target, source)] {
+            let route = route_edge(from, to, 40.0, 40.0, 0, 1, &[obstacle]);
+            assert!(
+                !crosses(&route, obstacle) && !crosses(&route, from) && !crosses(&route, to),
+                "obstacle {obstacle:?}: {route:?}"
+            );
+            assert_ends_have_a_direction(&route, "sideways detour");
+        }
+    }
+}
