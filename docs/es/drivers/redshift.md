@@ -62,6 +62,10 @@ directamente sobre el cliente de wire protocol
 - La ejecución de queries (`SELECT`/browse) devuelve filas con columnas tipadas
   a través de la ruta estándar `Connection::execute`; la cancelación de query
   está soportada a través del token de cancelación del cliente de wire protocol.
+  Una cancelación detiene solo la sentencia que estaba en ejecución cuando se
+  pidió; si llega al driver cuando esa sentencia ya terminó, no se envía. El
+  servidor aplica la cancelación de forma asíncrona, así que una solicitud
+  enviada justo cuando la sentencia termina todavía puede alcanzar la siguiente.
 - `RedshiftErrorFormatter` mapea fallos comunes de conexión y de query
   (timeouts, conexiones rechazadas, fallos de autenticación, clusters
   inalcanzables, errores de query con `SQLSTATE`) a mensajes claros formateados

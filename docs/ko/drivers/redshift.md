@@ -19,7 +19,7 @@ Amazon Redshift 드라이버(읽기 전용 v1)로, `dbflux_driver_postgres` 위�
 - 데이터베이스, 스키마, 테이블, 뷰, 열에 대한 `information_schema` 기반 스키마 인트로스펙션. 표준 PostgreSQL OID를 따르는 `ColumnKind` 분류(timestamp/integer/float/text)를 포함합니다.
 - Redshift 전용 확장 타입(`SUPER`, `VARBYTE`, `GEOMETRY`, `GEOGRAPHY`, `HLLSKETCH`)은 `ColumnKind::Text`로 분류되어 텍스트로 렌더링됩니다. 그 외 인식되지 않는 OID는 패닉 대신 방어적인 UTF-8 텍스트 디코딩으로 대체됩니다.
 - 테이블 상세 정보는 일반 `TableInfo.storage_hints` 연결 지점을 통해 Redshift 전용 스토리지 메타데이터를 표면화합니다(`SVV_TABLE_INFO`와 `PG_TABLE_DEF`에서 읽음): 배포 키(`KEY`/`EVEN`/`ALL`/`AUTO`, 해당하는 경우 키 열 포함)와 정렬 키(compound 또는 interleaved, 정렬된 열과 함께). 선언된 기본 키, 외래 키, UNIQUE 제약 조건은 여전히 표준 코어 메타데이터 형태를 통해 표면화되며, 각각 권고(advisory)/미강제로 표시됩니다 — Redshift는 이러한 제약 조건을 받아들이지만 절대 강제하지 않으며, 이로부터 인덱스 목록을 만들어내지 않습니다.
-- 쿼리 실행(`SELECT`/탐색)은 표준 `Connection::execute` 경로를 통해 타입이 지정된 열과 함께 행을 반환합니다. 쿼리 취소는 와이어 클라이언트의 취소 토큰을 통해 지원됩니다.
+- 쿼리 실행(`SELECT`/탐색)은 표준 `Connection::execute` 경로를 통해 타입이 지정된 열과 함께 행을 반환합니다. 쿼리 취소는 와이어 클라이언트의 취소 토큰을 통해 지원됩니다. 취소는 요청 시점에 실행 중이던 문장만 중단하며, 그 문장이 끝난 뒤에 드라이버에 도착한 취소는 전송되지 않습니다. 서버는 취소 요청을 비동기로 적용하므로, 문장이 끝나는 순간에 전송된 요청은 다음 문장에 도달할 수 있습니다.
 - `RedshiftErrorFormatter`는 일반적인 연결 및 쿼리 실패(시간 초과, 연결 거부, 인증 실패, 접근할 수 없는 클러스터, `SQLSTATE`가 포함된 쿼리 오류)를 원시 디버그 출력 대신 명확한 드라이버 형식의 메시지로 매핑합니다.
 - 연결 URI가 자체 `application_name` 쿼리 매개변수를 이미 설정하지 않는 한 모든 연결에서 `application_name`을 `dbflux/<version>`으로 보고합니다.
 - 서버가 문을 거부한 위치를 보고합니다. 구문 오류나 알 수 없는 이름에는 문제가 된 토큰의 위치가 포함되며(`ErrorPosition::Original`, 1부터 시작하는 문자 인덱스를 드라이버가 전송한 SQL 안의 바이트 오프셋으로 변환), 편집기가 그 토큰을 표시합니다. 서버가 생성한 쿼리 안의 위치(`ErrorPosition::Internal`)는 무시합니다. 편집기는 전송된 텍스트가 편집기의 텍스트와 여전히 일치하는 동안에만 토큰을 표시합니다. 오류가 돌아오기 전에 편집하거나 전송 전에 텍스트가 바뀌면 표시가 없습니다.

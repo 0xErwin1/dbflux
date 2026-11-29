@@ -2,9 +2,16 @@
 
 use super::*;
 
+#[derive(Debug, PartialEq, Eq)]
+enum CancelCall {
+    Active,
+    IfRunning(uuid::Uuid),
+}
+
 struct CancelProbeConnection {
     metadata: dbflux_core::DriverMetadata,
-    cancels: std::sync::mpsc::Sender<()>,
+    active: dbflux_core::ActiveQuery,
+    cancels: std::sync::mpsc::Sender<CancelCall>,
 }
 
 impl CancelProbeConnection {
@@ -12,7 +19,17 @@ impl CancelProbeConnection {
         capabilities: dbflux_core::DriverCapabilities,
     ) -> (
         Arc<dyn dbflux_core::Connection>,
-        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Receiver<CancelCall>,
+    ) {
+        Self::tracking(capabilities, dbflux_core::ActiveQuery::Untracked)
+    }
+
+    fn tracking(
+        capabilities: dbflux_core::DriverCapabilities,
+        active: dbflux_core::ActiveQuery,
+    ) -> (
+        Arc<dyn dbflux_core::Connection>,
+        std::sync::mpsc::Receiver<CancelCall>,
     ) {
         let (cancels, received) = std::sync::mpsc::channel();
         let metadata = DriverMetadataBuilder::new(
@@ -24,7 +41,14 @@ impl CancelProbeConnection {
         .capabilities(capabilities)
         .build();
 
-        (Arc::new(Self { metadata, cancels }), received)
+        (
+            Arc::new(Self {
+                metadata,
+                active,
+                cancels,
+            }),
+            received,
+        )
     }
 }
 
@@ -53,7 +77,19 @@ impl dbflux_core::Connection for CancelProbeConnection {
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
-        self.cancels.send(()).map_err(|_| DbError::Cancelled)
+        self.cancels
+            .send(CancelCall::Active)
+            .map_err(|_| DbError::Cancelled)
+    }
+
+    fn active_query(&self) -> dbflux_core::ActiveQuery {
+        self.active.clone()
+    }
+
+    fn cancel_if_running(&self, query: &dbflux_core::QueryHandle) -> Result<(), DbError> {
+        self.cancels
+            .send(CancelCall::IfRunning(query.id))
+            .map_err(|_| DbError::Cancelled)
     }
 
     fn schema(&self) -> Result<dbflux_core::SchemaSnapshot, DbError> {
@@ -91,9 +127,86 @@ fn query_cancel_hook_dispatches_the_driver_cancel_and_requests_the_stop() {
     let hook = hook_for(Some(connection));
 
     assert_eq!(hook(), dbflux_core::CancelOutcome::Requested);
-    received
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("the driver was asked to cancel");
+    assert_eq!(
+        received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the driver was asked to cancel"),
+        CancelCall::Active,
+        "a driver that does not track its statement cancels whatever runs"
+    );
+}
+
+#[test]
+fn query_cancel_hook_cancels_only_the_statement_running_when_requested() {
+    let query = dbflux_core::QueryHandle::new();
+    let (connection, received) = CancelProbeConnection::tracking(
+        dbflux_core::DriverCapabilities::QUERY_CANCELLATION,
+        dbflux_core::ActiveQuery::Running(query.clone()),
+    );
+    let hook = hook_for(Some(connection));
+
+    assert_eq!(hook(), dbflux_core::CancelOutcome::Requested);
+    assert_eq!(
+        received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the driver was asked to cancel"),
+        CancelCall::IfRunning(query.id)
+    );
+    assert!(
+        received
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "no unscoped cancel may follow the scoped one"
+    );
+}
+
+#[test]
+fn query_cancel_hook_records_the_statement_before_dispatching() {
+    let query = dbflux_core::QueryHandle::new();
+    let (connection, _received) = CancelProbeConnection::tracking(
+        dbflux_core::DriverCapabilities::QUERY_CANCELLATION,
+        dbflux_core::ActiveQuery::Running(query.clone()),
+    );
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = driver_cancel_hook_with(
+        Some(connection),
+        CancelFailureSink::default(),
+        messages(),
+        {
+            let dispatched = dispatched.clone();
+            move |_, target, _| {
+                dispatched.lock().expect("dispatched").push(target);
+                Ok(())
+            }
+        },
+    );
+
+    assert_eq!(hook(), dbflux_core::CancelOutcome::Requested);
+    let dispatched = dispatched.lock().expect("dispatched");
+    assert!(
+        matches!(
+            dispatched.as_slice(),
+            [dbflux_core::ActiveQuery::Running(target)] if target.id == query.id
+        ),
+        "the cancel thread must receive the statement seen at request time, got {dispatched:?}"
+    );
+}
+
+#[test]
+fn query_cancel_hook_sends_nothing_when_a_tracking_driver_is_idle() {
+    let (connection, received) = CancelProbeConnection::tracking(
+        dbflux_core::DriverCapabilities::QUERY_CANCELLATION,
+        dbflux_core::ActiveQuery::Idle,
+    );
+    let hook = hook_for(Some(connection));
+
+    assert_eq!(hook(), dbflux_core::CancelOutcome::Requested);
+    assert!(
+        received
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "an idle connection has no statement to cancel, and a later one must not be hit"
+    );
 }
 
 #[test]
@@ -126,7 +239,7 @@ fn query_cancel_hook_refuses_and_stays_retryable_when_the_cancel_cannot_be_dispa
     let (connection, _received) =
         CancelProbeConnection::probe(dbflux_core::DriverCapabilities::QUERY_CANCELLATION);
     let sink = CancelFailureSink::default();
-    let hook = driver_cancel_hook_with(Some(connection), sink.clone(), messages(), |_, _| {
+    let hook = driver_cancel_hook_with(Some(connection), sink.clone(), messages(), |_, _, _| {
         Err("out of threads".to_string())
     });
 

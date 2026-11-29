@@ -1,16 +1,16 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use dbflux_core::OffRuntimeDrop;
 use dbflux_core::{
-    ColumnMeta, Connection, ConnectionExt, DatabaseInfo, DbError, DbKind, DocumentConnection,
-    DriverMetadata, ExecutionClassification, KeyValueConnection, QueryCancelHandle, QueryHandle,
-    QueryLanguage, QueryRequest, QueryResult, RelationalConnection, RelationalSchema, Row,
-    SchemaFeatures, SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, TableInfo, Value,
-    classify_query_for_language,
+    ActiveQuery, ColumnMeta, Connection, ConnectionExt, DatabaseInfo, DbError, DbKind,
+    DocumentConnection, DriverMetadata, ExecutionClassification, KeyValueConnection,
+    QueryCancelHandle, QueryHandle, QueryLanguage, QueryRequest, QueryResult, RelationalConnection,
+    RelationalSchema, Row, SchemaFeatures, SchemaLoadingStrategy, SchemaSnapshot, SqlDialect,
+    TableInfo, Value, classify_query_for_language,
 };
 use dbflux_ssh::SshTunnel;
 use native_tls::TlsConnector;
@@ -729,6 +729,54 @@ impl QueryCancelHandle for RedshiftCancelHandle {
     }
 }
 
+/// The statement `execute` is running, as a cancel request records it.
+///
+/// Called on the UI thread, so it never waits for the marker. The marker is
+/// busy only while a statement starts or ends, or while an earlier cancel is
+/// being sent with a statement waiting to end; none of those leaves a
+/// statement for this cancel to stop.
+fn recorded_active_query(active_query: &RwLock<Option<Uuid>>) -> ActiveQuery {
+    match active_query.try_read() {
+        Ok(active) => match *active {
+            Some(id) => ActiveQuery::Running(QueryHandle { id }),
+            None => ActiveQuery::Idle,
+        },
+        Err(TryLockError::WouldBlock) => ActiveQuery::Idle,
+        Err(TryLockError::Poisoned(error)) => {
+            log::warn!("[CANCEL] Failed to read the active Redshift query: {error}");
+            ActiveQuery::Untracked
+        }
+    }
+}
+
+/// Calls `send` only while `query` is the statement `execute` is running.
+///
+/// The marker's read lock stays held while `send` runs. `execute` clears the
+/// marker before it releases the client, so the next statement cannot start
+/// until the cancel request is sent, and no request is sent for a statement
+/// that already finished.
+fn cancel_while_running(
+    active_query: &RwLock<Option<Uuid>>,
+    query: &QueryHandle,
+    send: impl FnOnce() -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    let active = active_query
+        .read()
+        .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
+
+    if *active != Some(query.id) {
+        log::debug!(
+            "[CANCEL] Redshift query {} is no longer running, no cancel request sent",
+            query.id
+        );
+        return Ok(());
+    }
+
+    let sent = send();
+    drop(active);
+    sent
+}
+
 struct ActiveQueryGuard<'a> {
     active_query: &'a RwLock<Option<Uuid>>,
 }
@@ -853,6 +901,21 @@ impl Connection for RedshiftConnection {
         self.cancel_token.cancel_query(NoTls).map_err(|e| {
             log::error!("[CANCEL] Failed to cancel Redshift query: {e}");
             DbError::QueryFailed(format!("Failed to cancel query: {e}").into())
+        })
+    }
+
+    fn active_query(&self) -> ActiveQuery {
+        recorded_active_query(&self.active_query)
+    }
+
+    fn cancel_if_running(&self, query: &QueryHandle) -> Result<(), DbError> {
+        cancel_while_running(&self.active_query, query, || {
+            self.cancelled.store(true, Ordering::SeqCst);
+
+            self.cancel_token.cancel_query(NoTls).map_err(|e| {
+                log::error!("[CANCEL] Failed to cancel Redshift query: {e}");
+                DbError::QueryFailed(format!("Failed to cancel query: {e}").into())
+            })
         })
     }
 
@@ -1239,6 +1302,127 @@ mod tests {
 
         drop(guard);
         assert_eq!(*marker.read().expect("read marker"), None);
+    }
+
+    #[test]
+    fn cancel_while_running_sends_the_cancel_for_the_running_query() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(query.id));
+        let mut sent = false;
+
+        super::cancel_while_running(&marker, &query, || {
+            sent = true;
+            Ok(())
+        })
+        .expect("cancel");
+
+        assert!(sent);
+    }
+
+    #[test]
+    fn cancel_while_running_sends_nothing_once_the_query_finished() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(None);
+
+        super::cancel_while_running(&marker, &query, || {
+            panic!("no cancel may be sent for a finished query")
+        })
+        .expect("a finished query is not an error");
+    }
+
+    #[test]
+    fn cancel_while_running_never_cancels_the_next_query() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(Uuid::new_v4()));
+
+        super::cancel_while_running(&marker, &query, || {
+            panic!("the cancel would stop the next query")
+        })
+        .expect("a superseded query is not an error");
+
+        assert!(marker.read().expect("read marker").is_some());
+    }
+
+    #[test]
+    fn cancel_while_running_holds_the_marker_until_the_cancel_is_sent() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(query.id));
+
+        super::cancel_while_running(&marker, &query, || {
+            assert!(
+                matches!(marker.try_write(), Err(std::sync::TryLockError::WouldBlock)),
+                "the query must not clear its marker, and so release the connection, mid-cancel"
+            );
+            Ok(())
+        })
+        .expect("cancel");
+
+        assert!(marker.try_write().is_ok());
+    }
+
+    #[test]
+    fn cancel_while_running_returns_the_send_failure() {
+        let query = dbflux_core::QueryHandle::new();
+        let marker = RwLock::new(Some(query.id));
+
+        let result = super::cancel_while_running(&marker, &query, || {
+            Err(DbError::QueryFailed("unreachable".to_string().into()))
+        });
+
+        assert!(matches!(result, Err(DbError::QueryFailed(_))));
+    }
+
+    #[test]
+    fn recorded_active_query_reports_the_running_query_or_idle() {
+        let query_id = Uuid::new_v4();
+
+        assert!(matches!(
+            super::recorded_active_query(&RwLock::new(Some(query_id))),
+            dbflux_core::ActiveQuery::Running(handle) if handle.id == query_id
+        ));
+        assert!(matches!(
+            super::recorded_active_query(&RwLock::new(None)),
+            dbflux_core::ActiveQuery::Idle
+        ));
+    }
+
+    #[test]
+    fn recorded_active_query_does_not_wait_behind_a_queued_writer() {
+        let marker = std::sync::Arc::new(RwLock::new(Some(Uuid::new_v4())));
+        let reader = marker.read().expect("read marker");
+        let writer = std::thread::spawn({
+            let marker = marker.clone();
+            move || *marker.write().expect("write marker") = None
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let (sender, received) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let marker = marker.clone();
+            move || {
+                sender
+                    .send(super::recorded_active_query(&marker))
+                    .expect("send recorded query")
+            }
+        });
+        let recorded = received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("recorded_active_query must not wait for the marker");
+
+        assert!(!matches!(recorded, dbflux_core::ActiveQuery::Untracked));
+        drop(reader);
+        writer.join().expect("writer");
+    }
+
+    #[test]
+    fn recorded_active_query_does_not_wait_for_a_busy_marker() {
+        let marker = RwLock::new(Some(Uuid::new_v4()));
+        let _writer = marker.write().expect("write marker");
+
+        assert!(matches!(
+            super::recorded_active_query(&marker),
+            dbflux_core::ActiveQuery::Idle
+        ));
     }
 
     /// A real self-signed EC certificate (P-256) in PEM form, paired with

@@ -17,7 +17,7 @@
 - 在 Schema 树中呈现存储例程（函数、存储过程、聚合函数、窗口函数），并提供只读的定义查看器。
 - 支持身份认证、SSL、SSH 隧道，以及 URI/手动两种连接模式。与 libpq 一致，`verify-ca` 只校验证书链，`verify-full` 还会校验主机名。
 - TLS 证书文件：Connection Manager 中的根证书、客户端证书和客户端密钥字段，或 libpq URI 参数 `sslrootcert`、`sslcert` 和 `sslkey`（例如 `postgresql://user@host/db?sslmode=verify-full&sslrootcert=/path/ca.pem`）。在 `verify-ca` 和 `verify-full` 下，根证书会加入受信任的根；其他模式不校验证书链，会忽略它。除 `disable` 外，所有模式都会出示客户端证书和密钥以进行双向 TLS。文件为 PEM 格式，客户端密钥必须是 PKCS#8。文件不存在、不可读或无效，或只有客户端证书而没有对应密钥（或相反）时，连接会在任何连接尝试之前失败，错误信息会指明该文件。`sslmode=disable` 时这些文件会被忽略。
-- 通过 PostgreSQL 的取消令牌支持查询取消。
+- 通过 PostgreSQL 的取消令牌支持查询取消。取消只会停止请求时正在执行的语句；如果取消在该语句结束后才到达驱动，则不会发送。PostgreSQL 异步应用取消请求，因此在语句结束的瞬间发送的请求仍可能作用于下一条语句。
 - 结构化查询计划（`Connection::query_plan`）：对恰好一条语句运行 `EXPLAIN (FORMAT JSON)`，除非请求分析计划，否则不使用 `ANALYZE`，因此该语句不会被执行，并把计划树（操作、关系、索引、预估成本与行数、其他属性）映射到与驱动程序无关的计划模型。包含多条语句的查询或空查询会在发送任何内容之前被拒绝。
 - 分析计划（`QueryPlanRequest::analyzed`、`supports_explain_analyze`）：运行 `EXPLAIN (ANALYZE, FORMAT JSON)`，并映射 `Actual Startup Time`、`Actual Total Time`、`Actual Rows`、`Actual Loops`、`Planning Time` 与 `Execution Time`；`Rows Removed by Filter` 等引擎细节保留在节点的详情中。只接受共享分类器标记为 `Read` 或 `Metadata` 的语句，写入语句会在发送任何内容之前被拒绝，语句在 `BEGIN READ ONLY` 中运行并被回滚，因此即便分类器漏掉了某个写入（例如会插入数据的 volatile 函数），服务器也会拒绝它，但写入 `TEMPORARY` 表除外，只读事务仍然允许这种写入（事务之后会被回滚）。
 - 包含 PostgreSQL 专属的 SQL/代码生成，面向 CRUD、索引、重建索引（reindex）、外键与类型操作。

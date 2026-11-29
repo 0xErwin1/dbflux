@@ -189,8 +189,8 @@ pub use facade::{DangerousQuerySuppressions, SessionFacade};
 pub use query::types::ReadOnlyEnforcement;
 
 pub use query::{
-    AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin, Assignment,
-    AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
+    ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin,
+    Assignment, AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
     CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest, CollectionRef,
     CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef, Comparator,
     CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,
