@@ -13,6 +13,7 @@
 
 use crate::{
     DbFluxServer,
+    execution::SessionStep,
     helper::{IntoErrorData, *},
     state::ServerState,
 };
@@ -755,6 +756,30 @@ fn planner_eligible_alter_operations(operations: &[AlterOperation]) -> bool {
                 "ALTER_COLUMN" | "ALTER COLUMN" | "DROP_COLUMN" | "DROP COLUMN"
             )
         })
+}
+
+/// Resolves ALTER TABLE operations into the plan the driver executes.
+///
+/// Everything here reads metadata or builds a plan, so a cancel that lands
+/// during it can still stop the call before anything is written.
+fn prepare_alter(
+    connection: &dyn Connection,
+    table: TableRef,
+    operations: &[AlterOperation],
+) -> Result<Box<dyn dbflux_core::PreparedTableAlter>, String> {
+    let table_details = connection
+        .table_details("", table.schema.as_deref(), &table.name)
+        .map_err(|error| format!("ALTER TABLE metadata lookup failed: {error}"))?;
+    let columns = table_details
+        .columns
+        .ok_or_else(|| "ALTER TABLE metadata lookup returned no column details".to_string())?;
+    let request = selected_table_alter_request(table, operations, &columns, connection.dialect())?;
+    let planner = connection
+        .table_alter_planner()
+        .ok_or_else(|| "ALTER TABLE planner is no longer available".to_string())?;
+    planner
+        .prepare(&request)
+        .map_err(|error| format!("ALTER TABLE preparation failed: {error}"))
 }
 
 fn column_snapshot(column: &dbflux_core::ColumnInfo) -> ColumnSnapshot {
@@ -1678,39 +1703,33 @@ impl DbFluxServer {
             let table_ref = TableRef::from_qualified(table);
             let operations = operations.to_vec();
             let table_name = table.to_string();
-            let value = Self::execute_connection_blocking(
+            let value = Self::execute_connection_prepared(
                 connection,
                 crate::execution::DriverWork::PointOfNoReturn,
-                move |connection| {
-                    let table_details = connection
-                        .table_details("", table_ref.schema.as_deref(), &table_ref.name)
-                        .map_err(|error| format!("ALTER TABLE metadata lookup failed: {error}"))?;
-                    let columns = table_details.columns.ok_or_else(|| {
-                        "ALTER TABLE metadata lookup returned no column details".to_string()
-                    })?;
-                    let request = selected_table_alter_request(
-                        table_ref,
-                        &operations,
-                        &columns,
-                        connection.dialect(),
-                    )?;
-                    let planner = connection
-                        .table_alter_planner()
-                        .ok_or_else(|| "ALTER TABLE planner is no longer available".to_string())?;
-                    let prepared = planner
-                        .prepare(&request)
-                        .map_err(|error| format!("ALTER TABLE preparation failed: {error}"))?;
+                move |connection, dispatch| {
+                    // Reading the table and preparing the plan can still fail
+                    // without touching it, so they run before the dispatch
+                    // point: a cancel that lands here still sends nothing.
+                    let prepared = prepare_alter(connection.as_ref(), table_ref, &operations);
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(message) => return SessionStep::Ran(Err(message)),
+                    };
                     let preview = prepared.preview().clone();
-                    let outcome = prepared
-                        .execute()
-                        .map_err(|error| format!("ALTER TABLE execution failed: {error}"))?;
-
-                    Ok(planner_alter_response(
-                        &table_name,
-                        &operations,
-                        preview,
-                        outcome,
-                    ))
+                    if !dispatch.enter() {
+                        return SessionStep::Cancelled;
+                    }
+                    match prepared.execute() {
+                        Ok(outcome) => SessionStep::Ran(Ok(planner_alter_response(
+                            &table_name,
+                            &operations,
+                            preview,
+                            outcome,
+                        ))),
+                        Err(error) => {
+                            SessionStep::Ran(Err(format!("ALTER TABLE execution failed: {error}")))
+                        }
+                    }
                 },
             )
             .await?;

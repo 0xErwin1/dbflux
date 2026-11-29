@@ -8,8 +8,10 @@
 //!
 //! The connection layer decides what a cancel may reach: an owned execution
 //! session is cancelled with `cancel_active`, a connection every request
-//! shares is not, and a cancel that lands while the session is still opening
-//! stops the statement before it is sent.
+//! shares is not, and a cancel that lands while the session is still opening —
+//! or while a statement is still being prepared — stops the work before it is
+//! sent. A cancel that only skips a follow-up lookup leaves the statements the
+//! call already sent alone.
 
 use super::*;
 
@@ -17,6 +19,7 @@ use std::sync::atomic::AtomicUsize;
 
 use dbflux_core::{
     CancelOutcome, DriverCapabilities, DriverMetadata, ExecutionSession, ExecutionSessionFactory,
+    QueryResult, TableBrowseRequest,
 };
 use dbflux_mcp::{
     ConnectionPolicyAssignmentDto, ToolPolicyDto, TrustedClientDto, builtin_policies, builtin_roles,
@@ -150,6 +153,47 @@ async fn call_with_a_cancelled_request(
 
 fn fake_postgres_profile() -> ConnectionProfile {
     ConnectionProfile::new("fake-pg", DbConfig::default_postgres())
+}
+
+/// Calls `tool` with a request whose cancellation token is `token`, so a test
+/// can cancel while the call is running.
+async fn call_tool_with_token(
+    state: &ServerState,
+    tool: &str,
+    arguments: serde_json::Value,
+    token: CancellationToken,
+) -> Result<rmcp::model::CallToolResult, rmcp::model::ErrorData> {
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(server_io);
+    let transport = AsyncRwTransport::new_server(read, write);
+    let serving = serve_directly(DbFluxServer::new(state.clone()), transport, None);
+    let _client_io = client_io;
+
+    let mut context = RequestContext::new(RequestId::Number(1), serving.peer().clone());
+    context.ct = token;
+
+    let request = CallToolRequestParams::new(tool.to_owned())
+        .with_arguments(arguments.as_object().cloned().unwrap_or_default());
+    let server = DbFluxServer::new(state.clone());
+    let result = server.call_tool(request, context).await;
+    drop(serving);
+
+    result
+}
+
+/// Puts `connection` in the cache as the one every call on `connection_id`
+/// uses, so a test controls what the driver does during the call.
+async fn cache_connection(
+    state: &ServerState,
+    connection_id: &str,
+    connection: Arc<dyn Connection>,
+) {
+    state.connection_cache.write().await.insert(
+        connection_id.to_string(),
+        Arc::new(crate::connection_cache::CachedConnection::new(
+            connection, None,
+        )),
+    );
 }
 
 #[tokio::test]
@@ -643,5 +687,230 @@ async fn a_cancel_after_the_point_of_no_return_does_not_stop_a_later_read() {
         ),
         "the cancel must not be rewritten to Stopped: {:?}",
         execution.cancel_outcome()
+    );
+}
+
+/// A connection that fires the request's cancel as a side effect of the call a
+/// test wants it to happen in, then delegates to the fake driver.
+struct CancelOnCall {
+    inner: Arc<dyn Connection>,
+    cancel: CancellationToken,
+    when: CancelWhen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelWhen {
+    /// The call reads its current database, before the version probe.
+    ActiveDatabase,
+    /// The call browses a table, which then fails as a missing table does.
+    BrowseTable,
+}
+
+impl Connection for CancelOnCall {
+    fn metadata(&self) -> &DriverMetadata {
+        self.inner.metadata()
+    }
+
+    fn ping(&self) -> Result<(), DbError> {
+        self.inner.ping()
+    }
+
+    fn close(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn execute(&self, request: &QueryRequest) -> Result<QueryResult, DbError> {
+        self.inner.execute(request)
+    }
+
+    fn cancel(&self, handle: &QueryHandle) -> Result<(), DbError> {
+        self.inner.cancel(handle)
+    }
+
+    fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+        self.inner.schema()
+    }
+
+    fn kind(&self) -> DbKind {
+        self.inner.kind()
+    }
+
+    fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+        self.inner.schema_loading_strategy()
+    }
+
+    fn dialect(&self) -> &dyn SqlDialect {
+        self.inner.dialect()
+    }
+
+    fn execution_session_factory(&self) -> Option<&dyn ExecutionSessionFactory> {
+        self.inner.execution_session_factory()
+    }
+
+    fn active_database(&self) -> Option<String> {
+        if self.when == CancelWhen::ActiveDatabase {
+            self.cancel.cancel();
+        }
+        self.inner.active_database()
+    }
+
+    fn browse_table(&self, request: &TableBrowseRequest) -> Result<QueryResult, DbError> {
+        if self.when == CancelWhen::BrowseTable {
+            self.cancel.cancel();
+            return Err(DbError::query_failed("relation \"missing\" does not exist"));
+        }
+        self.inner.browse_table(request)
+    }
+}
+
+/// S3: a statement that is still being prepared is not past the point of no
+/// return, so the GUI keeps its Cancel and a cancel that lands during the
+/// preparation sends nothing. The `ALTER TABLE` planner path prepares inside the
+/// tool and dispatches through exactly this entry point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_preparation_sends_nothing_and_closes_the_session() {
+    let profile = fake_postgres_profile();
+    let root_driver = FakeDriver::new(DbKind::Postgres);
+    let session_driver = FakeDriver::new(DbKind::Postgres);
+    let session = observed_session(&session_driver, &profile);
+    let root = session_root(
+        root_driver
+            .connect_arc(&profile)
+            .expect("the root fake connects"),
+        GatedSessionFactory::ungated(Arc::clone(&session)),
+    );
+
+    let execution = ToolExecution::new(CancellationToken::new());
+    let (prepared, prepared_receiver) = mpsc::channel();
+    let (release_preparation, release) = mpsc::channel::<()>();
+    let ran = Arc::new(AtomicBool::new(false));
+    let running = tokio::spawn(
+        execution
+            .clone()
+            .scope(DbFluxServer::execute_connection_prepared(
+                root,
+                DriverWork::PointOfNoReturn,
+                {
+                    let ran = Arc::clone(&ran);
+                    move |_connection: Arc<dyn Connection>, dispatch: crate::execution::Dispatch| {
+                        prepared.send(()).expect("the test watches the preparation");
+                        release
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("the test releases the preparation");
+                        if !dispatch.enter() {
+                            return crate::execution::SessionStep::Cancelled;
+                        }
+                        ran.store(true, Ordering::SeqCst);
+                        crate::execution::SessionStep::Ran(Ok("altered".to_string()))
+                    }
+                },
+            )),
+    );
+    tokio::task::block_in_place(|| prepared_receiver.recv_timeout(Duration::from_secs(5)))
+        .expect("the call should reach its preparation");
+
+    assert!(
+        !execution.is_past_point_of_no_return(),
+        "a call that is still preparing can still be cancelled"
+    );
+    execution.cancel();
+    release_preparation
+        .send(())
+        .expect("release the preparation");
+
+    let result = running.await.expect("the tool task should join");
+    assert_eq!(
+        result,
+        Err(crate::execution::CANCELLED_BEFORE_SEND.to_string())
+    );
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "the cancelled statement must not be sent"
+    );
+    assert!(!execution.is_past_point_of_no_return());
+    assert_eq!(execution.cancel_outcome(), Some(CancelOutcome::Stopped));
+    assert_eq!(
+        session.finish_calls.load(Ordering::SeqCst),
+        1,
+        "the session is finished exactly once"
+    );
+    assert_eq!(session_driver.stats().cancel_active_calls, 0);
+}
+
+/// D: a cancel that lands after the database lookup and before the version probe
+/// fails the call. Reporting the connection as successful while the panel is
+/// told the probe never ran would be two different answers for one call.
+#[tokio::test]
+async fn a_cancel_before_the_version_probe_fails_the_call() {
+    let profile = fake_postgres_profile();
+    let connection_id = profile.id.to_string();
+    let (state, driver) = state_with_fake_postgres(&profile).await;
+    let token = CancellationToken::new();
+    cache_connection(
+        &state,
+        &connection_id,
+        Arc::new(CancelOnCall {
+            inner: driver.connect_arc(&profile).expect("the fake connects"),
+            cancel: token.clone(),
+            when: CancelWhen::ActiveDatabase,
+        }),
+    )
+    .await;
+
+    let error = call_tool_with_token(
+        &state,
+        "get_connection_info",
+        serde_json::json!({ "connection_id": connection_id }),
+        token,
+    )
+    .await
+    .expect_err("a cancelled probe must not report a successful connection");
+
+    assert!(
+        error
+            .message
+            .contains(crate::execution::CANCELLED_STEP_SKIPPED),
+        "the call says the probe did not run instead of claiming success: {error:?}"
+    );
+}
+
+/// D: a cancel that skips the not-found hint of a statement the driver already
+/// rejected keeps that statement's outcome; the hint is diagnostic work, not the
+/// call.
+#[tokio::test]
+async fn a_cancelled_hint_lookup_keeps_the_statement_failure() {
+    let profile = fake_postgres_profile();
+    let connection_id = profile.id.to_string();
+    let (state, driver) = state_with_fake_postgres(&profile).await;
+    let token = CancellationToken::new();
+    cache_connection(
+        &state,
+        &connection_id,
+        Arc::new(CancelOnCall {
+            inner: driver.connect_arc(&profile).expect("the fake connects"),
+            cancel: token.clone(),
+            when: CancelWhen::BrowseTable,
+        }),
+    )
+    .await;
+
+    let error = call_tool_with_token(
+        &state,
+        "select_data",
+        serde_json::json!({ "connection_id": connection_id, "table": "missing" }),
+        token,
+    )
+    .await
+    .expect_err("the failed statement fails the call");
+
+    assert!(
+        error
+            .message
+            .contains("relation \"missing\" does not exist"),
+        "the statement's own failure is what the client gets: {error:?}"
+    );
+    assert!(
+        !error.message.contains("Cancelled"),
+        "the skipped hint must not be reported as the call's outcome: {error:?}"
     );
 }

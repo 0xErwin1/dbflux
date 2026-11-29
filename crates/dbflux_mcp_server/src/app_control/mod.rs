@@ -5,8 +5,10 @@
 //! change the tool it describes: a missing GUI, an old GUI or a dropped reply
 //! returns `None`, and the caller carries on as if there were no GUI at all.
 //!
-//! A request holds three bounds in one deadline: the authentication token read,
-//! the connect, and the reply.
+//! A request holds one absolute deadline: the authentication token read, the
+//! connect, the write and the reply all share it, so a slow token read leaves a
+//! GUI no fresh budget and the whole request still fits in
+//! [`TRANSACTION_TIMEOUT`].
 
 use dbflux_ipc::{
     APP_CONTROL_VERSION,
@@ -60,11 +62,10 @@ impl AppControlClient {
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
             let stream = fixture.lock().ok()?.pop_front()?;
-            return transaction(
+            return request_within(
+                async { Ok(tests::TOKEN.into()) },
                 async { Ok(stream) },
-                Some(tests::TOKEN.into()),
                 body,
-                TRANSACTION_TIMEOUT,
                 minimum_minor,
             )
             .await;
@@ -73,23 +74,41 @@ impl AppControlClient {
         // GUI/permission is an ordinary skip, not a tool failure or log payload.
         // The token file may sit on a slow filesystem, so its read runs on a
         // blocking thread that the same deadline bounds.
-        let token = tokio::time::timeout(
-            TRANSACTION_TIMEOUT,
-            tokio::task::spawn_blocking(dbflux_ipc::read_app_control_token),
-        )
-        .await
-        .ok()?
-        .ok()?
-        .ok()?;
-        transaction(
+        request_within(
+            async {
+                tokio::task::spawn_blocking(dbflux_ipc::read_app_control_token)
+                    .await
+                    .map_err(|error| io::Error::other(format!("token read task failed: {error}")))?
+            },
             connect(),
-            Some(token),
             body,
-            TRANSACTION_TIMEOUT,
             minimum_minor,
         )
         .await
     }
+}
+
+/// One request: the authentication the request needs and the transport share a
+/// single absolute deadline, so the time spent reading the token is time the
+/// GUI never gets.
+async fn request_within<T, S, F>(
+    authentication: T,
+    connection: F,
+    body: IpcMessage,
+    minimum_minor: u16,
+) -> Option<IpcResponse>
+where
+    T: Future<Output = io::Result<String>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = io::Result<S>>,
+{
+    let deadline = tokio::time::Instant::now() + TRANSACTION_TIMEOUT;
+    let token = tokio::time::timeout_at(deadline, authentication)
+        .await
+        .ok()?
+        .ok()?;
+    let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+    transaction(connection, Some(token), body, budget, minimum_minor).await
 }
 
 async fn transaction<S, F>(

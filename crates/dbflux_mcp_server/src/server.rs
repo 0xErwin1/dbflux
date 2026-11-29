@@ -26,7 +26,9 @@ use crate::{
 
 mod connect_deadline;
 
-use crate::execution::{CancelTarget, DriverWork, ToolExecution, run_driver_work};
+use crate::execution::{
+    CancelTarget, Dispatch, DispatchOutcome, DriverWork, SessionStep, ToolExecution,
+};
 use connect_deadline::{ConnectDeadlines, connect_with_deadline, run_with_stage_deadline};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1745,6 +1747,11 @@ impl DbFluxServer {
 
     /// Runs `f` on an isolated session of `connection` for the current tool
     /// execution; `work` decides what a cancel of the MCP request may do.
+    ///
+    /// The session is opened inside the blocking worker and the dispatch point
+    /// is entered right before `f` sends its statement, so a cancel that lands
+    /// while the session is still opening stops the call before it sends
+    /// anything.
     pub(crate) async fn execute_connection_blocking<F, T>(
         connection: Arc<dyn Connection>,
         work: DriverWork,
@@ -1754,6 +1761,32 @@ impl DbFluxServer {
         F: FnOnce(Arc<dyn Connection>) -> Result<T, String> + Send + 'static,
         T: Send + 'static,
     {
+        Self::execute_connection_prepared(connection, work, move |session, dispatch| {
+            if !dispatch.enter() {
+                return SessionStep::Cancelled;
+            }
+            SessionStep::Ran(f(session))
+        })
+        .await
+    }
+
+    /// Runs `f` on an isolated session of `connection`, like
+    /// [`Self::execute_connection_blocking`], for a call that prepares before it
+    /// sends.
+    ///
+    /// `f` enters the dispatch point itself, immediately before the statement
+    /// it sends, so a cancel that lands while the session opens or while the
+    /// call prepares still sends nothing. `f` must send nothing when the gate
+    /// refuses, and answer [`SessionStep::Cancelled`].
+    pub(crate) async fn execute_connection_prepared<F, T>(
+        connection: Arc<dyn Connection>,
+        work: DriverWork,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(Arc<dyn Connection>, Dispatch) -> SessionStep<T> + Send + 'static,
+        T: Send + 'static,
+    {
         #[cfg(feature = "telemetry")]
         let evidence = crate::telemetry_usage::OPERATION
             .try_with(Clone::clone)
@@ -1761,48 +1794,47 @@ impl DbFluxServer {
             .flatten();
         let root = connection.clone();
         let target = CancelTarget::shared(connection);
-        let execution = crate::execution::current();
-        let worker_execution = execution.clone();
-        let result = run_driver_work(target.clone(), work, move || {
-            let execute = || {
-                let mut scope = dbflux_core::ExecutionSessionScope::new(root.clone())
-                    .map_err(|error| error.to_string())?;
-                let session = scope.connection();
-                if !Arc::ptr_eq(&session, &root) {
-                    target.set_owned_session(session);
-                }
-                if work == DriverWork::Cancellable
-                    && worker_execution.as_ref().is_some_and(|execution| {
-                        execution.is_cancelled() && !execution.is_past_point_of_no_return()
-                    })
-                {
-                    // A cancel that landed while the session was acquired must
-                    // stop the statement before it is sent.
-                    scope
-                        .finish::<()>(Ok(()))
-                        .map_err(|error| error.to_string())?;
-                    return Err(crate::execution::CANCELLED_BEFORE_SEND.to_string());
-                }
-                let result = f(scope.connection()).map_err(dbflux_core::DbError::query_failed);
-                scope.finish(result).map_err(|error| error.to_string())
-            };
-            // Propagate only this explicitly awaited operation, not arbitrary child tasks.
+        let worker = {
+            let target = target.clone();
             #[cfg(feature = "telemetry")]
-            return crate::telemetry_usage::OPERATION.sync_scope(evidence, execute);
-            #[cfg(not(feature = "telemetry"))]
-            execute()
-        })
-        .await?;
+            let evidence = evidence.clone();
+            move |dispatch: Dispatch| {
+                // The blocking thread does not inherit this task's locals, so the
+                // call's telemetry is carried into the worker explicitly.
+                let run_on_session = || {
+                    let mut scope = match dbflux_core::ExecutionSessionScope::new(root.clone()) {
+                        Ok(scope) => scope,
+                        Err(error) => return DispatchOutcome::Ran(Err(error.to_string())),
+                    };
+                    let session = scope.connection();
+                    if !Arc::ptr_eq(&session, &root) {
+                        target.set_owned_session(session);
+                    }
+                    match f(scope.connection(), dispatch) {
+                        SessionStep::Ran(result) => DispatchOutcome::Ran(
+                            scope
+                                .finish(result.map_err(dbflux_core::DbError::query_failed))
+                                .map_err(|error| error.to_string()),
+                        ),
+                        SessionStep::Cancelled => {
+                            let cleanup_error = scope
+                                .finish::<()>(Ok(()))
+                                .err()
+                                .map(|error| error.to_string());
+                            DispatchOutcome::NotDispatched { cleanup_error }
+                        }
+                    }
+                };
+                #[cfg(feature = "telemetry")]
+                return crate::telemetry_usage::OPERATION.sync_scope(evidence, run_on_session);
+                #[cfg(not(feature = "telemetry"))]
+                run_on_session()
+            }
+        };
 
-        // The gate above stopped the statement before it was sent; record that
-        // only now, after `run_cancellable` recorded what the driver cancel did.
-        if let (Err(error), Some(execution)) = (&result, execution)
-            && error == crate::execution::CANCELLED_BEFORE_SEND
-            && !execution.is_past_point_of_no_return()
-        {
-            execution.record(dbflux_core::CancelOutcome::Stopped);
-        }
-        result
+        let answer: Result<Result<T, String>, String> =
+            crate::execution::run_dispatching(target, work, worker).await;
+        answer.and_then(|result| result)
     }
 
     /// Get or establish a connection for the given connection_id

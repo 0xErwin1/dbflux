@@ -2,24 +2,32 @@
 //!
 //! The GUI is an observer: registering, polling and finishing are best-effort
 //! app-control messages sent from a background task, so no GUI, an older GUI or
-//! a dropped reply never delays, fails or changes the tool. When the GUI does
-//! track the execution, its answers can ask for a cancel, which fires the same
-//! token the MCP client's own cancellation fires.
+//! a dropped reply never delays, fails or changes the tool. Registering a call
+//! is not a promise that it appears: the row shows only while the open window
+//! accepts the registration. When the GUI does track the execution, its answers
+//! can ask for a cancel, which fires the same token the MCP client's own
+//! cancellation fires.
 //!
 //! The cancel token is one-shot. A poll that reports `DeliveryFailed` tells the
 //! GUI that the request could not be delivered; the reporter does not retry it,
 //! because a second `cancel()` on a spent token cannot deliver anything either.
+//!
+//! A poll that gets no usable answer is retried while the call runs, because a
+//! GUI that missed one poll still tracks the execution and its cancel path must
+//! survive a transient failure. Polling stops only when the GUI stops tracking
+//! the call, or after [`MAX_POLL_FAILURES`] consecutive failures; the call still
+//! ends on its own terms and its final status is sent either way.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use dbflux_core::CancelOutcome;
+use dbflux_core::{CancelOutcome, ProfileManager};
 use dbflux_ipc::{
     APP_CONTROL_MCP_EXECUTION_MINOR,
     protocol::{IpcMessage, IpcResponse, McpCancelOutcome, McpExecutionState, McpExecutionStatus},
 };
 use dbflux_policy::ExecutionClassification;
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 use super::ToolExecution;
@@ -28,6 +36,11 @@ use crate::state::ServerState;
 
 /// How often a running call asks the GUI whether the user cancelled it.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How many polls in a row may fail before the reporter stops asking. The GUI
+/// expires an execution after ten missed intervals, so a GUI that answers again
+/// within that window keeps its cancel path.
+const MAX_POLL_FAILURES: u32 = 10;
 
 /// What the GUI is told about a call before it starts.
 struct ExecutionRegistration {
@@ -40,33 +53,41 @@ struct ExecutionRegistration {
 }
 
 impl ExecutionRegistration {
-    /// Describes one call. The profile name is looked up only when the
-    /// connection id names a profile this process knows.
-    async fn describe(
-        state: &ServerState,
+    /// Describes one call without looking anything up, so registering never
+    /// waits on state the tool call also needs.
+    fn new(
         execution: &ToolExecution,
+        client_id: String,
         tool_id: &str,
         connection_id: Option<&str>,
         classification: ExecutionClassification,
     ) -> Self {
-        let profile_id = connection_id.and_then(|id| Uuid::parse_str(id).ok());
-        let profile_name = match profile_id {
-            Some(id) => state
-                .profile_manager
+        Self {
+            execution_id: execution.execution_id(),
+            client_id,
+            tool: tool_id.to_string(),
+            connection_id: connection_id.map(str::to_owned),
+            profile_name: None,
+            classification,
+        }
+    }
+
+    /// Resolves the profile name, when the connection id names a profile this
+    /// process knows. Runs on the reporter task, so a busy profile store never
+    /// delays the tool call.
+    async fn describe(mut self, profile_manager: &RwLock<ProfileManager>) -> Self {
+        let profile_id = self
+            .connection_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if let Some(id) = profile_id {
+            self.profile_name = profile_manager
                 .read()
                 .await
                 .find_by_id(id)
-                .map(|profile| profile.name.clone()),
-            None => None,
-        };
-        Self {
-            execution_id: execution.execution_id(),
-            client_id: state.client_id.clone(),
-            tool: tool_id.to_string(),
-            connection_id: connection_id.map(str::to_owned),
-            profile_name,
-            classification,
+                .map(|profile| profile.name.clone());
         }
+        self
     }
 
     fn message(&self) -> IpcMessage {
@@ -88,9 +109,10 @@ pub(crate) struct ExecutionTracking {
 }
 
 impl ExecutionTracking {
-    /// Reports how the call ended. `failed` is whether the tool answered an
-    /// error; a cancel that stopped the call before anything was sent outranks
-    /// that answer.
+    /// Reports how the call ended. `failed` is whether the call answered an
+    /// error, including an audit write that failed after the handler succeeded;
+    /// a cancel that stopped the call before anything was sent outranks that
+    /// answer.
     pub(crate) fn finish(self, failed: bool) {
         let execution_id = self.execution.execution_id();
         let status = match self.execution.cancel_outcome() {
@@ -127,8 +149,8 @@ impl McpExecutionReporter {
     }
 
     /// Starts showing `execution` in the GUI. Nothing is awaited here: the
-    /// registration and every poll run on a background task, so a slow or
-    /// missing GUI cannot delay the call.
+    /// registration, the profile lookup it carries and every poll run on a
+    /// background task, so a slow or missing GUI cannot delay the call.
     pub(crate) async fn track(
         &self,
         state: &ServerState,
@@ -137,18 +159,19 @@ impl McpExecutionReporter {
         connection_id: Option<&str>,
         classification: ExecutionClassification,
     ) -> ExecutionTracking {
-        let registration = ExecutionRegistration::describe(
-            state,
+        let registration = ExecutionRegistration::new(
             &execution,
+            state.client_id.clone(),
             tool_id,
             connection_id,
             classification,
-        )
-        .await;
+        );
+        let profile_manager = state.profile_manager.clone();
         let (status, status_rx) = watch::channel(None);
         let client = self.client.clone();
         let watched = execution.clone();
         tokio::spawn(async move {
+            let registration = registration.describe(&profile_manager).await;
             watch(client.as_ref(), registration, watched, status_rx).await;
         });
         ExecutionTracking { execution, status }
@@ -165,6 +188,10 @@ async fn watch(
     if !register(client, &registration).await {
         return;
     }
+    let mut failures = 0;
+    // Polling can end before the call does — the GUI stops tracking it, or it
+    // misses too many polls — but the call's own end is still reported.
+    let mut polling = true;
     loop {
         tokio::select! {
             biased;
@@ -174,10 +201,27 @@ async fn watch(
                 }
                 break;
             }
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            _ = tokio::time::sleep(POLL_INTERVAL), if polling => {}
         }
-        if !poll(client, &execution).await {
-            return;
+        match poll(client, &execution).await {
+            Poll::Continue => failures = 0,
+            Poll::Rejected => {
+                log::debug!(
+                    "MCP execution {} is no longer tracked by the GUI",
+                    registration.execution_id
+                );
+                polling = false;
+            }
+            Poll::Transient => {
+                failures += 1;
+                polling = failures < MAX_POLL_FAILURES;
+                if !polling {
+                    log::debug!(
+                        "MCP execution {} stopped being polled after {failures} failed polls",
+                        registration.execution_id
+                    );
+                }
+            }
         }
     }
     let Some(final_status) = *status.borrow() else {
@@ -203,9 +247,20 @@ async fn register(client: &AppControlClient, registration: &ExecutionRegistratio
     }
 }
 
-/// Asks whether the user cancelled this execution. Returns `false` when the GUI
-/// stopped tracking it, so the reporter stops asking.
-async fn poll(client: &AppControlClient, execution: &ToolExecution) -> bool {
+/// How one poll went.
+enum Poll {
+    /// The GUI still tracks the execution; keep asking.
+    Continue,
+
+    /// The GUI no longer tracks it, so nothing can be cancelled through it.
+    Rejected,
+
+    /// No usable answer. Retried while the call runs.
+    Transient,
+}
+
+/// Asks whether the user cancelled this execution.
+async fn poll(client: &AppControlClient, execution: &ToolExecution) -> Poll {
     let state = if execution.is_past_point_of_no_return() {
         McpExecutionState::PastPointOfNoReturn
     } else {
@@ -226,9 +281,13 @@ async fn poll(client: &AppControlClient, execution: &ToolExecution) -> bool {
             if cancel {
                 execution.cancel();
             }
-            true
+            Poll::Continue
         }
-        _ => false,
+        // A peer that answers this execution's poll with something else is not
+        // tracking it, so there is nothing left to ask.
+        Some(_) => Poll::Rejected,
+        // No answer at all: the GUI may be busy, restarting or briefly gone.
+        None => Poll::Transient,
     }
 }
 

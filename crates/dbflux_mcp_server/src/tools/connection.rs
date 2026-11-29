@@ -263,7 +263,15 @@ impl DbFluxServer {
                         )
                         .await;
 
-                    let version_info = blocking_result.ok().flatten();
+                    let version_info = match blocking_result {
+                        Ok(version) => version,
+                        // A cancel that lands after the database lookup and before
+                        // the probe keeps failing the call: reporting a connected
+                        // server without the version the caller asked for would
+                        // hide the cancel. A driver that cannot answer the probe,
+                        // or has no version, still leaves the version out instead.
+                        Err(error) => return Err(error.into_error_data()),
+                    };
 
                     let mut info = serde_json::json!({
                         "connection_id": connection_id,

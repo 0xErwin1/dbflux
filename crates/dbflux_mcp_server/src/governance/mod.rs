@@ -284,10 +284,7 @@ impl GovernanceMiddleware {
             .await;
 
         if let Some(tracking) = tracking {
-            let failed = result
-                .as_ref()
-                .map_or(true, |result| result.is_error == Some(true));
-            tracking.finish(failed);
+            tracking.finish(reported_as_failed(&result, &audit_result));
         }
 
         #[cfg(feature = "telemetry")]
@@ -468,6 +465,22 @@ impl GovernanceMiddleware {
 
         Ok(())
     }
+}
+
+/// Whether the GUI is told the call failed.
+///
+/// A handler that answered an error fails the call; so does an audit write
+/// that failed after the handler succeeded, because `authorize_and_execute_audited`
+/// returns that error to the MCP caller while the panel would otherwise show a
+/// completed call.
+fn reported_as_failed(
+    result: &Result<CallToolResult, McpError>,
+    audit_result: &Result<(), McpError>,
+) -> bool {
+    audit_result.is_err()
+        || result
+            .as_ref()
+            .map_or(true, |result| result.is_error == Some(true))
 }
 
 /// Builds the error returned for a call that authorization denied.

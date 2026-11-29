@@ -218,3 +218,30 @@ async fn cancel_read_drops_stream_without_cleanup_task() {
     let mut byte = [0];
     assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
 }
+
+/// The token read and the transport share one absolute deadline, so a slow
+/// authentication stage does not buy the request a second budget.
+#[tokio::test(start_paused = true)]
+async fn authentication_and_transport_share_one_deadline() {
+    let (stream, _slow_gui) = tokio::io::duplex(4096);
+    let started = tokio::time::Instant::now();
+
+    let result = request_within(
+        async {
+            // Reading the token file took most of the request's budget.
+            tokio::time::sleep(TRANSACTION_TIMEOUT - Duration::from_millis(50)).await;
+            Ok(TOKEN.to_string())
+        },
+        async { Ok(stream) },
+        ping(),
+        1,
+    )
+    .await;
+
+    assert!(result.is_none(), "a GUI that never answers is not visible");
+    assert_eq!(
+        started.elapsed(),
+        TRANSACTION_TIMEOUT,
+        "authentication and transport spend one budget instead of one each"
+    );
+}

@@ -1721,3 +1721,25 @@ fn watch_command_on_windows_is_a_powershell_call() {
         r"& 'C:\Program Files\DBFlux''s\dbflux.exe'"
     );
 }
+
+/// A call whose audit write failed answers the client an error, so the panel
+/// must not show it as completed: both failures and successes are reported.
+#[test]
+fn an_audit_failure_is_reported_as_a_failed_call() {
+    let served = CallToolResult::success(vec![ContentBlock::text("rows")]);
+    let audited: Result<(), McpError> = Ok(());
+    let audit_failed: Result<(), McpError> =
+        Err(McpError::internal_error("audit store unavailable", None));
+    let handler_failed: Result<CallToolResult, McpError> =
+        Err(McpError::internal_error("handler failed", None));
+
+    assert!(
+        !reported_as_failed(&Ok(served.clone()), &audited),
+        "a call the handler and the audit both completed is reported as completed"
+    );
+    assert!(
+        reported_as_failed(&Ok(served), &audit_failed),
+        "the client receives the audit error, so the call failed"
+    );
+    assert!(reported_as_failed(&handler_failed, &audited));
+}

@@ -5,10 +5,12 @@ use dbflux_ipc::{
     AppControlRequest, AppControlResponse,
     framing::{recv_app_control_msg, send_app_control_msg},
 };
+use std::time::Duration;
 use tokio::io::DuplexStream;
+
 use tokio_util::sync::CancellationToken;
 
-use super::{McpExecutionReporter, POLL_INTERVAL};
+use super::{MAX_POLL_FAILURES, McpExecutionReporter, POLL_INTERVAL};
 use crate::app_control::AppControlClient;
 use crate::execution::ToolExecution;
 use crate::governance::tests::create_test_state;
@@ -344,4 +346,193 @@ async fn a_registration_carries_the_tool_the_connection_and_its_profile_name() {
         .await;
     tracking.finish(false);
     gui.await.expect("the fake GUI reads the registration");
+}
+
+/// The profile name is looked up on the reporter task: a tool call must not wait
+/// for the profile store before it runs.
+#[tokio::test(start_paused = true)]
+async fn tracking_a_call_does_not_wait_for_the_profile_store() {
+    use dbflux_core::{ConnectionProfile, DbConfig};
+
+    let state = create_test_state();
+    let profile = ConnectionProfile::new("Local Postgres", DbConfig::default_postgres());
+    let profile_id = profile.id;
+    let mut profiles = state.profile_manager.write().await;
+    profiles.add(profile);
+
+    let (register, mut register_peer) = tokio::io::duplex(4096);
+    let (finish, _finish_peer) = tokio::io::duplex(4096);
+    let (reporter, _client) = reporter_with(vec![register, finish]);
+    let execution = ToolExecution::new(CancellationToken::new());
+
+    let tracking = tokio::time::timeout(
+        Duration::from_millis(1),
+        reporter.track(
+            &state,
+            execution.clone(),
+            "select_data",
+            Some(&profile_id.to_string()),
+            dbflux_policy::ExecutionClassification::Read,
+        ),
+    )
+    .await
+    .expect("tracking a call must not wait for the profile store");
+
+    // The lookup moved to the reporter task, which is still waiting for the
+    // store to be readable.
+    drop(profiles);
+    let (request, body) = next_body(&mut register_peer).await;
+    assert!(
+        matches!(
+            body,
+            dbflux_ipc::IpcMessage::RegisterMcpExecution {
+                profile_name: Some(ref name),
+                ..
+            } if name == "Local Postgres"
+        ),
+        "the registration still carries the profile name"
+    );
+    answer(
+        &mut register_peer,
+        request,
+        dbflux_ipc::IpcResponse::McpExecutionRegistered { accepted: true },
+    )
+    .await;
+    tracking.finish(false);
+}
+
+/// One missed poll does not end the reporting: the GUI still tracks the call, so
+/// the next poll is answered and the call's end is still sent.
+#[tokio::test(start_paused = true)]
+async fn a_failed_poll_is_retried_and_the_finish_is_still_sent() {
+    let (register, mut register_peer) = tokio::io::duplex(4096);
+    let (dropped_poll, dropped_peer) = tokio::io::duplex(4096);
+    drop(dropped_peer);
+    let (poll, mut poll_peer) = tokio::io::duplex(4096);
+    let (finish, mut finish_peer) = tokio::io::duplex(4096);
+    let (reporter, client) = reporter_with(vec![register, dropped_poll, poll, finish]);
+    let state = create_test_state();
+    let execution = ToolExecution::new(CancellationToken::new());
+    let (answered_poll, poll_was_answered) = tokio::sync::oneshot::channel();
+
+    let gui = tokio::spawn(async move {
+        let (request, _body) = next_body(&mut register_peer).await;
+        answer(
+            &mut register_peer,
+            request,
+            dbflux_ipc::IpcResponse::McpExecutionRegistered { accepted: true },
+        )
+        .await;
+
+        let (request, body) = next_body(&mut poll_peer).await;
+        assert!(
+            matches!(body, dbflux_ipc::IpcMessage::PollMcpExecution { .. }),
+            "the poll after the failed one still asks about the call"
+        );
+        answer(
+            &mut poll_peer,
+            request,
+            dbflux_ipc::IpcResponse::McpExecutionCancelRequested { cancel: false },
+        )
+        .await;
+        let _ = answered_poll.send(());
+
+        let (request, body) = next_body(&mut finish_peer).await;
+        let dbflux_ipc::IpcMessage::FinishMcpExecution { status, .. } = body else {
+            panic!("the call ends with a finish message");
+        };
+        answer(
+            &mut finish_peer,
+            request,
+            dbflux_ipc::IpcResponse::McpExecutionFinished { accepted: true },
+        )
+        .await;
+        status
+    });
+
+    let tracking = reporter
+        .track(
+            &state,
+            execution.clone(),
+            "select_data",
+            None,
+            dbflux_policy::ExecutionClassification::Read,
+        )
+        .await;
+    poll_was_answered
+        .await
+        .expect("the retried poll is answered");
+    tracking.finish(false);
+
+    assert_eq!(
+        gui.await.expect("the fake GUI finishes"),
+        dbflux_ipc::McpExecutionStatus::Completed
+    );
+    assert_eq!(
+        client.remaining_fixture_streams(),
+        0,
+        "the reporter used the retried poll and then the finish"
+    );
+}
+
+/// Polling gives up after the failure limit, and the call's end is still sent so
+/// a GUI that recovers learns how it went.
+#[tokio::test(start_paused = true)]
+async fn polling_gives_up_after_the_failure_limit_and_still_finishes() {
+    let (register, mut register_peer) = tokio::io::duplex(4096);
+    let mut streams = vec![register];
+    for _ in 0..MAX_POLL_FAILURES {
+        let (unanswered, peer) = tokio::io::duplex(4096);
+        drop(peer);
+        streams.push(unanswered);
+    }
+    let (finish, mut finish_peer) = tokio::io::duplex(4096);
+    streams.push(finish);
+    let (reporter, client) = reporter_with(streams);
+    let state = create_test_state();
+    let execution = ToolExecution::new(CancellationToken::new());
+
+    let gui = tokio::spawn(async move {
+        let (request, _body) = next_body(&mut register_peer).await;
+        answer(
+            &mut register_peer,
+            request,
+            dbflux_ipc::IpcResponse::McpExecutionRegistered { accepted: true },
+        )
+        .await;
+
+        let (request, body) = next_body(&mut finish_peer).await;
+        let dbflux_ipc::IpcMessage::FinishMcpExecution { status, .. } = body else {
+            panic!("the call ends with a finish message even after giving up on polls");
+        };
+        answer(
+            &mut finish_peer,
+            request,
+            dbflux_ipc::IpcResponse::McpExecutionFinished { accepted: true },
+        )
+        .await;
+        status
+    });
+
+    let tracking = reporter
+        .track(
+            &state,
+            execution.clone(),
+            "select_data",
+            None,
+            dbflux_policy::ExecutionClassification::Read,
+        )
+        .await;
+    tokio::time::sleep(POLL_INTERVAL * (MAX_POLL_FAILURES + 2)).await;
+    tracking.finish(false);
+
+    assert_eq!(
+        gui.await.expect("the fake GUI finishes"),
+        dbflux_ipc::McpExecutionStatus::Completed
+    );
+    assert_eq!(
+        client.remaining_fixture_streams(),
+        0,
+        "every failed poll and the finish were sent"
+    );
 }

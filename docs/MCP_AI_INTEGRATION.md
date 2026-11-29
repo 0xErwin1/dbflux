@@ -232,7 +232,9 @@ When the MCP client cancels a request (`notifications/cancelled`), the server st
 - **Reads and metadata.** Most reads (`select_data`, `count_records`, the schema tools, `explain_query`) run on the connection every request shares, on every driver, so cancelling could stop another request's statement: they run until the database finishes them and the call returns their result. Only a read that runs on its own isolated session (DuckDB today) is stopped through the driver's query cancellation.
 - **Writes, DDL, destructive calls and write scripts.** Once the statement is sent there is no going back: the statement, and any remaining statements of the same operation, run until the database finishes them, and the call returns their result.
 
-While the DBFlux window is open, every running tool call also appears in its background tasks panel, and the Cancel button of that row follows the same rules: a call that has not sent anything yet is stopped, while a call on a shared connection or past its point of no return answers that cancelling is not supported and shows the reason on the row. The row reads **Cancelling** until the call confirms that it stopped, and never reads **Cancelled** while the work keeps running.
+While the DBFlux window is open, a running tool call also appears in its background tasks panel, and the Cancel button of that row follows the same rules: a call that has not sent anything yet is stopped, while a call on a shared connection or past its point of no return answers that cancelling is not supported and shows the reason on the row. The row reads **Cancelling** until the call confirms that it stopped, and never reads **Cancelled** while the work keeps running.
+
+The row is best effort. It appears only when the open window accepts the registration, which is sent in the background, so a very short call may finish before its row appears. Either way the call runs exactly the same; only the row is missing.
 
 The server logs the outcome of every cancel.
 
