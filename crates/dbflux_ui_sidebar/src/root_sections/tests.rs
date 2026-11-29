@@ -248,13 +248,15 @@ struct SourceLog {
 /// A gate on the fixture's `list_items`: once armed, the next listing
 /// announces that it entered the driver call and waits to be released, so a
 /// test can act in the window between the driver call returning and the
-/// fetch's foreground settle running. A relay thread releases the gate as soon
-/// as a listing enters it, so the scheduler thread that runs the listing never
-/// parks inside it.
+/// fetch's foreground settle running. A relay thread, started when the gate is
+/// armed, releases the gate as soon as a listing enters it, so the scheduler
+/// thread that runs the listing never parks inside it.
 struct ListingGate {
     armed: AtomicBool,
     entered: std::sync::mpsc::Sender<()>,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// The relay's ends of both channels, taken when the gate is armed.
+    relay_ends: Mutex<Option<(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)>>,
 }
 
 /// How long a gated listing waits for its release, so a gate whose relay never
@@ -262,31 +264,40 @@ struct ListingGate {
 const LISTING_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl ListingGate {
-    /// An unarmed gate and its relay thread, whose result says whether a
-    /// listing ever entered the gate.
-    fn with_relay() -> (Arc<Self>, std::thread::JoinHandle<bool>) {
+    /// An unarmed gate.
+    fn new() -> Arc<Self> {
         let (entered, entered_by_listing) = std::sync::mpsc::channel();
         let (released, release) = std::sync::mpsc::channel();
-        let gate = Arc::new(Self {
+        Arc::new(Self {
             armed: AtomicBool::new(false),
             entered,
             release: Mutex::new(release),
-        });
+            relay_ends: Mutex::new(Some((entered_by_listing, released))),
+        })
+    }
 
-        let relay = std::thread::spawn(move || {
+    /// Gates the next listing and starts the relay that releases it. The
+    /// relay's wait starts here, so its deadline covers only the armed
+    /// listing, not the fixture setup before it. The relay's result says
+    /// whether a listing entered the gate; a gate armed twice yields `false`.
+    fn arm(&self) -> std::thread::JoinHandle<bool> {
+        let relay_ends = self
+            .relay_ends
+            .lock()
+            .ok()
+            .and_then(|mut relay_ends| relay_ends.take());
+        self.armed.store(true, Ordering::SeqCst);
+
+        std::thread::spawn(move || {
+            let Some((entered_by_listing, released)) = relay_ends else {
+                return false;
+            };
             if entered_by_listing.recv_timeout(LISTING_GATE_WAIT).is_err() {
                 return false;
             }
 
             released.send(()).is_ok()
-        });
-
-        (gate, relay)
-    }
-
-    /// Gates the next listing.
-    fn arm(&self) {
-        self.armed.store(true, Ordering::SeqCst);
+        })
     }
 
     /// Whether this listing is the armed one, which it then holds until the
@@ -1311,10 +1322,10 @@ async fn a_refresh_settles_the_task_of_the_fetch_it_replaces_once_its_worker_ret
     cx: &mut TestAppContext,
 ) {
     let log: Arc<Mutex<SourceLog>> = Arc::default();
-    let (gate, relay) = ListingGate::with_relay();
+    let gate = ListingGate::new();
     let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log).gated(gate.clone()), cx);
 
-    gate.arm();
+    let relay = gate.arm();
     sidebar.update(cx, |sidebar, cx| {
         sidebar.refresh_root_section(PROFILE_ID, "buckets", cx)
     });
