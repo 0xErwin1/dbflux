@@ -410,7 +410,7 @@ fn crowded_corridor_lanes_stay_apart_in_both_directions() {
                     .collect();
                 for (index, lane) in lanes.iter().enumerate() {
                     for other in lanes.iter().skip(index + 1) {
-                        assert!((lane - other).abs() >= 7.0, "{obstacle:?}: {lanes:?}");
+                        assert!((lane - other).abs() >= 3.0, "{obstacle:?}: {lanes:?}");
                     }
                 }
             }
@@ -440,6 +440,63 @@ fn a_fully_blocked_bundle_never_shares_a_lane() {
         })
         .collect();
 
+    for (index, lane) in lanes.iter().enumerate() {
+        for other in lanes.iter().skip(index + 1) {
+            assert!((lane - other).abs() >= 1.0, "{lanes:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bundle_tightens_its_lanes_before_crossing_a_node() {
+    // At half a spacing only one lane fits beside the narrow obstacle; at the
+    // tight separation both edges clear every node.
+    let source = bounds(0.0, 0.0, 101.0, 80.0);
+    let target = bounds(300.0, 100.0, 100.0, 80.0);
+    let obstacles = [
+        bounds(107.0, 50.0, 8.0, 30.0),
+        bounds(125.0, 50.0, 169.0, 30.0),
+    ];
+
+    let routes: Vec<OrthogonalRoute> = (0..2)
+        .map(|rank| route_edge(source, target, 20.0, 20.0, rank, 2, &obstacles))
+        .collect();
+
+    for route in &routes {
+        assert!(
+            obstacles.iter().all(|node| !crosses(route, *node)),
+            "{route:?}"
+        );
+    }
+    let lanes: Vec<f32> = routes.iter().map(lane_x).collect();
+    assert!((lanes[0] - lanes[1]).abs() >= 3.0, "{lanes:?}");
+}
+
+#[test]
+fn a_crowded_bundle_tightens_before_drawing_through_a_node() {
+    let source = bounds(0.0, 0.0, 130.4, 140.224);
+    let target = bounds(271.558, -53.76, 153.35, 120.262);
+    let blocking = bounds(121.568, -4.69, 108.555, 103.323);
+    let obstacles = [
+        bounds(265.19, 263.37, 43.5, 109.82),
+        blocking,
+        bounds(261.11, 231.72, 155.64, 116.98),
+        bounds(258.36, -175.83, 165.27, 73.74),
+    ];
+
+    let routes: Vec<OrthogonalRoute> = (0..10)
+        .map(|rank| route_edge(source, target, 115.446, 37.642, rank, 10, &obstacles))
+        .collect();
+
+    // At half a spacing, ranks 7 to 9 all ran through the obstacle. Tightening
+    // clears all but the last one, whose only clear position falls between the
+    // candidates the search tries.
+    let crossing = routes
+        .iter()
+        .filter(|route| crosses(route, blocking))
+        .count();
+    assert!(crossing <= 1, "{routes:?}");
+    let lanes: Vec<f32> = routes.iter().map(lane_x).collect();
     for (index, lane) in lanes.iter().enumerate() {
         for other in lanes.iter().skip(index + 1) {
             assert!((lane - other).abs() >= 1.0, "{lanes:?}");

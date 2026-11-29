@@ -326,7 +326,9 @@ impl LaneSearch {
 /// The lane of one edge, found by placing its bundle in rank order.
 ///
 /// Each lower rank takes its lane first and no later rank may settle within half
-/// a lane spacing of it, so two parallel edges never share a lane while another
+/// a lane spacing of it. When that leaves no lane clear of every node, the edge
+/// may sit as close as [`MIN_LANE_SEPARATION`] to another one before it is
+/// drawn through a node, so two parallel edges never share a lane while another
 /// one is free. Every edge of the bundle runs the same placement, so they agree
 /// on it. `searches` holds the normal range first and the retry range second.
 fn bundle_lane(
@@ -338,6 +340,7 @@ fn bundle_lane(
 ) -> f32 {
     let [normal, retry] = searches;
     let separation = spacing / 2.0;
+    let tight_separation = MIN_LANE_SEPARATION.min(separation);
     let mut taken: Vec<f32> = Vec::with_capacity(lane.rank + 1);
     for rank in 0..=lane.rank {
         let member = Lane {
@@ -346,9 +349,16 @@ fn bundle_lane(
         };
         let preferred =
             (midpoint + member.offset(spacing)).clamp(normal.corridor_low, normal.corridor_high);
-        let is_free = |x: f32| taken.iter().all(|other| (x - other).abs() >= separation);
+        let apart = |gap: f32| {
+            let taken = &taken;
+            move |x: f32| taken.iter().all(|other| (x - other).abs() >= gap)
+        };
+        let is_free = apart(separation);
+        let is_tightly_free = apart(tight_separation);
         let chosen = clear_lane(preferred, normal, obstacles, &is_free)
             .or_else(|| clear_lane(preferred, retry, obstacles, &is_free))
+            .or_else(|| clear_lane(preferred, normal, obstacles, &is_tightly_free))
+            .or_else(|| clear_lane(preferred, retry, obstacles, &is_tightly_free))
             .unwrap_or_else(|| fallback_lane(preferred, normal, obstacles, &is_free));
         taken.push(chosen);
     }
@@ -422,6 +432,9 @@ fn fallback_lane(
 const LANE_RETRY_STEP: f32 = 18.0;
 /// End leg the lane search falls back to when the normal one leaves no clear lane.
 const MIN_RETRY_END_LEG: f32 = 0.25;
+/// Closest two parallel lanes may run when the normal half-spacing leaves no
+/// lane clear of every node.
+const MIN_LANE_SEPARATION: f32 = 3.0;
 
 /// Route between two nodes whose facing sides touch, so no lane fits between
 /// them: leave the source on its far side, pass above both nodes and enter the
