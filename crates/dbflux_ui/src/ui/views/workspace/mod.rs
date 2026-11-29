@@ -472,6 +472,15 @@ pub struct QuitConfirmed;
 impl EventEmitter<QuitConfirmed> for Workspace {}
 
 impl Workspace {
+    /// The state this workspace drives.
+    ///
+    /// The app-control server starts its work from here: the telemetry owner it
+    /// is handed counts usage, while the tasks panel it feeds belongs to this
+    /// window's own state.
+    pub(crate) fn app_state(&self) -> &Entity<AppStateEntity> {
+        &self.app_state
+    }
+
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,

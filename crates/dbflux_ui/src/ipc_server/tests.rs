@@ -1,11 +1,15 @@
 use super::{
     AdoptionHooks, COUNTER_CAPACITY, COUNTER_LEASE, COUNTER_REPLY_TIMEOUT, CounterBody,
     CounterCommand, CounterLedger, CounterRequestPhase, CounterRequestState, handle_connection,
+    mcp_executions::{McpExecutionRegistration, McpExecutions},
     process_counter_command_at_adoption, process_counter_commands,
 };
 use dbflux_ipc::{
     framing,
-    protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse},
+    protocol::{
+        AppControlRequest, AppControlResponse, IpcMessage, IpcResponse, McpExecutionState,
+        McpExecutionStatus,
+    },
 };
 use dbflux_ui_base::AppStateEntity;
 use gpui::{AppContext as _, Entity, TestAppContext, WeakEntity};
@@ -64,6 +68,7 @@ struct Route {
     receiver: Receiver<CounterCommand>,
     ledger: CounterLedger,
     now: Instant,
+    executions: Arc<McpExecutions>,
 }
 impl Route {
     fn new(owner: &Entity<AppStateEntity>) -> Self {
@@ -74,6 +79,7 @@ impl Route {
             receiver,
             ledger: CounterLedger::new(),
             now: Instant::now(),
+            executions: Arc::new(McpExecutions::new()),
         }
     }
     fn tick(&mut self, cx: &mut TestAppContext) {
@@ -95,9 +101,17 @@ impl Route {
             .expect("read bound");
         let (legacy, _receive) = mpsc::channel();
         let sender = self.sender.clone();
+        let executions = self.executions.clone();
         let worker = thread::spawn(move || {
-            handle_connection(server, &legacy, "fixture-token", &sender, TEST_REPLY_WAIT)
-                .expect("handler")
+            handle_connection(
+                server,
+                &legacy,
+                "fixture-token",
+                &executions,
+                &sender,
+                TEST_REPLY_WAIT,
+            )
+            .expect("handler")
         });
         framing::send_msg(
             &mut client,
@@ -244,8 +258,12 @@ fn ipc_existing_foreground_loop_acquires_and_records(cx: &mut TestAppContext) {
     let workspace = captured.borrow_mut().take().expect("workspace");
     let (legacy_sender, legacy_receiver) = mpsc::channel();
     let (sender, receiver) = mpsc::sync_channel(COUNTER_CAPACITY);
+    let rows = super::ExecutionRows::new(
+        Arc::new(McpExecutions::new()),
+        workspace.read_with(cx, |workspace, _| workspace.app_state().clone()),
+    );
     let foreground = cx.spawn(move |cx| {
-        super::process_commands(legacy_receiver, workspace, handle, receiver, weak, cx)
+        super::process_commands(legacy_receiver, workspace, handle, rows, receiver, weak, cx)
     });
     let session = Uuid::new_v4();
     let (reply, receive) = mpsc::sync_channel(1);
@@ -428,11 +446,13 @@ fn ipc_channel_full_and_handler_timeout_do_not_block_foreground(cx: &mut TestApp
     let (mut client, server) = UnixStream::pair().expect("socket pair");
     let sender = route.sender.clone();
     let (legacy, _receive) = mpsc::channel();
+    let executions = route.executions.clone();
     let worker = thread::spawn(move || {
         handle_connection(
             server,
             &legacy,
             "fixture-token",
+            &executions,
             &sender,
             COUNTER_REPLY_TIMEOUT,
         )
@@ -462,11 +482,13 @@ fn ipc_channel_full_and_handler_timeout_do_not_block_foreground(cx: &mut TestApp
     let (mut client, server) = UnixStream::pair().expect("timeout pair");
     let sender = route.sender.clone();
     let (legacy, _receive) = mpsc::channel();
+    let executions = route.executions.clone();
     let worker = thread::spawn(move || {
         handle_connection(
             server,
             &legacy,
             "fixture-token",
+            &executions,
             &sender,
             COUNTER_REPLY_TIMEOUT,
         )
@@ -788,11 +810,13 @@ fn ipc_auth_version_and_legacy_requests_keep_ordering(cx: &mut TestAppContext) {
         let (mut client, server) = UnixStream::pair().expect("pair");
         let (legacy, receive) = mpsc::channel();
         let sender = route.sender.clone();
+        let executions = route.executions.clone();
         let worker = thread::spawn(move || {
             handle_connection(
                 server,
                 &legacy,
                 "fixture-token",
+                &executions,
                 &sender,
                 COUNTER_REPLY_TIMEOUT,
             )
@@ -850,11 +874,13 @@ fn a_begin_reply_that_cannot_be_written_releases_its_reservation(cx: &mut TestAp
     .expect("request bytes");
     let sender = route.sender.clone();
     let (legacy, _receive) = mpsc::channel();
+    let executions = route.executions.clone();
     let worker = thread::spawn(move || {
         handle_connection(
             ClosedReply(std::io::Cursor::new(request)),
             &legacy,
             "fixture-token",
+            &executions,
             &sender,
             TEST_REPLY_WAIT,
         )
@@ -868,4 +894,180 @@ fn a_begin_reply_that_cannot_be_written_releases_its_reservation(cx: &mut TestAp
     assert!(worker.join().expect("worker").is_err());
     route.tick(cx);
     assert_eq!(route.slots(), 0, "an undelivered capability holds no slot");
+}
+
+/// Serves one app-control request on a private socket pair, for the messages
+/// that are answered without asking the foreground.
+fn execution_exchange(executions: &Arc<McpExecutions>, body: IpcMessage) -> IpcResponse {
+    let (mut client, server) = UnixStream::pair().expect("private socket pair");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read bound");
+    let (legacy, _receive) = mpsc::channel();
+    let (counter_tx, _counter_rx) = mpsc::sync_channel(COUNTER_CAPACITY);
+    let executions = executions.clone();
+    let worker = thread::spawn(move || {
+        handle_connection(
+            server,
+            &legacy,
+            "fixture-token",
+            &executions,
+            &counter_tx,
+            TEST_REPLY_WAIT,
+        )
+        .expect("handler")
+    });
+    framing::send_msg(
+        &mut client,
+        &AppControlRequest::new(1, Some("fixture-token".into()), body),
+    )
+    .expect("request");
+    let response: AppControlResponse = framing::recv_msg(&mut client).expect("reply");
+    worker.join().expect("worker");
+    response.body
+}
+
+fn execution_registration(execution_id: Uuid, profile_id: Uuid) -> McpExecutionRegistration {
+    McpExecutionRegistration {
+        execution_id,
+        client_id: "claude-code".into(),
+        tool: "select_data".into(),
+        connection_id: Some(profile_id.to_string()),
+        profile_name: Some("Local".into()),
+    }
+}
+
+#[gpui::test]
+fn ipc_execution_messages_answer_the_tracking_the_window_holds(cx: &mut TestAppContext) {
+    let app = owner(cx, "basic");
+    let route = Route::new(&app);
+    let execution_id = Uuid::now_v7();
+    let poll = || IpcMessage::PollMcpExecution {
+        execution_id,
+        state: McpExecutionState::Running,
+        cancel_outcome: None,
+    };
+
+    assert_eq!(
+        execution_exchange(
+            &route.executions,
+            IpcMessage::RegisterMcpExecution {
+                execution_id,
+                client_id: "claude-code".into(),
+                tool: "select_data".into(),
+                connection_id: None,
+                profile_name: None,
+                classification: dbflux_core::ExecutionClassification::Read,
+            }
+        ),
+        IpcResponse::McpExecutionRegistered { accepted: true },
+        "the id is tracked before the answer is written"
+    );
+    assert_eq!(
+        execution_exchange(&route.executions, poll()),
+        IpcResponse::McpExecutionCancelRequested { cancel: false }
+    );
+    assert_eq!(
+        route.executions.request_cancel(execution_id),
+        dbflux_core::CancelOutcome::Requested
+    );
+    assert_eq!(
+        execution_exchange(&route.executions, poll()),
+        IpcResponse::McpExecutionCancelRequested { cancel: true }
+    );
+    assert_eq!(
+        execution_exchange(
+            &route.executions,
+            IpcMessage::FinishMcpExecution {
+                execution_id,
+                status: McpExecutionStatus::Failed,
+                cancel_outcome: None,
+            }
+        ),
+        IpcResponse::McpExecutionFinished { accepted: true }
+    );
+    assert_eq!(
+        execution_exchange(&route.executions, poll()),
+        IpcResponse::McpExecutionCancelRequested { cancel: false },
+        "a settled execution is not tracked any more"
+    );
+    assert_eq!(
+        execution_exchange(
+            &route.executions,
+            IpcMessage::FinishMcpExecution {
+                execution_id,
+                status: McpExecutionStatus::Failed,
+                cancel_outcome: None,
+            }
+        ),
+        IpcResponse::McpExecutionFinished { accepted: false }
+    );
+}
+
+#[gpui::test]
+fn ipc_the_foreground_loop_turns_a_registered_execution_into_a_panel_task(cx: &mut TestAppContext) {
+    let app = owner(cx, "basic");
+    let executions = Arc::new(McpExecutions::new());
+    let execution_id = Uuid::now_v7();
+    let profile_id = Uuid::new_v4();
+
+    assert!(executions.register(
+        execution_registration(execution_id, profile_id),
+        Instant::now()
+    ));
+    assert!(
+        app.read_with(cx, |state, _| state.tasks().recent_tasks(1).is_empty()),
+        "the socket thread never starts a task itself"
+    );
+
+    let rows = super::ExecutionRows::new(executions.clone(), app.clone());
+    cx.update(|cx| rows.follow(cx));
+
+    let task = app
+        .read_with(cx, |state, _| {
+            state.tasks().recent_tasks(1).first().cloned()
+        })
+        .expect("the loop starts the row");
+    assert_eq!(task.kind, dbflux_core::TaskKind::McpTool);
+    assert_eq!(task.description, "MCP · select_data");
+    assert_eq!(task.status, dbflux_core::TaskStatus::Running);
+    assert_eq!(
+        task.details.as_deref(),
+        Some("MCP client: claude-code"),
+        "the row carries the client that asked"
+    );
+
+    let cancel = app.update(cx, |state, _| state.request_cancel_task(task.id));
+    assert_eq!(cancel, dbflux_core::CancelRequestOutcome::Cancelling);
+    assert_eq!(
+        execution_exchange(
+            &executions,
+            IpcMessage::PollMcpExecution {
+                execution_id,
+                state: McpExecutionState::Running,
+                cancel_outcome: None,
+            }
+        ),
+        IpcResponse::McpExecutionCancelRequested { cancel: true },
+        "the cancel reaches the process on its next poll"
+    );
+
+    assert!(executions.finish(
+        execution_id,
+        McpExecutionStatus::CancelledBeforeSend,
+        Some(dbflux_ipc::protocol::McpCancelOutcome::Stopped)
+    ));
+    cx.update(|cx| rows.follow(cx));
+
+    let settled = app
+        .read_with(cx, |state, _| {
+            state.tasks().recent_tasks(1).first().cloned()
+        })
+        .expect("the row stays listed once it ended");
+    assert_eq!(settled.id, task.id);
+    assert_eq!(
+        settled.status,
+        dbflux_core::TaskStatus::Cancelled,
+        "only the process saying it stopped makes the row cancelled"
+    );
 }

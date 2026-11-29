@@ -328,7 +328,7 @@ Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el serv
 - **Lecturas y metadatos.** La mayoría de las lecturas (`select_data`, `count_records`, las tools de esquema, `explain_query`) se ejecutan en la conexión que comparten todas las peticiones, con cualquier driver, así que cancelar podría detener la sentencia de otra petición: siguen hasta que la base de datos las termina y la llamada devuelve su resultado. Solo una lectura que se ejecuta en su propia sesión aislada (hoy DuckDB) se detiene con la cancelación de consultas del driver.
 - **Escrituras, DDL, llamadas destructivas y scripts de escritura.** Una vez enviada la sentencia no hay vuelta atrás: la sentencia, y las sentencias restantes de la misma operación, se ejecutan hasta que la base de datos las termina, y la llamada devuelve su resultado.
 
-El servidor registra en el log el resultado de cada cancelación.
+Mientras la ventana de DBFlux está abierta, cada llamada en ejecución aparece también en su panel de tareas en segundo plano, y el botón Cancelar de esa fila sigue las mismas reglas: una llamada que aún no envió nada se detiene, mientras que una llamada sobre una conexión compartida o después de su punto de no retorno responde que no se puede cancelar y muestra el motivo en la fila. La fila muestra **Cancelando** hasta que la llamada confirma que se detuvo, y nunca muestra **Cancelada** mientras el trabajo sigue en ejecución.
 
 ## 6. Policies y roles integrados
 

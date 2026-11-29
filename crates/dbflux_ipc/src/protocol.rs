@@ -104,7 +104,7 @@ impl From<McpCancelOutcome> for CancelOutcome {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub enum IpcResponse {
     Pong {
         version: String,

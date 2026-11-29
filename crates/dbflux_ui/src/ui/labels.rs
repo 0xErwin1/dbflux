@@ -54,6 +54,7 @@ pub(crate) fn task_kind_label(kind: TaskKind) -> String {
         TaskKind::KeyMutation => dbflux_i18n::t!("tasks_panel.kind.key_mutation"),
         TaskKind::DumpAnalysis => dbflux_i18n::t!("tasks_panel.kind.dump_analysis"),
         TaskKind::TestConnection => dbflux_i18n::t!("tasks_panel.kind.test_connection"),
+        TaskKind::McpTool => dbflux_i18n::t!("tasks_panel.kind.mcp"),
     }
 }
 
@@ -86,7 +87,9 @@ pub(crate) fn task_profile_name(
 /// one, so the caller keeps the task's description.
 ///
 /// A drop already carries the object in its description ("DROP TABLE
-/// users"), and a database switch or schema load names its database.
+/// users"), and a database switch or schema load names its database. An MCP
+/// tool call is named after the tool the agent called ("MCP · select_data"),
+/// which its description holds.
 pub(crate) fn task_headline(
     task: &TaskSnapshot,
     profile_name: Option<&str>,
@@ -98,7 +101,7 @@ pub(crate) fn task_headline(
         .and_then(|target| target.database.as_deref());
 
     let kind = match (task.kind, database) {
-        (TaskKind::SchemaDrop, _) => task.description.clone(),
+        (TaskKind::SchemaDrop | TaskKind::McpTool, _) => task.description.clone(),
         (TaskKind::SwitchDatabase | TaskKind::LoadSchema, Some(database)) => {
             dbflux_i18n::t!(
                 "tasks_panel.kind_with_database",
@@ -605,10 +608,10 @@ mod tests {
         scripts_filter_delimited_label, scripts_filter_javascript_mongodb_label,
         scripts_filter_redis_label, scripts_filter_sql_label, scripts_open_dialog_title,
         scripts_read_file_failed_message, select_dump_analyzer, settings_default_connection_name,
-        shutdown_phase_label, task_headline, task_profile_name, tasks_running_label,
-        unsaved_changes_cannot_save_message, workspace_delete_connection_message,
-        workspace_delete_folder_message, workspace_delete_selected_message,
-        workspace_drop_object_message,
+        shutdown_phase_label, task_headline, task_kind_label, task_profile_name,
+        tasks_running_label, unsaved_changes_cannot_save_message,
+        workspace_delete_connection_message, workspace_delete_folder_message,
+        workspace_delete_selected_message, workspace_drop_object_message,
     };
     use dbflux_core::{ShutdownPhase, TaskKind, TaskSnapshot};
 
@@ -1043,6 +1046,13 @@ mod tests {
             "tasks_panel.cancelled_with_stages_stopped",
             "tasks_panel.kind_with_database",
             "tasks_panel.kind.query",
+            "tasks_panel.kind.mcp",
+            "tasks_panel.kind_mcp_tool",
+            "tasks_panel.mcp_client_details",
+            "tasks_panel.mcp_point_of_no_return",
+            "tasks_panel.mcp_cancel_not_tracked",
+            "tasks_panel.mcp_execution_failed",
+            "tasks_panel.mcp_execution_lost",
             "tasks_panel.kind.test_connection",
             "tasks_panel.kind.hook_post_disconnect",
             "status_bar.tasks_cancelling",
@@ -1096,6 +1106,29 @@ mod tests {
 
         let unlabelled = snapshot(TaskKind::Query, "select 1", None);
         assert_eq!(task_profile_name(&[], &unlabelled), None);
+    }
+
+    #[test]
+    fn an_mcp_call_row_names_the_profile_and_the_tool() {
+        let call = snapshot(TaskKind::McpTool, "MCP · select_data", None);
+
+        assert_eq!(
+            task_kind_label(TaskKind::McpTool),
+            dbflux_i18n::t!("tasks_panel.kind.mcp"),
+            "the kind alone is the MCP half of the title"
+        );
+        assert_eq!(
+            task_headline(&call, Some("prod-pg")),
+            Some(TaskHeadline {
+                target: "prod-pg".into(),
+                kind: "MCP · select_data".into()
+            })
+        );
+        assert_eq!(
+            task_headline(&call, None).map(|headline| headline.kind),
+            None,
+            "without a profile the row keeps the description"
+        );
     }
 
     #[test]

@@ -44,6 +44,7 @@ fn every_task_kind_has_a_non_empty_label() {
         TaskKind::KeyMutation,
         TaskKind::DumpAnalysis,
         TaskKind::TestConnection,
+        TaskKind::McpTool,
     ];
 
     for kind in kinds {
@@ -425,6 +426,79 @@ fn point_of_no_return_refuses_cancel_without_touching_the_task() {
         Some("DDL already sent")
     );
     assert!(!handle.token().is_cancelled());
+}
+
+#[test]
+fn a_cancel_refused_after_the_request_returns_the_task_to_running_with_the_reason() {
+    let mut manager = TaskManager::new();
+    let handle = start_with(&mut manager, CancelPolicy::WorkerAcknowledged, None);
+
+    assert_eq!(
+        manager.request_cancel(handle.id()),
+        CancelRequestOutcome::Cancelling
+    );
+    assert_eq!(status_of(&manager, handle.id()), TaskStatus::Cancelling);
+
+    // A remote worker that cannot stop the call answers the request with a
+    // reason instead of confirming the stop, so nothing is being cancelled.
+    manager.mark_point_of_no_return(handle.id(), "shared connection");
+
+    let snapshot = manager.get(handle.id()).expect("task");
+    assert_eq!(snapshot.status, TaskStatus::Running);
+    assert!(!snapshot.is_cancellable);
+    assert_eq!(
+        snapshot.cancel_unavailable_reason.as_deref(),
+        Some("shared connection")
+    );
+    assert_eq!(
+        manager.request_cancel(handle.id()),
+        CancelRequestOutcome::Refused {
+            reason: "shared connection".into()
+        }
+    );
+    assert!(
+        !manager.acknowledge_cancelled(handle.id()),
+        "a cancel the work refused is never acknowledged"
+    );
+    assert_eq!(status_of(&manager, handle.id()), TaskStatus::Running);
+}
+
+#[test]
+fn a_worker_reporting_the_work_cancelled_settles_a_running_task() {
+    let mut manager = TaskManager::new();
+    let handle = manager.start_handle(acknowledged_request(TaskKind::McpTool));
+    let finished = manager.start_handle(acknowledged_request(TaskKind::McpTool));
+    manager.complete(finished.id());
+
+    assert!(
+        manager.settle_cancelled(handle.id()),
+        "a cancel that came from outside the panel still settles the row"
+    );
+
+    let snapshot = manager.get(handle.id()).expect("task");
+    assert_eq!(snapshot.status, TaskStatus::Cancelled);
+    assert!(!manager.settle_cancelled(handle.id()), "already settled");
+    assert!(!manager.settle_cancelled(finished.id()), "never reopens");
+    assert_eq!(status_of(&manager, finished.id()), TaskStatus::Completed);
+    assert!(!manager.settle_cancelled(TaskId::new_v4()), "unknown task");
+}
+
+#[test]
+fn an_mcp_tool_task_is_cancellable_and_labelled_mcp() {
+    let mut manager = TaskManager::new();
+    let handle = manager.start_handle(acknowledged_request(TaskKind::McpTool));
+
+    assert_eq!(TaskKind::McpTool.label(), "MCP");
+    assert!(TaskKind::McpTool.supports_cancellation());
+    assert!(
+        manager.get(handle.id()).expect("task").is_cancellable,
+        "the panel offers a cancel for a running MCP call"
+    );
+    assert_eq!(
+        manager.background_task_count(),
+        0,
+        "an agent's call is never refused by the background cap"
+    );
 }
 
 #[test]
