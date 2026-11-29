@@ -401,17 +401,20 @@ fn clear_lane(
 }
 
 /// The lane used when no position clears every segment: the first free one
-/// whose vertical leg is clear, or the preferred position, which is no worse
-/// than before the search existed.
+/// whose vertical leg is clear, then the first free one at all, and only when
+/// every candidate is taken the preferred position.
 fn fallback_lane(
     preferred: f32,
     search: &LaneSearch,
     obstacles: &[NodeBounds],
     is_free: &dyn Fn(f32) -> bool,
 ) -> f32 {
-    lane_candidates(preferred, search, obstacles)
-        .into_iter()
+    let candidates = lane_candidates(preferred, search, obstacles);
+    candidates
+        .iter()
+        .copied()
         .find(|&x| is_free(x) && !search.vertical_blocked(x, obstacles))
+        .or_else(|| candidates.iter().copied().find(|&x| is_free(x)))
         .unwrap_or(preferred)
 }
 

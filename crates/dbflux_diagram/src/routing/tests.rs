@@ -371,3 +371,78 @@ fn a_touching_detour_moves_its_legs_outwards_past_nodes_beside_them() {
         }
     }
 }
+
+#[test]
+fn a_sideways_detour_clears_for_every_rank_in_both_directions() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(100.0, 20.0, 100.0, 80.0);
+
+    for obstacle in [
+        bounds(-60.0, -10.0, 50.0, 30.0),
+        bounds(-50.0, -40.0, 350.0, 30.0),
+        bounds(210.0, -10.0, 50.0, 30.0),
+    ] {
+        for rank in 0..3 {
+            for (from, to) in [(source, target), (target, source)] {
+                let route = route_edge(from, to, 40.0, 40.0, rank, 3, &[obstacle]);
+                assert!(
+                    !crosses(&route, obstacle) && !crosses(&route, from) && !crosses(&route, to),
+                    "{obstacle:?} rank {rank}: {route:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn crowded_corridor_lanes_stay_apart_in_both_directions() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(300.0, 100.0, 100.0, 80.0);
+
+    for obstacle in [
+        bounds(112.0, 50.0, 176.0, 30.0),
+        bounds(120.0, 50.0, 160.0, 30.0),
+    ] {
+        for count in [3_usize, 5, 8] {
+            for (from, to) in [(source, target), (target, source)] {
+                let lanes: Vec<f32> = (0..count)
+                    .map(|rank| lane_x(&route_edge(from, to, 20.0, 20.0, rank, count, &[obstacle])))
+                    .collect();
+                for (index, lane) in lanes.iter().enumerate() {
+                    for other in lanes.iter().skip(index + 1) {
+                        assert!((lane - other).abs() >= 7.0, "{obstacle:?}: {lanes:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fully_blocked_bundle_never_shares_a_lane() {
+    // No lane clears every node, so each edge falls back; the fallback must still
+    // keep the lanes apart.
+    let source = bounds(0.0, 0.0, 100.0, 99.0);
+    let target = bounds(329.0, 6.0, 100.0, 204.0);
+    let obstacles = [
+        bounds(97.0, -185.0, 37.0, 60.0),
+        bounds(96.0, 50.0, 122.0, 111.0),
+        bounds(171.0, 357.0, 91.0, 96.0),
+        bounds(107.0, 95.0, 163.0, 44.0),
+        bounds(197.0, 89.0, 80.0, 50.0),
+    ];
+
+    let lanes: Vec<f32> = (0..10)
+        .map(|rank| {
+            lane_x(&route_edge(
+                source, target, 52.0, 108.0, rank, 10, &obstacles,
+            ))
+        })
+        .collect();
+
+    for (index, lane) in lanes.iter().enumerate() {
+        for other in lanes.iter().skip(index + 1) {
+            assert!((lane - other).abs() >= 1.0, "{lanes:?}");
+        }
+    }
+}
