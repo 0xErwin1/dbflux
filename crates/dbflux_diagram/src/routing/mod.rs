@@ -192,27 +192,26 @@ fn between_columns_route(
     target_is_right: bool,
     obstacles: &[NodeBounds],
 ) -> OrthogonalRoute {
-    let (exit_x, entry_x, corridor_low, corridor_high) = if target_is_right {
-        (
-            source.right() + EDGE_ANCHOR_GAP,
-            target.left() - EDGE_ANCHOR_GAP,
-            source.right() + EDGE_ANCHOR_GAP,
-            target.left() - EDGE_ANCHOR_GAP,
-        )
+    let (source_side, target_side, toward_target) = if target_is_right {
+        (source.right(), target.left(), 1.0)
     } else {
-        (
-            source.left() - EDGE_ANCHOR_GAP,
-            target.right() + EDGE_ANCHOR_GAP,
-            target.right() + EDGE_ANCHOR_GAP,
-            source.left() - EDGE_ANCHOR_GAP,
-        )
+        (source.left(), target.right(), -1.0)
     };
+    let gutter = (target_side - source_side) * toward_target;
+    if gutter <= 0.0 {
+        return around_pair_route(source, target, source_y, target_y, lane, target_is_right);
+    }
 
-    // Keep the lane inside the corridor, but only when there is one: nodes dragged
-    // close together can leave less room than the anchor gap, and an inverted range
-    // makes `clamp` panic. In that case the leg runs down the midpoint instead.
-    //
-    // The lane also stays a short leg away from both anchors: a lane on an anchor
+    // Nodes dragged close together can leave less room than the anchor gap. The
+    // gap then shrinks to fit, so both anchors stay in the gutter instead of
+    // landing inside the opposite node.
+    let anchor_gap = EDGE_ANCHOR_GAP.min(gutter / 4.0);
+    let exit_x = source_side + anchor_gap * toward_target;
+    let entry_x = target_side - anchor_gap * toward_target;
+    let corridor_low = exit_x.min(entry_x);
+    let corridor_high = exit_x.max(entry_x);
+
+    // The lane stays a short leg away from both anchors: a lane on an anchor
     // gives the first or last segment no length, and the arrowhead and crow's foot
     // take their direction from those segments.
     let midpoint = (exit_x + entry_x) / 2.0;
@@ -312,6 +311,63 @@ fn lane_crosses_table(
 
 /// How far the lane search steps away from the preferred position.
 const LANE_RETRY_STEP: f32 = 18.0;
+
+/// Route between two nodes whose facing sides touch, so no lane fits between
+/// them: leave the source on its far side, pass above both nodes and enter the
+/// target on its far side.
+fn around_pair_route(
+    source: NodeBounds,
+    target: NodeBounds,
+    source_y: f32,
+    target_y: f32,
+    lane: Lane,
+    target_is_right: bool,
+) -> OrthogonalRoute {
+    let clearance = CORRIDOR_CLEARANCE + lane.rank as f32 * LANE_SPACING;
+    let top = source.y.min(target.y) - clearance;
+    let (exit_x, source_outside_x, target_outside_x, entry_x) = if target_is_right {
+        (
+            source.left() - EDGE_ANCHOR_GAP,
+            source.left() - clearance,
+            target.right() + clearance,
+            target.right() + EDGE_ANCHOR_GAP,
+        )
+    } else {
+        (
+            source.right() + EDGE_ANCHOR_GAP,
+            source.right() + clearance,
+            target.left() - clearance,
+            target.left() - EDGE_ANCHOR_GAP,
+        )
+    };
+
+    OrthogonalRoute::two_ended(vec![
+        RoutePoint {
+            x: exit_x,
+            y: source_y,
+        },
+        RoutePoint {
+            x: source_outside_x,
+            y: source_y,
+        },
+        RoutePoint {
+            x: source_outside_x,
+            y: top,
+        },
+        RoutePoint {
+            x: target_outside_x,
+            y: top,
+        },
+        RoutePoint {
+            x: target_outside_x,
+            y: target_y,
+        },
+        RoutePoint {
+            x: entry_x,
+            y: target_y,
+        },
+    ])
+}
 
 /// Route between two nodes that overlap horizontally: leave and enter on the same
 /// side, travelling around the outside of the pair.

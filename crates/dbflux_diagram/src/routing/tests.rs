@@ -14,6 +14,21 @@ fn lane_x(route: &OrthogonalRoute) -> f32 {
     route.points.get(1).map(|point| point.x).unwrap_or_default()
 }
 
+/// Whether any segment of the route passes through the inside of `node`.
+fn crosses(route: &OrthogonalRoute, node: NodeBounds) -> bool {
+    route.points.windows(2).any(|pair| match pair {
+        [from, to] => {
+            let (low_x, high_x) = (from.x.min(to.x), from.x.max(to.x));
+            let (low_y, high_y) = (from.y.min(to.y), from.y.max(to.y));
+            high_x > node.x
+                && low_x < node.x + node.width
+                && high_y > node.y
+                && low_y < node.y + node.height
+        }
+        _ => false,
+    })
+}
+
 fn assert_ends_have_a_direction(route: &OrthogonalRoute, label: &str) {
     assert_ne!(
         route.start_direction(),
@@ -67,4 +82,54 @@ fn a_roomy_corridor_keeps_its_lane_spacing() {
         .collect();
 
     assert_eq!(lanes, vec![186.0, 200.0, 214.0]);
+}
+
+#[test]
+fn a_narrow_gutter_keeps_both_anchors_between_the_nodes() {
+    // Four pixels between the facing sides, with overlapping rows. The fixed anchor
+    // gap put each anchor inside the opposite node and turned the last leg away
+    // from the target.
+    let left = bounds(0.0, 0.0, 100.0, 80.0);
+    let right = bounds(104.0, 20.0, 100.0, 80.0);
+
+    for (source, target, toward_target) in [(left, right, 1.0), (right, left, -1.0)] {
+        let route = route_edge(source, target, 40.0, 40.0, 0, 1, &[]);
+
+        for point in [route.start(), route.end()] {
+            assert!(
+                point.x > 100.0 && point.x < 104.0,
+                "anchor {point:?} must sit in the gutter, {route:?}"
+            );
+        }
+        assert_eq!(route.start_direction(), (toward_target, 0.0));
+        assert_eq!(route.end_direction(), (toward_target, 0.0));
+        assert!(!crosses(&route, source) && !crosses(&route, target));
+    }
+}
+
+#[test]
+fn touching_nodes_are_routed_around_the_pair() {
+    // No gutter at all: the route leaves the source on its far side, goes around
+    // both nodes and enters the target on its far side.
+    let left = bounds(0.0, 0.0, 100.0, 80.0);
+    let right = bounds(100.0, 20.0, 100.0, 80.0);
+
+    for (source, target) in [(left, right), (right, left)] {
+        for rank in 0..3 {
+            let route = route_edge(source, target, 40.0, 40.0, rank, 3, &[]);
+
+            assert!(
+                !crosses(&route, source) && !crosses(&route, target),
+                "rank {rank}: the route must stay outside both nodes, {route:?}"
+            );
+            assert_ends_have_a_direction(&route, &format!("rank {rank}"));
+            let end = route.end();
+            let (dx, _) = route.end_direction();
+            let target_centre = target.x + target.width / 2.0;
+            assert!(
+                (target_centre - end.x) * dx > 0.0,
+                "rank {rank}: the arrowhead must point into the target, {route:?}"
+            );
+        }
+    }
 }
