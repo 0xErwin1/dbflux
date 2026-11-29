@@ -6364,6 +6364,8 @@ tasks_panel:
   mcp_point_of_no_return: "이 호출은 이미 문을 전송했으므로 취소할 수 없습니다."
   mcp_cancel_not_tracked: "DBFlux가 이 호출 추적을 중단했으므로 취소할 수 없습니다."
   mcp_execution_failed: "MCP 도구 호출이 실패했습니다."
+  mcp_execution_failed_after_cancel: "취소를 요청한 뒤 MCP 도구 호출이 오류로 끝났습니다."
+  mcp_cancel_already_finished: "MCP 도구 호출이 이미 끝났습니다."
   mcp_execution_lost: "MCP 프로세스가 이 호출 보고를 중단했으므로 결과를 알 수 없습니다."
   kind:
     query: "쿼리"

@@ -58,8 +58,12 @@ struct TrackedExecution {
     past_point_of_no_return: bool,
     /// The point-of-no-return reason is already on the task.
     point_of_no_return_applied: bool,
-    /// The user asked the panel to cancel this execution.
+    /// The user asked the panel to cancel this execution and the process has
+    /// not picked the request up in a finish yet.
     cancel_requested: bool,
+    /// A cancel was requested at some point, so an error at the end may be the
+    /// cancel's doing and the row says so.
+    cancel_ever_requested: bool,
     /// The last cancel outcome the process reported.
     reported_outcome: Option<McpCancelOutcome>,
     /// The outcome already applied to the task.
@@ -79,6 +83,7 @@ impl TrackedExecution {
             past_point_of_no_return: false,
             point_of_no_return_applied: false,
             cancel_requested: false,
+            cancel_ever_requested: false,
             reported_outcome: None,
             applied_outcome: None,
             final_status: None,
@@ -234,6 +239,14 @@ impl McpExecutions {
             };
         };
 
+        if execution.final_status.is_some() {
+            // The call already ended; the row settles on the next tick, so a
+            // cancel now would claim a stop that will never be delivered.
+            return CancelOutcome::NotSupported {
+                reason: dbflux_i18n::t!("tasks_panel.mcp_cancel_already_finished"),
+            };
+        }
+
         if let Some(outcome) = &execution.reported_outcome
             && let McpCancelOutcome::NotSupported { reason }
             | McpCancelOutcome::DeliveryFailed { reason } = outcome
@@ -253,6 +266,7 @@ impl McpExecutions {
         }
 
         execution.cancel_requested = true;
+        execution.cancel_ever_requested = true;
         CancelOutcome::Requested
     }
 
@@ -279,7 +293,7 @@ impl McpExecutions {
             };
 
             if let Some(status) = execution.final_status {
-                settle(tasks, task_id, status);
+                settle(tasks, task_id, status, execution.cancel_ever_requested);
                 settled.push(execution_id);
                 summary.settled += 1;
                 continue;
@@ -364,9 +378,21 @@ fn cancel_hook(executions: Arc<McpExecutions>, execution_id: Uuid) -> dbflux_cor
 }
 
 /// Applies the status the process reported for one execution.
-fn settle(tasks: &mut TaskManager, task_id: TaskId, status: McpExecutionStatus) {
+fn settle(
+    tasks: &mut TaskManager,
+    task_id: TaskId,
+    status: McpExecutionStatus,
+    cancel_requested: bool,
+) {
     match status {
         McpExecutionStatus::Completed => tasks.complete(task_id),
+        // The wire carries no error text. After a cancel request the error may
+        // be the driver stopping the statement, but nothing proves it, so the
+        // row says what is known instead of claiming `Cancelled`.
+        McpExecutionStatus::Failed if cancel_requested => tasks.fail(
+            task_id,
+            dbflux_i18n::t!("tasks_panel.mcp_execution_failed_after_cancel"),
+        ),
         McpExecutionStatus::Failed => {
             tasks.fail(task_id, dbflux_i18n::t!("tasks_panel.mcp_execution_failed"));
         }

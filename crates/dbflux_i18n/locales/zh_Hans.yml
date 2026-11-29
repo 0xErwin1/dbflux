@@ -6363,6 +6363,8 @@ tasks_panel:
   mcp_point_of_no_return: "该调用已发送语句，无法再取消。"
   mcp_cancel_not_tracked: "DBFlux 已停止跟踪该调用，因此无法取消。"
   mcp_execution_failed: "MCP 工具调用失败。"
+  mcp_execution_failed_after_cancel: "请求取消后，MCP 工具调用以错误结束。"
+  mcp_cancel_already_finished: "MCP 工具调用已经结束。"
   mcp_execution_lost: "MCP 进程已停止报告该调用，因此结果未知。"
   kind:
     query: "查询"

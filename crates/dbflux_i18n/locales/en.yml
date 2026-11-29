@@ -6365,6 +6365,8 @@ tasks_panel:
   mcp_point_of_no_return: "The call already sent its statement and can no longer be cancelled."
   mcp_cancel_not_tracked: "DBFlux stopped tracking this call, so it cannot cancel it."
   mcp_execution_failed: "The MCP tool call failed."
+  mcp_execution_failed_after_cancel: "The MCP tool call ended with an error after a cancel was requested."
+  mcp_cancel_already_finished: "The MCP tool call already finished."
   mcp_execution_lost: "The MCP process stopped reporting this call, so its outcome is unknown."
   kind:
     query: "Query"

@@ -414,3 +414,109 @@ fn a_window_that_tracks_enough_executions_refuses_more() {
         "refreshing a known execution is not a new one"
     );
 }
+
+#[test]
+fn a_cancel_after_the_finish_was_recorded_is_not_requested() {
+    let mut fixture = Fixture::new();
+    assert!(
+        fixture
+            .executions
+            .finish(fixture.execution_id, McpExecutionStatus::Completed, None)
+    );
+
+    let outcome = fixture.executions.request_cancel(fixture.execution_id);
+
+    assert!(
+        matches!(&outcome, CancelOutcome::NotSupported { reason }
+            if *reason == dbflux_i18n::t!("tasks_panel.mcp_cancel_already_finished")),
+        "a finished call never claims a cancel: {outcome:?}"
+    );
+    fixture.executions.sync(&mut fixture.tasks, fixture.now);
+    assert_eq!(fixture.status(), TaskStatus::Completed);
+}
+
+#[test]
+fn a_failure_after_a_requested_cancel_says_a_cancel_was_requested() {
+    let mut fixture = Fixture::new();
+    assert!(matches!(
+        fixture.executions.request_cancel(fixture.execution_id),
+        CancelOutcome::Requested
+    ));
+    assert!(fixture.executions.finish(
+        fixture.execution_id,
+        McpExecutionStatus::Failed,
+        Some(McpCancelOutcome::Requested)
+    ));
+
+    fixture.executions.sync(&mut fixture.tasks, fixture.now);
+
+    assert_eq!(
+        fixture.status(),
+        TaskStatus::Failed(dbflux_i18n::t!(
+            "tasks_panel.mcp_execution_failed_after_cancel"
+        ))
+    );
+}
+
+#[test]
+fn a_panel_cancel_between_finish_and_sync_is_refused_with_its_reason_then_settles() {
+    let mut fixture = Fixture::new();
+    assert!(
+        fixture
+            .executions
+            .finish(fixture.execution_id, McpExecutionStatus::Failed, None)
+    );
+
+    let reason = dbflux_i18n::t!("tasks_panel.mcp_cancel_already_finished");
+    assert_eq!(
+        fixture.tasks.request_cancel(fixture.task_id),
+        CancelRequestOutcome::Refused {
+            reason: reason.clone()
+        }
+    );
+    let task = fixture.tasks.get(fixture.task_id).expect("task exists");
+    assert_eq!(task.status, TaskStatus::Running);
+    assert_eq!(
+        task.cancel_unavailable_reason.as_deref(),
+        Some(reason.as_str())
+    );
+    assert!(!task.is_cancellable);
+
+    fixture.sync();
+    assert_eq!(
+        fixture.status(),
+        TaskStatus::Failed(dbflux_i18n::t!("tasks_panel.mcp_execution_failed")),
+        "a refused click is not a requested cancel"
+    );
+}
+
+#[test]
+fn a_finish_racing_a_cancel_never_claims_a_cancel_it_cannot_deliver() {
+    for _ in 0..200 {
+        let mut fixture = Fixture::new();
+        let finisher = std::thread::spawn({
+            let executions = fixture.executions.clone();
+            let execution_id = fixture.execution_id;
+            move || executions.finish(execution_id, McpExecutionStatus::Failed, None)
+        });
+        let outcome = fixture.tasks.request_cancel(fixture.task_id);
+        assert!(finisher.join().expect("the finisher thread joins"));
+        fixture.sync();
+
+        let expected = match outcome {
+            CancelRequestOutcome::Cancelling => "tasks_panel.mcp_execution_failed_after_cancel",
+            CancelRequestOutcome::Refused { reason } => {
+                assert_eq!(
+                    reason,
+                    dbflux_i18n::t!("tasks_panel.mcp_cancel_already_finished")
+                );
+                "tasks_panel.mcp_execution_failed"
+            }
+            other => panic!("unexpected cancel outcome {other:?}"),
+        };
+        assert_eq!(
+            fixture.status(),
+            TaskStatus::Failed(dbflux_i18n::t!(expected))
+        );
+    }
+}

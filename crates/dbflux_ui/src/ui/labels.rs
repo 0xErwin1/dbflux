@@ -1052,6 +1052,8 @@ mod tests {
             "tasks_panel.mcp_point_of_no_return",
             "tasks_panel.mcp_cancel_not_tracked",
             "tasks_panel.mcp_execution_failed",
+            "tasks_panel.mcp_execution_failed_after_cancel",
+            "tasks_panel.mcp_cancel_already_finished",
             "tasks_panel.mcp_execution_lost",
             "tasks_panel.kind.test_connection",
             "tasks_panel.kind.hook_post_disconnect",

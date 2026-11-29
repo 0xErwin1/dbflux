@@ -6365,6 +6365,8 @@ tasks_panel:
   mcp_point_of_no_return: "La llamada ya envió su sentencia y no se puede cancelar."
   mcp_cancel_not_tracked: "DBFlux dejó de seguir esta llamada, así que no puede cancelarla."
   mcp_execution_failed: "La llamada a la herramienta MCP falló."
+  mcp_execution_failed_after_cancel: "La llamada a la herramienta MCP terminó con un error después de pedir la cancelación."
+  mcp_cancel_already_finished: "La llamada a la herramienta MCP ya terminó."
   mcp_execution_lost: "El proceso MCP dejó de informar sobre esta llamada, así que su resultado es desconocido."
   kind:
     query: "Consulta"
