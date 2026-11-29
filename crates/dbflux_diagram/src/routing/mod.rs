@@ -221,9 +221,17 @@ fn between_columns_route(
         let lane_high = corridor_high - end_leg;
         let spacing = lane.spacing_within(lane_high - lane_low);
         let preferred = (midpoint + lane.offset(spacing)).clamp(lane_low, lane_high);
-        free_lane(
-            preferred, lane_low, lane_high, source_y, target_y, source, target, obstacles,
-        )
+        let search = LaneSearch {
+            corridor_low: lane_low,
+            corridor_high: lane_high,
+            exit_x,
+            entry_x,
+            source_y,
+            target_y,
+            source,
+            target,
+        };
+        free_lane(preferred, &search, obstacles)
     } else {
         midpoint
     };
@@ -248,65 +256,92 @@ fn between_columns_route(
     ])
 }
 
-/// Returns the first lane position that does not run through another node.
-///
-/// The preferred lane is the middle of the corridor, which is where a layout keeps
-/// its gaps, so this only earns its keep when a dragged node or a radial layout
-/// left something standing there. Candidates step outwards from the preferred
-/// position and stay inside the corridor; if every one is blocked, the preferred
-/// position is used anyway, which is no worse than before this check existed.
-#[allow(clippy::too_many_arguments)]
-fn free_lane(
-    preferred: f32,
+/// Everything the lane search needs to know about one edge.
+#[derive(Debug, Clone, Copy)]
+struct LaneSearch {
     corridor_low: f32,
     corridor_high: f32,
+    exit_x: f32,
+    entry_x: f32,
     source_y: f32,
     target_y: f32,
     source: NodeBounds,
     target: NodeBounds,
-    obstacles: &[NodeBounds],
-) -> f32 {
-    let span_low = source_y.min(target_y);
-    let span_high = source_y.max(target_y);
+}
 
-    if !lane_crosses_table(preferred, span_low, span_high, source, target, obstacles) {
-        return preferred;
+impl LaneSearch {
+    /// Whether the vertical leg at `x` passes through a node other than the ends.
+    fn vertical_blocked(&self, x: f32, obstacles: &[NodeBounds]) -> bool {
+        let span_low = self.source_y.min(self.target_y);
+        let span_high = self.source_y.max(self.target_y);
+        self.others(obstacles).any(|node| {
+            x > node.left()
+                && x < node.right()
+                && span_high > node.y
+                && span_low < node.y + node.height
+        })
     }
 
+    /// Whether either horizontal leg of a route with its lane at `x` passes
+    /// through a node other than the ends.
+    fn horizontal_blocked(&self, x: f32, obstacles: &[NodeBounds]) -> bool {
+        let legs = [
+            (self.source_y, self.exit_x, x),
+            (self.target_y, x, self.entry_x),
+        ];
+        self.others(obstacles).any(|node| {
+            legs.iter().any(|&(y, from, to)| {
+                y > node.y
+                    && y < node.y + node.height
+                    && from.max(to) > node.left()
+                    && from.min(to) < node.right()
+            })
+        })
+    }
+
+    fn others<'a>(
+        &'a self,
+        obstacles: &'a [NodeBounds],
+    ) -> impl Iterator<Item = &'a NodeBounds> + 'a {
+        obstacles
+            .iter()
+            .filter(|node| **node != self.source && **node != self.target)
+    }
+}
+
+/// Returns the first lane position whose three segments all avoid other nodes.
+///
+/// The preferred lane is the middle of the corridor, which is where a layout keeps
+/// its gaps, so this only earns its keep when a dragged node or a radial layout
+/// left something standing there. Candidates step outwards from the preferred
+/// position and stay inside the corridor. When none clears every segment, the
+/// first one that clears the vertical leg wins, and when even that fails the
+/// preferred position is used, which is no worse than before this check existed.
+fn free_lane(preferred: f32, search: &LaneSearch, obstacles: &[NodeBounds]) -> f32 {
+    let mut candidates = vec![preferred];
     let mut step = LANE_RETRY_STEP;
-    while step <= corridor_high - corridor_low {
+    while step <= search.corridor_high - search.corridor_low {
         for candidate in [preferred - step, preferred + step] {
-            if candidate < corridor_low || candidate > corridor_high {
-                continue;
-            }
-            if !lane_crosses_table(candidate, span_low, span_high, source, target, obstacles) {
-                return candidate;
+            if candidate >= search.corridor_low && candidate <= search.corridor_high {
+                candidates.push(candidate);
             }
         }
         step += LANE_RETRY_STEP;
     }
 
-    preferred
-}
-
-/// Whether a vertical segment at `x` would pass through a node that is neither
-/// end of the edge.
-fn lane_crosses_table(
-    x: f32,
-    span_low: f32,
-    span_high: f32,
-    source: NodeBounds,
-    target: NodeBounds,
-    obstacles: &[NodeBounds],
-) -> bool {
-    obstacles.iter().any(|node| {
-        *node != source
-            && *node != target
-            && x > node.left()
-            && x < node.right()
-            && span_high > node.y
-            && span_low < node.y + node.height
-    })
+    candidates
+        .iter()
+        .copied()
+        .find(|&x| {
+            !search.vertical_blocked(x, obstacles) && !search.horizontal_blocked(x, obstacles)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|&x| !search.vertical_blocked(x, obstacles))
+        })
+        .unwrap_or(preferred)
 }
 
 /// How far the lane search steps away from the preferred position.

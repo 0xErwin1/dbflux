@@ -133,3 +133,24 @@ fn touching_nodes_are_routed_around_the_pair() {
         }
     }
 }
+
+#[test]
+fn horizontal_legs_avoid_nodes_beside_the_lane() {
+    // The middle lane (x=300) clears the vertical check, but the first leg runs
+    // from x=106 through a node standing at x=140..200 on the source row.
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(500.0, 100.0, 100.0, 80.0);
+    let blocker = bounds(140.0, 0.0, 60.0, 40.0);
+
+    let route = route_edge(source, target, 20.0, 20.0, 0, 1, &[source, target, blocker]);
+
+    assert!(
+        !crosses(&route, blocker),
+        "no leg may run through the node, {route:?}"
+    );
+    assert_ends_have_a_direction(&route, "review example");
+    assert!(
+        lane_x(&route) <= 140.0,
+        "the lane must stop short of the node, {route:?}"
+    );
+}
