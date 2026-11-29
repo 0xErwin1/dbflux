@@ -583,12 +583,14 @@ async fn cancel_while_the_session_opens_sends_nothing_and_reads_stopped() {
         .expect("the session should open");
 
     execution.cancel();
-    // Handle the cancel while `open()` is still blocked, so the outcome is not
-    // decided by whichever branch of the race resolves first.
-    let intermediate = wait_for_cancel_outcome(&execution).await;
-    assert!(
-        matches!(&intermediate, CancelOutcome::NotSupported { reason } if reason.contains("shared connection")),
-        "while the session opens the target is still shared: {intermediate:?}"
+    // While `open()` is blocked the worker has not reached its dispatch point,
+    // so the cancel must not read as a refusal: nothing is recorded until the
+    // worker skips the statement.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        execution.cancel_outcome(),
+        None,
+        "a call that has not dispatched reports no outcome yet"
     );
     release_open.send(()).expect("release the session open");
 

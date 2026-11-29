@@ -393,8 +393,8 @@ async fn cancel_during_a_mutations_preparation_sends_nothing() {
 }
 
 /// A read that is still queued in the blocking pool when the cancel arrives is
-/// stopped before it runs, and reports that instead of the shared-connection
-/// reason that applies only once the read is running.
+/// stopped before it runs, so nothing is reported while it waits: the read then
+/// records that it sent nothing instead of a refusal for work that never runs.
 #[test]
 fn a_read_cancelled_while_queued_never_runs() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -427,12 +427,14 @@ fn a_read_cancelled_while_queued_never_runs() {
         )));
 
         execution.cancel();
-        // While the read waits for a thread, the cancel can only ask the shared
-        // root, which must never be interrupted; the read then never runs.
-        let queued = wait_for_cancel_outcome(&execution).await;
-        assert!(
-            matches!(&queued, CancelOutcome::NotSupported { reason } if reason.contains("shared connection")),
-            "the queued read reports the shared-connection reason while it waits: {queued:?}"
+        // The read waits for a thread and never reaches its dispatch point, so
+        // it sends nothing: a poll taken now must not show a refusal for a
+        // statement that never runs.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            execution.cancel_outcome(),
+            None,
+            "a read still queued in the blocking pool reports no cancel outcome"
         );
         release.send(()).expect("free the pool thread");
         occupying.await.expect("the occupying task finishes");
@@ -452,14 +454,69 @@ fn a_read_cancelled_while_queued_never_runs() {
     });
 }
 
-async fn wait_for_cancel_outcome(execution: &ToolExecution) -> CancelOutcome {
-    for _ in 0..500 {
-        if let Some(outcome) = execution.cancel_outcome() {
-            return outcome;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the cancel outcome was not recorded within 5s");
+/// A read whose worker has not reached its dispatch point when the cancel
+/// arrives sends nothing, so the cancel is not reported yet: the driver is never
+/// asked to stop a statement that never runs, and the poll taken while the read
+/// waits shows no outcome at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_cancelled_before_its_dispatch_point_reports_nothing_until_it_skips() {
+    let (driver, connection) = fake_connection(DbKind::Postgres);
+    assert!(connection.supports(DriverCapabilities::QUERY_CANCELLATION));
+    let execution = ToolExecution::new(CancellationToken::new());
+    let (started_tx, started) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let sent = Arc::new(AtomicBool::new(false));
+
+    let running = tokio::spawn(execution.clone().scope(run_dispatching(
+        owned(connection),
+        DriverWork::Cancellable,
+        {
+            let sent = sent.clone();
+            move |dispatch: Dispatch| {
+                if started_tx.send(()).is_err()
+                    || release_rx.recv_timeout(Duration::from_secs(5)).is_err()
+                {
+                    return DispatchOutcome::Ran(Err("the test lost the call".to_string()));
+                }
+                if !dispatch.enter() {
+                    return DispatchOutcome::NotDispatched {
+                        cleanup_error: None,
+                    };
+                }
+                sent.store(true, Ordering::SeqCst);
+                DispatchOutcome::Ran(Ok("rows"))
+            }
+        },
+    )));
+    tokio::task::block_in_place(|| started.recv_timeout(Duration::from_secs(5)))
+        .expect("the read should reach its preparation");
+
+    execution.cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        execution.cancel_outcome(),
+        None,
+        "the read had not dispatched yet, so no cancel outcome may be reported"
+    );
+    assert_eq!(
+        driver.stats().cancel_active_calls,
+        0,
+        "a read that never reaches its dispatch point has no statement to stop"
+    );
+    release.send(()).expect("release the read");
+
+    let result = running.await.expect("tool task should join");
+    assert_eq!(result, Err(CANCELLED_BEFORE_SEND.to_string()));
+    assert!(
+        !sent.load(Ordering::SeqCst),
+        "a read cancelled before its dispatch point must not be sent"
+    );
+    assert_eq!(execution.cancel_outcome(), Some(CancelOutcome::Stopped));
+    assert_eq!(
+        driver.stats().cancel_active_calls,
+        0,
+        "a skipped read is never asked to stop, even after it joins"
+    );
 }
 
 async fn wait_for(condition: impl Fn() -> bool) {
@@ -477,6 +534,7 @@ async fn wait_for(condition: impl Fn() -> bool) {
 fn tools_run_driver_calls_through_run_driver_work() {
     let tools = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools");
     let mut offenders = Vec::new();
+    let mut scanned = 0;
     let mut pending = vec![tools];
 
     while let Some(directory) = pending.pop() {
@@ -487,9 +545,15 @@ fn tools_run_driver_calls_through_run_driver_work() {
                 continue;
             }
             let source = std::fs::read_to_string(&path).expect("read tool source");
+            scanned += 1;
             offenders.extend(spawn_blocking_calls(&path.display().to_string(), &source));
         }
     }
+
+    assert!(
+        scanned > 0,
+        "the guard read no tool sources under src/tools"
+    );
 
     assert!(
         offenders.is_empty(),
@@ -503,7 +567,8 @@ fn tools_run_driver_calls_through_run_driver_work() {
 
 /// The guard reads call expressions, so explaining in a comment why a tool must
 /// not use `spawn_blocking`, or naming it in a diagnostic message, is not a call
-/// and neither the comment nor the message may fail it.
+/// and neither the comment nor the message may fail it. The name and its
+/// argument list may also sit on different lines.
 #[test]
 fn the_spawn_blocking_guard_reads_call_expressions_only() {
     let source = r#"
@@ -517,51 +582,164 @@ fn minted() {
 fn with_generics() {
     tokio::task::spawn_blocking::<fn() -> u8>(|| 1);
 }
+fn split_across_lines() {
+    tokio::task::spawn_blocking
+        (move || 1);
+}
 let lifetime: &'static str = "\"";
 "#;
 
     assert_eq!(
         spawn_blocking_calls("fixture.rs", source),
-        vec!["fixture.rs:7".to_string(), "fixture.rs:10".to_string()],
-        "only the two real calls are reported, with the lines they are on"
+        vec![
+            "fixture.rs:7".to_string(),
+            "fixture.rs:10".to_string(),
+            "fixture.rs:13".to_string(),
+        ],
+        "only the three real calls are reported, with the line their name is on"
     );
 }
 
-/// The lines of `source` that call `spawn_blocking`, as `path:line`.
+/// The lines of `source` that call `spawn_blocking`, as `path:line` of the name.
 fn spawn_blocking_calls(path: &str, source: &str) -> Vec<String> {
     let code = code_without_comments_or_literals(source);
 
-    code.lines()
-        .enumerate()
-        .filter(|(_, line)| calls_spawn_blocking(line))
-        .map(|(index, _)| format!("{path}:{}", index + 1))
-        .collect()
-}
-
-/// Whether `code` calls `spawn_blocking`, ignoring its mention as a name.
-fn calls_spawn_blocking(code: &str) -> bool {
-    const NAME: &str = "spawn_blocking";
-
-    let mut rest = code;
-    while let Some(position) = rest.find(NAME) {
-        if starts_a_call(&rest[position + NAME.len()..]) {
-            return true;
+    let mut calls = Vec::new();
+    let mut cursor = 0;
+    while let Some(found) = code[cursor..].find(SPAWN_BLOCKING) {
+        let name = cursor + found;
+        cursor = name + SPAWN_BLOCKING.len();
+        if starts_a_call(&code[cursor..]) {
+            calls.push(format!("{path}:{}", line_at(&code, name)));
         }
-        rest = &rest[position + NAME.len()..];
     }
 
-    false
+    calls
 }
 
-/// Whether the text right after a name is a call's argument list, optionally
-/// after its generic arguments.
+const SPAWN_BLOCKING: &str = "spawn_blocking";
+
+/// The 1-based line of the byte `index` of `text`.
+fn line_at(text: &str, index: usize) -> usize {
+    text[..index].matches('\n').count() + 1
+}
+
+/// Whether the text right after a name is a call's argument list, on this line
+/// or a later one and optionally after its generic arguments.
 fn starts_a_call(after: &str) -> bool {
     let after = after.trim_start();
     if after.starts_with('(') {
         return true;
     }
 
-    after.starts_with("::") && after.contains('(')
+    let Some(generics) = after.strip_prefix("::").map(str::trim_start) else {
+        return false;
+    };
+    if !generics.starts_with('<') {
+        return false;
+    }
+
+    matching_angle(generics)
+        .is_some_and(|close| generics[close + 1..].trim_start().starts_with('('))
+}
+
+/// The index of the `>` closing the generic list that starts at `text`'s `<`.
+fn matching_angle(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut previous = None;
+
+    for (offset, character) in text.char_indices() {
+        match character {
+            '<' => depth += 1,
+            // The `>` of an `->` return type closes nothing.
+            '>' if previous != Some('-') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(offset);
+                }
+            }
+            _ => {}
+        }
+        previous = Some(character);
+    }
+
+    None
+}
+
+/// The arguments of every `name(` call in `code` that sit in its argument list,
+/// split at its top-level commas. `code` is read without comments or literals.
+fn call_arguments(code: &str, name: &str) -> Vec<Vec<String>> {
+    let mut calls = Vec::new();
+    let mut cursor = 0;
+
+    while let Some(found) = code[cursor..].find(name) {
+        let after_name = cursor + found + name.len();
+        let Some(open) = code[after_name..].find('(') else {
+            break;
+        };
+        if !code[after_name..after_name + open].trim().is_empty() {
+            cursor = after_name;
+            continue;
+        }
+        let open = after_name + open;
+        let Some(close) = matching_paren(code, open) else {
+            break;
+        };
+        calls.push(split_arguments(&code[open + 1..close]));
+        cursor = close + 1;
+    }
+
+    calls
+}
+
+/// The index of the parenthesis closing the one at `open`.
+fn matching_paren(code: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, character) in code[open..].char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// The arguments of a call, split at the commas that are not nested.
+fn split_arguments(arguments: &str) -> Vec<String> {
+    let mut split = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+
+    for character in arguments.chars() {
+        match character {
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' if depth == 0 => {
+                split.push(std::mem::take(&mut current).trim().to_string());
+            }
+            character => current.push(character),
+        }
+    }
+
+    let last = current.trim();
+    if !last.is_empty() {
+        split.push(last.to_string());
+    }
+
+    split
 }
 
 /// `source` without comments or string and character literals, with line
@@ -678,15 +856,17 @@ fn skip_char_literal_or_lifetime(characters: &[char], index: usize, code: &mut S
 
 /// Reading a table's metadata and preparing the plan happen inside the tool, so
 /// the `ALTER TABLE` planner path must reach its prepared statements through its
-/// own dispatch point, immediately before they are sent.
+/// own dispatch point, immediately before they are sent: the call it executes
+/// through receives the point of no return itself, not merely mention it.
 #[test]
 fn alter_table_planner_path_dispatches_right_before_executing() {
     let source = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools/ddl.rs"),
     )
     .expect("read src/tools/ddl.rs");
+    let code = code_without_comments_or_literals(&source);
 
-    let planner_path = source
+    let planner_path = code
         .split("async fn alter_table_impl(")
         .nth(1)
         .expect("alter_table_impl exists in src/tools/ddl.rs")
@@ -694,17 +874,23 @@ fn alter_table_planner_path_dispatches_right_before_executing() {
         .next()
         .expect("create_index_impl follows alter_table_impl");
 
+    let executions = call_arguments(planner_path, "execute_connection_prepared");
     assert!(
-        planner_path.contains("execute_connection_prepared"),
-        "the ALTER TABLE planner executes DDL: run it through \
-         `execute_connection_prepared`, whose closure enters the point of no return at the \
-         statement it sends, so a cancel during the lookup or the preparation still sends \
-         nothing"
+        !executions.is_empty(),
+        "the ALTER TABLE planner executes DDL through `execute_connection_prepared`, whose \
+         closure enters the point of no return at the statement it sends, so a cancel during \
+         the lookup or the preparation still sends nothing"
     );
-    assert!(
-        planner_path.contains("DriverWork::PointOfNoReturn"),
-        "the ALTER TABLE planner executes DDL, so its dispatch point is the point of no return"
-    );
+    for arguments in &executions {
+        assert!(
+            arguments
+                .get(1)
+                .is_some_and(|work| names_point_of_no_return(work)),
+            "the call the ALTER TABLE planner executes through must itself receive \
+             `DriverWork::PointOfNoReturn` as its policy, so the statement it sends is marked \
+             before it is sent; it receives {arguments:?}"
+        );
+    }
     assert!(
         !planner_path.contains("DriverWork::Cancellable"),
         "the ALTER TABLE planner path both reads and executes; it must not be cancellable as \
@@ -735,6 +921,13 @@ fn alter_table_planner_path_dispatches_right_before_executing() {
         planner_path.contains("SessionStep::Cancelled"),
         "a cancel that wins the dispatch point must report that it sent nothing"
     );
+}
+
+/// Whether `argument` is the `DriverWork::PointOfNoReturn` variant, however its
+/// path is qualified.
+fn names_point_of_no_return(argument: &str) -> bool {
+    let argument = argument.trim();
+    argument == "DriverWork::PointOfNoReturn" || argument.ends_with("::DriverWork::PointOfNoReturn")
 }
 
 /// a write tool reads first (column types), then a cancel lands

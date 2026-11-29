@@ -6,7 +6,9 @@
 //!
 //! - [`DriverWork::Cancellable`] (reads, metadata): the call races the token;
 //!   on cancel the driver's `cancel_active` is asked to stop the statement and
-//!   the tool waits for the worker to return before answering.
+//!   the tool waits for the worker to return before answering. A read that has
+//!   not reached its dispatch point yet is never asked about: it sends nothing,
+//!   so no cancel outcome is reported until it skips and records `Stopped`.
 //! - [`DriverWork::PointOfNoReturn`] (writes, DDL, scripts): a cancel that
 //!   arrives before the statement is sent stops it; once sent, the statement
 //!   runs to completion and the cancel is reported as not supported.
@@ -256,6 +258,7 @@ pub(crate) enum SessionStep<T> {
 pub(crate) struct Dispatch {
     execution: Option<Arc<ToolExecution>>,
     work: DriverWork,
+    started: Option<DispatchState>,
 }
 
 impl Dispatch {
@@ -263,6 +266,18 @@ impl Dispatch {
         Self {
             execution: Some(execution),
             work,
+            started: None,
+        }
+    }
+
+    /// A cancellable dispatch point whose worker reports whether it passed it,
+    /// so the caller that waits for a cancel can tell a worker that is sending
+    /// from one that is still queued and will send nothing.
+    fn tracked(execution: Arc<ToolExecution>, started: DispatchState) -> Self {
+        Self {
+            execution: Some(execution),
+            work: DriverWork::Cancellable,
+            started: Some(started),
         }
     }
 
@@ -272,6 +287,7 @@ impl Dispatch {
         Self {
             execution: None,
             work,
+            started: None,
         }
     }
 
@@ -285,13 +301,43 @@ impl Dispatch {
             DriverWork::PointOfNoReturn => execution.enter_point_of_no_return(),
             // Past the point of no return every statement runs, including a read.
             DriverWork::Cancellable => {
-                !execution.is_cancelled() || execution.is_past_point_of_no_return()
+                let may_send =
+                    || !execution.is_cancelled() || execution.is_past_point_of_no_return();
+                match &self.started {
+                    Some(started) => started.start_if_allowed(may_send),
+                    None => may_send(),
+                }
             }
         };
         if may_send {
             execution.mark_dispatched();
         }
         may_send
+    }
+}
+
+/// Whether the worker of one driver call passed its dispatch point, shared
+/// between that worker and the caller that waits for the call's cancellation.
+#[derive(Clone, Default)]
+struct DispatchState(Arc<Mutex<bool>>);
+
+impl DispatchState {
+    /// Marks the call as sent and returns whether it may be sent. The cancel
+    /// token is read under this lock, so the caller that waits for the cancel
+    /// only ever sees a state that agrees with the worker's decision: neither a
+    /// worker that skipped the send as started, nor a sending worker as queued.
+    fn start_if_allowed(&self, may_send: impl FnOnce() -> bool) -> bool {
+        let mut started = lock(&self.0);
+        let may_send = may_send();
+        // Sticky: once a statement went out the call stays started, even if a
+        // later dispatch point of the same call is refused.
+        *started = *started || may_send;
+        may_send
+    }
+
+    /// Whether the worker passed its dispatch point and is sending.
+    fn has_started(&self) -> bool {
+        *lock(&self.0)
     }
 }
 
@@ -386,9 +432,11 @@ where
     F: FnOnce(Dispatch) -> DispatchOutcome<R> + Send + 'static,
     R: Send + 'static,
 {
+    let started = DispatchState::default();
     let mut handle = tokio::task::spawn_blocking({
         let execution = execution.clone();
-        move || f(Dispatch::new(execution, DriverWork::Cancellable))
+        let started = started.clone();
+        move || f(Dispatch::tracked(execution, started))
     });
     tokio::select! {
         biased;
@@ -396,7 +444,13 @@ where
         _ = execution.token.cancelled() => {}
     }
 
-    execution.record(request_driver_cancel(target).await);
+    // Only a call that reached its dispatch point is sending something to stop.
+    // A read still queued in the blocking pool sends nothing, so asking the
+    // driver would report a refusal for a statement that never runs, and the
+    // worker records `Stopped` when it skips instead.
+    if started.has_started() {
+        execution.record(request_driver_cancel(target).await);
+    }
     settle(join_result(handle.await)?, Some(&execution))
 }
 
