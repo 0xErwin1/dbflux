@@ -258,3 +258,48 @@ fn a_lane_search_retries_with_shorter_end_legs_before_crossing_a_node() {
     );
     assert_ends_have_a_direction(&route, "shorter end legs");
 }
+
+#[test]
+fn a_tight_corridor_retry_routes_at_the_first_clear_lane() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(300.0, 100.0, 100.0, 80.0);
+    let obstacle = bounds(112.0, 50.0, 176.0, 30.0);
+
+    for (from, to) in [(source, target), (target, source)] {
+        let route = route_edge(from, to, 20.0, 20.0, 0, 1, &[obstacle]);
+        assert_eq!(lane_x(&route), 110.0, "{route:?}");
+    }
+}
+
+#[test]
+fn a_touching_detour_rises_above_stacked_nodes_in_both_directions() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(100.0, 20.0, 100.0, 80.0);
+    let obstacles = [
+        bounds(40.0, -35.0, 120.0, 20.0),
+        bounds(0.0, -75.0, 60.0, 20.0),
+        bounds(150.0, -120.0, 40.0, 30.0),
+    ];
+
+    for (from, to) in [(source, target), (target, source)] {
+        let route = route_edge(from, to, 40.0, 40.0, 0, 1, &obstacles);
+        assert!(
+            obstacles.iter().all(|node| !crosses(&route, *node)),
+            "{route:?}"
+        );
+        assert_eq!(route.points.get(2).map(|point| point.y), Some(-144.0));
+        assert_ends_have_a_direction(&route, "stacked detour");
+    }
+}
+
+#[test]
+fn a_touching_detour_for_a_higher_rank_clears_the_obstacle() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(100.0, 20.0, 100.0, 80.0);
+    let obstacle = bounds(40.0, -70.0, 120.0, 20.0);
+
+    let route = route_edge(source, target, 40.0, 40.0, 2, 3, &[obstacle]);
+
+    assert!(!crosses(&route, obstacle), "{route:?}");
+    assert_eq!(route.points.get(2).map(|point| point.y), Some(-122.0));
+}
