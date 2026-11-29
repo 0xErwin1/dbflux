@@ -585,7 +585,6 @@ crates/
 - **감사 브리지**: 접점은 `tracing::error!(target = "dbflux_ui::user_error", correlation_id = %id, kind, action = "user_error", outcome = "failure", ...)`를 방출합니다. `AuditFieldVisitor`(`crates/dbflux_core/src/observability/tracing_bridge/layer.rs`)는 `record_str`과 `record_debug`을 모두 `record_string_by_name`으로 라우팅하여, 필드가 `%`(Display) 기호로 기록되든 `?`(Debug) 기호로 기록되든 관계없이 타입화된 `EventRecord.correlation_id` 슬롯이 채워지도록 합니다.
 - **토스트 스로틀링**: `ToastHost`는 Info와 Warn에 대해 심각도별 토큰 버킷(용량 5, 보충 1 토큰 / 2 s)을 유지하여 연결 끊김 폭풍이 화면을 뒤덮지 않도록 합니다. Error와 Fatal은 스로틀을 우회합니다. 버킷의 클록은 결정론적 테스트를 위해 주입 가능합니다.
 - **배지 + 탐색**: `AppStateEntity::note_user_error`는 `unread_error_count`를 증가시키고 `UserErrorReported`를 방출합니다. 상태 표시줄 배지는 이를 구독하고, 클릭 시 `AppStateEntity::request_open_audit(None, cx)`를 호출하여 `OpenAuditRequested`를 방출합니다. 토스트의 "View in Audit" 액션은 `Some(correlation_id)`와 함께 동일한 이벤트를 방출합니다. 워크스페이스는 `OpenAuditRequested`를 한 번 구독하고 `set_correlation_filter` 또는 `new_with_correlation_id`를 통해 `AuditDocument`를 안내합니다.
-- **MCP 실행**: 창이 열려 있는 동안 독립 실행형 `dbflux mcp` 프로세스가 실행 중인 각 도구 호출을 app control로 등록합니다(`crates/dbflux_ui/src/ipc_server/mcp_executions/`). IPC 루프는 호출마다 `TaskKind::McpTool` 작업(`MCP · select_data`) 하나를 소유하고, 그 취소 훅이 프로세스에 호출 중지를 요청합니다. 따라서 프로세스가 멈췄다고 확인할 때까지 행은 `Cancelling`으로 남고, 프로세스가 아무것도 보내기 전에 호출이 끝났다고 보고할 때만 `Cancelled`가 됩니다. 폴이 끊긴 호출은 계속 실행 중인 행으로 남지 않고 그 이유와 함께 실패로 표시됩니다.
 - **규칙**: 첫 번째 처리 지점(catch site)만 보고합니다. 상위 전파 경로는 다시 보고해서는 안 됩니다. 런타임 중복 제거가 없어 이중 토스트는 코드 리뷰의 관심사입니다(AGENTS.md § Error Handling 참조).
 
 ### 문서 시스템
@@ -769,6 +768,7 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - **취소 훅**: 선택적 `CancelHook`은 `request_cancel` 안에서 실행되며(차단하면 안 됩니다) `CancelOutcome`을 반환합니다. `Stopped`(작업이 이미 멈춤), `Requested`(중지를 요청함, 워커가 확인), `NotSupported { reason }`(작업은 `Running`으로 남고 패널이 이유를 표시합니다. 실행 중인 명령을 취소할 수 없는 드라이버가 그 예입니다).
 - **되돌릴 수 없는 지점**: 워커는 DDL 전송처럼 되돌릴 수 없는 단계 직전에 `enter_point_of_no_return(id, reason)`을 호출합니다. 이후 취소는 거부되고, 패널은 취소를 비활성화하고 이유를 보여 줍니다.
 - **단계**: `parent`가 있는 `TaskRequest`는 자식 작업을 등록하며, `pending()`은 `activate`까지 `Pending`으로 등록합니다. 부모를 취소하면 자식도 취소되고, 시작하지 않은 자식은 `Skipped`로 끝나 "시작 안 됨"으로 표시됩니다.
+- **MCP 실행**: 창이 열려 있는 동안 독립 실행형 `dbflux mcp` 프로세스가 실행 중인 각 도구 호출을 app control로 등록합니다(`crates/dbflux_ui/src/ipc_server/mcp_executions/`). IPC 루프는 호출마다 `TaskKind::McpTool` 작업(`MCP · select_data`) 하나를 소유하고, 그 취소 훅이 프로세스에 호출 중지를 요청합니다. 따라서 프로세스가 멈췄다고 확인할 때까지 행은 `Cancelling`으로 남고, 프로세스가 아무것도 보내기 전에 호출이 끝났다고 보고할 때만 `Cancelled`가 됩니다. 폴이 끊긴 호출은 계속 실행 중인 행으로 남지 않고 그 이유와 함께 실패로 표시됩니다.
 - **규칙**: `WorkerAcknowledged`에서는 작업이 실제로 멈췄을 때만 `Cancelled`로 표시됩니다. 작업이 계속 실행 중일 수 있으면 상태는 `Cancelling`이거나 이유가 붙은 `Running`이며, 절대 `Cancelled`가 아닙니다. `Immediate`는 기존 정책으로, 즉시 `Cancelled`로 표시되며 작업이 멈췄는지는 확인하지 않습니다. 따라서 작업이 버려지거나 관찰되지 않는 곳, 또는 아직 `WorkerAcknowledged`로 옮기지 않은 작업에서만 사용합니다.
 
 ```mermaid

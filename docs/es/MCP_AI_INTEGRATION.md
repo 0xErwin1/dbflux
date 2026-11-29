@@ -330,6 +330,8 @@ Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el serv
 
 Mientras la ventana de DBFlux está abierta, cada llamada en ejecución aparece también en su panel de tareas en segundo plano, y el botón Cancelar de esa fila sigue las mismas reglas: una llamada que aún no envió nada se detiene, mientras que una llamada sobre una conexión compartida o después de su punto de no retorno responde que no se puede cancelar y muestra el motivo en la fila. La fila muestra **Cancelando** hasta que la llamada confirma que se detuvo, y nunca muestra **Cancelada** mientras el trabajo sigue en ejecución.
 
+El servidor registra en el log el resultado de cada cancelación.
+
 ## 6. Policies y roles integrados
 
 Se incluyen tres policies y tres roles como built-ins inmutables. Siempre están
