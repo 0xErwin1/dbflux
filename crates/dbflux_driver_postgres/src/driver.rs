@@ -1520,10 +1520,14 @@ impl QueryCancelHandle for PostgresCancelHandle {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
         };
-        send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
 
-        log::info!("[CANCEL] PostgreSQL cancel request sent");
-        Ok(())
+        // Checked again under the marker: the statement read above may have
+        // ended, and a later one must not be cancelled in its place.
+        cancel_while_running(&self.active_query, &QueryHandle { id: query_id }, || {
+            send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
+            log::info!("[CANCEL] PostgreSQL cancel request sent");
+            Ok(())
+        })
     }
 
     fn is_cancelled(&self) -> bool {
@@ -2261,28 +2265,16 @@ impl Connection for PostgresConnection {
     }
 
     fn cancel(&self, handle: &QueryHandle) -> Result<(), DbError> {
-        let active = self
-            .active_query
-            .read()
-            .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
-
-        if *active != Some(handle.id) {
+        if running_query_id(&self.active_query)? != Some(handle.id) {
             return Err(DbError::QueryFailed(
                 "No matching active query to cancel".to_string().into(),
             ));
         }
 
-        drop(active);
-
-        log::info!("[CANCEL] Sending cancel request for query {}", handle.id);
-
-        self.cancel_token.cancel_query(NoTls).map_err(|e| {
-            log::error!("[CANCEL] Failed to cancel query: {}", e);
-            DbError::QueryFailed(format!("Failed to cancel query: {}", e).into())
-        })?;
-
-        log::info!("[CANCEL] Cancel request sent successfully");
-        Ok(())
+        // Sent through the shared cancel state so the ROLLBACK it owes is
+        // recorded, and checked again under the marker in case the query
+        // ended after the check above.
+        self.cancel_if_running(handle)
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
@@ -2290,12 +2282,10 @@ impl Connection for PostgresConnection {
             log::debug!("[CANCEL] No query is running, no cancel request sent");
             return Ok(());
         };
-        log::info!("[CANCEL] Sending cancel request for the running query");
 
-        send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
-
-        log::info!("[CANCEL] Cancel request sent successfully");
-        Ok(())
+        // Checked again under the marker: the statement read above may have
+        // ended, and a later one must not be cancelled in its place.
+        self.cancel_if_running(&QueryHandle { id: query_id })
     }
 
     fn active_query(&self) -> ActiveQuery {

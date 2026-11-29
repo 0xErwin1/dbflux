@@ -2612,6 +2612,49 @@ fn cancel_a_running_query(connection: &dyn dbflux_core::Connection) -> Result<()
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn postgres_cancel_by_handle_owes_a_rollback() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        let connection = &*connection;
+
+        std::thread::scope(|scope| {
+            let running =
+                scope.spawn(|| connection.execute(&QueryRequest::new("SELECT pg_sleep(10)")));
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let query = loop {
+                if let dbflux_core::ActiveQuery::Running(query) = connection.active_query() {
+                    break query;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the statement never started"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            connection.cancel(&query)?;
+
+            let outcome = running.join().expect("query thread panicked");
+            assert!(
+                matches!(outcome, Err(DbError::Cancelled)),
+                "the running statement was not cancelled: {outcome:?}"
+            );
+            Ok::<_, DbError>(())
+        })?;
+
+        assert!(
+            connection.cancel_handle().is_cancelled(),
+            "a cancel sent by handle must owe a ROLLBACK"
+        );
+        connection.cleanup_after_cancel()?;
+        assert!(!connection.cancel_handle().is_cancelled());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn postgres_idle_cancel_owes_no_rollback() -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let (connection, _) = connect_postgres(uri)?;
