@@ -503,3 +503,20 @@ fn a_crowded_bundle_tightens_before_drawing_through_a_node() {
         }
     }
 }
+
+#[test]
+fn a_bundle_that_fits_at_half_spacing_keeps_its_normal_spacing() {
+    let source = bounds(0.0, 0.0, 100.0, 80.0);
+    let target = bounds(300.0, 100.0, 100.0, 80.0);
+    let obstacles = [bounds(120.0, 200.0, 40.0, 40.0)];
+
+    let lanes: Vec<f32> = (0..4)
+        .map(|rank| lane_x(&route_edge(source, target, 20.0, 20.0, rank, 4, &obstacles)))
+        .collect();
+
+    for pair in lanes.windows(2) {
+        if let [first, second] = pair {
+            assert!(((second - first) - 14.0).abs() < 1e-3, "{lanes:?}");
+        }
+    }
+}
