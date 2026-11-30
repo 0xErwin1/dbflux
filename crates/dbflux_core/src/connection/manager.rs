@@ -53,6 +53,11 @@ fn teardown_cancel_log_level(result: &Result<(), DbError>) -> Option<log::Level>
 }
 
 fn teardown_connected(connected: ConnectedProfile) -> Result<(), DbError> {
+    // The caller joins this thread and expects the connections closed by then.
+    super::off_runtime_drop::with_inline_drops(|| teardown_connected_inline(connected))
+}
+
+fn teardown_connected_inline(connected: ConnectedProfile) -> Result<(), DbError> {
     let mut result = teardown_connection(connected.connection);
     for database_connection in connected.database_connections.into_values() {
         if let Err(error) = teardown_connection(database_connection.connection) {
