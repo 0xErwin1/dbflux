@@ -733,6 +733,19 @@ fn replace_mode_overwrites_characters_and_undoes_as_one_edit(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn replace_mode_overwrites_with_opening_pairs_instead_of_wrapping(cx: &mut TestAppContext) {
+    let mut editor = open_editor(cx, "abcdef", true);
+    editor.set_cursor(1);
+    editor.keys("shift-r");
+
+    // Replace mode selects the character it overwrites; an opening pair must
+    // overwrite it rather than wrap it like a selection in Insert mode.
+    editor.type_text("(\"'");
+    assert_eq!(editor.text(), "a(\"'ef");
+    assert_eq!(editor.cursor(), 4);
+}
+
+#[gpui::test]
 fn replace_mode_appends_before_line_terminators(cx: &mut TestAppContext) {
     for separator in ["\n", "\r\n"] {
         let content = format!("ab{separator}cd");

@@ -653,6 +653,9 @@ pub struct InputBaseState<M: InputModeKind> {
     _pending_update: bool,
     /// A flag to indicate if we should ignore the next completion event.
     pub(super) silent_replace_text: bool,
+    /// The selection the next typed text overwrites even when an opening pair
+    /// would otherwise wrap it. Consumed by the next text input or composition.
+    overwrite_selection: Option<Range<usize>>,
     /// A flag to indicate if we should emit InputEvents.
     pub(super) emit_events: bool,
 
@@ -989,6 +992,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             completion_inserting: false,
             overlay_action_handler: None,
             silent_replace_text: false,
+            overwrite_selection: None,
             emit_events: true,
             _subscriptions,
             _pending_update: false,
@@ -2090,6 +2094,100 @@ impl<M: InputModeKind> InputBaseState<M> {
             return Some((open.len(), close.into()));
         }
         None
+    }
+
+    /// The closer for an opening pair typed over selected text. Code editors
+    /// wrap the selection in the pair instead of replacing it; any empty
+    /// cursor keeps ordinary typing for every cursor.
+    fn surround_closer(
+        &self,
+        range_utf16: Option<&Range<usize>>,
+        text: &str,
+    ) -> Option<&'static str> {
+        if self.silent_replace_text
+            || self.replaying_history
+            || self.ime_marked_range.is_some()
+            || !self.is_code_editor()
+            || self.selections.iter().any(|selection| selection.is_empty())
+        {
+            return None;
+        }
+        // Platforms may pass the selection itself as the replaced range.
+        if let Some(range_utf16) = range_utf16
+            && (!self.selections.is_single()
+                || self.range_from_utf16(range_utf16) != self.selected_range())
+        {
+            return None;
+        }
+        let close = match text {
+            "(" => ")",
+            "[" => "]",
+            "{" => "}",
+            "\"" => "\"",
+            "'" => "'",
+            "`" => "`",
+            _ => return None,
+        };
+        // An edit inside an atomic token widens to the whole token, which
+        // would leave the selection restored around the wrong text.
+        if self.selections.iter().any(|selection| {
+            self.normalize_token_range(selection.start..selection.end)
+                != (selection.start..selection.end)
+        }) {
+            return None;
+        }
+        Some(close)
+    }
+
+    /// Wrap every selection in `open`/`close` as one undo step, keeping the
+    /// original text selected so another pair can wrap it again.
+    fn surround_selections(
+        &mut self,
+        open: &str,
+        close: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selections.merge_overlapping();
+        let before: Vec<CursorSelection> = self.selections.iter().copied().collect();
+        let mut ascending = before.clone();
+        ascending.sort_by_key(|selection| selection.start);
+        let edits: Vec<(Range<usize>, String)> = ascending
+            .iter()
+            .map(|selection| {
+                let selected = self.text.slice(selection.start..selection.end).to_string();
+                (
+                    selection.start..selection.end,
+                    format!("{open}{selected}{close}"),
+                )
+            })
+            .collect();
+
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_ranges(&edits, window, cx);
+
+        // Each pair inserted before a selection shifts it right.
+        let pair_len = open.len() + close.len();
+        let after: Vec<CursorSelection> = before
+            .iter()
+            .map(|selection| {
+                let preceding = ascending
+                    .iter()
+                    .take_while(|other| other.start < selection.start)
+                    .count();
+                let shift = preceding * pair_len + open.len();
+                CursorSelection {
+                    start: selection.start + shift,
+                    end: selection.end + shift,
+                    column_anchor: None,
+                    ..*selection
+                }
+            })
+            .collect();
+        self.selections.replace_all(after.clone());
+        self.update_preferred_column();
+        self.undo_manager.record_selections(before, after);
+        cx.notify();
     }
 
     fn text_before_matches(&self, offset: usize, text: &str) -> bool {
@@ -4568,6 +4666,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     ) {
         self.visual_caret = None;
         let requested_intent = self.undo_manager.take_pending_intent();
+        let overwrite_selection = self.overwrite_selection.take();
         if !self.is_editable() {
             return;
         }
@@ -4620,6 +4719,13 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
 
         if self.is_multi_line() {
+            if overwrite_selection != Some(self.selected_range())
+                && let Some(close) = self.surround_closer(range_utf16.as_ref(), new_text)
+            {
+                self.surround_selections(new_text, close, window, cx);
+                return;
+            }
+
             let multi_cursor = range_utf16.is_none()
                 && self.ime_marked_range.is_none()
                 && !self.selections.is_single();
@@ -4816,6 +4922,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         let requested_intent = self.undo_manager.take_pending_intent();
+        // A composition never wraps, and a cancelled one must not leave the
+        // request to suppress a later wrap of the same range.
+        self.overwrite_selection = None;
         if !self.is_editable() {
             return;
         }
@@ -10744,6 +10853,288 @@ mod tests {
         assert_cursors(&mut cx, &view.input, "中|abc");
     }
 
+    /// Set the text and the selections, each given as `(anchor, head)` byte
+    /// offsets so a reversed selection has `head < anchor`.
+    fn setup_selections<M: InputModeKind>(
+        cx: &mut VisualTestContext,
+        input: &Entity<InputBaseState<M>>,
+        text: &str,
+        selections: &[(usize, usize)],
+    ) {
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+                let selections = selections
+                    .iter()
+                    .map(|&(anchor, head)| {
+                        let mut selection = CursorSelection::new(
+                            state.selections.generate_id(),
+                            anchor.min(head),
+                            anchor.max(head),
+                        );
+                        selection.reversed = head < anchor;
+                        selection
+                    })
+                    .collect();
+                state.selections.replace_all(selections);
+                cx.notify();
+            });
+        });
+    }
+
+    /// Assert the text and the selections, as `(anchor, head)` byte offsets in
+    /// ascending order.
+    #[track_caller]
+    fn assert_selections<M: InputModeKind>(
+        cx: &mut VisualTestContext,
+        input: &Entity<InputBaseState<M>>,
+        text: &str,
+        selections: &[(usize, usize)],
+    ) {
+        let (actual_text, mut actual_selections) = input.read_with(cx, |state, _| {
+            (
+                state.text.to_string(),
+                state
+                    .selections
+                    .iter()
+                    .map(|s| {
+                        if s.reversed {
+                            (s.end, s.start)
+                        } else {
+                            (s.start, s.end)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        });
+        actual_selections.sort_by_key(|&(anchor, head)| anchor.min(head));
+        assert_eq!(actual_text, text);
+        assert_eq!(actual_selections, selections);
+    }
+
+    fn type_text<M: InputModeKind>(
+        cx: &mut VisualTestContext,
+        input: &Entity<InputBaseState<M>>,
+        text: &str,
+    ) {
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, text, window, cx)
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn test_typing_an_opening_pair_wraps_the_selection(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        for (open, close) in [
+            ("(", ")"),
+            ("[", "]"),
+            ("{", "}"),
+            ("\"", "\""),
+            ("'", "'"),
+            ("`", "`"),
+        ] {
+            setup_selections(&mut cx, &view.input, "select user from t", &[(7, 11)]);
+            type_text(&mut cx, &view.input, open);
+            assert_selections(
+                &mut cx,
+                &view.input,
+                &format!("select {open}user{close} from t"),
+                &[(8, 12)],
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_wrapping_keeps_a_reversed_selection_reversed(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "a + b", &[(5, 0)]);
+        type_text(&mut cx, &view.input, "(");
+        assert_selections(&mut cx, &view.input, "(a + b)", &[(6, 1)]);
+    }
+
+    #[gpui::test]
+    fn test_wrapping_twice_nests_the_pairs(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "x", &[(0, 1)]);
+        type_text(&mut cx, &view.input, "'");
+        type_text(&mut cx, &view.input, "(");
+        // Only the original text stays selected, so the second pair goes inside.
+        assert_selections(&mut cx, &view.input, "'(x)'", &[(2, 3)]);
+    }
+
+    #[gpui::test]
+    fn test_wrapping_applies_to_each_selection(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "ab cd ef", &[(0, 2), (3, 5), (6, 8)]);
+        type_text(&mut cx, &view.input, "\"");
+        assert_selections(
+            &mut cx,
+            &view.input,
+            "\"ab\" \"cd\" \"ef\"",
+            &[(1, 3), (6, 8), (11, 13)],
+        );
+    }
+
+    #[gpui::test]
+    fn test_wrapping_spans_lines(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "select\n  1\nfrom t", &[(0, 10)]);
+        type_text(&mut cx, &view.input, "(");
+        assert_selections(&mut cx, &view.input, "(select\n  1)\nfrom t", &[(1, 11)]);
+    }
+
+    #[gpui::test]
+    fn test_wrapping_undoes_and_redoes_in_one_step(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "ab cd", &[(0, 2), (3, 5)]);
+        type_text(&mut cx, &view.input, "(");
+        cx.update(|window, cx| {
+            view.input
+                .update(cx, |state, cx| state.undo(&Undo, window, cx))
+        });
+        assert_selections(&mut cx, &view.input, "ab cd", &[(0, 2), (3, 5)]);
+        cx.update(|window, cx| {
+            view.input
+                .update(cx, |state, cx| state.redo(&Redo, window, cx))
+        });
+        assert_selections(&mut cx, &view.input, "(ab) (cd)", &[(1, 3), (6, 8)]);
+    }
+
+    #[gpui::test]
+    fn test_wrapping_does_not_coalesce_with_typing(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "|");
+        type_text(&mut cx, &view.input, "a");
+        type_text(&mut cx, &view.input, "b");
+        cx.update(|_, cx| {
+            view.input
+                .update(cx, |state, cx| state.set_selected_range(0..2, cx))
+        });
+        type_text(&mut cx, &view.input, "(");
+        cx.update(|window, cx| {
+            view.input
+                .update(cx, |state, cx| state.undo(&Undo, window, cx))
+        });
+        assert_selections(&mut cx, &view.input, "ab\n", &[(0, 2)]);
+    }
+
+    #[gpui::test]
+    fn test_typing_without_a_selection_is_unchanged(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "a |");
+        type_text(&mut cx, &view.input, "(");
+        assert_cursors(&mut cx, &view.input, "a (|)");
+
+        // One empty cursor among selections keeps ordinary typing everywhere.
+        setup_selections(&mut cx, &view.input, "ab cd", &[(0, 2), (5, 5)]);
+        type_text(&mut cx, &view.input, "(");
+        assert_selections(&mut cx, &view.input, "( cd(", &[(1, 1), (5, 5)]);
+    }
+
+    #[gpui::test]
+    fn test_typing_other_text_replaces_the_selection(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        for text in ["x", ")", "<", "(("] {
+            setup_selections(&mut cx, &view.input, "a b", &[(0, 1)]);
+            type_text(&mut cx, &view.input, text);
+            let end = text.len();
+            assert_selections(&mut cx, &view.input, &format!("{text} b"), &[(end, end)]);
+        }
+    }
+
+    #[gpui::test]
+    fn test_overwrite_request_replaces_the_selection_once(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "ab", &[(0, 1)]);
+        cx.update(|_, cx| {
+            view.input
+                .update(cx, |state, _| state.overwrite_selection_on_next_input())
+        });
+        type_text(&mut cx, &view.input, "(");
+        assert_selections(&mut cx, &view.input, "(b", &[(1, 1)]);
+
+        cx.update(|_, cx| {
+            view.input
+                .update(cx, |state, cx| state.set_selected_range(1..2, cx))
+        });
+        type_text(&mut cx, &view.input, "(");
+        assert_selections(&mut cx, &view.input, "((b)", &[(2, 3)]);
+    }
+
+    #[gpui::test]
+    fn test_composition_consumes_the_overwrite_request(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "ab", &[(0, 1)]);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.overwrite_selection_on_next_input();
+                state.replace_and_mark_text_in_range(None, "a", None, window, cx);
+                state.unmark_text(window, cx);
+                state.set_selected_range(0..1, cx);
+            })
+        });
+        type_text(&mut cx, &view.input, "(");
+        assert_selections(&mut cx, &view.input, "(a)b", &[(1, 2)]);
+    }
+
+    #[gpui::test]
+    fn test_wrapping_selections_in_any_order_undoes_and_redoes(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "ab cd ef", &[(6, 8), (0, 2), (5, 3)]);
+        type_text(&mut cx, &view.input, "[");
+        let wrapped = [(1, 3), (8, 6), (11, 13)];
+        assert_selections(&mut cx, &view.input, "[ab] [cd] [ef]", &wrapped);
+        cx.update(|window, cx| {
+            view.input
+                .update(cx, |state, cx| state.undo(&Undo, window, cx))
+        });
+        assert_selections(&mut cx, &view.input, "ab cd ef", &[(0, 2), (5, 3), (6, 8)]);
+        cx.update(|window, cx| {
+            view.input
+                .update(cx, |state, cx| state.redo(&Redo, window, cx))
+        });
+        assert_selections(&mut cx, &view.input, "[ab] [cd] [ef]", &wrapped);
+    }
+
+    #[gpui::test]
+    fn test_composition_over_a_selection_replaces_it(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "a b", &[(0, 1)]);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                // Keep the composed text selected so only the composition,
+                // not an empty caret, prevents the wrap.
+                state.replace_and_mark_text_in_range(None, "(", Some(0..1), window, cx);
+                state.replace_text_in_range(None, "(", window, cx);
+            })
+        });
+        assert_selections(&mut cx, &view.input, "( b", &[(1, 1)]);
+    }
+
+    #[gpui::test]
+    fn test_plain_textarea_replaces_the_selection(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_selections(&mut cx, &view.input, "a b", &[(0, 1)]);
+        type_text(&mut cx, &view.input, "(");
+        assert_selections(&mut cx, &view.input, "( b", &[(1, 1)]);
+    }
+
     #[gpui::test]
     fn test_enter_split_respects_smart_indent_off(cx: &mut TestAppContext) {
         let view = InputView::<EditorMode>::new(cx);
@@ -13071,6 +13462,13 @@ impl InputBaseState<crate::input::EditorMode> {
     pub fn auto_close(mut self, auto_close: bool) -> Self {
         self.mode.set_auto_close(auto_close);
         self
+    }
+
+    /// Make the next typed text replace the current selection even when it is
+    /// an opening pair that would otherwise wrap it, as an overwrite mode such
+    /// as Vim's Replace mode requires. Applies to that one input only.
+    pub fn overwrite_selection_on_next_input(&mut self) {
+        self.overwrite_selection = Some(self.selected_range());
     }
 
     /// Set automatic closing brackets and quotes at runtime.

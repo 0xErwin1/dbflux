@@ -94,6 +94,19 @@ se ejecuta tal cual.
   <img src="../images/editor/multi-statement-light.webp" alt="Una pestaña de query que ejecutó tres sentencias como script, con una pestaña de resultado por sentencia">
 </picture>
 
+## Envolver una selección
+
+Con texto seleccionado, escribir `(`, `[`, `{`, `"`, `'` o `` ` `` envuelve la
+selección en el par en lugar de reemplazarla: seleccionar `col_a + col_b` y
+escribir `(` da `(col_a + col_b)`. El texto original sigue seleccionado, así
+que un segundo par queda dentro del primero: seleccionar `x` y escribir `'` y
+luego `(` da `'(x)'`. La selección puede abarcar varias líneas.
+
+Con varios cursores, cada selección se envuelve por separado, y un solo Deshacer
+quita todos los pares. Si alguno de los cursores no tiene nada seleccionado, todos
+los cursores escriben el carácter como siempre. Cualquier otro carácter reemplaza
+la selección.
+
 ## Autocompletado
 
 En un editor SQL cada sugerencia dice qué es: una palabra a la derecha de la
