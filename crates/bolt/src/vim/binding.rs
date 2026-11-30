@@ -3000,8 +3000,10 @@ impl VimBinding {
         };
         let original = covered.map(|range| {
             let content = self.input.read(cx).text().slice(range.clone()).to_string();
-            self.input
-                .update(cx, |state, cx| state.set_selected_range(range, cx));
+            self.input.update(cx, |state, cx| {
+                state.set_selected_range(range, cx);
+                state.overwrite_selection_on_next_input();
+            });
             content
         });
         self.replaced.push((cursor, original));

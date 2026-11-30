@@ -86,6 +86,18 @@ runs as-is.
   <img src="images/editor/multi-statement-light.webp" alt="A query tab that ran three statements as a script, with one result tab per statement">
 </picture>
 
+## Wrapping a selection
+
+With text selected, typing `(`, `[`, `{`, `"`, `'` or `` ` `` wraps the
+selection in the pair instead of replacing it: selecting `col_a + col_b` and
+typing `(` gives `(col_a + col_b)`. The original text stays selected, so a
+second pair goes inside the first: selecting `x` and typing `'` and then `(`
+gives `'(x)'`. The selection can span several lines.
+
+With several cursors, each selection is wrapped on its own, and one Undo removes
+every pair. When one of the cursors has nothing selected, every cursor types the
+character as usual. Any other character replaces the selection.
+
 ## Completion
 
 In a SQL editor every suggestion names what it is: a word on the right of the
