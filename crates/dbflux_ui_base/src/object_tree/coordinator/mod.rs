@@ -16,13 +16,20 @@
 //! from a retired or invalidated attempt can never clear a newer attempt's
 //! pending state or write a stale snapshot: core apply fences reject it and
 //! the coordinator releases the pending state and notifies subscribers.
+//!
+//! Cancelling releases the pending state immediately
+//! ([`ObjectTreeOutcome::Cancelled`]), but the driver call already in flight
+//! cannot be interrupted. Its worker stays observed, so the attempt reports
+//! [`ObjectTreeOutcome::WorkerReturned`] once the work has actually stopped,
+//! letting a consumer settle its own task only then. That signal is never
+//! recorded as the request's outcome and never applies a result.
 
 use std::collections::HashMap;
 
 use dbflux_core::connection_manager::PrepareFetchError;
 use dbflux_core::{
-    CacheKey, ConnectionResolutionError, DbError, StaleFetchReason, StaleInstallReason,
-    TableDetailsPrepareError,
+    CacheKey, CancelToken, ConnectionResolutionError, DbError, StaleFetchReason,
+    StaleInstallReason, TableDetailsPrepareError,
 };
 use gpui::Task;
 use uuid::Uuid;
@@ -105,6 +112,16 @@ pub enum ObjectTreeOutcome {
     /// The request was cancelled (explicitly or via profile cleanup) before
     /// completing.
     Cancelled,
+    /// A cancelled or superseded attempt's worker has returned; its result was
+    /// discarded. Emitted as an event only: it is never applied and never
+    /// recorded as the request's outcome (that stays whatever settled the
+    /// attempt, [`ObjectTreeOutcome::Cancelled`] for a cancel). The driver
+    /// call behind an abandoned attempt cannot be interrupted, so this signal
+    /// tells a consumer that asked for the cancel that the work has actually
+    /// stopped. Every [`ObjectTreeOutcome::Cancelled`] is followed by exactly
+    /// one `WorkerReturned` for that key, immediately when no worker was
+    /// running.
+    WorkerReturned,
     /// The result was stale (session replaced, invalidated, or target slot
     /// churned) and was NOT applied; pending state was released so the node
     /// never sticks in Loading.
@@ -172,7 +189,10 @@ pub struct ObjectTreeEvent {
 struct PendingFetch {
     attempt: u64,
     session_generation: Option<u64>,
-    task: Option<Task<()>>,
+    /// Cancelled when the attempt is abandoned (cancel, profile cleanup, or a
+    /// superseding retry). The worker checks it before the driver call, so an
+    /// attempt cancelled before it started performs no driver work.
+    cancel: CancelToken,
     deferred_install: Option<ObjectTreeInstallKey>,
 }
 
@@ -193,6 +213,9 @@ pub struct ObjectTreeCoordinator {
     /// Each outcome keeps the profile session generation it settled under,
     /// so a failure from a previous session never blocks a new one.
     outcomes: HashMap<ObjectTreeRequestKey, (Option<u64>, ObjectTreeOutcome)>,
+    /// Cancelled attempts per request whose [`ObjectTreeOutcome::WorkerReturned`]
+    /// has not been emitted yet, that is, abandoned work still in flight.
+    returning_workers: HashMap<ObjectTreeRequestKey, usize>,
 }
 
 impl ObjectTreeCoordinator {
@@ -217,30 +240,26 @@ impl ObjectTreeCoordinator {
 
     /// Registers a new attempt for a request. Any previous entry must have
     /// been removed first; the registry never holds two attempts for one
-    /// request.
+    /// request. Returns the attempt identity and its cancel token, which the
+    /// caller moves into the worker it spawns for this attempt.
     fn begin_fetch(
         &mut self,
         key: ObjectTreeRequestKey,
         deferred: Option<ObjectTreeInstallKey>,
         session_generation: Option<u64>,
-    ) -> u64 {
+    ) -> (u64, CancelToken) {
         let attempt = self.next_attempt();
+        let cancel = CancelToken::new();
         self.fetches.insert(
             key,
             PendingFetch {
                 attempt,
                 session_generation,
-                task: None,
+                cancel: cancel.clone(),
                 deferred_install: deferred,
             },
         );
-        attempt
-    }
-
-    fn set_fetch_task(&mut self, key: &ObjectTreeRequestKey, task: Task<()>) {
-        if let Some(fetch) = self.fetches.get_mut(key) {
-            fetch.task = Some(task);
-        }
+        (attempt, cancel)
     }
 
     fn set_install_task(&mut self, install_key: &ObjectTreeInstallKey, task: Task<()>) {
@@ -249,7 +268,9 @@ impl ObjectTreeCoordinator {
         }
     }
 
-    /// Removes a fetch entry, dropping (and thereby cancelling) its task.
+    /// Removes a fetch entry. The caller decides what happens to the attempt:
+    /// a settle drops it, an abandonment must cancel its token so a worker
+    /// that has not reached the driver call does not run it.
     fn remove_fetch(&mut self, key: &ObjectTreeRequestKey) -> Option<PendingFetch> {
         self.fetches.remove(key)
     }
@@ -376,24 +397,37 @@ impl AppStateEntity {
         self.object_tree_request(key, cx)
     }
 
-    /// Cancels one request: drops its task, releases pending state, and
-    /// notifies subscribers with [`ObjectTreeOutcome::Cancelled`]. A late
-    /// completion from a cancelled attempt cannot settle (attempt identity
-    /// plus task cancellation).
+    /// Cancels one request: signals its worker, releases pending state, and
+    /// notifies subscribers with [`ObjectTreeOutcome::Cancelled`]. The driver
+    /// call behind an attempt that already started cannot be interrupted, so
+    /// its observation stays alive and reports
+    /// [`ObjectTreeOutcome::WorkerReturned`] once the worker has returned,
+    /// without applying the result and without touching a newer attempt's
+    /// state.
     pub fn object_tree_cancel(&mut self, key: &ObjectTreeRequestKey, cx: &mut gpui::Context<Self>) {
         let Some(entry) = self.object_tree.remove_fetch(key) else {
             return;
         };
-        drop(entry.task);
-        if let Some(install_key) = entry.deferred_install {
-            self.object_tree.remove_waiter(&install_key, key);
-            if !self.object_tree.install_has_waiters(&install_key)
-                && let Some(install) = self.object_tree.take_install(&install_key)
+        entry.cancel.cancel();
+        *self
+            .object_tree
+            .returning_workers
+            .entry(key.clone())
+            .or_default() += 1;
+        if let Some(install_key) = &entry.deferred_install {
+            self.object_tree.remove_waiter(install_key, key);
+            if !self.object_tree.install_has_waiters(install_key)
+                && let Some(install) = self.object_tree.take_install(install_key)
             {
                 drop(install.task);
             }
         }
         self.object_tree_settle(key.clone(), ObjectTreeOutcome::Cancelled, cx);
+        if entry.deferred_install.is_some() {
+            // A fetch waiting for its per-database slot never had a worker of
+            // its own, so nothing is left to acknowledge.
+            self.object_tree_worker_returned(key.clone(), cx);
+        }
     }
 
     /// Releases every pending request and install of one profile (call when
@@ -430,6 +464,16 @@ impl AppStateEntity {
         self.object_tree.is_fetch_pending(key)
     }
 
+    /// Whether a cancelled attempt of the request still has a worker in
+    /// flight, that is, its [`ObjectTreeOutcome::WorkerReturned`] is still to
+    /// come.
+    pub fn object_tree_has_returning_worker(&self, key: &ObjectTreeRequestKey) -> bool {
+        self.object_tree
+            .returning_workers
+            .get(key)
+            .is_some_and(|count| *count > 0)
+    }
+
     /// The generation captured when a pending attempt began. The outer `None`
     /// means no attempt; `Some(None)` means an attempt without a connected session.
     /// Reading this does not cancel or mutate shared work.
@@ -452,6 +496,97 @@ impl AppStateEntity {
 }
 
 // --- Dispatch and settlement (foreground, inside the owning entity) ---
+
+/// The blocking half of a coordinator fetch: exactly one driver call, run on
+/// the background executor. Implemented for every prepared core seam the
+/// coordinator dispatches, so the worker-observation path exists once.
+trait ObjectTreeFetch {
+    type Fetched;
+
+    /// Runs the captured driver call. Blocking; never called on the
+    /// foreground.
+    #[expect(
+        clippy::result_large_err,
+        reason = "forwards the core fetch seams, which return the crate-wide DbError"
+    )]
+    fn run_fetch(self) -> Result<Self::Fetched, DbError>;
+}
+
+/// The foreground settle of one fetch attempt: applies the worker's result
+/// when the attempt is still current.
+type ObjectTreeSettle<Fetched> = for<'a, 'b> fn(
+    &'a mut AppStateEntity,
+    ObjectTreeRequestKey,
+    u64,
+    Result<Fetched, DbError>,
+    &'b mut gpui::Context<AppStateEntity>,
+);
+
+impl ObjectTreeFetch for dbflux_core::FetchDatabaseListParams {
+    type Fetched = dbflux_core::FetchedDatabaseList;
+
+    fn run_fetch(self) -> Result<Self::Fetched, DbError> {
+        dbflux_core::FetchDatabaseListParams::execute(self)
+    }
+}
+
+impl ObjectTreeFetch for dbflux_core::FetchExplicitDatabaseSchemaParams {
+    type Fetched = dbflux_core::FetchedExplicitDatabaseSchema;
+
+    fn run_fetch(self) -> Result<Self::Fetched, DbError> {
+        dbflux_core::FetchExplicitDatabaseSchemaParams::execute(self)
+    }
+}
+
+impl ObjectTreeFetch for dbflux_core::FencedTableDetailsParams {
+    type Fetched = dbflux_core::FetchedTableDetails;
+
+    fn run_fetch(self) -> Result<Self::Fetched, DbError> {
+        dbflux_core::FencedTableDetailsParams::execute(self)
+    }
+}
+
+impl AppStateEntity {
+    /// Runs one fetch attempt's driver call on the background executor and
+    /// settles its result on the foreground.
+    ///
+    /// The observation is detached rather than owned by the pending entry, so
+    /// abandoning an attempt never strands its worker: a driver call that
+    /// already started cannot be interrupted, and when it returns for an
+    /// attempt that is no longer current the coordinator emits
+    /// [`ObjectTreeOutcome::WorkerReturned`] instead of applying anything. A
+    /// worker that reaches the driver call after its attempt was cancelled
+    /// skips it and emits the same signal.
+    fn object_tree_spawn_fetch<P>(
+        cx: &mut gpui::Context<Self>,
+        key: ObjectTreeRequestKey,
+        attempt: u64,
+        cancel: CancelToken,
+        params: P,
+        settle: ObjectTreeSettle<P::Fetched>,
+    ) where
+        P: ObjectTreeFetch + Send + 'static,
+        P::Fetched: Send + 'static,
+    {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    Some(params.run_fetch())
+                })
+                .await;
+            this.update(cx, |state, cx| match result {
+                Some(result) => settle(state, key, attempt, result, cx),
+                None => state.object_tree_worker_returned(key, cx),
+            })
+            .log_if_dropped();
+        })
+        .detach();
+    }
+}
 
 impl AppStateEntity {
     /// Whether the core caches already answer the request. Kept in sync with
@@ -568,21 +703,17 @@ impl AppStateEntity {
                         ObjectTreeRequestStatus::Failed("Profile not connected".to_string())
                     }
                     Ok(params) => {
-                        let task_key = key.clone();
                         let generation = self.profile_session_generation(*profile_id);
-                        let attempt = self.object_tree.begin_fetch(key.clone(), None, generation);
-                        let task = cx.spawn(async move |this, cx| {
-                            let result = cx
-                                .background_executor()
-                                .spawn(async move { params.execute() })
-                                .await;
-                            this.update(cx, |state, cx| {
-                                state
-                                    .object_tree_settle_table_details(task_key, attempt, result, cx)
-                            })
-                            .log_if_dropped();
-                        });
-                        self.object_tree.set_fetch_task(&key, task);
+                        let (attempt, cancel) =
+                            self.object_tree.begin_fetch(key.clone(), None, generation);
+                        Self::object_tree_spawn_fetch(
+                            cx,
+                            key,
+                            attempt,
+                            cancel,
+                            params,
+                            Self::object_tree_settle_table_details,
+                        );
                         ObjectTreeRequestStatus::Dispatched
                     }
                 }
@@ -608,20 +739,16 @@ impl AppStateEntity {
                 ObjectTreeRequestStatus::Failed(message)
             }
             Ok(params) => {
-                let task_key = key.clone();
                 let generation = self.profile_session_generation(profile_id);
-                let attempt = self.object_tree.begin_fetch(key.clone(), None, generation);
-                let task = cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { params.execute() })
-                        .await;
-                    this.update(cx, |state, cx| {
-                        state.object_tree_settle_database_list(task_key, attempt, result, cx)
-                    })
-                    .log_if_dropped();
-                });
-                self.object_tree.set_fetch_task(&key, task);
+                let (attempt, cancel) = self.object_tree.begin_fetch(key.clone(), None, generation);
+                Self::object_tree_spawn_fetch(
+                    cx,
+                    key,
+                    attempt,
+                    cancel,
+                    params,
+                    Self::object_tree_settle_database_list,
+                );
                 ObjectTreeRequestStatus::Dispatched
             }
         }
@@ -646,20 +773,16 @@ impl AppStateEntity {
                 ObjectTreeRequestStatus::Failed(message)
             }
             Ok(params) => {
-                let task_key = key.clone();
                 let generation = self.profile_session_generation(profile_id);
-                let attempt = self.object_tree.begin_fetch(key.clone(), None, generation);
-                let task = cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { params.execute() })
-                        .await;
-                    this.update(cx, |state, cx| {
-                        state.object_tree_settle_database_schema(task_key, attempt, result, cx)
-                    })
-                    .log_if_dropped();
-                });
-                self.object_tree.set_fetch_task(&key, task);
+                let (attempt, cancel) = self.object_tree.begin_fetch(key.clone(), None, generation);
+                Self::object_tree_spawn_fetch(
+                    cx,
+                    key,
+                    attempt,
+                    cancel,
+                    params,
+                    Self::object_tree_settle_database_schema,
+                );
                 ObjectTreeRequestStatus::Dispatched
             }
         }
@@ -716,8 +839,11 @@ impl AppStateEntity {
             }
         }
 
-        self.object_tree
-            .begin_fetch(key.clone(), Some(install_key.clone()), generation);
+        // A deferred fetch has no worker of its own: the slot install
+        // re-dispatches it, and that fresh attempt owns the next token.
+        let (_attempt, _cancel) =
+            self.object_tree
+                .begin_fetch(key.clone(), Some(install_key.clone()), generation);
         self.object_tree.add_waiter(&install_key, key);
         ObjectTreeRequestStatus::WaitingForSlotInstall
     }
@@ -736,6 +862,27 @@ impl AppStateEntity {
         self.object_tree
             .set_outcome(key.clone(), generation, outcome.clone());
         cx.emit(ObjectTreeEvent { key, outcome });
+    }
+
+    /// Reports that an abandoned attempt's worker has returned. The request
+    /// already settled ([`ObjectTreeOutcome::Cancelled`] or a rejection), so
+    /// nothing is applied and no outcome is recorded: this event only tells a
+    /// consumer that asked for the cancel that the work behind it stopped.
+    fn object_tree_worker_returned(
+        &mut self,
+        key: ObjectTreeRequestKey,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(count) = self.object_tree.returning_workers.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.object_tree.returning_workers.remove(&key);
+            }
+        }
+        cx.emit(ObjectTreeEvent {
+            key,
+            outcome: ObjectTreeOutcome::WorkerReturned,
+        });
     }
 
     fn object_tree_stale_session(&self, key: &ObjectTreeRequestKey) -> Option<ObjectTreeRejection> {
@@ -760,6 +907,7 @@ impl AppStateEntity {
         // A retired/cancelled attempt must not touch a newer attempt's
         // pending state; core apply would fence its write anyway.
         if self.object_tree.fetch_attempt(&key) != Some(attempt) {
+            self.object_tree_worker_returned(key, cx);
             return;
         }
         if let Some(rejection) = self.object_tree_stale_session(&key) {
@@ -794,6 +942,7 @@ impl AppStateEntity {
         cx: &mut gpui::Context<Self>,
     ) {
         if self.object_tree.fetch_attempt(&key) != Some(attempt) {
+            self.object_tree_worker_returned(key, cx);
             return;
         }
         if let Some(rejection) = self.object_tree_stale_session(&key) {
@@ -828,6 +977,7 @@ impl AppStateEntity {
         cx: &mut gpui::Context<Self>,
     ) {
         if self.object_tree.fetch_attempt(&key) != Some(attempt) {
+            self.object_tree_worker_returned(key, cx);
             return;
         }
         if let Some(rejection) = self.object_tree_stale_session(&key) {

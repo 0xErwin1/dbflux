@@ -27,7 +27,10 @@ pub(crate) const CODE_EDITOR_CHROME: SurfaceRegistry = SurfaceRegistry {
         ("toolbar-history-btn", KeyboardPath::Menu("history")),
         ("toolbar-explain-btn", KeyboardPath::Menu("explain")),
         ("toolbar-chart-btn", KeyboardPath::Menu("chart")),
-        ("toolbar-format-btn", KeyboardPath::Menu("format")),
+        (
+            "toolbar-format-btn",
+            KeyboardPath::Command(Command::FormatQuery),
+        ),
         ("sql-refresh-action", KeyboardPath::Menu("refresh")),
         ("sql-auto-refresh.*", KeyboardPath::Menu("auto-refresh")),
         (
@@ -67,6 +70,66 @@ pub(crate) const CODE_EDITOR_CHROME: SurfaceRegistry = SurfaceRegistry {
     ],
 };
 
+/// The Plan tab of the code editor: its view switch, its Estimate | Analyze
+/// switch and the Analyze gate, the diagram's zoom
+/// controls, the nodes and rows, and the buttons of its states. The view
+/// switch, the zoom controls, Copy and the error buttons are entries of the
+/// pane actions menu (`m` in the context bar, Shift+F10 in the editor) while
+/// the tab is shown; the nodes and rows are selected with the arrow keys.
+pub(crate) const QUERY_PLAN: SurfaceRegistry = SurfaceRegistry {
+    name: "query plan",
+    contexts: &[ContextId::Results, ContextId::Editor],
+    entries: &[
+        ("segmented-plan-view-*", KeyboardPath::Menu("plan-view-*")),
+        (
+            "segmented-plan-run-mode-*",
+            KeyboardPath::Menu("plan-run-mode-*"),
+        ),
+        (
+            "plan-analyze-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        ("plan-analyze-run", KeyboardPath::Menu("plan-analyze-run")),
+        ("plan-zoom-out", KeyboardPath::Menu("plan-zoom-out")),
+        ("plan-zoom-in", KeyboardPath::Menu("plan-zoom-in")),
+        ("plan-zoom-reset", KeyboardPath::Menu("plan-zoom-reset")),
+        ("plan-fit", KeyboardPath::Menu("plan-fit")),
+        ("plan-node-*", KeyboardPath::Command(Command::SelectNext)),
+        (
+            "plan-tree-row-*",
+            KeyboardPath::Command(Command::SelectNext),
+        ),
+        (
+            "plan-tree-toggle-*",
+            KeyboardPath::Command(Command::ColumnRight),
+        ),
+        ("plan-raw-copy", KeyboardPath::Menu("plan-copy-raw")),
+        ("plan-cancel", KeyboardPath::Command(Command::Cancel)),
+        ("plan-retry", KeyboardPath::Menu("plan-retry")),
+        ("plan-copy-error", KeyboardPath::Menu("plan-copy-error")),
+        (
+            "plan-view-in-audit",
+            KeyboardPath::Menu("plan-view-in-audit"),
+        ),
+        (
+            "plan-inspector-close",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+    ],
+};
+
+/// The Insert snippet picker over the code editor. It answers the history
+/// modal's keys: Up and Down move through the rows and Enter inserts the
+/// highlighted one, as a click on a row does.
+pub(crate) const SNIPPET_PICKER: SurfaceRegistry = SurfaceRegistry {
+    name: "snippet picker",
+    contexts: &[ContextId::HistoryModal],
+    entries: &[(
+        "snippet-picker-row-*",
+        KeyboardPath::Command(Command::Execute),
+    )],
+};
+
 /// The data grid: the table, its toolbar and footer, its menus and its side
 /// islands. The table menu (`m`) ends with a Toolbar submenu that lists the
 /// toolbar buttons shown (`DataGridPanel::toolbar_actions`).
@@ -94,6 +157,36 @@ pub(crate) const DATA_GRID: SurfaceRegistry = SurfaceRegistry {
         ),
         // Every row of the table menu and its submenus.
         ("context-menu.*", KeyboardPath::Command(Command::MenuSelect)),
+        // The "Set value" trigger and the rows of its flyout.
+        (
+            "set-value-trigger",
+            KeyboardPath::Command(Command::MenuSelect),
+        ),
+        (
+            "set-value-entry-*",
+            KeyboardPath::Command(Command::MenuSelect),
+        ),
+        // The ƒx editor and its suggestions: Ctrl+Shift+I flips the mode,
+        // Up and Down step through the suggestions.
+        (
+            "cell-expression-*",
+            KeyboardPath::Command(Command::ResultsToggleExpression),
+        ),
+        // The confirmation a save with expressions waits on: Escape declines
+        // and Enter confirms.
+        (
+            "expression-cancel-btn",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "expression-confirm-btn",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        // The drift modal a save opens when the table's key changed: Escape
+        // cancels and Enter reloads the table.
+        ("modal-close", KeyboardPath::Command(Command::Cancel)),
+        ("drift-close", KeyboardPath::Command(Command::Cancel)),
+        ("drift-reload", KeyboardPath::Command(Command::Execute)),
         ("export-menu.*", KeyboardPath::Command(Command::MenuSelect)),
         (
             "export-trigger",
@@ -667,10 +760,6 @@ pub(crate) const SECRET_DOCUMENT: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::ResultsCopyCell),
         ),
         (
-            "secret-document-details-copy-arn",
-            KeyboardPath::Command(Command::ResultsCopyCell),
-        ),
-        (
             "secret-document-refresh",
             KeyboardPath::Command(Command::RefreshSchema),
         ),
@@ -760,6 +849,11 @@ pub(crate) const SECRET_STORE: SurfaceRegistry = SurfaceRegistry {
         (
             "secret-details-copy-name",
             KeyboardPath::Menu("secret-copy-name"),
+        ),
+        // The ARN row's copy button, in the pane and in the tab.
+        (
+            "secret-document-details-copy-arn",
+            KeyboardPath::Command(Command::ResultsCopyCell),
         ),
         (
             "secret-details-close",
@@ -1432,7 +1526,10 @@ pub(crate) const MIGRATE_WIZARD: SurfaceRegistry = SurfaceRegistry {
 /// segments take no focus, so the `ImportWizard` context reaches them: J and
 /// K move a cursor over the configure step's choices, L and H pick the next
 /// or previous CSV delimiter and encoding, and Enter picks the next one or
-/// opens the dropdown under the cursor.
+/// opens the dropdown under the cursor. A SQL script's configure step has two
+/// choices on the same cursor: L, H and Enter pick the other "On error"
+/// segment, and Enter toggles the transaction checkbox, which is also a stop
+/// of the dialog.
 pub(crate) const IMPORT_WIZARD: SurfaceRegistry = SurfaceRegistry {
     name: "import wizard",
     contexts: &[ContextId::Modal, ContextId::ImportWizard],
@@ -1444,6 +1541,8 @@ pub(crate) const IMPORT_WIZARD: SurfaceRegistry = SurfaceRegistry {
         ("import-wizard-cancel", KeyboardPath::TabStop),
         ("import-wizard-cancel-confirm", KeyboardPath::TabStop),
         ("import-wizard-confirm-destructive", KeyboardPath::TabStop),
+        ("import-wizard-run-script", KeyboardPath::TabStop),
+        ("import-wizard-script-transaction", KeyboardPath::TabStop),
         ("import-wizard-cancel-run", KeyboardPath::TabStop),
         ("import-wizard-close", KeyboardPath::TabStop),
         ("import-apply-mapping-*", KeyboardPath::TabStop),
@@ -1471,6 +1570,10 @@ pub(crate) const IMPORT_WIZARD: SurfaceRegistry = SurfaceRegistry {
         ),
         (
             "segmented-import-file-encoding-*",
+            KeyboardPath::Command(Command::ColumnRight),
+        ),
+        (
+            "segmented-import-script-on-error-*",
             KeyboardPath::Command(Command::ColumnRight),
         ),
     ],

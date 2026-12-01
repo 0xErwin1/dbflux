@@ -126,6 +126,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         supports_window_functions: true,
         supports_ctes: true,
         supports_explain: true,
+        supports_explain_analyze: false,
         max_query_parameters: 32766,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -193,6 +194,20 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
 pub struct SqliteDialect;
 
 impl SqlDialect for SqliteDialect {
+    fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
+        use dbflux_core::TypeFamily;
+
+        match dbflux_core::type_family(type_name) {
+            Some(TypeFamily::Timestamp) => vec!["CURRENT_TIMESTAMP", "datetime('now')"],
+            Some(TypeFamily::Date) => vec!["CURRENT_DATE", "date('now')"],
+            Some(TypeFamily::Time) => vec!["CURRENT_TIME"],
+            Some(TypeFamily::Boolean) => vec!["TRUE", "FALSE"],
+            Some(TypeFamily::Numeric) => vec!["0"],
+            Some(TypeFamily::Text) => vec!["''"],
+            Some(TypeFamily::Uuid) | None => Vec::new(),
+        }
+    }
+
     fn quote_identifier(&self, name: &str) -> String {
         sqlite_quote_ident(name)
     }
@@ -238,7 +253,7 @@ impl SqlDialect for SqliteDialect {
             .join(", ");
         let values = assignments
             .iter()
-            .map(|a| self.value_to_literal_typed(&a.value, a.type_name.as_deref()))
+            .map(|a| self.assignment_to_sql(a))
             .collect::<Vec<_>>()
             .join(", ");
         let conflict_columns = conflict_columns
@@ -260,7 +275,7 @@ impl SqlDialect for SqliteDialect {
                 format!(
                     "{} = {}",
                     self.quote_identifier(&a.name),
-                    self.value_to_literal_typed(&a.value, a.type_name.as_deref())
+                    self.assignment_to_sql(a)
                 )
             })
             .collect::<Vec<_>>()
@@ -942,9 +957,14 @@ impl Connection for SqliteConnection {
             }
 
             match req.limit {
-                Some(limit) if bounded_statements.len() > 1 => {
-                    execute_bounded_batch(&conn, &bounded_statements, limit, start, &self.cancelled)
-                }
+                Some(limit) if bounded_statements.len() > 1 => execute_bounded_batch(
+                    &conn,
+                    &req.sql,
+                    &bounded_statements,
+                    limit,
+                    start,
+                    &self.cancelled,
+                ),
                 _ => execute_sql(&conn, &req.sql, req.limit, start, &self.cancelled),
             }
         };
@@ -1359,6 +1379,19 @@ impl Connection for SqliteConnection {
 
         let sql = format!("EXPLAIN QUERY PLAN {}", query);
         self.execute(&QueryRequest::new(sql))
+    }
+
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        if request.mode == dbflux_core::QueryPlanMode::Analyze {
+            return Err(dbflux_core::analyze_unsupported());
+        }
+
+        let sql = crate::plan::explain_statement(&request.query)?;
+        let result = self.execute(&QueryRequest::new(sql))?;
+        dbflux_core::parse_sqlite_query_plan(&result)
     }
 
     fn describe_table(&self, request: &DescribeRequest) -> Result<QueryResult, DbError> {
@@ -1859,10 +1892,13 @@ fn execute_sql(
     }
 
     let mut result_sets: Vec<QueryResult> = Vec::with_capacity(statements.len());
+    let mut locator = dbflux_core::StatementLocator::new(sql);
     for statement in &statements {
-        result_sets.push(execute_one_statement(
-            conn, statement, None, start, cancelled,
-        )?);
+        let statement_start = locator.locate(statement);
+        result_sets.push(
+            execute_one_statement(conn, statement, None, start, cancelled)
+                .map_err(|error| dbflux_core::StatementLocator::place(error, statement_start))?,
+        );
     }
 
     let mut primary = result_sets.remove(0);
@@ -1951,6 +1987,7 @@ fn execute_query_only_statements(
 
     let mut remaining_rows = limit;
     let mut primary: Option<QueryResult> = None;
+    let mut locator = dbflux_core::StatementLocator::new(sql);
 
     for statement in &statements {
         if !read_query_only(conn)? {
@@ -1959,7 +1996,9 @@ fn execute_query_only_statements(
             ));
         }
 
-        let result = execute_one_statement(conn, statement, remaining_rows, start, cancelled)?;
+        let statement_start = locator.locate(statement);
+        let result = execute_one_statement(conn, statement, remaining_rows, start, cancelled)
+            .map_err(|error| dbflux_core::StatementLocator::place(error, statement_start))?;
 
         if let Some(rows) = remaining_rows.as_mut() {
             let retained_rows = u32::try_from(result.rows.len()).unwrap_or(u32::MAX);
@@ -2027,6 +2066,7 @@ fn settle_failed_transaction(
 /// stops at the first failure and the first result set is the primary one.
 fn execute_bounded_batch(
     conn: &RusqliteConnection,
+    request: &str,
     statements: &[&str],
     limit: u32,
     start: Instant,
@@ -2034,10 +2074,12 @@ fn execute_bounded_batch(
 ) -> Result<QueryResult, DbError> {
     let mut remaining_rows = limit;
     let mut primary: Option<QueryResult> = None;
+    let mut locator = dbflux_core::StatementLocator::new(request);
 
     for statement in statements {
-        let result =
-            execute_one_statement(conn, statement, Some(remaining_rows), start, cancelled)?;
+        let statement_start = locator.locate(statement);
+        let result = execute_one_statement(conn, statement, Some(remaining_rows), start, cancelled)
+            .map_err(|error| dbflux_core::StatementLocator::place(error, statement_start))?;
 
         let retained_rows = u32::try_from(result.rows.len()).unwrap_or(u32::MAX);
         remaining_rows = remaining_rows.saturating_sub(retained_rows);
@@ -2313,6 +2355,19 @@ impl SqliteErrorFormatter {
 
                 FormattedError::new(message)
                     .with_code(format!("{:?} ({})", err.code, err.extended_code))
+            }
+            rusqlite::Error::SqlInputError { error, offset, .. } => {
+                let mut formatted = FormattedError::new(e.to_string())
+                    .with_code(format!("{:?} ({})", error.code, error.extended_code));
+
+                // The offset is a byte offset into the statement that was
+                // prepared; the caller shifts it to the start of that
+                // statement in the request.
+                if let Ok(offset) = usize::try_from(*offset) {
+                    formatted = formatted.with_position(offset);
+                }
+
+                formatted
             }
             _ => FormattedError::new(e.to_string()),
         }
@@ -2956,6 +3011,24 @@ fn resolve_relation_name(conn: &RusqliteConnection, table: &str) -> Result<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sqlite_type_value_expressions() {
+        use dbflux_core::SqlDialect as _;
+
+        let dialect = &super::SQLITE_DIALECT;
+        assert_eq!(
+            dialect.type_value_expressions("DATETIME"),
+            vec!["CURRENT_TIMESTAMP", "datetime('now')"]
+        );
+        assert_eq!(
+            dialect.type_value_expressions("date"),
+            vec!["CURRENT_DATE", "date('now')"]
+        );
+        assert_eq!(dialect.type_value_expressions("INTEGER"), vec!["0"]);
+        assert_eq!(dialect.type_value_expressions("uuid"), Vec::<&str>::new());
+        assert_eq!(dialect.type_value_expressions("blob"), Vec::<&str>::new());
+    }
+
     use super::{
         RusqliteConnection, SqliteConnectionState, SqliteDialect, SqliteDriver, kind_from_decltype,
         plan_sqlite_semantic_request, sqlite_generate_create_table,
@@ -3502,6 +3575,7 @@ mod tests {
                 type_name: Some("INTEGER".to_string()),
                 nullable: false,
                 is_primary_key: true,
+                kind: dbflux_core::ColumnKind::Unknown,
             }],
             if_not_exists: false,
         };
@@ -4058,5 +4132,42 @@ mod read_only_tests {
 
         assert!(state.lock().expect("state mutex").is_autocommit());
         assert!(!query_only_enabled(&state));
+    }
+
+    #[test]
+    fn a_syntax_error_maps_to_a_position_inside_the_prepared_statement() {
+        let connection = rusqlite::Connection::open_in_memory().expect("in-memory database");
+        let sql = "SELECT 1 FROM items WHERE = 1";
+        let error = connection
+            .prepare(sql)
+            .expect_err("the statement is invalid");
+
+        let formatted = super::SqliteErrorFormatter::format_sqlite_error(&error);
+
+        assert_eq!(formatted.position, Some(sql.find('=').expect("token")));
+    }
+
+    #[test]
+    fn an_error_without_an_input_token_has_no_position() {
+        let formatted =
+            super::SqliteErrorFormatter::format_sqlite_error(&rusqlite::Error::QueryReturnedNoRows);
+
+        assert_eq!(formatted.position, None);
+    }
+
+    #[test]
+    fn a_read_only_script_error_position_is_relative_to_the_whole_script() {
+        let (_state, connection) = connection_with_one_row();
+        let sql = "SELECT 'é';\n  SELECT id FROM items WHERE = 1";
+
+        let error = connection
+            .execute(&read_only(sql))
+            .expect_err("the second statement is invalid");
+
+        let position = error
+            .formatted()
+            .and_then(|formatted| formatted.position)
+            .expect("the syntax error carries a position");
+        assert_eq!(&sql[position..=position], "=");
     }
 }

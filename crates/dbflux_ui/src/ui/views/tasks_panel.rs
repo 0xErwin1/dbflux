@@ -1,15 +1,22 @@
+mod rows;
+
+use self::rows::{
+    ReasonFill, StageEntry, cancelled_with_stages_text, reason_row, stage_rows, stage_tree,
+    status_glyph,
+};
 use crate::app::{AppStateChanged, AppStateEntity};
 use crate::ui::icons::AppIcon;
+use crate::ui::labels::{TaskHeadline, task_headline, task_profile_name};
 use dbflux_components::controls::Button;
 use dbflux_components::primitives::{Badge, BadgeTone, Icon, Text};
 use dbflux_components::tokens::{ChromeColors, ShellMetrics};
-use dbflux_core::{TaskId, TaskKind, TaskSnapshot, TaskStatus};
+use dbflux_core::{TaskId, TaskKind, TaskManager, TaskSnapshot, TaskStatus};
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
 use std::collections::HashSet;
 use std::time::Duration;
-use uuid::Uuid;
 
 /// The expanded panel's header was clicked: collapse the panel.
 pub struct CollapseTasksPanel;
@@ -70,16 +77,10 @@ impl TasksPanel {
         }
     }
 
-    /// The tasks in the order the panel lists them: running ones first, then
-    /// the finished ones [`visible_finished_tasks`] keeps.
+    /// The rows of the panel in order: running ones first, then the finished
+    /// ones [`visible_finished_tasks`] keeps. Stages of a parent are not rows.
     fn visible_tasks(&self, cx: &App) -> Vec<TaskSnapshot> {
-        let tasks = self.app_state.read(cx).tasks();
-
-        tasks
-            .running_tasks()
-            .into_iter()
-            .chain(visible_finished_tasks(tasks.recent_tasks(usize::MAX)))
-            .collect()
+        top_level_tasks(self.app_state.read(cx).tasks())
     }
 
     /// Row of the selected task in `tasks`, or of the row that took its
@@ -147,8 +148,8 @@ impl TasksPanel {
         Some(SelectedTaskActions {
             has_output: has_output(&task),
             output_shown: self.expanded_task_ids.contains(&task.id),
-            cancellable: task.is_cancellable,
-            finished: task.status != TaskStatus::Running,
+            cancellable: task.is_cancellable || !self.cancellable_stages(&task, cx).is_empty(),
+            finished: task.status.is_terminal(),
         })
     }
 
@@ -164,26 +165,42 @@ impl TasksPanel {
         }
     }
 
-    /// Cancels the selected task, like its cancel button. Returns `false`
-    /// when it cannot be cancelled.
+    /// The stages of `task` that offer their own cancel control: a detached
+    /// hook keeps running after its connect finished, and its row is the only
+    /// place to stop it.
+    fn cancellable_stages(&self, task: &TaskSnapshot, cx: &App) -> Vec<TaskId> {
+        stage_tree(self.app_state.read(cx).tasks(), task.id)
+            .into_iter()
+            .filter(|entry| entry.task.is_cancellable)
+            .map(|entry| entry.task.id)
+            .collect()
+    }
+
+    /// Cancels the selected task, like its cancel button. A task that is
+    /// itself finished cancels the stages it still shows, like their cancel
+    /// buttons. Returns `false` when nothing can be cancelled.
     pub fn cancel_selected(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.selected_task(cx) {
-            Some(task) if task.is_cancellable => {
-                self.cancel_task(task.id, task.kind, task.profile_id, cx);
-                true
-            }
-            _ => false,
+        let Some(task) = self.selected_task(cx) else {
+            return false;
+        };
+
+        if task.is_cancellable {
+            self.cancel_task(task.id, cx);
+            return true;
         }
+
+        let stages = self.cancellable_stages(&task, cx);
+        for stage_id in &stages {
+            self.cancel_task(*stage_id, cx);
+        }
+        !stages.is_empty()
     }
 
     /// Removes the selected task from the list once it has finished, like
     /// the dismiss button of a failed task. Returns `false` while it runs.
     pub fn dismiss_selected(&mut self, cx: &mut Context<Self>) -> bool {
         match self.selected_task(cx) {
-            Some(task) if task.status != TaskStatus::Running => {
-                self.dismiss_task(task.id, cx);
-                true
-            }
+            Some(task) if task.status.is_terminal() => self.dismiss_task(task.id, cx),
             _ => false,
         }
     }
@@ -192,7 +209,7 @@ impl TasksPanel {
     pub fn has_finished_tasks(&self, cx: &App) -> bool {
         self.visible_tasks(cx)
             .iter()
-            .any(|task| task.status != TaskStatus::Running)
+            .any(|task| task.status.is_terminal())
     }
 
     pub fn set_focused(&mut self, focused: bool, cx: &mut Context<Self>) {
@@ -219,6 +236,12 @@ impl TasksPanel {
                 .await;
 
             tick_count = tick_count.wrapping_add(1);
+
+            cx.update(|cx| {
+                if let Some(entity) = this.upgrade() {
+                    Self::report_cancel_dispatch_failures(&entity, cx);
+                }
+            });
 
             let should_notify = cx.update(|cx| {
                 this.upgrade()
@@ -255,52 +278,62 @@ impl TasksPanel {
         }
     }
 
-    fn cancel_task(
-        &mut self,
-        task_id: TaskId,
-        task_kind: TaskKind,
-        profile_id: Option<Uuid>,
-        cx: &mut Context<Self>,
-    ) {
-        match task_kind {
-            TaskKind::Query => {
-                self.app_state.read(cx).cancel_query_for_task(task_id);
-            }
+    /// A driver cancel runs on its own thread, so a failure of the call
+    /// itself reaches the user here, from where the failures are collected.
+    fn report_cancel_dispatch_failures(entity: &Entity<Self>, cx: &mut App) {
+        let failures = entity
+            .read(cx)
+            .app_state
+            .read(cx)
+            .take_cancel_dispatch_failures();
 
-            TaskKind::Connect => {
-                if let Some(profile_id) = profile_id {
-                    self.app_state.update(cx, |state, cx| {
-                        state.cancel_running_connect_tasks_for_profile(profile_id);
-                        cx.emit(AppStateChanged);
-                    });
-                    return;
-                }
-            }
-
-            _ => {}
+        for failure in failures {
+            let message = dbflux_i18n::t!(
+                "tasks_panel.query_cancel_rejected",
+                driver = failure.driver,
+                error = failure.error
+            );
+            report_error(UserFacingError::new(ErrorKind::Driver, message), cx);
         }
+    }
 
+    /// Every cancel goes through the task hierarchy: a connect attempt
+    /// cancels its stages and detached hooks with it, and frees its profile
+    /// once its worker stops.
+    fn cancel_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            state.tasks_mut().cancel(task_id);
+            state.request_cancel_task(task_id);
             cx.emit(AppStateChanged);
         });
     }
 
-    fn dismiss_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
+    /// Removes a finished task with its stages. A task with a stage still in
+    /// flight stays, so the stage keeps its row and its cancel control.
+    fn dismiss_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) -> bool {
         self.app_state.update(cx, |state, cx| {
+            if state.tasks().has_in_flight_descendants(task_id) {
+                return false;
+            }
+
+            for stage in stage_tree(state.tasks(), task_id) {
+                state.tasks_mut().remove(stage.task.id);
+            }
             state.tasks_mut().remove(task_id);
             cx.emit(AppStateChanged);
-        });
+            true
+        })
     }
 
-    /// Removes every task that is no longer running, failures included.
+    /// Removes every task that is no longer running, failures included,
+    /// except those with a stage still in flight.
     pub fn clear_finished(&mut self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
             let finished: Vec<TaskId> = state
                 .tasks()
                 .recent_tasks(usize::MAX)
                 .into_iter()
-                .filter(|task| task.status != TaskStatus::Running)
+                .filter(|task| task.status.is_terminal())
+                .filter(|task| !state.tasks().has_in_flight_descendants(task.id))
                 .map(|task| task.id)
                 .collect();
 
@@ -329,22 +362,7 @@ impl TasksPanel {
         (progress.clamp(0.0, 1.0) * 100.0).round() as u32
     }
 
-    fn status_icon(status: &TaskStatus, theme: &gpui_component::Theme) -> (AppIcon, Hsla) {
-        match status {
-            TaskStatus::Running => (AppIcon::Loader, ChromeColors::tint(theme)),
-            TaskStatus::Completed => (AppIcon::CircleCheck, theme.success),
-            TaskStatus::Failed(_) => (AppIcon::CircleX, theme.danger),
-            TaskStatus::Cancelled => (AppIcon::CircleX, theme.muted_foreground),
-        }
-    }
-
-    fn render_header(
-        &self,
-        running: usize,
-        failed: usize,
-        finished: usize,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_header(&self, counts: HeaderCounts, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
         let title_color = if self.focused {
             ChromeColors::tint(theme)
@@ -381,15 +399,24 @@ impl TasksPanel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .color(title_color),
             )
-            .when(running > 0, |header| {
+            .when(counts.running > 0, |header| {
                 header.child(Badge::new(
-                    dbflux_i18n::t!("tasks_panel.running", count = running),
+                    dbflux_i18n::t!("tasks_panel.running", count = counts.running),
                     BadgeTone::Accent,
                 ))
             })
-            .when(failed > 0, |header| {
+            .when(counts.cancelling > 0, |header| {
+                header.child(
+                    Badge::new(
+                        dbflux_i18n::t!("tasks_panel.cancelling_count", count = counts.cancelling),
+                        BadgeTone::Warning,
+                    )
+                    .id("tasks-cancelling-badge"),
+                )
+            })
+            .when(counts.failed > 0, |header| {
                 header.child(Badge::new(
-                    dbflux_i18n::t!("tasks_panel.failed", count = failed),
+                    dbflux_i18n::t!("tasks_panel.failed", count = counts.failed),
                     BadgeTone::Danger,
                 ))
             })
@@ -400,7 +427,7 @@ impl TasksPanel {
                     dbflux_i18n::t!("tasks_panel.clear_finished"),
                 )
                 .icon(AppIcon::CircleX)
-                .disabled(finished == 0)
+                .disabled(counts.finished == 0)
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.clear_finished(cx);
@@ -410,17 +437,20 @@ impl TasksPanel {
 
     fn render_task_row(
         &mut self,
-        task: &TaskSnapshot,
+        view: &TaskRowView,
         index: usize,
         is_selected: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = cx.theme();
+        let task = &view.task;
         let task_id = task.id;
-        let task_kind = task.kind;
-        let task_profile_id = task.profile_id;
         let is_cancellable = task.is_cancellable;
-        let is_running = task.status == TaskStatus::Running;
+        let is_running = !task.status.is_terminal();
+        let is_cancelling = task.status == TaskStatus::Cancelling;
+        let show_cancel = is_cancellable
+            || (task.status.is_in_flight()
+                && (is_cancelling || task.cancel_unavailable_reason.is_some()));
         let failure = match &task.status {
             TaskStatus::Failed(error) => Some(error.clone()),
             _ => None,
@@ -428,7 +458,6 @@ impl TasksPanel {
         let details_text = task.details.clone();
         let has_details = has_output(task);
         let is_expanded = self.expanded_task_ids.contains(&task_id);
-        let (status_icon, status_color) = Self::status_icon(&task.status, theme);
         let name_color = if is_running {
             ChromeColors::strong(theme)
         } else {
@@ -441,6 +470,16 @@ impl TasksPanel {
         let fill = theme.primary;
         let danger = theme.danger;
         let selected_fill = ChromeColors::tint(theme).opacity(ShellMetrics::TASK_SELECTED_ALPHA);
+        let reason_id = SharedString::from(format!("task-reason-{task_id}"));
+        let reason = Self::reason_sub_row(view, reason_id, theme);
+        let stages = (!view.stages.is_empty()).then(|| {
+            stage_rows(
+                &view.stages,
+                dbflux_components::fonts::editor_family(cx),
+                theme,
+                cx,
+            )
+        });
 
         div()
             .w_full()
@@ -484,20 +523,8 @@ impl TasksPanel {
                             )
                         },
                     ))
-                    .child(
-                        Icon::new(status_icon)
-                            .size(ShellMetrics::TASK_ICON)
-                            .color(status_color),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(name_color)
-                            .child(task.description.clone()),
-                    )
+                    .child(status_glyph(&task.status, theme))
+                    .child(Self::render_title(view, name_color, muted))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -506,6 +533,15 @@ impl TasksPanel {
                             .text_color(muted)
                             .child(Self::format_elapsed(task.elapsed_secs)),
                     )
+                    .when(is_cancelling, |row| {
+                        row.child(
+                            Badge::new(
+                                dbflux_i18n::t!("tasks_panel.cancelling_badge"),
+                                BadgeTone::Warning,
+                            )
+                            .id(SharedString::from(format!("task-cancelling-{task_id}"))),
+                        )
+                    })
                     .child(div().flex_1())
                     .when_some(progress, |row, progress| {
                         row.child(
@@ -530,7 +566,7 @@ impl TasksPanel {
                                 .child(format!("{}%", Self::progress_percent(progress))),
                         )
                     })
-                    .when(is_cancellable, |row| {
+                    .when(show_cancel, |row| {
                         let element_id = format!("cancel-task-{}", task_id);
                         row.child(
                             div().debug_selector(move || element_id).child(
@@ -541,10 +577,11 @@ impl TasksPanel {
                                 .icon(AppIcon::X)
                                 .icon_size(ShellMetrics::TASK_CHEVRON)
                                 .icon_only()
+                                .disabled(!is_cancellable)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.cancel_task(task_id, task_kind, task_profile_id, cx);
+                                        this.cancel_task(task_id, cx);
                                     },
                                 )),
                             ),
@@ -572,6 +609,7 @@ impl TasksPanel {
                         )
                     }),
             )
+            .children(reason)
             .when_some(failure, |el, error| {
                 el.child(
                     div()
@@ -590,6 +628,7 @@ impl TasksPanel {
                         ),
                 )
             })
+            .children(stages)
             .when(has_details && is_expanded, |el| {
                 let details = details_text.unwrap_or_default();
 
@@ -613,6 +652,75 @@ impl TasksPanel {
             })
     }
 
+    /// "target · kind" with the target in semibold, or the description when
+    /// the task has no target.
+    fn render_title(view: &TaskRowView, name_color: Hsla, muted: Hsla) -> Div {
+        let title = div()
+            .flex()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_color(name_color);
+
+        match &view.headline {
+            Some(headline) => title
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(headline.target.clone()),
+                )
+                .child(div().flex_shrink_0().text_color(muted).child(" \u{b7} "))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(headline.kind.clone()),
+                ),
+            None => title.child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(view.task.description.clone()),
+            ),
+        }
+    }
+
+    /// The sub-row that explains a task whose cancel is waiting, refused, or
+    /// settled together with its stages.
+    fn reason_sub_row(
+        view: &TaskRowView,
+        id: SharedString,
+        theme: &gpui_component::Theme,
+    ) -> Option<Stateful<Div>> {
+        let task = &view.task;
+
+        match &task.status {
+            TaskStatus::Cancelling => {
+                let text = if task.kind == TaskKind::Query {
+                    dbflux_i18n::t!("tasks_panel.cancelling_reason_query")
+                } else {
+                    dbflux_i18n::t!("tasks_panel.cancelling_reason")
+                };
+
+                Some(reason_row(id, ReasonFill::Warning, text, theme))
+            }
+            TaskStatus::Running => task
+                .cancel_unavailable_reason
+                .clone()
+                .map(|reason| reason_row(id, ReasonFill::Raised, reason, theme)),
+            TaskStatus::Cancelled if !view.stages.is_empty() => Some(reason_row(
+                id,
+                ReasonFill::Raised,
+                cancelled_with_stages_text(&view.stages),
+                theme,
+            )),
+            _ => None,
+        }
+    }
+
     /// The first 40 lines of a task's output, with a marker when more were cut.
     fn truncated_lines(text: &str) -> Vec<String> {
         let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
@@ -633,23 +741,83 @@ fn has_output(task: &TaskSnapshot) -> bool {
         .is_some_and(|details| !details.trim().is_empty())
 }
 
+/// The tasks the panel lists as rows: those in flight, then the finished
+/// ones [`visible_finished_tasks`] keeps. A stage is shown under its parent.
+fn top_level_tasks(tasks: &TaskManager) -> Vec<TaskSnapshot> {
+    let all = tasks.recent_tasks(usize::MAX);
+    let running: Vec<TaskSnapshot> = TaskManager::top_level(&all)
+        .filter(|task| task.status.is_in_flight())
+        .cloned()
+        .collect();
+
+    running
+        .into_iter()
+        .chain(visible_finished_tasks(all))
+        .collect()
+}
+
+/// Counts the header badges show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HeaderCounts {
+    running: usize,
+    cancelling: usize,
+    failed: usize,
+    finished: usize,
+}
+
+impl HeaderCounts {
+    fn of(tasks: &[TaskSnapshot]) -> Self {
+        tasks
+            .iter()
+            .fold(Self::default(), |counts, task| match task.status {
+                TaskStatus::Running => Self {
+                    running: counts.running + 1,
+                    ..counts
+                },
+                TaskStatus::Cancelling => Self {
+                    cancelling: counts.cancelling + 1,
+                    ..counts
+                },
+                TaskStatus::Failed(_) => Self {
+                    failed: counts.failed + 1,
+                    finished: counts.finished + 1,
+                    ..counts
+                },
+                TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Skipped => Self {
+                    finished: counts.finished + 1,
+                    ..counts
+                },
+                TaskStatus::Pending => counts,
+            })
+    }
+}
+
+/// A row of the panel: the task, how its title reads, and its stages.
+struct TaskRowView {
+    task: TaskSnapshot,
+    headline: Option<TaskHeadline>,
+    stages: Vec<StageEntry>,
+}
+
 /// Number of completed or cancelled tasks the panel lists under the running ones.
 const RECENT_FINISHED_TASK_LIMIT: usize = 5;
 
 /// Picks the finished tasks to list, newest first, from `recent_tasks`.
 ///
-/// Every failed task is kept so its error stays readable until the user
-/// dismisses it. Completed and cancelled tasks are capped at
-/// [`RECENT_FINISHED_TASK_LIMIT`].
+/// Every failed task, and every finished parent with a failed stage, is kept
+/// so the error stays readable until the user dismisses it. Other completed
+/// and cancelled tasks are capped at [`RECENT_FINISHED_TASK_LIMIT`].
 fn visible_finished_tasks(recent_tasks: Vec<TaskSnapshot>) -> Vec<TaskSnapshot> {
     let mut other_finished_count = 0;
+    let top_level: Vec<TaskSnapshot> = TaskManager::top_level(&recent_tasks).cloned().collect();
 
-    recent_tasks
+    top_level
         .into_iter()
         .filter(|task| match task.status {
-            TaskStatus::Running => false,
+            TaskStatus::Running | TaskStatus::Cancelling | TaskStatus::Pending => false,
             TaskStatus::Failed(_) => true,
-            TaskStatus::Completed | TaskStatus::Cancelled => {
+            _ if has_failed_descendant(&recent_tasks, task.id) => true,
+            TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Skipped => {
                 other_finished_count += 1;
                 other_finished_count <= RECENT_FINISHED_TASK_LIMIT
             }
@@ -657,22 +825,30 @@ fn visible_finished_tasks(recent_tasks: Vec<TaskSnapshot>) -> Vec<TaskSnapshot> 
         .collect()
 }
 
+/// Whether any task below `parent` in `tasks` failed.
+fn has_failed_descendant(tasks: &[TaskSnapshot], parent: dbflux_core::TaskId) -> bool {
+    tasks
+        .iter()
+        .filter(|task| task.parent_id == Some(parent))
+        .any(|child| {
+            matches!(child.status, TaskStatus::Failed(_)) || has_failed_descendant(tasks, child.id)
+        })
+}
+
 impl Render for TasksPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.app_state.read(cx);
-
-        let running_tasks = state.tasks().running_tasks();
-        let finished_tasks = visible_finished_tasks(state.tasks().recent_tasks(usize::MAX));
-
-        let running_count = running_tasks.len();
-        let failed_count = finished_tasks
+        let all_tasks = top_level_tasks(state.tasks());
+        let counts = HeaderCounts::of(&all_tasks);
+        let views: Vec<TaskRowView> = all_tasks
             .iter()
-            .filter(|task| matches!(task.status, TaskStatus::Failed(_)))
-            .count();
-        let finished_count = finished_tasks.len();
+            .map(|task| TaskRowView {
+                headline: task_headline(task, task_profile_name(state.profiles(), task).as_deref()),
+                stages: stage_tree(state.tasks(), task.id),
+                task: task.clone(),
+            })
+            .collect();
 
-        let all_tasks: Vec<TaskSnapshot> =
-            running_tasks.into_iter().chain(finished_tasks).collect();
         let visible_task_ids: HashSet<TaskId> = all_tasks.iter().map(|task| task.id).collect();
         self.expanded_task_ids
             .retain(|task_id| visible_task_ids.contains(task_id));
@@ -683,11 +859,11 @@ impl Render for TasksPanel {
             .flatten();
 
         let mut task_rows: Vec<Div> = Vec::new();
-        for (index, task) in all_tasks.iter().enumerate() {
-            task_rows.push(self.render_task_row(task, index, selected == Some(index), cx));
+        for (index, view) in views.iter().enumerate() {
+            task_rows.push(self.render_task_row(view, index, selected == Some(index), cx));
         }
 
-        let header = self.render_header(running_count, failed_count, finished_count, cx);
+        let header = self.render_header(counts, cx);
         let theme = cx.theme();
 
         div()
@@ -723,156 +899,4 @@ impl Render for TasksPanel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{RECENT_FINISHED_TASK_LIMIT, TasksPanel, visible_finished_tasks};
-    use crate::app::{AppStateChanged, AppStateEntity};
-    use dbflux_core::{TaskId, TaskKind, TaskManager, TaskStatus};
-    use dbflux_storage::bootstrap::StorageRuntime;
-    use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
-
-    fn test_app_state(cx: &mut TestAppContext) -> Entity<AppStateEntity> {
-        cx.update(dbflux_components::theme::init);
-
-        cx.update(|cx| {
-            cx.new(|_| {
-                AppStateEntity::new_with_storage_runtime(
-                    StorageRuntime::in_memory().expect("test storage runtime"),
-                )
-                .expect("test app state")
-            })
-        })
-    }
-
-    fn start_task(
-        app_state: &Entity<AppStateEntity>,
-        kind: TaskKind,
-        cx: &mut VisualTestContext,
-    ) -> TaskId {
-        app_state.update(cx, |state, cx| {
-            let (task_id, _token) = state.start_task(kind, kind.label());
-            cx.emit(AppStateChanged);
-            task_id
-        })
-    }
-
-    fn selector(prefix: &str, task_id: TaskId) -> &'static str {
-        format!("{prefix}-{task_id}").leak()
-    }
-
-    #[gpui::test]
-    fn cancel_button_renders_only_for_cancellable_running_tasks(cx: &mut TestAppContext) {
-        let app_state = test_app_state(cx);
-        let (_, window) = cx.add_window_view({
-            let app_state = app_state.clone();
-            move |window, cx| TasksPanel::new(app_state, window, cx)
-        });
-
-        let query_id = start_task(&app_state, TaskKind::Query, window);
-        let key_scan_id = start_task(&app_state, TaskKind::KeyScan, window);
-        let key_read_and_write_ids = [TaskKind::KeyGet, TaskKind::KeyMutation]
-            .map(|kind| start_task(&app_state, kind, window));
-        window.run_until_parked();
-
-        assert!(
-            window
-                .debug_bounds(selector("cancel-task", query_id))
-                .is_some(),
-            "a running query keeps its cancel button"
-        );
-        assert!(
-            window
-                .debug_bounds(selector("cancel-task", key_scan_id))
-                .is_some(),
-            "a running key scan offers a cancel button"
-        );
-
-        for task_id in key_read_and_write_ids {
-            assert!(
-                window
-                    .debug_bounds(selector("cancel-task", task_id))
-                    .is_none(),
-                "a key read or write must not render a cancel button"
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn failed_task_survives_retention_and_is_removed_by_dismiss(cx: &mut TestAppContext) {
-        let app_state = test_app_state(cx);
-        let (_, window) = cx.add_window_view({
-            let app_state = app_state.clone();
-            move |window, cx| TasksPanel::new(app_state, window, cx)
-        });
-
-        let failed_id = start_task(&app_state, TaskKind::KeyScan, window);
-        let completed_id = start_task(&app_state, TaskKind::Query, window);
-        app_state.update(window, |state, cx| {
-            state.fail_task(failed_id, "connection reset");
-            state.complete_task(completed_id);
-            state.tasks_mut().cleanup_completed(0);
-            cx.emit(AppStateChanged);
-        });
-        window.run_until_parked();
-
-        assert!(
-            app_state.read_with(window, |state, _| state.tasks().get(completed_id).is_none()),
-            "a completed task is removed once past the retention window"
-        );
-        assert!(
-            window
-                .debug_bounds(selector("dismiss-task", completed_id))
-                .is_none()
-        );
-
-        let dismiss_bounds = window
-            .debug_bounds(selector("dismiss-task", failed_id))
-            .expect("a failed task renders a dismiss button after the retention sweep");
-
-        window.simulate_click(dismiss_bounds.center(), Modifiers::none());
-        window.run_until_parked();
-
-        assert!(
-            app_state.read_with(window, |state, _| state.tasks().get(failed_id).is_none()),
-            "dismiss removes the failed task"
-        );
-        assert!(
-            window
-                .debug_bounds(selector("dismiss-task", failed_id))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn visible_finished_tasks_keeps_every_failure_and_caps_the_rest() {
-        let mut manager = TaskManager::new();
-
-        let failed_ids: Vec<TaskId> = (0..3)
-            .map(|_| {
-                let (id, _token) = manager.start(TaskKind::Export, "export");
-                manager.fail(id, "disk full");
-                id
-            })
-            .collect();
-
-        for _ in 0..(RECENT_FINISHED_TASK_LIMIT + 3) {
-            let (id, _token) = manager.start(TaskKind::Query, "query");
-            manager.complete(id);
-        }
-
-        let (running_id, _token) = manager.start(TaskKind::Query, "running");
-
-        let visible = visible_finished_tasks(manager.recent_tasks(usize::MAX));
-
-        for failed_id in &failed_ids {
-            assert!(visible.iter().any(|task| task.id == *failed_id));
-        }
-        assert!(visible.iter().all(|task| task.id != running_id));
-        assert_eq!(
-            visible
-                .iter()
-                .filter(|task| task.status == TaskStatus::Completed)
-                .count(),
-            RECENT_FINISHED_TASK_LIMIT
-        );
-    }
-}
+mod tests;

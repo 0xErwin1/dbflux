@@ -17,7 +17,9 @@
 - 在 Schema 树中呈现存储例程（函数、存储过程、聚合函数、窗口函数），并提供只读的定义查看器。
 - 支持身份认证、SSL、SSH 隧道，以及 URI/手动两种连接模式。与 libpq 一致，`verify-ca` 只校验证书链，`verify-full` 还会校验主机名。
 - TLS 证书文件：Connection Manager 中的根证书、客户端证书和客户端密钥字段，或 libpq URI 参数 `sslrootcert`、`sslcert` 和 `sslkey`（例如 `postgresql://user@host/db?sslmode=verify-full&sslrootcert=/path/ca.pem`）。在 `verify-ca` 和 `verify-full` 下，根证书会加入受信任的根；其他模式不校验证书链，会忽略它。除 `disable` 外，所有模式都会出示客户端证书和密钥以进行双向 TLS。文件为 PEM 格式，客户端密钥必须是 PKCS#8。文件不存在、不可读或无效，或只有客户端证书而没有对应密钥（或相反）时，连接会在任何连接尝试之前失败，错误信息会指明该文件。`sslmode=disable` 时这些文件会被忽略。
-- 通过 PostgreSQL 的取消令牌支持查询取消。
+- 通过 PostgreSQL 的取消令牌支持查询取消。取消针对的是请求时正在执行的查询；如果取消在该查询结束后才到达驱动，则不会发送。PostgreSQL 异步应用取消请求，因此在语句结束的瞬间发送的请求仍可能作用于下一条语句。
+- 结构化查询计划（`Connection::query_plan`）：对恰好一条语句运行 `EXPLAIN (FORMAT JSON)`，除非请求分析计划，否则不使用 `ANALYZE`，因此该语句不会被执行，并把计划树（操作、关系、索引、预估成本与行数、其他属性）映射到与驱动程序无关的计划模型。包含多条语句的查询或空查询会在发送任何内容之前被拒绝。
+- 分析计划（`QueryPlanRequest::analyzed`、`supports_explain_analyze`）：运行 `EXPLAIN (ANALYZE, FORMAT JSON)`，并映射 `Actual Startup Time`、`Actual Total Time`、`Actual Rows`、`Actual Loops`、`Planning Time` 与 `Execution Time`；`Rows Removed by Filter` 等引擎细节保留在节点的详情中。只接受共享分类器标记为 `Read` 或 `Metadata` 的语句，写入语句会在发送任何内容之前被拒绝，语句在 `BEGIN READ ONLY` 中运行并被回滚，因此即便分类器漏掉了某个写入（例如会插入数据的 volatile 函数），服务器也会拒绝它，但写入 `TEMPORARY` 表除外，只读事务仍然允许这种写入（事务之后会被回滚）。
 - 包含 PostgreSQL 专属的 SQL/代码生成，面向 CRUD、索引、重建索引（reindex）、外键与类型操作。
 - 多语句脚本（若干以 `;` 分隔的语句）通过简单查询协议作为一个批次执行，每个语句返回一个结果集。
 - 查询引发的服务器通知和警告（例如单独的 `COMMIT` 产生的 `WARNING: there is no transaction in progress`，或 `RAISE NOTICE`）会随其结果一并返回；批次会把它们全部附加到主结果上，失败的查询会丢弃它们。每个查询保留前 100 条通知，并附加一条说明其余数量的通知。
@@ -57,6 +59,7 @@
 - 带行数限制的多语句批次通过同一条带类型的流式路径逐条执行语句，整个请求共享一个行数预算。预算耗尽之后的语句仍会执行，结果集保持与无限制执行相同的顺序（第一个是主结果），批次在第一个失败处停止。
 - 带行数限制的批次保持同一脚本在无限制下作为单个简单查询运行时的事务边界。位于用户事务之外的语句在驱动程序开启并提交的事务中运行，失败时回滚，因此失败不会留下其中任何语句的效果。脚本中的 `BEGIN` 会把之前的语句纳入其事务，`COMMIT` 或 `ROLLBACK` 会结束该事务，这与 PostgreSQL 的隐式事务块一致。在已打开的会话事务中，这些语句会加入该事务，失败时该事务保持中止状态。
 - 请求的语句超时会在执行前被拒绝。
+- 报告服务器拒绝语句的位置：语法错误或未知名称会带有出错标记的位置（`ErrorPosition::Original`，从 1 开始的字符索引，驱动程序会将其转换为所发送 SQL 中的字节偏移量，在脚本和限制行数的批处理中同样如此），编辑器会标出该标记。服务器生成的查询内部的位置（例如 PL/pgSQL 函数体，`ErrorPosition::Internal`）会被忽略。 只有发送的文本仍与编辑器中的文本一致时，编辑器才会标出该标记：错误返回前有编辑，或发送前文本发生变化，则不会有标记。
 
 ## 限制
 
@@ -78,9 +81,11 @@
 - 聚合函数与窗口函数的例程定义是由目录元数据合成的，因为 `pg_get_functiondef` 不支持它们。
 - 不支持例程的编辑与执行；例程查看器是只读的。
 - 取消是尽力而为的，取决于取消当时的服务器/会话状态。
+- 取消针对的是整个请求，而不是单条语句：在带行数限制的多语句执行中，在某条语句期间请求的取消可能会停止同一次执行中的后续语句。
 - 代码生成只针对受支持的 PostgreSQL 结构；不受支持的生成器 ID 会返回 `NotSupported`。
 - 只读强制：DBFlux 作为读取无人值守执行的请求（MCP `execute_script` 中分类为 `Read` 或 `Metadata` 的脚本、编辑器自动刷新）在 `BEGIN READ ONLY` 中运行并回滚，在已打开的事务中会被拒绝。PostgreSQL 会拒绝该会话中的数据修改，但 `TEMPORARY` 表除外，只读事务仍可修改它们；它也不会阻止具有外部效果的函数，例如 `dblink_exec`、`COPY ... TO PROGRAM`、`lo_export`、`pg_terminate_backend` 或 advisory lock；真正的边界仍是最小权限的数据库凭据。为了检测是否存在打开的事务，驱动会先执行一次 `SAVEPOINT` 探测，在事务之外它会以 SQLSTATE `25P01`（没有活动事务）失败，因此每个在事务之外运行的只读请求（包括编辑器自动刷新的每一次触发）都会让服务器记录一条 `ERROR` 日志。
 - “列”视图显示的是规划器估算，新鲜程度取决于最近一次 `ANALYZE`。规划器没有统计信息的列，其所有信息都显示为未知。它没有按列的大小或编解码器，也没有分区视图、读取量估算或行分析。
+- 分析计划会真正运行该语句：一条 `SELECT` 花多少成本就是多少成本，只读事务拦不住的副作用（`TEMPORARY` 表、`dblink_exec`、`pg_terminate_backend`、advisory lock）仍然会发生。与其他只读请求一样，分析计划在已打开的事务内会被拒绝。
 
 ## DDL 能力
 
