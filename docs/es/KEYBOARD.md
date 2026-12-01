@@ -105,6 +105,8 @@ Cuando el árbol recibe el foco sin ninguna fila seleccionada, se vuelve a selec
 | `Ctrl+s` / `Cmd+s`             | Guardar query                            |
 | `Ctrl+Shift+s` / `Cmd+Shift+s` | Guardar archivo como                     |
 | `Ctrl+/` / `Cmd+/`             | Alternar comentario de línea             |
+| `Ctrl+Shift+f` / `Cmd+Option+l` | Formatear la selección, o el statement bajo el cursor |
+| `Ctrl+Alt+j` / `Cmd+j` | Insertar snippet (abre el selector de snippets) |
 | `Shift+F10`                    | Abrir el menú de acciones del panel      |
 | `Enter`                        | Enfocar / ejecutar                       |
 
@@ -133,6 +135,11 @@ texto. `Enter`, o escribir cualquier otro carácter, conserva la sugerencia
 insertada y cierra el menú; `Escape` restaura la palabra escrita. Todo el ciclo
 es un único paso de deshacer.
 
+Mientras se completa un snippet y no hay un menú de sugerencias abierto, `Tab` /
+`Shift+Tab` pasan al campo siguiente / anterior del snippet en lugar de indentar.
+`Tab` en el último campo, o `Escape`, termina el snippet. Con un menú de
+sugerencias abierto, `Tab` sigue recorriendo sus sugerencias.
+
 La barra de acciones del borde izquierdo del editor también es un menú. `Shift+F10` abre el menú de **acciones
 del panel** desde el texto del editor, en cualquier modo de Vim y sin Vim.
 `Ctrl+k` mueve el foco a la barra de contexto de ejecución, donde `m` (o
@@ -140,8 +147,8 @@ del panel** desde el texto del editor, en cualquier modo de Vim y sin Vim.
 controles de conexión, así que su barra de contexto solo contiene un botón
 **Acciones**, que `Ctrl+k` enfoca y que se pulsa con `Enter`, `m` o un clic. El
 menú lista Ejecutar (Cancelar mientras corre una query), Ejecutar en
-una pestaña nueva, Guardar, Formatear, Historial de consultas, Explicar y
-Gráfico, cada una con su atajo cuando lo tiene. Muévete con `j` / `k` y elige con
+una pestaña nueva, Guardar, Formatear, Ir al error de la consulta (habilitado
+mientras hay un error marcado), Historial de consultas, Explicar y Gráfico, cada una con su atajo cuando lo tiene. Muévete con `j` / `k` y elige con
 `Enter`, como en cualquier [menú contextual](#menú-contextual); `Escape` lo
 cierra. Mientras la consulta tiene resultados, el menú sigue con la cabecera de
 resultados: Actualizar y el intervalo de actualización automática, Pestaña de
@@ -590,6 +597,16 @@ La tarea seleccionada se resalta mientras el panel tiene el foco; hacer clic en 
 
 **Cancelar tarea** solo se ofrece para el trabajo que se detiene al cancelarlo, como una consulta, una exportación o un escaneo de claves. Una escritura ya enviada al servidor, una lectura de clave o una única consulta de metadatos llega hasta el final y no muestra cancelar.
 
+Cada fila dice "destino · tipo": la conexión para la que corre la tarea y lo que hace, por ejemplo `prod-pg · Conectar` o `staging · Cambiar de base de datos: analytics`. Un drop nombra su objeto (`prod-pg · DROP TABLE users`), y una conexión probada antes de guardarla muestra el nombre escrito en el formulario. Una tarea sin conexión conserva su propia descripción.
+
+**Cancelando.** Cancelar una tarea no significa que se haya detenido. Una tarea cuyo worker debe confirmar muestra **Cancelando…** con el motivo "Cancelación solicitada. Esperando a que el trabajo confirme que se detuvo.", su botón de cancelar queda deshabilitado, y pasa a **Cancelada** solo cuando el trabajo realmente se detuvo; si termina o falla antes, muestra eso. Una tarea que se está cancelando sigue contando como trabajo en curso.
+
+**Cuando cancelar está deshabilitado.** Una tarea que no se puede detener sigue corriendo y dice por qué bajo su fila: una sentencia ya enviada al servidor ("La sentencia ya se envió al servidor y ya no se puede cancelar."), cambios aplicados sin transacción ("Los cambios se aplican sin transacción y ya no se pueden cancelar."), o un driver que no admite cancelar un comando en ejecución ("`<driver>` no admite cancelar un comando en ejecución."). Pulsar `c` sobre una tarea así no hace nada.
+
+**Etapas.** Una tarea formada por pasos, como una conexión con sus hooks, los muestra bajo la fila del padre como **En espera**, en curso, **Con error** o **Cancelada**. Cancelar al padre pide cancelar todas las etapas. Una etapa que no puede detenerse rechaza la petición, sigue en curso y mantiene al padre en cancelación hasta que termine. Una etapa registrada como pendiente que no había empezado muestra **No iniciada**. Una etapa con error muestra su error bajo su fila, y cualquier otra etapa muestra ahí su salida. Los hooks que la conexión aún no había alcanzado no tienen fila.
+
+La barra de estado muestra un chip **N cancelando** junto a los contadores de en curso y fallidas mientras alguna tarea se cancela; el encabezado del panel también las cuenta.
+
 ## Centro de notificaciones
 
 La campana del extremo derecho de la barra de título abre el centro de
@@ -662,6 +679,8 @@ foco y no se está editando ninguna celda.
 | `d d` / `Delete` | Borrar la fila |
 | `a a` / `Shift+a Shift+a` | Agregar / duplicar una fila |
 | `Ctrl+n` | Poner la celda en NULL |
+| `Ctrl+Shift+0` | Poner la celda en el valor por defecto de la columna (prepara la expresión por defecto) |
+| `Ctrl+Shift+I` | Alternar el editor en línea entre literal y expresión SQL, o abrirlo como expresión |
 | `u` / `Ctrl+z` / `Cmd+z` | Deshacer |
 | `Ctrl+r` / `Ctrl+Shift+z` / `Cmd+Shift+z` | Rehacer |
 | `e` | Expandir o contraer una columna anidada (grillas de documentos) |
@@ -877,6 +896,8 @@ En el paso de configuración, un cursor recorre las opciones que no toman foco p
 | `Enter` | En el delimitador o la codificación: elegir el siguiente. En la Hoja, un modo de mapeo, columna de destino o columna de origen: abrir su desplegable, que entonces usa `j` / `k` y `Enter` como en [Desplegables](#desplegables) |
 | `Escape` | En el campo de la tabla de destino o del texto NULL: salir del campo y devolver al diálogo las teclas anteriores. En un desplegable abierto: cerrar solo el desplegable y devolver las teclas al diálogo. En cualquier otro sitio: cerrar el asistente |
 
+En el paso de configuración de un script SQL, el cursor visita **Ante un error** y **Ejecutar en una sola transacción**: `l` / `h` y `Enter` en **Ante un error** eligen la otra opción, y `Enter` en la casilla de la transacción la alterna (se omite mientras "Continuar tras los errores" o una conexión sin transacciones la desactivan).
+
 Mientras un campo de texto o un desplegable abierto tiene el foco, estas teclas (incluido `Enter`) actúan sobre ese campo, no sobre el cursor. Aparecen en el contexto Import Wizard de Settings > Keybindings.
 
 ## Campos de texto
@@ -888,6 +909,9 @@ Mientras un campo de texto o un desplegable abierto tiene el foco, estas teclas 
 | `Ctrl+Enter` / `Cmd+Enter` | Ejecutar la consulta |
 | `Ctrl+Shift+Enter` / `Cmd+Shift+Enter` | Ejecutar la consulta en una pestaña nueva |
 | `Ctrl+Shift+z` | Rehacer (Linux y Windows; macOS usa `Cmd+Shift+z`) |
+| `Ctrl+Insert` | Copiar la selección (Linux y Windows) |
+| `Shift+Insert` | Pegar (Linux y Windows) |
+| `Shift+Delete` | Cortar la selección, o borrar el carácter siguiente si no hay nada seleccionado (Linux y Windows). En un campo de contraseña borra la selección sin copiarla |
 
 Mientras escribes en un campo de texto fuera de un diálogo, como la búsqueda de
 la sidebar o la barra de contexto de ejecución, los atajos globales que llevan

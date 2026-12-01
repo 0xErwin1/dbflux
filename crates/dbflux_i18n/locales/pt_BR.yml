@@ -1256,6 +1256,169 @@ document:
         empty: Nenhuma combinação de dimensões
         connection_not_found: Conexão não encontrada ou inativa
         catalog_unsupported: A conexão não oferece suporte a catálogo de métricas
+  query_plan:
+    tab:
+      title: Plano
+      analyzed: "analisado"
+    view:
+      switch: Visualização do plano
+      diagram: Diagrama
+      tree: Árvore
+      raw: Bruto
+    rows:
+      one: "%{count} linha"
+      many: "%{count} linhas"
+    run_mode:
+      switch: "Modo do plano"
+      estimate: "Estimar"
+      analyze: "Analisar"
+    analyze:
+      refusal:
+        title: "Analisar não está disponível para esta instrução."
+        changes_data: "Ela altera dados, então apenas a estimativa é executada."
+        several: "Analisar executa uma instrução por vez."
+      gate:
+        title: "Analisar executa esta consulta em %{connection}"
+        body: "A instrução é executada de verdade para medir o tempo e as linhas reais. O que ela fizer fora da transação, como bloqueios ou chamadas remotas, continua acontecendo."
+        production: "%{connection} é uma conexão de produção."
+        cancel: "Cancelar"
+        run: "Executar análise"
+    scope:
+      selection: "Seleção L%{start}–%{end}"
+      script: "Script inteiro · %{count} instruções"
+    totals:
+      cost: custo total
+      rows: linhas
+      planning: "planejamento"
+      execution: "execução"
+    controls:
+      zoom_out: Diminuir zoom
+      zoom_in: Aumentar zoom
+      zoom_reset: Redefinir zoom
+      fit: Ajustar
+    warnings:
+      one: 1 aviso.
+      many: "%{count} avisos."
+      estimate_gap: "%{node} retornou %{actual} contra uma estimativa de %{estimated} (%{ratio})."
+    node:
+      costliest: MAIS CARO
+      table: tabela
+      index: índice
+      cost: custo
+      rows: linhas
+      self: próprio
+      slowest: "MAIS LENTO"
+      est: "est."
+      actual: "real"
+    tree:
+      node: Nó
+      index: Índice
+      cost: Custo
+      self_cost: Custo próprio
+      rows: Linhas
+      on_relation: em
+      est_rows: "Linhas est."
+      actual_rows: "Linhas reais"
+      time: "Tempo"
+      loops: "Laços"
+      self_time: "Tempo próprio"
+    raw:
+      copy: Copiar
+    footer:
+      nodes:
+        one: "%{count} nó"
+        many: "%{count} nós"
+      not_run: consulta não executada
+      analyze_cancelled: "Análise cancelada"
+      analyze_failed: "Análise falhou"
+      format:
+        json: Plano em JSON
+        xml: Plano em XML
+        text: Plano em texto
+      analyzed: "Analisado · a consulta foi executada"
+    inspector:
+      node: "nó %{id}"
+      estimate: Estimativa
+      reads: Lê
+      details: Detalhes
+      startup_cost: Custo de início
+      total_cost: Custo total
+      self_cost: Custo próprio
+      rows: Linhas
+      relation: Relação
+      index: Índice
+      actual: "Real"
+      rows_per_loop: "Linhas por laço"
+      startup_time: "Tempo de início"
+      total_time: "Tempo total"
+      self_time: "Tempo próprio"
+      loops: "Laços"
+      versus: "Em relação à estimativa"
+      versus_more: "%{ratio} mais linhas"
+      versus_fewer: "%{ratio} menos linhas"
+      versus_same: "Como estimado"
+    loading:
+      running: Calculando o plano da consulta…
+      cancel: Cancelar
+      analyzing: "Executando a consulta para medi-la…"
+    state:
+      retry: Tentar novamente
+      unsupported:
+        title: Este driver não oferece suporte a planos de consulta
+        body: "%{connection} não tem plano para mostrar para os seus comandos."
+      multi_statement:
+        title: Mais de uma instrução
+      failed:
+        title: Falha no plano
+      origin_gone: "A conexão da qual este resultado veio não está mais conectada. Reconecte-a e execute a consulta novamente para explicá-la."
+      origin_database_changed: "O banco de dados em que este resultado foi executado (%{origin}) não é mais o que esta conexão está usando (%{current}). Volte para %{origin} e explique a consulta novamente; um plano obtido agora descreveria outro banco de dados."
+      editor_database_changed: "O banco de dados deste editor (%{origin}) não é mais o que esta conexão está usando (%{current}). Volte para %{origin} e explique a consulta novamente; um plano obtido agora descreveria outro banco de dados."
+      analyze_connection_changed: "O editor agora aponta para uma conexão diferente daquela em que este plano foi feito. Execute Explain novamente na nova conexão antes de analisar."
+      analyze_database_changed: "O editor está em um banco de dados diferente daquele em que este plano foi feito. Execute Explain novamente antes de analisar."
+      analyze_query_running: "Ainda há uma consulta em execução neste editor. Aguarde o término ou cancele-a e execute a análise."
+      cancelled:
+        title: Plano cancelado
+    explain:
+      unavailable: "%{connection} não oferece planos de consulta"
+    tooltip:
+      diagram_body: "O plano como grafo: uma caixa por etapa, lida da esquerda e terminando no resultado final."
+      tree_body: "O plano como lista recuada, com os números em colunas."
+      raw_body: O plano exatamente como o motor o devolveu.
+      totals_title: Totais do plano
+      totals_body: "Custo total do plano inteiro, em unidades do planejador, e as linhas que ele espera devolver."
+      cost_title: Custo estimado
+      cost_body: "Nas unidades do próprio planejador, incluindo os filhos. Compare apenas dentro deste plano."
+      startup_cost_title: Custo de início
+      startup_cost_body: Custo estimado antes de a primeira linha poder ser devolvida.
+      self_cost_title: Custo próprio
+      self_cost_node_body: "Parcela do total do plano gasta apenas neste nó, sem os filhos."
+      self_cost_column_body: "Custo do nó menos o dos filhos, como parcela do total do plano. A barra mostra a mesma parcela."
+      rows_title: Linhas estimadas
+      rows_body: Linhas que esta etapa passa para a seguinte. Uma linha mais grossa significa mais linhas.
+      costliest_title: Mais caro
+      costliest_body: O nó com o maior custo próprio neste plano.
+      index_title: Índice
+      index_body: O índice que esta etapa usa para encontrar linhas.
+      relation_title: Relação
+      relation_body: A tabela ou visão que esta etapa lê.
+      condition_body: "A condição que melhor explica esta etapa, como o motor a informa."
+      estimate_body: "Calcula o plano da consulta sem executá-la."
+      analyze_body: "Executa a consulta e mede o tempo e as linhas reais. Estimar apenas calcula o plano."
+      totals_analyzed_body: "Planejamento é o tempo gasto construindo o plano. Execução é o tempo gasto executando-o. Ambos são medidos no servidor."
+      edge_actual_title: "Linhas reais"
+      edge_actual_body: "Linhas que esta etapa passou para a seguinte, somando todas as suas execuções. Uma linha mais grossa significa mais linhas."
+      gap_title: "Linhas fora da estimativa"
+      gap_body: "Voltaram %{actual} contra uma estimativa de %{estimated}, a maior diferença deste plano."
+      slowest_title: "Mais lento"
+      slowest_body: "O nó com o maior tempo próprio deste plano."
+      actual_rows_title: "Linhas reais"
+      actual_rows_body: "Linhas que esta etapa retornou em cada execução, para comparar com a estimativa ao lado."
+      time_title: "Tempo"
+      time_body: "Tempo gasto nesta etapa e em seus filhos, somado em todas as suas execuções."
+      self_time_title: "Tempo próprio"
+      self_time_body: "Tempo gasto apenas neste nó, sem seus filhos, como parte do tempo de execução. A barra mostra a mesma proporção."
+      loops_title: "Laços"
+      loops_body: "Quantas vezes o motor executou esta etapa. O tempo é o total de todos os laços; as linhas são por laço, como a estimativa."
   code:
     gutter:
       run_statement: Executar esta instrução
@@ -1274,13 +1437,13 @@ document:
         many: "%{count} instruções"
       refresh: Atualizar
       cancel: Cancelar
-      checking: "Verificando…"
       run: Executar
-      last_run: "última execução %{seconds} s"
       read_only: Somente leitura
       saved: Salvo
       save: Salvar
+      format: Formatar
       formatter_unavailable: Formatador indisponível
+      go_to_query_error: Ir para o erro da consulta
       query_history: Histórico de consultas
       explain_query: Explicar consulta
       open_in_chart: Abrir a consulta atual em um documento de gráfico
@@ -1295,6 +1458,31 @@ document:
       show_results: "Mostrar resultados"
       results_right: "Mostrar os resultados à direita"
       results_bottom: "Mostrar os resultados abaixo"
+    completion_kind:
+      table: "tabela"
+      view: "visão"
+      schema: "esquema"
+      column: "coluna"
+      alias: "alias"
+      keyword: "palavra-chave"
+      cte: "cte"
+      snippet: "snippet"
+    snippets:
+      picker:
+        title: "Inserir snippet"
+        search_placeholder: "Buscar snippets de %{language}"
+        builtin: "Integrado"
+        no_match: "Nenhum snippet corresponde a “%{query}”"
+        empty: "Ainda não há snippets de %{language}"
+        empty_hint: "Os snippets pertencem a uma linguagem de consulta e só aparecem nos editores dessa linguagem. Adicione os seus em Configurações › Snippets."
+        count_one: "1 snippet"
+        count_many: "%{count} snippets"
+        hint_insert: "Enter Inserir"
+        hint_close: "Esc Fechar"
+        load_error: "Não foi possível carregar os snippets"
+        invalid_body: "O snippet “%{prefix}” tem um corpo inválido e não foi inserido"
+    layout:
+      split_save_failed: "Não foi possível salvar a divisão entre o editor e os resultados: %{error}"
     vim:
       normal: "NORMAL"
       insert: "INSERT"
@@ -1361,6 +1549,9 @@ document:
         script:
           title: Script perigoso
           body: Este script contém instruções potencialmente destrutivas
+        admin_script:
+          title: Script de administração
+          body: Este script contém comandos de administração e requer confirmação de administrador
         mongo_delete_many:
           title: deleteMany com filtro vazio
           body: deleteMany com filtro vazio excluirá todos os documentos
@@ -1433,6 +1624,7 @@ document:
       task:
         run_script: "Executar script %{name}"
       copy_error: Copiar erro
+      go_to_error: Ir para o erro
       result_tab_title: "Resultado %{index}"
       count_rows_failed: Não foi possível contar as linhas da consulta
       next_rows_failed: "Não foi possível carregar mais linhas da consulta"
@@ -1601,6 +1793,7 @@ document:
       header: "%{column} · linha %{row}"
       item:
         copy: Copiar
+        copy_as_markdown: Copiar como Markdown
         copy_column_name: Copiar nome da coluna
         view_document: Ver documento
         add_document: Adicionar documento
@@ -1611,6 +1804,13 @@ document:
         edit_in_modal: Editar em janela…
         set_default: Definir como padrão
         set_null: Definir como NULL
+        set_value: "Definir valor"
+        set_expression: "Definir como expressão…"
+        set_value_column_default: "Padrão da coluna"
+        set_value_type_values: "Valores do tipo · %{type}"
+        set_value_expression: "Expressão…"
+        set_value_null: "NULL"
+        set_value_no_default: "%{column} não tem valor padrão. Adicione um no design da tabela ou escolha um valor do tipo."
         add_row: Adicionar linha
         inspect_row: Inspecionar linha
         find_similar_rows: Encontrar linhas semelhantes
@@ -1618,6 +1818,7 @@ document:
         duplicate_row: Duplicar linha
         delete_row: Excluir linha
         chart_this_query: Criar gráfico desta consulta
+        explain_this_query: Explicar esta consulta
       submenu:
         copy_query:
           sql: Copiar como SQL
@@ -1632,6 +1833,10 @@ document:
           many: "%{count} linhas serão excluídas permanentemente. Isso não pode ser desfeito."
         cancel: Cancelar
         delete: Excluir
+      expression_confirm:
+        list: "Expressões escritas como SQL:"
+        cancel: "Cancelar"
+        confirm: "Salvar com expressões"
       filter:
         title: Filtrar
         cell_value: Valor da célula
@@ -1714,6 +1919,8 @@ document:
           insert_failed: "Falha ao inserir o documento: %{error}"
           update_failed: "Falha ao atualizar o documento: %{error}"
     grid:
+      expression:
+        placeholder: Expressão SQL
       edit_bar:
         clean: Nenhuma alteração não salva
         dirty:
@@ -1818,6 +2025,7 @@ document:
         invalid_json_filter: Filtro JSON inválido
         chart_save_failed: 'Falha ao salvar o gráfico "%{name}": %{error}'
         pk_details_fetch_failed: "Falha ao buscar os detalhes da tabela para a PK: %{error}"
+        edit_guard_check_failed: "Não foi possível verificar a chave primária da tabela, então nada foi enviado: %{error}"
         query_failed: "Falha na consulta: %{error}"
         chart_save_no_profile_binding: "Não é possível salvar o gráfico: a consulta não tem vínculo com um perfil"
       placeholder:
@@ -1896,7 +2104,6 @@ document:
         insert_document: Inserir documento
         insert_row: Inserir linha
         delete_document: Excluir documento
-        delete_row: Excluir linha
         visual_mutation_chunked: "Alteração visual (em blocos)"
         visual_mutation_direct: "Alteração visual (direta)"
         visual_mutation_single_transaction: "Alteração visual (transação única)"
@@ -1905,6 +2112,7 @@ document:
         update_document_failed: "Falha ao atualizar o documento: %{error}"
         save_row_unsupported_pk: "Não é possível salvar a linha: a chave primária usa um tipo de valor não compatível"
         save_row_identity_failed: "Não é possível salvar a linha: falha ao montar a identidade da linha a partir das colunas da chave primária"
+        staged_row_left_grid: "Uma linha com edições pendentes não está mais na grade, então o lote parou aí."
         save_row_unsupported_values: "Não é possível salvar a linha: valores não compatíveis são somente leitura"
         save_failed: "Falha ao salvar: %{error}"
         save_document_unsupported_id: "Não é possível salvar o documento: ele tem um valor de _id não compatível"
@@ -2477,12 +2685,15 @@ document:
       truncate_unavailable: "Esta conexão não consegue truncar tabelas, então Truncate não aparece. Escolha Recreate para substituir a tabela."
     pick_file:
       description: "Ou importe um único arquivo em uma tabela: CSV, JSON, JSON Lines, XML ou uma planilha."
+      description_sql: "Ou importe um único arquivo em uma tabela: CSV, JSON, JSON Lines, XML ou uma planilha. Um arquivo .sql é executado como script em uma conexão SQL."
       choose_file: "Escolher arquivo…"
       reading_file: "Lendo arquivo…"
       dialog_title: "Escolher arquivo para importar"
       filter_label: "CSV, JSON, JSON Lines, XML e planilhas"
+      filter_label_sql: "CSV, JSON, JSON Lines, XML, planilhas e SQL"
       error:
         unsupported: "Somente arquivos .csv, .json, .jsonl, .xml, .xlsx, .xlsm, .xls e .ods podem ser importados."
+        unsupported_sql: "Somente arquivos .csv, .json, .jsonl, .xml, .xlsx, .xlsm, .xls, .ods e .sql podem ser importados."
         invalid_file: "Não foi possível ler o arquivo: %{error}"
         unsupported_next: "Escolha um arquivo com uma dessas extensões."
         lookup_failed: "Não foi possível consultar a tabela de destino: %{error}"
@@ -2526,6 +2737,170 @@ document:
         next_single: "Exporte-a como CSV no aplicativo de planilhas (Salvar como → CSV) e importe o CSV."
       list_and: "%{head} e %{last}"
       list_more: "%{list} e mais %{count}"
+    script:
+      title: "Executar script SQL"
+      task: "Executar script SQL"
+      thousands_separator: "."
+      classification:
+        metadata: "Metadados"
+        read: "Leitura"
+        write: "Escrita"
+        destructive: "Destrutiva"
+        admin: "Admin"
+        admin_safe: "Admin (segura)"
+        admin_destructive: "Admin (destrutiva)"
+      error:
+        unreadable: "Não foi possível ler o arquivo: %{path}: %{message}"
+        unreadable_next: "Verifique se você pode ler o arquivo ou escolha outro."
+        not_utf8: "Não foi possível ler o script: ele não é UTF-8 válido (byte inválido na posição %{position}). Scripts SQL são lidos como UTF-8 e não têm opção de codificação."
+        not_utf8_next: "Salve o arquivo como UTF-8 no seu editor e escolha-o novamente."
+        too_large: "Este script tem %{size}, acima do limite de %{limit} para executar um script aqui."
+        too_large_next: "Execute-o com o cliente de linha de comando do próprio banco de dados. Dividi-lo em arquivos menores também funciona, mas cada arquivo é executado por conta própria: um arquivo posterior que falhe não pode desfazer um anterior."
+        empty: "O script não tem instruções: o arquivo está vazio ou contém apenas comentários."
+        empty_next: "Escolha um arquivo que tenha pelo menos uma instrução."
+        not_sql: "Não é possível executar um script SQL nesta conexão: ela usa a linguagem de consulta %{language}, não SQL."
+        not_sql_next: "Conecte-se a uma conexão SQL e abra a importação lá, ou escolha um arquivo CSV, JSON ou JSON Lines para importar dados nesta conexão."
+        other_next: "Verifique o script e as opções e tente novamente."
+        interrupt_failed: "Não foi possível parar a instrução em andamento: %{error}. Ela terminará antes de a execução parar."
+        session_open_failed: "Não foi possível abrir uma sessão separada para o script, então nada foi executado: %{error}"
+        session_cleanup_failed: "A sessão separada do script não pôde ser liberada corretamente: %{error}"
+        conditional_transaction: "Este script tem um comentário condicional por versão (linha %{line}) que controla transações, e se ele é executado depende do servidor."
+        conditional_transaction_next: "Execute o script com o cliente de linha de comando do próprio banco de dados."
+        session_commit: "Este script %{change} na linha %{line} (%{statement}), o que deixaria esta conexão em modo de confirmação manual após a execução."
+        session_commit_next: "Remova essa instrução, ou execute o script com o cliente de linha de comando do próprio banco de dados."
+        session_change_autocommit: "desativa o autocommit"
+        session_change_implicit: "ativa as transações implícitas"
+        client_directive: "Este script usa o comando de cliente %{directive} (linha %{line}), que só um cliente de linha de comando de banco de dados entende."
+        client_directive_next: "Execute o script com o cliente de linha de comando do próprio banco de dados, ou remova as linhas %{directive} e termine cada instrução com ponto e vírgula."
+        split_routine: "Este script tem um corpo de rotina que começa na linha %{line} e cujas instruções terminam com \";\", então ele não pode ser dividido em instruções aqui."
+        split_routine_next: "Execute o script com o cliente de linha de comando do próprio banco de dados."
+        copy_stdin: "Este script tem um bloco de dados COPY … FROM stdin (linha %{line}), que só o cliente de linha de comando psql consegue carregar."
+        copy_stdin_next: "Execute-o com o psql."
+        psql_meta: "Este script usa o comando do psql %{command} (linha %{line}), que só o cliente de linha de comando psql entende."
+        psql_meta_next: "Execute o script com o psql: removê-lo executaria as instruções restantes nesta conexão, que pode não ser o banco de dados que ele seleciona."
+        self_managed: "Este script gerencia suas próprias transações (%{keyword} na linha %{line}), então não pode ser executado em uma única transação."
+        self_managed_next: "Desative “Executar em uma única transação”; as próprias instruções do script decidem então o que é salvo."
+        read_only:
+          one: "Esta conexão é somente leitura, e %{count} instrução do script altera dados, estrutura ou permissões."
+          many: "Esta conexão é somente leitura, e %{count} instruções do script alteram dados, estrutura ou permissões."
+        read_only_next: "Abra uma conexão de leitura e escrita para executá-lo. Um script que apenas lê pode ser executado aqui."
+      configure:
+        file: "Arquivo: %{file} (script SQL)"
+        script_label: "Script"
+        script_summary:
+          one: "%{count} instrução, %{size}"
+          many: "%{count} instruções, %{size}"
+        preview_label: "Pré-visualização"
+        preview_more:
+          one: "e mais %{count} instrução"
+          many: "e mais %{count} instruções"
+        preview_hint: "A etiqueta é a classificação que o editor usa. DELETE e UPDATE sem WHERE estão marcados."
+        preview_sequence_hint: "Instruções que alteram uma sequência (setval, nextval, ALTER SEQUENCE) contam como Escrita, então uma conexão somente leitura as recusa."
+        no_where: "Sem WHERE"
+        on_error_label: "Em caso de erro"
+        on_error_stop: "Parar no primeiro erro"
+        on_error_continue: "Continuar após erros"
+        on_error_stop_hint: "A execução para na primeira instrução que falha. As instruções seguintes não são executadas."
+        on_error_continue_hint: "Todas as instruções são executadas. As que falham são listadas no final e as outras são mantidas."
+        transaction_label: "Transação"
+        transaction_checkbox: "Executar em uma única transação"
+        transaction_hint: "Se uma instrução falhar, as alterações feitas na transação são desfeitas. Nada é salvo até que a última instrução tenha sucesso. Alterações de sequências (setval, nextval) não são desfeitas por um rollback."
+        transaction_unchecked_hint: "Cada instrução é executada por conta própria e salva ao ser executada, então uma falha mantém as instruções que já foram executadas."
+        transaction_off_continue: "Desativada porque uma instrução com falha aborta a transação nesta conexão, então a execução não poderia continuar depois dela. Escolha “Parar no primeiro erro” para executar em uma única transação."
+        transaction_unavailable: "Uma única transação não está disponível: esta conexão não oferece suporte a transações. Cada instrução é executada por conta própria e salva ao ser executada, então uma falha mantém as instruções que já foram executadas."
+        transaction_self_managed_commit: "Desativada porque este script gerencia suas próprias transações (%{keyword} na linha %{line}). Ele é executado como está: cada %{keyword} nele salva as alterações anteriores."
+        transaction_self_managed: "Desativada porque este script gerencia suas próprias transações (%{keyword} na linha %{line}). Ele é executado como está: suas próprias instruções de transação decidem o que é salvo."
+        ddl_commits: "CREATE, ALTER e DROP são salvos ao serem executados nesta conexão e também salvam todas as instruções anteriores. Um rollback só desfaz as alterações feitas depois da última dessas instruções."
+      footer:
+        read_only: "Continuar está desativado: a conexão é somente leitura."
+        running_transaction: "Cancelar execução para após a instrução em andamento. As alterações transacionais são desfeitas; as alterações de sequências (setval, nextval) não."
+        running_kept: "Cancelar execução para após a instrução em andamento. As instruções já executadas são mantidas."
+        cancelling_transaction: "Aguardando a instrução em andamento parar. Depois a transação é desfeita."
+        cancelling_kept: "Aguardando a instrução em andamento parar. As instruções já executadas são mantidas."
+      confirm:
+        destructive_lead:
+          one: "Este script tem %{count} instrução destrutiva de %{total}:"
+          many: "Este script tem %{count} instruções destrutivas de %{total}:"
+        plain_lead:
+          one: "Este script tem %{count} instrução, nenhuma destrutiva. Ele será executado nesta conexão:"
+          many: "Este script tem %{count} instruções, nenhuma destrutiva. Ele será executado nesta conexão:"
+        warning: "Instruções destrutivas não podem ser desfeitas depois que o script termina. Confirme para continuar."
+        danger_line: "%{count} × %{message}"
+        first_label: "Primeiras %{shown} de %{total}"
+        first_line: "#%{index} %{snippet}"
+        how_transaction: "Ele é executado em uma única transação e para no primeiro erro."
+        how_each_stop: "Cada instrução é salva ao ser executada, e a execução para no primeiro erro."
+        how_each_continue: "Cada instrução é salva ao ser executada, e a execução continua após erros."
+        how_self_stop: "Ele é executado como está: as próprias instruções de transação do script decidem o que é salvo, e a execução para no primeiro erro."
+        how_self_continue: "Ele é executado como está: as próprias instruções de transação do script decidem o que é salvo, e a execução continua após erros."
+        run: "Executar script"
+        proceed: "Sim, executar script"
+      running:
+        title: "Executando a instrução %{index} de %{total}"
+        current: "Instrução atual"
+        starting: "Iniciando…"
+        transaction_line: "Uma única transação: nada é salvo até que a última instrução tenha sucesso."
+        no_transaction_line: "Sem transação: cada instrução é salva ao ser executada."
+        cancel: "Cancelar execução"
+        cancelling: "Cancelando…"
+      toast:
+        completed: "Script concluído"
+      done:
+        finished:
+          one: "Script concluído: %{count} instrução executada em %{elapsed}"
+          many: "Script concluído: %{count} instruções executadas em %{elapsed}"
+        committed: "Confirmado: as alterações estão salvas."
+        saved_as_run: "Cada instrução foi salva ao ser executada."
+        with_errors: "Script concluído com erros: %{ran} de %{total} instruções executadas, %{failed} falharam"
+        with_errors_next: "As instruções executadas foram mantidas; as %{failed} que falharam foram ignoradas. Revise as instruções com falha e as seguintes que dependem delas, concilie a execução parcial e mantenha ou restaure as configurações de sessão de que o script precisa (por exemplo SET search_path ou SET NAMES) antes de executar novamente as instruções corrigidas: uma instrução posterior pode ter sido executada sobre dados que uma com falha deveria ter alterado."
+        failure_label: "#%{index} · linha %{line}"
+        cancelled: "Script cancelado após %{ran} de %{total} instruções"
+        rolled_back_cancelled: "Desfeito: as alterações transacionais foram revertidas, então nada foi salvo. Alterações de sequências (setval, nextval) não são desfeitas por um rollback."
+        cancelled_rolled_back_next: "Escolha o arquivo e execute-o novamente quando quiser."
+        nothing_ran: "Nenhuma instrução foi executada, então nada mudou."
+        cancelled_kept:
+          one: "%{count} instrução foi executada e mantida: foi salva ao ser executada."
+          many: "%{count} instruções foram executadas e mantidas: cada uma foi salva ao ser executada."
+        cancelled_kept_next: "Apague-as do arquivo antes de executá-lo novamente, ou elas serão executadas duas vezes. Mantenha ou restaure as configurações de sessão de que o script precisa (por exemplo SET search_path ou SET NAMES) para o restante."
+        stopped: "Script parado na instrução %{index} de %{total}"
+        failed_statement: "Instrução com falha · linha %{line}"
+        database_error: "Erro do banco de dados: %{error}"
+        rolled_back_before:
+          one: "Desfeito: as alterações transacionais da %{count} instrução anterior foram revertidas. Alterações de sequências (setval, nextval) não são desfeitas por um rollback."
+          many: "Desfeito: as alterações transacionais das %{count} instruções anteriores foram revertidas. Alterações de sequências (setval, nextval) não são desfeitas por um rollback."
+        rolled_back_first: "Desfeito: nada foi salvo. Alterações de sequências (setval, nextval) não são desfeitas por um rollback."
+        rolled_back_nothing_saved: "Desfeito: nada foi salvo."
+        stopped_rolled_back_next: "Corrija essa instrução no arquivo, depois escolha o arquivo e execute-o novamente."
+        kept_before:
+          one: "A %{count} instrução anterior foi executada e mantida."
+          many: "As %{count} instruções anteriores foram executadas e mantidas."
+        nothing_before_it: "Nenhuma instrução foi executada antes dela."
+        not_run_range: "As instruções %{from} a %{total} não foram executadas."
+        not_run_single: "A instrução %{index} não foi executada."
+        stopped_kept_next: "Corrija a instrução %{index} e concilie as alterações que as primeiras %{before} instruções já fizeram. Antes de executar o restante, mantenha ou restaure as configurações de sessão de que o script precisa (por exemplo SET search_path ou SET NAMES) e execute apenas as instruções restantes, ou elas serão executadas duas vezes."
+        use_transaction_next: "Ative “Executar em uma única transação” da próxima vez para evitar uma execução parcial."
+        fix_first_next: "Corrija a instrução %{index} e execute o script novamente."
+        commit_failed: "Script parado: não foi possível confirmar a transação"
+        commit_failed_next: "Verifique a conexão, depois escolha o arquivo e execute-o novamente."
+        unresolved: "O script terminou sem um resultado claro"
+        unresolved_message: "Não foi possível encerrar a transação: %{error}"
+        unresolved_next: "Verifique o estado do banco de dados antes de executar qualquer outra coisa: a transação pode continuar aberta, ou parte do script pode estar salva. Feche a conexão para encerrar uma transação aberta."
+        ddl_not_undone: "CREATE, ALTER e DROP são salvos ao serem executados nesta conexão, então um rollback não os desfez."
+        not_run: "O script não foi executado"
+        not_run_next: "Nada foi executado. Corrija a causa indicada acima e execute o script novamente."
+        partially_kept: "Salvo em parte: tudo até a instrução %{index} (linha %{line}) foi salvo, porque ela confirma por conta própria nesta conexão, e as instruções seguintes também podem ter sido salvas."
+        partially_kept_no_line: "Salvo em parte: tudo até a instrução %{index} foi salvo, porque ela confirma por conta própria nesta conexão, e as instruções seguintes também podem ter sido salvas."
+        partially_kept_next: "Verifique o banco de dados e concilie o que foi salvo antes de executar o script novamente, ou as instruções salvas serão executadas duas vezes."
+        script_rolled_back: "As instruções que o script executou fora de suas próprias transações foram salvas ao serem executadas. A transação aberta do script foi desfeita, então o que ela havia alterado ali não foi salvo. Alterações de sequências (setval, nextval) não são desfeitas por um rollback."
+        stopped_own_transaction_next: "Corrija a instrução %{index}, verifique no banco de dados quais das anteriores foram salvas e concilie as alterações. Mantenha ou restaure as configurações de sessão de que o script precisa (por exemplo SET search_path ou SET NAMES) e execute apenas o que falta, ou as instruções salvas serão executadas duas vezes."
+        cancelled_own_transaction_next: "Verifique no banco de dados quais instruções foram salvas e concilie as alterações antes de executar o script novamente, ou as instruções salvas serão executadas duas vezes."
+        possibly_open_rolled_back: "O script usou SAVEPOINT fora de uma transação, então o DBFlux emitiu um ROLLBACK caso uma tivesse ficado aberta. As alterações que o banco de dados já havia confirmado permanecem."
+        ended_without_commit: "O script terminou sem COMMIT, então sua transação aberta foi desfeita."
+        ended_without_commit_next: "Adicione um COMMIT no final do script para salvar suas alterações."
+        ended_without_commit_next_or: "Adicione um COMMIT no final do script para salvar suas alterações, ou ative “Executar em uma única transação”."
+        left_open: "O script terminou com uma transação aberta"
+        left_open_message: "Não foi possível desfazer a transação do script: %{error}"
+        left_open_next: "Uma transação ainda pode estar aberta nesta conexão. Desconecte e reconecte para encerrá-la e verifique o estado do banco de dados antes de executar qualquer outra coisa."
     mapping_mode:
       create: Criar
       existing: Existente (somente inserir)
@@ -3980,6 +4355,9 @@ form:
     detached_hook_cleanup_failed: "Falha ao liberar as tarefas de hook de teste desacopladas do perfil '%{profile_name}' (%{profile_id}); IDs de tarefa no escopo [%{task_ids}]: %{error}"
     aws_credentials_missing: "Não foi possível resolver as credenciais da AWS do perfil '%{name}'. Adicione as credenciais a ~/.aws/credentials (ou use variáveis de ambiente / função IAM) e tente novamente. O DBFlux não armazena chaves de acesso da AWS — as credenciais são lidas diretamente pelo SDK da AWS."
     pipeline_stage_failed: "Etapa do pipeline '%{stage}': %{source}"
+  task:
+    test_connection: "Testar conexão — %{name}"
+    test_connection_point_of_no_return: "A tentativa de conexão já está em andamento e não pode mais ser interrompida."
 hooks:
   kind:
     lua: "Lua"
@@ -4172,8 +4550,6 @@ modals:
     cancel: Cancelar
     confirm: Renomear
   schema_drift:
-    lead: "%{table} difere do schema em cache."
-    title: O schema mudou desde que esta aba foi aberta
     column_header: Coluna
     local_header: Em cache
     remote_header: Agora
@@ -4192,10 +4568,13 @@ modals:
       primary_key: (chave primária)
       foreign_keys: (chaves estrangeiras)
       nullable: anulável
-    continue_stale: Continuar com o schema desatualizado
     cancel: Cancelar
-    refreshing: Atualizando…
-    refresh: Atualizar e executar novamente
+    edit:
+      title: "A tabela mudou desde que foi carregada"
+      pk_lead: "A chave primária de %{table} não é mais a que esta grade usa para salvar, então nada foi enviado."
+      gone_lead: "%{table} não existe mais, então nada foi enviado."
+      discard_note: "Recarregar a tabela descarta suas edições pendentes, porque as identidades das linhas foram tomadas com a chave antiga. Cancelar as mantém pendentes e não salvas."
+      reload: "Recarregar tabela"
   tunnel_auth:
     hide_passphrase: "Ocultar senha"
     show_passphrase: "Mostrar senha"
@@ -4279,6 +4658,12 @@ palette:
       name: "Adicionar pasta externa de scripts…"
     toggle_comment:
       name: Alternar comentário de linha
+    format_query:
+      name: Formatar consulta
+    insert_snippet:
+      name: "Inserir snippet"
+    go_to_query_error:
+      name: Ir para o erro da consulta
     open_history:
       name: Abrir histórico de consultas
     cancel_query:
@@ -4295,6 +4680,8 @@ palette:
       name: Mover aba para a direita
     export_results:
       name: Exportar resultados
+    results_copy_as_markdown:
+      name: Copiar como Markdown
     open_connection_manager:
       name: Abrir gerenciador de conexões
     disconnect:
@@ -4414,9 +4801,16 @@ settings:
       milliseconds: "ms"
     header:
       title: Geral
-      subtitle: "Aparência, inicialização, atualização e a rede de segurança para instruções perigosas."
+      subtitle: "Inicialização, atualização e a rede de segurança para instruções perigosas."
     appearance:
-      group: Aparência
+      subtitle: "Tema, cor de destaque, densidade, idioma, fontes e barras de rolagem."
+      accent:
+        label: "Cor de destaque"
+        dark: "Escuro"
+        light: "Claro"
+        reset: "Redefinir"
+        error: "Use uma cor como #RRGGBB."
+        help: "Botões primários, caixas marcadas, a barra de progresso, o cursor de texto, a seleção, o anel de foco e as linhas selecionadas. As cores de sintaxe mantêm as suas."
     startup:
       group: "Inicialização e sessão"
     refresh:
@@ -4570,6 +4964,9 @@ settings:
         "8s": "8 segundos"
         "15s": "15 segundos"
         never: "Manter até dispensar"
+    mcp_approval_notifications:
+      label: "Notificar quando um agente MCP solicitar aprovação"
+      hint: "Mostra uma notificação da área de trabalho, ou um aviso no app quando o DBFlux está em foco."
     share_stable_db:
       label: Usar o banco de dados estável
       error: Falha ao atualizar a configuração de banco de dados compartilhado
@@ -4696,6 +5093,9 @@ settings:
       open_script_file: Abrir arquivo de script…
       add_external_scripts_folder: "Adicionar pasta externa de scripts…"
       toggle_comment: Alternar comentário de linha
+      format_query: Formatar consulta
+      insert_snippet: "Inserir snippet"
+      go_to_query_error: Ir para o erro da consulta
       export_results: Exportar resultados
       clear_filter: Limpar filtro
       next_result_tab: Próxima aba de resultado
@@ -4712,6 +5112,7 @@ settings:
       results_duplicate_row: Duplicar linha
       results_copy_row: Copiar linha
       results_copy_cell: Copiar célula
+      results_copy_as_markdown: Copiar como Markdown
       toggle_record_view: Alternar visão de registro
       cycle_document_view: Alternar árvore / tabela / JSON
       cycle_result_view: "Alternar visão do resultado"
@@ -4719,6 +5120,8 @@ settings:
       toggle_row_inspector: Alternar inspetor de linha
       find_similar_rows: Encontrar linhas semelhantes
       results_set_null: Definir célula como NULL
+      results_set_default: "Definir a célula como o padrão da coluna"
+      results_toggle_expression: "Alternar editor literal / expressão"
       open_context_menu: Abrir menu de contexto
       open_pane_actions: Abrir ações do painel
       menu_up: Menu para cima
@@ -5081,6 +5484,9 @@ settings:
       get_pending_execution:
         name: Obter pendente
         description: Recupera os detalhes de uma execução pendente específica
+      wait_for_approval:
+        name: Aguardar aprovação
+        description: Aguarda até que uma execução pendente seja aprovada, rejeitada ou expire
       query_audit_logs:
         name: Consultar logs de auditoria
         description: Pesquisa e filtra a trilha de auditoria
@@ -5436,12 +5842,66 @@ settings:
       save_failed_copy: "Falha ao salvar: %{error}"
     toast:
       saved: Configurações de auditoria salvas.
+  snippets:
+    header:
+      title: "Snippets"
+      subtitle: "Modelos que você insere no editor de consultas por prefixo ou pelo seletor de snippets. Cada snippet pertence a uma linguagem de consulta."
+    list:
+      new: "Novo snippet"
+      empty: "Ainda não há snippets"
+      builtin: "Integrado"
+    empty:
+      title: "Ainda não há snippets"
+      hint: "Crie um para inseri-lo pelo menu de autocompletar ou pelo seletor de snippets."
+    form:
+      group:
+        snippet: "Snippet"
+        body: "Corpo"
+      name: "Nome"
+      name_placeholder: "Nome do snippet"
+      prefix: "Prefixo"
+      prefix_placeholder: "prefixo"
+      prefix_hint: "Digite-o no editor para ver o snippet no menu de autocompletar"
+      language: "Linguagem"
+      language_hint: "Os snippets só aparecem nos editores desta linguagem"
+      body: "Corpo"
+      body_hint: "Use $1, $2… para os campos, ${1:padrão} para um campo com valor padrão e $0 para onde o cursor termina. Repetir um número espelha esse campo."
+    language:
+      sql: "SQL"
+    action:
+      save: "Salvar"
+      update: "Atualizar"
+      delete: "Excluir"
+      cancel: "Cancelar"
+    delete:
+      title: "Excluir snippet"
+      message: "Tem certeza de que deseja excluir o snippet \"%{name}\"?"
+    validation:
+      name_required: "O nome é obrigatório"
+      prefix_required: "O prefixo é obrigatório"
+      body_required: "O corpo é obrigatório"
+      duplicate_prefix: "Outro snippet de %{language} já usa o prefixo %{prefix}"
+      parse:
+        unclosed_placeholder: "Marcador não fechado na linha %{line}, coluna %{column}: %{excerpt}"
+        nested_placeholder: "Marcador aninhado na linha %{line}, coluna %{column}: %{excerpt}"
+        unsupported_choice: "Opções não são suportadas na linha %{line}, coluna %{column}: %{excerpt}"
+        unsupported_variable: "Variáveis não são suportadas na linha %{line}, coluna %{column}: %{excerpt}"
+        invalid_placeholder: "Marcador inválido na linha %{line}, coluna %{column}: %{excerpt}"
+    toast:
+      saved: "Snippet salvo"
+      deleted: "Snippet excluído"
+    error:
+      save: "Não foi possível salvar o snippet"
+      delete: "Não foi possível excluir o snippet"
+      load: "Não foi possível carregar os snippets"
   nav:
     no_results: "Nenhuma configuração corresponde"
     search_placeholder: "Buscar configurações"
     general_group: Geral
     general: Geral
+    appearance: Aparência
     keybindings: Atalhos de teclado
+    snippets: "Snippets"
     updates: Atualizações
     audit: Auditoria
     about: Sobre
@@ -5543,6 +6003,9 @@ sidebar:
     copy_path: Copiar caminho
     copy_column_name: Copiar nome da coluna
     copy_field_name: Copiar nome do campo
+    copy_table_name: Copiar nome da tabela
+    copy_view_name: Copiar nome da view
+    copy_collection_name: Copiar nome da coleção
     schema_diff_unsupported: A comparação de schema só está disponível para conexões relacionais.
     new_dashboard: Novo dashboard…
     import_dashboard: Importar dashboard de JSON…
@@ -5619,6 +6082,14 @@ sidebar:
         opening_access: "Pipeline: abrindo o acesso (%{method})"
         connecting: "Pipeline: conectando o driver (%{driver})"
         fetching_schema: "Pipeline: buscando o schema"
+      step:
+        pre_connect_hooks: "Hooks pré-conexão"
+        authenticating: "Autenticando via %{provider}"
+        resolving_values: "Resolvendo valores"
+        opening_access: "Abrindo o túnel"
+        connecting: "Conectando o driver"
+        fetching_schema: "Buscando o schema"
+        post_connect_hooks: "Hooks pós-conexão"
     listing_secret_paths: "Listando caminhos de segredos: %{name}"
   toast:
     edit_reconnect_updated: "'%{name}' atualizada"
@@ -5626,7 +6097,7 @@ sidebar:
     edit_reconnect_now: Reconectar agora
     edit_reconnect_later: Depois
     connection_already_pending: A conexão já está pendente
-    operation_started_elsewhere: Operação iniciada por outra thread
+    drop_target_busy: "Outra operação nesta base de dados ainda está em andamento. Aguarde até que termine antes de excluir."
     background_task_limit: Há tarefas em segundo plano demais em execução, aguarde
     connection_cancelled_by_hook: Conexão cancelada pelo hook
     connection_cancelled_by_post_connect_hook: Conexão cancelada pelo hook de pós-conexão
@@ -5635,6 +6106,7 @@ sidebar:
     disconnected_hook_error: "Desconectado de %{name}, mas %{error}"
     profile_not_found: Perfil não encontrado
     schema_drop_cancelled: Remoção do schema cancelada
+    schema_drop_cancelled_after_release: "A remoção de \"%{database}\" foi cancelada e nada foi removido, mas o DBFlux já havia liberado a conexão com ele. Selecione o banco de dados na barra lateral para conectar novamente."
     drop_failed: "Falha ao remover: %{error}"
     reveal_failed: "Falha ao mostrar no gerenciador de arquivos: %{error}"
     schema_snapshot_failed: "Falha ao capturar o snapshot do schema: %{error}"
@@ -5834,6 +6306,7 @@ status_bar:
   ready: "Pronto"
   connected_to: "Conectado a %{name}"
   tasks_failed: "%{count} com falha"
+  tasks_cancelling: "%{count} cancelando"
   background_tasks:
     one: "1 tarefa em segundo plano"
     many: "%{count} tarefas em segundo plano"
@@ -5864,6 +6337,51 @@ tasks_panel:
   collapse: "Ocultar o painel de tarefas"
   empty: Nenhuma tarefa em segundo plano
   output_truncated: "… saída truncada no painel"
+  query_cancel_unsupported: "%{driver} não permite cancelar um comando em execução."
+  query_cancel_not_sent: "Não foi possível enviar o pedido de cancelamento para %{driver}: %{error}. Tente cancelar novamente."
+  query_cancel_rejected: "%{driver} não aceitou o pedido de cancelamento: %{error}. A consulta continua em execução até terminar."
+  drop_point_of_no_return: "O DROP chegou à etapa de envio e não pode mais ser cancelado."
+  mutation_point_of_no_return: "As alterações são aplicadas sem transação e não podem mais ser canceladas."
+  cancelling_count: "%{count} cancelando"
+  cancelling_badge: "Cancelando…"
+  cancelling_reason_query: "Cancelamento solicitado. Aguardando o servidor confirmar que a consulta parou."
+  cancelling_reason: "Cancelamento solicitado. Aguardando o trabalho confirmar que parou."
+  stage_waiting: "Aguardando"
+  stage_not_started: "Não iniciada"
+  stage_cancelled: "Cancelada"
+  stage_failed: "Com falha"
+  cancelled_with_stages: "Cancelada com suas etapas."
+  cancelled_with_stages_stopped: "Cancelada com suas etapas. %{stage} foi interrompida; as etapas seguintes não foram iniciadas."
+  kind_with_database: "%{kind}: %{database}"
+  kind_mcp_tool: "MCP · %{tool}"
+  mcp_client_details: "Cliente MCP: %{client}"
+  mcp_point_of_no_return: "A chamada já enviou sua instrução e não pode mais ser cancelada."
+  mcp_cancel_not_tracked: "O DBFlux parou de acompanhar esta chamada, então não pode cancelá-la."
+  mcp_execution_failed: "A chamada à ferramenta MCP falhou."
+  mcp_execution_failed_after_cancel: "A chamada à ferramenta MCP terminou com erro depois que o cancelamento foi solicitado."
+  mcp_cancel_already_finished: "A chamada à ferramenta MCP já terminou."
+  mcp_execution_lost: "O processo MCP parou de informar esta chamada, então seu resultado é desconhecido."
+  kind:
+    query: "Consulta"
+    connect: "Conectar"
+    disconnect: "Desconectar"
+    switch_database: "Trocar de banco de dados"
+    load_schema: "Carregar esquema"
+    schema_refresh: "Atualizar esquema"
+    schema_drop: "Remover"
+    export: "Exportar"
+    import: "Importar"
+    migrate: "Migrar"
+    key_scan: "Varredura de chaves"
+    key_get: "Leitura de chave"
+    key_mutation: "Alteração de chave"
+    dump_analysis: "Análise de dump"
+    test_connection: "Testar conexão"
+    mcp: "MCP"
+    hook_pre_connect: "Hook pré-conexão"
+    hook_post_connect: "Hook pós-conexão"
+    hook_pre_disconnect: "Hook pré-desconexão"
+    hook_post_disconnect: "Hook pós-desconexão"
 toast:
   action:
     copy: Copiar
@@ -6006,6 +6524,9 @@ notifications:
     title: Tudo em dia
     message: Aprovações, atualizações e tarefas com falha aparecem aqui. Os itens lidos são mantidos até você limpá-los.
   approval:
+    alert_title: "Aprovação solicitada"
+    alert_body: "%{client} quer executar %{tool} (%{classification}) em %{connection}"
+    alert_body_many: "%{count} solicitações MCP aguardam sua aprovação"
     meta: "%{connection} · %{client} · %{waiting}"
     review: Revisar
   update:

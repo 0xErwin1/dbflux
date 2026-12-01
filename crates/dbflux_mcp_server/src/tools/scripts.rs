@@ -453,6 +453,11 @@ where
         "execute_script: read-only enforcement was refused ({reason}); governing the script as a write"
     );
 
+    // The refused attempt ran nothing and its usage capability is spent, so the
+    // retry takes a fresh telemetry attempt after its own authorization.
+    #[cfg(feature = "telemetry")]
+    crate::telemetry_usage::reopen_call_claim();
+
     match attempt(ExecutionClassification::Write, ReadOnlyEnforcement::None).await {
         ScriptAttempt::Completed(result) => result,
         ScriptAttempt::ReadOnlyRefused(reason) => Err(ErrorData::internal_error(reason, None)),
@@ -487,15 +492,17 @@ async fn run_script_query(
         read_only,
     };
 
-    let outcome = DbFluxServer::execute_connection_blocking(connection, move |connection| {
-        match connection.execute(&request) {
+    let outcome = DbFluxServer::execute_connection_blocking(
+        connection,
+        crate::execution::DriverWork::for_classification(classification),
+        move |connection| match connection.execute(&request) {
             Ok(result) => Ok(Ok(result)),
             Err(DbError::NotSupported(reason)) if request.read_only.is_required() => {
                 Ok(Err(reason))
             }
             Err(error) => Err(format!("Query execution failed: {}", error)),
-        }
-    })
+        },
+    )
     .await?;
 
     let result = match outcome {

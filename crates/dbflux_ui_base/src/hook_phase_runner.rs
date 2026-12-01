@@ -3,8 +3,8 @@ use dbflux_app::hook_executor::CompositeExecutor;
 use dbflux_core::observability::actions::{HOOK_EXECUTE, HOOK_EXECUTE_FAILED};
 use dbflux_core::{
     CancelToken, ConnectionHook, DetachedProcessHandle, HookContext, HookExecutor, HookKind,
-    HookPhase, HookResult, OutputReceiver, ProcessExecutionError, TaskId, TaskKind,
-    detached_process_channel, execute_streaming_process, output_channel,
+    HookPhase, HookResult, OutputReceiver, ProcessExecutionError, TaskId, TaskKind, TaskRequest,
+    TaskTarget, detached_process_channel, execute_streaming_process, output_channel,
 };
 use gpui::{AsyncApp, Entity};
 use std::collections::BTreeSet;
@@ -52,9 +52,19 @@ impl DetachedHookCleanupError {
 #[derive(Clone, Default)]
 pub struct DetachedHookScope {
     task_ids: Arc<Mutex<BTreeSet<TaskId>>>,
+    parent: Option<TaskId>,
 }
 
 impl DetachedHookScope {
+    /// A scope whose detached hook tasks start as children of `parent`, so
+    /// cancelling the parent cancels them.
+    pub fn for_parent(parent: TaskId) -> Self {
+        Self {
+            task_ids: Arc::default(),
+            parent: Some(parent),
+        }
+    }
+
     fn register(&self, task_id: TaskId) {
         #[expect(
             clippy::expect_used,
@@ -104,7 +114,12 @@ impl DetachedHookScope {
         }
     }
 
-    #[cfg_attr(test, allow(dead_code))]
+    /// Cancels the detached hook tasks this scope registered and no others,
+    /// leaving hooks of a concurrent attempt for the same profile running.
+    pub fn cancel_registered(&self, state: &mut AppStateEntity, profile_id: Uuid) -> usize {
+        state.cancel_detached_hook_tasks_in(profile_id, &self.task_ids())
+    }
+
     fn task_ids(&self) -> Vec<TaskId> {
         #[expect(
             clippy::expect_used,
@@ -406,6 +421,35 @@ async fn drain_task_output(
     }
 }
 
+/// The task of a detached hook process: a child of the scope's parent
+/// task when it has one, so cancelling that task cancels the hook.
+fn detached_hook_task_request(
+    scope: &DetachedHookScope,
+    phase: HookPhase,
+    profile_id: Uuid,
+    profile_name: &str,
+    description: &str,
+) -> TaskRequest {
+    let request = TaskRequest::new(
+        TaskKind::Hook { phase },
+        format!(
+            "Hook Process: {} — {} — {}",
+            phase.label(),
+            profile_name,
+            description
+        ),
+    )
+    .target(TaskTarget {
+        profile_id,
+        database: None,
+    });
+
+    match scope.parent {
+        Some(parent) => request.parent(parent),
+        None => request,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_detached_hook_task(
     app_state: Entity<AppStateEntity>,
@@ -422,16 +466,10 @@ fn start_detached_hook_task(
 
     let (task_id, cancel_token) = cx.update(|cx| {
         app_state.update(cx, |state, cx| {
-            let task = state.start_task_for_profile(
-                TaskKind::Hook { phase },
-                format!(
-                    "Hook Process: {} — {} — {}",
-                    phase.label(),
-                    profile_name,
-                    description
-                ),
-                Some(profile_id),
-            );
+            let request =
+                detached_hook_task_request(&scope, phase, profile_id, profile_name, &description);
+            let handle = state.start_task_handle(request);
+            let task = (handle.id(), handle.token().clone());
             state.register_detached_hook_task(profile_id, task.0);
             cx.emit(AppStateChanged);
             task
@@ -862,12 +900,18 @@ where
             let succeeded = hook_result
                 .as_ref()
                 .is_ok_and(|output: &HookResult| output.is_success());
-            let failure_message = if succeeded {
+            // The executor kills the child and returns `Err` when the parent
+            // token fires, which is a cancellation and not a hook failure.
+            let cut_short_by_parent = hook_result.is_err()
+                && parent_cancel
+                    .as_ref()
+                    .is_some_and(CancelToken::is_cancelled);
+            let failure_message = if succeeded || cut_short_by_parent {
                 None
             } else {
                 Some(hook.failure_message(phase, &hook_result))
             };
-            (succeeded, failure_message, false)
+            (succeeded, failure_message, cut_short_by_parent)
         };
 
         let details = if detached_started {
@@ -878,7 +922,10 @@ where
 
         cx.update(|cx| {
             app_state.update(cx, |state, cx| {
-                if let Some(message) = &failure_message {
+                if cancelled && !detached_started {
+                    state.append_task_details(task_id, details.clone());
+                    state.settle_task_discarded(task_id);
+                } else if let Some(message) = &failure_message {
                     state.fail_task_with_details(task_id, message.clone(), details.clone());
                 } else {
                     state.complete_task_with_details(task_id, details.clone());
@@ -1090,6 +1137,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cancelling_a_scope_leaves_another_scopes_hook_tasks_running(cx: &mut TestAppContext) {
+        let app_state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let cancelled_attempt = DetachedHookScope::default();
+        let retry_attempt = DetachedHookScope::default();
+
+        let (cancelled_token, retry_token) = cx.update(|cx| {
+            app_state.update(cx, |state, _| {
+                let (cancelled_task, cancelled_token) = state.start_task_for_profile(
+                    dbflux_core::TaskKind::Hook {
+                        phase: HookPhase::PreConnect,
+                    },
+                    "cancelled attempt hook".to_string(),
+                    Some(profile_id),
+                );
+                let (retry_task, retry_token) = state.start_task_for_profile(
+                    dbflux_core::TaskKind::Hook {
+                        phase: HookPhase::PreConnect,
+                    },
+                    "retry hook".to_string(),
+                    Some(profile_id),
+                );
+                state.register_detached_hook_task(profile_id, cancelled_task);
+                state.register_detached_hook_task(profile_id, retry_task);
+                cancelled_attempt.register(cancelled_task);
+                retry_attempt.register(retry_task);
+
+                assert_eq!(cancelled_attempt.cancel_registered(state, profile_id), 1);
+                (cancelled_token, retry_token)
+            })
+        });
+
+        assert!(cancelled_token.is_cancelled());
+        assert!(!retry_token.is_cancelled());
+
+        let remaining = cx.update(|cx| {
+            app_state.update(cx, |state, _| state.cancel_detached_hook_tasks(profile_id))
+        });
+        assert_eq!(
+            remaining, 1,
+            "the retry's hook stays registered for the profile"
+        );
+        assert!(retry_token.is_cancelled());
+    }
+
+    #[gpui::test]
     fn run_hook_phase_continues_in_order_after_warn_and_ignore(cx: &mut TestAppContext) {
         let app_state = test_app_state(cx);
         let profile_id = Uuid::new_v4();
@@ -1138,6 +1231,77 @@ mod tests {
         );
     }
 
+    /// Cancels the parent token while the blocking hook runs and then fails
+    /// the way the process executor does when it kills the child.
+    #[derive(Clone)]
+    struct CancelledByParentExecutor {
+        parent: CancelToken,
+    }
+
+    impl HookExecutor for CancelledByParentExecutor {
+        fn execute_hook(
+            &self,
+            _hook: &ConnectionHook,
+            _context: &HookContext,
+            _cancel_token: &CancelToken,
+            _parent_cancel_token: Option<&CancelToken>,
+            _output: Option<&OutputSender>,
+            _detached: Option<&DetachedProcessSender>,
+        ) -> Result<HookResult, String> {
+            self.parent.cancel();
+            Err("hook cancelled".to_string())
+        }
+    }
+
+    #[gpui::test]
+    fn a_blocking_hook_cut_short_by_the_parent_cancel_settles_cancelled(cx: &mut TestAppContext) {
+        let app_state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let parent = CancelToken::new();
+        let executor = CancelledByParentExecutor {
+            parent: parent.clone(),
+        };
+        let scope = DetachedHookScope::default();
+        let (sender, receiver) = mpsc::channel();
+        let runner_state = app_state.clone();
+
+        cx.update(|cx| {
+            cx.spawn(async move |cx| {
+                let state = run_hook_phase_with_executor(
+                    runner_state,
+                    profile_id,
+                    "test profile".to_string(),
+                    HookPhase::PreConnect,
+                    vec![hook("slow", HookFailureMode::Disconnect)],
+                    hook_context(profile_id),
+                    Some(parent),
+                    &scope,
+                    executor,
+                    cx,
+                )
+                .await;
+                sender.send(state).expect("test result receiver");
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            receiver.try_recv().expect("runner must finish"),
+            HookPhaseState::Cancelled
+        );
+        let status = cx.update(|cx| {
+            app_state
+                .read(cx)
+                .tasks()
+                .recent_tasks(10)
+                .into_iter()
+                .find(|task| matches!(task.kind, TaskKind::Hook { .. }))
+                .map(|task| task.status)
+        });
+        assert_eq!(status, Some(TaskStatus::Cancelled));
+    }
+
     #[gpui::test]
     fn run_hook_phase_disconnect_aborts_before_later_hook(cx: &mut TestAppContext) {
         let app_state = test_app_state(cx);
@@ -1183,6 +1347,55 @@ mod tests {
             *invocations.lock().expect("test executor poisoned"),
             vec!["fail-disconnect"],
         );
+    }
+
+    #[gpui::test]
+    fn a_detached_hook_of_a_scope_with_a_parent_is_cancelled_with_that_parent(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+
+        app_state.update(cx, |state, _| {
+            let (parent, _) =
+                state.start_task_for_profile(TaskKind::Connect, "connect", Some(profile_id));
+            let scope = DetachedHookScope::for_parent(parent);
+            let hook = state
+                .start_task_handle(super::detached_hook_task_request(
+                    &scope,
+                    HookPhase::PreConnect,
+                    profile_id,
+                    "orders",
+                    "ssh -N tunnel",
+                ))
+                .id();
+
+            let snapshot = state.tasks().get(hook).expect("hook task");
+            assert_eq!(snapshot.parent_id, Some(parent));
+            assert_eq!(snapshot.profile_id, Some(profile_id));
+
+            assert!(state.cancel_task(parent));
+            assert_eq!(
+                state.tasks().get(hook).map(|task| task.status),
+                Some(TaskStatus::Cancelled),
+                "cancelling the parent cancels its detached hook"
+            );
+
+            let orphan = state
+                .start_task_handle(super::detached_hook_task_request(
+                    &DetachedHookScope::default(),
+                    HookPhase::PreConnect,
+                    profile_id,
+                    "orders",
+                    "ssh -N tunnel",
+                ))
+                .id();
+            assert_eq!(
+                state.tasks().get(orphan).and_then(|task| task.parent_id),
+                None,
+                "a scope without a parent starts top-level hooks"
+            );
+        });
     }
 
     #[gpui::test]

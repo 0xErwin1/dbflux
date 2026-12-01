@@ -27,7 +27,7 @@ use dbflux_storage::repositories::viz_dashboards::DashboardsRepository;
 use dbflux_storage::repositories::viz_saved_chart_binding_y::SavedChartBindingYRepository;
 use dbflux_storage::repositories::viz_saved_chart_series::SavedChartSeriesRepository;
 use dbflux_storage::repositories::viz_saved_charts::SavedChartsRepository;
-use dbflux_storage::{DocumentQueryRepo, SavedQueryRepo};
+use dbflux_storage::{DocumentQueryRepo, SavedQueryRepo, SnippetRepo};
 
 #[cfg(feature = "mcp")]
 use dbflux_mcp::{
@@ -110,6 +110,8 @@ pub struct AppState {
     general_settings: GeneralSettings,
     update_settings: crate::updates::UpdateSettings,
     update_check: crate::updates::UpdateCheckState,
+    #[cfg(feature = "telemetry")]
+    telemetry: Option<crate::telemetry::TelemetryScheduler>,
     driver_overrides: HashMap<DriverKey, GlobalOverrides>,
     driver_settings: HashMap<DriverKey, FormValues>,
     hook_definitions: HashMap<String, EditableGlobalHook>,
@@ -117,6 +119,7 @@ pub struct AppState {
     scripts_directory_diagnostics: Vec<ScriptsDirectoryDiagnostic>,
     protected_hook_rows: Vec<crate::config_loader::ProtectedHookRow>,
     detached_hook_tasks: HashMap<Uuid, HashSet<TaskId>>,
+    cancel_dispatch_failures: CancelFailureSink,
     auth_provider_registry: AuthProviderRegistry,
     secret_provider_registry: crate::secret_provider_registry::SecretProviderRegistry,
     history_manager: crate::history_manager_sqlite::HistoryManager,
@@ -164,11 +167,91 @@ pub struct AppState {
     pub saved_query_repo: Arc<SavedQueryRepo>,
     /// Repository for `qry_saved_document_queries`.
     pub document_query_repo: Arc<DocumentQueryRepo>,
+    /// Repository for `snp_snippets`.
+    pub snippet_repo: Arc<SnippetRepo>,
     /// Repository for `sch_schema_snapshots` and its child tables.
     pub schema_snapshot_repo: Arc<SchemaSnapshotRepo>,
 }
 
 impl AppState {
+    /// Explicit foreground initialization only; constructor/startup neither
+    /// reads endpoint configuration nor constructs a blocking HTTP client.
+    #[cfg(feature = "telemetry")]
+    pub fn initialize_telemetry(
+        &mut self,
+        config: crate::telemetry::TelemetryConfig,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.initialize_telemetry_inner(config, crate::telemetry::BuildIdentity::compiled(), now)
+    }
+
+    /// Test-only seam: the same initialization with a caller-supplied identity,
+    /// so a composition test can drive a scheduler that admits a fixture RC
+    /// build (`BuildIdentity::compiled()` rejects dev versions, which would
+    /// leave every delivery permanently `Skipped(UnsupportedBuild)`). Production
+    /// and telemetry-off builds do not contain this method.
+    #[cfg(all(feature = "telemetry", any(test, feature = "test-support")))]
+    pub fn initialize_telemetry_with_identity(
+        &mut self,
+        config: crate::telemetry::TelemetryConfig,
+        identity: Result<crate::telemetry::BuildIdentity, crate::telemetry::TelemetryError>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.initialize_telemetry_inner(config, identity, now)
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn initialize_telemetry_inner(
+        &mut self,
+        config: crate::telemetry::TelemetryConfig,
+        identity: Result<crate::telemetry::BuildIdentity, crate::telemetry::TelemetryError>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        if self.telemetry.is_none() {
+            self.telemetry = Some(crate::telemetry::TelemetryScheduler::new(
+                self.storage_runtime.telemetry(),
+                config,
+                identity,
+                Arc::new(self.audit_service.clone()),
+                {
+                    let audit = self.audit_service.clone();
+                    let degraded = self.audit_degraded;
+                    Arc::new(move || !degraded && audit.is_enabled())
+                },
+                now,
+            )?);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry(&self) -> Option<&crate::telemetry::TelemetryScheduler> {
+        self.telemetry.as_ref()
+    }
+
+    /// Capture the source before starting work; failures never fail the user's operation.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_usage_source(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<dbflux_core::observability::usage::UsageSource> {
+        if self.audit_degraded || !self.audit_service.is_enabled() {
+            return None;
+        }
+        match self.telemetry.as_mut()?.usage_source(now) {
+            Ok(source) => source,
+            Err(error) => {
+                log::error!("{error}");
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_mut(&mut self) -> Option<&mut crate::telemetry::TelemetryScheduler> {
+        self.telemetry.as_mut()
+    }
+
     /// Writes a profile's secret-kind field values to the OS keyring under
     /// per-field references. The matching SQLite rows store only the reference.
     ///
@@ -513,26 +596,6 @@ impl AppState {
             .get(&profile_id)
             .map(|conn| conn.redis_key_cache.is_stale(keyspace))
             .unwrap_or(true)
-    }
-
-    // --- Pending operations ---
-
-    pub fn is_operation_pending(&self, profile_id: Uuid, database: Option<&str>) -> bool {
-        self.facade
-            .connections
-            .is_operation_pending(profile_id, database)
-    }
-
-    pub fn start_pending_operation(&mut self, profile_id: Uuid, database: Option<&str>) -> bool {
-        self.facade
-            .connections
-            .start_pending_operation(profile_id, database)
-    }
-
-    pub fn finish_pending_operation(&mut self, profile_id: Uuid, database: Option<&str>) {
-        self.facade
-            .connections
-            .finish_pending_operation(profile_id, database);
     }
 
     // --- Connect failures ---
@@ -975,15 +1038,6 @@ impl AppState {
             .capture_database_refresh_guard(profile_id, database)
     }
 
-    pub fn database_refresh_guard_is_same_session(
-        &self,
-        guard: &dbflux_core::DatabaseRefreshGuard,
-    ) -> bool {
-        self.facade
-            .connections
-            .database_refresh_guard_is_same_session(guard)
-    }
-
     pub fn database_refresh_guard_is_current(
         &self,
         guard: &dbflux_core::DatabaseRefreshGuard,
@@ -1016,6 +1070,23 @@ impl AppState {
             .prepare_fetch_table_details(profile_id, database, schema, table)
     }
 
+    /// Prepares a fenced fetch of one table's details that ignores the cache,
+    /// for checking the table against the database as it is now. Execute it
+    /// off the UI thread, then write the result through
+    /// [`AppState::apply_fetched_table_details`], which rejects it when the
+    /// session or the table's cache changed in between.
+    pub fn prepare_refetch_table_details(
+        &self,
+        profile_id: Uuid,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<FencedTableDetailsParams, TableDetailsPrepareError> {
+        self.facade
+            .connections
+            .prepare_refetch_table_details(profile_id, database, schema, table)
+    }
+
     /// Invalidates one table's cached details and dependents and fences its older requests.
     pub fn invalidate_table_details(
         &mut self,
@@ -1027,6 +1098,11 @@ impl AppState {
         self.facade
             .connections
             .invalidate_table_details(profile_id, database, schema, table)
+    }
+
+    /// Drops every cached table's details and dependents of one connection.
+    pub fn clear_table_details(&mut self, profile_id: Uuid) -> bool {
+        self.facade.connections.clear_table_details(profile_id)
     }
 
     /// Prepares a session-fenced table-details fetch for the shared object
@@ -1042,6 +1118,17 @@ impl AppState {
         self.facade
             .connections
             .prepare_fetch_table_details_fenced(profile_id, database, schema, table)
+    }
+
+    /// Whether a failed fenced table-details fetch answered for the session,
+    /// connection and cache that are current now.
+    pub fn is_table_details_failure_current(
+        &self,
+        failure: &dbflux_core::FencedTableDetailsFailure,
+    ) -> bool {
+        self.facade
+            .connections
+            .is_table_details_failure_current(failure)
     }
 
     pub fn apply_fetched_table_details(
@@ -2081,6 +2168,69 @@ impl AppState {
         self.facade.tasks.fail_with_details(id, error, details);
     }
 
+    pub fn start_task_handle(
+        &mut self,
+        request: dbflux_core::TaskRequest,
+    ) -> dbflux_core::TaskHandle {
+        self.facade.tasks.start_handle(request)
+    }
+
+    /// Starts the task unless one of the same kind group and target is in
+    /// flight. See [`dbflux_core::TaskManager::try_start`].
+    pub fn try_start_task(
+        &mut self,
+        request: dbflux_core::TaskRequest,
+    ) -> Result<dbflux_core::TaskHandle, dbflux_core::TaskBusy> {
+        self.facade.tasks.try_start(request)
+    }
+
+    pub fn is_task_busy(
+        &self,
+        kind: dbflux_core::TaskKind,
+        target: &dbflux_core::TaskTarget,
+    ) -> bool {
+        self.facade.tasks.is_busy(kind, target)
+    }
+
+    /// Whether a claiming task is in flight on `target`, `Cancelling`
+    /// included. See [`dbflux_core::TaskRequest::claims_target`].
+    pub fn is_task_target_claimed(&self, target: &dbflux_core::TaskTarget) -> bool {
+        self.facade.tasks.is_target_claimed(target)
+    }
+
+    pub fn child_tasks(&self, id: TaskId) -> Vec<TaskSnapshot> {
+        self.facade.tasks.children_of(id)
+    }
+
+    pub fn activate_task(&mut self, id: TaskId) -> bool {
+        self.facade.tasks.activate(id)
+    }
+
+    /// A user's cancel of a task; a part that cancels its parent, such as a
+    /// stage of a connect, cancels the whole operation. See
+    /// [`dbflux_core::TaskManager::request_cancel_with_parent`].
+    pub fn request_cancel_task(&mut self, id: TaskId) -> dbflux_core::CancelRequestOutcome {
+        self.facade.tasks.request_cancel_with_parent(id)
+    }
+
+    pub fn acknowledge_task_cancelled(&mut self, id: TaskId) -> bool {
+        self.facade.tasks.acknowledge_cancelled(id)
+    }
+
+    pub fn mark_task_point_of_no_return(&mut self, id: TaskId, reason: impl Into<String>) {
+        self.facade.tasks.mark_point_of_no_return(id, reason);
+    }
+
+    /// See [`dbflux_core::TaskManager::settle_discarded`].
+    pub fn settle_task_discarded(&mut self, id: TaskId) -> bool {
+        self.facade.tasks.settle_discarded(id)
+    }
+
+    /// See [`dbflux_core::TaskManager::enter_point_of_no_return`].
+    pub fn enter_task_point_of_no_return(&mut self, id: TaskId, reason: impl Into<String>) -> bool {
+        self.facade.tasks.enter_point_of_no_return(id, reason)
+    }
+
     #[allow(dead_code)]
     pub fn cancel_task(&mut self, id: TaskId) -> bool {
         self.facade.tasks.cancel(id)
@@ -2111,6 +2261,29 @@ impl AppState {
         task_ids
             .into_iter()
             .filter(|task_id| self.facade.tasks.cancel(*task_id))
+            .count()
+    }
+
+    /// Cancels only `task_ids` among the profile's detached hook tasks, so a
+    /// caller that owns some of them leaves the rest (a retry's) running.
+    pub fn cancel_detached_hook_tasks_in(
+        &mut self,
+        profile_id: Uuid,
+        task_ids: &[TaskId],
+    ) -> usize {
+        if let Some(registered) = self.detached_hook_tasks.get_mut(&profile_id) {
+            for task_id in task_ids {
+                registered.remove(task_id);
+            }
+
+            if registered.is_empty() {
+                self.detached_hook_tasks.remove(&profile_id);
+            }
+        }
+
+        task_ids
+            .iter()
+            .filter(|task_id| self.facade.tasks.cancel(**task_id))
             .count()
     }
 
@@ -2260,25 +2433,48 @@ impl AppState {
     /// connection lock held by the running query) and callers run on the UI
     /// thread. The query's own task reports the cancellation when it ends.
     ///
-    /// Only `cancel_active` is called. Calling the cancel handle as well
-    /// sends a second server cancel request, which the server may apply to
-    /// the next statement run on the same connection.
+    /// Only the statement running at this call is cancelled; see
+    /// `dispatch_driver_cancel`.
     pub fn cancel_query_for_target(&self, target: &dbflux_core::TaskTarget) {
-        let Some(connection) = self.facade.connections.connection_for_task_target(target) else {
-            return;
-        };
+        if let Some(connection) = self.facade.connections.connection_for_task_target(target) {
+            let driver = connection.metadata().display_name.clone();
+            let statement = connection.active_query();
 
-        let spawned = std::thread::Builder::new()
-            .name("dbflux-query-cancel".to_string())
-            .spawn(move || {
-                if let Err(error) = connection.cancel_active() {
-                    log::warn!("Failed to send cancel to database: {}", error);
-                }
-            });
-
-        if let Err(error) = spawned {
-            log::warn!("Failed to start the query cancel thread: {}", error);
+            if let Err(error) =
+                dispatch_driver_cancel(connection, statement, self.cancel_dispatch_failures.clone())
+            {
+                record_cancel_failure(&self.cancel_dispatch_failures, driver, error);
+            }
         }
+    }
+
+    /// Takes the driver cancels that failed after the request had been
+    /// accepted (the driver call runs on its own thread, so the failure
+    /// cannot reach the user at dispatch time). The UI reports each one.
+    pub fn take_cancel_dispatch_failures(&self) -> Vec<CancelDispatchFailure> {
+        std::mem::take(
+            &mut *self
+                .cancel_dispatch_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Builds the cancel hook of a query task that runs on `connection`.
+    ///
+    /// The hook is bound to the connection that executes the query, not to
+    /// whatever the registry holds for the profile when the user cancels: a
+    /// reconnect in between must not send the cancel to the new connection.
+    /// A driver that does not declare `QUERY_CANCELLATION` yields
+    /// `CancelOutcome::NotSupported` worded by `messages`. `None` is a query
+    /// on its own session, where interrupting the shared connection would hit
+    /// unrelated work; the hook then only requests the stop.
+    pub fn query_cancel_hook(
+        &self,
+        connection: Option<Arc<dyn dbflux_core::Connection>>,
+        messages: CancelMessages,
+    ) -> dbflux_core::CancelHook {
+        driver_cancel_hook(connection, self.cancel_dispatch_failures.clone(), messages)
     }
 
     /// Sends a driver-level cancel for a running query task.
@@ -2327,9 +2523,10 @@ impl AppState {
     }
 
     /// Cancels the running query tasks selected like [`Self::running_query_tasks`],
-    /// sending the driver-level cancel before marking each task cancelled.
+    /// through each task's own cancel request, so a driver that cannot cancel
+    /// keeps its task running.
     ///
-    /// Returns the number of tasks that were cancelled.
+    /// Returns the number of tasks that accepted the cancel.
     pub fn cancel_running_query_tasks(&mut self, profile_id: Option<Uuid>) -> usize {
         let task_ids: Vec<TaskId> = self
             .running_query_tasks(profile_id)
@@ -2340,43 +2537,53 @@ impl AppState {
         let mut cancelled = 0;
 
         for task_id in task_ids {
-            self.cancel_query_for_task(task_id);
-
-            if self.facade.tasks.cancel(task_id) {
-                cancelled += 1;
+            match self.facade.tasks.request_cancel(task_id) {
+                // A task with a driver hook sent the cancel itself. One
+                // without a hook finished on the spot and still needs the
+                // driver told.
+                dbflux_core::CancelRequestOutcome::Cancelled => {
+                    self.cancel_query_for_task(task_id);
+                    cancelled += 1;
+                }
+                dbflux_core::CancelRequestOutcome::Cancelling => cancelled += 1,
+                _ => {}
             }
         }
 
         cancelled
     }
 
+    /// Asks every in-flight connect attempt of the profile to cancel.
+    ///
+    /// The attempt owns its stages and detached hooks as child tasks, so the
+    /// request reaches them through the task hierarchy. The attempt turns
+    /// `Cancelled` once its worker stops, and only then is the profile free
+    /// for a retry, so nothing is released for it here.
+    ///
+    /// Returns how many attempts accepted the request.
     pub fn cancel_running_connect_tasks_for_profile(&mut self, profile_id: Uuid) -> usize {
-        let connect_task_ids: Vec<TaskId> = self
+        let attempts: Vec<TaskId> = self
             .facade
             .tasks
             .running_tasks()
             .into_iter()
-            .filter(|task| task.kind == TaskKind::Connect && task.profile_id == Some(profile_id))
+            .filter(|task| {
+                task.kind == TaskKind::Connect
+                    && task.parent_id.is_none()
+                    && task.profile_id == Some(profile_id)
+            })
             .map(|task| task.id)
             .collect();
 
-        let cancelled = connect_task_ids
-            .into_iter()
-            .filter(|task_id| self.facade.tasks.cancel(*task_id))
-            .count();
+        let mut accepted = 0;
 
-        // Clear the profile-level pending-operation entry so the sidebar can
-        // reflect the cancelled state and the user can retry without waiting
-        // for the (potentially long-running) async connect task to unwind.
-        // `finish_pending_operation` is a HashSet remove, so the eventual
-        // duplicate call from the async task's own cancellation path is a no-op.
-        if cancelled > 0 {
-            self.facade
-                .connections
-                .finish_pending_operation(profile_id, None);
+        for task_id in attempts {
+            if self.facade.tasks.cancel(task_id) {
+                accepted += 1;
+            }
         }
 
-        cancelled
+        accepted
     }
 
     pub fn connections_mut(&mut self) -> &mut HashMap<Uuid, ConnectedProfile> {
@@ -2405,6 +2612,65 @@ impl AppState {
 
     pub fn audit_service(&self) -> &dbflux_audit::AuditService {
         &self.audit_service
+    }
+
+    /// The saved telemetry level, or `None` when the optional telemetry
+    /// module is unavailable. UI surfaces use the `TelemetryLevel` re-export
+    /// and must not depend on the protocol crate.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_level(&self) -> Option<crate::telemetry::TelemetryLevel> {
+        self.telemetry
+            .as_ref()
+            .map(|scheduler| scheduler.state().level())
+    }
+
+    /// Persists the telemetry level on the storage owner, in the foreground.
+    /// Leaving Basic cancels a queued Basic delivery and Off also cancels a
+    /// queued ping; it never resets the installation identity.
+    #[cfg(feature = "telemetry")]
+    pub fn set_telemetry_level(
+        &mut self,
+        level: crate::telemetry::TelemetryLevel,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.telemetry_mut()
+            .ok_or(crate::telemetry::TelemetryError::Storage)?
+            .set_level(level, now)
+    }
+
+    /// Rotates the installation identity immediately, in the foreground.
+    /// Cancels old-identity pending work; acknowledged build history survives.
+    #[cfg(feature = "telemetry")]
+    pub fn reset_telemetry_install_id(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.telemetry_mut()
+            .ok_or(crate::telemetry::TelemetryError::Storage)?
+            .reset(now)
+    }
+
+    /// The installation identifier for display, masked to its first and last
+    /// four hex characters (`a3f9…71c2`). `None` when telemetry is unavailable.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_install_id_masked(&self) -> Option<String> {
+        let id = self
+            .telemetry
+            .as_ref()?
+            .state()
+            .install_id()
+            .simple()
+            .to_string();
+        Some(format!("{}…{}", &id[..4], &id[id.len() - 4..]))
+    }
+
+    /// Whether a delivery endpoint is configured: `None` when telemetry is
+    /// unavailable, `Some(false)` means delivery is honestly unavailable.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_delivery_configured(&self) -> Option<bool> {
+        self.telemetry
+            .as_ref()
+            .map(crate::telemetry::TelemetryScheduler::endpoint_configured)
     }
 
     /// Wires the tracing bridge's shared atomics into the audit service so that
@@ -2984,6 +3250,11 @@ impl AppState {
         &self.auth_provider_registry
     }
 
+    /// Makes `provider` available to connections and auth profiles.
+    pub fn register_auth_provider(&mut self, provider: Arc<dyn dbflux_core::DynAuthProvider>) {
+        self.auth_provider_registry.register(provider);
+    }
+
     pub fn auth_provider_by_id(
         &self,
         provider_id: &str,
@@ -3264,6 +3535,122 @@ impl AppState {
     }
 }
 
+/// A driver cancel that failed after it was dispatched, so the task could
+/// not be told: the query keeps running until it finishes on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelDispatchFailure {
+    pub driver: String,
+    pub error: String,
+}
+
+type CancelFailureSink = Arc<std::sync::Mutex<Vec<CancelDispatchFailure>>>;
+
+/// How the UI words a driver cancel that did not happen.
+#[derive(Clone, Copy)]
+pub struct CancelMessages {
+    /// The driver cannot cancel a running command (argument: driver name).
+    pub unsupported: fn(driver: &str) -> String,
+    /// The cancel could not be sent now (arguments: driver name, error).
+    pub not_sent: fn(driver: &str, error: &str) -> String,
+}
+
+fn record_cancel_failure(sink: &CancelFailureSink, driver: String, error: String) {
+    log::warn!("Failed to send cancel to {driver}: {error}");
+
+    sink.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(CancelDispatchFailure { driver, error });
+}
+
+/// Sends the driver-level cancel on its own thread: it may block on a
+/// network round trip or on the lock the running query holds.
+///
+/// Returns an error only when the thread cannot start. A failure of the
+/// driver call itself happens later, on that thread, and lands in `sink`.
+///
+/// `statement` is what the connection was running when the cancel was
+/// requested. A running statement is cancelled only while it still runs, so
+/// a cancel that reaches the driver late cannot stop the next statement. An
+/// idle connection gets no cancel. A driver that does not track its
+/// statement gets `cancel_active`.
+///
+/// The cancel handle is never called as well: it sends a second server
+/// cancel request, which the server may apply to the next statement run on
+/// the same connection.
+fn dispatch_driver_cancel(
+    connection: Arc<dyn dbflux_core::Connection>,
+    statement: dbflux_core::ActiveQuery,
+    sink: CancelFailureSink,
+) -> Result<(), String> {
+    let query = match statement {
+        dbflux_core::ActiveQuery::Idle => return Ok(()),
+        dbflux_core::ActiveQuery::Running(query) => Some(query),
+        dbflux_core::ActiveQuery::Untracked => None,
+    };
+    let driver = connection.metadata().display_name.clone();
+
+    std::thread::Builder::new()
+        .name("dbflux-query-cancel".to_string())
+        .spawn(move || {
+            let cancelled = match &query {
+                Some(query) => connection.cancel_if_running(query),
+                None => connection.cancel_active(),
+            };
+
+            if let Err(error) = cancelled {
+                record_cancel_failure(&sink, driver, error.to_string());
+            }
+        })
+        .map(|_detached| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Cancel hook that asks `connection`'s driver to stop the running query.
+/// Without a connection the hook only requests the stop.
+pub fn driver_cancel_hook(
+    connection: Option<Arc<dyn dbflux_core::Connection>>,
+    sink: CancelFailureSink,
+    messages: CancelMessages,
+) -> dbflux_core::CancelHook {
+    driver_cancel_hook_with(connection, sink, messages, dispatch_driver_cancel)
+}
+
+fn driver_cancel_hook_with(
+    connection: Option<Arc<dyn dbflux_core::Connection>>,
+    sink: CancelFailureSink,
+    messages: CancelMessages,
+    dispatch: impl Fn(
+        Arc<dyn dbflux_core::Connection>,
+        dbflux_core::ActiveQuery,
+        CancelFailureSink,
+    ) -> Result<(), String>
+    + Send
+    + Sync
+    + 'static,
+) -> dbflux_core::CancelHook {
+    Arc::new(move || {
+        let Some(connection) = connection.clone() else {
+            return dbflux_core::CancelOutcome::Requested;
+        };
+        let driver = connection.metadata().display_name.clone();
+
+        if !connection.supports(dbflux_core::DriverCapabilities::QUERY_CANCELLATION) {
+            return dbflux_core::CancelOutcome::NotSupported {
+                reason: (messages.unsupported)(&driver),
+            };
+        }
+
+        let statement = connection.active_query();
+
+        match dispatch(connection, statement, sink.clone()) {
+            Ok(()) => dbflux_core::CancelOutcome::Requested,
+            Err(error) => dbflux_core::CancelOutcome::DeliveryFailed {
+                reason: (messages.not_sent)(&driver, &error),
+            },
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3279,6 +3666,13 @@ mod tests {
         ServiceRpcApiContract,
     };
     use dbflux_driver_ipc::IpcDriver;
+
+    #[cfg(feature = "telemetry")]
+    mod telemetry;
+
+    mod target_claims;
+
+    mod query_cancel;
 
     #[test]
     fn profile_session_generation_absent_profile_is_none() {

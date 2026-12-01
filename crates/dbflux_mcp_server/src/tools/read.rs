@@ -707,10 +707,13 @@ impl DbFluxServer {
 
         let conn = connection.clone();
         #[allow(clippy::result_large_err)]
-        let query_result = tokio::task::spawn_blocking(move || conn.browse_collection(&request))
-            .await
-            .map_err(|e| format!("Blocking task failed: {}", e))?
-            .map_err(|e| CallFailure::from_driver(format!("Select error: {}", e), &e))?;
+        let query_result = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || conn.browse_collection(&request),
+        )
+        .await?
+        .map_err(|e| CallFailure::from_driver(format!("Select error: {}", e), &e))?;
 
         Ok(serialize_query_result(&query_result))
     }
@@ -768,10 +771,13 @@ impl DbFluxServer {
         let conn = connection.clone();
         log::debug!("select_data_table: spawning blocking task for browse_table");
         #[allow(clippy::result_large_err)]
-        let query_result = tokio::task::spawn_blocking(move || conn.browse_table(&request))
-            .await
-            .map_err(|e| format!("Blocking task failed: {}", e))?
-            .map_err(|e| CallFailure::from_driver(format!("Select error: {}", e), &e))?;
+        let query_result = crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(conn.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || conn.browse_table(&request),
+        )
+        .await?
+        .map_err(|e| CallFailure::from_driver(format!("Select error: {}", e), &e))?;
 
         log::debug!(
             "select_data_table: query completed with {} rows",
@@ -823,12 +829,16 @@ impl DbFluxServer {
                 }
 
                 let conn = connection.clone();
-                tokio::task::spawn_blocking(move || {
-                    conn.count_collection(&request)
-                        .map_err(|e| CallFailure::from_driver(format!("Count error: {}", e), &e))
-                })
-                .await
-                .map_err(|e| format!("Blocking task failed: {}", e))?
+                crate::execution::run_driver_work(
+                    crate::execution::CancelTarget::shared(conn.clone()),
+                    crate::execution::DriverWork::Cancellable,
+                    move || {
+                        conn.count_collection(&request).map_err(|e| {
+                            CallFailure::from_driver(format!("Count error: {}", e), &e)
+                        })
+                    },
+                )
+                .await?
             }
             // See select_data's ObjectStorage note above: no dedicated
             // object-storage count path exists yet, so it shares the
@@ -848,12 +858,16 @@ impl DbFluxServer {
                 }
 
                 let conn = connection.clone();
-                tokio::task::spawn_blocking(move || {
-                    conn.count_table(&request)
-                        .map_err(|e| CallFailure::from_driver(format!("Count error: {}", e), &e))
-                })
-                .await
-                .map_err(|e| format!("Blocking task failed: {}", e))?
+                crate::execution::run_driver_work(
+                    crate::execution::CancelTarget::shared(conn.clone()),
+                    crate::execution::DriverWork::Cancellable,
+                    move || {
+                        conn.count_table(&request).map_err(|e| {
+                            CallFailure::from_driver(format!("Count error: {}", e), &e)
+                        })
+                    },
+                )
+                .await?
             }
         };
 
@@ -918,6 +932,8 @@ impl DbFluxServer {
         result: &QueryResult,
         columns: Option<&[String]>,
     ) -> Result<serde_json::Value, String> {
+        #[cfg(feature = "telemetry")]
+        crate::helper::observe_query_result(result);
         let Some(columns) = columns else {
             return Ok(serialize_query_result(result));
         };
@@ -1077,29 +1093,33 @@ impl DbFluxServer {
         semantic_request: SemanticRequest,
         target_database: Option<String>,
     ) -> Result<(QueryResult, Option<String>), CallFailure> {
-        tokio::task::spawn_blocking(move || -> Result<_, CallFailure> {
-            let plan = connection
-                .plan_semantic_request(&semantic_request)
-                .map_err(|e| format!("Aggregate planning error: {}", e))?;
-            let sql_text = plan.primary_query().map(|q| q.text.clone());
-            let planned_query = plan.primary_query().cloned().ok_or_else(|| {
-                "Aggregate planning error: driver returned no executable query".to_string()
-            })?;
+        crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(connection.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || -> Result<_, CallFailure> {
+                let plan = connection
+                    .plan_semantic_request(&semantic_request)
+                    .map_err(|e| format!("Aggregate planning error: {}", e))?;
+                let sql_text = plan.primary_query().map(|q| q.text.clone());
+                let planned_query = plan.primary_query().cloned().ok_or_else(|| {
+                    "Aggregate planning error: driver returned no executable query".to_string()
+                })?;
 
-            let mut request = planned_query.into_query_request();
-            if request.database.is_none() {
-                request = request.with_database(target_database);
-            }
+                let mut request = planned_query.into_query_request();
+                if request.database.is_none() {
+                    request = request.with_database(target_database);
+                }
 
-            #[allow(clippy::large_enum_variant)]
-            let result = connection
-                .execute(&request)
-                .map_err(|e| CallFailure::from_driver(format!("Aggregate error: {}", e), &e))?;
+                #[allow(clippy::large_enum_variant)]
+                let result = connection
+                    .execute(&request)
+                    .map_err(|e| CallFailure::from_driver(format!("Aggregate error: {}", e), &e))?;
 
-            Ok((result, sql_text))
-        })
+                Ok((result, sql_text))
+            },
+        )
         .await
-        .map_err(|e| CallFailure::from(format!("Blocking task failed: {}", e)))?
+        .map_err(CallFailure::from)?
     }
 
     fn aggregate_specs(aggregations: &[AggregationSpec]) -> Result<Vec<CoreAggregateSpec>, String> {
@@ -1140,6 +1160,66 @@ impl DbFluxServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn telemetry_projected_select_observes_hidden_result_set_failure() {
+        use crate::{
+            governance::tests::{create_test_state, with_usage_owner},
+            telemetry_usage::scope_call,
+        };
+        let (results, finishes, counts, leases) =
+            with_usage_owner(create_test_state(), |middleware| async move {
+                let mut results = Vec::new();
+                for failure in [true, false] {
+                    let mut query = QueryResult::empty();
+                    query.columns.push(dbflux_core::ColumnMeta {
+                        name: "id".into(),
+                        type_name: "integer".into(),
+                        kind: dbflux_core::ColumnKind::Integer,
+                        nullable: false,
+                        is_primary_key: false,
+                    });
+                    query.rows.push(vec![dbflux_core::Value::Int(1)]);
+                    let mut earlier = QueryResult::empty();
+                    earlier.metadata_extra = Some(std::collections::HashMap::from([(
+                        if failure {
+                            "script_failure"
+                        } else {
+                            "rows_truncated"
+                        }
+                        .into(),
+                        serde_json::json!(true),
+                    )]));
+                    query.push_additional_result(earlier);
+                    let result = scope_call(middleware.authorize_and_execute(
+                        "select_data",
+                        None,
+                        dbflux_policy::ExecutionClassification::Read,
+                        || async {
+                            let json = DbFluxServer::serialize_selected_result(
+                                &query,
+                                Some(&["id".into()]),
+                            )
+                            .map_err(|error| rmcp::ErrorData::internal_error(error, None))?;
+                            Ok(CallToolResult::success(vec![to_json_content(&json)?]))
+                        },
+                    ))
+                    .await
+                    .expect("projected operation");
+                    results.push(result);
+                }
+                results
+            })
+            .await;
+        assert_eq!(
+            serde_json::to_value(&results[0]).expect("response"),
+            serde_json::to_value(&results[1]).expect("response")
+        );
+        assert_eq!(finishes, [false, true]);
+        assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+        assert_eq!(leases, 0);
+    }
 
     use dbflux_core::{
         DbError, DbKind, DefaultSqlDialect, DriverCapabilities, DriverMetadata,
