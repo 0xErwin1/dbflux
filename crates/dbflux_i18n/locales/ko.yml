@@ -5689,6 +5689,8 @@ settings:
       timeout_invalid: 타임아웃은 올바른 숫자(밀리초)여야 합니다
       duplicate_socket_id: "소켓 ID '%{id}'인 서비스가 이미 있습니다"
       save_failed: "RPC 서비스 구성을 저장하지 못했습니다: %{error}"
+      load_failed: "저장된 RPC 서비스를 읽지 못했습니다: %{error}"
+      save_blocked: "저장된 목록을 읽지 못해 RPC 서비스를 저장하지 않았습니다. DBFlux를 다시 시작한 후 다시 시도하세요."
     toast:
       saved: RPC 서비스를 저장했습니다. 변경 사항을 적용하려면 다시 시작해야 합니다.
       deleted: RPC 서비스를 삭제했습니다. 변경 사항을 적용하려면 다시 시작해야 합니다.

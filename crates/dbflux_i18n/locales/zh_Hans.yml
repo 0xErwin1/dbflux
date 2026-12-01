@@ -5690,6 +5690,8 @@ settings:
       timeout_invalid: 超时必须是有效的数字（毫秒）
       duplicate_socket_id: "已存在 Socket ID 为 %{id} 的服务"
       save_failed: "保存 RPC 服务配置失败：%{error}"
+      load_failed: "无法读取已保存的 RPC 服务：%{error}"
+      save_blocked: "由于无法读取已保存的列表，RPC 服务未保存。请重启 DBFlux 后重试。"
     toast:
       saved: RPC 服务已保存。需要重启以应用更改。
       deleted: RPC 服务已删除。需要重启以应用更改。
