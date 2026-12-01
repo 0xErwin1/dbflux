@@ -97,10 +97,15 @@ pub(crate) struct RootSectionFetchKey {
 
 /// One root section fetch in flight.
 pub(crate) struct PendingRootSectionFetch {
-    /// Dropping it abandons the fetch's foreground completion.
-    pub(crate) _task: Task<()>,
-    /// The tasks panel entry of a page fetch, which whoever abandons the fetch
-    /// must settle, since the dropped completion never will.
+    /// The fetch's foreground completion, which acknowledges the cancel of a
+    /// page fetch once its driver call returns. Abandoning a page fetch
+    /// detaches it instead of dropping it, so that acknowledgement still
+    /// happens; a declaration fetch has no task to settle, so dropping its
+    /// completion is enough.
+    pub(crate) completion: Option<Task<()>>,
+    /// The tasks panel entry of a page fetch, and the fetch's identity: a
+    /// completion that runs late only clears the map entry still carrying its
+    /// own id, never the entry of the fetch that replaced it.
     pub(crate) load_task_id: Option<TaskId>,
 }
 

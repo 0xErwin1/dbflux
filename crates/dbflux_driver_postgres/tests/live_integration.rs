@@ -90,6 +90,24 @@ fn assert_text_array_matches_server_text(decoded: &Value, server_text: &Value) {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn postgres_drop_last_owner_in_tokio() -> Result<(), Box<dyn std::error::Error>> {
+    containers::with_postgres_url(|uri| {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let (connection, _) = connect_postgres(uri.clone())?;
+        runtime.block_on(runtime.spawn(async move { drop(connection) }))?;
+
+        let (connection, _) = connect_postgres(uri)?;
+        let catalog = connection
+            .instance_catalog()
+            .ok_or("missing PostgreSQL instance catalog")?;
+        drop(connection);
+        runtime.block_on(runtime.spawn(async move { drop(catalog) }))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn postgres_live_connect_ping_query_and_schema() -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let (connection, _) = connect_postgres(uri)?;
@@ -955,6 +973,194 @@ fn postgres_explain() -> Result<(), DbError> {
         let table_ref = TableRef::with_schema("public", "explain_test");
         let result = connection.explain(&ExplainRequest::new(table_ref))?;
         assert!(!result.rows.is_empty() || result.text_body.is_some());
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_query_plan_is_structured_and_never_runs_the_statement() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_test (id SERIAL PRIMARY KEY, name TEXT)",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO plan_test (name) VALUES ('kept')",
+        ))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "SELECT * FROM plan_test WHERE id = 1",
+        ))?;
+        assert_eq!(plan.raw_format, dbflux_core::PlanFormat::Json);
+        assert_eq!(plan.roots.len(), 1);
+        assert_eq!(plan.roots[0].relation.as_deref(), Some("plan_test"));
+        assert!(
+            plan.roots[0].description.is_some(),
+            "the leaf scan node has a description"
+        );
+
+        connection.query_plan(&dbflux_core::QueryPlanRequest::new("DELETE FROM plan_test"))?;
+        let remaining = connection.execute(&QueryRequest::new("SELECT count(*) FROM plan_test"))?;
+        assert_eq!(remaining.rows[0][0], Value::Int(1));
+
+        let multiple =
+            connection.query_plan(&dbflux_core::QueryPlanRequest::new("SELECT 1; SELECT 2"));
+        assert!(multiple.is_err());
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_analyzed_plan_reports_actuals_and_timings() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE analyze_test (id SERIAL PRIMARY KEY, name TEXT)",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO analyze_test (name) SELECT 'row' || g FROM generate_series(1, 50) g",
+        ))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::analyzed(
+            "SELECT * FROM analyze_test WHERE name <> 'row1'",
+        ))?;
+
+        assert_eq!(plan.raw_format, dbflux_core::PlanFormat::Json);
+        assert!(plan.planning_time.is_some());
+        assert!(plan.execution_time.is_some());
+
+        let scan = &plan.roots[0];
+        assert_eq!(scan.relation.as_deref(), Some("analyze_test"));
+        assert_eq!(scan.actual_rows, Some(49.0));
+        assert_eq!(scan.actual_loops, Some(1));
+        assert!(scan.actual_startup_time.is_some());
+        assert!(scan.actual_total_time.is_some());
+        assert!(
+            scan.details
+                .iter()
+                .any(|(name, value)| name == "Rows Removed by Filter" && value == "1"),
+            "details: {:?}",
+            scan.details
+        );
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_analyze_refuses_a_write_and_leaves_the_row_unchanged() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE analyze_guard (id INT PRIMARY KEY, name TEXT)",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO analyze_guard VALUES (1, 'kept')",
+        ))?;
+
+        for statement in [
+            "UPDATE analyze_guard SET name = 'changed' WHERE id = 1",
+            "DELETE FROM analyze_guard",
+            "WITH gone AS (DELETE FROM analyze_guard RETURNING *) SELECT * FROM gone",
+        ] {
+            let error = connection
+                .query_plan(&dbflux_core::QueryPlanRequest::analyzed(statement))
+                .expect_err("a write is refused");
+            assert_eq!(
+                error.to_string(),
+                "Analyze is only available for read statements; this statement is not a plain read, so only the estimate can run.",
+                "{statement}"
+            );
+        }
+
+        let rows = connection.execute(&QueryRequest::new("SELECT name FROM analyze_guard"))?;
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0][0], Value::Text("kept".to_string()));
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_analyze_cannot_leave_a_write_behind_through_a_volatile_function() -> Result<(), DbError>
+{
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.execute(&QueryRequest::new("CREATE TABLE side_effects (n INT)"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE FUNCTION write_side_effect() RETURNS INT VOLATILE LANGUAGE sql \
+             AS 'INSERT INTO side_effects VALUES (1) RETURNING n'",
+        ))?;
+
+        // Control: the classifier sees a plain SELECT, and without the
+        // read-only transaction the function does write.
+        connection.execute(&QueryRequest::new("SELECT write_side_effect()"))?;
+        let control =
+            connection.execute(&QueryRequest::new("SELECT count(*) FROM side_effects"))?;
+        assert_eq!(control.rows[0][0], Value::Int(1));
+        connection.execute(&QueryRequest::new("DELETE FROM side_effects"))?;
+
+        let outcome = connection.query_plan(&dbflux_core::QueryPlanRequest::analyzed(
+            "SELECT write_side_effect()",
+        ));
+        let error = outcome.expect_err("the server refuses the write");
+        assert!(
+            error.to_string().contains("read-only transaction"),
+            "refused by the read-only transaction: {error}"
+        );
+
+        let after = connection.execute(&QueryRequest::new("SELECT count(*) FROM side_effects"))?;
+        assert_eq!(after.rows[0][0], Value::Int(0));
+
+        // The session is usable and writable again afterwards.
+        connection.execute(&QueryRequest::new("INSERT INTO side_effects VALUES (2)"))?;
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_analyze_inside_an_open_transaction_is_refused_and_keeps_it() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.execute(&QueryRequest::new("CREATE TABLE analyze_tx (n INT)"))?;
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        connection.execute(&QueryRequest::new("INSERT INTO analyze_tx VALUES (1)"))?;
+
+        let error = connection
+            .query_plan(&dbflux_core::QueryPlanRequest::analyzed(
+                "SELECT * FROM analyze_tx",
+            ))
+            .expect_err("analyze is refused inside an open transaction");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot run inside an open transaction"),
+            "{error}"
+        );
+
+        let own = connection.execute(&QueryRequest::new("SELECT count(*) FROM analyze_tx"))?;
+        assert_eq!(
+            own.rows[0][0],
+            Value::Int(1),
+            "the open transaction survived"
+        );
+
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        let after = connection.execute(&QueryRequest::new("SELECT count(*) FROM analyze_tx"))?;
+        assert_eq!(after.rows[0][0], Value::Int(0));
 
         Ok(())
     })
@@ -2373,6 +2579,171 @@ fn postgres_bounded_batch_ignores_trailing_comments_and_semicolons() -> Result<(
     })
 }
 
+/// Runs a long statement on another thread, cancels it once the driver
+/// reports it running, and checks that it ended as cancelled.
+fn cancel_a_running_query(connection: &dyn dbflux_core::Connection) -> Result<(), DbError> {
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| connection.execute(&QueryRequest::new("SELECT pg_sleep(10)")));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let query = loop {
+            if let dbflux_core::ActiveQuery::Running(query) = connection.active_query() {
+                break query;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the statement never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The marker is set just before the statement is sent, and the server
+        // drops a cancel that reaches an idle backend.
+        std::thread::sleep(Duration::from_millis(200));
+        connection.cancel_if_running(&query)?;
+
+        let outcome = running.join().expect("query thread panicked");
+        assert!(
+            matches!(outcome, Err(DbError::Cancelled)),
+            "the running statement was not cancelled: {outcome:?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_cancel_by_handle_owes_a_rollback() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        let connection = &*connection;
+
+        std::thread::scope(|scope| {
+            let running =
+                scope.spawn(|| connection.execute(&QueryRequest::new("SELECT pg_sleep(10)")));
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let query = loop {
+                if let dbflux_core::ActiveQuery::Running(query) = connection.active_query() {
+                    break query;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the statement never started"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            connection.cancel(&query)?;
+
+            let outcome = running.join().expect("query thread panicked");
+            assert!(
+                matches!(outcome, Err(DbError::Cancelled)),
+                "the running statement was not cancelled: {outcome:?}"
+            );
+            Ok::<_, DbError>(())
+        })?;
+
+        assert!(
+            connection.cancel_handle().is_cancelled(),
+            "a cancel sent by handle must owe a ROLLBACK"
+        );
+        connection.cleanup_after_cancel()?;
+        assert!(!connection.cancel_handle().is_cancelled());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_idle_cancel_owes_no_rollback() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.cancel_active()?;
+        connection.cancel_handle().cancel()?;
+        assert!(
+            !connection.cancel_handle().is_cancelled(),
+            "an idle cancel must not owe a ROLLBACK"
+        );
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        connection.execute(&QueryRequest::new("CREATE TEMP TABLE kept (x int)"))?;
+        connection.cleanup_after_cancel()?;
+
+        let kept = connection.execute(&QueryRequest::new("SELECT count(*) FROM kept"));
+        assert!(
+            kept.is_ok(),
+            "cleanup rolled back a transaction no cancel touched: {kept:?}"
+        );
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_successful_statement_settles_a_cancel_without_cleanup() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        cancel_a_running_query(&*connection)?;
+        connection.execute(&QueryRequest::new("SELECT 1"))?;
+        assert!(
+            !connection.cancel_handle().is_cancelled(),
+            "a successful statement must settle the cancel"
+        );
+
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        connection.execute(&QueryRequest::new("CREATE TEMP TABLE kept (x int)"))?;
+        connection.cleanup_after_cancel()?;
+
+        let kept = connection.execute(&QueryRequest::new("SELECT count(*) FROM kept"));
+        assert!(
+            kept.is_ok(),
+            "a settled cancel rolled back a later transaction: {kept:?}"
+        );
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_cleanup_rolls_back_after_a_later_request_took_the_connection() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        cancel_a_running_query(&*connection)?;
+
+        let later = connection.execute(&QueryRequest::new("SELECT 1").with_limit(10));
+        assert!(
+            later.is_err(),
+            "the cancel aborted the open transaction, so the next request must fail: {later:?}"
+        );
+
+        connection.cleanup_after_cancel()?;
+        connection.execute(&QueryRequest::new("SELECT 1"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_cancel_of_an_earlier_query_does_not_stop_a_row_limited_batch() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+
+        cancel_a_running_query(&*connection)?;
+
+        let batch = connection.execute(&QueryRequest::new("SELECT 1; SELECT 2").with_limit(10));
+        assert!(
+            batch.is_ok(),
+            "a cancel of an earlier query stopped the next batch: {batch:?}"
+        );
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires Docker daemon"]
 fn postgres_query_safety_refusal_preserves_existing_cancel_signal() -> Result<(), DbError> {
@@ -2380,7 +2751,7 @@ fn postgres_query_safety_refusal_preserves_existing_cancel_signal() -> Result<()
         let (connection, _) = connect_postgres(uri)?;
         let cancel_handle = connection.cancel_handle();
 
-        cancel_handle.cancel()?;
+        cancel_a_running_query(&*connection)?;
         assert!(cancel_handle.is_cancelled());
 
         let mut timeout_request = QueryRequest::new("SELECT 1");
@@ -2792,6 +3163,56 @@ fn postgres_server_notices_travel_with_the_result() -> Result<(), DbError> {
         connection.schema()?;
         let after_refresh = connection.execute(&QueryRequest::new("SELECT 1"))?;
         assert!(after_refresh.server_notices().is_empty());
+
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Error position
+// ---------------------------------------------------------------------------
+
+fn failing_position(
+    connection: &dyn dbflux_core::Connection,
+    request: &QueryRequest,
+) -> Option<usize> {
+    let error = connection
+        .execute(request)
+        .expect_err("the request must fail");
+
+    error.formatted().and_then(|formatted| formatted.position)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_syntax_error_reports_the_offending_token_offset() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        let sql = "SELECT 'é' AS name, FROM pg_class";
+
+        let position = failing_position(connection.as_ref(), &QueryRequest::new(sql))
+            .expect("a PostgreSQL syntax error carries a position");
+
+        assert_eq!(&sql[position..position + 4], "FROM");
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_script_error_position_is_relative_to_the_whole_script() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (connection, _) = connect_postgres(uri)?;
+        let sql = "SELECT 'é';\n  SELECT 2;\n  SELECT 1 FROM WHERE;";
+
+        let unbounded = failing_position(connection.as_ref(), &QueryRequest::new(sql))
+            .expect("the batch error carries a position");
+        assert_eq!(&sql[unbounded..unbounded + 5], "WHERE");
+
+        let bounded = failing_position(connection.as_ref(), &QueryRequest::new(sql).with_limit(10))
+            .expect("the bounded batch error carries a position");
+        assert_eq!(&sql[bounded..bounded + 5], "WHERE");
 
         Ok(())
     })

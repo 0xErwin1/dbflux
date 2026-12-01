@@ -8,6 +8,22 @@ use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
 const COLLECTION_CHILDREN_PAGE_SIZE: u32 = 50;
 
+/// Starts a schema task whose blocking driver call cannot be interrupted: a
+/// cancel only asks for the stop, so the task reads `Cancelling` until the
+/// worker finishes and drops its result.
+pub(crate) fn start_schema_task(
+    state: &mut dbflux_ui_base::app_state_entity::AppStateEntity,
+    kind: TaskKind,
+    description: String,
+    target: TaskTarget,
+) -> dbflux_core::TaskHandle {
+    state.start_task_handle(
+        dbflux_core::TaskRequest::new(kind, description)
+            .target(target)
+            .policy(dbflux_core::CancelPolicy::WorkerAcknowledged),
+    )
+}
+
 impl Sidebar {
     pub(super) fn reconcile_table_details_retry(
         &self,
@@ -94,18 +110,63 @@ impl Sidebar {
         if !stale {
             return;
         }
-        self.table_details_requests.remove(item_id);
+        let Some(request) = self.table_details_requests.remove(item_id) else {
+            return;
+        };
+        self.table_details_post_cancel_actions.remove(item_id);
         self.loading_items.remove(item_id);
         let original_action = self.table_details_actions.remove(item_id);
         if self.pending_actions.get(item_id) == original_action.as_ref() {
             self.pending_actions.remove(item_id);
         }
         if let Some((task_id, _)) = self.table_refresh_tasks.remove(item_id) {
-            self.app_state.update(cx, |state, cx| {
-                state.tasks_mut().cancel(task_id);
-                cx.emit(AppStateChanged);
-            });
+            self.abandon_table_refresh(task_id, request, cx);
         }
+    }
+
+    /// Asks the task of an abandoned table-details request to cancel and keeps
+    /// it `Cancelling` until the coordinator work behind its request has
+    /// returned: the blocking driver call cannot be interrupted, so the task
+    /// must not read `Cancelled` while it may still run.
+    fn abandon_table_refresh(
+        &mut self,
+        task_id: TaskId,
+        request: SessionRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_state.update(cx, |state, cx| {
+            state.request_cancel_task(task_id);
+            cx.emit(AppStateChanged);
+        });
+        self.abandoned_table_refreshes.push((task_id, request));
+        self.release_returned_table_refreshes(cx);
+    }
+
+    /// Settles every abandoned table-details task whose work has stopped: no
+    /// cancelled attempt of its request still has a worker in flight, and no
+    /// pending attempt of the session it was requested in is still running.
+    fn release_returned_table_refreshes(&mut self, cx: &mut Context<Self>) {
+        if self.abandoned_table_refreshes.is_empty() {
+            return;
+        }
+        let state = self.app_state.read(cx);
+        let (returned, running): (Vec<_>, Vec<_>) = self
+            .abandoned_table_refreshes
+            .drain(..)
+            .partition(|(_, (key, generation))| {
+                !state.object_tree_has_returning_worker(key)
+                    && state.object_tree_pending_session_generation(key) != Some(Some(*generation))
+            });
+        self.abandoned_table_refreshes = running;
+        if returned.is_empty() {
+            return;
+        }
+        self.app_state.update(cx, |state, cx| {
+            for (task_id, _) in returned {
+                state.settle_task_discarded(task_id);
+            }
+            cx.emit(AppStateChanged);
+        });
     }
 
     pub(super) fn refresh_table_details_via_coordinator(
@@ -175,15 +236,20 @@ impl Sidebar {
                     database: parts.database.clone().or(Some(database)),
                 };
                 let task = self.app_state.update(cx, |state, cx| {
-                    let task = state.start_task_for_target(
+                    let handle = start_schema_task(
+                        state,
                         TaskKind::SchemaRefresh,
                         crate::labels::refreshing_schema_object_task_label(&parts.object_name),
-                        Some(target),
+                        target,
                     );
                     cx.emit(AppStateChanged);
-                    task
+                    (handle.id(), handle.token().clone())
                 });
-                self.table_refresh_tasks.insert(item_id.to_string(), task);
+                if let Some((replaced, _)) =
+                    self.table_refresh_tasks.insert(item_id.to_string(), task)
+                {
+                    self.abandon_table_refresh(replaced, (key.clone(), generation), cx);
+                }
                 self.table_details_requests
                     .insert(item_id.to_string(), (key, generation));
                 self.loading_items.insert(item_id.to_string());
@@ -231,6 +297,14 @@ impl Sidebar {
                 pending_action,
                 PendingAction::ViewSchema { .. } | PendingAction::GenerateCode { .. }
             ) {
+                let refresh_cancelled = self
+                    .table_refresh_tasks
+                    .get(item_id)
+                    .is_some_and(|(_, token)| token.is_cancelled());
+                if refresh_cancelled {
+                    self.table_details_post_cancel_actions
+                        .insert(item_id.to_string());
+                }
                 self.table_details_actions
                     .insert(item_id.to_string(), pending_action.clone());
                 self.pending_actions
@@ -240,6 +314,7 @@ impl Sidebar {
         }
         if self.table_details_requests.remove(item_id).is_some() {
             self.table_details_actions.remove(item_id);
+            self.table_details_post_cancel_actions.remove(item_id);
             self.pending_actions.remove(item_id);
         }
         let state = self.app_state.read(cx);
@@ -427,13 +502,16 @@ impl Sidebar {
         let database_name = database.to_string();
         let task_description = crate::labels::loading_event_streams_task_label(collection);
         let load_task_id = self.app_state.update(cx, |state, _| {
-            let (task_id, _) = state.start_task_for_profile(
+            start_schema_task(
+                state,
                 TaskKind::LoadSchema,
                 task_description,
-                Some(profile_id),
-            );
-            state.tasks_mut().mark_uncancellable(task_id);
-            task_id
+                TaskTarget {
+                    profile_id,
+                    database: Some(database_name.clone()),
+                },
+            )
+            .id()
         });
 
         let task = cx
@@ -460,8 +538,7 @@ impl Sidebar {
                 });
             },
             move |app_state, cx| {
-                app_state.update(cx, |state, state_cx| {
-                    state.finish_pending_operation(profile_id, Some(&database_name));
+                app_state.update(cx, |_state, state_cx| {
                     state_cx.emit(AppStateChanged);
                 });
             },
@@ -500,7 +577,19 @@ impl Sidebar {
             let result = task.await;
 
             cx.update(|cx| {
+                let cancelled = task_id.is_some_and(|task_id| {
+                    app_state.update(cx, |state, _| state.acknowledge_task_cancelled(task_id))
+                });
+
                 match result {
+                    _ if cancelled => {
+                        sidebar.update(cx, |sidebar, cx| {
+                            sidebar.loading_items.remove(&item_id);
+                            sidebar.pending_actions.remove(&item_id);
+                            sidebar.expansion_overrides.remove(&item_id);
+                            sidebar.rebuild_tree_with_overrides(cx);
+                        });
+                    }
                     Ok(res) => {
                         on_success(&app_state, res, cx);
 
@@ -649,6 +738,12 @@ impl Sidebar {
     }
 
     pub(super) fn settle_table_details(&mut self, event: &ObjectTreeEvent, cx: &mut Context<Self>) {
+        self.release_returned_table_refreshes(cx);
+        if matches!(event.outcome, ObjectTreeOutcome::WorkerReturned) {
+            // Abandoned work stopped; the request it belonged to already
+            // settled, so nothing else changes.
+            return;
+        }
         let generation = self
             .app_state
             .read(cx)
@@ -690,7 +785,10 @@ impl Sidebar {
         for item in items {
             self.table_details_requests.remove(&item);
             self.loading_items.remove(&item);
+            let mut consumer_cancelled = false;
+            let queued_after_cancel = self.table_details_post_cancel_actions.remove(&item);
             if let Some((task_id, token)) = self.table_refresh_tasks.remove(&item) {
+                consumer_cancelled = token.is_cancelled() && !queued_after_cancel;
                 self.app_state.update(cx, |state, cx| {
                     match &event.outcome {
                         ObjectTreeOutcome::Applied | ObjectTreeOutcome::Cached
@@ -702,7 +800,7 @@ impl Sidebar {
                             state.fail_task(task_id, error.clone());
                         }
                         _ => {
-                            state.tasks_mut().cancel(task_id);
+                            state.settle_task_discarded(task_id);
                         }
                     }
                     cx.emit(AppStateChanged);
@@ -732,7 +830,12 @@ impl Sidebar {
             } else {
                 self.table_details_retry.borrow_mut().remove(&item);
             }
-            if matches!(
+            if consumer_cancelled {
+                // The shared result stays cached for other consumers; only
+                // this cancelled consumer drops the action it queued; one
+                // requested after the cancel still runs.
+                self.pending_actions.remove(&item);
+            } else if matches!(
                 event.outcome,
                 ObjectTreeOutcome::Applied | ObjectTreeOutcome::Cached
             ) {
@@ -1023,7 +1126,7 @@ pub(crate) mod object_tree_adapter_tests {
         schema_calls: Mutex<Vec<String>>,
         details_calls: AtomicUsize,
         details_failures: AtomicUsize,
-        primary_schema_calls: AtomicUsize,
+        primary_schema_calls: Arc<AtomicUsize>,
         primary_schema_failures: AtomicUsize,
         primary_snapshot: Mutex<Option<dbflux_core::SchemaSnapshot>>,
         authoritative_primary: AtomicBool,
@@ -1042,11 +1145,33 @@ pub(crate) mod object_tree_adapter_tests {
                 schema_calls: Mutex::new(Vec::new()),
                 details_calls: AtomicUsize::new(0),
                 details_failures: AtomicUsize::new(0),
-                primary_schema_calls: AtomicUsize::new(0),
+                primary_schema_calls: Arc::new(AtomicUsize::new(0)),
                 primary_schema_failures: AtomicUsize::new(0),
                 primary_snapshot: Mutex::new(None),
                 authoritative_primary: AtomicBool::new(false),
             })
+        }
+
+        /// How many times `schema()` ran, readable after the connection moved
+        /// into a driver or an app state.
+        pub(crate) fn schema_fetch_counter(&self) -> Arc<AtomicUsize> {
+            Arc::clone(&self.primary_schema_calls)
+        }
+
+        /// Makes the connection resolve `database` as its current, empty
+        /// database, so the connect-time schema capture has something to read.
+        pub(crate) fn resolve_empty_current_database(&self, database: &str) {
+            *self.primary_snapshot.lock().expect("fake snapshot") =
+                Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                    name: database.to_string(),
+                    is_current: true,
+                }]));
+            self.set_schema(database, fake_db_schema(database, Vec::new()));
+        }
+
+        /// Makes the next `schema()` fail.
+        pub(crate) fn fail_next_primary_schema(&self) {
+            self.primary_schema_failures.store(1, Ordering::SeqCst);
         }
 
         fn single_database() -> Arc<Self> {
@@ -1261,6 +1386,21 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     impl dbflux_core::Connection for AdapterFakeConnection {
+        fn collection_children(
+            &self,
+            _request: &dbflux_core::CollectionChildrenRequest,
+        ) -> Result<dbflux_core::CollectionChildrenPage, dbflux_core::DbError> {
+            Ok(dbflux_core::CollectionChildrenPage {
+                items: vec![dbflux_core::CollectionChildInfo {
+                    id: "stream-1".to_string(),
+                    label: "stream-1".to_string(),
+                    last_event_ts_ms: None,
+                    presentation: CollectionPresentation::DataGrid,
+                }],
+                next_page_token: None,
+            })
+        }
+
         fn schema_snapshot_authority(&self) -> dbflux_core::SchemaSnapshotAuthority {
             if self.authoritative_primary.load(Ordering::SeqCst) {
                 dbflux_core::SchemaSnapshotAuthority::Authoritative
@@ -4940,7 +5080,10 @@ pub(crate) mod object_tree_adapter_tests {
                         .iter()
                         .any(|table| table.name == "sibling"))
             );
-            assert!(!state.is_operation_pending(profile_id, Some("app")));
+            assert!(
+                !state
+                    .is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, "app"))
+            );
             assert!(
                 dbflux_ui_base::object_tree::project_database_node(state, profile_id, "app")
                     .expect("database")
@@ -5032,7 +5175,10 @@ pub(crate) mod object_tree_adapter_tests {
                         .iter()
                         .any(|table| table.name == "sibling"))
             );
-            assert!(!state.is_operation_pending(profile_id, Some("app")));
+            assert!(
+                !state
+                    .is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, "app"))
+            );
             assert!(
                 dbflux_ui_base::object_tree::project_database_node(state, profile_id, "app")
                     .expect("database")
@@ -5159,7 +5305,10 @@ pub(crate) mod object_tree_adapter_tests {
                     .get("app")
                     .is_some_and(|schema| schema.tables.iter().any(|table| table.name == "held"))
             );
-            assert!(!state.is_operation_pending(profile_id, Some("app")));
+            assert!(
+                !state
+                    .is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, "app"))
+            );
         });
     }
 
@@ -5281,7 +5430,10 @@ pub(crate) mod object_tree_adapter_tests {
                     .schema
                     .is_some()
             );
-            assert!(!state.is_operation_pending(profile_id, Some("app")));
+            assert!(
+                !state
+                    .is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, "app"))
+            );
         });
     }
 
@@ -5351,7 +5503,10 @@ pub(crate) mod object_tree_adapter_tests {
                     .get("app")
                     .is_some_and(|schema| schema.tables.iter().any(|table| table.name == "held"))
             );
-            assert!(!state.is_operation_pending(profile_id, Some("app")));
+            assert!(
+                !state
+                    .is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, "app"))
+            );
         });
     }
 
@@ -5436,7 +5591,12 @@ pub(crate) mod object_tree_adapter_tests {
                     .iter()
                     .any(|schema| schema.tables.iter().any(|table| table.name == "held"))
             );
-            assert!(!state.is_operation_pending(profile_id, Some("reporting")));
+            assert!(
+                !state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "reporting"
+                ))
+            );
         });
     }
 
@@ -5495,6 +5655,7 @@ pub(crate) mod object_tree_adapter_tests {
             .expect("sidebar alive");
         let new_slot = AdapterFakeConnection::connection_per_database();
         let new_slot_address = Arc::as_ptr(&new_slot) as usize;
+        let mut replacement_claim = None;
         state.update(cx, |state, _| {
             let mut profile = dbflux_core::ConnectionProfile::new(
                 "replacement",
@@ -5532,10 +5693,10 @@ pub(crate) mod object_tree_adapter_tests {
                         qualified_name: "public.replacement_view".into(),
                     }],
                 );
-            assert!(
-                state.start_pending_operation(profile_id, Some("reporting")),
-                "the replacement session must not inherit old pending work"
-            );
+            replacement_claim = Some(crate::test_claims::claim_target(
+                state,
+                dbflux_core::TaskTarget::database(profile_id, "reporting"),
+            ));
         });
         drop(new_slot);
         cx.run_until_parked();
@@ -5554,7 +5715,10 @@ pub(crate) mod object_tree_adapter_tests {
                 Some("replacement-active")
             );
             assert!(
-                state.is_operation_pending(profile_id, Some("reporting")),
+                state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "reporting"
+                )),
                 "old completion must not clear replacement pending work"
             );
             assert_eq!(
@@ -5588,7 +5752,8 @@ pub(crate) mod object_tree_adapter_tests {
             }));
         });
         state.update(cx, |state, _| {
-            state.finish_pending_operation(profile_id, Some("reporting"));
+            let claim = replacement_claim.take().expect("replacement claim");
+            state.complete_task(claim.id());
         });
         window
             .update(cx, |sidebar, _, cx| {
@@ -5596,8 +5761,9 @@ pub(crate) mod object_tree_adapter_tests {
             })
             .expect("sidebar alive");
         assert!(
-            state.read_with(cx, |state, _| state
-                .is_operation_pending(profile_id, Some("reporting"))),
+            state.read_with(cx, |state, _| state.is_task_target_claimed(
+                &dbflux_core::TaskTarget::database(profile_id, "reporting")
+            )),
             "new session must start a fresh target refresh"
         );
         cx.run_until_parked();
@@ -5616,7 +5782,12 @@ pub(crate) mod object_tree_adapter_tests {
                     .dependents("reporting", Some("public"), "orders")
                     .is_empty()
             );
-            assert!(!state.is_operation_pending(profile_id, Some("reporting")));
+            assert!(
+                !state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "reporting"
+                ))
+            );
         });
     }
 
@@ -5649,6 +5820,7 @@ pub(crate) mod object_tree_adapter_tests {
                 sidebar.handle_database_click(&item_id, cx)
             })
             .expect("sidebar alive");
+        let mut analytics_claim = None;
         state.update(cx, |state, _| {
             let mut profile = dbflux_core::ConnectionProfile::new(
                 "new session",
@@ -5667,7 +5839,10 @@ pub(crate) mod object_tree_adapter_tests {
                 dbflux_core::WritePrivilege::Unknown,
             );
             state.set_active_database(profile_id, Some("main".into()));
-            assert!(state.start_pending_operation(profile_id, Some("analytics")));
+            analytics_claim = Some(crate::test_claims::claim_target(
+                state,
+                dbflux_core::TaskTarget::database(profile_id, "analytics"),
+            ));
         });
         cx.run_until_parked();
         assert_eq!(connect_calls.load(Ordering::SeqCst), 1);
@@ -5675,10 +5850,16 @@ pub(crate) mod object_tree_adapter_tests {
             let connected = state.connections().get(&profile_id).expect("new session");
             assert!(!connected.database_connections.contains_key("analytics"));
             assert_eq!(connected.active_database.as_deref(), Some("main"));
-            assert!(state.is_operation_pending(profile_id, Some("analytics")));
+            assert!(
+                state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "analytics"
+                ))
+            );
         });
         state.update(cx, |state, _| {
-            state.finish_pending_operation(profile_id, Some("analytics"))
+            let claim = analytics_claim.take().expect("analytics claim");
+            state.complete_task(claim.id());
         });
         window
             .update(cx, |sidebar, _, cx| {
@@ -5691,7 +5872,12 @@ pub(crate) mod object_tree_adapter_tests {
             let connected = state.connections().get(&profile_id).expect("new session");
             assert!(connected.database_connections.contains_key("analytics"));
             assert_eq!(connected.active_database.as_deref(), Some("analytics"));
-            assert!(!state.is_operation_pending(profile_id, Some("analytics")));
+            assert!(
+                !state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "analytics"
+                ))
+            );
         });
     }
 
@@ -5730,7 +5916,10 @@ pub(crate) mod object_tree_adapter_tests {
                 Some(secondary_snapshot("held")),
             );
             state.set_active_database(profile_id, Some("reporting".into()));
-            assert!(state.start_pending_operation(profile_id, Some("reporting")));
+            crate::test_claims::claim_target(
+                state,
+                dbflux_core::TaskTarget::database(profile_id, "reporting"),
+            );
         });
         let window = cx.add_window(|window, cx| crate::Sidebar::new(state.clone(), window, cx));
         let item_id = SchemaNodeId::Database {
@@ -5757,10 +5946,18 @@ pub(crate) mod object_tree_adapter_tests {
         state.read_with(cx, |state, _| {
             let connected = state.connections().get(&profile_id).expect("connected");
             assert!(
-                !state.is_operation_pending(profile_id, Some("analytics")),
+                !state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "analytics"
+                )),
                 "stale refresh must release its own pending marker"
             );
-            assert!(state.is_operation_pending(profile_id, Some("reporting")));
+            assert!(
+                state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "reporting"
+                ))
+            );
             assert_eq!(connected.active_database.as_deref(), Some("reporting"));
             let slot = connected
                 .database_connections
@@ -5778,7 +5975,8 @@ pub(crate) mod object_tree_adapter_tests {
             })
             .expect("sidebar alive");
         assert!(state.read_with(cx, |state, _| {
-            state.is_operation_pending(profile_id, Some("analytics"))
+            state
+                .is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, "analytics"))
         }));
         cx.run_until_parked();
         assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
@@ -5828,7 +6026,10 @@ pub(crate) mod object_tree_adapter_tests {
         state.read_with(cx, |state, _| {
             let connected = state.connections().get(&profile_id).expect("connected");
             assert!(
-                !state.is_operation_pending(profile_id, Some("analytics")),
+                !state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                    profile_id,
+                    "analytics"
+                )),
                 "stale click must release pending"
             );
             assert_eq!(connected.active_database.as_deref(), Some("main"));
@@ -5849,7 +6050,8 @@ pub(crate) mod object_tree_adapter_tests {
             })
             .expect("sidebar alive");
         assert!(state.read_with(cx, |state, _| {
-            state.is_operation_pending(profile_id, Some("analytics"))
+            state
+                .is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, "analytics"))
         }));
         cx.run_until_parked();
         assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
@@ -5940,7 +6142,12 @@ pub(crate) mod object_tree_adapter_tests {
                     state.get_active_database(profile_id).as_deref(),
                     Some("reporting")
                 );
-                assert!(state.is_operation_pending(profile_id, Some("analytics")));
+                assert!(
+                    state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                        profile_id,
+                        "analytics"
+                    ))
+                );
             });
             if settle == "cancel" {
                 state.update(cx, |state, _| assert!(state.cancel_task(task_id)));
@@ -5954,7 +6161,10 @@ pub(crate) mod object_tree_adapter_tests {
                     "{settle}"
                 );
                 assert!(
-                    !state.is_operation_pending(profile_id, Some("analytics")),
+                    !state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                        profile_id,
+                        "analytics"
+                    )),
                     "{settle}"
                 );
                 assert!(connected.database_connections.contains_key("reporting"));
@@ -6050,7 +6260,12 @@ pub(crate) mod object_tree_adapter_tests {
                     original_address
                 );
                 assert!(slot.schema.is_some());
-                assert!(!state.is_operation_pending(profile_id, Some("reporting")));
+                assert!(
+                    !state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+                        profile_id,
+                        "reporting"
+                    ))
+                );
             });
         }
     }
@@ -6936,13 +7151,274 @@ pub(crate) mod object_tree_adapter_tests {
                 assert!(!sidebar.table_refresh_tasks.contains_key(&table_id));
             })
             .expect("sidebar alive");
+        // The retire requests the cancel, so the task reads `Cancelling` from
+        // then on: its driver call may still be running, and only the
+        // coordinator's `WorkerReturned` for that attempt settles it.
+        assert_eq!(
+            task_status(&state, cx, old_task),
+            Some(dbflux_core::TaskStatus::Cancelling),
+            "a retired refresh must not read Cancelled before its worker returns"
+        );
         cx.run_until_parked();
         assert_eq!(
-            state.read_with(cx, |state, _| state
-                .tasks()
-                .get(old_task)
-                .map(|task| task.status)),
+            task_status(&state, cx, old_task),
             Some(dbflux_core::TaskStatus::Cancelled)
         );
     }
+
+    /// Advances the deterministic test scheduler one runnable at a time until
+    /// the fake connection's `table_details` call has run, leaving the
+    /// coordinator's foreground settle queued. The abandoned attempt is then
+    /// still observed, so its `WorkerReturned` is still to come: exactly the
+    /// window a retire has to cover. A blocking gate inside the fake would
+    /// deadlock, because the test dispatcher forbids parking.
+    fn run_until_details_worker_ran(fake: &AdapterFakeConnection, cx: &mut TestAppContext) {
+        while fake.details_calls.load(Ordering::SeqCst) == 0 {
+            assert!(
+                cx.executor().tick(),
+                "the table-details worker must reach the driver call"
+            );
+        }
+    }
+
+    fn schema_refresh_task_id(
+        state: &Entity<AppStateEntity>,
+        cx: &mut TestAppContext,
+        exclude: Option<dbflux_core::TaskId>,
+    ) -> dbflux_core::TaskId {
+        state.read_with(cx, |state, _| {
+            state
+                .tasks()
+                .running_tasks()
+                .into_iter()
+                .find(|task| {
+                    task.kind == dbflux_core::TaskKind::SchemaRefresh && Some(task.id) != exclude
+                })
+                .expect("schema refresh task")
+                .id
+        })
+    }
+
+    fn task_status(
+        state: &Entity<AppStateEntity>,
+        cx: &mut TestAppContext,
+        task_id: dbflux_core::TaskId,
+    ) -> Option<dbflux_core::TaskStatus> {
+        state.read_with(cx, |state, _| {
+            state.tasks().get(task_id).map(|task| task.status)
+        })
+    }
+
+    /// A table-details refresh the sidebar abandoned while the old session's
+    /// driver call was still running, plus the replacement refresh of the same
+    /// item under a new profile session.
+    struct RetiredTableRefresh {
+        state: Entity<AppStateEntity>,
+        window: gpui::WindowHandle<crate::Sidebar>,
+        table_id: String,
+        key: ObjectTreeRequestKey,
+        retired_task: dbflux_core::TaskId,
+        fresh_task: dbflux_core::TaskId,
+    }
+
+    impl RetiredTableRefresh {
+        fn start(cx: &mut TestAppContext) -> Self {
+            let state = test_app_state(cx);
+            let profile_id = Uuid::new_v4();
+            let fake = AdapterFakeConnection::single_database();
+            connect_profile(
+                &state,
+                cx,
+                profile_id,
+                fake.clone(),
+                Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                    name: "app".into(),
+                    is_current: true,
+                }])),
+            );
+            let table_id = SchemaNodeId::Table {
+                profile_id,
+                database: Some("app".into()),
+                schema: "public".into(),
+                name: "users".into(),
+            }
+            .to_string();
+            let key = ObjectTreeRequestKey::TableDetails {
+                profile_id,
+                database: "app".into(),
+                schema: Some("public".into()),
+                table: "users".into(),
+            };
+            let window = cx.add_window(|window, cx| crate::Sidebar::new(state.clone(), window, cx));
+            window
+                .update(cx, |sidebar, _, cx| {
+                    sidebar.refresh_schema_object(&table_id, cx)
+                })
+                .expect("sidebar alive");
+            let retired_task = schema_refresh_task_id(&state, cx, None);
+            run_until_details_worker_ran(&fake, cx);
+            assert!(
+                state.read_with(cx, |state, _| state.object_tree_is_pending(&key)),
+                "the attempt is still observed when it is abandoned"
+            );
+
+            // A replaced profile session retires the request of the old one,
+            // so the next refresh starts a fresh attempt under a new one.
+            state.update(cx, |state, _| {
+                let mut profile = dbflux_core::ConnectionProfile::new(
+                    "replacement",
+                    dbflux_core::DbConfig::default_postgres(),
+                );
+                profile.id = profile_id;
+                state.apply_connect_profile(
+                    profile,
+                    fake.clone(),
+                    Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                        name: "app".into(),
+                        is_current: true,
+                    }])),
+                    None,
+                    false,
+                    dbflux_core::WritePrivilege::Unknown,
+                );
+            });
+            window
+                .update(cx, |sidebar, _, cx| {
+                    sidebar.refresh_schema_object(&table_id, cx)
+                })
+                .expect("sidebar alive");
+            let fresh_task = schema_refresh_task_id(&state, cx, Some(retired_task));
+
+            Self {
+                state,
+                window,
+                table_id,
+                key,
+                retired_task,
+                fresh_task,
+            }
+        }
+
+        fn item_task(&self, cx: &mut TestAppContext) -> Option<dbflux_core::TaskId> {
+            self.window
+                .update(cx, |sidebar, _, _| {
+                    sidebar
+                        .table_refresh_tasks
+                        .get(&self.table_id)
+                        .map(|(task_id, _)| *task_id)
+                })
+                .expect("sidebar alive")
+        }
+    }
+
+    /// S6: a table-details refresh retired as stale reads `Cancelling` while
+    /// the driver call behind its abandoned attempt may still run, and turns
+    /// `Cancelled` only once the coordinator reports that worker's return.
+    #[gpui::test]
+    fn stale_generation_retire_keeps_the_table_refresh_cancelling_until_its_worker_returns(
+        cx: &mut TestAppContext,
+    ) {
+        let refresh = RetiredTableRefresh::start(cx);
+        let state = refresh.state.clone();
+
+        assert_eq!(
+            task_status(&state, cx, refresh.retired_task),
+            Some(dbflux_core::TaskStatus::Cancelling),
+            "a retired refresh must not read Cancelled while its driver call may still run"
+        );
+        refresh
+            .window
+            .update(cx, |sidebar, _, _| {
+                assert_eq!(
+                    sidebar.abandoned_table_refreshes.len(),
+                    1,
+                    "the retired task waits for its worker's return"
+                );
+            })
+            .expect("sidebar alive");
+
+        cx.run_until_parked();
+
+        assert_eq!(
+            task_status(&state, cx, refresh.retired_task),
+            Some(dbflux_core::TaskStatus::Cancelled),
+            "the abandoned worker's return settles the retired refresh"
+        );
+        assert_eq!(
+            task_status(&state, cx, refresh.fresh_task),
+            Some(dbflux_core::TaskStatus::Completed),
+            "the replacement refresh completes normally"
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state
+                .object_tree_outcome(&refresh.key)
+                .cloned()),
+            Some(ObjectTreeOutcome::Applied)
+        );
+        refresh
+            .window
+            .update(cx, |sidebar, _, _| {
+                assert!(
+                    sidebar.abandoned_table_refreshes.is_empty(),
+                    "a settled retire leaves nothing parked"
+                );
+                assert!(!sidebar.loading_items.contains(&refresh.table_id));
+                assert!(!sidebar.table_refresh_tasks.contains_key(&refresh.table_id));
+            })
+            .expect("sidebar alive");
+    }
+
+    /// S6: the retired attempt's late `WorkerReturned` settles only its own
+    /// task; the replacement refresh keeps its task until its own work stops.
+    #[gpui::test]
+    fn a_retired_attempts_worker_return_does_not_discard_the_replacement_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        let refresh = RetiredTableRefresh::start(cx);
+        let state = refresh.state.clone();
+
+        let mut retired_settled = false;
+        while !retired_settled
+            || task_status(&state, cx, refresh.fresh_task)
+                .is_none_or(|status| !status.is_terminal())
+        {
+            assert!(
+                cx.executor().tick(),
+                "the abandoned worker and the replacement attempt must still be runnable"
+            );
+            let fresh = task_status(&state, cx, refresh.fresh_task);
+            assert_ne!(
+                fresh,
+                Some(dbflux_core::TaskStatus::Cancelled),
+                "the retired attempt's worker return must not discard the replacement refresh"
+            );
+            if fresh == Some(dbflux_core::TaskStatus::Running) {
+                assert_eq!(
+                    refresh.item_task(cx),
+                    Some(refresh.fresh_task),
+                    "the replacement keeps the item's task slot while it runs"
+                );
+            }
+            retired_settled = task_status(&state, cx, refresh.retired_task)
+                == Some(dbflux_core::TaskStatus::Cancelled);
+        }
+
+        assert_eq!(
+            task_status(&state, cx, refresh.retired_task),
+            Some(dbflux_core::TaskStatus::Cancelled)
+        );
+        assert_eq!(
+            task_status(&state, cx, refresh.fresh_task),
+            Some(dbflux_core::TaskStatus::Completed),
+            "the replacement completes instead of being discarded with the old attempt"
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state
+                .object_tree_outcome(&refresh.key)
+                .cloned()),
+            Some(ObjectTreeOutcome::Applied)
+        );
+    }
+
+    mod cancellation;
 }

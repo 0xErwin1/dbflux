@@ -261,6 +261,12 @@ fn install_default_crypto_provider() {
 }
 
 fn main() {
+    // Before any thread exists: the Vulkan loader reads its driver variables while it
+    // initialises, so the boot GPU's driver is selected by replacing this process with the same
+    // `argv` and one extra variable (see `odd/tasks/gpui-cold-start.md`, S4).
+    #[cfg(target_os = "linux")]
+    gpui_linux::select_vulkan_driver();
+
     install_panic_hook();
     install_default_crypto_provider();
 
@@ -470,6 +476,9 @@ fn run_gui() {
 
         let channel = dbflux_core::ReleaseChannel::current();
 
+        // Names desktop notifications after this channel's build.
+        cx.set_app_identity(channel.app_id(), channel.display_name());
+
         // Open the window where the user left it, pushed back inside the work
         // area of the displays attached now. With nothing saved this is the
         // first-run size, fitted the same way; leaving the placement to gpui
@@ -561,6 +570,8 @@ fn run_gui() {
                 workspace.clone(),
                 window.window_handle(),
                 auth_token,
+                #[cfg(feature = "telemetry")]
+                app_state.downgrade(),
                 cx,
             );
             info!("IPC server started");

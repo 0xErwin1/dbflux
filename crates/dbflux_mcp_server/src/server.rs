@@ -26,6 +26,9 @@ use crate::{
 
 mod connect_deadline;
 
+use crate::execution::{
+    CancelTarget, Dispatch, DispatchOutcome, DriverWork, SessionStep, ToolExecution,
+};
 use connect_deadline::{ConnectDeadlines, connect_with_deadline, run_with_stage_deadline};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1742,59 +1745,96 @@ impl DbFluxServer {
         }
     }
 
-    /// Execute a blocking operation in a spawned thread
-    #[allow(dead_code)]
-    pub(crate) async fn execute_blocking<F, T, E>(f: F) -> Result<T, String>
-    where
-        F: FnOnce() -> Result<T, E> + Send + 'static,
-        T: Send + 'static,
-        E: std::fmt::Display + Send + 'static,
-    {
-        tokio::task::spawn_blocking(move || f().map_err(|e| format!("{}", e)))
-            .await
-            .map_err(|e| format!("Blocking task failed: {}", e))?
-    }
-
-    /// Get connection and execute a query in a blocking context
-    /// This is the preferred method for tools that need to execute queries
-    #[allow(dead_code)]
-    pub(crate) async fn get_connected_query<F, T>(
-        state: ServerState,
-        connection_id: &str,
-        f: F,
-    ) -> Result<T, String>
-    where
-        F: FnOnce(Arc<dyn Connection>) -> Result<T, String> + Send + 'static,
-        T: Send + 'static,
-    {
-        let connection = Self::get_or_connect(state, connection_id).await?;
-
-        tokio::task::spawn_blocking(move || {
-            let mut scope = dbflux_core::ExecutionSessionScope::new(connection)
-                .map_err(|error| error.to_string())?;
-            let result = f(scope.connection()).map_err(dbflux_core::DbError::query_failed);
-            scope.finish(result).map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?
-    }
-
+    /// Runs `f` on an isolated session of `connection` for the current tool
+    /// execution; `work` decides what a cancel of the MCP request may do.
+    ///
+    /// The session is opened inside the blocking worker and the dispatch point
+    /// is entered right before `f` sends its statement, so a cancel that lands
+    /// while the session is still opening stops the call before it sends
+    /// anything.
     pub(crate) async fn execute_connection_blocking<F, T>(
         connection: Arc<dyn Connection>,
+        work: DriverWork,
         f: F,
     ) -> Result<T, String>
     where
         F: FnOnce(Arc<dyn Connection>) -> Result<T, String> + Send + 'static,
         T: Send + 'static,
     {
-        tokio::task::spawn_blocking(move || {
-            let mut scope = dbflux_core::ExecutionSessionScope::new(connection)
-                .map_err(|error| error.to_string())?;
-            let result = f(scope.connection()).map_err(dbflux_core::DbError::query_failed);
-            scope.finish(result).map_err(|error| error.to_string())
+        Self::execute_connection_prepared(connection, work, move |session, dispatch| {
+            if !dispatch.enter() {
+                return SessionStep::Cancelled;
+            }
+            SessionStep::Ran(f(session))
         })
         .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?
+    }
+
+    /// Runs `f` on an isolated session of `connection`, like
+    /// [`Self::execute_connection_blocking`], for a call that prepares before it
+    /// sends.
+    ///
+    /// `f` enters the dispatch point itself, immediately before the statement
+    /// it sends, so a cancel that lands while the session opens or while the
+    /// call prepares still sends nothing. `f` must send nothing when the gate
+    /// refuses, and answer [`SessionStep::Cancelled`].
+    pub(crate) async fn execute_connection_prepared<F, T>(
+        connection: Arc<dyn Connection>,
+        work: DriverWork,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(Arc<dyn Connection>, Dispatch) -> SessionStep<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        #[cfg(feature = "telemetry")]
+        let evidence = crate::telemetry_usage::OPERATION
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        let root = connection.clone();
+        let target = CancelTarget::shared(connection);
+        let worker = {
+            let target = target.clone();
+            #[cfg(feature = "telemetry")]
+            let evidence = evidence.clone();
+            move |dispatch: Dispatch| {
+                // The blocking thread does not inherit this task's locals, so the
+                // call's telemetry is carried into the worker explicitly.
+                let run_on_session = || {
+                    let mut scope = match dbflux_core::ExecutionSessionScope::new(root.clone()) {
+                        Ok(scope) => scope,
+                        Err(error) => return DispatchOutcome::Ran(Err(error.to_string())),
+                    };
+                    let session = scope.connection();
+                    if !Arc::ptr_eq(&session, &root) {
+                        target.set_owned_session(session);
+                    }
+                    match f(scope.connection(), dispatch) {
+                        SessionStep::Ran(result) => DispatchOutcome::Ran(
+                            scope
+                                .finish(result.map_err(dbflux_core::DbError::query_failed))
+                                .map_err(|error| error.to_string()),
+                        ),
+                        SessionStep::Cancelled => {
+                            let cleanup_error = scope
+                                .finish::<()>(Ok(()))
+                                .err()
+                                .map(|error| error.to_string());
+                            DispatchOutcome::NotDispatched { cleanup_error }
+                        }
+                    }
+                };
+                #[cfg(feature = "telemetry")]
+                return crate::telemetry_usage::OPERATION.sync_scope(evidence, run_on_session);
+                #[cfg(not(feature = "telemetry"))]
+                run_on_session()
+            }
+        };
+
+        let answer: Result<Result<T, String>, String> =
+            crate::execution::run_dispatching(target, work, worker).await;
+        answer.and_then(|result| result)
     }
 
     /// Get or establish a connection for the given connection_id
@@ -2220,11 +2260,14 @@ impl ServerHandler for DbFluxServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let arguments = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+        let execution = ToolExecution::new(context.ct.child_token());
         let tool_call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
 
-        crate::governance::TOOL_CALL_ARGUMENTS
-            .scope(arguments, self.tool_router.call(tool_call))
-            .await
+        let call = crate::governance::TOOL_CALL_ARGUMENTS
+            .scope(arguments, execution.scope(self.tool_router.call(tool_call)));
+        #[cfg(feature = "telemetry")]
+        let call = crate::telemetry_usage::scope_call(call);
+        call.await
     }
 
     fn get_info(&self) -> ServerInfo {
@@ -2239,14 +2282,18 @@ impl ServerHandler for DbFluxServer {
              All operations are subject to role-based access control and audit logging.\n\
              \n\
              Approvals: a policy can require a person to approve a call. Such a call does not \
-             run; it fails with error data code \"approval_required\" and a \"pending_id\". \
-             Then: (1) tell the user that pending execution <pending_id> is waiting for their \
-             approval in DBFlux (Workspace > Pending Approvals); (2) wait, and never call \
-             approve_execution or reject_execution, which are always denied to MCP clients; \
-             (3) check the status with get_pending_execution: while its status is \"pending\", \
-             it is still waiting, and status \"rejected\" carries the user's reason; (4) after \
-             the user approves it, repeat the identical call (same tool, same arguments) and \
-             it runs once. A rejected or expired call, or one \
+             run; it returns a normal (non-error) result whose structured content has code \
+             \"approval_required\", a \"pending_id\" and \"wait_tool\". Then: (1) tell the user \
+             that pending execution <pending_id> is waiting for their approval in DBFlux \
+             (Workspace > Pending Approvals); (2) never call approve_execution or \
+             reject_execution, which are always denied to MCP clients; (3) call \
+             wait_for_approval with the pending_id instead of polling get_pending_execution: it \
+             waits a bounded time (default 60 s, max 120 s) and returns status \"approved\", \
+             \"rejected\" (with the user's reason), \"expired\" or \"still_pending\"; on \
+             \"still_pending\" call it again (an agent that can run a background command may instead \
+             run the \"watch_command\" from the result: it prints one JSON line and exits when \
+             the request is decided); (4) when it is \"approved\", repeat the identical \
+             call (same tool, same arguments) and it runs once. A rejected or expired call, or one \
              repeated with different arguments, is queued again instead of running.",
         )
     }
@@ -2258,6 +2305,7 @@ mod tests {
 
     #[cfg(feature = "aws")]
     mod access;
+    mod execution_cancellation;
     mod shutdown;
 
     use dbflux_core::secrecy::{ExposeSecret, SecretString};

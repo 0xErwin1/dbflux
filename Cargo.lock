@@ -855,9 +855,9 @@ dependencies = [
 
 [[package]]
 name = "asynchronous-codec"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4057f2c32adbb2fc158e22fb38433c8e9bbf76b75a4732c7c0cbaf695fb65568"
+checksum = "a860072022177f903e59730004fb5dc13db9275b79bb2aef7ba8ce831956c233"
 dependencies = [
  "bytes",
  "futures-sink",
@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "bolt"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "bolt",
  "bolt_keys",
@@ -2026,6 +2026,7 @@ dependencies = [
  "gpui-base",
  "gpui-component",
  "gpui-pre",
+ "gpui-pre-platform",
  "log",
  "serde",
  "serde_json",
@@ -2040,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "bolt_keys"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "log",
 ]
@@ -3147,7 +3148,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dbflux"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_app",
  "dbflux_audit",
@@ -3163,6 +3164,7 @@ dependencies = [
  "embed-resource",
  "gpui-component",
  "gpui-pre",
+ "gpui-pre-linux",
  "gpui-pre-platform",
  "interprocess",
  "libc",
@@ -3175,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_app"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "bolt_keys",
@@ -3210,6 +3212,7 @@ dependencies = [
  "dbflux_ssh",
  "dbflux_ssm",
  "dbflux_storage",
+ "dbflux_telemetry",
  "indexmap 2.14.2",
  "log",
  "reqwest 0.12.28",
@@ -3221,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_approval"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_policy",
  "serde",
@@ -3232,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_audit"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "dbflux_storage",
@@ -3247,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_aws"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3274,15 +3277,16 @@ dependencies = [
 
 [[package]]
 name = "dbflux_byte_source"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 
 [[package]]
 name = "dbflux_components"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "bolt",
  "chrono",
  "dbflux_core",
+ "dbflux_diagram",
  "dbflux_i18n",
  "gpui-base",
  "gpui-component",
@@ -3305,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_core"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -3345,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_delimited"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "chardetng",
  "dbflux_byte_source",
@@ -3354,8 +3358,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_diagram"
+version = "0.12.0-dev.0"
+dependencies = [
+ "petgraph",
+]
+
+[[package]]
 name = "dbflux_driver_aws_secrets"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "aws-config",
  "aws-sdk-ec2",
@@ -3371,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_clickhouse"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3387,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_cloudwatch"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "aws-config",
  "aws-sdk-cloudwatch",
@@ -3401,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_duckdb"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "chrono",
  "dbflux_core",
@@ -3413,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_dynamodb"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
@@ -3426,7 +3437,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_host"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "dbflux_driver_dynamodb",
@@ -3444,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_influxdb"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3462,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_ipc"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "dbflux_ipc",
@@ -3476,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_mongodb"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3497,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_mssql"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3508,6 +3519,7 @@ dependencies = [
  "hex",
  "indexmap 2.14.2",
  "log",
+ "quick-xml 0.39.4",
  "serde_json",
  "sha2 0.11.1",
  "socket2 0.6.3",
@@ -3519,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_mysql"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3536,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_postgres"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3551,13 +3563,14 @@ dependencies = [
  "postgres-native-tls",
  "ryu",
  "serde_json",
+ "tokio",
  "urlencoding",
  "uuid",
 ]
 
 [[package]]
 name = "dbflux_driver_redis"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "dbflux_core",
@@ -3574,7 +3587,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_redshift"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "chrono",
  "dbflux_core",
@@ -3586,13 +3599,14 @@ dependencies = [
  "postgres",
  "postgres-native-tls",
  "serde_json",
+ "tokio",
  "urlencoding",
  "uuid",
 ]
 
 [[package]]
 name = "dbflux_driver_s3"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -3607,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_sqlite"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "dbflux_test_support",
@@ -3620,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_driver_turso"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "dbflux_test_support",
@@ -3632,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_export"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "base64 0.22.1",
  "csv",
@@ -3646,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_i18n"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "serde_yaml",
  "sys-locale",
@@ -3654,7 +3668,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ipc"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "async-trait",
  "dbflux_core",
@@ -3672,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_js"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "rquickjs",
@@ -3681,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_lua"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "log",
@@ -3692,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_mcp"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_approval",
  "dbflux_audit",
@@ -3707,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_mcp_server"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3732,6 +3746,7 @@ dependencies = [
  "dbflux_ssm",
  "dbflux_storage",
  "dbflux_test_support",
+ "interprocess",
  "log",
  "rmcp 2.2.0",
  "rusqlite",
@@ -3740,13 +3755,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "dbflux_parquet"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "arrow-array 59.3.2",
  "arrow-schema 59.3.2",
@@ -3760,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_policy"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3769,7 +3785,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_portability"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "aes",
  "age",
@@ -3777,6 +3793,7 @@ dependencies = [
  "cbc",
  "chrono",
  "dbflux_core",
+ "quick-xml 0.39.4",
  "rusqlite",
  "secrecy",
  "serde",
@@ -3789,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_proxy"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "dbflux_tunnel_core",
@@ -3804,9 +3821,10 @@ dependencies = [
 
 [[package]]
 name = "dbflux_schema_viz"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
+ "dbflux_diagram",
  "dbml-rs",
  "log",
  "petgraph",
@@ -3814,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_spreadsheet"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "calamine",
  "chrono",
@@ -3827,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ssh"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "base64 0.22.1",
  "dbflux_core",
@@ -3843,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ssm"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "env_logger",
@@ -3852,12 +3870,13 @@ dependencies = [
 
 [[package]]
 name = "dbflux_storage"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "chrono",
  "dbflux_approval",
  "dbflux_core",
  "dbflux_policy",
+ "dbflux_telemetry",
  "dirs 6.0.0",
  "log",
  "rusqlite",
@@ -3869,8 +3888,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_telemetry"
+version = "0.12.0-dev.0"
+dependencies = [
+ "chrono",
+ "reqwest 0.12.28",
+ "rustls 0.23.46",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "dbflux_test_support"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "dbflux_driver_cloudwatch",
@@ -3891,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_transfer"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "csv",
  "dbflux_byte_source",
@@ -3910,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_tunnel_core"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_core",
  "log",
@@ -3918,18 +3951,21 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ui"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "arrow-array 59.3.2",
  "arrow-schema 59.3.2",
  "chrono",
  "dbflux_app",
+ "dbflux_audit",
  "dbflux_components",
  "dbflux_core",
  "dbflux_i18n",
  "dbflux_ipc",
+ "dbflux_mcp",
  "dbflux_ssh",
  "dbflux_storage",
+ "dbflux_telemetry",
  "dbflux_test_support",
  "dbflux_ui_base",
  "dbflux_ui_document",
@@ -3950,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ui_base"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "anyhow",
  "bolt",
@@ -3965,6 +4001,7 @@ dependencies = [
  "gpui-component",
  "gpui-mcp",
  "gpui-pre",
+ "gpui-pre-linux",
  "log",
  "rusqlite",
  "serde",
@@ -3976,11 +4013,12 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ui_document"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "anyhow",
  "arrow-array 59.3.2",
  "arrow-schema 59.3.2",
+ "bolt",
  "chrono",
  "dbflux_app",
  "dbflux_audit",
@@ -3988,6 +4026,7 @@ dependencies = [
  "dbflux_components",
  "dbflux_core",
  "dbflux_delimited",
+ "dbflux_diagram",
  "dbflux_driver_mongodb",
  "dbflux_driver_mssql",
  "dbflux_export",
@@ -4023,7 +4062,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ui_sidebar"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_app",
  "dbflux_components",
@@ -4044,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "dbflux_ui_windows"
-version = "0.11.0-dev.0"
+version = "0.12.0-dev.0"
 dependencies = [
  "dbflux_app",
  "dbflux_components",
@@ -5151,6 +5190,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
 
 [[package]]
+name = "futures-timer"
+version = "3.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af43fadb8a98512d547e37b4e92e0ced13e205c061b87b4623eff01d918d6968"
+
+[[package]]
 name = "futures-util"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6090,6 +6135,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "filedescriptor",
+ "fontdb",
  "futures",
  "gpui-pre",
  "gpui-pre-collections",
@@ -6098,6 +6144,7 @@ dependencies = [
  "gpui-pre-wgpu",
  "libc",
  "log",
+ "memmap2",
  "notify-rust",
  "oo7",
  "open",
@@ -6227,7 +6274,7 @@ dependencies = [
  "quinn",
  "rustls 0.23.46",
  "rustls-native-certs 0.8.3",
- "rustls-pemfile 2.2.0",
+ "rustls-pemfile",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -8541,7 +8588,7 @@ dependencies = [
  "pem",
  "percent-encoding",
  "rustls 0.23.46",
- "rustls-pemfile 2.2.0",
+ "rustls-pemfile",
  "socket2 0.6.3",
  "twox-hash",
  "url",
@@ -10252,9 +10299,9 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "pretty-hex"
-version = "0.3.0"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6fa0831dd7cc608c38a5e323422a0077678fa5744aa2be4ad91c4ece8eec8d5"
+checksum = "e4f0ef5907a6369b0ab657be63621a651e2c2c9d2eb4f0ea43b4b91bab4c9c58"
 
 [[package]]
 name = "prettyplease"
@@ -10784,7 +10831,7 @@ dependencies = [
  "rand 0.8.6",
  "rustls 0.23.46",
  "rustls-native-certs 0.7.3",
- "rustls-pemfile 2.2.0",
+ "rustls-pemfile",
  "rustls-pki-types",
  "ryu",
  "sha1_smol",
@@ -11447,24 +11494,12 @@ dependencies = [
 
 [[package]]
 name = "rustls-native-certs"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9aace74cb666635c918e9c12bc0d348266037aa8eb599b5cba565709a8dff00"
-dependencies = [
- "openssl-probe 0.1.6",
- "rustls-pemfile 1.0.4",
- "schannel",
- "security-framework 2.11.1",
-]
-
-[[package]]
-name = "rustls-native-certs"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5bfb394eeed242e909609f56089eecfe5fda225042e8b171791b9c95f5931e5"
 dependencies = [
  "openssl-probe 0.1.6",
- "rustls-pemfile 2.2.0",
+ "rustls-pemfile",
  "rustls-pki-types",
  "schannel",
  "security-framework 2.11.1",
@@ -11480,15 +11515,6 @@ dependencies = [
  "rustls-pki-types",
  "schannel",
  "security-framework 3.7.0",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "1.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c74cae0a4cf6ccbbf5f359f08efdf8ee7e1dc532573bf0db71968cb56b1448c"
-dependencies = [
- "base64 0.21.7",
 ]
 
 [[package]]
@@ -12828,9 +12854,9 @@ dependencies = [
 
 [[package]]
 name = "tiberius"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1446cb4198848d1562301a3340424b4f425ef79f35ef9ee034769a9dd92c10d"
+checksum = "e07324791de2bdaed058af4aa433a0b5ec5c0beac407a9797419c19805df2415"
 dependencies = [
  "async-trait",
  "asynchronous-codec",
@@ -12840,19 +12866,36 @@ dependencies = [
  "connection-string",
  "encoding_rs",
  "enumflags2",
+ "futures-timer",
  "futures-util",
+ "libc",
  "num-traits",
  "once_cell",
  "pin-project-lite",
  "pretty-hex",
- "rustls-native-certs 0.6.3",
- "rustls-pemfile 1.0.4",
- "thiserror 1.0.69",
+ "rustls-native-certs 0.8.3",
+ "rustls-pki-types",
+ "rustls-webpki 0.103.15",
+ "secrecy",
+ "thiserror 2.0.21",
+ "tiberius-macros",
  "tokio",
- "tokio-rustls 0.24.1",
+ "tokio-rustls 0.26.4",
  "tokio-util",
  "tracing",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "tiberius-macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "907fed5ea55695d902cc3359fffa4a35021dfa9b95ab4eb9c8376d42ffb9eec8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]

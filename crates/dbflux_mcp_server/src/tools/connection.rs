@@ -207,61 +207,71 @@ impl DbFluxServer {
 
                     let driver_type = format!("{:?}", conn.kind());
                     let category = conn.metadata().category;
-                    let current_database =
-                        Self::execute_connection_blocking(conn.clone(), move |connection| {
-                            Ok(connection.active_database())
-                        })
-                        .await
-                        .map_err(|e| e.into_error_data())?;
+                    let current_database = Self::execute_connection_blocking(
+                        conn.clone(),
+                        crate::execution::DriverWork::Cancellable,
+                        move |connection| Ok(connection.active_database()),
+                    )
+                    .await
+                    .map_err(|e| e.into_error_data())?;
                     let conn_for_blocking = conn.clone();
 
-                    let blocking_result: Result<Option<String>, tokio::task::JoinError> =
-                        tokio::task::spawn_blocking(move || {
-                            // A driver without a version query reports
-                            // not-supported instead of panicking: skip the
-                            // probe and leave the version out of the
-                            // response rather than failing the call.
-                            let Ok(version_query) = conn_for_blocking.version_query() else {
-                                return None;
-                            };
+                    let blocking_result: Result<Option<String>, String> =
+                        crate::execution::run_driver_work(
+                            crate::execution::CancelTarget::shared(conn_for_blocking.clone()),
+                            crate::execution::DriverWork::Cancellable,
+                            move || {
+                                // A driver without a version query reports
+                                // not-supported instead of panicking: skip the
+                                // probe and leave the version out of the
+                                // response rather than failing the call.
+                                let Ok(version_query) = conn_for_blocking.version_query() else {
+                                    return None;
+                                };
 
-                            // `confirmed_ceiling` mirrors the classification
-                            // this call site was already authorised at
-                            // (`Metadata`, above) — never a value the MCP
-                            // client supplied. See
-                            // `QueryRequest::confirmed_ceiling`'s invariant.
-                            let result = conn_for_blocking.execute(&QueryRequest {
-                                sql: version_query.to_string(),
-                                params: Vec::new(),
-                                limit: Some(1),
-                                offset: None,
-                                statement_timeout: None,
-                                database: None,
-                                execution_context: None,
-                                confirmed_ceiling: Some(ExecutionClassification::Metadata),
-                                read_only: dbflux_core::ReadOnlyEnforcement::None,
-                            });
+                                // `confirmed_ceiling` mirrors the classification
+                                // this call site was already authorised at
+                                // (`Metadata`, above) — never a value the MCP
+                                // client supplied. See
+                                // `QueryRequest::confirmed_ceiling`'s invariant.
+                                let result = conn_for_blocking.execute(&QueryRequest {
+                                    sql: version_query.to_string(),
+                                    params: Vec::new(),
+                                    limit: Some(1),
+                                    offset: None,
+                                    statement_timeout: None,
+                                    database: None,
+                                    execution_context: None,
+                                    confirmed_ceiling: Some(ExecutionClassification::Metadata),
+                                    read_only: dbflux_core::ReadOnlyEnforcement::None,
+                                });
 
-                            result.ok().and_then(|r| {
-                                #[expect(
-                                    clippy::indexing_slicing,
-                                    reason = "the condition guards rows with !is_empty() and \
+                                result.ok().and_then(|r| {
+                                    #[expect(
+                                        clippy::indexing_slicing,
+                                        reason = "the condition guards rows with !is_empty() and \
                                         rows[0] with !is_empty(), so both row[0] accesses are \
                                         within bounds"
-                                )]
-                                if !r.rows.is_empty() && !r.rows[0].is_empty() {
-                                    Some(format!("{:?}", r.rows[0][0]))
-                                } else {
-                                    None
-                                }
-                            })
-                        })
+                                    )]
+                                    if !r.rows.is_empty() && !r.rows[0].is_empty() {
+                                        Some(format!("{:?}", r.rows[0][0]))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            },
+                        )
                         .await;
 
-                    let version_info = blocking_result
-                        .map_err(|e| format!("Blocking task failed: {}", e))
-                        .ok()
-                        .flatten();
+                    let version_info = match blocking_result {
+                        Ok(version) => version,
+                        // A cancel that lands after the database lookup and before
+                        // the probe keeps failing the call: reporting a connected
+                        // server without the version the caller asked for would
+                        // hide the cancel. A driver that cannot answer the probe,
+                        // or has no version, still leaves the version out instead.
+                        Err(error) => return Err(error.into_error_data()),
+                    };
 
                     let mut info = serde_json::json!({
                         "connection_id": connection_id,

@@ -245,10 +245,14 @@ impl DbFluxServer {
 
         let request = DescribeRequest::new(table_ref.clone());
 
-        let result = Self::execute_connection_blocking(connection, move |conn| {
-            conn.describe_table(&request)
-                .map_err(|e| format!("describe_table failed: {}", e))
-        })
+        let result = Self::execute_connection_blocking(
+            connection,
+            crate::execution::DriverWork::Cancellable,
+            move |conn| {
+                conn.describe_table(&request)
+                    .map_err(|e| format!("describe_table failed: {}", e))
+            },
+        )
         .await;
 
         let Ok(query_result) = result else {
@@ -289,6 +293,24 @@ impl DbFluxServer {
             .collect()
     }
 
+    /// Tool input is data: every value becomes a literal, so a string such as
+    /// `gen_random_uuid()` or an object with an `expression` key is bound as a
+    /// value and never written as SQL.
+    fn build_insert_assignments(
+        record: &BTreeMap<String, serde_json::Value>,
+        column_types: &BTreeMap<String, String>,
+    ) -> Vec<ColumnAssignment> {
+        record
+            .iter()
+            .map(|(name, value)| ColumnAssignment {
+                name: name.clone(),
+                value: json_to_db_value(value.clone()),
+                type_name: column_types.get(name).cloned(),
+                expression: None,
+            })
+            .collect()
+    }
+
     async fn insert_record_impl(
         state: ServerState,
         connection_id: &str,
@@ -308,11 +330,15 @@ impl DbFluxServer {
                 .collect::<Result<Vec<_>, _>>()?;
 
             let insert = DocumentInsert::many(table.to_string(), documents);
-            let result = Self::execute_connection_blocking(connection.clone(), move |connection| {
-                connection
-                    .insert_document(&insert)
-                    .map_err(|e| format!("Insert error: {}", e))
-            })
+            let result = Self::execute_connection_blocking(
+                connection.clone(),
+                crate::execution::DriverWork::PointOfNoReturn,
+                move |connection| {
+                    connection
+                        .insert_document(&insert)
+                        .map_err(|e| format!("Insert error: {}", e))
+                },
+            )
             .await?;
 
             return Ok(serde_json::json!({
@@ -328,14 +354,7 @@ impl DbFluxServer {
         let mut returned_records = Vec::new();
 
         for record in records {
-            let assignments: Vec<ColumnAssignment> = record
-                .iter()
-                .map(|(name, value)| ColumnAssignment {
-                    name: name.clone(),
-                    value: json_to_db_value(value.clone()),
-                    type_name: column_types.get(name).cloned(),
-                })
-                .collect();
+            let assignments = Self::build_insert_assignments(record, &column_types);
 
             let row_insert = RowInsert::with_typed_assignments(
                 table_ref.name.clone(),
@@ -343,11 +362,15 @@ impl DbFluxServer {
                 assignments,
             );
 
-            let result = Self::execute_connection_blocking(connection.clone(), move |connection| {
-                connection
-                    .insert_row(&row_insert)
-                    .map_err(|e| format!("Insert error: {}", e))
-            })
+            let result = Self::execute_connection_blocking(
+                connection.clone(),
+                crate::execution::DriverWork::PointOfNoReturn,
+                move |connection| {
+                    connection
+                        .insert_row(&row_insert)
+                        .map_err(|e| format!("Insert error: {}", e))
+                },
+            )
             .await?;
 
             inserted_count += result.affected_rows;
@@ -382,11 +405,15 @@ impl DbFluxServer {
 
         if connection.metadata().category == DatabaseCategory::Document {
             let update = Self::build_document_update(table, filter, set)?;
-            let result = Self::execute_connection_blocking(connection.clone(), move |connection| {
-                connection
-                    .update_document(&update)
-                    .map_err(|e| format!("Update error: {}", e))
-            })
+            let result = Self::execute_connection_blocking(
+                connection.clone(),
+                crate::execution::DriverWork::PointOfNoReturn,
+                move |connection| {
+                    connection
+                        .update_document(&update)
+                        .map_err(|e| format!("Update error: {}", e))
+                },
+            )
             .await?;
 
             return Ok((serde_json::json!({ "updated": result.affected_rows }), None));
@@ -403,21 +430,25 @@ impl DbFluxServer {
         )?;
         let semantic_request = SemanticRequest::Mutation(mutation);
 
-        let result = Self::execute_connection_blocking(connection.clone(), move |c| {
-            let plan = c
-                .plan_semantic_request(&semantic_request)
-                .map_err(|e| format!("Update planning error: {}", e))?;
-            let sql_text = plan.primary_query().map(|q| q.text.clone());
-            let planned_query = plan
-                .primary_query()
-                .cloned()
-                .ok_or_else(|| "driver returned no executable query".to_string())?;
-            let request = planned_query.into_query_request();
-            let result = c
-                .execute(&request)
-                .map_err(|e| format!("Update error: {}", e))?;
-            Ok((result, sql_text))
-        })
+        let result = Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |c| {
+                let plan = c
+                    .plan_semantic_request(&semantic_request)
+                    .map_err(|e| format!("Update planning error: {}", e))?;
+                let sql_text = plan.primary_query().map(|q| q.text.clone());
+                let planned_query = plan
+                    .primary_query()
+                    .cloned()
+                    .ok_or_else(|| "driver returned no executable query".to_string())?;
+                let request = planned_query.into_query_request();
+                let result = c
+                    .execute(&request)
+                    .map_err(|e| format!("Update error: {}", e))?;
+                Ok((result, sql_text))
+            },
+        )
         .await?;
 
         let (query_result, sql_text) = result;
@@ -447,6 +478,7 @@ impl DbFluxServer {
                 name: col.clone(),
                 value: json_to_db_value(val.clone()),
                 type_name: column_types.get(col).cloned(),
+                expression: None,
             })
             .collect();
 
@@ -539,29 +571,37 @@ impl DbFluxServer {
         };
 
         if is_document {
-            let result = Self::execute_connection_blocking(connection.clone(), move |c| {
-                c.execute_semantic_request(&SemanticRequest::Mutation(mutation))
-                    .map_err(|e| format!("Upsert error: {}", e))
-            })
+            let result = Self::execute_connection_blocking(
+                connection.clone(),
+                crate::execution::DriverWork::PointOfNoReturn,
+                move |c| {
+                    c.execute_semantic_request(&SemanticRequest::Mutation(mutation))
+                        .map_err(|e| format!("Upsert error: {}", e))
+                },
+            )
             .await?;
             return Ok((serialize_mutation_result(&result, "upserted", false), None));
         }
 
-        let result = Self::execute_connection_blocking(connection.clone(), move |c| {
-            let plan = c
-                .plan_semantic_request(&SemanticRequest::Mutation(mutation))
-                .map_err(|e| format!("Upsert planning error: {}", e))?;
-            let sql_text = plan.primary_query().map(|q| q.text.clone());
-            let planned_query = plan
-                .primary_query()
-                .cloned()
-                .ok_or_else(|| "driver returned no executable query".to_string())?;
-            let request = planned_query.into_query_request();
-            let result = c
-                .execute(&request)
-                .map_err(|e| format!("Upsert error: {}", e))?;
-            Ok((result, sql_text))
-        })
+        let result = Self::execute_connection_blocking(
+            connection.clone(),
+            crate::execution::DriverWork::PointOfNoReturn,
+            move |c| {
+                let plan = c
+                    .plan_semantic_request(&SemanticRequest::Mutation(mutation))
+                    .map_err(|e| format!("Upsert planning error: {}", e))?;
+                let sql_text = plan.primary_query().map(|q| q.text.clone());
+                let planned_query = plan
+                    .primary_query()
+                    .cloned()
+                    .ok_or_else(|| "driver returned no executable query".to_string())?;
+                let request = planned_query.into_query_request();
+                let result = c
+                    .execute(&request)
+                    .map_err(|e| format!("Upsert error: {}", e))?;
+                Ok((result, sql_text))
+            },
+        )
         .await?;
 
         let (query_result, sql_text) = result;
@@ -601,6 +641,7 @@ impl DbFluxServer {
                 name: name.clone(),
                 value: json_to_db_value(value.clone()),
                 type_name: column_types.get(name).cloned(),
+                expression: None,
             })
             .collect();
 
@@ -682,6 +723,7 @@ impl DbFluxServer {
             .into_iter()
             .map(|(column, value)| ColumnAssignment {
                 type_name: column_types.get(&column).cloned(),
+                expression: None,
                 name: column,
                 value: json_to_db_value(value),
             })
@@ -788,6 +830,73 @@ mod tests {
         .expect_err("non-object set should fail");
 
         assert_eq!(error, "SET must be a JSON object");
+    }
+
+    #[test]
+    fn insert_records_input_never_produces_an_expression_assignment() {
+        let record: BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": "gen_random_uuid()",
+                "x": {"expression": "now()"},
+            }))
+            .expect("record");
+
+        let assignments = DbFluxServer::build_insert_assignments(
+            &record,
+            &BTreeMap::from([("id".to_string(), "uuid".to_string())]),
+        );
+
+        assert_eq!(assignments.len(), 2);
+        assert!(assignments.iter().all(|a| !a.is_expression()));
+        let id = assignments.iter().find(|a| a.name == "id").expect("id");
+        assert_eq!(id.value, Value::Text("gen_random_uuid()".to_string()));
+        assert_eq!(id.type_name.as_deref(), Some("uuid"));
+    }
+
+    #[test]
+    fn tool_input_never_produces_an_expression_assignment() {
+        let hostile = serde_json::json!({
+            "id": "gen_random_uuid()",
+            "deleted_at": {"expression": "now()"},
+            "note": "now()",
+        });
+
+        let mutation = DbFluxServer::build_relational_update_mutation(
+            TableRef::from_qualified("public.users"),
+            &serde_json::json!({"status": "active"}),
+            &hostile,
+            None,
+            &BTreeMap::new(),
+        )
+        .expect("relational update mutation should build");
+
+        let MutationRequest::SqlUpdateMany(update) = mutation else {
+            panic!("expected a sql update-many mutation");
+        };
+
+        assert_eq!(update.changes.len(), 3);
+        assert!(update.changes.iter().all(|change| !change.is_expression()));
+
+        let mutation = DbFluxServer::build_relational_upsert_mutation(
+            TableRef::from_qualified("public.users"),
+            &serde_json::json!({"id": 1, "created_at": {"expression": "now()"}}),
+            &["id".to_string()],
+            Some(&hostile),
+            &BTreeMap::new(),
+        )
+        .expect("relational upsert mutation should build");
+
+        let MutationRequest::SqlUpsert(upsert) = mutation else {
+            panic!("expected a sql upsert mutation");
+        };
+
+        assert!(
+            upsert
+                .assignments
+                .iter()
+                .chain(upsert.update_assignments.iter())
+                .all(|assignment| !assignment.is_expression())
+        );
     }
 
     #[test]

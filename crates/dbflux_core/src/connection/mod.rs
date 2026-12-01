@@ -6,6 +6,8 @@ pub(crate) mod hook;
 pub(crate) mod instance_catalog;
 pub(crate) mod item_manager;
 pub mod manager;
+mod off_runtime_drop;
+pub use off_runtime_drop::OffRuntimeDrop;
 pub(crate) mod metric_catalog;
 
 pub use metric_catalog::{
@@ -64,9 +66,9 @@ pub use manager::{
     FetchSchemaTypesResult, FetchTableDetailsParams, FetchTableDetailsResult, FetchedDatabaseList,
     FetchedExplicitDatabaseSchema, FetchedTableDetails, GuardedDatabaseConnectionInstall,
     GuardedInstalledDatabaseConnection, HookExecutionContext, InstallDatabaseConnectionOutcome,
-    MutationPolicy, OwnedCacheEntry, PendingOperation, PrepareConnectError, ProfilePolicyResolver,
-    ReadOnlyReason, RedisKeyCache, RedisKeyCacheEntry, RefreshViewsParams, RefreshedViews,
-    ResolvedProxy, SchemaCacheKey, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams,
+    MutationPolicy, OwnedCacheEntry, PrepareConnectError, ProfilePolicyResolver, ReadOnlyReason,
+    RedisKeyCache, RedisKeyCacheEntry, RefreshViewsParams, RefreshedViews, ResolvedProxy,
+    SchemaCacheKey, StaleFetchReason, StaleInstallReason, SwitchDatabaseParams,
     SwitchDatabaseResult, SwitchRegionParams, SwitchRegionResult, TableDetailsPrepareError,
     WritePrivilege, compose_mutation_policy,
 };

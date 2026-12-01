@@ -83,6 +83,8 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 5. **승인 경로**: Ask 결정은 호출을 대기 중인 실행으로 큐에 넣습니다. 사람이 DBFlux에서 승인하거나 거부하며, 승인된 호출은 에이전트가 같은 인수로 다시 호출할 때 한 번 실행됩니다.
 6. **감사 기록**: 모든 결정은 통합 SQLite 데이터베이스의 `aud_audit_events`에 추가되며 조회와 내보내기가 가능합니다. 전체 이벤트 스키마는 `docs/AUDIT.md`를 참조하세요.
 
+연결을 받지 않는 도구(`list_connections`, `execute_script`를 제외한 스크립트 도구, 감사 도구, `list_pending_executions`, `get_pending_execution`, `wait_for_approval`)는 연결 게이트를 거치지 않고 연결이 없는 범위에서 평가됩니다. 이 범위에서 활성화된 모든 신뢰 클라이언트는 `builtin/read-only`와 함께, MCP가 활성화된 어떤 연결에서든 할당받은 모든 역할과 정책을 가집니다. 따라서 한 연결에서 쓰기가 허용된 클라이언트는 동일한 Allow, Ask, Deny 결정에 따라 스크립트를 만들고 수정할 수 있으며, 연결 할당이 없는 클라이언트는 읽기 전용 접근을 유지합니다. 이 범위는 MCP 서버가 시작될 때 계산되므로, 할당을 변경한 후에는 에이전트의 MCP 세션을 다시 시작하세요.
+
 여섯 계층은 모두 `tools/call` 요청마다 서버 프로세스 내부에서 실행됩니다. 어떤 계층도 클라이언트 쪽에서 우회할 수 없습니다.
 
 ## 4. 표준 도구 집합 (v1)
@@ -122,8 +124,9 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 | 스크립트 | `delete_script` | admin | 스크립트를 영구적으로 제거합니다 |
 | 스크립트 | `execute_script` | computed | 연결에 대해 저장된 데이터베이스 쿼리 스크립트를 실행합니다. 분류는 스크립트 본문에서 도출됩니다. Lua, Python, Bash 스크립트는 거부됩니다(아래 참조) |
 | 승인 | `request_execution` | admin | 사람의 승인을 받도록 호출을 큐에 넣습니다. 승인되면 같은 인수로 해당 도구를 직접 호출해 한 번 실행합니다 |
-| 승인 | `list_pending_executions` | read | 승인 대기 중인 모든 실행을 봅니다 |
-| 승인 | `get_pending_execution` | read | 특정 대기 중 실행의 세부 정보를 가져옵니다 |
+| 승인 | `list_pending_executions` | read | 호출한 클라이언트의 승인 대기 중인 실행을 봅니다. 다른 클라이언트의 실행은 표시되지 않습니다 |
+| 승인 | `get_pending_execution` | read | 호출한 클라이언트의 특정 대기 중 실행의 세부 정보를 가져옵니다. 다른 클라이언트의 실행은 찾을 수 없음으로 보고됩니다. 승인되었거나 거부되었거나 만료된 실행은 해당 상태를 반환합니다 |
+| 승인 | `wait_for_approval` | read | 폴링 없이, 호출한 클라이언트의 대기 중 실행이 결정되거나 `timeout_secs`(기본 60, 1~120)가 지날 때까지 기다립니다. `approved`, `rejected`(사유 포함), `expired`, `still_pending`, `not_found`를 반환하며, 다른 클라이언트의 요청은 찾을 수 없음으로 보고됩니다 |
 | 승인 | `approve_execution` | — | MCP로는 항상 거부됩니다. 사람이 DBFlux에서 승인합니다 |
 | 승인 | `reject_execution` | — | MCP로는 항상 거부됩니다. 사람이 DBFlux에서 거부합니다 |
 | 감사 | `query_audit_logs` | read | 감사 기록을 검색하고 필터링합니다 |
@@ -169,13 +172,18 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 
 ### 승인 흐름
 
-1. 에이전트가 정책이 Ask로 결정한 클래스의 도구를 호출합니다. 서버는 호출을 대기 중인 실행으로 큐에 넣고, outcome이 `pending`인 `mcp_authorize` 감사 이벤트를 기록하며, 데이터가 `{"code": "approval_required", "status": "pending", "pending_id": "..."}`인 JSON-RPC 오류로 응답합니다.
+1. 에이전트가 정책이 Ask로 결정한 클래스의 도구를 호출합니다. 서버는 호출을 대기 중인 실행으로 큐에 넣고, outcome이 `pending`인 `mcp_authorize` 감사 이벤트를 기록하고, 오류가 아닌 일반 결과로 응답합니다. 그 구조화된 콘텐츠는 `{"code": "approval_required", "status": "pending", "pending_id": "...", "wait_tool": "wait_for_approval", ...}`이고 텍스트는 에이전트가 다음에 할 일을 알려 줍니다.
 2. 사람이 DBFlux에서 호출을 승인하거나 거부합니다 (**워크스페이스 → 대기 중인 승인**). 서버와 앱은 `dbflux.db`를 통해 큐를 공유하므로, `dbflux mcp`가 큐에 넣은 호출이 앱에 나타납니다.
-3. 에이전트가 같은 도구를 같은 인수로 다시 호출합니다. 서버는 액터, 연결, 도구, 인수가 일치하는 승인을 찾아 소비하고 호출을 실행합니다. 그 호출의 `mcp_authorize` 이벤트는 outcome이 `success`이며 `details_json.pending_execution_id`에 사용된 승인을 기록합니다.
+3. 에이전트가 `pending_id`로 `wait_for_approval`을 호출합니다. 공유 큐를 약 1초마다 다시 읽으며 최대 `timeout_secs`(기본 60, 최대 120) 동안 기다린 뒤 `approved`, `rejected`, `expired`, `still_pending`을 반환합니다. `still_pending`이면 에이전트가 다시 호출합니다. 대기 중인 호출은 같은 세션의 다른 호출을 막지 않습니다.
+4. `approved` 이후 에이전트가 같은 도구를 같은 인수로 다시 호출합니다. 서버는 액터, 연결, 도구, 인수가 일치하는 승인을 찾아 소비하고 호출을 실행합니다. 그 호출의 `mcp_authorize` 이벤트는 outcome이 `success`이며 `details_json.pending_execution_id`에 사용된 승인을 기록합니다.
 
 승인 하나는 호출 하나를 실행합니다. 호출을 다시 반복하면 새 요청이 큐에 들어가며, 인수를 바꿔도 마찬가지입니다. 거부된 호출은 절대 실행되지 않습니다. 승인은 호출이 큐에 들어간 지 24시간 후에 만료됩니다.
 
-`request_execution`은 호출을 명시적으로 큐에 넣으며, Ask 상태에서 도구를 호출한 것과 결과가 같습니다. `request_execution`, `list_pending_executions`, `get_pending_execution`은 큐 항목을 만들거나 읽기만 하므로, Ask 상태에서도 자신은 큐에 들어가지 않고 실행됩니다.
+`wait_for_approval`은 `next_action`을 반환합니다: `approved`는 `repeat_identical_call`, `rejected`와 `expired`는 `do_not_retry`, `still_pending`은 `call_wait_for_approval_again`입니다. `get_pending_execution`도 찾을 수 없음 대신 같은 실제 상태(`approved`, `rejected`, `expired`)를 보고하지만, 에이전트는 폴링보다 `wait_for_approval`을 사용해야 합니다.
+
+백그라운드 명령을 실행할 수 있는 에이전트는 `wait_for_approval`을 호출하는 대신 큐를 감시할 수 있습니다. `approval_required` 결과에는 바로 실행할 수 있는 `<dbflux> mcp approvals watch --pending-id <id>`인 `watch_command`가 들어 있습니다. 같은 `dbflux.db`를 약 1초마다 읽고, JSON 한 줄 `{"event": "approved" | "rejected" | "expired" | "not_found", "pending_id": ..., "tool_id": ..., "actor_id": ..., "connection_id": ..., "reason": ...}`(`reason`은 사유가 있는 거부에만)을 정확히 한 번 출력하고 `0`으로 종료합니다. `not_found`는 `1`로 종료합니다. `--timeout <secs>`를 주면 제때 결정되지 않았을 때 `{"event": "still_pending", "pending_id": ...}`를 출력하고 `124`로 종료합니다. `--pending-id`가 없으면 이벤트(`pending`, `approved`, `rejected`, `expired`)마다 한 줄씩 `--timeout`(종료 코드 `0`)까지 또는 무기한 스트리밍하며, 시작 시점에 이미 대기 중인 요청도 포함합니다. `--client-id <id>`는 해당 액터의 요청만 남깁니다. 스트림 모드는 이미 `pending`으로 알린 요청의 결정만 보고합니다. 한 번의 폴링(약 1초) 안에 생성되고 결정된 요청은 아무 줄도 출력하지 않으므로, 특정 요청을 따라가려면 `--pending-id`를 사용하세요. 모든 줄은 즉시 flush됩니다. `dbflux.db`를 열 수 없으면 명령은 stderr에 오류를 쓰고 0이 아닌 코드로 종료합니다. `dbflux mcp approvals watch --help`에 이벤트와 종료 코드가 나열됩니다.
+
+`request_execution`은 호출을 명시적으로 큐에 넣으며, Ask 상태에서 도구를 호출한 것과 결과가 같습니다. `request_execution`, `list_pending_executions`, `get_pending_execution`, `wait_for_approval`은 큐 항목을 만들거나 읽기만 하므로, Ask 상태에서도 자신은 큐에 들어가지 않고 실행됩니다.
 
 MCP 클라이언트는 절대 승인하거나 거부할 수 없습니다: `approve_execution`과 `reject_execution`은 정책과 관계없이 MCP로는 오류 코드 `self_approval_forbidden`과 함께 거부되며, 모든 시도가 감사됩니다. 대기 중인 실행은 DBFlux UI에서 사람만 처리합니다.
 
@@ -213,6 +221,20 @@ SQL Server, Turso, 외부 IPC 드라이버, DynamoDB, CloudWatch, InfluxDB는 �
 위에서 설명했듯이 `execute_script`는 읽기 전용을 강제할 수 없는 드라이버에서 읽기 스크립트를 `write`로 다루므로, 그런 드라이버의 읽기 전용 연결에서는 이것도 거부됩니다. `select_data`, `count_records` 등 읽기 도구는 그대로 실행됩니다.
 
 MCP 서버는 호출할 때마다 `dbflux.db`에서 이 설정을 읽으므로, GUI에서 바꾼 내용은 서버를 다시 시작하지 않아도 다음 호출부터 적용됩니다. 서버가 파일을 읽지 못하면 그 연결을 읽기 전용으로 취급합니다.
+
+### 도구 호출 취소
+
+MCP 클라이언트가 요청을 취소하면(`notifications/cancelled`) 서버는 데이터베이스가 허용하는 범위까지 도구 호출을 중지하며, 계속 실행 중인 작업을 중지했다고 응답하지 않습니다.
+
+- **아직 아무것도 보내지 않음.** 문장이 데이터베이스에 도달하기 전에 취소된 호출은 아무것도 보내지 않고 `Cancelled before anything was sent to the database.`로 응답합니다.
+- **읽기와 메타데이터.** 대부분의 읽기(`select_data`, `count_records`, 스키마 도구, `explain_query`)는 드라이버와 관계없이 모든 요청이 공유하는 연결에서 실행되므로, 취소하면 다른 요청의 문장이 중지될 수 있습니다. 따라서 데이터베이스가 끝낼 때까지 실행되고 호출은 그 결과를 반환합니다. 자체 격리 세션에서 실행되는 읽기(현재 DuckDB)만 드라이버의 쿼리 취소로 중지됩니다.
+- **쓰기, DDL, 파괴적 호출, 쓰기 스크립트.** 문장을 보낸 뒤에는 되돌릴 수 없습니다. 해당 문장과 같은 작업의 남은 문장은 데이터베이스가 끝낼 때까지 실행되고, 호출은 그 결과를 반환합니다.
+
+DBFlux 창이 열려 있으면 실행 중인 도구 호출이 백그라운드 작업 패널의 행으로도 표시되며, 그 행의 취소 버튼은 같은 규칙을 따릅니다. 아직 아무것도 보내지 않은 호출은 중지되고, 공유 연결을 쓰거나 되돌릴 수 없는 지점을 지난 호출은 취소할 수 없다고 답하며 그 이유가 행에 표시됩니다. 행은 취소를 요청한 때부터 프로세스가 취소 결과를 보고할 때까지 **취소 중**으로 표시되며, 프로세스가 멈추기를 거부할 호출도 마찬가지입니다. 프로세스가 거부한 취소(공유 연결, 되돌릴 수 없는 지점을 지난 호출, 전달하지 못한 요청)는 그 이유와 함께 행을 **실행 중**으로 되돌리고 호출은 계속 실행되며, 작업이 계속 실행되는 동안에는 **취소됨**으로 표시되지 않습니다.
+
+이 행은 최선의 노력(best effort)입니다. 열린 창이 등록을 수락할 때만 나타나고, 등록은 백그라운드로 전송되므로 매우 짧은 호출은 행이 나타나기 전에 끝날 수 있습니다. 어느 경우든 호출은 동일하게 실행되며, 행만 없습니다.
+
+서버는 모든 취소의 결과를 로그에 남깁니다.
 
 ## 6. 내장 정책과 역할
 
@@ -409,7 +431,7 @@ AI 클라이언트를 MCP 서버에 연결하기 전에:
 
 ### 호출이 `approval_required`로 응답됨
 
-- 정책이 호출의 클래스를 Ask로 결정했습니다. **워크스페이스 → 대기 중인 승인**에서 `pending_id`가 가리키는 대기 중인 실행을 승인한 다음, 같은 인수로 호출을 반복하십시오.
+- 정책이 호출의 클래스를 Ask로 결정했습니다. 이는 오류가 아닌 일반 결과이며 호출은 실행되지 않았습니다. **워크스페이스 → 대기 중인 승인**에서 `pending_id`가 가리키는 대기 중인 실행을 승인하면, 에이전트가 `wait_for_approval`로 이를 알게 되어 같은 인수로 호출을 반복합니다.
 - 다른 인수로 호출을 반복하면 승인을 사용하지 않고 새 요청이 큐에 들어갑니다.
 - 에이전트는 자신의 호출을 승인할 수 없습니다: `approve_execution`과 `reject_execution`은 MCP로는 항상 거부됩니다 (`self_approval_forbidden`).
 

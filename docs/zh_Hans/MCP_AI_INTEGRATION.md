@@ -83,6 +83,8 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 5. **审批流程**：Ask 决定会把调用排入待审批执行队列。由人在 DBFlux 中批准或驳回；已批准的调用会在智能体以相同参数再次调用时执行一次。
 6. **审计追踪**：每一个决策都会追加到统一 SQLite 数据库的 `aud_audit_events` 表中，可查询、可导出。完整的事件结构参见 `docs/AUDIT.md`。
 
+不接收连接的工具（`list_connections`、除 `execute_script` 外的脚本工具、审计工具、`list_pending_executions`、`get_pending_execution` 与 `wait_for_approval`）不经过连接闸门，而是在无连接的作用域中评估。在该作用域中，每个处于活动状态的受信任客户端都拥有 `builtin/read-only`，以及它在任何启用了 MCP 的连接上被分配的所有角色和策略。因此，在某个连接上可以写入的客户端可以创建和更新脚本，并同样受 Allow、Ask 或 Deny 决策约束；没有任何连接分配的客户端仍保持只读访问。该作用域在 MCP 服务器启动时计算，因此修改分配后请重启代理的 MCP 会话。
+
 这六层都会在每一个 `tools/call` 请求中，于服务器进程内依次执行；任何一层都无法从客户端绕过。
 
 ## 4. 标准工具清单（v1）
@@ -122,8 +124,9 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 | 脚本 | `delete_script` | admin | 永久删除脚本 |
 | 脚本 | `execute_script` | computed | 对某个连接执行已保存的数据库查询脚本。执行类别由脚本内容推导。Lua、Python 和 Bash 脚本会被拒绝（见下文） |
 | 审批 | `request_execution` | admin | 把一次调用排队等待人工审批。批准后，以相同参数调用该工具本身即可执行一次 |
-| 审批 | `list_pending_executions` | read | 查看所有等待审批的执行 |
-| 审批 | `get_pending_execution` | read | 获取某个待审批执行的详情。被驳回的执行返回 `status: "rejected"` 以及审批人给出的原因 |
+| 审批 | `list_pending_executions` | read | 查看调用方客户端自己等待审批的执行；其他客户端的执行不会列出 |
+| 审批 | `get_pending_execution` | read | 获取调用方客户端某个待审批执行的详情；其他客户端的执行会报告为未找到。已批准、被驳回或已过期的执行返回相应状态，被驳回的还附带审批人给出的原因 |
+| 审批 | `wait_for_approval` | read | 无需轮询，等待调用方客户端的某个待审批执行被决定，或等到 `timeout_secs`（默认 60，范围 1 到 120）秒。返回 `approved`、`rejected`（附原因）、`expired`、`still_pending` 或 `not_found`；其他客户端的请求会报告为未找到 |
 | 审批 | `approve_execution` | — | 通过 MCP 调用时始终被拒绝。由人在 DBFlux 中批准 |
 | 审批 | `reject_execution` | — | 通过 MCP 调用时始终被拒绝。由人在 DBFlux 中驳回 |
 | 审计 | `query_audit_logs` | read | 搜索并筛选审计追踪 |
@@ -169,15 +172,20 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 
 ### 审批流程
 
-1. 智能体调用的工具，其类别被策略决定为 Ask。服务器把该调用排入待审批执行队列，记录一条 outcome 为 `pending` 的 `mcp_authorize` 审计事件，并返回一个 JSON-RPC 错误，其数据为 `{"code": "approval_required", "status": "pending", "pending_id": "..."}`。
+1. 智能体调用的工具，其类别被策略决定为 Ask。服务器把该调用排入待审批执行队列，记录一条 outcome 为 `pending` 的 `mcp_authorize` 审计事件，并返回一个普通结果而不是错误，其结构化内容为 `{"code": "approval_required", "status": "pending", "pending_id": "...", "wait_tool": "wait_for_approval", ...}`，文本则告诉智能体下一步该做什么。
 2. 由人在 DBFlux 中批准或驳回该调用（**Workspace → 待审批项**）。服务器与应用通过 `dbflux.db` 共享该队列，因此由 `dbflux mcp` 排队的调用会出现在应用中。
-3. 智能体以相同参数再次调用同一工具。服务器找到与执行者、连接、工具及参数都匹配的批准记录，消耗它并执行该调用。该调用的 `mcp_authorize` 事件 outcome 为 `success`，并在 `details_json.pending_execution_id` 中注明所用的批准记录。
+3. 智能体用 `pending_id` 调用 `wait_for_approval`。它大约每秒重新读取一次共享队列，最长 `timeout_secs`（默认 60，最大 120）秒，然后返回 `approved`、`rejected`、`expired` 或 `still_pending`；若为 `still_pending`，智能体再次调用它。等待中的调用不会阻塞同一会话上的其他调用。
+4. 在 `approved` 之后，智能体以相同参数再次调用同一工具。服务器找到与执行者、连接、工具及参数都匹配的批准记录，消耗它并执行该调用。该调用的 `mcp_authorize` 事件 outcome 为 `success`，并在 `details_json.pending_execution_id` 中注明所用的批准记录。
 
 一次批准只执行一次调用。再次重复调用会排入新的请求，修改任何参数也是如此。被驳回的调用永远不会执行。批准在调用排队 24 小时后失效。
 
-驳回之后，`get_pending_execution` 返回 `status: "rejected"` 以及 `reason` 字段，其中是审批人驳回时输入的文本（去除首尾空白，最多 500 个字符）；未填写时为 `null`。同一原因也会记录在 `mcp_reject_execution` 审计事件中。
+`wait_for_approval` 会返回 `next_action`：`approved` 为 `repeat_identical_call`，`rejected` 与 `expired` 为 `do_not_retry`，`still_pending` 为 `call_wait_for_approval_again`。`get_pending_execution` 也会报告同样的真实状态（`approved`、`rejected`、`expired`），而不是未找到，但智能体应优先使用 `wait_for_approval` 而不是轮询。
 
-`request_execution` 显式地把调用排队，效果与在 Ask 下直接调用该工具相同。`request_execution`、`list_pending_executions` 与 `get_pending_execution` 只创建或读取队列条目，因此在 Ask 下它们直接执行，自身不会被排队。
+能够运行后台命令的智能体可以监视队列，而不必调用 `wait_for_approval`。`approval_required` 结果带有 `watch_command`，即可直接运行的 `<dbflux> mcp approvals watch --pending-id <id>`。它大约每秒读取一次同一个 `dbflux.db`，只输出一行 JSON `{"event": "approved" | "rejected" | "expired" | "not_found", "pending_id": ..., "tool_id": ..., "actor_id": ..., "connection_id": ..., "reason": ...}`（仅在带有理由的驳回时才有 `reason`），并以 `0` 退出；`not_found` 以 `1` 退出。使用 `--timeout <secs>` 时，若无人及时决定，则输出 `{"event": "still_pending", "pending_id": ...}` 并以 `124` 退出。不带 `--pending-id` 时，它为每个事件（`pending`、`approved`、`rejected`、`expired`）输出一行，直到 `--timeout`（退出码 `0`）或一直持续，启动时已处于待审批的请求也包括在内；`--client-id <id>` 只保留该执行者的请求。流模式只报告已作为 `pending` 宣布过的请求的决定：在一次轮询（约一秒）内创建并决定的请求不会输出任何行，因此要跟踪特定请求请使用 `--pending-id`。每一行都会立即 flush。若无法打开 `dbflux.db`，该命令会向 stderr 写出错误并以非零码退出。`dbflux mcp approvals watch --help` 列出事件和退出码。
+
+驳回之后，`wait_for_approval` 与 `get_pending_execution` 返回 `status: "rejected"` 以及 `reason` 字段，其中是审批人驳回时输入的文本（去除首尾空白，最多 500 个字符）；未填写时为 `null`。同一原因也会记录在 `mcp_reject_execution` 审计事件中。
+
+`request_execution` 显式地把调用排队，效果与在 Ask 下直接调用该工具相同。`request_execution`、`list_pending_executions`、`get_pending_execution` 与 `wait_for_approval` 只创建或读取队列条目，因此在 Ask 下它们直接执行，自身不会被排队。
 
 MCP 客户端永远不能批准或驳回：无论策略如何设置，`approve_execution` 与 `reject_execution` 通过 MCP 调用时都会被拒绝，错误代码为 `self_approval_forbidden`，且每次尝试都会被审计。只有人在 DBFlux 界面中处理待审批执行。
 
@@ -215,6 +223,20 @@ SQL Server、Turso、外部 IPC 驱动程序、DynamoDB、CloudWatch 和 InfluxD
 如上文所述，在无法强制只读的驱动上，`execute_script` 会把读取脚本按 `write` 处理，因此在使用这类驱动的只读连接上它也会被拒绝。`select_data`、`count_records` 和其他读取工具仍会执行。
 
 MCP 服务器在每次调用时都会从 `dbflux.db` 读取该设置，因此在 GUI 中所做的更改无需重启服务器即可在下一次调用时生效。如果服务器无法读取该文件，则会将该连接视为只读。
+
+### 取消工具调用
+
+当 MCP 客户端取消请求（`notifications/cancelled`）时，服务器会在数据库允许的范围内停止该工具调用，并且绝不会对仍在运行的工作回答已停止：
+
+- **尚未发送任何内容。** 在语句到达数据库之前被取消的调用不会发送任何内容，并回答 `Cancelled before anything was sent to the database.`
+- **读取与元数据。** 大多数读取（`select_data`、`count_records`、架构工具、`explain_query`）无论使用哪个驱动，都在所有请求共享的连接上运行，取消可能会停止另一个请求的语句：它们会一直运行到数据库完成，调用返回其结果。只有在自己独立的会话上运行的读取（目前为 DuckDB）才会通过驱动的查询取消被停止。
+- **写入、DDL、破坏性调用和写入脚本。** 语句一旦发送就无法撤回：该语句以及同一操作中剩余的语句会一直运行到数据库完成，调用返回其结果。
+
+当 DBFlux 窗口打开时，正在运行的调用也会作为一行出现在后台任务面板中，该行的取消按钮遵循相同规则：尚未发送任何内容的调用会被停止，而在共享连接上或已越过不可回退点的调用会回答无法取消，并在该行显示原因。从请求取消到进程报告取消结果期间，该行显示 **正在取消**，即使进程将拒绝停止该调用也是如此：进程拒绝的取消（共享连接、已越过不可回退点的调用，或无法投递的请求）会把该行连同原因恢复为 **运行中**，调用继续运行；在工作仍在运行时绝不显示 **已取消**。
+
+该行是尽力而为的：只有打开的窗口接受注册时才会出现，而注册是在后台发送的，因此极短的调用可能在行出现之前就已经结束。无论哪种情况，调用本身的执行完全相同，只是缺少那一行。
+
+服务器会在日志中记录每次取消的结果。
 
 ## 6. 内置策略与角色
 
@@ -412,7 +434,7 @@ if !outcome.allowed {
 
 ### 调用返回 `approval_required`
 
-- 策略把该调用的类别决定为 Ask。请在 **Workspace → 待审批项** 中批准 `pending_id` 所指的待审批执行，然后以相同参数重复该调用。
+- 策略把该调用的类别决定为 Ask。这是普通结果而不是错误：该调用尚未执行。请在 **Workspace → 待审批项** 中批准 `pending_id` 所指的待审批执行；智能体通过 `wait_for_approval` 得知后，以相同参数重复该调用。
 - 以不同参数重复调用会排入新的请求，而不会使用该批准。
 - 智能体不能批准自己的调用：`approve_execution` 与 `reject_execution` 通过 MCP 调用时始终被拒绝（`self_approval_forbidden`）。
 

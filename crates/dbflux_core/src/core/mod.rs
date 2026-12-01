@@ -1,6 +1,7 @@
 pub(crate) mod blocking;
 pub(crate) mod error;
 pub(crate) mod error_formatter;
+pub(crate) mod error_position;
 pub(crate) mod execution_session;
 pub(crate) mod log_err;
 pub(crate) mod shutdown;
@@ -13,11 +14,16 @@ pub use error_formatter::{
     ConnectionErrorFormatter, DefaultErrorFormatter, ErrorLocation, FormattedError,
     QueryErrorFormatter, redact_uri_credentials, sanitize_uri,
 };
+pub use error_position::{
+    StatementLocator, byte_offset_to_line_column, char_position_to_byte_offset,
+};
 pub use execution_session::ExecutionSessionScope;
 pub use log_err::LogErr;
 pub use shutdown::{ShutdownCoordinator, ShutdownPhase};
 pub use task::{
-    CancelToken, TaskId, TaskKind, TaskManager, TaskSlot, TaskSnapshot, TaskStatus, TaskTarget,
+    CancelAllSummary, CancelHook, CancelOutcome, CancelPolicy, CancelRequestOutcome, CancelToken,
+    TaskBusy, TaskHandle, TaskId, TaskKind, TaskManager, TaskRequest, TaskSlot, TaskSnapshot,
+    TaskStatus, TaskTarget,
 };
 pub use traits::{
     BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketEncryption, BucketInfo,
