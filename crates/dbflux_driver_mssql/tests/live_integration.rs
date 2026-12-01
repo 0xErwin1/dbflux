@@ -132,6 +132,7 @@ fn cleanup_test_tables(conn: &dyn Connection) {
         "limit_test",
         "limit_xml_test",
         "explain_test",
+        "plan_test",
         "describe_test",
         "codegen_test",
         "cancel_test",
@@ -170,6 +171,116 @@ fn mssql_live_connect_ping_query_and_schema() -> Result<(), DbError> {
 
         let schema = connection.schema()?;
         assert!(schema.is_relational());
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_sql_variant_column_decodes_each_base_type() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT v FROM (VALUES \
+                (1, CAST(42 AS sql_variant)), \
+                (2, CAST(N'text' AS sql_variant)), \
+                (3, CAST(CAST(3.50 AS decimal(5, 2)) AS sql_variant)), \
+                (4, CAST(NULL AS sql_variant)), \
+                (5, CAST(CAST(1 AS bit) AS sql_variant))\
+             ) AS t(ordinal, v) ORDER BY ordinal",
+        ))?;
+
+        let values: Vec<&Value> = result.rows.iter().map(|row| &row[0]).collect();
+        assert_eq!(
+            values,
+            vec![
+                &Value::Int(42),
+                &Value::Text("text".to_string()),
+                &Value::Decimal("3.50".to_string()),
+                &Value::Null,
+                &Value::Bool(true),
+            ]
+        );
+
+        // The connection must stay usable after decoding sql_variant rows.
+        let follow_up = connection.execute(&QueryRequest::new("SELECT 1 AS one"))?;
+        assert_eq!(follow_up.rows, vec![vec![Value::Int(1)]]);
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_sql_variant_query_from_issue_1434_returns_rows() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT f.name, f.value \
+             FROM sys.server_event_sessions s \
+             JOIN sys.server_event_session_fields f \
+                 ON s.event_session_id = f.event_session_id \
+             WHERE s.name = 'system_health' \
+             AND f.name IN ('max_file_size', 'max_rollover_files') \
+             ORDER BY f.name",
+        ))?;
+
+        let names: Vec<&Value> = result.rows.iter().map(|row| &row[0]).collect();
+        assert_eq!(
+            names,
+            vec![
+                &Value::Text("max_file_size".to_string()),
+                &Value::Text("max_rollover_files".to_string()),
+            ]
+        );
+        assert!(
+            result.rows.iter().all(|row| row[1] != Value::Null),
+            "sql_variant values should decode, got {:?}",
+            result.rows
+        );
+
+        Ok(())
+    })
+}
+
+/// tiberius 0.13 cuts off any response that takes longer than 30 seconds by
+/// default; the driver has no statement timeout, so a slow query must finish.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_query_longer_than_thirty_seconds_completes() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+
+        let result = connection.execute(&QueryRequest::new(
+            "WAITFOR DELAY '00:00:32'; SELECT 1 AS done",
+        ))?;
+        assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
+
+        Ok(())
+    })
+}
+
+/// An ADO connection string without `Encrypt=` keeps the session unencrypted
+/// after login, as it did before tiberius 0.13 changed that default from
+/// `Off` to `Required`.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_ado_string_without_encrypt_keeps_encryption_off() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (host, port) = parse_host_port_from_uri(&uri);
+        let ado = format!(
+            "Server=tcp:{host},{port};User Id=sa;Password={};TrustServerCertificate=true;",
+            containers::MSSQL_TEST_PASSWORD
+        );
+
+        let (connection, _) = connect_mssql(ado)?;
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID",
+        ))?;
+        assert_eq!(result.rows, vec![vec![Value::Text("FALSE".to_string())]]);
 
         Ok(())
     })
@@ -745,6 +856,245 @@ fn mssql_explain_returns_xml_plan() -> Result<(), DbError> {
         // SET SHOWPLAN_XML OFF reset really happened.
         let normal = connection.execute(&QueryRequest::new("SELECT 1 AS one"))?;
         assert_eq!(normal.rows.len(), 1);
+
+        cleanup_test_tables(&*connection);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_query_plan_is_structured() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+        cleanup_test_tables(&*connection);
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_test (id INT PRIMARY KEY, name NVARCHAR(50))",
+        ))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "SELECT * FROM plan_test WHERE id = 1",
+        ))?;
+        assert_eq!(plan.raw_format, dbflux_core::PlanFormat::Xml);
+        assert!(plan.raw.contains("ShowPlanXML"));
+        assert_eq!(plan.roots.len(), 1);
+
+        let mut nodes = vec![&plan.roots[0]];
+        let mut seek = None;
+        while let Some(node) = nodes.pop() {
+            if node.relation.is_some() {
+                seek = Some(node);
+            }
+            nodes.extend(node.children.iter());
+        }
+        let seek = seek.expect("the plan reads plan_test");
+        assert_eq!(seek.relation.as_deref(), Some("dbo.plan_test"));
+        assert!(seek.index.is_some());
+        assert!(
+            seek.description.is_some(),
+            "the leaf scan node has a description"
+        );
+        assert!(seek.estimated_total_cost.is_some());
+
+        let multiple =
+            connection.query_plan(&dbflux_core::QueryPlanRequest::new("SELECT 1; SELECT 2"));
+        assert!(multiple.is_err());
+
+        cleanup_test_tables(&*connection);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_query_plan_of_a_delete_leaves_the_row() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+        cleanup_test_tables(&*connection);
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_test (id INT PRIMARY KEY, name NVARCHAR(50))",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO plan_test (id, name) VALUES (1, 'kept')",
+        ))?;
+
+        let plan =
+            connection.query_plan(&dbflux_core::QueryPlanRequest::new("DELETE FROM plan_test"))?;
+        assert!(!plan.roots.is_empty());
+
+        let remaining = connection.execute(&QueryRequest::new("SELECT COUNT(*) FROM plan_test"))?;
+        assert_eq!(remaining.rows[0][0], Value::Int(1));
+
+        cleanup_test_tables(&*connection);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_query_plan_failure_does_not_leave_the_session_in_plan_mode() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+
+        let error = connection
+            .query_plan(&dbflux_core::QueryPlanRequest::new(
+                "SELECT * FROM table_that_does_not_exist",
+            ))
+            .expect_err("an unknown table has no plan");
+        assert!(!error.to_string().is_empty());
+
+        let normal = connection.execute(&QueryRequest::new("SELECT 1 AS one"))?;
+        assert_eq!(normal.columns[0].name, "one");
+        assert_eq!(normal.rows.len(), 1);
+        assert_eq!(normal.rows[0][0], Value::Int(1));
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_query_plan_refuses_statements_without_semicolons() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+
+        for query in [
+            "SELECT 1 AS a\nSELECT 2 AS b",
+            "SELECT 1 AS a SELECT 2 AS b",
+        ] {
+            let error = connection
+                .query_plan(&dbflux_core::QueryPlanRequest::new(query))
+                .expect_err("two statements have no single plan");
+            assert!(
+                error
+                    .to_string()
+                    .contains("A query plan covers exactly one statement; the query has 2."),
+                "{error}"
+            );
+        }
+
+        for query in [
+            "WITH numbers AS (SELECT 1 AS a) SELECT a FROM numbers",
+            "IF 1 = 1 BEGIN SELECT 1 AS a END",
+        ] {
+            connection
+                .query_plan(&dbflux_core::QueryPlanRequest::new(query))
+                .map_err(|error| DbError::query_failed(format!("{query:?}: {error}")))?;
+        }
+
+        let normal = connection.execute(&QueryRequest::new("SELECT 1 AS one"))?;
+        assert_eq!(normal.rows[0][0], Value::Int(1));
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_query_plan_keeps_the_terminator_a_merge_needs() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+        cleanup_test_tables(&*connection);
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_test (id INT PRIMARY KEY, name NVARCHAR(50));
+             CREATE TABLE plan_test_source (id INT PRIMARY KEY);
+             INSERT INTO plan_test VALUES (1, 'kept');
+             INSERT INTO plan_test_source VALUES (1)",
+        ))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "MERGE dbo.plan_test AS t USING dbo.plan_test_source AS s ON t.id = s.id \
+             WHEN MATCHED THEN DELETE;",
+        ))?;
+        assert!(!plan.roots.is_empty());
+
+        let remaining = connection.execute(&QueryRequest::new("SELECT COUNT(*) FROM plan_test"))?;
+        assert_eq!(remaining.rows[0][0], Value::Int(1));
+
+        connection.execute(&QueryRequest::new("DROP TABLE plan_test_source"))?;
+        cleanup_test_tables(&*connection);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_explain_never_interleaves_with_a_concurrent_plan() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+        cleanup_test_tables(&*connection);
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_test (id INT PRIMARY KEY, name NVARCHAR(50));
+             INSERT INTO plan_test VALUES (1, 'kept')",
+        ))?;
+
+        let shared: Arc<dyn Connection> = Arc::from(connection);
+        let planner = Arc::clone(&shared);
+        let planning = thread::spawn(move || -> Result<(), DbError> {
+            for _ in 0..150 {
+                planner.query_plan(&dbflux_core::QueryPlanRequest::new(
+                    "SELECT * FROM plan_test",
+                ))?;
+            }
+            Ok(())
+        });
+
+        let table_ref = TableRef::with_schema("dbo", "plan_test");
+        for _ in 0..150 {
+            shared.explain(
+                &ExplainRequest::new(table_ref.clone())
+                    .with_query("DELETE FROM plan_test WHERE id = 1"),
+            )?;
+        }
+        planning.join().expect("planner thread panicked")?;
+
+        let remaining = shared.execute(&QueryRequest::new("SELECT COUNT(*) FROM plan_test"))?;
+        assert_eq!(
+            remaining.rows[0][0],
+            Value::Int(1),
+            "an explained DELETE must never run"
+        );
+
+        cleanup_test_tables(&*shared);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mssql_explain_keeps_the_plan_of_every_statement_in_a_batch() -> Result<(), DbError> {
+    containers::with_mssql_url(|uri| {
+        let (connection, _) = connect_mssql(uri)?;
+        cleanup_test_tables(&*connection);
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_test (id INT PRIMARY KEY, name NVARCHAR(50));
+             INSERT INTO plan_test VALUES (1, 'kept')",
+        ))?;
+
+        let table_ref = TableRef::with_schema("dbo", "plan_test");
+        let result = connection.explain(
+            &ExplainRequest::new(table_ref.clone())
+                .with_query("SELECT * FROM plan_test; DELETE FROM plan_test WHERE id = 1"),
+        )?;
+        // SQL Server returns one XML document per batch, holding the plan of
+        // every statement in it.
+        assert_eq!(result.result_set_count(), 1);
+        let Value::Text(xml) = &result.rows[0][0] else {
+            panic!("the plan is text");
+        };
+        assert_eq!(xml.matches("<StmtSimple").count(), 2, "{xml}");
+        assert!(xml.contains("DELETE"), "{xml}");
+
+        let single = connection.explain(&ExplainRequest::new(table_ref))?;
+        assert_eq!(single.result_set_count(), 1);
+
+        let remaining = connection.execute(&QueryRequest::new("SELECT COUNT(*) FROM plan_test"))?;
+        assert_eq!(remaining.rows[0][0], Value::Int(1), "nothing ran");
 
         cleanup_test_tables(&*connection);
         Ok(())

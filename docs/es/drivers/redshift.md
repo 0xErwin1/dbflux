@@ -33,9 +33,10 @@ directamente sobre el cliente de wire protocol
   URI de conexión (`redshift://...`, normalizado internamente a
   `postgresql://...`), y túnel SSH. Como en libpq, `verify-ca` valida solo la
   cadena de certificados y `verify-full` además comprueba el nombre del host.
-- Confianza TLS personalizada y TLS mutuo: para los modos con TLS habilitado se
-  agrega una CA raíz privada fijada (PEM) al almacén de confianza además de las
-  raíces del sistema, y un certificado de cliente + clave privada (PEM/PKCS#8)
+- Confianza TLS personalizada y TLS mutuo: para `verify-ca`/`verify-full` se
+  agrega un archivo de CA raíz privada fijada (PEM) al almacén de confianza además de las
+  raíces del sistema, incluido cada certificado de un bundle como
+  `redshift-ca-bundle.crt` de AWS (los modos que no validan la cadena lo ignoran), y un certificado de cliente + clave privada (PEM/PKCS#8)
   habilitan el TLS mutuo. El material del certificado se carga por conexión
   desde las rutas configuradas en el formulario; la validación nunca se debilita
   (`verify-ca`/`verify-full` siguen rechazando un certificado no confiable). Un
@@ -62,6 +63,10 @@ directamente sobre el cliente de wire protocol
 - La ejecución de queries (`SELECT`/browse) devuelve filas con columnas tipadas
   a través de la ruta estándar `Connection::execute`; la cancelación de query
   está soportada a través del token de cancelación del cliente de wire protocol.
+  Una cancelación apunta a la sentencia que estaba en ejecución cuando se
+  pidió; si llega al driver cuando esa sentencia ya terminó, no se envía. El
+  servidor aplica la cancelación de forma asíncrona, así que una solicitud
+  enviada justo cuando la sentencia termina todavía puede alcanzar la siguiente.
 - `RedshiftErrorFormatter` mapea fallos comunes de conexión y de query
   (timeouts, conexiones rechazadas, fallos de autenticación, clusters
   inalcanzables, errores de query con `SQLSTATE`) a mensajes claros formateados
@@ -77,6 +82,7 @@ directamente sobre el cliente de wire protocol
   proporción sin ordenar de la tabla. La vista Datos incorpora un selector de
   columnas que nombra en la query solo las columnas elegidas. Ver [Columnas y
   particiones](../TABLE_VIEWS.md).
+- Informa dónde rechazó el servidor un statement: un error de sintaxis o un nombre desconocido lleva la posición del token ofensor (`ErrorPosition::Original`, un índice de caracteres base 1 que el driver convierte en un desplazamiento en bytes dentro del SQL enviado), y el editor marca ese token. Se ignora una posición dentro de una query generada por el servidor (`ErrorPosition::Internal`). El editor marca el token solo mientras el texto enviado siga coincidiendo con el del editor: una edición antes de que vuelva el error, o un cambio del texto antes de enviarlo, no deja marca.
 
 ## Limitaciones
 

@@ -30,6 +30,7 @@ use dbflux_core::{
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
     sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked, when_unchecked, with_default,
 };
+use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, SqlBrowser};
 use tokio::net::TcpStream;
@@ -193,7 +194,8 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         supports_case_expressions: true,
         supports_window_functions: true,
         supports_ctes: true,
-        supports_explain: false,
+        supports_explain: true,
+        supports_explain_analyze: false,
         max_query_parameters: 2100,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -289,6 +291,41 @@ pub struct MssqlDialect;
 static MSSQL_DIALECT: MssqlDialect = MssqlDialect;
 
 impl SqlDialect for MssqlDialect {
+    fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
+        use dbflux_core::TypeFamily;
+
+        let lowered = type_name.trim().to_ascii_lowercase();
+
+        // `timestamp` is the read-only `rowversion` type, and `bit` is the
+        // boolean-like type; neither maps onto the generic families.
+        if lowered.starts_with("timestamp") || lowered.starts_with("rowversion") {
+            return Vec::new();
+        }
+
+        if lowered.starts_with("bit") {
+            return vec!["1", "0"];
+        }
+
+        // `SYSDATETIME()` carries no offset, so SQL Server would store it as UTC.
+        if lowered.starts_with("datetimeoffset") {
+            return vec!["SYSDATETIMEOFFSET()"];
+        }
+
+        match dbflux_core::type_family(type_name) {
+            Some(TypeFamily::Timestamp) => vec!["SYSDATETIME()", "GETDATE()"],
+            Some(TypeFamily::Date) => vec!["CAST(GETDATE() AS date)"],
+            Some(TypeFamily::Time) => vec!["CAST(GETDATE() AS time)"],
+            Some(TypeFamily::Uuid) => vec!["NEWID()"],
+            Some(TypeFamily::Numeric) => vec!["0"],
+            Some(TypeFamily::Text) => vec!["''"],
+            Some(TypeFamily::Boolean) | None => Vec::new(),
+        }
+    }
+
+    fn text_column_type(&self) -> &'static str {
+        "NVARCHAR(MAX)"
+    }
+
     fn quote_identifier(&self, name: &str) -> String {
         // SQL Server uses [bracket] quoting. Any closing bracket inside the
         // identifier must be doubled to be safe.
@@ -839,7 +876,7 @@ impl DbDriver for MssqlDriver {
         };
 
         let db_part = if !database.is_empty() {
-            format!("/{}", database)
+            format!("/{}", urlencoding::encode(database))
         } else {
             String::new()
         };
@@ -855,7 +892,11 @@ impl DbDriver for MssqlDriver {
 
         Some(format!(
             "sqlserver://{}{}:{}{}{}",
-            credentials, host, port, db_part, query_part
+            credentials,
+            uri_host(host),
+            port,
+            db_part,
+            query_part
         ))
     }
 
@@ -901,21 +942,12 @@ impl DbDriver for MssqlDriver {
             Some((db, q)) => (db, q),
             None => (after_host, ""),
         };
-        values.insert("database".to_string(), database.to_string());
+        values.insert("database".to_string(), decode_uri_component(database));
 
-        // Split host_port into host[\instance][:port]. SSMS-style
-        // `host\instance` plus an optional `:port` suffix.
-        let (host_and_instance, port_str) = match host_port.rfind(':') {
-            Some(colon) => (&host_port[..colon], &host_port[colon + 1..]),
-            None => (host_port, "1433"),
-        };
-        let (host, instance) = match host_and_instance.find('\\') {
-            Some(bs) => (&host_and_instance[..bs], &host_and_instance[bs + 1..]),
-            None => (host_and_instance, ""),
-        };
+        let (host, instance, port) = split_mssql_host_port(host_port);
         values.insert("host".to_string(), host.to_string());
-        values.insert("port".to_string(), port_str.to_string());
-        if !instance.is_empty() {
+        values.insert("port".to_string(), port.unwrap_or("1433").to_string());
+        if let Some(instance) = instance.filter(|instance| !instance.is_empty()) {
             values.insert("instance".to_string(), instance.to_string());
         }
 
@@ -1111,7 +1143,16 @@ fn password_fingerprint(password: &str) -> String {
     hex::encode(digest.get(..8).unwrap_or_default())
 }
 
+/// Removes tiberius's per-response deadline (30 seconds by default since
+/// 0.13). The driver cannot honor a statement timeout safely, so a slow query
+/// runs until it finishes or the user cancels it, as it did before.
+fn without_command_timeout(mut config: Config) -> Config {
+    config.command_timeout(None);
+    config
+}
+
 async fn establish_tiberius(config: Config) -> Result<TiberiusClient, tiberius::error::Error> {
+    let config = without_command_timeout(config);
     // `connect_named` falls back to a direct `host:port` connect when no
     // instance is set, and performs a SQL Browser (UDP 1434) lookup when
     // one is. Using it unconditionally keeps the two paths in one place.
@@ -1239,16 +1280,25 @@ impl MssqlDriver {
         let config = if is_mssql_url {
             parse_mssql_url(&uri).map_err(|e| format_mssql_uri_error(&e, base_uri))?
         } else {
-            let mut config = Config::from_ado_string(&uri)
-                .or_else(|_| Config::from_jdbc_string(&uri))
-                .map_err(|e| format_mssql_uri_error(&e, base_uri))?;
+            let (mut config, dialect) = match Config::from_ado_string(&uri) {
+                Ok(config) => (config, ConnectionStringDialect::Ado),
+                Err(_) => (
+                    Config::from_jdbc_string(&uri)
+                        .map_err(|e| format_mssql_uri_error(&e, base_uri))?,
+                    ConnectionStringDialect::Jdbc,
+                ),
+            };
 
             // tiberius parses `Application Name=` / `ApplicationName=` out of
             // the raw string but exposes no getter on `Config`, so we scan
             // the same raw string ourselves to decide whether the caller
             // already set one before applying our default.
-            if !ado_sets_application_name(&uri) {
+            if !ado_sets_application_name(&uri, dialect) {
                 config.application_name(dbflux_core::client_identity());
+            }
+
+            if !ado_sets_encrypt(&uri, dialect) {
+                config.encryption(EncryptionLevel::Off);
             }
 
             config
@@ -1610,6 +1660,72 @@ impl MssqlConnection {
         }
     }
 
+    /// Capture the estimated plan of one statement with `SHOWPLAN_XML`.
+    ///
+    /// `SHOWPLAN_XML` is session state, so ON, the statement and OFF run in a
+    /// single `block_on` while this method holds the `inner` lock. No other
+    /// request can interleave on the shared client, and OFF is issued on every
+    /// path by `capture_showplan`. When OFF cannot be confirmed the client is
+    /// dropped and the connection poisoned, so the next use opens a fresh
+    /// session instead of returning plans where rows were expected.
+    fn run_showplan(&self, statement: &str) -> Result<Vec<String>, DbError> {
+        self.recover_session()?;
+
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poison_err) => poison_err.into_inner(),
+        };
+        let inner = &mut *guard;
+        // The client is taken out of the shared slot for the ON..OFF window and
+        // only put back once OFF succeeded. If anything unwinds in between, the
+        // client is dropped with the stack and the guard marks the connection
+        // poisoned, so a poisoned mutex can never hand out a client that is
+        // still in plan mode.
+        let mut client = inner.client.take().ok_or_else(|| {
+            DbError::ConnectionFailed("SQL Server connection has been closed".to_string().into())
+        })?;
+        let mut unwind_guard = crate::plan::RestoreGuard::new(|| {
+            self.poisoned.store(true, Ordering::SeqCst);
+        });
+
+        let mut session = ShowplanClient {
+            client: &mut client,
+            transport_lost: false,
+        };
+        let run = inner
+            .runtime
+            .block_on(crate::plan::capture_showplan(&mut session, statement));
+        let transport_lost = session.transport_lost;
+
+        if run.restore.is_ok() && !transport_lost {
+            inner.client = Some(client);
+            unwind_guard.disarm();
+        } else {
+            self.poisoned.store(true, Ordering::SeqCst);
+            unwind_guard.disarm();
+        }
+        drop(guard);
+
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(DbError::Cancelled);
+        }
+
+        match run.restore {
+            Err(restore_error) => {
+                if let Err(plan_error) = &run.plan {
+                    log::warn!("[PLAN] Plan request failed before SHOWPLAN reset: {plan_error}");
+                }
+                log::error!(
+                    "[PLAN] SET SHOWPLAN_XML OFF failed, dropping the session: {restore_error}"
+                );
+                Err(DbError::query_failed(format!(
+                    "SET SHOWPLAN_XML OFF failed, so the connection was reset: {restore_error}"
+                )))
+            }
+            Ok(()) => run.plan,
+        }
+    }
+
     /// Re-establish the session if a cancel or a lost transport left it dead.
     fn recover_session(&self) -> Result<(), DbError> {
         if self.poisoned.load(Ordering::SeqCst) {
@@ -1794,6 +1910,43 @@ impl MssqlConnection {
                     error.with_transaction_note(TransactionStateNote::StillOpen)
                 }
             },
+        }
+    }
+}
+
+/// Runs the batches of one SHOWPLAN capture on the locked client, noting a
+/// lost transport so the caller can drop the dead session.
+struct ShowplanClient<'client> {
+    client: &'client mut TiberiusClient,
+    transport_lost: bool,
+}
+
+impl crate::plan::ShowplanSession for ShowplanClient<'_> {
+    async fn batch(&mut self, sql: &str) -> Result<Vec<String>, DbError> {
+        let outcome = async {
+            let results = self
+                .client
+                .simple_query(sql.to_string())
+                .await?
+                .into_results()
+                .await?;
+            Ok::<_, tiberius::error::Error>(results)
+        }
+        .await;
+
+        match outcome {
+            Ok(results) => Ok(results
+                .iter()
+                .filter_map(|set| set.first())
+                .filter_map(|row| match tiberius_value_to_value(row, 0) {
+                    Value::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect()),
+            Err(error) => {
+                self.transport_lost |= is_transport_lost(&error);
+                Err(format_mssql_query_error(&error))
+            }
         }
     }
 }
@@ -3301,20 +3454,11 @@ impl Connection for MssqlConnection {
 
     fn explain(&self, request: &ExplainRequest) -> Result<QueryResult, DbError> {
         // SQL Server requires SET SHOWPLAN_XML to be the only statement in
-        // its batch, so we run three separate batches: turn it on, run the
-        // query (which compiles but does not execute, returning the plan
-        // as a single nvarchar(max) row), then turn it off. We unset
-        // SHOWPLAN even if the middle batch fails so the session state
-        // does not leak.
-
-        // Mirror `execute()`'s poison/cleanup pattern: a prior cancel may
-        // have left the underlying tiberius client dead. Without this an
-        // EXPLAIN issued after a cancel would hit a closed socket and
-        // surface a protocol-level error instead of triggering reconnect.
-        if self.poisoned.load(Ordering::SeqCst) {
-            self.cleanup_after_cancel()?;
-        }
-
+        // its batch. `run_showplan` issues ON, the query (which compiles but
+        // does not execute, returning the plan as one nvarchar(max) row) and
+        // OFF while holding the client lock, so no other request can
+        // interleave and make the query really run or the session keep
+        // returning plans.
         let query = match &request.query {
             Some(q) => q.clone(),
             None => format!(
@@ -3323,21 +3467,57 @@ impl Connection for MssqlConnection {
             ),
         };
 
-        self.execute_simple("SET SHOWPLAN_XML ON")?;
-        let plan_result = self.execute_simple(&query);
-        // If the cleanup batch fails, every subsequent query on this session
-        // keeps returning XML plan rows instead of real data (SHOWPLAN is
-        // session-scoped). Mark the connection poisoned so the next
-        // `execute()` rebuilds the tiberius client via `cleanup_after_cancel`,
-        // which starts a fresh session with SHOWPLAN off.
-        if let Err(off_err) = self.execute_simple("SET SHOWPLAN_XML OFF") {
-            log::error!(
-                "[EXPLAIN] SET SHOWPLAN_XML OFF failed, poisoning session: {}",
-                off_err
-            );
-            self.poisoned.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        let mut plans = self.run_showplan(&query)?;
+        let Some(primary) = plans.pop() else {
+            return Err(DbError::query_failed("SHOWPLAN_XML returned no plan"));
+        };
+
+        let column = ColumnMeta {
+            name: "Microsoft SQL Server 2005 XML Showplan".to_string(),
+            type_name: "NVarChar".to_string(),
+            kind: dbflux_core::ColumnKind::Text,
+            nullable: true,
+            is_primary_key: false,
+        };
+
+        let elapsed = start.elapsed();
+        let plan_set = |plan: String| {
+            QueryResult::table(
+                vec![column.clone()],
+                vec![vec![Value::Text(plan)]],
+                None,
+                elapsed,
+            )
+        };
+
+        // Same shape as a batch run through `execute`: the last set is the
+        // primary result and the earlier ones follow in `additional_results`.
+        let mut result = plan_set(primary);
+        for plan in plans {
+            result.push_additional_result(plan_set(plan));
         }
-        plan_result
+        Ok(result)
+    }
+
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        if request.mode == dbflux_core::QueryPlanMode::Analyze {
+            return Err(dbflux_core::analyze_unsupported());
+        }
+
+        let statement = crate::plan::plan_statement(&request.query)?;
+
+        match self.run_showplan(&statement) {
+            Ok(plans) => match plans.first() {
+                Some(raw) => crate::plan::parse_showplan_xml(raw),
+                None => Err(DbError::query_failed("SHOWPLAN_XML returned no plan")),
+            },
+            Err(error) if is_kill_error(&error) => Err(DbError::Cancelled),
+            Err(error) => Err(error),
+        }
     }
 
     fn dialect(&self) -> &dyn SqlDialect {
@@ -4381,7 +4561,7 @@ fn build_insert_with_output(insert: &RowInsert) -> Result<String, DbError> {
     let values = insert
         .assignments
         .iter()
-        .map(|a| MSSQL_DIALECT.value_to_literal(&a.value))
+        .map(|a| MSSQL_DIALECT.assignment_to_sql(a))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -4400,7 +4580,7 @@ fn build_update_with_output(patch: &RowPatch) -> Result<String, DbError> {
             format!(
                 "{} = {}",
                 MSSQL_DIALECT.quote_identifier(&change.name),
-                MSSQL_DIALECT.value_to_literal(&change.value)
+                MSSQL_DIALECT.assignment_to_sql(change)
             )
         })
         .collect::<Vec<_>>()
@@ -4532,6 +4712,24 @@ struct UriQueryParams {
     application_name: Option<String>,
 }
 
+/// Splits an SSMS-style `host[\instance][:port]` authority into its host,
+/// instance and port. A bracketed IPv6 host is returned without brackets.
+fn split_mssql_host_port(host_port: &str) -> (&str, Option<&str>, Option<&str>) {
+    match host_port.split_once('\\') {
+        Some((host, instance_and_port)) => {
+            let (instance, port) = match instance_and_port.rsplit_once(':') {
+                Some((instance, port)) => (instance, Some(port)),
+                None => (instance_and_port, None),
+            };
+            (split_uri_host_port(host).0, Some(instance), port)
+        }
+        None => {
+            let (host, port) = split_uri_host_port(host_port);
+            (host, None, port)
+        }
+    }
+}
+
 fn split_mssql_uri(uri: &str) -> Result<ParsedMssqlUri<'_>, tiberius::error::Error> {
     let stripped = uri
         .strip_prefix("sqlserver://")
@@ -4555,25 +4753,17 @@ fn split_mssql_uri(uri: &str) -> Result<ParsedMssqlUri<'_>, tiberius::error::Err
         None => (query_part, ""),
     };
 
-    let (host_and_instance, explicit_port) = match host_port.rfind(':') {
-        Some(colon) => {
-            let port: u16 = host_port[colon + 1..].parse().map_err(|_| {
+    // The trailing `?instance=…` may also set the instance and wins if both
+    // are supplied (resolved by the caller).
+    let (host, instance_from_host, port) = split_mssql_host_port(host_port);
+    let explicit_port = port
+        .map(|port| {
+            port.parse::<u16>().map_err(|_| {
                 tiberius::error::Error::Conversion("invalid SQL Server URI port".into())
-            })?;
-            (&host_port[..colon], Some(port))
-        }
-        None => (host_port, None),
-    };
-
-    // SSMS-style `host\instance`. The trailing `?instance=…` may also set
-    // it and wins if both are supplied (resolved by the caller).
-    let (host, instance_from_host) = match host_and_instance.find('\\') {
-        Some(bs) => (
-            &host_and_instance[..bs],
-            Some(host_and_instance[bs + 1..].to_string()),
-        ),
-        None => (host_and_instance, None),
-    };
+            })
+        })
+        .transpose()?;
+    let instance_from_host = instance_from_host.map(str::to_string);
 
     Ok(ParsedMssqlUri {
         credentials,
@@ -4591,14 +4781,107 @@ fn split_mssql_uri(uri: &str) -> Result<ParsedMssqlUri<'_>, tiberius::error::Err
 ///
 /// `Config` parses this out internally but exposes no getter, so we scan the
 /// same raw string tiberius parsed rather than re-deriving it from a `Config`.
-fn ado_sets_application_name(s: &str) -> bool {
-    s.split(';').any(|pair| {
-        let Some((key, _)) = pair.split_once('=') else {
-            return false;
-        };
-        let normalized = key.trim().to_ascii_lowercase();
-        normalized == "application name" || normalized == "applicationname"
+fn ado_sets_application_name(s: &str, dialect: ConnectionStringDialect) -> bool {
+    ado_declares_key(s, dialect, &["application name", "applicationname"])
+}
+
+/// Detects whether a raw ADO/JDBC connection string declares `Encrypt`.
+///
+/// tiberius 0.13 defaults a missing `Encrypt` to `Required` (it was `Off`
+/// before), which validates the server certificate and would break existing
+/// connection strings that never asked for encryption.
+fn ado_sets_encrypt(s: &str, dialect: ConnectionStringDialect) -> bool {
+    ado_declares_key(s, dialect, &["encrypt"])
+}
+
+/// The connection-string syntax tiberius accepted, which decides how a value
+/// may be quoted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionStringDialect {
+    /// ADO.NET: single quotes, double quotes and braces delimit a value.
+    Ado,
+    /// JDBC: only braces delimit a value; quotes are ordinary characters.
+    Jdbc,
+}
+
+fn ado_declares_key(s: &str, dialect: ConnectionStringDialect, keys: &[&str]) -> bool {
+    ado_property_keys(s, dialect).any(|key| keys.contains(&key.as_str()))
+}
+
+/// Yields the lowercased top-level property keys of an ADO/JDBC connection
+/// string. A quoted value may hold `;` and `=`, so a key-looking text inside
+/// a quoted password is not a property. ADO quotes with single quotes, double
+/// quotes or braces, and a doubled quote is an escaped quote; JDBC quotes only
+/// with braces, so an unclosed apostrophe cannot hide a later key. A segment without `=`, such as the
+/// `jdbc:sqlserver://host:1433` prefix, yields nothing.
+fn ado_property_keys(
+    s: &str,
+    dialect: ConnectionStringDialect,
+) -> impl Iterator<Item = String> + '_ {
+    let mut chars = s.chars().peekable();
+
+    std::iter::from_fn(move || {
+        loop {
+            chars.peek()?;
+
+            let mut key = String::new();
+            let mut has_value = false;
+            for character in chars.by_ref() {
+                match character {
+                    '=' => {
+                        has_value = true;
+                        break;
+                    }
+                    ';' => break,
+                    _ => key.push(character),
+                }
+            }
+
+            if !has_value {
+                continue;
+            }
+
+            skip_ado_value(&mut chars, dialect);
+
+            let normalized = key.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
     })
+}
+
+/// Consumes one property value and the `;` that ends it.
+fn skip_ado_value(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    dialect: ConnectionStringDialect,
+) {
+    while chars.next_if_eq(&' ').is_some() {}
+
+    let closing = match (dialect, chars.peek()) {
+        (_, Some('{')) => Some('}'),
+        (ConnectionStringDialect::Ado, Some('\'')) => Some('\''),
+        (ConnectionStringDialect::Ado, Some('"')) => Some('"'),
+        _ => None,
+    };
+
+    if let Some(closing) = closing {
+        chars.next();
+        while let Some(character) = chars.next() {
+            if character == closing {
+                let escaped = closing != '}' && chars.next_if_eq(&closing).is_some();
+                if !escaped {
+                    break;
+                }
+            }
+        }
+    }
+
+    for character in chars.by_ref() {
+        if character == ';' {
+            break;
+        }
+    }
 }
 
 fn parse_uri_query_params(params: &str) -> UriQueryParams {
@@ -5516,6 +5799,36 @@ fn dependents_from_rows(rows: Vec<(String, String, String)>) -> Vec<dbflux_core:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mssql_type_value_expressions() {
+        use dbflux_core::SqlDialect as _;
+
+        let dialect = &super::MSSQL_DIALECT;
+        assert_eq!(
+            dialect.type_value_expressions("datetime2(7)"),
+            vec!["SYSDATETIME()", "GETDATE()"]
+        );
+        assert_eq!(
+            dialect.type_value_expressions("datetimeoffset(7)"),
+            vec!["SYSDATETIMEOFFSET()"]
+        );
+        assert_eq!(
+            dialect.type_value_expressions("date"),
+            vec!["CAST(GETDATE() AS date)"]
+        );
+        assert_eq!(
+            dialect.type_value_expressions("uniqueidentifier"),
+            vec!["NEWID()"]
+        );
+        assert_eq!(dialect.type_value_expressions("bit"), vec!["1", "0"]);
+        assert_eq!(
+            dialect.type_value_expressions("timestamp"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(dialect.type_value_expressions("nvarchar(50)"), vec!["''"]);
+        assert_eq!(dialect.type_value_expressions("xml"), Vec::<&str>::new());
+    }
+
     use super::*;
     use dbflux_core::{DefaultSpec, OrderByColumn};
 
@@ -5739,6 +6052,33 @@ mod tests {
         assert_eq!(
             sql,
             "INSERT INTO [dbo].[users] ([name], [age]) OUTPUT INSERTED.* VALUES (N'alice', 30)"
+        );
+    }
+
+    #[test]
+    fn insert_and_update_with_output_write_expressions_verbatim() {
+        let insert = RowInsert::with_typed_assignments(
+            "users".into(),
+            Some("dbo".into()),
+            vec![
+                ColumnAssignment::expression("id", "NEWID()"),
+                ColumnAssignment::new("name", Value::Text("alice".into())),
+            ],
+        );
+        assert_eq!(
+            build_insert_with_output(&insert).unwrap(),
+            "INSERT INTO [dbo].[users] ([id], [name]) OUTPUT INSERTED.* VALUES (NEWID(), N'alice')"
+        );
+
+        let patch = RowPatch::with_typed_changes(
+            RecordIdentity::composite(vec!["id".into()], vec![Value::Int(7)]),
+            "users".into(),
+            Some("dbo".into()),
+            vec![ColumnAssignment::expression("deleted_at", "SYSDATETIME()")],
+        );
+        assert_eq!(
+            build_update_with_output(&patch).unwrap(),
+            "UPDATE [dbo].[users] SET [deleted_at] = SYSDATETIME() OUTPUT INSERTED.* WHERE [id] = 7"
         );
     }
 
@@ -6036,6 +6376,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_uri_handles_ipv6_hosts_encoded_databases_and_passwords() {
+        let driver = MssqlDriver;
+
+        let parsed = driver
+            .parse_uri("sqlserver://alice:p%40ss@[::1]:1433/my%20db")
+            .expect("IPv6 URI should parse");
+        assert_eq!(parsed.get("host").map(String::as_str), Some("::1"));
+        assert_eq!(parsed.get("port").map(String::as_str), Some("1433"));
+        assert_eq!(parsed.get("database").map(String::as_str), Some("my db"));
+        assert_eq!(parsed.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(parsed.get("password").map(String::as_str), Some("p@ss"));
+
+        let without_port = driver
+            .parse_uri("sqlserver://[2001:db8::7]/app")
+            .expect("IPv6 URI without port should parse");
+        assert_eq!(
+            without_port.get("host").map(String::as_str),
+            Some("2001:db8::7")
+        );
+        assert_eq!(without_port.get("port").map(String::as_str), Some("1433"));
+
+        let mut values = parsed.clone();
+        values.remove("password");
+        let built = driver.build_uri(&values, "p@ss").expect("URI should build");
+        assert_eq!(built, "sqlserver://alice:p%40ss@[::1]:1433/my%20db");
+    }
+
+    #[test]
     fn parse_uri_omits_password_when_credentials_have_no_colon() {
         let driver = MssqlDriver;
         let parsed = driver
@@ -6146,9 +6514,19 @@ mod tests {
     }
 
     #[test]
+    fn without_command_timeout_clears_the_tiberius_default() {
+        let config = Config::new();
+        assert!(config.get_command_timeout().is_some());
+        assert_eq!(without_command_timeout(config).get_command_timeout(), None);
+    }
+
+    #[test]
     fn tiberius_off_mode_never_uses_ca() {
         let debug = tiberius_debug("off", true, Some("/etc/ssl/corp-ca.pem"));
-        assert!(debug.contains("trust: TrustAll"), "{debug}");
+        assert!(
+            debug.contains("trust: TrustConfig { source: Native, extra_cas: [], bypass: true }"),
+            "{debug}"
+        );
     }
 
     #[test]
@@ -6179,20 +6557,28 @@ mod tests {
     #[test]
     fn tiberius_on_mode_trusts_any_cert_even_with_ca() {
         let debug = tiberius_debug("on", true, Some("/etc/ssl/corp-ca.pem"));
-        assert!(debug.contains("trust: TrustAll"), "{debug}");
+        assert!(
+            debug.contains("trust: TrustConfig { source: Native, extra_cas: [], bypass: true }"),
+            "{debug}"
+        );
     }
 
     #[test]
     fn tiberius_required_without_ca_validates_against_system_roots() {
         let debug = tiberius_debug("required", false, None);
-        assert!(debug.contains("trust: Default"), "{debug}");
+        assert!(
+            debug.contains("trust: TrustConfig { source: Native, extra_cas: [], bypass: false }"),
+            "{debug}"
+        );
     }
 
     #[test]
     fn tiberius_required_with_ca_trusts_the_given_ca() {
         let debug = tiberius_debug("required", false, Some("/etc/ssl/corp-ca.pem"));
         assert!(
-            debug.contains("trust: CaCertificateLocation(\"/etc/ssl/corp-ca.pem\")"),
+            debug.contains(
+                "trust: TrustConfig { source: Native, extra_cas: [File(\"/etc/ssl/corp-ca.pem\")], bypass: false }"
+            ),
             "{debug}"
         );
     }
@@ -6216,6 +6602,20 @@ mod tests {
             parsed.get("instance").map(String::as_str),
             Some("MSSQLSERVER2019")
         );
+    }
+
+    #[test]
+    fn split_mssql_uri_unbrackets_ipv6_hosts() {
+        let parsed = super::split_mssql_uri("sqlserver://sa:pw@[::1]:1433/app").expect("parsed");
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.explicit_port, Some(1433));
+        assert_eq!(parsed.instance_from_host, None);
+
+        let parsed =
+            super::split_mssql_uri("sqlserver://sa:pw@[::1]\\SQLEXPRESS:1500/").expect("parsed");
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.explicit_port, Some(1500));
+        assert_eq!(parsed.instance_from_host.as_deref(), Some("SQLEXPRESS"));
     }
 
     #[test]
@@ -6246,18 +6646,109 @@ mod tests {
     #[test]
     fn ado_sets_application_name_detects_space_and_no_space_keys() {
         assert!(ado_sets_application_name(
-            "Server=host;Application Name=Foo;User Id=sa"
+            "Server=host;Application Name=Foo;User Id=sa",
+            ConnectionStringDialect::Ado
         ));
-        assert!(ado_sets_application_name("Server=host;ApplicationName=Foo"));
+        assert!(ado_sets_application_name(
+            "Server=host;ApplicationName=Foo",
+            ConnectionStringDialect::Ado
+        ));
         // Case-insensitive and tolerant of surrounding whitespace.
         assert!(ado_sets_application_name(
-            "Server=host; APPLICATION NAME = Foo "
+            "Server=host; APPLICATION NAME = Foo ",
+            ConnectionStringDialect::Ado
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_detects_key_case_insensitively() {
+        assert!(ado_sets_encrypt(
+            "Server=host;Encrypt=true;User Id=sa",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(ado_sets_encrypt(
+            "Server=host; ENCRYPT = false",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;encrypt=true",
+            ConnectionStringDialect::Jdbc
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_ignores_absent_key_and_value_substring() {
+        assert!(!ado_sets_encrypt(
+            "Server=host;User Id=sa",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(!ado_sets_encrypt(
+            "Server=host;Description=Encrypt lookalike",
+            ConnectionStringDialect::Ado
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_ignores_key_text_inside_quoted_values() {
+        assert!(!ado_sets_encrypt(
+            "Server=host;User Id=sa;Password='a;Encrypt=true'",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(!ado_sets_encrypt(
+            "Server=host;User Id=sa;Password=\"a;Encrypt=true\"",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(!ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;user=sa;password={a;Encrypt=true}",
+            ConnectionStringDialect::Jdbc
+        ));
+        // A doubled quote is an escaped quote, not the end of the value.
+        assert!(!ado_sets_encrypt(
+            "Server=host;Password='it''s;Encrypt=true'",
+            ConnectionStringDialect::Ado
+        ));
+    }
+
+    #[test]
+    fn ado_sets_encrypt_detects_key_after_quoted_value() {
+        assert!(ado_sets_encrypt(
+            "Server=host;Password='a;b';Encrypt=true",
+            ConnectionStringDialect::Ado
+        ));
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;password={a;b};encrypt=false",
+            ConnectionStringDialect::Jdbc
+        ));
+    }
+
+    #[test]
+    fn jdbc_quotes_do_not_hide_a_later_encrypt_key() {
+        // JDBC treats quotes as ordinary characters, so an unclosed
+        // apostrophe must not swallow the explicit encryption request.
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;user=sa;password='demo;encrypt=true",
+            ConnectionStringDialect::Jdbc
+        ));
+        assert!(ado_sets_encrypt(
+            "jdbc:sqlserver://host:1433;password=\"demo;encrypt=true",
+            ConnectionStringDialect::Jdbc
+        ));
+    }
+
+    #[test]
+    fn ado_sets_application_name_ignores_key_text_inside_quoted_values() {
+        assert!(!ado_sets_application_name(
+            "Server=host;Password='x;Application Name=y'",
+            ConnectionStringDialect::Ado
         ));
     }
 
     #[test]
     fn ado_sets_application_name_ignores_absent_key() {
-        assert!(!ado_sets_application_name("Server=host;User Id=sa"));
+        assert!(!ado_sets_application_name(
+            "Server=host;User Id=sa",
+            ConnectionStringDialect::Ado
+        ));
     }
 
     #[test]
@@ -6265,7 +6756,8 @@ mod tests {
         // A value that merely contains the text must not be mistaken for the
         // key itself.
         assert!(!ado_sets_application_name(
-            "Server=host;Description=Application Name lookalike"
+            "Server=host;Description=Application Name lookalike",
+            ConnectionStringDialect::Ado
         ));
     }
 
@@ -6617,6 +7109,11 @@ mod tests {
     }
 
     #[test]
+    fn mssql_untyped_columns_use_nvarchar_max() {
+        assert_eq!(MSSQL_DIALECT.text_column_type(), "NVARCHAR(MAX)");
+    }
+
+    #[test]
     fn mssql_identity_columns_query_names_the_table_and_defaults_the_schema() {
         let sql = super::mssql_identity_columns_sql(Some("dbo"), "it's");
         assert!(
@@ -6708,6 +7205,7 @@ mod tests {
                 type_name: Some("INT".to_string()),
                 nullable: false,
                 is_primary_key: true,
+                kind: dbflux_core::ColumnKind::Unknown,
             }],
             if_not_exists: false,
         };

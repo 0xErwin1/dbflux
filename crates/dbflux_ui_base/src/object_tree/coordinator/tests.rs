@@ -1029,6 +1029,298 @@ fn cancel_profile_releases_every_request_of_that_profile(cx: &mut TestAppContext
     );
 }
 
+// --- Abandoned attempts report their worker's return (issue #1442) ---
+//
+// `Cancelled` is emitted the moment a request is abandoned, because consumers
+// react to it immediately. The driver call behind it cannot be interrupted, so
+// the attempt keeps a worker that reports `WorkerReturned` when it is done.
+// These tests use the deterministic test scheduler: ticking one runnable at a
+// time stops right after the driver call returned and before the coordinator's
+// foreground settle ran, which is exactly the window an abandoning cancel has
+// to cover.
+
+/// Advances the test scheduler one runnable at a time until the fake
+/// connection's `table_details` call has run and returned, leaving the
+/// coordinator's foreground settle queued and the attempt still pending.
+fn run_until_details_worker_ran(fake: &FakeTreeConnection, cx: &mut TestAppContext) {
+    while fake.details_calls() == 0 {
+        assert!(
+            cx.executor().tick(),
+            "the table-details worker must reach the driver call"
+        );
+    }
+}
+
+fn applied_details(
+    state: &Entity<AppStateEntity>,
+    cx: &mut TestAppContext,
+    profile_id: Uuid,
+    table: &str,
+) -> Option<dbflux_core::TableInfo> {
+    state.read_with(cx, |state, _| {
+        state
+            .connections()
+            .get(&profile_id)
+            .and_then(|connected| {
+                connected.table_details.get(&(
+                    "app".to_string(),
+                    Some("public".to_string()),
+                    table.to_string(),
+                ))
+            })
+            .cloned()
+    })
+}
+
+fn worker_returned_events(events: &[ObjectTreeEvent], key: &ObjectTreeRequestKey) -> usize {
+    events
+        .iter()
+        .filter(|event| &event.key == key && event.outcome == ObjectTreeOutcome::WorkerReturned)
+        .count()
+}
+
+#[gpui::test]
+fn cancelling_a_running_table_details_fetch_reports_worker_returned_without_applying(
+    cx: &mut TestAppContext,
+) {
+    let state = test_app_state(cx);
+    let profile_id = Uuid::new_v4();
+    let fake = FakeTreeConnection::new(SchemaLoadingStrategy::LazyPerDatabase);
+    fake.details.lock().expect("details").insert(
+        (
+            "app".to_string(),
+            Some("public".to_string()),
+            "users".to_string(),
+        ),
+        loaded_details(Some("public"), "users"),
+    );
+    connect_profile(
+        &state,
+        cx,
+        profile_id,
+        fake.clone(),
+        Some(relational_schema(
+            Vec::new(),
+            Some("app"),
+            Vec::new(),
+            Vec::new(),
+        )),
+    );
+
+    let recorder = Recorder::new(&state, cx);
+    let key = details_request_key(profile_id, "app", "users");
+    state.update(cx, |state, cx| {
+        assert_eq!(
+            state.object_tree_request(key.clone(), cx),
+            ObjectTreeRequestStatus::Dispatched,
+        );
+    });
+    run_until_details_worker_ran(&fake, cx);
+    assert!(
+        state.read_with(cx, |state, _| state.object_tree_is_pending(&key)),
+        "the attempt is still in flight when it is cancelled"
+    );
+
+    state.update(cx, |state, cx| state.object_tree_cancel(&key, cx));
+    assert_eq!(
+        recorder.events(),
+        vec![ObjectTreeEvent {
+            key: key.clone(),
+            outcome: ObjectTreeOutcome::Cancelled,
+        }],
+        "the cancel settles the request immediately, before the worker returns"
+    );
+
+    cx.run_until_parked();
+
+    let events = recorder.events();
+    assert_eq!(
+        worker_returned_events(&events, &key),
+        1,
+        "the abandoned attempt reports its worker's return exactly once, got {events:?}"
+    );
+    assert_eq!(
+        events.last().map(|event| event.outcome.clone()),
+        Some(ObjectTreeOutcome::WorkerReturned),
+        "WorkerReturned arrives after Cancelled, got {events:?}"
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.object_tree_outcome(&key).cloned()),
+        Some(ObjectTreeOutcome::Cancelled),
+        "WorkerReturned is a signal, never the request's recorded outcome"
+    );
+    assert!(
+        applied_details(&state, cx, profile_id, "users").is_none(),
+        "a cancelled attempt's result must never be applied"
+    );
+    assert_eq!(
+        fake.details_calls(),
+        1,
+        "the worker ran the driver call once"
+    );
+}
+
+#[gpui::test]
+fn retry_supersedes_a_running_table_details_worker_and_reports_its_return(cx: &mut TestAppContext) {
+    let state = test_app_state(cx);
+    let profile_id = Uuid::new_v4();
+    let fake = FakeTreeConnection::new(SchemaLoadingStrategy::LazyPerDatabase);
+    // The two attempts read different details, so the applied cache proves
+    // which attempt's result was written.
+    let first = loaded_details(Some("public"), "users");
+    let mut superseding = loaded_details(Some("public"), "users");
+    superseding.sample_fields = Some(Vec::new());
+    assert!(
+        first.sample_fields.is_none() && superseding.sample_fields.is_some(),
+        "the attempts must be distinguishable"
+    );
+    fake.details.lock().expect("details").insert(
+        (
+            "app".to_string(),
+            Some("public".to_string()),
+            "users".to_string(),
+        ),
+        first,
+    );
+    connect_profile(
+        &state,
+        cx,
+        profile_id,
+        fake.clone(),
+        Some(relational_schema(
+            Vec::new(),
+            Some("app"),
+            Vec::new(),
+            Vec::new(),
+        )),
+    );
+
+    let recorder = Recorder::new(&state, cx);
+    let key = details_request_key(profile_id, "app", "users");
+    state.update(cx, |state, cx| {
+        assert_eq!(
+            state.object_tree_request(key.clone(), cx),
+            ObjectTreeRequestStatus::Dispatched,
+        );
+    });
+    run_until_details_worker_ran(&fake, cx);
+
+    fake.details.lock().expect("details").insert(
+        (
+            "app".to_string(),
+            Some("public".to_string()),
+            "users".to_string(),
+        ),
+        superseding,
+    );
+
+    state.update(cx, |state, cx| {
+        assert_eq!(
+            state.object_tree_retry(key.clone(), cx),
+            ObjectTreeRequestStatus::Dispatched,
+            "the retry dispatches a fresh attempt"
+        );
+    });
+    cx.run_until_parked();
+
+    let events = recorder.events();
+    assert_eq!(
+        worker_returned_events(&events, &key),
+        1,
+        "the superseded attempt reports its worker's return exactly once, got {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.key == key && event.outcome == ObjectTreeOutcome::Applied)
+            .count(),
+        1,
+        "only the superseding attempt settles Applied, got {events:?}"
+    );
+    assert_eq!(
+        events.first().map(|event| event.outcome.clone()),
+        Some(ObjectTreeOutcome::Cancelled),
+        "the retry cancels the running attempt first, got {events:?}"
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.object_tree_outcome(&key).cloned()),
+        Some(ObjectTreeOutcome::Applied),
+    );
+    assert_eq!(
+        fake.details_calls(),
+        2,
+        "the superseded worker and the fresh attempt each run the driver once"
+    );
+    assert!(
+        applied_details(&state, cx, profile_id, "users")
+            .is_some_and(|details| details.sample_fields.is_some()),
+        "the applied details come from the superseding attempt"
+    );
+    assert!(!state.read_with(cx, |state, _| state.object_tree_is_pending(&key)));
+}
+
+#[gpui::test]
+fn cancelling_before_the_worker_starts_skips_the_driver_call_and_still_reports_worker_returned(
+    cx: &mut TestAppContext,
+) {
+    let state = test_app_state(cx);
+    let profile_id = Uuid::new_v4();
+    let fake = FakeTreeConnection::new(SchemaLoadingStrategy::LazyPerDatabase);
+    fake.details.lock().expect("details").insert(
+        (
+            "app".to_string(),
+            Some("public".to_string()),
+            "users".to_string(),
+        ),
+        loaded_details(Some("public"), "users"),
+    );
+    connect_profile(
+        &state,
+        cx,
+        profile_id,
+        fake.clone(),
+        Some(relational_schema(
+            Vec::new(),
+            Some("app"),
+            Vec::new(),
+            Vec::new(),
+        )),
+    );
+
+    let recorder = Recorder::new(&state, cx);
+    let key = details_request_key(profile_id, "app", "users");
+    state.update(cx, |state, cx| {
+        assert_eq!(
+            state.object_tree_request(key.clone(), cx),
+            ObjectTreeRequestStatus::Dispatched,
+        );
+    });
+    // Cancelled before the scheduler ran anything: the worker never starts.
+    state.update(cx, |state, cx| state.object_tree_cancel(&key, cx));
+    cx.run_until_parked();
+
+    let events = recorder.events();
+    assert_eq!(
+        fake.details_calls(),
+        0,
+        "a worker cancelled before it started must not call the driver"
+    );
+    assert_eq!(
+        worker_returned_events(&events, &key),
+        1,
+        "the skipped worker still reports its return so nothing waits forever, got {events:?}"
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.object_tree_outcome(&key).cloned()),
+        Some(ObjectTreeOutcome::Cancelled),
+        "the request stays Cancelled"
+    );
+    assert!(
+        applied_details(&state, cx, profile_id, "users").is_none(),
+        "a skipped worker applies nothing"
+    );
+}
+
 // --- Shared hierarchy projection ---
 
 #[gpui::test]
@@ -1541,7 +1833,12 @@ fn stale_list_and_details_errors_reject_old_session_and_preserve_new_attempt(
     let generation = state.read_with(cx, |state, _| state.profile_session_generation(profile_id));
     let old: Vec<u64> = state.update(cx, |state, _| {
         keys.iter()
-            .map(|key| state.object_tree.begin_fetch(key.clone(), None, generation))
+            .map(|key| {
+                state
+                    .object_tree
+                    .begin_fetch(key.clone(), None, generation)
+                    .0
+            })
             .collect()
     });
     connect_profile(&state, cx, profile_id, fake, None);
@@ -1570,7 +1867,7 @@ fn stale_list_and_details_errors_reject_old_session_and_preserve_new_attempt(
         let current = state.profile_session_generation(profile_id);
         let newest: Vec<_> = keys
             .iter()
-            .map(|key| state.object_tree.begin_fetch(key.clone(), None, current))
+            .map(|key| state.object_tree.begin_fetch(key.clone(), None, current).0)
             .collect();
         state.object_tree_settle_database_list(
             keys[0].clone(),

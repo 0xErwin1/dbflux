@@ -64,6 +64,9 @@ pub enum FilterOperator {
 pub enum ContextMenuAction {
     /// Copy the selected cell value to clipboard.
     Copy,
+    /// Copy the selected cells, or the whole loaded result when one cell is
+    /// selected, as a Markdown table.
+    CopyAsMarkdown,
     /// Paste from clipboard into the selected cell.
     Paste,
     /// Start inline editing of the selected cell.
@@ -76,6 +79,13 @@ pub enum ContextMenuAction {
     SetDefault,
     /// Set the cell to NULL.
     SetNull,
+    /// Open the "Set value" submenu: the column default, the type's values,
+    /// NULL and a typed expression.
+    SetValueMenu,
+    /// Stage the `n`th expression the dialect offers for the column's type.
+    SetTypeValue(usize),
+    /// Open the inline editor on the cell in expression mode.
+    SetExpression,
     /// Insert a new row.
     AddRow,
     /// Duplicate the current row.

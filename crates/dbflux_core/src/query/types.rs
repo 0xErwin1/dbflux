@@ -641,6 +641,21 @@ impl Default for QueryHandle {
     }
 }
 
+/// The statement a connection is running when a cancel is requested.
+///
+/// A cancel request records it first and cancels only that statement later,
+/// so a request delivered after the statement finished cannot stop the next
+/// one run on the same connection.
+#[derive(Debug, Clone)]
+pub enum ActiveQuery {
+    /// The driver does not track its running statement.
+    Untracked,
+    /// No statement is running.
+    Idle,
+    /// The statement identified by the handle is running.
+    Running(QueryHandle),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

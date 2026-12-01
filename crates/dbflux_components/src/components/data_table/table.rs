@@ -87,6 +87,9 @@ pub mod actions {
             // Document grids
             ToggleColumnGroup,
             StepOut,
+            // Flips the open inline editor between literal and expression, or
+            // opens it in expression mode.
+            ToggleExpression,
         ]
     );
 }
@@ -110,6 +113,7 @@ pub fn context_menu_keystroke(action: ContextMenuAction, cx: &App) -> Option<Key
         ContextMenuAction::Edit => Box::new(StartEdit),
         ContextMenuAction::DeleteRow => Box::new(DeleteRow),
         ContextMenuAction::SetNull => Box::new(SetNull),
+        ContextMenuAction::SetExpression => Box::new(ToggleExpression),
         ContextMenuAction::AddRow => Box::new(AddRow),
         ContextMenuAction::DuplicateRow => Box::new(DuplicateRow),
         _ => return None,
@@ -368,6 +372,20 @@ impl gpui::Render for DataTable {
         };
 
         let s = self.state.clone();
+        let on_toggle_expression =
+            move |_: &ToggleExpression, window: &mut Window, cx: &mut App| {
+                s.update(cx, |state, cx| {
+                    if !state.is_editable() && !state.is_insertable() {
+                        return;
+                    }
+                    if !state.expressions_allowed() {
+                        return;
+                    }
+                    state.toggle_expression_mode(window, cx);
+                });
+            };
+
+        let s = self.state.clone();
         let on_copy_row = move |_: &CopyRow, _: &mut Window, cx: &mut App| {
             let row = s.read(cx).selection().active.map(|c| c.row);
             if let Some(row) = row {
@@ -595,6 +613,7 @@ impl gpui::Render for DataTable {
                 .on_action(on_add_row)
                 .on_action(on_duplicate_row)
                 .on_action(on_set_null)
+                .on_action(on_toggle_expression)
                 // Undo/Redo
                 .on_action(on_undo)
                 .on_action(on_redo)
@@ -1167,7 +1186,7 @@ impl DataTable {
             "table-rows",
             row_count,
             move |visible_range: Range<usize>, _window: &mut Window, cx: &mut App| {
-                let null_color = crate::tokens::SyntaxColors::for_current(cx).number;
+                let null_color = crate::tokens::SyntaxColors::for_current(cx).null_value();
                 let font_size = fonts::grid_font_size(cx);
                 let row_height = fonts::grid_row_height(cx);
                 let nested_icon = fonts::grid_px(cx, CollectionMetrics::NESTED_ICON);
@@ -1234,14 +1253,12 @@ impl DataTable {
                                 let coord = CellCoord::new(coord.row, coord.col);
                                 cx.stop_propagation();
                                 state.update(cx, |state, cx| {
-                                    state.focus(window, cx);
-                                    state.select_cell(coord, cx);
-                                    cx.emit(DataTableEvent::ContextMenuRequested {
-                                        row: coord.row,
-                                        col: coord.col,
-                                        position: event.position,
-                                        is_column_header: false,
-                                    });
+                                    state.request_cell_context_menu(
+                                        coord,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
                                 });
                             },
                         )
@@ -1256,9 +1273,21 @@ impl DataTable {
                     .enum_dropdown()
                     .map(|dropdown| dropdown.clone().into_any_element())
                     .or_else(|| {
-                        state
-                            .cell_input()
-                            .map(|input| Input::new(input).small().into_any_element())
+                        state.cell_input().map(|input| {
+                            if state.is_expression_mode() {
+                                let (suggestions, selected) = state.editor_suggestions();
+                                super::expression_editor::expression_editor(
+                                    input,
+                                    &state_entity,
+                                    suggestions,
+                                    selected,
+                                    &grid_colors,
+                                    font_size,
+                                )
+                            } else {
+                                Input::new(input).small().into_any_element()
+                            }
+                        })
                     });
 
                 render_rows(

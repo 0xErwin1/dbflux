@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod auth;
+pub mod child_environment;
 mod config;
 mod connection;
 mod core;
@@ -35,7 +36,7 @@ pub use auth::{
 };
 
 pub use config::{
-    AppConfig, AppConfigWarning, AppStyle, DangerousAction, DriverKey,
+    AccentColor, AppConfig, AppConfigWarning, AppStyle, DangerousAction, DriverKey,
     EXTERNAL_SERVICES_CONFIG_KEY, EffectiveSettings, ExternalScriptRoot, GeneralSettings,
     GlobalOverrides, GovernanceSettings, InterfaceSizeChange, LoadedAppConfig, MountedScriptRoot,
     PolicyRoleConfig, RefreshPolicy, RefreshPolicySetting, RpcServiceKind, ScriptEntry,
@@ -45,6 +46,7 @@ pub use config::{
     hook_script_path, is_openable_script, migrate_app_config,
 };
 
+pub use connection::manager::FencedTableDetailsFailure;
 #[allow(deprecated)]
 pub use connection::{
     ApplyFetchOutcome, AuthProfileManager, CacheEntry, CacheKey, ConnectProfileParams,
@@ -65,8 +67,8 @@ pub use connection::{
     HookContext, HookExecution, HookExecutionContext, HookExecutionMode, HookExecutor,
     HookFailureMode, HookKind, HookPhase, HookPhaseOutcome, HookResult, HookRunner, Identifiable,
     InfluxVersion, InstallDatabaseConnectionOutcome, ItemManager, LuaCapabilities,
-    MetricQuerySeries, MutationPolicy, NavigatorView, OutputEvent, OutputReceiver, OutputSender,
-    OutputStreamKind, OwnedCacheEntry, PendingOperation, PrepareConnectError, ProcessContainment,
+    MetricQuerySeries, MutationPolicy, NavigatorView, OffRuntimeDrop, OutputEvent, OutputReceiver,
+    OutputSender, OutputStreamKind, OwnedCacheEntry, PrepareConnectError, ProcessContainment,
     ProcessExecutionError, ProcessExecutor, ProfileManager, ProfilePolicyResolver, ProxyAuth,
     ProxyKind, ProxyManager, ProxyProfile, ReadOnlyReason, RedisKeyCache, RedisKeyCacheEntry,
     RefreshViewsParams, RefreshedViews, ResolvedProxy, SchemaCacheKey, ScriptLanguage,
@@ -77,6 +79,8 @@ pub use connection::{
     execute_streaming_process, host_matches_no_proxy, output_channel, ssl_mode_from_id,
     ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert, ssl_mode_requires_root_cert,
 };
+
+pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
 
 pub use connection::{
     DimensionFilter, MetricCatalog, MetricCatalogPage, MetricDescriptor, MetricNamespace,
@@ -116,7 +120,8 @@ pub use connection::{
 
 pub use core::{
     BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketEncryption, BucketInfo,
-    BucketSizeEstimate, CancelToken, CodeGenScope, CodeGeneratorInfo, Connection,
+    BucketSizeEstimate, CancelAllSummary, CancelHook, CancelOutcome, CancelPolicy,
+    CancelRequestOutcome, CancelToken, CodeGenScope, CodeGeneratorInfo, Connection,
     ConnectionErrorFormatter, ConnectionExt, ConnectionOverrides, DbDriver, DbError,
     DefaultErrorFormatter, DeletePrefixOutcome, DocumentConnection, ErrorLocation,
     EventStreamTarget, ExecutionSession, ExecutionSessionFactory, ExecutionSessionScope,
@@ -125,8 +130,10 @@ pub use core::{
     PublicAccessStatus, QueryCancelHandle, QueryErrorFormatter, RelationalConnection,
     SchemaDropTarget, SchemaFeatures, SchemaLoadingStrategy, SchemaObjectKind,
     SchemaSnapshotAuthority, ShutdownCoordinator, ShutdownPhase, SourceContextSpec,
-    SourceQueryMode, TaskId, TaskKind, TaskManager, TaskSlot, TaskSnapshot, TaskStatus, TaskTarget,
-    TransactionStateNote, Value, VersioningStatus, redact_uri_credentials, sanitize_uri,
+    SourceQueryMode, StatementLocator, TaskBusy, TaskHandle, TaskId, TaskKind, TaskManager,
+    TaskRequest, TaskSlot, TaskSnapshot, TaskStatus, TaskTarget, TransactionStateNote, Value,
+    VersioningStatus, byte_offset_to_line_column, char_position_to_byte_offset,
+    redact_uri_credentials, sanitize_uri,
 };
 
 pub use data::{AggregatePipelineError, CollectionAggregateRequest, parse_aggregate_pipeline};
@@ -182,8 +189,8 @@ pub use facade::{DangerousQuerySuppressions, SessionFacade};
 pub use query::types::ReadOnlyEnforcement;
 
 pub use query::{
-    AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin, Assignment,
-    AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
+    ActiveQuery, AggFn, AggregateFunction, AggregateRequest, AggregateSpec, AliasOrigin,
+    Assignment, AssignmentValue, BoolOp, ClassifiedMutation, CodeAction, CodeActionEdit,
     CollectionBrowseRequest, CollectionCountEstimate, CollectionCountRequest, CollectionRef,
     CollectionTemplateRequest, ColumnKind, ColumnMeta, ColumnOrigin, ColumnRef, Comparator,
     CountSpec, CreateTableSpec, DangerousQueryKind, DescribeRequest, Diagnostic,
@@ -199,14 +206,14 @@ pub use query::{
     SemanticFilter, SemanticPlan, SemanticPlanKind, SemanticPlanner, SemanticPredicate,
     SemanticRequest, SemanticRequestKind, ServerNotice, SortDirection, SortEntry, SourceTable,
     SpecError, SqlClause, SqlCompletionContext, SqlContextEngine, SqlCursorAnalysis,
-    SqlLanguageService, SqlMutationGenerator, StatementScope, TableBrowseRequest,
+    SqlFormatDialect, SqlLanguageService, SqlMutationGenerator, StatementScope, TableBrowseRequest,
     TableCountRequest, TableRef, TextPosition, TextPositionRange, TextRange, TransactionVocab,
     TransferColumn, ValidationResult, VisualAggregateSpec, VisualMutationSpec, VisualQuerySpec,
     VisualSortDirection, aggregate_writes_output, ceiling_permits, classify_query_for_governance,
     classify_query_for_language, classify_query_for_language_with_service, classify_sql_execution,
     classify_visual_mutation, contains_compound_block, contains_time_macros,
-    detect_dangerous_query, detect_dangerous_sql, infer_column_kind, inline_params,
-    is_safe_read_query, lower_keyset_predicate, parse_semantic_filter_json,
+    detect_dangerous_query, detect_dangerous_sql, format_sql, format_sql_text, infer_column_kind,
+    inline_params, is_safe_read_query, lower_keyset_predicate, parse_semantic_filter_json,
     project_aggregate_kinds, render_filter_node_sql, render_semantic_filter_sql,
     sql_statement_keywords, strip_leading_comments, substitute_time_macros,
 };
@@ -219,11 +226,20 @@ pub use query::{
     UnrepresentableClause,
 };
 pub use query::{
+    ESTIMATE_GAP_THRESHOLD, EstimateGap, PlanCondition, PlanFormat, PlanNode, QueryPlan,
+    QueryPlanMode, QueryPlanRequest, analyze_allowed, analyze_statement, analyze_unsupported,
+    parse_sqlite_query_plan, plan_text_from_result, single_plan_statement, sqlite_plan_statement,
+};
+pub use query::{
     JOIN_CONDITION_FORM, JoinColumnRef, JoinComparison, JoinConditionError,
     is_plain_sql_identifier, join_on_conditions, parse_join_condition,
     semantic_filter_to_filter_node,
 };
 pub use query::{MAX_NAME_SUGGESTIONS, MAX_SUGGESTED_NAME_LENGTH, suggest_names};
+pub use query::{
+    ParsedSnippet, PlaceholderSpan, SnippetParseError, SnippetParseErrorKind, Tabstop,
+    parse_snippet, snippet_placeholder_spans,
+};
 pub use query::{normalize_relaxed_json, parse_relaxed_json};
 
 pub use query::relational_filter::{
@@ -262,20 +278,19 @@ pub use schema::{
     CollectionChildrenRequest, CollectionIndexInfo, CollectionInfo, CollectionPresentation,
     ColumnDiff, ColumnInfo, ColumnSnapshot, ConstraintInfo, ConstraintKind, ContainerInfo,
     CreationBlocker, CustomTypeInfo, CustomTypeKind, DataStructure, DatabaseInfo, DatabaseLayout,
-    DbSchemaInfo, DocumentSchema, DriftOutcome, FieldInfo, ForeignKeyBuilder, ForeignKeyInfo,
-    IdentitySpec, IndexBuilder, IndexData, IndexDirection, IndexInfo, IndexSnapshot, KeyInfo,
-    KeySpaceInfo, KeyValueSchema, MeasurementInfo, MetadataCompleteness, MissingCreationMetadata,
+    DbSchemaInfo, DocumentSchema, FieldInfo, ForeignKeyBuilder, ForeignKeyInfo, IdentitySpec,
+    IndexBuilder, IndexData, IndexDirection, IndexInfo, IndexSnapshot, KeyInfo, KeySpaceInfo,
+    KeyValueSchema, MeasurementInfo, MetadataCompleteness, MissingCreationMetadata,
     NEAREST_DISTANCE_COLUMN, NearestNeighborRequest, ObjectFacet, ObjectFolder, OrderResult,
-    ParseSchemaNodeIdError, PrimaryKeySpec, QueryTableRef, RelationKind, RelationRef,
-    RelationalSchema, RetentionPolicyInfo, RiskedChange, RoutineInfo, RoutineKind, SchemaChange,
-    SchemaColumnInfo, SchemaDiff, SchemaDriftDetected, SchemaFingerprint, SchemaForeignKeyBuilder,
+    ParseSchemaNodeIdError, PrimaryKeyCheck, PrimaryKeySpec, QueryTableRef, RelationKind,
+    RelationRef, RelationalSchema, RetentionPolicyInfo, RiskedChange, RoutineInfo, RoutineKind,
+    SchemaChange, SchemaColumnInfo, SchemaFingerprint, SchemaForeignKeyBuilder,
     SchemaForeignKeyInfo, SchemaIndexBuilder, SchemaIndexInfo, SchemaNodeId, SchemaNodeKind,
     SchemaSnapshot, SchemaSnapshotRecord, SnapshotDepth, TableAlterNormalizationError, TableChange,
-    TableCreationMetadata, TableInfo, TableKey, TableStorageHint, TimeSeriesFacet,
-    TimeSeriesFieldInfo, TimeSeriesSchema, VectorDistance, VectorFacet, ViewInfo,
-    category_collection_facets, check_drift_sync, check_schema_drift, classify_table_added,
-    classify_table_removed, diff_schema, diff_table_info, extract_referenced_tables,
-    normalize_selected_table_alter, topological_order,
+    TableCreationMetadata, TableInfo, TableStorageHint, TimeSeriesFacet, TimeSeriesFieldInfo,
+    TimeSeriesSchema, VectorDistance, VectorFacet, ViewInfo, category_collection_facets,
+    check_primary_key, classify_table_added, classify_table_removed, diff_schema, diff_table_info,
+    extract_referenced_tables, normalize_selected_table_alter, topological_order,
 };
 
 pub use sql::{
@@ -286,10 +301,11 @@ pub use sql::{
     PreparedTableAlter, ReindexRequest, SqlDialect, SqlGenerationOptions, SqlGenerationRequest,
     SqlOperation, SqlQueryBuilder, SqlValueMode, TableAlterExpectedColumn, TableAlterOperation,
     TableAlterOutcome, TableAlterPlanner, TableAlterPreview, TableAlterRequest, TableAlterRoute,
-    TransactionControl, TypeAttributeDefinition, TypeDefinition, classify_sql_transaction_control,
-    generate_create_table, generate_delete_template, generate_drop_table, generate_insert_template,
-    generate_select_star, generate_sql, generate_truncate, generate_update_template,
-    quote_double_quoted_identifier, validate_ddl_fragment,
+    TransactionControl, TypeAttributeDefinition, TypeDefinition, TypeFamily,
+    classify_sql_transaction_control, generate_create_table, generate_delete_template,
+    generate_drop_table, generate_insert_template, generate_select_star, generate_sql,
+    generate_truncate, generate_update_template, quote_double_quoted_identifier, type_family,
+    validate_ddl_fragment,
 };
 
 pub use pipeline::{

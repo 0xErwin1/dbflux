@@ -201,8 +201,12 @@ impl DbFluxServer {
         request: ExplainRequest,
         error_prefix: &'static str,
     ) -> Result<dbflux_core::QueryResult, String> {
-        tokio::task::spawn_blocking(move || {
-            match connection.plan_semantic_request(&SemanticRequest::Explain(request.clone())) {
+        crate::execution::run_driver_work(
+            crate::execution::CancelTarget::shared(connection.clone()),
+            crate::execution::DriverWork::Cancellable,
+            move || match connection
+                .plan_semantic_request(&SemanticRequest::Explain(request.clone()))
+            {
                 Ok(plan) => {
                     let planned_query = plan.primary_query().cloned().ok_or_else(|| {
                         format!(
@@ -235,10 +239,9 @@ impl DbFluxServer {
                     .explain(&request)
                     .map_err(|e| format!("{} error: {}", error_prefix, e)),
                 Err(e) => Err(format!("{} planning error: {}", error_prefix, e)),
-            }
-        })
-        .await
-        .map_err(|e| format!("Blocking task failed: {}", e))?
+            },
+        )
+        .await?
     }
 
     fn query_table_ref_for_connection(connection: &Arc<dyn Connection>, table: &str) -> TableRef {
