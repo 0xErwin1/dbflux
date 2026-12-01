@@ -196,7 +196,7 @@ jobs:
             libclang-dev
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16  # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           # Deliberately not shared with the cross-platform job in tests.yml;
           # see the note on its cache key.

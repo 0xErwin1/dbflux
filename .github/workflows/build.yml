@@ -972,7 +972,7 @@ jobs:
           components: rust-src
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16  # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           prefix-key: "v0-rust"
           shared-key: windows-amd64
