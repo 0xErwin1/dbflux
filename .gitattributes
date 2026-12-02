@@ -31,3 +31,7 @@
 *.so    binary
 *.dll   binary
 *.exe   binary
+
+# Design artboards are generated HTML with inline styles. Count them as
+# documentation so GitHub's language statistics reflect the source code.
+design/** linguist-documentation
