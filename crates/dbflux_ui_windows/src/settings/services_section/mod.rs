@@ -8,6 +8,7 @@ use dbflux_components::modals::{ConfirmOutcome, ConfirmRequest, ModalConfirm, Mo
 use dbflux_core::{RpcServiceKind, ServiceConfig};
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
 use gpui::*;
 
@@ -41,6 +42,10 @@ pub(super) enum ServiceFormRow {
 pub(super) struct ServicesSection {
     pub(super) app_state: Entity<AppStateEntity>,
     pub(super) svc_services: Vec<ServiceConfig>,
+    /// Set when the initial read of the stored services failed: `svc_services`
+    /// is then empty rather than the stored list, so saving it would delete
+    /// every stored service.
+    pub(super) svc_load_failed: bool,
 
     pub(super) svc_focus: ServiceFocus,
     pub(super) svc_selected_idx: Option<usize>,
@@ -98,6 +103,7 @@ impl ServicesSection {
         let mut section = Self {
             app_state,
             svc_services: Vec::new(),
+            svc_load_failed: false,
             svc_focus: ServiceFocus::List,
             svc_selected_idx: None,
             svc_list_scroll_handle: ScrollHandle::new(),
@@ -123,7 +129,15 @@ impl ServicesSection {
         };
 
         let runtime = section.app_state.read(cx).storage_runtime();
-        section.load_services(runtime);
+        if let Err(error) = section.load_services(runtime) {
+            report_error(
+                UserFacingError::new(
+                    ErrorKind::Storage,
+                    dbflux_i18n::t!("settings.rpc_services.error.load_failed", error = error),
+                ),
+                cx,
+            );
+        }
         section
     }
 }
@@ -442,6 +456,60 @@ impl Render for ServicesSection {
 
 #[cfg(test)]
 mod tests {
+    use crate::settings::rpc_services::{ServicesSaveError, save_services_unless_load_failed};
+    use dbflux_core::{RpcServiceKind, ServiceConfig};
+    use dbflux_storage::bootstrap::StorageRuntime;
+    use std::collections::HashMap;
+
+    fn service(socket_id: &str) -> ServiceConfig {
+        ServiceConfig {
+            socket_id: socket_id.to_string(),
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            startup_timeout_ms: None,
+            kind: RpcServiceKind::Driver,
+            api_contract: None,
+        }
+    }
+
+    fn stored_socket_ids(runtime: &StorageRuntime) -> Vec<String> {
+        let mut ids: Vec<String> = dbflux_storage::try_load_service_configs(runtime)
+            .expect("load stored services")
+            .into_iter()
+            .map(|stored| stored.socket_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_save_after_a_failed_load_leaves_the_stored_services_alone() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+        dbflux_app::config_loader::save_services(&runtime, &[service("a.sock"), service("b.sock")])
+            .expect("seed services");
+
+        // After a failed load the in-memory list is empty; a save of it would
+        // delete every stored service.
+        let outcome = save_services_unless_load_failed(&runtime, &[service("c.sock")], true);
+
+        assert!(matches!(outcome, Err(ServicesSaveError::LoadFailed)));
+        assert_eq!(stored_socket_ids(&runtime), ["a.sock", "b.sock"]);
+    }
+
+    #[test]
+    fn a_save_after_a_successful_load_still_writes() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+        dbflux_app::config_loader::save_services(&runtime, &[service("a.sock")])
+            .expect("seed services");
+
+        let outcome = save_services_unless_load_failed(&runtime, &[service("c.sock")], false);
+
+        assert!(outcome.is_ok());
+        assert_eq!(stored_socket_ids(&runtime), ["c.sock"]);
+    }
+
     const SERVICES_KEYS: &[&str] = &[
         "settings.rpc_services.delete_dialog_title",
         "settings.rpc_services.delete_dialog.body",

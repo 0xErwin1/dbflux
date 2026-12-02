@@ -5690,6 +5690,8 @@ settings:
       timeout_invalid: Timeout must be a valid number (milliseconds)
       duplicate_socket_id: "A service with socket ID '%{id}' already exists"
       save_failed: "Failed to save RPC service config: %{error}"
+      load_failed: "Could not read the saved RPC services: %{error}"
+      save_blocked: "RPC services were not saved because the saved list could not be read. Restart DBFlux and try again."
     toast:
       saved: RPC service saved. Restart required to apply changes.
       deleted: RPC service deleted. Restart required to apply changes.

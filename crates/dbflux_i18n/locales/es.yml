@@ -5690,6 +5690,8 @@ settings:
       timeout_invalid: El tiempo de espera debe ser un número válido (milisegundos)
       duplicate_socket_id: "Ya existe un servicio con el ID de socket '%{id}'"
       save_failed: "No se pudo guardar la configuración del servicio RPC: %{error}"
+      load_failed: "No se pudieron leer los servicios RPC guardados: %{error}"
+      save_blocked: "No se guardaron los servicios RPC porque no se pudo leer la lista guardada. Reinicia DBFlux e inténtalo de nuevo."
     toast:
       saved: Servicio RPC guardado. Es necesario reiniciar para aplicar los cambios.
       deleted: Servicio RPC eliminado. Es necesario reiniciar para aplicar los cambios.
