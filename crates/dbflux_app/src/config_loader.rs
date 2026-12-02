@@ -918,8 +918,13 @@ pub fn save_auth_profiles(
         repo.set_fields_and_secrets(&dto.id, &profile.fields, &secret_refs)?;
     }
 
-    // Delete profiles that are in DB but not in the desired state.
+    // Delete profiles that are in DB but not in the desired state. Rows with an
+    // invalid ID are never loaded, so their absence from the desired state does
+    // not mean they were deleted.
     for row in &existing_rows {
+        if uuid::Uuid::parse_str(&row.id).is_err() {
+            continue;
+        }
         if !desired_ids.contains(&row.id) {
             repo.delete(&row.id)?;
         }
@@ -1083,7 +1088,8 @@ pub fn load_config(
     );
     let (hook_definitions, hook_load_diagnostics, protected_hook_rows) =
         load_hook_definitions(&hooks_repo).map_err(|error| error.reading("hook definitions"))?;
-    let services = dbflux_storage::load_service_configs(runtime);
+    let services = dbflux_storage::try_load_service_configs(runtime)
+        .map_err(|error| error.reading("RPC services"))?;
     // Read errors propagate instead of loading as empty lists: the save paths
     // rewrite or delete rows from the in-memory state, so a partial load followed
     // by any edit would destroy the rows that failed to read.
@@ -1941,13 +1947,17 @@ fn load_auth_profiles(
     let mut profiles = Vec::new();
 
     for dto in repo.all()? {
-        // Unlike the other lists, a row whose fields fail to read cannot be
-        // skipped: `save_auth_profiles` deletes every stored row that is not
-        // in memory, so the next auth profile edit would delete it.
-        let fields = repo.get_fields(&dto.id)?;
+        // A row with an invalid ID is skipped before its fields are read, so
+        // its field read cannot stop startup; `save_auth_profiles` leaves such
+        // rows alone.
         let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+            log::warn!("Skipping auth profile with invalid ID '{}'", dto.id);
             continue;
         };
+        // A row whose fields fail to read cannot be skipped: `save_auth_profiles`
+        // deletes every stored row that is not in memory, so the next auth
+        // profile edit would delete it.
+        let fields = repo.get_fields(&dto.id)?;
         profiles.push(dbflux_core::AuthProfile {
             id,
             name: dto.name,
@@ -1981,17 +1991,13 @@ fn load_proxy_profiles(
             continue;
         };
         let auth = match dto.auth_kind.as_str() {
-            // `save_proxy_profiles` only upserts, so a row left out here keeps
-            // its stored data.
-            "basic" => match auth_repo.get(&dto.id) {
-                Ok(Some(auth_dto)) => dbflux_core::ProxyAuth::Basic {
+            // A proxy left out of the list would make every connection that
+            // references it dial direct, so a failed read stops the load.
+            "basic" => match auth_repo.get(&dto.id)? {
+                Some(auth_dto) => dbflux_core::ProxyAuth::Basic {
                     username: auth_dto.username.unwrap_or_default(),
                 },
-                Ok(None) => dbflux_core::ProxyAuth::None,
-                Err(error) => {
-                    log::warn!("Skipping proxy profile {}: failed to load: {error}", dto.id);
-                    continue;
-                }
+                None => dbflux_core::ProxyAuth::None,
             },
             _ => dbflux_core::ProxyAuth::None,
         };
@@ -3527,8 +3533,129 @@ mod tests {
         );
     }
 
+    fn stored_service(socket_id: &str) -> dbflux_core::ServiceConfig {
+        dbflux_core::ServiceConfig {
+            socket_id: socket_id.to_string(),
+            enabled: true,
+            command: Some("service-bin".to_string()),
+            args: vec!["--flag".to_string()],
+            env: [("KEY".to_string(), "value".to_string())].into(),
+            startup_timeout_ms: None,
+            kind: dbflux_core::RpcServiceKind::Driver,
+            api_contract: None,
+        }
+    }
+
     #[test]
-    fn unreadable_proxy_row_is_skipped_and_the_rest_load() {
+    fn failed_service_list_read_fails_the_load_instead_of_emptying_the_list() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
+
+        let conn = runtime.open_dbflux_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_services RENAME TO broken_services")
+            .expect("break the services table");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!("an unreadable service list must fail the load"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("RPC services"),
+            "the error must name the list that failed: {error}"
+        );
+    }
+
+    #[test]
+    fn failed_service_args_read_fails_the_load_instead_of_dropping_the_args() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
+
+        let conn = runtime.open_dbflux_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_service_args RENAME TO broken_args")
+            .expect("break the service args table");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!("a service whose args cannot be read must fail the load"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("RPC services"), "{error}");
+    }
+
+    #[test]
+    fn failed_service_env_read_fails_the_load_instead_of_dropping_the_env() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
+
+        let conn = runtime.open_dbflux_db().expect("open runtime database");
+        conn.execute_batch("ALTER TABLE cfg_service_env RENAME TO broken_env")
+            .expect("break the service env table");
+
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!("a service whose env cannot be read must fail the load"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("RPC services"), "{error}");
+    }
+
+    #[test]
+    fn healthy_services_load_with_their_args_and_env() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+
+        assert_eq!(loaded.services.len(), 1);
+        assert_eq!(loaded.services[0].args, ["--flag"]);
+        assert_eq!(
+            loaded.services[0].env.get("KEY").map(String::as_str),
+            Some("value")
+        );
+    }
+
+    #[test]
+    fn auth_row_with_invalid_id_is_skipped_even_when_its_fields_cannot_be_read() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let conn = runtime.open_dbflux_db().expect("open runtime database");
+        conn.execute(
+            "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
+             VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
+            [],
+        )
+        .expect("insert invalid-id row");
+        conn.execute_batch("ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields")
+            .expect("break the fields table");
+
+        let loaded = load_config(&runtime).expect("an invalid-id row must be skipped");
+
+        assert!(loaded.auth_profiles.is_empty());
+    }
+
+    #[test]
+    fn saving_auth_profiles_keeps_the_rows_skipped_on_load() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let conn = runtime.open_dbflux_db().expect("open runtime database");
+        conn.execute(
+            "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
+             VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
+            [],
+        )
+        .expect("insert invalid-id row");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        super::save_auth_profiles(&runtime, &loaded.auth_profiles).expect("save auth profiles");
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count rows");
+        assert_eq!(remaining, 1, "the skipped row must survive the save");
+    }
+
+    #[test]
+    fn unreadable_proxy_auth_fails_the_load_instead_of_dropping_the_proxy() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
 
         let proxy = |name: &str, auth| dbflux_core::ProxyProfile {
@@ -3556,13 +3683,14 @@ mod tests {
         conn.execute_batch("ALTER TABLE cfg_proxy_auth RENAME TO broken_proxy_auth")
             .expect("break the proxy auth table");
 
-        let loaded = load_config(&runtime).expect("one bad row must not stop the load");
-        let names: Vec<_> = loaded
-            .proxy_profiles
-            .iter()
-            .map(|proxy| proxy.name.as_str())
-            .collect();
-        assert_eq!(names, ["without auth"]);
+        let error = match load_config(&runtime) {
+            Ok(_) => panic!(
+                "a proxy that cannot be read must fail the load; dropping it would make its \
+                 connections dial direct"
+            ),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("proxy profiles"), "{error}");
     }
 
     #[test]

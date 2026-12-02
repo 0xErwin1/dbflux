@@ -475,7 +475,8 @@ mod tests {
     }
 
     fn stored_socket_ids(runtime: &StorageRuntime) -> Vec<String> {
-        let mut ids: Vec<String> = dbflux_storage::load_service_configs(runtime)
+        let mut ids: Vec<String> = dbflux_storage::try_load_service_configs(runtime)
+            .expect("load stored services")
             .into_iter()
             .map(|stored| stored.socket_id)
             .collect();

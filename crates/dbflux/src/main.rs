@@ -224,13 +224,12 @@ fn emit_system_startup(audit_service: &AuditService) {
     }
 }
 
-/// Reports a storage error that stops startup on stderr, in the audit log
-/// when it is still reachable, and in a native error dialog, so the user
+/// Reports a storage error that stops startup on stderr, in a native error
+/// dialog and in the audit log when it is still reachable, so the user
 /// learns why the window never opened.
 fn report_startup_failure(error: &dbflux_storage::error::StorageError) {
     let message = format!("DBFlux could not start: {error}");
     eprintln!("{message}\nCheck that the DBFlux data directory is accessible and not corrupted.");
-    record_startup_failure(&message);
 
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
@@ -238,6 +237,10 @@ fn report_startup_failure(error: &dbflux_storage::error::StorageError) {
         .set_description(&message)
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
+
+    // After the dialog: opening the audit store can block on a locked or
+    // corrupted database, and the user must see the error first.
+    record_startup_failure(&message);
 }
 
 /// Records the startup failure in the audit log. An audit store that cannot

@@ -34,4 +34,4 @@ pub use repositories::{
     proxy_profiles::ProxyProfileRepository, services::ServiceRepository,
     settings::SettingsRepository, ssh_tunnel_profiles::SshTunnelProfileRepository,
 };
-pub use service_configs::load_service_configs;
+pub use service_configs::{load_service_configs, try_load_service_configs};
