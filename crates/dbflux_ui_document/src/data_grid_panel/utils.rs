@@ -1,5 +1,5 @@
 use super::DataGridPanel;
-use dbflux_core::{QueryResult, Value};
+use dbflux_core::{ColumnMeta, DocumentFilter, QueryResult, Value};
 use gpui::{App, Context};
 
 /// Returns `(column_index, column_name)` for every column marked as a primary key.
@@ -12,6 +12,59 @@ pub(super) fn extract_pk_columns(result: &QueryResult) -> Vec<(usize, String)> {
         .filter(|(_, col)| col.is_primary_key)
         .map(|(idx, col)| (idx, col.name.clone()))
         .collect()
+}
+
+/// JSON for a value that can key a document. `None` for null, nested, binary,
+/// or a non-finite float, which JSON would turn into `null` and so match the
+/// wrong document. Every document key filter goes through this.
+pub(super) fn document_key_json(value: &Value) -> Option<serde_json::Value> {
+    match value {
+        Value::ObjectId(oid) => Some(serde_json::json!({ "$oid": oid })),
+        Value::Text(text) => Some(serde_json::json!(text)),
+        Value::Int(number) => Some(serde_json::json!(number)),
+        Value::Float(number) if number.is_finite() => Some(serde_json::json!(number)),
+        Value::Bool(flag) => Some(serde_json::json!(flag)),
+        _ => None,
+    }
+}
+
+/// Filter that keys a document by its `_id` column, read through `value_at`.
+/// `None` when the result has no `_id` column or the value cannot key a
+/// document.
+pub(super) fn document_id_filter(
+    columns: &[ColumnMeta],
+    value_at: impl FnOnce(usize) -> Option<Value>,
+) -> Option<DocumentFilter> {
+    let index = columns.iter().position(|column| column.name == "_id")?;
+    let id = document_key_json(&value_at(index)?)?;
+
+    Some(DocumentFilter::new(serde_json::json!({ "_id": id })))
+}
+
+/// Filter that keys a document row: by every primary-key column when the
+/// result marks any, otherwise by `_id`. `None` when any key value is missing
+/// or cannot key a document, so no path writes a `null` key.
+pub(super) fn document_row_filter(
+    columns: &[ColumnMeta],
+    value_at: impl Fn(usize) -> Option<Value>,
+) -> Option<DocumentFilter> {
+    let mut key_columns = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.is_primary_key)
+        .peekable();
+
+    if key_columns.peek().is_none() {
+        return document_id_filter(columns, value_at);
+    }
+
+    let mut filter = serde_json::Map::new();
+    for (index, column) in key_columns {
+        let key = document_key_json(&value_at(index)?)?;
+        filter.insert(column.name.clone(), key);
+    }
+
+    Some(DocumentFilter::new(serde_json::Value::Object(filter)))
 }
 
 /// Joins a multi-line query onto one line, collapsing every whitespace run to
@@ -161,7 +214,108 @@ impl DataGridPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::single_line;
+    use super::{document_id_filter, document_row_filter, single_line};
+    use dbflux_core::{ColumnKind, ColumnMeta, Value};
+
+    fn column(name: &str) -> ColumnMeta {
+        ColumnMeta {
+            name: name.to_string(),
+            type_name: String::new(),
+            kind: ColumnKind::Unknown,
+            nullable: true,
+            is_primary_key: false,
+        }
+    }
+
+    #[test]
+    fn document_id_filter_keys_a_numeric_id() {
+        let columns = [column("name"), column("_id")];
+        let row = [Value::Text("first".into()), Value::Int(7)];
+
+        let filter = document_id_filter(&columns, |index| row.get(index).cloned());
+
+        assert_eq!(
+            filter.map(|filter| filter.filter),
+            Some(serde_json::json!({ "_id": 7 }))
+        );
+    }
+
+    #[test]
+    fn document_id_filter_rejects_a_non_finite_float_id() {
+        let columns = [column("_id")];
+
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let row = [Value::Float(number)];
+            assert!(document_id_filter(&columns, |index| row.get(index).cloned()).is_none());
+        }
+    }
+
+    #[test]
+    fn document_id_filter_needs_an_id_column() {
+        let columns = [column("name")];
+        let row = [Value::Text("first".into())];
+
+        assert!(document_id_filter(&columns, |index| row.get(index).cloned()).is_none());
+    }
+
+    fn key_column(name: &str) -> ColumnMeta {
+        ColumnMeta {
+            is_primary_key: true,
+            ..column(name)
+        }
+    }
+
+    #[test]
+    fn document_row_filter_refuses_a_non_finite_float_primary_key() {
+        let columns = [key_column("score"), column("name")];
+
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let row = [Value::Float(number), Value::Text("Ada".into())];
+            assert!(document_row_filter(&columns, |index| row.get(index).cloned()).is_none());
+        }
+    }
+
+    #[test]
+    fn document_row_filter_refuses_when_any_primary_key_part_cannot_key() {
+        let columns = [key_column("tenant"), key_column("score")];
+        let row = [Value::Text("acme".into()), Value::Float(f64::NAN)];
+
+        assert!(document_row_filter(&columns, |index| row.get(index).cloned()).is_none());
+        assert!(document_row_filter(&columns, |_| None).is_none());
+    }
+
+    #[test]
+    fn document_row_filter_keys_finite_float_int_and_object_id() {
+        let columns = [key_column("score")];
+
+        for (value, expected) in [
+            (Value::Float(1.5), serde_json::json!(1.5)),
+            (Value::Int(7), serde_json::json!(7)),
+            (
+                Value::ObjectId("507f1f77bcf86cd799439011".into()),
+                serde_json::json!({ "$oid": "507f1f77bcf86cd799439011" }),
+            ),
+        ] {
+            let filter = document_row_filter(&columns, |_| Some(value.clone()));
+            assert_eq!(
+                filter.map(|filter| filter.filter),
+                Some(serde_json::json!({ "score": expected }))
+            );
+        }
+    }
+
+    #[test]
+    fn document_row_filter_falls_back_to_id_without_primary_key_metadata() {
+        let columns = [column("_id")];
+        let row = [Value::Int(3)];
+
+        let filter = document_row_filter(&columns, |index| row.get(index).cloned());
+
+        assert_eq!(
+            filter.map(|filter| filter.filter),
+            Some(serde_json::json!({ "_id": 3 }))
+        );
+    }
 
     #[test]
     fn single_line_collapses_a_multi_line_query() {

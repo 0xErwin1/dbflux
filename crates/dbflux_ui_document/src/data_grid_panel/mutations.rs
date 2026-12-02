@@ -1,6 +1,6 @@
 use super::edit_guard::OnStop;
 use super::expression_gate::HeldSave;
-use super::utils::{extract_pk_columns, value_to_json};
+use super::utils::{document_row_filter, value_to_json};
 use super::*;
 use super::{
     DataGridEvent, DataGridPanel, DataSource, PendingBatchRemaining, PendingDeleteConfirm,
@@ -281,26 +281,10 @@ impl DataGridPanel {
             return;
         };
 
-        // Extract PK columns from schema metadata
-        let pk_columns = extract_pk_columns(&self.result);
-
-        let filter = if pk_columns.is_empty() {
-            // MongoDB fallback: use _id column
-            let id_col_idx = self
-                .result
-                .columns
-                .iter()
-                .position(|c| c.name == "_id")
-                .unwrap_or(0);
-
-            let id_value = row.get(id_col_idx).cloned().unwrap_or(Value::Null);
-
-            match &id_value {
-                Value::ObjectId(oid) => {
-                    DocumentFilter::new(serde_json::json!({"_id": {"$oid": oid}}))
-                }
-                Value::Text(value) => DocumentFilter::new(serde_json::json!({"_id": value})),
-                _ => {
+        let filter =
+            match document_row_filter(&self.result.columns, |index| row.get(index).cloned()) {
+                Some(filter) => filter,
+                None => {
                     report_error(
                         UserFacingError::new(
                             ErrorKind::User,
@@ -312,17 +296,7 @@ impl DataGridPanel {
                     );
                     return;
                 }
-            }
-        } else {
-            // Use PK columns from metadata
-            let mut filter_obj = serde_json::Map::new();
-            for (col_idx, col_name) in &pk_columns {
-                if let Some(cell_value) = row.get(*col_idx) {
-                    filter_obj.insert(col_name.clone(), value_to_json(cell_value));
-                }
-            }
-            DocumentFilter::new(serde_json::Value::Object(filter_obj))
-        };
+            };
 
         // doc_index() returned Some and path.len() < 2 returned early, so the
         // path keeps its leading document segment and [1..] is in range.
@@ -809,53 +783,27 @@ impl DataGridPanel {
         let state = table_state.read(cx);
         let model = state.model();
 
-        // Extract PK columns from schema metadata
-        let pk_columns = extract_pk_columns(&self.result);
+        let id_filter = document_row_filter(&self.result.columns, |index| {
+            model.cell(row_idx, index).map(|cell| cell.to_value())
+        });
 
-        let filter = if pk_columns.is_empty() {
-            // MongoDB fallback: use _id column
-            let id_col_idx = self
-                .result
-                .columns
-                .iter()
-                .position(|c| c.name == "_id")
-                .unwrap_or(0);
-
-            let id_value = model
-                .cell(row_idx, id_col_idx)
-                .map(|c| c.to_value())
-                .unwrap_or(Value::Null);
-
-            match &id_value {
-                Value::ObjectId(oid) => {
-                    DocumentFilter::new(serde_json::json!({"_id": {"$oid": oid}}))
+        let filter = match id_filter {
+            Some(filter) => filter,
+            None => {
+                if batch_owned {
+                    self.abandon_close_apply(cx);
                 }
-                Value::Text(s) => DocumentFilter::new(serde_json::json!({"_id": s})),
-                _ => {
-                    if batch_owned {
-                        self.abandon_close_apply(cx);
-                    }
-                    report_error(
-                        UserFacingError::new(
-                            ErrorKind::User,
-                            dbflux_i18n::t!(
-                                "document.data.mutation.error.save_document_unsupported_id"
-                            ),
+                report_error(
+                    UserFacingError::new(
+                        ErrorKind::User,
+                        dbflux_i18n::t!(
+                            "document.data.mutation.error.save_document_unsupported_id"
                         ),
-                        cx,
-                    );
-                    return;
-                }
+                    ),
+                    cx,
+                );
+                return;
             }
-        } else {
-            // Use PK columns from metadata
-            let mut filter_obj = serde_json::Map::new();
-            for (col_idx, col_name) in &pk_columns {
-                if let Some(cell) = model.cell(row_idx, *col_idx) {
-                    filter_obj.insert(col_name.clone(), value_to_json(&cell.to_value()));
-                }
-            }
-            DocumentFilter::new(serde_json::Value::Object(filter_obj))
         };
 
         // Build $set update from changes
@@ -1492,56 +1440,28 @@ impl DataGridPanel {
             return;
         };
 
-        // Extract PK columns from schema metadata
-        let pk_columns = extract_pk_columns(&self.result);
-
-        let filter = if pk_columns.is_empty() {
-            // MongoDB fallback: use _id column
-            let id_col_idx = self
-                .result
-                .columns
-                .iter()
-                .position(|c| c.name == "_id")
-                .unwrap_or(0);
-
-            let id_value = {
-                let state = table_state.read(cx);
-                let model = state.model();
-                model
-                    .cell(row_idx, id_col_idx)
-                    .map(|c| c.to_value())
-                    .unwrap_or(Value::Null)
-            };
-
-            match &id_value {
-                Value::ObjectId(oid) => {
-                    dbflux_core::DocumentFilter::new(serde_json::json!({"_id": {"$oid": oid}}))
-                }
-                Value::Text(s) => dbflux_core::DocumentFilter::new(serde_json::json!({"_id": s})),
-                _ => {
-                    report_error(
-                        UserFacingError::new(
-                            ErrorKind::User,
-                            dbflux_i18n::t!(
-                                "document.data.mutation.error.delete_document_unsupported_id"
-                            ),
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-            }
-        } else {
-            // Use PK columns from metadata
+        let id_filter = {
             let state = table_state.read(cx);
             let model = state.model();
-            let mut filter_obj = serde_json::Map::new();
-            for (col_idx, col_name) in &pk_columns {
-                if let Some(cell) = model.cell(row_idx, *col_idx) {
-                    filter_obj.insert(col_name.clone(), value_to_json(&cell.to_value()));
-                }
+            document_row_filter(&self.result.columns, |index| {
+                model.cell(row_idx, index).map(|cell| cell.to_value())
+            })
+        };
+
+        let filter = match id_filter {
+            Some(filter) => filter,
+            None => {
+                report_error(
+                    UserFacingError::new(
+                        ErrorKind::User,
+                        dbflux_i18n::t!(
+                            "document.data.mutation.error.delete_document_unsupported_id"
+                        ),
+                    ),
+                    cx,
+                );
+                return;
             }
-            dbflux_core::DocumentFilter::new(serde_json::Value::Object(filter_obj))
         };
 
         let delete = dbflux_core::DocumentDelete::new(collection.name.clone(), filter)
@@ -2117,8 +2037,6 @@ impl DataGridPanel {
         };
 
         let count = row_indices.len();
-        let pk_columns = extract_pk_columns(&self.result);
-
         // Collect filters for every document upfront
         let mut filters = Vec::with_capacity(count);
         let mut unidentified = 0;
@@ -2127,43 +2045,20 @@ impl DataGridPanel {
             let model = state.model();
 
             for &row_idx in &row_indices {
-                let filter = if pk_columns.is_empty() {
-                    let id_col_idx = self
-                        .result
-                        .columns
-                        .iter()
-                        .position(|c| c.name == "_id")
-                        .unwrap_or(0);
+                let id_filter = document_row_filter(&self.result.columns, |index| {
+                    model.cell(row_idx, index).map(|cell| cell.to_value())
+                });
 
-                    let id_value = model
-                        .cell(row_idx, id_col_idx)
-                        .map(|c| c.to_value())
-                        .unwrap_or(Value::Null);
-
-                    match &id_value {
-                        Value::ObjectId(oid) => dbflux_core::DocumentFilter::new(
-                            serde_json::json!({"_id": {"$oid": oid}}),
-                        ),
-                        Value::Text(s) => {
-                            dbflux_core::DocumentFilter::new(serde_json::json!({"_id": s}))
-                        }
-                        _ => {
-                            log::warn!(
-                                "[BULK DELETE] Invalid _id value for document at row {}",
-                                row_idx
-                            );
-                            unidentified += 1;
-                            continue;
-                        }
+                let filter = match id_filter {
+                    Some(filter) => filter,
+                    None => {
+                        log::warn!(
+                            "[BULK DELETE] Invalid document key value at row {}",
+                            row_idx
+                        );
+                        unidentified += 1;
+                        continue;
                     }
-                } else {
-                    let mut filter_obj = serde_json::Map::new();
-                    for (col_idx, col_name) in &pk_columns {
-                        if let Some(cell) = model.cell(row_idx, *col_idx) {
-                            filter_obj.insert(col_name.clone(), value_to_json(&cell.to_value()));
-                        }
-                    }
-                    dbflux_core::DocumentFilter::new(serde_json::Value::Object(filter_obj))
                 };
 
                 filters.push((row_idx, filter));
