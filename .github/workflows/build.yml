@@ -1123,7 +1123,7 @@ jobs:
           Copy-Item LICENSE-APACHE installer/LICENSE-APACHE
 
       - name: Build installer
-        uses: Minionguyjpro/Inno-Setup-Action@ec985ef724d1fb4a05bfbc1a8e49930dc76d2b0c  # v1.2.9
+        uses: Minionguyjpro/Inno-Setup-Action@36e43b836ce2c78d21787b1f7183caf85c60ba05  # v1.3.0
         env:
           DBFLUX_APP_NAME: ${{ env.APP_NAME }}
           DBFLUX_APP_ID: ${{ env.MY_APP_ID }}
