@@ -1,4 +1,4 @@
-use super::utils::{document_id_filter, extract_pk_columns, value_to_json};
+use super::utils::{document_row_filter, extract_pk_columns, value_to_json};
 use super::{
     ContextMenuItem, ContextMenuTarget, DataGridEvent, DataGridPanel, DataSource, EditState,
     PendingDeleteConfirm, PendingDocumentPreview, PendingModalOpen, PendingToast, SqlGenerateKind,
@@ -3973,38 +3973,9 @@ impl DataGridPanel {
     }
 }
 
-/// Extracts primary key columns from result using `is_primary_key` flag.
-/// Falls back to `_id` if no PK columns are found.
+/// Keys a document row by its primary-key columns, or by `_id` without any.
 fn document_pk_filter(columns: &[ColumnMeta], row_values: &[Value]) -> Option<DocumentFilter> {
-    let pk_columns: Vec<(usize, &str)> = columns
-        .iter()
-        .enumerate()
-        .filter(|(_, col)| col.is_primary_key)
-        .map(|(idx, col)| (idx, col.name.as_str()))
-        .collect();
-
-    if !pk_columns.is_empty() {
-        let mut filter_obj = serde_json::Map::new();
-        for (idx, col_name) in pk_columns {
-            if let Some(value) = row_values.get(idx) {
-                let json_val = match value {
-                    Value::ObjectId(oid) => serde_json::json!({"$oid": oid}),
-                    Value::Text(s) => serde_json::json!(s),
-                    Value::Int(i) => serde_json::json!(i),
-                    Value::Float(f) if f.is_finite() => serde_json::json!(f),
-                    Value::Bool(b) => serde_json::json!(b),
-                    _ => continue,
-                };
-                filter_obj.insert(col_name.to_string(), json_val);
-            }
-        }
-
-        if !filter_obj.is_empty() {
-            return Some(DocumentFilter::new(serde_json::Value::Object(filter_obj)));
-        }
-    }
-
-    document_id_filter(columns, |index| row_values.get(index).cloned())
+    document_row_filter(columns, |index| row_values.get(index).cloned())
 }
 
 /// Builds the Copy as Insert / Update / Delete request for one document row.
