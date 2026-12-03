@@ -51,6 +51,10 @@ pub mod keymap;
 /// users the whole keyboard surface.
 pub use bolt_keys as keys;
 pub mod modals;
+/// Product-agnostic motion: tokens' easing curves, the shared live clock for
+/// indicators, the entrance vocabulary, first-seen tracking and the
+/// interruptible slide. Everything honors reduced motion.
+pub mod motion;
 pub mod palette;
 pub mod primitives;
 pub mod selector;

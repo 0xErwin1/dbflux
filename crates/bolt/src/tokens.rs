@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui::{BoxShadow, Hsla, Pixels, Point, Rems, hsla, px, rems, rgb};
 
 /// Rem size, in pixels, at the default interface font size.
@@ -2272,6 +2274,45 @@ impl Anim {
 
     /// Foundations motion "fast": hover and press color transitions.
     pub const FAST_MS: u64 = 150;
+}
+
+/// Motion tokens: durations, distances and the pulse floor behind
+/// [`crate::motion`].
+pub struct Motion;
+
+impl Motion {
+    /// Duration of the `appear` and `scrim_in` entrances.
+    pub const ENTER: Duration = Duration::from_millis(220);
+
+    /// Duration of the `pop_in` entrance used by dialogs and palettes.
+    pub const POP: Duration = Duration::from_millis(340);
+
+    /// Duration of the opacity-only `popover_in` entrance.
+    pub const POPOVER: Duration = Duration::from_millis(300);
+
+    /// Duration of an interruptible `Slide`.
+    pub const SLIDE: Duration = Duration::from_millis(220);
+
+    /// How long a row counts as entering after `FirstSeen` first sees it.
+    pub const FIRST_SEEN_WINDOW: Duration = Duration::from_millis(300);
+
+    /// Cadence of the shared live clock's frame requests (about 30 fps).
+    pub const LIVE_FRAME: Duration = Duration::from_millis(33);
+
+    /// Period of one pulse breath.
+    pub const PULSE_PERIOD: Duration = Duration::from_millis(1400);
+
+    /// Distance `appear` rises through while it fades in.
+    pub const RISE: Pixels = px(6.0);
+
+    /// Distance `pop_in` rises through while it fades in.
+    pub const POP_RISE: Pixels = px(12.0);
+
+    /// Strength of the `pop_in` overshoot (just under 2% past the target).
+    pub const POP_OVERSHOOT: f32 = 0.7;
+
+    /// Lowest opacity a pulsing element reaches.
+    pub const PULSE_MIN_OPACITY: f32 = 0.35;
 }
 
 /// Chart-specific geometry tokens — fonts, gaps, swatch/dot sizes, row heights,

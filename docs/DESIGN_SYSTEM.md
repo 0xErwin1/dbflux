@@ -680,6 +680,67 @@ ModalCode::new("codegen", code)
     .line_numbers(true)
 ```
 
+## Motion
+
+`bolt::motion` holds everything that moves, and `tokens::Motion` holds its
+numbers. A surface never writes its own duration or curve.
+
+| Token | Value | Used by |
+|---|---|---|
+| `ENTER` | 220 ms | `appear`, `scrim_in` |
+| `POP` | 340 ms | `pop_in` |
+| `POPOVER` | 300 ms | `popover_in` |
+| `SLIDE` | 220 ms | `Slide` |
+| `FIRST_SEEN_WINDOW` | 300 ms | `FirstSeen` |
+| `LIVE_FRAME` | 33 ms | redraw cadence of live indicators |
+| `PULSE_PERIOD` | 1400 ms | `pulse` |
+| `RISE`, `POP_RISE` | 6 px, 12 px | distance an entrance travels |
+
+### Entrances
+
+The `Entrance` trait adds four entrances to any styled element:
+
+```rust
+use bolt::motion::Entrance;
+
+card.pop_in("confirm-card")        // dialogs and palettes: fade, rise, slight overshoot
+row.appear(("result-row", index))  // content: fade and rise
+menu.popover_in("column-menu")     // anchored surfaces: opacity only
+backdrop.scrim_in("confirm-scrim") // backdrops: opacity only
+```
+
+An entrance moves its element with a relative offset, so siblings never
+reflow. Do not animate margins or sizes for an entrance. An anchored surface
+uses `popover_in`, which changes nothing but opacity, so the size its
+positioner measured stays valid.
+
+An entrance plays once per element id and plays again when the element is
+removed and added back. A virtualized list removes and adds rows as they
+scroll, so it keeps a `FirstSeen` and applies `appear` only while
+`is_entering(key, now)` is true.
+
+### Live indicators
+
+Spinners and pulses read one shared clock (`live_phase`, `live_elapsed`)
+instead of each running a timer. `Spinner::live()` and `pulse(element, window,
+cx)` call `request_live_frame`, which schedules one redraw per view and
+cadence however many indicators the view holds. A view with no live indicator
+requests no frames.
+
+### Slides
+
+`Slide` is the open fraction of a collapsible panel, from 0 to 1. `retarget`
+starts from the fraction the panel has reached, so a panel reverses mid-flight
+without a jump. Multiply the panel's stored size by `fraction(now)`; never
+interpolate the stored size itself. `Slide` holds no timer: the owner requests
+a frame while `is_running(now)` is true.
+
+### Reduced motion
+
+Everything here follows `App::reduce_motion`: entrances draw their final
+frame, live indicators stay still and request no frames, and a `Slide` jumps
+to its target when `retarget` is told motion is reduced.
+
 ## Sizes
 
 Every interface length goes through `tokens::ui(px)`, which expresses design
