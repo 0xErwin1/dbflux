@@ -18,7 +18,7 @@
 - 支持多个逻辑数据库（`MULTIPLE_DATABASES`），带集合浏览与文档计数。
 - 支持身份认证（`AUTHENTICATION`）与 TLS/SSL（三种模式：`off`、`on`、`verify`），支持根证书与可选的客户端证书。
 - 支持 SSH 隧道，以便通过堡垒机访问 MongoDB。
-- 支持 `db.collection.method(...)` 与 `db.method(...)` 形式的 shell 风格查询解析，并保留 JSON 文档回退路径以向后兼容。支持的方法：`find`、`findOne`、`aggregate`、`count`/`countDocuments`、`insertOne`、`insertMany`、`updateOne`、`updateMany`、`deleteOne`、`deleteMany`。解析错误会携带字节偏移位置，供编辑器诊断使用。
+- 支持 `db.collection.method(...)` 与 `db.method(...)` 形式的 shell 风格查询解析，并保留 JSON 文档回退路径以向后兼容。支持的方法：`find`、`findOne`、`aggregate`、`count`/`countDocuments`、`insertOne`、`insertMany`、`updateOne`、`updateMany`、`deleteOne`、`deleteMany`。`updateOne` 与 `updateMany` 在单条语句和脚本中都接受更新文档或由更新阶段组成的聚合管道（MongoDB 4.2+），因此可以基于字段自身的值更新该字段（`[{ $set: { name: { $trim: { input: "$name" } } } }]`）；空管道会在到达服务器之前被拒绝。解析错误会携带字节偏移位置，供编辑器诊断使用。
 - 聚合管道（`AGGREGATION`）；查询能力声明了 order-by、group-by、having、limit 与 offset。
 - WHERE 运算符：`Eq`、`Ne`、`Gt`、`Gte`、`Lt`、`Lte`、`In`、`NotIn`，以及逻辑 `And`/`Or`/`Not`。
 - 通过游标与分页令牌两种方式分页（`PaginationStyle::Cursor`、`PaginationStyle::PageToken`）。

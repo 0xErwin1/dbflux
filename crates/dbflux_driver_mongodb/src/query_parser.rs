@@ -6,7 +6,10 @@
 use bson::Document;
 use dbflux_core::DbError;
 
-use crate::driver::{MongoOperation, MongoQuery, json_array_to_bson_docs, json_to_bson_doc};
+use crate::driver::{
+    MongoOperation, MongoQuery, json_array_to_bson_docs, json_to_bson_doc,
+    json_to_update_modifications,
+};
 
 /// Parse error with byte-offset position (`offset` + `len` in bytes).
 #[derive(Debug, Clone)]
@@ -644,8 +647,9 @@ fn parse_update_operation(args_str: &str, many: bool) -> Result<MongoOperation, 
         ));
     }
 
+    let method = if many { "updateMany" } else { "updateOne" };
     let filter = parse_relaxed_json(&args[0])?;
-    let update = parse_relaxed_json(&args[1])?;
+    let update = json_to_update_modifications(&parse_relaxed_json_value(&args[1])?, method)?;
 
     // Parse options (third argument)
     let upsert = args
@@ -802,11 +806,17 @@ fn parse_arguments(args_str: &str) -> Result<Vec<String>, DbError> {
 
 /// Parse relaxed JSON (MongoDB extended JSON / shell syntax)
 fn parse_relaxed_json(input: &str) -> Result<Document, DbError> {
+    json_to_bson_doc(&parse_relaxed_json_value(input)?)
+}
+
+/// Parse a relaxed JSON argument without requiring it to be a document, so
+/// callers can accept either a document or an array.
+fn parse_relaxed_json_value(input: &str) -> Result<serde_json::Value, DbError> {
     let trimmed = input.trim();
 
     // Try standard JSON first
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return json_to_bson_doc(&json);
+        return Ok(json);
     }
 
     // Try to fix common relaxed JSON patterns:
@@ -814,10 +824,8 @@ fn parse_relaxed_json(input: &str) -> Result<Document, DbError> {
     // - Single quotes: {'name': 'value'} -> {"name": "value"}
     let normalized = dbflux_core::normalize_relaxed_json(trimmed);
 
-    let json: serde_json::Value = serde_json::from_str(&normalized)
-        .map_err(|e| DbError::query_failed(format!("Invalid JSON: {}", e)))?;
-
-    json_to_bson_doc(&json)
+    serde_json::from_str(&normalized)
+        .map_err(|e| DbError::query_failed(format!("Invalid JSON: {}", e)))
 }
 
 /// Parse JSON format (backward compatibility)
@@ -913,6 +921,7 @@ fn parse_json_format(input: &str) -> Result<MongoQuery, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mongodb::options::UpdateModifications;
 
     #[test]
     fn test_parse_find() {
@@ -1011,6 +1020,105 @@ mod tests {
                 .unwrap();
         assert_eq!(query.collection.as_deref(), Some("users"));
         assert!(matches!(query.operation, MongoOperation::UpdateMany { .. }));
+    }
+
+    #[test]
+    fn test_parse_update_one_keeps_document_form() {
+        let query = parse_query(r#"db.users.updateOne({"_id": "123"}, {"$set": {"name": "Bob"}})"#)
+            .unwrap();
+
+        match query.operation {
+            MongoOperation::UpdateOne {
+                update: UpdateModifications::Document(update),
+                ..
+            } => assert_eq!(update, bson::doc! { "$set": { "name": "Bob" } }),
+            other => panic!("expected UpdateOne with a document, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_update_many_accepts_pipeline() {
+        let query = parse_query(
+            r#"db.coll.updateMany(
+                { url: { $regex: "^https://old\\.example\\.com/" } },
+                [
+                    { $set: { url: { $replaceAll: { input: "$url", find: "https://old.example.com/", replacement: "https://new.example.com/" } } } }
+                ]
+            )"#,
+        )
+        .unwrap();
+
+        assert_eq!(query.collection.as_deref(), Some("coll"));
+        match query.operation {
+            MongoOperation::UpdateMany {
+                filter,
+                update: UpdateModifications::Pipeline(stages),
+                upsert,
+            } => {
+                assert_eq!(
+                    filter,
+                    bson::doc! { "url": { "$regex": "^https://old\\.example\\.com/" } }
+                );
+                assert_eq!(
+                    stages,
+                    vec![bson::doc! { "$set": { "url": { "$replaceAll": {
+                        "input": "$url",
+                        "find": "https://old.example.com/",
+                        "replacement": "https://new.example.com/",
+                    } } } }]
+                );
+                assert!(!upsert);
+            }
+            other => panic!("expected UpdateMany with a pipeline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_update_one_accepts_pipeline_with_upsert() {
+        let query = parse_query(
+            r#"db.users.updateOne({"_id": 1}, [{"$set": {"visits": {"$add": ["$visits", 1]}}}], {"upsert": true})"#,
+        )
+        .unwrap();
+
+        match query.operation {
+            MongoOperation::UpdateOne {
+                update: UpdateModifications::Pipeline(stages),
+                upsert,
+                ..
+            } => {
+                assert_eq!(stages.len(), 1);
+                assert!(upsert);
+            }
+            other => panic!("expected UpdateOne with a pipeline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_update_many_rejects_empty_pipeline() {
+        let Err(error) = parse_query(r#"db.users.updateMany({}, [])"#) else {
+            panic!("an empty update pipeline must be rejected");
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("updateMany requires at least one stage in the update pipeline"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_parse_update_rejects_scalar_update() {
+        let Err(error) = parse_query(r#"db.users.updateOne({}, 5)"#) else {
+            panic!("a scalar update argument must be rejected");
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("updateOne requires an update document or pipeline"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

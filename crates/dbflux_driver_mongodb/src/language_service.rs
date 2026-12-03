@@ -251,6 +251,15 @@ mod tests {
     }
 
     #[test]
+    fn mongo_update_many_pipeline_with_empty_filter_is_dangerous() {
+        assert_eq!(
+            MongoLanguageService
+                .detect_dangerous(r#"db.users.updateMany({}, [{"$set": {"active": false}}])"#,),
+            Some(DangerousQueryKind::MongoUpdateMany)
+        );
+    }
+
+    #[test]
     fn mongo_update_many_with_filter_is_safe() {
         assert_eq!(
             MongoLanguageService.detect_dangerous(
