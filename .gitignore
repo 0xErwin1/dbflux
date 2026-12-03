@@ -11,3 +11,6 @@ result
 # Local Pi runtime state
 .agent/
 .codegraph/
+
+# Crash dumps and other local logs
+*.log
