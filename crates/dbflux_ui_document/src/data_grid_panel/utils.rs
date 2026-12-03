@@ -74,12 +74,14 @@ pub(super) fn single_line(query: &str) -> String {
 }
 
 /// JSON for a cell of a new or duplicated document. The grid shows an
-/// ObjectId as text, so text in a column the driver typed `ObjectId` is sent
-/// back as `{"$oid": ...}` when it still reads as one; the driver no longer
-/// guesses ObjectIds from bare strings outside `_id`.
+/// ObjectId as text, so text in a column of ObjectIds (typed by the
+/// collection Table view's own type label) is sent back as `{"$oid": ...}`
+/// when it still reads as one; the driver no longer guesses ObjectIds from
+/// bare strings outside `_id`.
 pub(super) fn inserted_value_json(value: &Value, column: &ColumnMeta) -> serde_json::Value {
+    let object_id_label = super::documents::columns::type_label(&Value::ObjectId(String::new()));
     if let Value::Text(text) = value
-        && column.type_name == "ObjectId"
+        && column.type_name == object_id_label
         && text.len() == 24
         && text.chars().all(|character| character.is_ascii_hexdigit())
     {
@@ -242,40 +244,66 @@ mod tests {
         }
     }
 
-    fn typed_column(name: &str, type_name: &str) -> ColumnMeta {
-        ColumnMeta {
-            type_name: type_name.to_string(),
-            ..column(name)
-        }
+    const HEX_ID: &str = "0123456789abcdef01234567";
+
+    /// The column a collection's Table view gives the grid for `name`, built
+    /// the way the view builds it.
+    fn table_view_column(fields: &[(&str, Value)], name: &str) -> ColumnMeta {
+        use crate::data_grid_panel::documents::columns::flatten;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let document: BTreeMap<String, Value> = fields
+            .iter()
+            .map(|(field, value)| (field.to_string(), value.clone()))
+            .collect();
+        let order: Vec<String> = fields.iter().map(|(field, _)| field.to_string()).collect();
+        let view = flatten(&[Value::Document(document)], &order, &BTreeSet::new(), None);
+        let source =
+            dbflux_core::QueryResult::json(Vec::new(), Vec::new(), std::time::Duration::ZERO);
+        view.to_query_result(&source, &["_id".to_string()])
+            .columns
+            .into_iter()
+            .find(|column| column.name == name)
+            .expect("the view has the column")
     }
 
-    const HEX_ID: &str = "0123456789abcdef01234567";
+    fn owner_object_id_column() -> ColumnMeta {
+        table_view_column(
+            &[
+                ("_id", Value::ObjectId("a".repeat(24))),
+                ("owner", Value::ObjectId(HEX_ID.to_string())),
+            ],
+            "owner",
+        )
+    }
 
     /// A duplicated row shows an ObjectId as text; inserting it must send an
     /// ObjectId again, not a string.
     #[test]
-    fn inserted_text_in_an_object_id_column_is_sent_as_an_object_id() {
-        let json = inserted_value_json(
-            &Value::Text(HEX_ID.into()),
-            &typed_column("owner", "ObjectId"),
-        );
+    fn duplicated_object_id_field_in_a_collection_table_view_is_inserted_as_an_object_id() {
+        let json = inserted_value_json(&Value::Text(HEX_ID.into()), &owner_object_id_column());
 
         assert_eq!(json, serde_json::json!({ "$oid": HEX_ID }));
     }
 
     #[test]
     fn inserted_hex_text_in_a_text_column_stays_a_string() {
-        let json = inserted_value_json(&Value::Text(HEX_ID.into()), &typed_column("ref", "String"));
+        let reference = table_view_column(
+            &[
+                ("_id", Value::ObjectId("a".repeat(24))),
+                ("ref", Value::Text(HEX_ID.to_string())),
+            ],
+            "ref",
+        );
+
+        let json = inserted_value_json(&Value::Text(HEX_ID.into()), &reference);
 
         assert_eq!(json, serde_json::json!(HEX_ID));
     }
 
     #[test]
     fn inserted_non_hex_text_in_an_object_id_column_stays_a_string() {
-        let json = inserted_value_json(
-            &Value::Text("not an id".into()),
-            &typed_column("owner", "ObjectId"),
-        );
+        let json = inserted_value_json(&Value::Text("not an id".into()), &owner_object_id_column());
 
         assert_eq!(json, serde_json::json!("not an id"));
     }

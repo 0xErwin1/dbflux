@@ -160,7 +160,7 @@ impl DocumentQueryCodec for MongoDocumentCodec {
         Some(("ObjectId(", ")"))
     }
 
-    /// The driver runs every 24-digit hexadecimal string as an ObjectId.
+    /// ObjectIds are written as 24 hexadecimal digits.
     fn object_id_hex_digits(&self) -> Option<usize> {
         Some(OBJECT_ID_HEX_DIGITS)
     }
@@ -471,8 +471,9 @@ fn is_object_id(hex: &str) -> bool {
     hex.len() == OBJECT_ID_HEX_DIGITS && hex.chars().all(|character| character.is_ascii_hexdigit())
 }
 
-/// The driver runs every 24-digit hexadecimal JSON string as an ObjectId, so
-/// such a string cannot be sent as text.
+/// The builder reads 24-digit hexadecimal text as an ObjectId and the driver
+/// reads it as one under `_id`, so the builder does not send such a string as
+/// text.
 fn ensure_not_object_id_text(text: &str) -> Result<(), DbError> {
     if is_object_id(text) {
         return Err(DbError::query_failed(format!(
