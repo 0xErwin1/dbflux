@@ -127,24 +127,27 @@ pub(crate) fn declared_section(
         return Ok(section.clone());
     }
 
-    let declared: Vec<&str> = sections.iter().map(|section| section.id.as_str()).collect();
-
-    Err(RootSectionCallError::Undeclared(if declared.is_empty() {
+    // This refusal runs before the authorization decision, so it names nothing
+    // the client may not be allowed to list: `list_root_sections` reports the
+    // declared ids, and only after policy allows it.
+    Err(RootSectionCallError::Undeclared(if sections.is_empty() {
         format!(
             "the connection declares no root sections, so section '{section_id}' does not exist"
         )
     } else {
-        format!(
-            "the connection declares no section '{section_id}'; declared sections: {}",
-            declared.join(", ")
-        )
+        format!("the connection declares no section '{section_id}'")
     }))
 }
 
 /// The declaration's section and item action, or the reason it has no such pair.
 ///
-/// An action id the declaration does not carry never reaches the driver, and the
-/// classification this returns is the one the policy engine sees.
+/// An action id the declaration does not carry never reaches `execute_action`,
+/// and the classification this returns is the one the policy engine sees.
+///
+/// Reading the declaration is itself a driver call, and it happens before the
+/// authorization decision because the decision needs the declared class. The
+/// refusal therefore describes the mistake without listing what the connection
+/// does declare.
 pub(crate) fn declared_action(
     source: &dyn RootSectionSource,
     section_id: &str,
@@ -158,20 +161,15 @@ pub(crate) fn declared_action(
         });
     }
 
-    let declared: Vec<&str> = section
-        .item_actions
-        .iter()
-        .map(|action| action.id.as_str())
-        .collect();
-
-    Err(RootSectionCallError::Undeclared(if declared.is_empty() {
-        format!("section '{section_id}' declares no item actions, so '{action_id}' does not exist")
-    } else {
-        format!(
-            "section '{section_id}' declares no action '{action_id}'; declared actions: {}",
-            declared.join(", ")
-        )
-    }))
+    Err(RootSectionCallError::Undeclared(
+        if section.item_actions.is_empty() {
+            format!(
+                "section '{section_id}' declares no item actions, so '{action_id}' does not exist"
+            )
+        } else {
+            format!("section '{section_id}' declares no action '{action_id}'")
+        },
+    ))
 }
 
 /// Whether `item_id` appears in the section's listing, walking pages until it

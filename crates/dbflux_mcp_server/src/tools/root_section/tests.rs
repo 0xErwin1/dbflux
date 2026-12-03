@@ -148,7 +148,10 @@ fn declared_section_rejects_a_section_the_connection_never_declared() {
         panic!("an undeclared id is a client mistake, not a driver failure");
     };
     assert!(message.contains("no section 'topics'"), "{message}");
-    assert!(message.contains("buckets"), "{message}");
+    assert!(
+        !message.contains("buckets"),
+        "the refusal runs before the policy decision, so it must not list declared ids: {message}"
+    );
 }
 
 #[test]
@@ -161,7 +164,10 @@ fn declared_action_rejects_an_action_the_section_never_declared() {
         panic!("an undeclared action id is a client mistake");
     };
     assert!(message.contains("no action 'purge_bucket'"), "{message}");
-    assert!(message.contains("delete_bucket"), "{message}");
+    assert!(
+        !message.contains("delete_bucket"),
+        "the refusal runs before the policy decision, so it must not list declared ids: {message}"
+    );
 }
 
 #[test]
