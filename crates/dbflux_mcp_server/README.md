@@ -126,6 +126,18 @@ Claude: I can see the following MCP tools available: connect, list_connections, 
 | `describe_object` | Get table/collection schema | Metadata |
 | `explain_query` | Get query execution plan | Metadata |
 
+### Root Sections
+
+The object kinds a driver declares at the root of a connection (object-storage buckets today), through the same `RootSectionSource` seam the sidebar renders.
+
+| Tool | Description | Classification |
+|------|-------------|----------------|
+| `list_root_sections` | List the sections the connection declares, with each section's item actions and their classifications | Metadata |
+| `list_root_section_items` | One page of a section's items. `page_token` continues from the previous `next_page_token` | Metadata |
+| `run_root_section_action` | Run one declared item action, for example deleting a bucket. The classification the driver declared for that action is the one the policy engine evaluates | Declared by the action |
+
+A section id, action id or item id the connection does not declare is refused as an invalid parameter before the driver runs anything. An action above `read` on a read-only profile is denied with `connection_read_only`.
+
 ### Data Queries
 
 | Tool | Description | Classification |
