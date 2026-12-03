@@ -76,9 +76,11 @@ pub(super) fn single_line(query: &str) -> String {
 /// JSON for a cell of a new or duplicated document. The grid shows an
 /// ObjectId as text, and the driver no longer guesses ObjectIds from bare
 /// strings outside `_id`, so hex text is sent back as `{"$oid": ...}` when
-/// the column holds ObjectIds (the collection Table view's own type label) or
-/// when `anchor`, the value of the row the insert was placed after, is that
-/// same ObjectId: a duplicate keeps it even in a column of mixed types.
+/// `anchor`, the value of the row the insert was placed after, is that same
+/// ObjectId, or, failing an exact match there, when the column holds ObjectIds
+/// (the collection Table view's own type label). A duplicate keeps its source
+/// type even in a column of mixed types: an anchor holding the same text as a
+/// string keeps it a string.
 pub(super) fn inserted_value_json(
     value: &Value,
     column: &ColumnMeta,
@@ -89,8 +91,12 @@ pub(super) fn inserted_value_json(
         && text.len() == 24
         && text.chars().all(|character| character.is_ascii_hexdigit())
     {
-        let copies_anchor = matches!(anchor, Some(Value::ObjectId(id)) if id == text);
-        if column.type_name == object_id_label || copies_anchor {
+        let is_object_id = match anchor {
+            Some(Value::ObjectId(id)) if id == text => true,
+            Some(Value::Text(source)) if source == text => false,
+            _ => column.type_name == object_id_label,
+        };
+        if is_object_id {
             return serde_json::json!({ "$oid": text });
         }
     }
@@ -338,6 +344,49 @@ mod tests {
             serde_json::json!("0123456789abcdef0123ffff"),
             "only the copied ObjectId is restored, not any hex text"
         );
+    }
+
+    /// A column where ObjectIds dominate is labelled `oid`; a duplicated row
+    /// whose own value was a hex string keeps it a string.
+    #[test]
+    fn duplicated_hex_string_in_a_mostly_object_id_column_stays_a_string() {
+        use crate::data_grid_panel::documents::columns::flatten;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let document = |owner: Value| {
+            Value::Document(BTreeMap::from([
+                ("_id".to_string(), Value::ObjectId("a".repeat(24))),
+                ("owner".to_string(), owner),
+            ]))
+        };
+        let documents = [
+            document(Value::Text(HEX_ID.to_string())),
+            document(Value::ObjectId("b".repeat(24))),
+            document(Value::ObjectId("c".repeat(24))),
+        ];
+        let view = flatten(
+            &documents,
+            &["_id".to_string(), "owner".to_string()],
+            &BTreeSet::new(),
+            None,
+        );
+        let source =
+            dbflux_core::QueryResult::json(Vec::new(), Vec::new(), std::time::Duration::ZERO);
+        let result = view.to_query_result(&source, &["_id".to_string()]);
+        let owner_index = result
+            .columns
+            .iter()
+            .position(|column| column.name == "owner")
+            .unwrap();
+        assert_eq!(result.columns[owner_index].type_name, "oid");
+
+        let json = inserted_value_json(
+            &Value::Text(HEX_ID.into()),
+            &result.columns[owner_index],
+            result.rows[0].get(owner_index),
+        );
+
+        assert_eq!(json, serde_json::json!(HEX_ID));
     }
 
     #[test]

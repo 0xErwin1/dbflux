@@ -237,8 +237,13 @@ the saved queries and the modes. The full list is in
 
 - A text condition rejects a value of 24 hexadecimal digits with an error;
   set the condition's type to ObjectId to send it as one. A text field holding
-  such a string cannot be searched as text from the builder. In the slots, such text is an ObjectId only as an
-  `_id` value; write `{"$oid": "..."}` to match an ObjectId in another field.
+  such a string cannot be searched as text from the builder.
+- In the slots, such text is an ObjectId only as an `_id` value; write
+  `{"$oid": "..."}` to match an ObjectId in another field. A slot filter such
+  as `{ "ref": "<24 hex digits>" }` matches a string, but the builder reads that
+  value as an ObjectId: opening the filter in the builder and applying it again
+  turns it into `{ "ref": {"$oid": "..."} }`, which matches different
+  documents.
 - Decimal values compare as doubles, so they do not match `Decimal128` fields.
 - In the slots, `{"$date": "..."}` accepts only an RFC 3339 timestamp, such as
   `2024-03-09T14:30:05Z`.
