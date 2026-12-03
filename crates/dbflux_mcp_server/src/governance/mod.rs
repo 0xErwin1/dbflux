@@ -75,6 +75,10 @@ pub(crate) struct HintPermissions {
 
     /// Database names, as `list_databases` returns them.
     pub databases: bool,
+
+    /// Item ids of the connection's root sections, as `list_root_section_items`
+    /// returns them.
+    pub section_items: bool,
 }
 
 /// Asks the policy engine whether the current client could run the metadata
@@ -114,7 +118,52 @@ pub(crate) async fn hint_permissions(state: &ServerState, connection_id: &str) -
         table_names: allowed("list_tables"),
         column_names: allowed("describe_object"),
         databases: allowed("list_databases"),
+        section_items: allowed("list_root_section_items"),
     }
+}
+
+/// Whether the current client may see the item ids a connection's root sections
+/// list, right now, including the gates that run before any policy decision.
+///
+/// [`hint_permissions`] may assume the trusted-client and MCP-enabled gates
+/// passed, because the not-found hints run inside an authorized call. A tool
+/// that validates before authorization cannot, so this repeats them: a caller
+/// these gates would reject learns nothing from the refusal.
+pub(crate) async fn may_list_root_section_items(state: &ServerState, connection_id: &str) -> bool {
+    if !state.is_mcp_enabled_for_connection(connection_id).await {
+        return false;
+    }
+
+    let trusted = {
+        let runtime = state.runtime.read().await;
+
+        let Ok(clients) = runtime.list_trusted_clients() else {
+            return false;
+        };
+
+        let clients: Vec<dbflux_policy::TrustedClient> = clients
+            .into_iter()
+            .map(|dto| dbflux_policy::TrustedClient {
+                id: dto.id,
+                name: dto.name,
+                issuer: dto.issuer,
+                active: dto.active,
+            })
+            .collect();
+
+        let registry = dbflux_policy::TrustedClientRegistry::new(clients);
+        let identity = dbflux_policy::ClientIdentity {
+            client_id: state.client_id.clone(),
+            issuer: None,
+        };
+
+        matches!(
+            registry.evaluate(&identity),
+            dbflux_policy::TrustedClientMatch::Trusted { .. }
+        )
+    };
+
+    trusted && hint_permissions(state, connection_id).await.section_items
 }
 
 /// Governance middleware that wraps tool execution with authorization and auditing.

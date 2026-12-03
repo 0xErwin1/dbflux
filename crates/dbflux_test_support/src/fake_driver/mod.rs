@@ -34,10 +34,14 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 
 mod connection;
 mod metadata;
+mod root_sections;
 mod secret_store;
 
 use connection::FakeConnection;
 use metadata::*;
+use root_sections::FakeRootSectionSource;
+
+pub use root_sections::fake_section_item;
 use secret_store::{FakeSecretStore, fake_secret_stores};
 
 pub use secret_store::{
@@ -157,6 +161,7 @@ struct FakeDriverState {
     /// What an analyzed request answers, when it differs from `plan_outcome`.
     analyzed_plan_outcome: RwLock<Option<FakePlanOutcome>>,
     query_plan_requests: Mutex<Vec<dbflux_core::QueryPlanRequest>>,
+    root_sections: RwLock<Option<Arc<FakeRootSectionSource>>>,
 }
 
 #[derive(Clone)]
@@ -421,6 +426,54 @@ impl FakeDriver {
     /// received, in order.
     pub fn secret_store_calls(&self) -> FakeSecretStoreCalls {
         mutex_lock(&self.state.secret_store_calls).clone()
+    }
+
+    /// Declares root sections and advertises `ROOT_SECTIONS`, so a test can
+    /// drive the sidebar path and the governed MCP tools end to end.
+    ///
+    /// `pages` maps a section id to its pages in display order; the token of
+    /// page `n` is `page-{n}` so a listing can be walked.
+    pub fn with_root_sections(
+        self,
+        sections: Vec<dbflux_core::RootSectionDef>,
+        pages: HashMap<String, Vec<dbflux_core::RootSectionPage>>,
+    ) -> Self {
+        self.declare_root_sections(FakeRootSectionSource::new(sections, pages))
+    }
+
+    /// [`Self::with_root_sections`] where every listing fails with `message`,
+    /// the way an unreachable cloud host does.
+    pub fn with_root_sections_listing_error(
+        self,
+        sections: Vec<dbflux_core::RootSectionDef>,
+        pages: HashMap<String, Vec<dbflux_core::RootSectionPage>>,
+        message: impl Into<String>,
+    ) -> Self {
+        self.declare_root_sections(
+            FakeRootSectionSource::new(sections, pages).with_listing_error(message),
+        )
+    }
+
+    /// Advertises `ROOT_SECTIONS` and stores the source connections read.
+    fn declare_root_sections(mut self, source: FakeRootSectionSource) -> Self {
+        let mut metadata = (*self.metadata).clone();
+        metadata
+            .capabilities
+            .insert(DriverCapabilities::ROOT_SECTIONS);
+        self.metadata = Arc::new(metadata);
+
+        *rwlock_write(&self.state.root_sections) = Some(Arc::new(source));
+
+        self
+    }
+
+    /// Every item action the connection actually ran, as
+    /// `(section_id, item_id, action_id)`.
+    pub fn executed_root_section_actions(&self) -> Vec<(String, String, String)> {
+        match rwlock_read(&self.state.root_sections).as_ref() {
+            Some(source) => source.executed(),
+            None => Vec::new(),
+        }
     }
 
     pub fn as_driver_arc(self) -> Arc<dyn DbDriver> {

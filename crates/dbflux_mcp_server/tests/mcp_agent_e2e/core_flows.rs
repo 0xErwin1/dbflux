@@ -51,6 +51,9 @@ async fn agent_handshake_advertises_the_tool_catalog() {
         "request_execution",
         "approve_execution",
         "query_audit_logs",
+        "list_root_sections",
+        "list_root_section_items",
+        "run_root_section_action",
     ] {
         assert!(
             tools.iter().any(|tool| tool.name.as_ref() == expected),
