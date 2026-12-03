@@ -5946,6 +5946,7 @@ sidebar:
     retry: "Retry"
     edit: "Edit connection"
     audit: "View in Audit"
+    dismiss: "Dismiss"
   confirm:
     delete_hint: Press x to confirm delete, ESC to cancel
     items:
@@ -5989,6 +5990,7 @@ sidebar:
     drop_collection: Drop collection
     connect: Connect
     retry_connect: Retry
+    dismiss_error: Dismiss error
     disconnect: Disconnect
     edit: Edit
     duplicate: Duplicate
