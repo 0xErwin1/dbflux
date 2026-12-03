@@ -239,6 +239,8 @@ When the MCP client cancels a request (`notifications/cancelled`), the server st
 
 While the DBFlux window is open, a running tool call also appears in its background tasks panel, and the Cancel button of that row follows the same rules: a call that has not sent anything yet is stopped, while a call on a shared connection or past its point of no return answers that cancelling is not supported and shows the reason on the row. The row reads **Cancelling** from the request until the process reports what the cancel did, even for a call it will refuse to stop: a cancel it refuses (a shared connection, a call past its point of no return, or a request it could not deliver) returns the row to **Running** with that reason while the call continues, and the row never reads **Cancelled** while the work keeps running.
 
+A failed tool call leaves the panel on its own about a minute after it ends, as a finished one does, so the agent's errors do not pile up there; the call stays in the audit log.
+
 The row is best effort. It appears only when the open window accepts the registration, which is sent in the background, so a very short call may finish before its row appears. Either way the call runs exactly the same; only the row is missing.
 
 The server logs the outcome of every cancel.
