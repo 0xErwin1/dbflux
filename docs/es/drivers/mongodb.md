@@ -29,7 +29,12 @@ Driver de documentos MongoDB para DBFlux.
   y `db.method(...)`, con un fallback de documento JSON para
   retrocompatibilidad. Métodos soportados: `find`, `findOne`, `aggregate`,
   `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`,
-  `updateMany`, `deleteOne`, `deleteMany`. Los errores de parseo llevan
+  `updateMany`, `deleteOne`, `deleteMany`. `updateOne` y `updateMany` aceptan
+  un documento de actualización o un pipeline de agregación con etapas de
+  actualización (MongoDB 4.2+), tanto en una sentencia suelta como en scripts,
+  así que un campo se puede actualizar a partir de su propio valor
+  (`[{ $set: { url: { $replaceAll: { input: "$url", find: "old", replacement: "new" } } } }]`);
+  un pipeline vacío se rechaza antes de llegar al servidor. Los errores de parseo llevan
   posiciones de byte-offset para los diagnósticos del editor.
 - Pipelines de agregación (`AGGREGATION`); las capacidades de query anuncian
   order-by, group-by, having, limit y offset.

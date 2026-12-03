@@ -142,6 +142,54 @@ fn mongodb_row_limit_accepts_writes_and_bounds_reads() -> Result<(), DbError> {
     })
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mongodb_update_with_pipeline_rewrites_fields_from_their_own_value() -> Result<(), DbError> {
+    containers::with_mongodb_url(|uri| {
+        let connection = connect_mongodb(uri)?;
+        connection.execute(&QueryRequest::new(
+            r#"db.pages.insertMany([{"url": "https://old.example.com/a"}, {"url": "https://old.example.com/b"}, {"url": "https://other.example.com/c"}])"#,
+        ))?;
+
+        let update = connection.execute(&QueryRequest::new(
+            r#"db.pages.updateMany(
+                { url: { $regex: "^https://old\\.example\\.com/" } },
+                [
+                    { $set: { url: { $replaceAll: { input: "$url", find: "https://old.example.com/", replacement: "https://new.example.com/" } } } }
+                ]
+            )"#,
+        ))?;
+        assert_eq!(update.rows[0][0], Value::Int(2), "matchedCount");
+        assert_eq!(update.rows[0][1], Value::Int(2), "modifiedCount");
+
+        let script = r#"const next = "https://next.example.com/";
+            db.pages.updateOne({ url: "https://new.example.com/a" }, [
+                { $set: { url: { $replaceAll: { input: "$url", find: "https://new.example.com/", replacement: next } } } }
+            ]);"#;
+        connection.execute(
+            &QueryRequest::new(script).with_confirmed_ceiling(ExecutionClassification::Write),
+        )?;
+
+        for (url, expected) in [
+            ("https://next.example.com/a", 1),
+            ("https://new.example.com/b", 1),
+            ("https://other.example.com/c", 1),
+            ("https://old.example.com/a", 0),
+        ] {
+            let count = connection.execute(&QueryRequest::new(format!(
+                r#"db.pages.countDocuments({{"url": "{url}"}})"#
+            )))?;
+            assert_eq!(
+                count.rows[0][0],
+                Value::Int(expected),
+                "documents with {url}"
+            );
+        }
+
+        Ok(())
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Schema introspection
 // ---------------------------------------------------------------------------

@@ -35,7 +35,7 @@ use dbflux_core::{
 };
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mongodb::action::Action;
-use mongodb::options::ClientOptions;
+use mongodb::options::{ClientOptions, UpdateModifications};
 use mongodb::sync::{Client, Database};
 use uuid::Uuid;
 
@@ -3358,12 +3358,12 @@ pub enum MongoOperation {
     },
     UpdateOne {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     UpdateMany {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     DeleteOne {
@@ -3414,6 +3414,27 @@ pub fn json_array_to_bson_docs(val: &serde_json::Value) -> Result<Vec<Document>,
         .ok_or_else(|| DbError::query_failed("Expected array".to_string()))?;
 
     arr.iter().map(json_to_bson_doc).collect()
+}
+
+/// Convert the update argument of `updateOne`/`updateMany`, which is either an
+/// update document or an aggregation pipeline (MongoDB 4.2+). `method` names the
+/// call in error messages.
+pub fn json_to_update_modifications(
+    val: &serde_json::Value,
+    method: &str,
+) -> Result<UpdateModifications, DbError> {
+    match val {
+        serde_json::Value::Object(_) => json_to_bson_doc(val).map(UpdateModifications::Document),
+        serde_json::Value::Array(stages) if stages.is_empty() => Err(DbError::query_failed(
+            format!("{method} requires at least one stage in the update pipeline"),
+        )),
+        serde_json::Value::Array(_) => {
+            json_array_to_bson_docs(val).map(UpdateModifications::Pipeline)
+        }
+        _ => Err(DbError::query_failed(format!(
+            "{method} requires an update document or pipeline"
+        ))),
+    }
 }
 
 fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
