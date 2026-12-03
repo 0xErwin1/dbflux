@@ -529,9 +529,7 @@ impl DbFluxServer {
         let read_only_denial_is_due =
             mutates && self.state.is_read_only_connection(&connection_id).await;
         let item_is_checkable_early = !read_only_denial_is_due
-            && crate::governance::hint_permissions(&self.state, &connection_id)
-                .await
-                .section_items;
+            && crate::governance::may_list_root_section_items(&self.state, &connection_id).await;
         if item_is_checkable_early {
             Self::require_declared_item(&connection, &section_id, &item_id).await?;
         }
