@@ -2299,6 +2299,9 @@ impl Motion {
     /// Cadence of the shared live clock's frame requests (about 30 fps).
     pub const LIVE_FRAME: Duration = Duration::from_millis(33);
 
+    /// Period of one full turn of a rotating loader.
+    pub const SPIN_PERIOD: Duration = Duration::from_millis(1200);
+
     /// Period of one pulse breath.
     pub const PULSE_PERIOD: Duration = Duration::from_millis(1400);
 

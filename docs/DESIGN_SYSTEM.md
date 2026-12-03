@@ -694,6 +694,7 @@ numbers. A surface never writes its own duration or curve.
 | `FIRST_SEEN_WINDOW` | 300 ms | `FirstSeen` |
 | `LIVE_FRAME` | 33 ms | redraw cadence of live indicators |
 | `PULSE_PERIOD` | 1400 ms | `pulse` |
+| `SPIN_PERIOD` | 1200 ms | one turn of a rotating loader |
 | `RISE`, `POP_RISE` | 6 px, 12 px | distance an entrance travels |
 
 ### Entrances

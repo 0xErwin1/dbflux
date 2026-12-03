@@ -1,5 +1,7 @@
 use crate::app::AppStateEntity;
 use crate::ui::icons::AppIcon;
+use bolt::motion::{live_phase, request_live_frame};
+use bolt::tokens::Motion;
 use dbflux_components::primitives::{Icon, SurfaceRole, Text, overlay_bg, surface};
 use dbflux_components::tokens::{ChromeColors, Spacing, ui};
 use gpui::*;
@@ -11,54 +13,15 @@ use gpui_component::ActiveTheme;
 /// indicating the current shutdown phase.
 pub struct ShutdownOverlay {
     app_state: Entity<AppStateEntity>,
-    spin_angle: f32,
 }
 
 impl ShutdownOverlay {
     pub fn new(
         app_state: Entity<AppStateEntity>,
         _window: &mut Window,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Self {
-        // Start animation timer for spinner
-        cx.spawn(async move |this, cx| {
-            Self::animate_spinner(this, cx).await;
-        })
-        .detach();
-
-        Self {
-            app_state,
-            spin_angle: 0.0,
-        }
-    }
-
-    async fn animate_spinner(this: WeakEntity<Self>, cx: &mut AsyncApp) {
-        loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(50))
-                .await;
-
-            let should_continue = cx.update(|cx| {
-                let Some(entity) = this.upgrade() else {
-                    return false;
-                };
-
-                entity.update(cx, |overlay, cx| {
-                    let phase = overlay.app_state.read(cx).shutdown_phase();
-                    if phase.is_active() {
-                        overlay.spin_angle = (overlay.spin_angle + 15.0) % 360.0;
-                        cx.notify();
-                        true
-                    } else {
-                        false
-                    }
-                })
-            });
-
-            if !should_continue {
-                break;
-            }
-        }
+        Self { app_state }
     }
 
     #[allow(dead_code)]
@@ -68,12 +31,15 @@ impl ShutdownOverlay {
 }
 
 impl Render for ShutdownOverlay {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.app_state.read(cx).shutdown_phase();
 
         if !phase.is_active() {
             return div().into_any_element();
         }
+
+        let spin_turns = live_phase(Motion::SPIN_PERIOD, cx);
+        request_live_frame(Motion::LIVE_FRAME, window, cx);
 
         let theme = cx.theme();
         let message = crate::ui::labels::shutdown_phase_label(phase);
@@ -99,7 +65,7 @@ impl Render for ShutdownOverlay {
                             .size(ui(32.0))
                             .color(ChromeColors::tint(theme))
                             .with_transformation(Transformation::rotate(gpui::radians(
-                                self.spin_angle.to_radians(),
+                                std::f32::consts::TAU * spin_turns,
                             ))),
                     )
                     .child(Text::body(message)),

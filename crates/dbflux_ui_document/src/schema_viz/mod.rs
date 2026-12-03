@@ -491,8 +491,6 @@ pub struct SchemaVizDocument {
     usage_ticket: Option<dbflux_core::observability::usage::UsageTicket>,
     // Cancellation
     cancel_token: Option<Arc<CancelToken>>,
-    /// Frame of the loading spinner, advanced by a timer while the schema loads.
-    loading_frame: usize,
     // Pending toast notification (set from sync context, flushed in render)
     pending_toast: Option<PendingToast>,
     // Toolbar dropdowns
@@ -617,7 +615,6 @@ impl SchemaVizDocument {
             #[cfg(feature = "telemetry")]
             usage_ticket,
             cancel_token: None,
-            loading_frame: 0,
             pending_toast: None,
             layout_menu_open: false,
             export_menu_open: false,
@@ -747,33 +744,6 @@ impl SchemaVizDocument {
                 )),
             }
         });
-
-        // Advance the loading spinner while the load runs. The future upgrades the
-        // document weakly on every tick, so a load that outlives its tab neither
-        // holds the document alive nor keeps ticking.
-        cx.spawn(async move |entity, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(Spinner::INTERVAL_MS))
-                    .await;
-
-                let still_loading = entity
-                    .update(cx, |doc, cx| {
-                        if !matches!(doc.load_status, LoadStatus::Loading) {
-                            return false;
-                        }
-                        doc.loading_frame = doc.loading_frame.wrapping_add(1);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-
-                if !still_loading {
-                    break;
-                }
-            }
-        })
-        .detach();
 
         // The load runs on a background task and can outlive its tab, or its
         // window. The future only ever upgrades a weak handle, after the await:
@@ -1957,7 +1927,7 @@ impl SchemaVizDocument {
                     .flex()
                     .items_center()
                     .gap(Spacing::XS)
-                    .child(Spinner::new(self.loading_frame))
+                    .child(Spinner::live())
                     .child(
                         div()
                             .text_size(FontSizes::SM)

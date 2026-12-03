@@ -926,7 +926,7 @@ impl ColumnProfileView {
                         .whitespace_nowrap()
                         .text_size(FontSizes::XS)
                         .text_color(muted)
-                        .child(Spinner::new(1))
+                        .child(Spinner::live())
                         .child(progress),
                 )
             })
@@ -1385,7 +1385,7 @@ impl ColumnProfileView {
                 .gap(Spacing::SM)
                 .text_size(FontSizes::XS)
                 .text_color(cx.theme().muted_foreground)
-                .child(Spinner::new(0))
+                .child(Spinner::live())
                 .child(dbflux_i18n::t!("components.column_profile.loading"))
                 .into_any_element(),
             LoadingState::Failed { message } => div()
