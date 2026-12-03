@@ -205,15 +205,12 @@ fn a_listing_longer_than_the_walk_reports_the_limit_instead_of_absence() {
         .map(|index| format!("page-{index}"))
         .collect();
 
+    // Each page carries the next page's token, so the walk really moves forward
+    // and the last page is terminal.
     let pages: Vec<RootSectionPage> = tokens
         .iter()
         .enumerate()
-        .map(|(index, token)| {
-            page_of(
-                &["listed"],
-                (index < MAX_VALIDATION_PAGES).then_some(token.as_str()),
-            )
-        })
+        .map(|(index, _)| page_of(&["listed"], tokens.get(index + 1).map(String::as_str)))
         .collect();
 
     let source = StubSource::with_pages(pages);

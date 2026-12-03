@@ -511,21 +511,30 @@ impl DbFluxServer {
         // The declaration is read before authorization because the policy decision
         // needs the class the driver declared for this action.
         let declared = Self::declared_action_for(&connection, &section_id, &action_id).await?;
+        let classification = declared.classification();
 
         // Proving the item is listed pages the driver's listing, and its refusal
         // separates a missing item from one policy denies, so it only runs early
         // for a client the policy already lets list items. Any other client gets
         // the same proof inside the authorized call, where a denial cannot observe
         // it.
-        let item_is_checkable_early =
-            crate::governance::hint_permissions(&self.state, &connection_id)
+        //
+        // An action above `read` on a read-only connection is denied by the
+        // authorization step, so the walk must not answer first: a caller owed
+        // `connection_read_only` would receive "no such item" instead.
+        let mutates = !matches!(
+            classification,
+            ExecutionClassification::Metadata | ExecutionClassification::Read
+        );
+        let read_only_denial_is_due =
+            mutates && self.state.is_read_only_connection(&connection_id).await;
+        let item_is_checkable_early = !read_only_denial_is_due
+            && crate::governance::hint_permissions(&self.state, &connection_id)
                 .await
                 .section_items;
         if item_is_checkable_early {
             Self::require_declared_item(&connection, &section_id, &item_id).await?;
         }
-
-        let classification = declared.classification();
 
         self.governance
             .authorize_and_execute_audited(
