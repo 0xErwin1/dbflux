@@ -191,6 +191,8 @@ En el data grid:
 - `y` — copiar la fila seleccionada.
 - `Ctrl+c` (`Cmd+c`) — copiar la(s) celda(s) seleccionada(s) al portapapeles.
 
+Un valor de más de 100 caracteres, o con un salto de línea, se edita en el diálogo del editor de celda. El diálogo resalta los valores JSON y XML; un valor con una línea de más de 4096 bytes, como un HTML con una imagen base64 incrustada, se abre como texto plano sin ajuste de línea, así abre rápido y se desplaza en horizontal.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/results/editing-dark.webp">
   <img src="../images/results/editing-light.webp" alt="La tabla customers con una celda editada aún sin guardar y los botones Save y Revert habilitados">
