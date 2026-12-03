@@ -7,6 +7,7 @@ pub(super) struct FakeConnection {
     active_database: RwLock<Option<String>>,
     current_region: Option<String>,
     secret_stores: Vec<FakeSecretStore>,
+    root_sections: Option<Arc<super::FakeRootSectionSource>>,
 }
 
 impl FakeConnection {
@@ -26,6 +27,8 @@ impl FakeConnection {
             _ => None,
         };
 
+        let root_sections = rwlock_read(&state.root_sections).clone();
+
         Self {
             kind,
             state,
@@ -33,6 +36,7 @@ impl FakeConnection {
             active_database: RwLock::new(active_database_from_profile(profile)),
             current_region,
             secret_stores,
+            root_sections,
         }
     }
 
@@ -267,6 +271,12 @@ impl Connection for FakeConnection {
             .iter()
             .map(|store| store as &dyn SecretStoreSource)
             .collect()
+    }
+
+    fn root_section_source(&self) -> Option<&dyn dbflux_core::RootSectionSource> {
+        self.root_sections
+            .as_deref()
+            .map(|source| source as &dyn dbflux_core::RootSectionSource)
     }
 }
 
