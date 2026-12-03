@@ -162,12 +162,12 @@ fn mongodb_hex_strings_are_object_ids_only_under_id() -> Result<(), DbError> {
 
         assert_eq!(count(format!(r#"{{"_id": "{HEX}"}}"#))?, Value::Int(1));
         assert_eq!(
-            count(format!(r#"{{"_id": {{"$type": "objectId"}}}}"#))?,
+            count(r#"{"_id": {"$type": "objectId"}}"#.to_string())?,
             Value::Int(1),
             "_id is stored as an ObjectId"
         );
         assert_eq!(
-            count(format!(r#"{{"ref": {{"$type": "string"}}}}"#))?,
+            count(r#"{"ref": {"$type": "string"}}"#.to_string())?,
             Value::Int(1),
             "ref is stored as a string"
         );

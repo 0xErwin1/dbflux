@@ -6,7 +6,9 @@
 //! zero extra cost. The only native surface is two functions the engine
 //! registers before evaluating the bootstrap: `__dispatch` (one script
 //! statement in, one JSON result out or a thrown error) and `__print`
-//! (appends to the run's output buffer). No other global is registered —
+//! (appends to the run's output buffer). Besides `db` and `print`, the
+//! bootstrap defines `ObjectId(hex)`, which returns extended JSON
+//! `{"$oid": hex}`. No other global is registered —
 //! `require`, `import`, `Deno`, `process`, and filesystem/network APIs are
 //! simply never reachable from script scope.
 
@@ -77,6 +79,12 @@ pub(crate) const BOOTSTRAP_SOURCE: &str = r#"
   });
 
   globalThis.db = db;
+  globalThis.ObjectId = function (hex) {
+    if (typeof hex !== "string" || !/^[0-9a-fA-F]{24}$/.test(hex)) {
+      throw new Error("ObjectId() expects a 24-digit hexadecimal string, got " + JSON.stringify(hex));
+    }
+    return { "$oid": hex };
+  };
   globalThis.print = function () {
     var parts = [];
     for (var i = 0; i < arguments.length; i++) {

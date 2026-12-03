@@ -1,6 +1,6 @@
 use super::edit_guard::OnStop;
 use super::expression_gate::HeldSave;
-use super::utils::{document_row_filter, value_to_json};
+use super::utils::{document_row_filter, inserted_value_json, value_to_json};
 use super::*;
 use super::{
     DataGridEvent, DataGridPanel, DataSource, PendingBatchRemaining, PendingDeleteConfirm,
@@ -1083,7 +1083,7 @@ impl DataGridPanel {
             if let Some(col) = self.result.columns.get(col_idx) {
                 let value = cell.to_value();
                 if !matches!(value, Value::Null) {
-                    doc.insert(col.name.clone(), value_to_json(&value));
+                    doc.insert(col.name.clone(), inserted_value_json(&value, col));
                 }
             }
         }

@@ -235,9 +235,10 @@ the saved queries and the modes. The full list is in
 
 ### Limitations
 
-- A text value of 24 hexadecimal digits runs as an ObjectId, because the driver
-  converts such strings. The builder asks for it as an ObjectId, so a text field
-  holding such a string cannot be searched as text.
+- The builder reads a text value of 24 hexadecimal digits as an ObjectId and
+  sends it as one, so a text field holding such a string cannot be searched as
+  text from the builder. In the slots, such text is an ObjectId only as an
+  `_id` value; write `{"$oid": "..."}` to match an ObjectId in another field.
 - Decimal values compare as doubles, so they do not match `Decimal128` fields.
 - In the slots, `{"$date": "..."}` accepts only an RFC 3339 timestamp, such as
   `2024-03-09T14:30:05Z`.

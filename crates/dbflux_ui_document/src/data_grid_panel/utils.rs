@@ -73,6 +73,21 @@ pub(super) fn single_line(query: &str) -> String {
     query.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// JSON for a cell of a new or duplicated document. The grid shows an
+/// ObjectId as text, so text in a column the driver typed `ObjectId` is sent
+/// back as `{"$oid": ...}` when it still reads as one; the driver no longer
+/// guesses ObjectIds from bare strings outside `_id`.
+pub(super) fn inserted_value_json(value: &Value, column: &ColumnMeta) -> serde_json::Value {
+    if let Value::Text(text) = value
+        && column.type_name == "ObjectId"
+        && text.len() == 24
+        && text.chars().all(|character| character.is_ascii_hexdigit())
+    {
+        return serde_json::json!({ "$oid": text });
+    }
+    value_to_json(value)
+}
+
 pub(super) fn value_to_json(value: &Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
@@ -214,7 +229,7 @@ impl DataGridPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{document_id_filter, document_row_filter, single_line};
+    use super::{document_id_filter, document_row_filter, inserted_value_json, single_line};
     use dbflux_core::{ColumnKind, ColumnMeta, Value};
 
     fn column(name: &str) -> ColumnMeta {
@@ -225,6 +240,44 @@ mod tests {
             nullable: true,
             is_primary_key: false,
         }
+    }
+
+    fn typed_column(name: &str, type_name: &str) -> ColumnMeta {
+        ColumnMeta {
+            type_name: type_name.to_string(),
+            ..column(name)
+        }
+    }
+
+    const HEX_ID: &str = "0123456789abcdef01234567";
+
+    /// A duplicated row shows an ObjectId as text; inserting it must send an
+    /// ObjectId again, not a string.
+    #[test]
+    fn inserted_text_in_an_object_id_column_is_sent_as_an_object_id() {
+        let json = inserted_value_json(
+            &Value::Text(HEX_ID.into()),
+            &typed_column("owner", "ObjectId"),
+        );
+
+        assert_eq!(json, serde_json::json!({ "$oid": HEX_ID }));
+    }
+
+    #[test]
+    fn inserted_hex_text_in_a_text_column_stays_a_string() {
+        let json = inserted_value_json(&Value::Text(HEX_ID.into()), &typed_column("ref", "String"));
+
+        assert_eq!(json, serde_json::json!(HEX_ID));
+    }
+
+    #[test]
+    fn inserted_non_hex_text_in_an_object_id_column_stays_a_string() {
+        let json = inserted_value_json(
+            &Value::Text("not an id".into()),
+            &typed_column("owner", "ObjectId"),
+        );
+
+        assert_eq!(json, serde_json::json!("not an id"));
     }
 
     #[test]

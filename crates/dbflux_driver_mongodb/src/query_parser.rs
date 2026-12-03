@@ -574,8 +574,9 @@ fn parse_aggregate_operation(args_str: &str) -> Result<MongoOperation, DbError> 
         .first()
         .ok_or_else(|| DbError::query_failed("aggregate requires a pipeline array".to_string()))?;
 
-    let pipeline_json: serde_json::Value = serde_json::from_str(pipeline_str)
-        .map_err(|e| DbError::query_failed(format!("Invalid pipeline JSON: {}", e)))?;
+    let pipeline_json: serde_json::Value =
+        serde_json::from_str(&expand_object_id_calls(pipeline_str))
+            .map_err(|e| DbError::query_failed(format!("Invalid pipeline JSON: {}", e)))?;
 
     let pipeline = json_array_to_bson_docs(&pipeline_json)?;
 
@@ -617,7 +618,7 @@ fn parse_insert_many_operation(args_str: &str) -> Result<MongoOperation, DbError
         DbError::query_failed("insertMany requires an array of documents".to_string())
     })?;
 
-    let array_json: serde_json::Value = serde_json::from_str(array_str)
+    let array_json: serde_json::Value = serde_json::from_str(&expand_object_id_calls(array_str))
         .map_err(|e| DbError::query_failed(format!("Invalid documents array: {}", e)))?;
 
     let documents = json_array_to_bson_docs(&array_json)?;
@@ -893,7 +894,7 @@ fn object_id_call_argument(rest: &str) -> Option<(&str, usize)> {
 
 /// Parse JSON format (backward compatibility)
 fn parse_json_format(input: &str) -> Result<MongoQuery, DbError> {
-    let json: serde_json::Value = serde_json::from_str(input)
+    let json: serde_json::Value = serde_json::from_str(&expand_object_id_calls(input))
         .map_err(|e| DbError::query_failed(format!("Invalid JSON: {}", e)))?;
 
     let obj = json
@@ -1255,6 +1256,70 @@ mod tests {
 
         assert_eq!(extended.get("ref"), Some(&hex_object_id()));
         assert_eq!(shell.get("ref"), Some(&hex_object_id()));
+    }
+
+    #[test]
+    fn test_hex_under_negated_id_operator_and_elem_match_is_object_id() {
+        let filter = find_filter(&format!(
+            r#"db.c.find({{_id: {{$not: {{$in: ["{HEX_ID}"]}}}}, items: {{$elemMatch: {{_id: "{HEX_ID}"}}}}}})"#
+        ));
+
+        let negated = filter
+            .get_document("_id")
+            .unwrap()
+            .get_document("$not")
+            .unwrap();
+        assert_eq!(negated.get_array("$in").unwrap(), &vec![hex_object_id()]);
+        let element = filter
+            .get_document("items")
+            .unwrap()
+            .get_document("$elemMatch")
+            .unwrap();
+        assert_eq!(element.get("_id"), Some(&hex_object_id()));
+    }
+
+    #[test]
+    fn test_object_id_call_in_aggregate_insert_many_and_json_format() {
+        match parse_query(&format!(
+            r#"db.c.aggregate([{{"$match": {{"owner": ObjectId("{HEX_ID}")}}}}])"#
+        ))
+        .unwrap()
+        .operation
+        {
+            MongoOperation::Aggregate { pipeline } => assert_eq!(
+                pipeline,
+                vec![bson::doc! { "$match": { "owner": hex_object_id() } }]
+            ),
+            other => panic!("expected Aggregate, got {other:?}"),
+        }
+
+        match parse_query(&format!(
+            r#"db.c.insertMany([{{"owner": ObjectId("{HEX_ID}")}}])"#
+        ))
+        .unwrap()
+        .operation
+        {
+            MongoOperation::InsertMany { documents } => {
+                assert_eq!(documents, vec![bson::doc! { "owner": hex_object_id() }])
+            }
+            other => panic!("expected InsertMany, got {other:?}"),
+        }
+
+        let filter = find_filter(&format!(
+            r#"{{"collection": "c", "filter": {{"owner": ObjectId("{HEX_ID}")}}}}"#
+        ));
+        assert_eq!(filter.get("owner"), Some(&hex_object_id()));
+    }
+
+    #[test]
+    fn test_object_id_call_needs_a_word_boundary_and_hex() {
+        assert!(parse_query(&format!(r#"db.c.find({{r: myObjectId("{HEX_ID}")}})"#)).is_err());
+        assert!(parse_query(r#"db.c.find({r: ObjectId("zz")})"#).is_err());
+
+        let mixed = format!(r#"{{ñ: 'é', r: ObjectId("{HEX_ID}"), z: "日"}}"#);
+        for end in (0..=mixed.len()).filter(|end| mixed.is_char_boundary(*end)) {
+            let _expanded = expand_object_id_calls(&mixed[..end]);
+        }
     }
 
     #[test]
