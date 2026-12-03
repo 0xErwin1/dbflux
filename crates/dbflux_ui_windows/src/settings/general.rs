@@ -44,6 +44,7 @@ impl GeneralSection {
             current.editor_font_family != saved.editor_font_family,
             current.grid_font_family != saved.grid_font_family,
             current.scrollbar_visibility != saved.scrollbar_visibility,
+            current.reduce_motion != saved.reduce_motion,
         ];
 
         let general_setting_changes = [
@@ -354,6 +355,10 @@ impl GeneralSection {
             Some(GeneralFormRow::PauseRefreshOnError) => {
                 self.gen_settings.auto_refresh_pause_on_error =
                     !self.gen_settings.auto_refresh_pause_on_error;
+                cx.notify();
+            }
+            Some(GeneralFormRow::ReduceMotion) => {
+                self.gen_settings.reduce_motion = !self.gen_settings.reduce_motion;
                 cx.notify();
             }
             Some(GeneralFormRow::McpApprovalNotifications) => {
@@ -908,6 +913,8 @@ impl GeneralSection {
             state.update_general_settings(self.gen_settings.clone());
             cx.emit(AppStateChanged);
         });
+
+        cx.set_reduce_motion(self.gen_settings.reduce_motion);
 
         // The theme applied below reads the accents from this global.
         dbflux_components::theme::set_accent_overrides(

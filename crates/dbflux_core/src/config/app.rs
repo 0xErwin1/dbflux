@@ -433,6 +433,11 @@ pub struct GeneralSettings {
     #[serde(default = "default_true")]
     pub mcp_approval_notifications: bool,
 
+    /// Show interface changes instantly instead of animating them. Off by
+    /// default.
+    #[serde(default)]
+    pub reduce_motion: bool,
+
     /// When scrollbars are shown in every window. While scrolling by default.
     #[serde(default)]
     pub scrollbar_visibility: ScrollbarVisibility,
@@ -604,6 +609,7 @@ impl Default for GeneralSettings {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: true,
+            reduce_motion: false,
             scrollbar_visibility: ScrollbarVisibility::WhileScrolling,
             ui_font_family: None,
             ui_font_size: Self::DEFAULT_UI_FONT_SIZE,

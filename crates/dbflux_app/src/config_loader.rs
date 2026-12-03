@@ -143,6 +143,7 @@ fn save_general_settings_to(
         accent_dark: settings.accent_dark.map(dbflux_core::AccentColor::to_hex),
         accent_light: settings.accent_light.map(dbflux_core::AccentColor::to_hex),
         mcp_approval_notifications: i32::from(settings.mcp_approval_notifications),
+        reduce_motion: i32::from(settings.reduce_motion),
         updated_at: String::new(),
     };
     repo.upsert(&dto)?;
@@ -1195,6 +1196,7 @@ fn load_general_settings(
         accent_dark: accent_from_storage(dto.accent_dark.as_deref()),
         accent_light: accent_from_storage(dto.accent_light.as_deref()),
         mcp_approval_notifications: dto.mcp_approval_notifications != 0,
+        reduce_motion: dto.reduce_motion != 0,
     }
 }
 
@@ -2878,6 +2880,7 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
             updated_at: String::new(),
         };
 
@@ -2981,6 +2984,7 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
             updated_at: String::new(),
         };
         runtime
@@ -3212,6 +3216,31 @@ mod tests {
         super::save_general_settings(&runtime, &loaded.general_settings).expect("save");
         let dto = runtime.general_settings().get().expect("dto").expect("row");
         assert_eq!(dto.mcp_approval_notifications, 0);
+    }
+
+    #[test]
+    fn reduce_motion_defaults_off_and_round_trips_through_save_and_load() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let loaded = load_config(&runtime).expect("load default configuration");
+        assert!(!loaded.general_settings.reduce_motion);
+
+        let mut settings = loaded.general_settings;
+        settings.reduce_motion = true;
+        settings.mcp_approval_notifications = false;
+        super::save_general_settings(&runtime, &settings).expect("save");
+
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 1);
+        assert_eq!(dto.mcp_approval_notifications, 0);
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(reloaded.general_settings.reduce_motion);
+        assert!(!reloaded.general_settings.mcp_approval_notifications);
+
+        settings.reduce_motion = false;
+        super::save_general_settings(&runtime, &settings).expect("save off");
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 0);
     }
 
     #[test]
@@ -3484,6 +3513,7 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
             updated_at: String::new(),
         };
         runtime

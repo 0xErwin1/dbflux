@@ -1053,7 +1053,7 @@ fn an_invalid_size_shows_its_error_under_the_field(cx: &mut TestAppContext) {
     );
 }
 
-const APPEARANCE_ROWS: [GeneralFormRow; 12] = [
+const APPEARANCE_ROWS: [GeneralFormRow; 13] = [
     GeneralFormRow::Theme,
     GeneralFormRow::AccentDark,
     GeneralFormRow::AccentLight,
@@ -1066,6 +1066,7 @@ const APPEARANCE_ROWS: [GeneralFormRow; 12] = [
     GeneralFormRow::GridFontFamily,
     GeneralFormRow::GridFontSize,
     GeneralFormRow::Scrollbars,
+    GeneralFormRow::ReduceMotion,
 ];
 
 #[test]
@@ -1162,6 +1163,67 @@ fn saving_the_appearance_page_keeps_the_general_settings_untouched() {
         assert_eq!(saved.vim_mode, before.vim_mode);
         assert_eq!(saved.max_history_entries, before.max_history_entries);
         assert_eq!(saved.scrollbar_visibility, before.scrollbar_visibility);
+    });
+}
+
+#[test]
+fn reduce_motion_row_marks_the_appearance_page_dirty_and_saving_applies_it() {
+    with_appearance_section_phases(vec![
+        Box::new(|section, window, cx| {
+            assert!(!cx.reduce_motion());
+            assert_eq!(section.general_change_count(cx), 0);
+
+            section.gen_form_cursor = section
+                .gen_form_rows()
+                .iter()
+                .position(|row| *row == GeneralFormRow::ReduceMotion)
+                .expect("the Appearance page lists the Reduce motion row");
+            section.gen_activate_current_field(window, cx);
+
+            assert!(section.gen_settings.reduce_motion);
+            assert_eq!(section.general_change_count(cx), 1);
+            assert!(!cx.reduce_motion(), "nothing applies before the save");
+
+            section.save_general_settings(window, cx);
+
+            assert!(cx.reduce_motion());
+            assert!(section.app_state.read(cx).general_settings().reduce_motion);
+        }),
+        Box::new(|section, _window, cx| {
+            let stored = section
+                .app_state
+                .read(cx)
+                .storage_runtime()
+                .general_settings()
+                .get()
+                .expect("stored general settings readable")
+                .expect("settings were stored");
+
+            assert_eq!(stored.reduce_motion, 1);
+            assert!(!section.has_unsaved_general_changes(cx));
+        }),
+        Box::new(|section, window, cx| {
+            section.gen_settings.reduce_motion = false;
+            assert_eq!(section.general_change_count(cx), 1);
+
+            section.save_general_settings(window, cx);
+
+            assert!(!cx.reduce_motion());
+        }),
+    ]);
+}
+
+#[test]
+fn reduce_motion_row_is_not_a_general_page_row_or_change() {
+    with_general_section(|section, _, _, cx| {
+        assert!(
+            !section
+                .gen_form_rows()
+                .contains(&GeneralFormRow::ReduceMotion)
+        );
+
+        section.gen_settings.reduce_motion = true;
+        assert_eq!(section.general_change_count(cx), 0);
     });
 }
 

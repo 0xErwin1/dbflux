@@ -162,6 +162,7 @@ driver RPC 1.6 이상을 사용하고 드라이버가 `REQUEST_ROW_LIMIT`를 선
 | **Data grid font** | Same as editor, 또는 설치된 아무 글꼴 | Same as editor |
 | **Data grid font size** | 8~32 px, 소수 허용 | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **동작 줄이기** | 켜짐, 꺼짐 | 꺼짐 |
 
 **강조 색상**은 기본 버튼, 선택된 체크박스, 진행 표시줄, 텍스트 커서, 선택
 영역, 포커스 링, 선택된 행(사이드바와 데이터 그리드)과 그 hover, pressed, 텍스트

@@ -172,6 +172,7 @@ Theme, accent color, density, language, fonts and scrollbars. Save works as desc
 | **Data grid font** | Same as editor, or any installed font | Same as editor |
 | **Data grid font size** | 8 to 32 px, decimals allowed | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **Reduce motion** | On, Off | Off |
 
 **Accent color** drives the primary buttons, checked boxes, the progress bar,
 the text cursor, the selection, the focus ring and selected rows (in the sidebar

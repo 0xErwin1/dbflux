@@ -178,6 +178,7 @@ Theme, color de acento, densidad, idioma, fuentes y barras de desplazamiento. Gu
 | **Fuente de la tabla de datos** | Igual que el editor o cualquier fuente instalada | Igual que el editor |
 | **Tamaño de fuente de la tabla de datos** | De 8 a 32 px, admite decimales | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **Reducir movimiento** | Activado, Desactivado | Desactivado |
 
 **Color de acento** controla los botones primarios, las casillas marcadas, la
 barra de progreso, el cursor de texto, la selección, el anillo de foco y las

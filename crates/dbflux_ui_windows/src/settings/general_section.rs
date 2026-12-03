@@ -65,6 +65,7 @@ pub(super) enum GeneralFormRow {
     KeyValueSizeLimit,
     ToastTimeout,
     McpApprovalNotifications,
+    ReduceMotion,
     ShareStableDb,
     SaveButton,
 }

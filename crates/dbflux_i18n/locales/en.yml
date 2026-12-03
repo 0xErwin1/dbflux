@@ -4974,6 +4974,9 @@ settings:
     mcp_approval_notifications:
       label: "Notify when an MCP agent requests approval"
       hint: "Shows a desktop notification, or a toast when DBFlux is focused."
+    reduce_motion:
+      label: "Reduce motion"
+      hint: "Show interface changes instantly instead of animating them."
     share_stable_db:
       label: Use the stable database
       error: Failed to update the shared-database setting

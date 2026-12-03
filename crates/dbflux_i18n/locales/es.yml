@@ -4974,6 +4974,9 @@ settings:
     mcp_approval_notifications:
       label: "Avisar cuando un agente MCP solicita aprobación"
       hint: "Muestra una notificación de escritorio, o un aviso dentro de la app cuando DBFlux tiene el foco."
+    reduce_motion:
+      label: "Reducir movimiento"
+      hint: "Muestra los cambios de la interfaz al instante en lugar de animarlos."
     share_stable_db:
       label: Usar la base de datos estable
       error: No se pudo actualizar la configuración de base de datos compartida
