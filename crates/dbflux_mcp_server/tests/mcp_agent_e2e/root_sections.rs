@@ -258,3 +258,49 @@ async fn a_read_only_connection_lists_sections_but_refuses_a_destructive_action(
         "a read-only connection never runs the action"
     );
 }
+
+/// A connection that declares no seam is a client mistake, not a server fault:
+/// both listing tools must answer invalid params and name the capability,
+/// rather than reporting an empty section list or an internal error.
+#[tokio::test]
+async fn a_connection_without_the_seam_refuses_instead_of_listing_nothing() {
+    let directory = tempfile::TempDir::new().expect("temp dir");
+    let profile = sqlite_profile(&directory);
+    let connection_id = profile.id.to_string();
+    let agent = start_agent(
+        ADMIN_ROLE,
+        Some((FakeDriver::new(DbKind::SQLite).as_driver_arc(), profile)),
+    )
+    .await;
+
+    for (tool, arguments) in [
+        (
+            "list_root_sections",
+            json!({ "connection_id": connection_id }),
+        ),
+        (
+            "list_root_section_items",
+            json!({ "connection_id": connection_id, "section_id": BUCKETS_SECTION_ID }),
+        ),
+    ] {
+        let error = agent
+            .try_call(tool, arguments)
+            .await
+            .expect_err("a connection without the seam must not answer a listing");
+
+        let rmcp::ServiceError::McpError(error) = error else {
+            panic!("expected an MCP error from {tool}, got {error}");
+        };
+        assert_eq!(
+            error.code,
+            ErrorCode::INVALID_PARAMS,
+            "{tool} must report a client mistake, not a server fault: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("ROOT_SECTIONS"),
+            "{tool} must name the capability the connection lacks: {}",
+            error.message
+        );
+    }
+}

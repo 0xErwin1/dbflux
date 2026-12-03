@@ -75,6 +75,10 @@ pub(crate) struct HintPermissions {
 
     /// Database names, as `list_databases` returns them.
     pub databases: bool,
+
+    /// Item ids of the connection's root sections, as `list_root_section_items`
+    /// returns them.
+    pub section_items: bool,
 }
 
 /// Asks the policy engine whether the current client could run the metadata
@@ -114,6 +118,7 @@ pub(crate) async fn hint_permissions(state: &ServerState, connection_id: &str) -
         table_names: allowed("list_tables"),
         column_names: allowed("describe_object"),
         databases: allowed("list_databases"),
+        section_items: allowed("list_root_section_items"),
     }
 }
 

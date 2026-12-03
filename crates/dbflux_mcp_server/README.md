@@ -136,7 +136,7 @@ The object kinds a driver declares at the root of a connection (object-storage b
 | `list_root_section_items` | One page of a section's items. `page_token` continues from the previous `next_page_token` | Metadata |
 | `run_root_section_action` | Run one declared item action, for example deleting a bucket. The classification the driver declared for that action is the one the policy engine evaluates | Declared by the action |
 
-A section id, action id or item id the connection does not declare is refused as an invalid parameter before any item action runs. Proving it needs the connection's own declaration, so the refusal reads that declaration first and names no declared id: `list_root_sections` reports them, once policy allows it. An action above `read` on a read-only profile is denied with `connection_read_only`.
+A section id, action id or item id the connection does not declare is refused as an invalid parameter before any item action runs. Proving it needs the connection's own declaration, so the refusal reads that declaration first and names no declared id: `list_root_sections` reports them, once policy allows it. An item is proved against the section's listing before the policy decision only when the policy already lets that client list the section's items; otherwise the same proof runs inside the authorized call, so a denial cannot tell a missing item from a listed one. An action above `read` on a read-only profile is denied with `connection_read_only`.
 
 ### Data Queries
 

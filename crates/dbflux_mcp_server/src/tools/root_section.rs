@@ -286,9 +286,12 @@ impl DbFluxServer {
         let undeclared_in_call = undeclared.clone();
 
         let outcome = Self::execute_connection_blocking(connection, work, move |connection| {
-            let source = connection
-                .root_section_source()
-                .ok_or_else(|| NO_ROOT_SECTIONS_MESSAGE.to_string())?;
+            let Some(source) = connection.root_section_source() else {
+                // A connection that declares no seam is a client mistake, so it
+                // takes the same route as an undeclared id.
+                undeclared_in_call.store(true, Ordering::SeqCst);
+                return Err(NO_ROOT_SECTIONS_MESSAGE.to_string());
+            };
 
             call(source).map_err(|error| match error {
                 RootSectionCallError::Undeclared(message) => {
@@ -481,8 +484,22 @@ impl DbFluxServer {
 
         let connection = Self::root_section_connection(state, &connection_id).await?;
 
+        // The declaration is read before authorization because the policy decision
+        // needs the class the driver declared for this action.
         let declared = Self::declared_action_for(&connection, &section_id, &action_id).await?;
-        Self::require_declared_item(&connection, &section_id, &item_id).await?;
+
+        // Proving the item is listed pages the driver's listing, and its refusal
+        // separates a missing item from one policy denies, so it only runs early
+        // for a client the policy already lets list items. Any other client gets
+        // the same proof inside the authorized call, where a denial cannot observe
+        // it.
+        let item_is_checkable_early =
+            crate::governance::hint_permissions(&self.state, &connection_id)
+                .await
+                .section_items;
+        if item_is_checkable_early {
+            Self::require_declared_item(&connection, &section_id, &item_id).await?;
+        }
 
         let classification = declared.classification();
 
@@ -492,6 +509,10 @@ impl DbFluxServer {
                 Some(&params.connection_id),
                 classification,
                 move || async move {
+                    if !item_is_checkable_early {
+                        Self::require_declared_item(&connection, &section_id, &item_id).await?;
+                    }
+
                     let run_section = section_id.clone();
                     let run_item = item_id.clone();
                     let run_action = action_id.clone();
