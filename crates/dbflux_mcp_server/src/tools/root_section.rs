@@ -172,17 +172,31 @@ pub(crate) fn declared_action(
     ))
 }
 
+/// What walking a section's listing proved about one item id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemProof {
+    /// The listing shows the item.
+    Listed,
+    /// The listing ended without the item.
+    NotListed,
+    /// The listing still had a page to read when the walk stopped, so the id was
+    /// neither confirmed nor ruled out.
+    BeyondValidationLimit,
+}
+
 /// Whether `item_id` appears in the section's listing, walking pages until it
 /// does or the listing ends.
 ///
 /// Items are driver data, so the only proof that an id is declared is the
-/// listing itself. The scan stops at [`MAX_VALIDATION_PAGES`] and treats a
-/// longer listing as undeclared rather than trusting an id it never saw.
+/// listing itself. The walk stops at [`MAX_VALIDATION_PAGES`]; a listing that
+/// still has pages left then reports [`ItemProof::BeyondValidationLimit`]
+/// instead of claiming the item is absent, because it may be on a page the walk
+/// never read.
 pub(crate) fn item_is_declared(
     source: &dyn RootSectionSource,
     section_id: &str,
     item_id: &str,
-) -> Result<bool, RootSectionCallError> {
+) -> Result<ItemProof, RootSectionCallError> {
     let mut page_token: Option<String> = None;
 
     for _ in 0..MAX_VALIDATION_PAGES {
@@ -195,16 +209,16 @@ pub(crate) fn item_is_declared(
             })?;
 
         if page.items.iter().any(|item| item.id == item_id) {
-            return Ok(true);
+            return Ok(ItemProof::Listed);
         }
 
         match page.next_page_token {
             Some(token) => page_token = Some(token),
-            None => return Ok(false),
+            None => return Ok(ItemProof::NotListed),
         }
     }
 
-    Ok(false)
+    Ok(ItemProof::BeyondValidationLimit)
 }
 
 fn section_json(section: &RootSectionDef) -> Value {
@@ -359,13 +373,23 @@ impl DbFluxServer {
             .await
             .map_err(RootSectionCallError::into_error_data)?;
 
-        if declared {
-            Ok(())
-        } else {
-            Err(ErrorData::invalid_params(
+        match declared {
+            ItemProof::Listed => Ok(()),
+            ItemProof::NotListed => Err(ErrorData::invalid_params(
                 format!("section '{section_id}' does not list an item '{item_id}'"),
                 None,
-            ))
+            )),
+            // The id may be listed on a page the walk never read, so this is
+            // neither the client's mistake nor proof of absence. Nothing acts,
+            // and the message says what to do about it.
+            ItemProof::BeyondValidationLimit => Err(ErrorData::internal_error(
+                format!(
+                    "section '{section_id}' lists more than {MAX_VALIDATION_PAGES} pages, so item \
+                     '{item_id}' could not be verified and no action ran. Page through \
+                     'list_root_section_items' to confirm the item."
+                ),
+                None,
+            )),
         }
     }
 }

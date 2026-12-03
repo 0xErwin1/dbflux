@@ -6,8 +6,8 @@ use dbflux_core::{
 };
 
 use super::{
-    NO_ROOT_SECTIONS_MESSAGE, RootSectionCallError, declared_action, declared_section,
-    item_is_declared, listing_json, section_json,
+    ItemProof, MAX_VALIDATION_PAGES, NO_ROOT_SECTIONS_MESSAGE, RootSectionCallError,
+    declared_action, declared_section, item_is_declared, listing_json, section_json,
 };
 
 /// A connection-shaped stub: the sections it declares, the pages it lists and
@@ -177,8 +177,9 @@ fn item_is_declared_walks_every_page_until_it_finds_the_item() {
         page_of(&["archive"], None),
     ]);
 
-    assert!(
+    assert_eq!(
         item_is_declared(&source, "buckets", "archive").expect("listing"),
+        ItemProof::Listed,
         "an item on a later page is still declared"
     );
 }
@@ -190,7 +191,38 @@ fn item_is_declared_reports_an_item_no_page_lists() {
         page_of(&["archive"], None),
     ]);
 
-    assert!(!item_is_declared(&source, "buckets", "missing").expect("listing"));
+    assert_eq!(
+        item_is_declared(&source, "buckets", "missing").expect("listing"),
+        ItemProof::NotListed
+    );
+}
+
+/// A listing with more pages than the walk reads must not be reported as an
+/// item that does not exist: the item may be on a page nobody looked at.
+#[test]
+fn a_listing_longer_than_the_walk_reports_the_limit_instead_of_absence() {
+    let tokens: Vec<String> = (0..=MAX_VALIDATION_PAGES)
+        .map(|index| format!("page-{index}"))
+        .collect();
+
+    let pages: Vec<RootSectionPage> = tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            page_of(
+                &["listed"],
+                (index < MAX_VALIDATION_PAGES).then_some(token.as_str()),
+            )
+        })
+        .collect();
+
+    let source = StubSource::with_pages(pages);
+
+    assert_eq!(
+        item_is_declared(&source, "buckets", "unseen").expect("listing"),
+        ItemProof::BeyondValidationLimit,
+        "an item may be on the page the walk never read"
+    );
 }
 
 #[test]
