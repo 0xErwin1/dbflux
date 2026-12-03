@@ -4968,6 +4968,102 @@ mod sqlserver_ssl_tests {
         assert!(!trust_server_certificate);
         assert_eq!(ssl_root_cert_path, None);
     }
+
+    #[gpui::test]
+    fn sqlserver_windows_integrated_mode_builds_and_rehydrates_without_user(
+        cx: &mut TestAppContext,
+    ) {
+        let _toast_host = init_test_runtime(cx);
+        let app_state = test_app_state(cx);
+        let window = open_sqlserver_form_window(app_state.clone(), cx);
+
+        let config = window
+            .update(cx, |manager, window, cx| {
+                manager
+                    .form
+                    .select_values
+                    .insert("auth_method".to_string(), "windows_integrated".to_string());
+                if let Some(user_input) = manager.form.driver_inputs.get("user") {
+                    user_input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                if let Some(spn_input) = manager.form.driver_inputs.get("server_spn") {
+                    spn_input.update(cx, |input, cx| {
+                        input.set_value("MSSQLSvc/db.corp:1433", window, cx)
+                    });
+                }
+
+                assert!(
+                    !manager.is_named_field_enabled("user"),
+                    "user field must be disabled in Windows Integrated mode"
+                );
+                assert!(
+                    !manager.is_named_field_enabled("password"),
+                    "password field must be disabled in Windows Integrated mode"
+                );
+                assert!(
+                    manager.is_named_field_enabled("server_spn"),
+                    "server_spn field must be enabled in Windows Integrated mode"
+                );
+
+                manager
+                    .build_config(cx)
+                    .expect("Windows Integrated SQL Server config builds without a username")
+            })
+            .expect("build windows integrated config");
+
+        match &config {
+            DbConfig::SqlServer {
+                user,
+                auth_method,
+                server_spn,
+                ..
+            } => {
+                assert_eq!(user, "");
+                assert_eq!(
+                    *auth_method,
+                    dbflux_core::MssqlAuthMethod::WindowsIntegrated
+                );
+                assert_eq!(server_spn.as_deref(), Some("MSSQLSvc/db.corp:1433"));
+            }
+            _ => panic!("expected SqlServer config"),
+        }
+
+        let profile = ConnectionProfile::new("mssql kerberos", config);
+        let edit_window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            })
+            .expect("edit window opens");
+
+        edit_window
+            .update(cx, |manager, _window, cx| {
+                assert_eq!(
+                    manager
+                        .form
+                        .select_values
+                        .get("auth_method")
+                        .map(String::as_str),
+                    Some("windows_integrated")
+                );
+                assert!(!manager.is_named_field_enabled("user"));
+                assert!(!manager.is_named_field_enabled("password"));
+                assert!(manager.is_named_field_enabled("server_spn"));
+                let spn_value = manager
+                    .form
+                    .driver_inputs
+                    .get("server_spn")
+                    .expect("server_spn input exists")
+                    .read(cx)
+                    .value()
+                    .to_string();
+                assert_eq!(spn_value, "MSSQLSvc/db.corp:1433");
+            })
+            .expect("verify rehydrated windows integrated profile");
+    }
 }
 /// Tests of the SSH config host picker on the Access tab (#837, T5). A
 /// separate module with explicit imports: combining `use super::*` with

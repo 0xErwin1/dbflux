@@ -236,6 +236,7 @@ fn patch_config_field(config: &mut DbConfig, field: &str, value: &ResolvedValue)
             port,
             user,
             database,
+            server_spn,
             ..
         } => match field {
             "host" => *host = val.to_string(),
@@ -246,6 +247,7 @@ fn patch_config_field(config: &mut DbConfig, field: &str, value: &ResolvedValue)
             }
             "user" => *user = val.to_string(),
             "database" => *database = Some(val.to_string()),
+            "server_spn" => *server_spn = Some(val.to_string()).filter(|s| !s.is_empty()),
             _ => {}
         },
 

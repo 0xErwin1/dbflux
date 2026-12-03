@@ -435,6 +435,16 @@ pub trait DbDriver: Send + Sync {
         self.supports(DriverCapabilities::AUTHENTICATION)
     }
 
+    /// Whether connecting with `config` requires a password or secret.
+    ///
+    /// Defaults to [`Self::requires_password`]; drivers that support
+    /// passwordless authentication modes (such as SQL Server Windows
+    /// integrated authentication) override this so DBFlux does not prompt for
+    /// a password or fail on an unreadable keyring entry.
+    fn requires_password_for_config(&self, _config: &DbConfig) -> bool {
+        self.requires_password()
+    }
+
     /// Optional label override for the canonical secret input rendered by the
     /// connection manager. Default returns `None`, which keeps the generic
     /// "Password" label. Drivers whose secret is conceptually something other

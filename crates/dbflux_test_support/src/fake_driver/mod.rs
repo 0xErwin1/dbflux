@@ -556,6 +556,11 @@ impl DbDriver for FakeDriver {
                 host: get_string(values, "host", "localhost"),
                 port: get_u16(values, "port", 1433),
                 user: get_string(values, "user", "sa"),
+                auth_method: values
+                    .get("auth_method")
+                    .map(|v| dbflux_core::MssqlAuthMethod::from_str_lossy(v))
+                    .unwrap_or_default(),
+                server_spn: get_optional_string(values, "server_spn"),
                 database: get_optional_string(values, "database"),
                 instance: get_optional_string(values, "instance"),
                 ssl_mode: Some("on".to_string()),
@@ -718,6 +723,8 @@ impl DbDriver for FakeDriver {
                 host,
                 port,
                 user,
+                auth_method,
+                server_spn,
                 database,
                 instance,
                 ..
@@ -725,6 +732,11 @@ impl DbDriver for FakeDriver {
                 values.insert("host".to_string(), host.clone());
                 values.insert("port".to_string(), port.to_string());
                 values.insert("user".to_string(), user.clone());
+                values.insert("auth_method".to_string(), auth_method.as_str().to_string());
+                values.insert(
+                    "server_spn".to_string(),
+                    server_spn.clone().unwrap_or_default(),
+                );
                 values.insert("database".to_string(), database.clone().unwrap_or_default());
                 values.insert("instance".to_string(), instance.clone().unwrap_or_default());
             }

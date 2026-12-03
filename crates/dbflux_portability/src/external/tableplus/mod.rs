@@ -272,6 +272,8 @@ fn sql_server_config(entry: &Entry<'_>) -> Result<DbConfig, String> {
         host: entry.required_host()?,
         port: entry.port("DatabasePort").unwrap_or(1433),
         user: entry.text("DatabaseUser").unwrap_or_default(),
+        auth_method: dbflux_core::MssqlAuthMethod::SqlServer,
+        server_spn: None,
         database: entry.text("DatabaseName"),
         instance: None,
         ssl_mode: None,

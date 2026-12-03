@@ -770,7 +770,7 @@ impl AppState {
             .find(|profile| profile.id == profile_id)?;
         let driver_requires_password = self
             .driver_for_profile(profile)
-            .is_some_and(|driver| driver.requires_password());
+            .is_some_and(|driver| driver.requires_password_for_config(&profile.config));
 
         profile
             .requires_password_prompt(driver_requires_password)
@@ -4375,6 +4375,41 @@ mod tests {
         let state = test_state_with_profiles(password_test_drivers(false), vec![profile]);
 
         assert!(state.connection_password_prompt(profile_id).is_none());
+    }
+
+    #[cfg(feature = "mssql")]
+    #[test]
+    fn password_prompt_is_skipped_for_mssql_windows_integrated_auth() {
+        let mut integrated_config = DbConfig::default_sqlserver();
+        if let DbConfig::SqlServer {
+            auth_method, user, ..
+        } = &mut integrated_config
+        {
+            *auth_method = dbflux_core::MssqlAuthMethod::WindowsIntegrated;
+            user.clear();
+        }
+        let mut integrated = ConnectionProfile::new("corp-mssql", integrated_config);
+        integrated.save_password = false;
+
+        let mut sql_auth = ConnectionProfile::new("sql-mssql", DbConfig::default_sqlserver());
+        sql_auth.save_password = false;
+
+        let (integrated_id, sql_auth_id) = (integrated.id, sql_auth.id);
+        let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
+        drivers.insert(
+            "mssql".to_string(),
+            Arc::new(dbflux_driver_mssql::MssqlDriver::new()),
+        );
+        let state = test_state_with_profiles(drivers, vec![integrated, sql_auth]);
+
+        assert!(
+            state.connection_password_prompt(integrated_id).is_none(),
+            "Windows Kerberos integrated auth must not prompt for a password"
+        );
+        assert!(
+            state.connection_password_prompt(sql_auth_id).is_some(),
+            "SQL Server password auth must still prompt when save_password is false"
+        );
     }
 
     #[test]

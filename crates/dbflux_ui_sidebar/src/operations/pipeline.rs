@@ -363,7 +363,7 @@ fn resolve_connect_password(
         Some(password) => Ok(Some(password)),
         None => dbflux_core::keyring_password_for_connect(
             &input.profile,
-            driver.requires_password(),
+            driver.requires_password_for_config(&input.profile.config),
             state.get_password(&input.profile),
         ),
     }

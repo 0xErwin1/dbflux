@@ -67,6 +67,39 @@ pub enum InfluxVersion {
     V2,
 }
 
+/// Authentication method for Microsoft SQL Server connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MssqlAuthMethod {
+    /// Standard SQL Server login with username and password.
+    #[default]
+    SqlServer,
+    /// Windows Integrated Authentication (Kerberos / SPNEGO via Windows SSPI).
+    WindowsIntegrated,
+}
+
+impl MssqlAuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SqlServer => "sql_server",
+            Self::WindowsIntegrated => "windows_integrated",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "windows_integrated" | "integrated" | "kerberos" | "sspi" | "windows" => {
+                Self::WindowsIntegrated
+            }
+            _ => Self::SqlServer,
+        }
+    }
+
+    pub fn is_windows_integrated(self) -> bool {
+        matches!(self, Self::WindowsIntegrated)
+    }
+}
+
 /// Returns `true` when the given SSL mode id string requires a root CA certificate.
 ///
 /// Covers all known cert-requiring ids across every driver (Postgres, MySQL, MongoDB, Redis,
@@ -522,6 +555,13 @@ pub enum DbConfig {
         host: String,
         port: u16,
         user: String,
+        /// Authentication mode: SQL Server login or Windows Kerberos integrated auth.
+        #[serde(default)]
+        auth_method: MssqlAuthMethod,
+        /// Optional Kerberos Service Principal Name (SPN) override for Windows
+        /// integrated auth (for example `MSSQLSvc/sql01.corp.local:1433`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_spn: Option<String>,
         #[serde(default)]
         database: Option<String>,
         /// Optional named SQL Server instance (e.g. `"SQLEXPRESS"`).
@@ -806,6 +846,8 @@ impl DbConfig {
             host: "localhost".to_string(),
             port: 1433,
             user: "sa".to_string(),
+            auth_method: MssqlAuthMethod::SqlServer,
+            server_spn: None,
             database: None,
             instance: None,
             ssl_mode: Some("on".to_string()),
@@ -1330,6 +1372,8 @@ impl DbConfig {
                 host,
                 port,
                 user,
+                auth_method,
+                server_spn,
                 instance,
                 ssl_mode,
                 trust_server_certificate,
@@ -1343,6 +1387,8 @@ impl DbConfig {
                 host,
                 port,
                 user,
+                auth_method,
+                server_spn,
                 database: Some(database.to_string()),
                 instance,
                 ssl_mode,
@@ -2802,5 +2848,47 @@ mod tests {
 
         let json = serde_json::to_value(&profile).expect("serialize profile");
         assert_eq!(json["environment"], "production");
+    }
+
+    #[test]
+    fn mssql_auth_method_defaults_to_sql_server_and_round_trips() {
+        assert_eq!(
+            super::MssqlAuthMethod::default(),
+            super::MssqlAuthMethod::SqlServer
+        );
+        assert_eq!(
+            super::MssqlAuthMethod::from_str_lossy("windows_integrated"),
+            super::MssqlAuthMethod::WindowsIntegrated
+        );
+        assert_eq!(
+            super::MssqlAuthMethod::from_str_lossy("kerberos"),
+            super::MssqlAuthMethod::WindowsIntegrated
+        );
+        assert_eq!(
+            super::MssqlAuthMethod::from_str_lossy("sql_server"),
+            super::MssqlAuthMethod::SqlServer
+        );
+
+        let legacy_json = serde_json::json!({
+            "SqlServer": {
+                "host": "sql.corp.local",
+                "port": 1433,
+                "user": "sa",
+                "ssh_tunnel": null
+            }
+        });
+        let restored: super::DbConfig =
+            serde_json::from_value(legacy_json).expect("deserialize legacy SqlServer config");
+        match restored {
+            super::DbConfig::SqlServer {
+                auth_method,
+                server_spn,
+                ..
+            } => {
+                assert_eq!(auth_method, super::MssqlAuthMethod::SqlServer);
+                assert_eq!(server_spn, None);
+            }
+            other => panic!("expected SqlServer, got {other:?}"),
+        }
     }
 }

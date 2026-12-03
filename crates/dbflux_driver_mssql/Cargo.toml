@@ -30,6 +30,9 @@ tokio = { workspace = true, features = ["net", "io-util", "time", "macros"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 urlencoding = "2"
 
+[target.'cfg(windows)'.dependencies]
+tiberius = { version = "0.13", default-features = false, features = ["chrono", "tds73", "rustls", "sql-browser-tokio", "win-sspi"] }
+
 [dev-dependencies]
 dbflux_test_support.workspace = true
 

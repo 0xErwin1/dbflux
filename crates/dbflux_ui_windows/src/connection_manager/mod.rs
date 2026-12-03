@@ -2321,6 +2321,14 @@ impl ConnectionManagerWindow {
         form_renderer::is_field_enabled(field, &self.form.checkbox_states, &self.form.select_values)
     }
 
+    fn is_named_field_enabled(&self, field_id: &str) -> bool {
+        self.form
+            .selected_driver
+            .as_ref()
+            .and_then(|driver| driver.form_definition().field(field_id))
+            .is_none_or(|field| self.is_field_enabled(field))
+    }
+
     /// The Main-tab controls after the named fields, in the order they are
     /// drawn: the driver's own fields, then the SSL mode and the certificate
     /// pickers the selected mode shows, then the navigator view of a driver

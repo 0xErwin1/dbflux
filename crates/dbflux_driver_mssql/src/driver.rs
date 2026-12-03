@@ -17,18 +17,19 @@ use dbflux_core::{
     ExecutionSourceContext, ExplainRequest, ForeignKeyBuilder, ForeignKeyInfo, FormFieldKind,
     FormSection, FormTab, FormValues, FormattedError, Icon, IdentitySpec, IndexData, IndexInfo,
     InstanceCatalog, IsolationLevel, KeyValueConnection, MetadataCompleteness,
-    MissingCreationMetadata, MutationCapabilities, PaginationStyle, PlaceholderStyle,
-    PrimaryKeySpec, QueryCancelHandle, QueryCapabilities, QueryErrorFormatter, QueryHandle,
-    QueryLanguage, QueryRequest, QueryResult, RecordIdentity, RelationalConnection,
+    MissingCreationMetadata, MssqlAuthMethod, MutationCapabilities, PaginationStyle,
+    PlaceholderStyle, PrimaryKeySpec, QueryCancelHandle, QueryCapabilities, QueryErrorFormatter,
+    QueryHandle, QueryLanguage, QueryRequest, QueryResult, RecordIdentity, RelationalConnection,
     RelationalSchema, RoutineInfo, RoutineKind, Row, RowDelete, RowInsert, RowPatch,
     SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexBuilder,
-    SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SortDirection, SqlDialect,
-    SqlMutationGenerator, SshTunnelConfig, SyntaxInfo, TableBrowseRequest, TableCountRequest,
-    TableCreationMetadata, TableInfo, TransactionCapabilities, TransactionStateNote,
-    TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
-    field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
-    generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked, when_unchecked, with_default,
+    SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SelectOption, SortDirection,
+    SqlDialect, SqlMutationGenerator, SshTunnelConfig, SyntaxInfo, TableBrowseRequest,
+    TableCountRequest, TableCreationMetadata, TableInfo, TransactionCapabilities,
+    TransactionStateNote, TransferFamily, Value, ViewInfo, WhereOperator, field, field_password,
+    field_required, field_use_uri, generate_delete_template, generate_drop_table,
+    generate_insert_template, generate_select_star, generate_truncate, generate_update_template,
+    render_semantic_filter_sql, sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked,
+    when_field_equals, when_unchecked, with_default, with_help,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -99,12 +100,46 @@ pub static SQLSERVER_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverForm
                     fields: vec![
                         when_unchecked(
                             with_default(
-                                field_required("user", "User", FormFieldKind::Text, "sa"),
-                                "sa",
+                                field(
+                                    "auth_method",
+                                    "Authentication",
+                                    FormFieldKind::Select {
+                                        options: mssql_auth_method_options(),
+                                    },
+                                    "",
+                                ),
+                                "sql_server",
                             ),
                             "use_uri",
                         ),
-                        field_password(),
+                        when_field_equals(
+                            when_unchecked(
+                                with_default(
+                                    field_required("user", "User", FormFieldKind::Text, "sa"),
+                                    "sa",
+                                ),
+                                "use_uri",
+                            ),
+                            "auth_method",
+                            &["sql_server"],
+                        ),
+                        when_field_equals(field_password(), "auth_method", &["sql_server"]),
+                        when_field_equals(
+                            when_unchecked(
+                                with_help(
+                                    field(
+                                        "server_spn",
+                                        "Server SPN",
+                                        FormFieldKind::Text,
+                                        "optional - e.g. MSSQLSvc/host.domain:1433",
+                                    ),
+                                    "Leave blank to derive MSSQLSvc/<host>:<port or instance> automatically for Kerberos.",
+                                ),
+                                "use_uri",
+                            ),
+                            "auth_method",
+                            &["windows_integrated"],
+                        ),
                     ],
                 },
             ],
@@ -112,6 +147,13 @@ pub static SQLSERVER_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverForm
         ssh_tab(),
     ],
 });
+
+fn mssql_auth_method_options() -> Vec<SelectOption> {
+    vec![
+        SelectOption::new("sql_server", "SQL Server"),
+        SelectOption::new("windows_integrated", "Windows (Kerberos)"),
+    ]
+}
 
 /// SQL Server driver metadata.
 pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata {
@@ -744,6 +786,22 @@ impl DbDriver for MssqlDriver {
         &SQLSERVER_FORM
     }
 
+    fn requires_password_for_config(&self, config: &DbConfig) -> bool {
+        match config {
+            DbConfig::SqlServer {
+                use_uri: false,
+                auth_method,
+                ..
+            } => !auth_method.is_windows_integrated(),
+            DbConfig::SqlServer {
+                use_uri: true,
+                uri: Some(uri),
+                ..
+            } => !uri_uses_integrated_auth(uri),
+            _ => self.requires_password(),
+        }
+    }
+
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let use_uri = values.get("use_uri").map(|s| s == "true").unwrap_or(false);
         let uri = values.get("uri").filter(|s| !s.is_empty()).cloned();
@@ -761,6 +819,8 @@ impl DbDriver for MssqlDriver {
                 host: String::new(),
                 port: 1433,
                 user: String::new(),
+                auth_method: MssqlAuthMethod::SqlServer,
+                server_spn: None,
                 database: None,
                 instance: None,
                 ssl_mode: Some("on".to_string()),
@@ -784,11 +844,30 @@ impl DbDriver for MssqlDriver {
             .parse()
             .map_err(|_| DbError::InvalidProfile("Invalid port number".to_string()))?;
 
-        let user = values
-            .get("user")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| DbError::InvalidProfile("User is required".to_string()))?
-            .clone();
+        let auth_method = values
+            .get("auth_method")
+            .map(|value| MssqlAuthMethod::from_str_lossy(value))
+            .unwrap_or_default();
+
+        let user = if auth_method.is_windows_integrated() {
+            String::new()
+        } else {
+            values
+                .get("user")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DbError::InvalidProfile("User is required".to_string()))?
+                .clone()
+        };
+
+        let server_spn = if auth_method.is_windows_integrated() {
+            values
+                .get("server_spn")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
 
         let database = values.get("database").filter(|s| !s.is_empty()).cloned();
         let instance = values.get("instance").filter(|s| !s.is_empty()).cloned();
@@ -815,6 +894,8 @@ impl DbDriver for MssqlDriver {
             host,
             port,
             user,
+            auth_method,
+            server_spn,
             database,
             instance,
             ssl_mode: Some(ssl_mode_value),
@@ -834,6 +915,8 @@ impl DbDriver for MssqlDriver {
             host,
             port,
             user,
+            auth_method,
+            server_spn,
             database,
             instance,
             ..
@@ -847,6 +930,11 @@ impl DbDriver for MssqlDriver {
             values.insert("host".to_string(), host.clone());
             values.insert("port".to_string(), port.to_string());
             values.insert("user".to_string(), user.clone());
+            values.insert("auth_method".to_string(), auth_method.as_str().to_string());
+            values.insert(
+                "server_spn".to_string(),
+                server_spn.clone().unwrap_or_default(),
+            );
             values.insert("database".to_string(), database.clone().unwrap_or_default());
             values.insert("instance".to_string(), instance.clone().unwrap_or_default());
         }
@@ -860,8 +948,15 @@ impl DbDriver for MssqlDriver {
         let user = values.get("user").map(|s| s.as_str()).unwrap_or("");
         let database = values.get("database").map(|s| s.as_str()).unwrap_or("");
         let instance = values.get("instance").map(|s| s.as_str()).unwrap_or("");
+        let auth_method = values
+            .get("auth_method")
+            .map(|s| MssqlAuthMethod::from_str_lossy(s))
+            .unwrap_or_default();
+        let server_spn = values.get("server_spn").map(|s| s.trim()).unwrap_or("");
 
-        let credentials = if !user.is_empty() {
+        let credentials = if auth_method.is_windows_integrated() {
+            String::new()
+        } else if !user.is_empty() {
             if !password.is_empty() {
                 format!(
                     "{}:{}@",
@@ -881,11 +976,22 @@ impl DbDriver for MssqlDriver {
             String::new()
         };
 
-        let query_part = if !instance.is_empty() {
+        let mut query_params = Vec::new();
+        if !instance.is_empty() {
+            query_params.push(format!("instance={}", urlencoding::encode(instance)));
+        }
+        if auth_method.is_windows_integrated() {
+            query_params.push("integratedSecurity=true".to_string());
+            if !server_spn.is_empty() {
+                query_params.push(format!("serverSpn={}", urlencoding::encode(server_spn)));
+            }
+        }
+
+        let query_part = if !query_params.is_empty() {
             // Database segment is required before a query string; emit an
             // empty one if the user did not pick a default database.
             let separator = if db_part.is_empty() { "/" } else { "" };
-            format!("{}?instance={}", separator, urlencoding::encode(instance))
+            format!("{}?{}", separator, query_params.join("&"))
         } else {
             String::new()
         };
@@ -934,6 +1040,8 @@ impl DbDriver for MssqlDriver {
 
         let (host_port, after_host) = if let Some(slash) = host_part.find('/') {
             (&host_part[..slash], &host_part[slash + 1..])
+        } else if let Some(qmark) = host_part.find('?') {
+            (&host_part[..qmark], &host_part[qmark..])
         } else {
             (host_part, "")
         };
@@ -951,18 +1059,42 @@ impl DbDriver for MssqlDriver {
             values.insert("instance".to_string(), instance.to_string());
         }
 
+        let mut auth_method = MssqlAuthMethod::SqlServer;
+
         // ?instance=… overrides the backslash form if both are present.
         for pair in query_string.split('&').filter(|p| !p.is_empty()) {
-            if let Some((key, value)) = pair.split_once('=')
-                && key.eq_ignore_ascii_case("instance")
-                && !value.is_empty()
-            {
-                let decoded = urlencoding::decode(value)
-                    .map(|cow| cow.into_owned())
-                    .unwrap_or_else(|_| value.to_string());
-                values.insert("instance".to_string(), decoded);
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "instance" | "instancename" | "instance_name" if !value.is_empty() => {
+                    let decoded = urlencoding::decode(value)
+                        .map(|cow| cow.into_owned())
+                        .unwrap_or_else(|_| value.to_string());
+                    values.insert("instance".to_string(), decoded);
+                }
+                "integratedsecurity"
+                | "integrated_security"
+                | "trustedconnection"
+                | "trusted_connection"
+                    if is_integrated_security_truthy(value) =>
+                {
+                    auth_method = MssqlAuthMethod::WindowsIntegrated;
+                }
+                "auth" | "auth_method" => {
+                    auth_method = MssqlAuthMethod::from_str_lossy(value);
+                }
+                "serverspn" | "server_spn" | "spn" if !value.is_empty() => {
+                    let decoded = urlencoding::decode(value)
+                        .map(|cow| cow.into_owned())
+                        .unwrap_or_else(|_| value.to_string());
+                    values.insert("server_spn".to_string(), decoded);
+                }
+                _ => {}
             }
         }
+
+        values.insert("auth_method".to_string(), auth_method.as_str().to_string());
 
         Some(values)
     }
@@ -975,6 +1107,8 @@ impl DbDriver for MssqlDriver {
                 host,
                 port,
                 user,
+                auth_method,
+                server_spn,
                 instance,
                 ssl_mode,
                 trust_server_certificate,
@@ -988,6 +1122,8 @@ impl DbDriver for MssqlDriver {
                 host: host.clone(),
                 port: *port,
                 user: user.clone(),
+                auth_method: *auth_method,
+                server_spn: server_spn.clone(),
                 database: Some(database.to_string()),
                 instance: instance.clone(),
                 ssl_mode: ssl_mode.clone(),
@@ -1007,6 +1143,8 @@ struct ExtractedMssqlConfig {
     host: String,
     port: u16,
     user: String,
+    auth_method: MssqlAuthMethod,
+    server_spn: Option<String>,
     database: Option<String>,
     instance: Option<String>,
     ssl_mode: String,
@@ -1023,6 +1161,8 @@ fn extract_mssql_config(config: &DbConfig) -> Result<ExtractedMssqlConfig, DbErr
             host,
             port,
             user,
+            auth_method,
+            server_spn,
             database,
             instance,
             ssl_mode,
@@ -1036,6 +1176,8 @@ fn extract_mssql_config(config: &DbConfig) -> Result<ExtractedMssqlConfig, DbErr
             host: host.clone(),
             port: *port,
             user: user.clone(),
+            auth_method: *auth_method,
+            server_spn: server_spn.clone(),
             database: database.clone(),
             instance: instance.clone(),
             ssl_mode: ssl_mode.clone().unwrap_or_else(|| "on".to_string()),
@@ -1058,7 +1200,15 @@ fn encryption_for(ssl_mode: &str) -> EncryptionLevel {
     }
 }
 
-fn build_tiberius_config(params: &MssqlConnectParams) -> Config {
+#[cfg(not(windows))]
+fn windows_integrated_unsupported_error() -> DbError {
+    DbError::NotSupported(
+        "Windows Kerberos integrated authentication for SQL Server is only supported on Windows"
+            .into(),
+    )
+}
+
+fn build_tiberius_config(params: &MssqlConnectParams) -> Result<Config, DbError> {
     let mut config = Config::new();
     config.host(params.host);
 
@@ -1078,7 +1228,26 @@ fn build_tiberius_config(params: &MssqlConnectParams) -> Config {
         config.database(database);
     }
 
-    config.authentication(AuthMethod::sql_server(params.user, params.password));
+    match params.auth_method {
+        MssqlAuthMethod::SqlServer => {
+            config.authentication(AuthMethod::sql_server(params.user, params.password));
+        }
+        MssqlAuthMethod::WindowsIntegrated => {
+            #[cfg(windows)]
+            {
+                config.authentication(AuthMethod::Integrated);
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(windows_integrated_unsupported_error());
+            }
+        }
+    }
+
+    if let Some(spn) = params.server_spn.map(str::trim).filter(|s| !s.is_empty()) {
+        config.server_spn(spn);
+    }
+
     config.encryption(encryption_for(params.ssl_mode));
 
     // tiberius panics when both trust_cert and trust_cert_ca are set, so the
@@ -1094,7 +1263,7 @@ fn build_tiberius_config(params: &MssqlConnectParams) -> Config {
     // is no user-supplied value that could ever win.
     config.application_name(manual_mode_application_name());
 
-    config
+    Ok(config)
 }
 
 /// The `Application Name` reported for connections built from discrete
@@ -1109,6 +1278,8 @@ struct MssqlConnectParams<'a> {
     port: u16,
     user: &'a str,
     password: &'a str,
+    auth_method: MssqlAuthMethod,
+    server_spn: Option<&'a str>,
     database: Option<&'a str>,
     instance: Option<&'a str>,
     ssl_mode: &'a str,
@@ -1278,7 +1449,7 @@ impl MssqlDriver {
         // genuine `Server=…;` / `jdbc:sqlserver://…` connection strings.
         let is_mssql_url = uri.starts_with("sqlserver://") || uri.starts_with("mssql://");
         let config = if is_mssql_url {
-            parse_mssql_url(&uri).map_err(|e| format_mssql_uri_error(&e, base_uri))?
+            parse_mssql_url_checked(&uri, base_uri)?
         } else {
             let (mut config, dialect) = match Config::from_ado_string(&uri) {
                 Ok(config) => (config, ConnectionStringDialect::Ado),
@@ -1288,6 +1459,11 @@ impl MssqlDriver {
                     ConnectionStringDialect::Jdbc,
                 ),
             };
+
+            #[cfg(not(windows))]
+            if ado_uses_integrated_auth(&uri, dialect) {
+                return Err(windows_integrated_unsupported_error());
+            }
 
             // tiberius parses `Application Name=` / `ApplicationName=` out of
             // the raw string but exposes no getter on `Config`, so we scan
@@ -1342,35 +1518,44 @@ impl MssqlDriver {
         password: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
         log::info!(
-            "Connecting directly to SQL Server at {}:{} as {} (database: {:?}, instance: {:?}, ssl_mode: {})",
+            "Connecting directly to SQL Server at {}:{} via {:?} (user: {}, database: {:?}, instance: {:?}, ssl_mode: {})",
             config.host,
             config.port,
-            config.user,
+            config.auth_method,
+            if config.auth_method.is_windows_integrated() {
+                "<windows-integrated>"
+            } else {
+                config.user.as_str()
+            },
             config.database,
             config.instance,
             config.ssl_mode
         );
 
         let resolved_password = password.unwrap_or("");
-        log::debug!(
-            "Auth payload — user_len: {}, password_chars: {}, password_bytes: {}, password_fingerprint: {}",
-            config.user.chars().count(),
-            resolved_password.chars().count(),
-            resolved_password.len(),
-            password_fingerprint(resolved_password),
-        );
+        if !config.auth_method.is_windows_integrated() {
+            log::debug!(
+                "Auth payload — user_len: {}, password_chars: {}, password_bytes: {}, password_fingerprint: {}",
+                config.user.chars().count(),
+                resolved_password.chars().count(),
+                resolved_password.len(),
+                password_fingerprint(resolved_password),
+            );
+        }
 
         let tiberius_config = build_tiberius_config(&MssqlConnectParams {
             host: &config.host,
             port: config.port,
             user: &config.user,
             password: resolved_password,
+            auth_method: config.auth_method,
+            server_spn: config.server_spn.as_deref(),
             database: config.database.as_deref(),
             instance: config.instance.as_deref(),
             ssl_mode: &config.ssl_mode,
             trust_server_certificate: config.trust_server_certificate,
             ssl_root_cert_path: config.ssl_root_cert_path.as_deref(),
-        });
+        })?;
 
         let established = establish_mssql_session(tiberius_config, &config.host, config.port)?;
 
@@ -1405,11 +1590,27 @@ impl MssqlDriver {
             dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, &config.host, config.port)?;
         let local_port = tunnel.local_port();
 
+        // When tunnelling Windows Kerberos auth over SSH, the TCP socket dials
+        // 127.0.0.1:<local_port>, so preserve the real remote SQL Server SPN
+        // unless the user already supplied an explicit override.
+        let tunnel_spn = if config.auth_method.is_windows_integrated() {
+            config.server_spn.clone().or_else(|| {
+                Some(match config.instance.as_deref().filter(|s| !s.is_empty()) {
+                    Some(instance) => format!("MSSQLSvc/{}:{}", config.host, instance),
+                    None => format!("MSSQLSvc/{}:{}", config.host, config.port),
+                })
+            })
+        } else {
+            config.server_spn.clone()
+        };
+
         let tiberius_config = build_tiberius_config(&MssqlConnectParams {
             host: "127.0.0.1",
             port: local_port,
             user: &config.user,
             password: password.unwrap_or(""),
+            auth_method: config.auth_method,
+            server_spn: tunnel_spn.as_deref(),
             database: config.database.as_deref(),
             // The SSH tunnel forwards to a TCP port, so we cannot use a named
             // instance lookup via the SQL Browser service.
@@ -1417,7 +1618,7 @@ impl MssqlDriver {
             ssl_mode: &config.ssl_mode,
             trust_server_certificate: config.trust_server_certificate,
             ssl_root_cert_path: config.ssl_root_cert_path.as_deref(),
-        });
+        })?;
 
         // The reconnect config points at the same 127.0.0.1:<local_port> that
         // the SSH tunnel owns. As long as the `SshTunnel` value lives on
@@ -4710,6 +4911,15 @@ struct UriQueryParams {
     trust_cert_override: Option<bool>,
     instance_from_query: Option<String>,
     application_name: Option<String>,
+    integrated_security: bool,
+    server_spn: Option<String>,
+}
+
+fn is_integrated_security_truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "sspi"
+    )
 }
 
 /// Splits an SSMS-style `host[\instance][:port]` authority into its host,
@@ -4745,7 +4955,10 @@ fn split_mssql_uri(uri: &str) -> Result<ParsedMssqlUri<'_>, tiberius::error::Err
 
     let (host_port, query_part) = match host_part.find('/') {
         Some(slash) => (&host_part[..slash], &host_part[slash + 1..]),
-        None => (host_part, ""),
+        None => match host_part.find('?') {
+            Some(qmark) => (&host_part[..qmark], &host_part[qmark..]),
+            None => (host_part, ""),
+        },
     };
 
     let (database, params) = match query_part.find('?') {
@@ -4805,19 +5018,44 @@ enum ConnectionStringDialect {
 }
 
 fn ado_declares_key(s: &str, dialect: ConnectionStringDialect, keys: &[&str]) -> bool {
-    ado_property_keys(s, dialect).any(|key| keys.contains(&key.as_str()))
+    ado_property_pairs(s, dialect).any(|(key, _)| keys.contains(&key.as_str()))
 }
 
-/// Yields the lowercased top-level property keys of an ADO/JDBC connection
-/// string. A quoted value may hold `;` and `=`, so a key-looking text inside
-/// a quoted password is not a property. ADO quotes with single quotes, double
-/// quotes or braces, and a doubled quote is an escaped quote; JDBC quotes only
-/// with braces, so an unclosed apostrophe cannot hide a later key. A segment without `=`, such as the
-/// `jdbc:sqlserver://host:1433` prefix, yields nothing.
-fn ado_property_keys(
+fn ado_uses_integrated_auth(s: &str, dialect: ConnectionStringDialect) -> bool {
+    ado_property_pairs(s, dialect).any(|(key, value)| {
+        matches!(
+            key.as_str(),
+            "integratedsecurity"
+                | "integrated security"
+                | "trusted_connection"
+                | "trusted connection"
+        ) && is_integrated_security_truthy(&value)
+    })
+}
+
+fn uri_uses_integrated_auth(uri: &str) -> bool {
+    if uri.starts_with("sqlserver://") || uri.starts_with("mssql://") {
+        split_mssql_uri(uri)
+            .map(|parsed| parse_uri_query_params(parsed.params).integrated_security)
+            .unwrap_or(false)
+    } else if uri.starts_with("jdbc:") {
+        ado_uses_integrated_auth(uri, ConnectionStringDialect::Jdbc)
+    } else {
+        ado_uses_integrated_auth(uri, ConnectionStringDialect::Ado)
+    }
+}
+
+/// Yields the lowercased top-level `(key, value)` property pairs of an ADO/JDBC
+/// connection string. A quoted value may hold `;` and `=`, so key-looking text
+/// inside a quoted password is not a property. ADO quotes with single quotes,
+/// double quotes or braces, and a doubled quote is an escaped quote; JDBC
+/// quotes only with braces, so an unclosed apostrophe cannot hide a later key.
+/// A segment without `=`, such as the `jdbc:sqlserver://host:1433` prefix,
+/// yields nothing.
+fn ado_property_pairs(
     s: &str,
     dialect: ConnectionStringDialect,
-) -> impl Iterator<Item = String> + '_ {
+) -> impl Iterator<Item = (String, String)> + '_ {
     let mut chars = s.chars().peekable();
 
     std::iter::from_fn(move || {
@@ -4841,21 +5079,22 @@ fn ado_property_keys(
                 continue;
             }
 
-            skip_ado_value(&mut chars, dialect);
+            let value = read_ado_value(&mut chars, dialect);
 
             let normalized = key.trim().to_ascii_lowercase();
             if !normalized.is_empty() {
-                return Some(normalized);
+                return Some((normalized, value));
             }
         }
     })
 }
 
-/// Consumes one property value and the `;` that ends it.
-fn skip_ado_value(
+/// Consumes one property value and the `;` that ends it, returning the unquoted
+/// value text.
+fn read_ado_value(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     dialect: ConnectionStringDialect,
-) {
+) -> String {
     while chars.next_if_eq(&' ').is_some() {}
 
     let closing = match (dialect, chars.peek()) {
@@ -4865,23 +5104,37 @@ fn skip_ado_value(
         _ => None,
     };
 
+    let mut value = String::new();
+
     if let Some(closing) = closing {
         chars.next();
         while let Some(character) = chars.next() {
             if character == closing {
                 let escaped = closing != '}' && chars.next_if_eq(&closing).is_some();
-                if !escaped {
+                if escaped {
+                    value.push(character);
+                } else {
                     break;
                 }
+            } else {
+                value.push(character);
             }
+        }
+        for character in chars.by_ref() {
+            if character == ';' {
+                break;
+            }
+        }
+    } else {
+        for character in chars.by_ref() {
+            if character == ';' {
+                break;
+            }
+            value.push(character);
         }
     }
 
-    for character in chars.by_ref() {
-        if character == ';' {
-            break;
-        }
-    }
+    value.trim().to_string()
 }
 
 fn parse_uri_query_params(params: &str) -> UriQueryParams {
@@ -4896,6 +5149,8 @@ fn parse_uri_query_params(params: &str) -> UriQueryParams {
         trust_cert_override: None,
         instance_from_query: None,
         application_name: None,
+        integrated_security: false,
+        server_spn: None,
     };
 
     for pair in params.split('&').filter(|p| !p.is_empty()) {
@@ -4929,6 +5184,22 @@ fn parse_uri_query_params(params: &str) -> UriQueryParams {
                     .unwrap_or_else(|_| value.to_string());
                 out.application_name = Some(decoded);
             }
+            "integratedsecurity"
+            | "integrated_security"
+            | "trustedconnection"
+            | "trusted_connection" => {
+                out.integrated_security = is_integrated_security_truthy(value);
+            }
+            "auth" | "auth_method" => {
+                out.integrated_security =
+                    MssqlAuthMethod::from_str_lossy(value).is_windows_integrated();
+            }
+            "serverspn" | "server_spn" | "spn" if !value.is_empty() => {
+                let decoded = urlencoding::decode(value)
+                    .map(|cow| cow.into_owned())
+                    .unwrap_or_else(|_| value.to_string());
+                out.server_spn = Some(decoded);
+            }
             _ => {}
         }
     }
@@ -4953,6 +5224,15 @@ fn apply_uri_credentials(config: &mut Config, credentials: &str) {
     config.authentication(AuthMethod::sql_server(user, password));
 }
 
+fn parse_mssql_url_checked(uri: &str, base_uri: &str) -> Result<Config, DbError> {
+    #[cfg(not(windows))]
+    if uri_uses_integrated_auth(uri) {
+        return Err(windows_integrated_unsupported_error());
+    }
+
+    parse_mssql_url(uri).map_err(|e| format_mssql_uri_error(&e, base_uri))
+}
+
 fn parse_mssql_url(uri: &str) -> Result<Config, tiberius::error::Error> {
     let parsed = split_mssql_uri(uri)?;
     let query = parse_uri_query_params(parsed.params);
@@ -4973,7 +5253,24 @@ fn parse_mssql_url(uri: &str) -> Result<Config, tiberius::error::Error> {
         config.database(decoded);
     }
 
-    apply_uri_credentials(&mut config, parsed.credentials);
+    if query.integrated_security {
+        #[cfg(windows)]
+        {
+            config.authentication(AuthMethod::Integrated);
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(tiberius::error::Error::Conversion(
+                "Windows Kerberos integrated authentication is only supported on Windows".into(),
+            ));
+        }
+    } else {
+        apply_uri_credentials(&mut config, parsed.credentials);
+    }
+
+    if let Some(spn) = query.server_spn.filter(|s| !s.trim().is_empty()) {
+        config.server_spn(spn);
+    }
 
     match (instance, parsed.explicit_port) {
         (Some(name), _) => {
@@ -5203,7 +5500,12 @@ impl ConnectionErrorFormatter for MssqlErrorFormatter {
         port: u16,
     ) -> FormattedError {
         let source = error.to_string();
-        let message = if source.contains("Login failed") || source.contains("18456") {
+        let message = if source.contains("Windows SSPI")
+            || source.contains("SSPI")
+            || source.contains("Kerberos")
+        {
+            format!("Windows Kerberos authentication failed: {}", source)
+        } else if source.contains("Login failed") || source.contains("18456") {
             "Authentication failed. Check your username and password.".to_string()
         } else if source.contains("Cannot open database") {
             format!("Database does not exist or login lacks access: {}", source)
@@ -6504,12 +6806,15 @@ mod tests {
                 port: 1433,
                 user: "sa",
                 password: "",
+                auth_method: MssqlAuthMethod::SqlServer,
+                server_spn: None,
                 database: None,
                 instance: None,
                 ssl_mode,
                 trust_server_certificate,
                 ssl_root_cert_path,
             })
+            .expect("sql server config should build")
         )
     }
 
@@ -6580,6 +6885,285 @@ mod tests {
                 "trust: TrustConfig { source: Native, extra_cas: [File(\"/etc/ssl/corp-ca.pem\")], bypass: false }"
             ),
             "{debug}"
+        );
+    }
+
+    #[test]
+    fn sqlserver_form_declares_auth_method_and_gates_credentials_and_spn() {
+        let auth_field = SQLSERVER_FORM
+            .field("auth_method")
+            .expect("auth_method field exists");
+        assert_eq!(auth_field.default_value, "sql_server");
+        let FormFieldKind::Select { options } = &auth_field.kind else {
+            panic!("auth_method must be a Select field");
+        };
+        let values: Vec<&str> = options.iter().map(|opt| opt.value.as_str()).collect();
+        assert_eq!(values, vec!["sql_server", "windows_integrated"]);
+
+        let user_field = SQLSERVER_FORM.field("user").expect("user field exists");
+        assert_eq!(
+            user_field
+                .enabled_when_field_equals
+                .as_ref()
+                .map(|g| (g.field.as_str(), g.values.as_slice())),
+            Some(("auth_method", &["sql_server".to_string()][..]))
+        );
+
+        let password_field = SQLSERVER_FORM
+            .field("password")
+            .expect("password field exists");
+        assert_eq!(
+            password_field
+                .enabled_when_field_equals
+                .as_ref()
+                .map(|g| (g.field.as_str(), g.values.as_slice())),
+            Some(("auth_method", &["sql_server".to_string()][..]))
+        );
+
+        let spn_field = SQLSERVER_FORM
+            .field("server_spn")
+            .expect("server_spn field exists");
+        assert_eq!(
+            spn_field
+                .enabled_when_field_equals
+                .as_ref()
+                .map(|g| (g.field.as_str(), g.values.as_slice())),
+            Some(("auth_method", &["windows_integrated".to_string()][..]))
+        );
+    }
+
+    #[test]
+    fn build_config_windows_integrated_allows_missing_user_and_preserves_spn() {
+        let driver = MssqlDriver;
+        let values = form_values(&[
+            ("host", "sql01.corp.local"),
+            ("port", "1433"),
+            ("auth_method", "windows_integrated"),
+            ("server_spn", "  MSSQLSvc/sql01.corp.local:1433  "),
+            ("database", "analytics"),
+        ]);
+
+        let config = driver
+            .build_config(&values)
+            .expect("windows integrated config should build without user");
+        match &config {
+            DbConfig::SqlServer {
+                user,
+                auth_method,
+                server_spn,
+                database,
+                ..
+            } => {
+                assert_eq!(user, "");
+                assert_eq!(*auth_method, MssqlAuthMethod::WindowsIntegrated);
+                assert_eq!(
+                    server_spn.as_deref(),
+                    Some("MSSQLSvc/sql01.corp.local:1433")
+                );
+                assert_eq!(database.as_deref(), Some("analytics"));
+            }
+            other => panic!("expected SqlServer config, got {other:?}"),
+        }
+
+        let extracted = driver.extract_values(&config);
+        assert_eq!(
+            extracted.get("auth_method").map(String::as_str),
+            Some("windows_integrated")
+        );
+        assert_eq!(
+            extracted.get("server_spn").map(String::as_str),
+            Some("MSSQLSvc/sql01.corp.local:1433")
+        );
+
+        let switched = driver
+            .with_database(&config, "reporting")
+            .expect("with_database succeeds");
+        match switched {
+            DbConfig::SqlServer {
+                auth_method,
+                server_spn,
+                database,
+                ..
+            } => {
+                assert_eq!(auth_method, MssqlAuthMethod::WindowsIntegrated);
+                assert_eq!(
+                    server_spn.as_deref(),
+                    Some("MSSQLSvc/sql01.corp.local:1433")
+                );
+                assert_eq!(database.as_deref(), Some("reporting"));
+            }
+            other => panic!("expected SqlServer config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn requires_password_for_config_skips_windows_integrated_profiles() {
+        let driver = MssqlDriver;
+
+        let sql_config = DbConfig::default_sqlserver();
+        assert!(driver.requires_password_for_config(&sql_config));
+
+        let integrated_form = driver
+            .build_config(&form_values(&[
+                ("host", "sql01.corp.local"),
+                ("port", "1433"),
+                ("auth_method", "windows_integrated"),
+            ]))
+            .expect("integrated config");
+        assert!(!driver.requires_password_for_config(&integrated_form));
+
+        let integrated_url = driver
+            .build_config(&form_values(&[
+                ("use_uri", "true"),
+                (
+                    "uri",
+                    "sqlserver://sql01.corp.local:1433/app?integratedSecurity=true",
+                ),
+            ]))
+            .expect("integrated url config");
+        assert!(!driver.requires_password_for_config(&integrated_url));
+
+        let integrated_ado = driver
+            .build_config(&form_values(&[
+                ("use_uri", "true"),
+                (
+                    "uri",
+                    "Server=sql01.corp.local,1433;Database=app;Trusted_Connection=yes;",
+                ),
+            ]))
+            .expect("integrated ado config");
+        assert!(!driver.requires_password_for_config(&integrated_ado));
+
+        let sql_ado = driver
+            .build_config(&form_values(&[
+                ("use_uri", "true"),
+                (
+                    "uri",
+                    "Server=sql01.corp.local,1433;User Id=sa;Integrated Security=false;",
+                ),
+            ]))
+            .expect("sql ado config");
+        assert!(driver.requires_password_for_config(&sql_ado));
+    }
+
+    #[test]
+    fn build_then_parse_uri_round_trips_windows_integrated_and_spn() {
+        let driver = MssqlDriver;
+        let original = form_values(&[
+            ("host", "sql01.corp.local"),
+            ("port", "1433"),
+            ("user", "sa"),
+            ("database", "analytics"),
+            ("auth_method", "windows_integrated"),
+            ("server_spn", "MSSQLSvc/sql01.corp.local:1433"),
+        ]);
+
+        let uri = driver
+            .build_uri(&original, "ignored-password")
+            .expect("build_uri should succeed");
+        assert!(
+            !uri.contains("sa") && !uri.contains("ignored-password"),
+            "windows integrated URI must not embed SQL credentials: {uri}"
+        );
+        assert!(
+            uri.contains("integratedSecurity=true"),
+            "windows integrated URI must set integratedSecurity=true: {uri}"
+        );
+
+        let parsed = driver.parse_uri(&uri).expect("parse_uri should succeed");
+        assert_eq!(
+            parsed.get("host").map(String::as_str),
+            Some("sql01.corp.local")
+        );
+        assert_eq!(parsed.get("port").map(String::as_str), Some("1433"));
+        assert_eq!(
+            parsed.get("database").map(String::as_str),
+            Some("analytics")
+        );
+        assert_eq!(
+            parsed.get("auth_method").map(String::as_str),
+            Some("windows_integrated")
+        );
+        assert_eq!(
+            parsed.get("server_spn").map(String::as_str),
+            Some("MSSQLSvc/sql01.corp.local:1433")
+        );
+    }
+
+    #[test]
+    fn parse_uri_handles_query_without_database_slash() {
+        let driver = MssqlDriver;
+        let parsed = driver
+            .parse_uri("sqlserver://sql01.corp.local:1433?trusted_connection=yes")
+            .expect("parse_uri succeeds without trailing slash");
+        assert_eq!(
+            parsed.get("host").map(String::as_str),
+            Some("sql01.corp.local")
+        );
+        assert_eq!(parsed.get("port").map(String::as_str), Some("1433"));
+        assert_eq!(
+            parsed.get("auth_method").map(String::as_str),
+            Some("windows_integrated")
+        );
+    }
+
+    #[test]
+    fn build_tiberius_config_handles_windows_integrated_per_platform() {
+        let result = build_tiberius_config(&MssqlConnectParams {
+            host: "sql01.corp.local",
+            port: 1433,
+            user: "",
+            password: "",
+            auth_method: MssqlAuthMethod::WindowsIntegrated,
+            server_spn: Some("MSSQLSvc/sql01.corp.local:1433"),
+            database: Some("analytics"),
+            instance: None,
+            ssl_mode: "on",
+            trust_server_certificate: true,
+            ssl_root_cert_path: None,
+        });
+
+        #[cfg(windows)]
+        {
+            let config = result.expect("windows integrated config should build on Windows");
+            assert_eq!(
+                config.get_server_spn(),
+                Some("MSSQLSvc/sql01.corp.local:1433")
+            );
+            let debug = format!("{config:?}");
+            assert!(debug.contains("Integrated"), "{debug}");
+        }
+
+        #[cfg(not(windows))]
+        {
+            let err = result.expect_err("windows integrated auth must reject on non-Windows");
+            assert!(
+                matches!(err, DbError::NotSupported(_)),
+                "expected DbError::NotSupported, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn connection_error_formatter_preserves_windows_sspi_details() {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Windows SSPI InitializeSecurityContextW(Negotiate) failed with 0x80090303 (SEC_E_TARGET_UNKNOWN)",
+        );
+        let formatted =
+            MSSQL_ERROR_FORMATTER.format_connection_error(&err, "sql01.corp.local", 1433);
+        assert!(
+            formatted.message.contains("0x80090303")
+                && formatted.message.contains("SEC_E_TARGET_UNKNOWN"),
+            "SSPI diagnostics should be preserved: {}",
+            formatted.message
+        );
+        assert!(
+            !formatted
+                .message
+                .contains("Check your username and password"),
+            "must not mislead with SQL password advice: {}",
+            formatted.message
         );
     }
 

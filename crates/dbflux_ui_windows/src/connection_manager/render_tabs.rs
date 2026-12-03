@@ -147,13 +147,15 @@ impl ConnectionManagerWindow {
             return Vec::new();
         };
 
-        // Extract the help text from the driver's password field definition, if any.
-        let password_help = main_tab
+        // Extract the help text and conditional enablement from the driver's
+        // password field definition, if any.
+        let password_def = main_tab
             .sections
             .iter()
             .flat_map(|s| s.fields.iter())
-            .find(|f| f.id == "password")
-            .and_then(|f| f.help.clone());
+            .find(|f| f.id == "password");
+        let password_help = password_def.and_then(|f| f.help.clone());
+        let password_enabled = password_def.is_none_or(|f| self.is_field_enabled(f));
 
         let mut password_field = requires_password.then(|| {
             let secret_label = self.secret_field_label(cx);
@@ -162,6 +164,7 @@ impl ConnectionManagerWindow {
                 show_focus,
                 keyring_available,
                 save_password,
+                password_enabled,
                 ring_color,
                 password_help,
                 &secret_label,

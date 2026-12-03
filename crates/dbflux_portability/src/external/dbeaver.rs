@@ -259,6 +259,8 @@ fn map_connection(
                     host,
                     port,
                     user: user.unwrap_or_default(),
+                    auth_method: dbflux_core::MssqlAuthMethod::SqlServer,
+                    server_spn: None,
                     database: Some(database).filter(|d| !d.is_empty()),
                     instance: None,
                     ssl_mode: None,

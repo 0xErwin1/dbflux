@@ -21,6 +21,8 @@ fn connect(uri: String) -> Result<Box<dyn dbflux_core::Connection>, DbError> {
             host: String::new(),
             port: 1433,
             user: String::new(),
+            auth_method: dbflux_core::MssqlAuthMethod::SqlServer,
+            server_spn: None,
             database: None,
             instance: None,
             ssl_mode: Some("on".to_string()),

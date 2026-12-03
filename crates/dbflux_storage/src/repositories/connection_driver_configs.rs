@@ -7,7 +7,7 @@ use log::info;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use dbflux_core::{DbConfig, DbKind, SshAuthMethod, SshTunnelConfig};
+use dbflux_core::{DbConfig, DbKind, MssqlAuthMethod, SshAuthMethod, SshTunnelConfig};
 
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
@@ -62,6 +62,8 @@ pub struct ConnectionDriverConfigDto {
     // SQL Server-specific
     pub mssql_instance: Option<String>,
     pub mssql_trust_server_certificate: bool,
+    pub mssql_auth_method: Option<String>,
+    pub mssql_server_spn: Option<String>,
     // S3-specific (region/profile/endpoint reuse the dynamo_* columns above,
     // the same convention CloudWatchLogs already uses)
     pub s3_access_key_id: Option<String>,
@@ -112,6 +114,8 @@ impl ConnectionDriverConfigDto {
             external_values_json: None,
             mssql_instance: None,
             mssql_trust_server_certificate: true,
+            mssql_auth_method: None,
+            mssql_server_spn: None,
             s3_access_key_id: None,
             s3_path_style: false,
             redis_topology: None,
@@ -306,6 +310,8 @@ impl ConnectionDriverConfigDto {
                 host,
                 port,
                 user,
+                auth_method,
+                server_spn,
                 database,
                 instance,
                 ssl_mode,
@@ -319,6 +325,8 @@ impl ConnectionDriverConfigDto {
                 dto.host = Some(host.clone());
                 dto.port = Some(*port as i32);
                 dto.user = Some(user.clone());
+                dto.mssql_auth_method = Some(auth_method.as_str().to_string());
+                dto.mssql_server_spn = server_spn.clone();
                 dto.database_name = database.clone();
                 dto.mssql_instance = instance.clone();
                 dto.ssl_mode = ssl_mode.clone().unwrap_or_default();
@@ -582,6 +590,15 @@ impl ConnectionDriverConfigDto {
                     host: self.host.clone().unwrap_or_default(),
                     port: self.port.unwrap_or(1433) as u16,
                     user: self.user.clone().unwrap_or_default(),
+                    auth_method: self
+                        .mssql_auth_method
+                        .as_deref()
+                        .map(MssqlAuthMethod::from_str_lossy)
+                        .unwrap_or_default(),
+                    server_spn: self
+                        .mssql_server_spn
+                        .clone()
+                        .filter(|spn| !spn.trim().is_empty()),
                     database: self
                         .database_name
                         .clone()
@@ -840,7 +857,8 @@ impl ConnectionDriverConfigsRepository {
                     mssql_instance, mssql_trust_server_certificate,
                     s3_access_key_id, s3_path_style,
                     redis_topology, redis_sentinel_master_name, redis_additional_nodes,
-                    ssh_config_host
+                    ssh_config_host,
+                    mssql_auth_method, mssql_server_spn
                 FROM cfg_connection_driver_configs
                 WHERE profile_id = ?1
                 "#,
@@ -893,6 +911,8 @@ impl ConnectionDriverConfigsRepository {
                 redis_sentinel_master_name: row.get(38)?,
                 redis_additional_nodes: row.get(39)?,
                 ssh_config_host: row.get(40)?,
+                mssql_auth_method: row.get(41)?,
+                mssql_server_spn: row.get(42)?,
             })
         });
 
@@ -925,7 +945,8 @@ impl ConnectionDriverConfigsRepository {
                     mssql_instance, mssql_trust_server_certificate,
                     s3_access_key_id, s3_path_style,
                     redis_topology, redis_sentinel_master_name, redis_additional_nodes,
-                    ssh_config_host
+                    ssh_config_host,
+                    mssql_auth_method, mssql_server_spn
                 ) VALUES (
                     ?1, ?2, ?3,
                     ?4, ?5, ?6, ?7, ?8, ?9,
@@ -940,7 +961,8 @@ impl ConnectionDriverConfigsRepository {
                     ?34, ?35,
                     ?36, ?37,
                     ?38, ?39, ?40,
-                    ?41
+                    ?41,
+                    ?42, ?43
                 )
                 "#,
                 params![
@@ -985,6 +1007,8 @@ impl ConnectionDriverConfigsRepository {
                     config.redis_sentinel_master_name,
                     config.redis_additional_nodes,
                     config.ssh_config_host,
+                    config.mssql_auth_method,
+                    config.mssql_server_spn,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -1014,7 +1038,8 @@ impl ConnectionDriverConfigsRepository {
                     mssql_instance, mssql_trust_server_certificate,
                     s3_access_key_id, s3_path_style,
                     redis_topology, redis_sentinel_master_name, redis_additional_nodes,
-                    ssh_config_host
+                    ssh_config_host,
+                    mssql_auth_method, mssql_server_spn
                 ) VALUES (
                     ?1, ?2, ?3,
                     ?4, ?5, ?6, ?7, ?8, ?9,
@@ -1029,7 +1054,8 @@ impl ConnectionDriverConfigsRepository {
                     ?34, ?35,
                     ?36, ?37,
                     ?38, ?39, ?40,
-                    ?41
+                    ?41,
+                    ?42, ?43
                 )
                 ON CONFLICT(profile_id) DO UPDATE SET
                     config_key = excluded.config_key,
@@ -1070,7 +1096,9 @@ impl ConnectionDriverConfigsRepository {
                     redis_topology = excluded.redis_topology,
                     redis_sentinel_master_name = excluded.redis_sentinel_master_name,
                     redis_additional_nodes = excluded.redis_additional_nodes,
-                    ssh_config_host = excluded.ssh_config_host
+                    ssh_config_host = excluded.ssh_config_host,
+                    mssql_auth_method = excluded.mssql_auth_method,
+                    mssql_server_spn = excluded.mssql_server_spn
                 "#,
                 params![
                     config.id,
@@ -1114,6 +1142,8 @@ impl ConnectionDriverConfigsRepository {
                     config.redis_sentinel_master_name,
                     config.redis_additional_nodes,
                     config.ssh_config_host,
+                    config.mssql_auth_method,
+                    config.mssql_server_spn,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -1686,5 +1716,74 @@ mod tests {
                     && ducklake_data_path.is_none()
                     && init_sql.as_deref() == Some("INSTALL httpfs;")
         ));
+    }
+
+    #[test]
+    fn mssql_driver_config_roundtrips_windows_integrated_auth_and_spn() {
+        let (_temp_dir, repo) = temp_repo();
+        let profile_id = uuid::Uuid::new_v4().to_string();
+
+        repo.conn()
+            .execute(
+                r#"
+                INSERT INTO cfg_connection_profiles (
+                    id, name, driver_id, kind, created_at, updated_at
+                ) VALUES (?1, 'Corp MSSQL', 'mssql', 'SqlServer', datetime('now'), datetime('now'))
+                "#,
+                params![profile_id],
+            )
+            .expect("insert profile");
+
+        let config = DbConfig::SqlServer {
+            use_uri: false,
+            uri: None,
+            host: "sql01.corp.local".to_string(),
+            port: 1433,
+            user: String::new(),
+            auth_method: MssqlAuthMethod::WindowsIntegrated,
+            server_spn: Some("MSSQLSvc/sql01.corp.local:1433".to_string()),
+            database: Some("analytics".to_string()),
+            instance: Some("PROD".to_string()),
+            ssl_mode: Some("required".to_string()),
+            trust_server_certificate: false,
+            ssl_root_cert_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        };
+
+        let dto = ConnectionDriverConfigDto::from_db_config(profile_id.clone(), &config);
+        repo.upsert(&dto).expect("upsert sqlserver config");
+
+        let restored = repo
+            .get_for_profile(&profile_id)
+            .expect("load config")
+            .expect("stored config");
+        assert_eq!(
+            restored.mssql_auth_method.as_deref(),
+            Some("windows_integrated")
+        );
+        assert_eq!(
+            restored.mssql_server_spn.as_deref(),
+            Some("MSSQLSvc/sql01.corp.local:1433")
+        );
+
+        match restored.to_db_config().expect("db config") {
+            DbConfig::SqlServer {
+                auth_method,
+                server_spn,
+                instance,
+                database,
+                ..
+            } => {
+                assert_eq!(auth_method, MssqlAuthMethod::WindowsIntegrated);
+                assert_eq!(
+                    server_spn.as_deref(),
+                    Some("MSSQLSvc/sql01.corp.local:1433")
+                );
+                assert_eq!(instance.as_deref(), Some("PROD"));
+                assert_eq!(database.as_deref(), Some("analytics"));
+            }
+            other => panic!("unexpected config: {other:?}"),
+        }
     }
 }

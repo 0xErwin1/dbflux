@@ -105,6 +105,7 @@ impl ConnectionManagerWindow {
         show_focus: bool,
         show_save_checkbox: bool,
         save_password: bool,
+        enabled: bool,
         _ring_color: Hsla,
         help_text: Option<String>,
         label: &str,
@@ -122,7 +123,7 @@ impl ConnectionManagerWindow {
         let toggle_focused = show_focus && focus == FormFocus::PasswordToggle;
         let checkbox_focused = show_focus && focus == FormFocus::PasswordSave;
 
-        let toggle = password_source_is_literal.then(|| {
+        let toggle = (enabled && password_source_is_literal).then(|| {
             let (icon, toggle_label) = if self.form.show_password {
                 (
                     AppIcon::EyeOff,
@@ -148,6 +149,7 @@ impl ConnectionManagerWindow {
         let mut password_input = Input::new(&self.form.input_password)
             .id(cm_field_id("password"))
             .aria_label(label.to_string())
+            .disabled(!enabled)
             .secret(true);
 
         if let Some(toggle) = toggle {
@@ -164,21 +166,34 @@ impl ConnectionManagerWindow {
                     cx,
                 )
                 .flex_shrink_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.enter_edit_mode_for_field(FormFocus::PasswordValueSource, window, cx);
-                    }),
-                ),
-            )
-            .child(
-                layout::field_frame(password_focused, None, true, password_input, cx)
-                    .on_mouse_down(
+                .when(!enabled, |frame| {
+                    frame.opacity(dbflux_components::tokens::Fields::DISABLED_OPACITY)
+                })
+                .when(enabled, |frame| {
+                    frame.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            this.enter_edit_mode_for_field(FormFocus::Password, window, cx);
+                            this.enter_edit_mode_for_field(
+                                FormFocus::PasswordValueSource,
+                                window,
+                                cx,
+                            );
                         }),
-                    ),
+                    )
+                }),
+            )
+            .child(
+                layout::field_frame(password_focused, None, enabled, password_input, cx).when(
+                    enabled,
+                    |frame| {
+                        frame.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.enter_edit_mode_for_field(FormFocus::Password, window, cx);
+                            }),
+                        )
+                    },
+                ),
             )
             .when(show_save_checkbox && password_source_is_literal, |row| {
                 row.child(
@@ -186,8 +201,12 @@ impl ConnectionManagerWindow {
                         checkbox_focused,
                         Checkbox::new("save-password")
                             .checked(save_password)
+                            .disabled(!enabled)
                             .label(dbflux_i18n::t!("connection_manager.action.save"))
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                if !enabled {
+                                    return;
+                                }
                                 this.form.form_save_password = *checked;
                                 cx.notify();
                             })),

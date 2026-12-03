@@ -72,6 +72,7 @@ exclude = [
     "vendor/gpui-component",
     "vendor/gpui-pre",
     "vendor/gpui-pre-linux",
+    "vendor/tiberius",
 ]
 resolver = "2"
 
@@ -283,6 +284,7 @@ gpui-pre = { path = "vendor/gpui-pre" }
 gpui-base = { path = "vendor/gpui-base" }
 gpui-component = { path = "vendor/gpui-component" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+tiberius = { path = "vendor/tiberius" }
 
 # Development build profile tuned for memory and link speed.
 # Full debug info (debug = 2) is the main driver of peak RAM and disk usage

@@ -274,6 +274,8 @@ fn map_row(
                 host: host.ok_or_else(|| "missing required field 'host'".to_string())?,
                 port: port.unwrap_or(1433),
                 user: username.unwrap_or_default(),
+                auth_method: dbflux_core::MssqlAuthMethod::SqlServer,
+                server_spn: None,
                 database,
                 instance: None,
                 ssl_mode: None,

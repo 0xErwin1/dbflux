@@ -2255,26 +2255,31 @@ impl ConnectionManagerWindow {
             }
 
             FormFocus::PasswordValueSource => {
-                self.form
-                    .password_value_source_selector
-                    .update(cx, |selector, cx| {
-                        selector.open_source_dropdown(cx);
-                    });
+                if self.is_named_field_enabled("password") {
+                    self.form
+                        .password_value_source_selector
+                        .update(cx, |selector, cx| {
+                            selector.open_source_dropdown(cx);
+                        });
+                }
             }
 
             FormFocus::Password => {
-                self.edit_state = EditState::Editing;
-                self.form.input_password.update(cx, |state, cx| {
-                    state.focus(window, cx);
-                });
+                if self.is_named_field_enabled("password") {
+                    self.edit_state = EditState::Editing;
+                    self.form.input_password.update(cx, |state, cx| {
+                        state.focus(window, cx);
+                    });
+                }
             }
 
             FormFocus::PasswordToggle => {
-                if self
-                    .form
-                    .password_value_source_selector
-                    .read(cx)
-                    .is_literal(cx)
+                if self.is_named_field_enabled("password")
+                    && self
+                        .form
+                        .password_value_source_selector
+                        .read(cx)
+                        .is_literal(cx)
                 {
                     self.form.show_password = !self.form.show_password;
                 }
@@ -2434,11 +2439,12 @@ impl ConnectionManagerWindow {
                 }
             }
             FormFocus::PasswordSave => {
-                if self
-                    .form
-                    .password_value_source_selector
-                    .read(cx)
-                    .is_literal(cx)
+                if self.is_named_field_enabled("password")
+                    && self
+                        .form
+                        .password_value_source_selector
+                        .read(cx)
+                        .is_literal(cx)
                     && self.app_state.read(cx).secret_store_available()
                 {
                     self.form.form_save_password = !self.form.form_save_password;
