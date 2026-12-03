@@ -120,6 +120,8 @@ JSON、XML 或纯文本显示值（根据内容检测，且仅在确实能解析
 - `y` — 复制选中的行。
 - `Ctrl+c`（`Cmd+c`）— 把选中的单元格复制到剪贴板。
 
+超过 100 个字符或包含换行的值在单元格编辑器对话框中编辑。对话框会高亮 JSON 与 XML 值；含有超过 4096 字节的行的值（例如内嵌 base64 图片的 HTML）以纯文本打开且不自动换行，因此能快速打开并可横向滚动。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/results/editing-dark.webp">
   <img src="../images/results/editing-light.webp" alt="customers 表中有一个已编辑但尚未保存的单元格，Save 与 Revert 按钮处于可用状态">

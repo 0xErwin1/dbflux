@@ -106,6 +106,8 @@
 - `y` — 선택한 행을 복사합니다.
 - `Ctrl+c` (`Cmd+c`) — 선택한 셀을 클립보드로 복사합니다.
 
+100자보다 길거나 줄바꿈이 있는 값은 셀 편집기 대화 상자에서 편집합니다. 대화 상자는 JSON과 XML 값을 강조 표시합니다. base64 이미지가 포함된 HTML처럼 4096바이트보다 긴 줄이 있는 값은 줄 바꿈 없이 일반 텍스트로 열리므로 빠르게 열리고 가로로 스크롤됩니다.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/results/editing-dark.webp">
   <img src="../images/results/editing-light.webp" alt="저장하지 않은 편집 셀 하나와 활성화된 Save, Revert 버튼이 있는 customers 테이블">
