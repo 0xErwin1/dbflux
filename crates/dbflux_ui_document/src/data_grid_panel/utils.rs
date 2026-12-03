@@ -74,18 +74,25 @@ pub(super) fn single_line(query: &str) -> String {
 }
 
 /// JSON for a cell of a new or duplicated document. The grid shows an
-/// ObjectId as text, so text in a column of ObjectIds (typed by the
-/// collection Table view's own type label) is sent back as `{"$oid": ...}`
-/// when it still reads as one; the driver no longer guesses ObjectIds from
-/// bare strings outside `_id`.
-pub(super) fn inserted_value_json(value: &Value, column: &ColumnMeta) -> serde_json::Value {
+/// ObjectId as text, and the driver no longer guesses ObjectIds from bare
+/// strings outside `_id`, so hex text is sent back as `{"$oid": ...}` when
+/// the column holds ObjectIds (the collection Table view's own type label) or
+/// when `anchor`, the value of the row the insert was placed after, is that
+/// same ObjectId: a duplicate keeps it even in a column of mixed types.
+pub(super) fn inserted_value_json(
+    value: &Value,
+    column: &ColumnMeta,
+    anchor: Option<&Value>,
+) -> serde_json::Value {
     let object_id_label = super::documents::columns::type_label(&Value::ObjectId(String::new()));
     if let Value::Text(text) = value
-        && column.type_name == object_id_label
         && text.len() == 24
         && text.chars().all(|character| character.is_ascii_hexdigit())
     {
-        return serde_json::json!({ "$oid": text });
+        let copies_anchor = matches!(anchor, Some(Value::ObjectId(id)) if id == text);
+        if column.type_name == object_id_label || copies_anchor {
+            return serde_json::json!({ "$oid": text });
+        }
     }
     value_to_json(value)
 }
@@ -279,9 +286,64 @@ mod tests {
 
     /// A duplicated row shows an ObjectId as text; inserting it must send an
     /// ObjectId again, not a string.
+    /// A column where strings dominate is labelled `str`; a duplicated row
+    /// whose own value was an ObjectId keeps it, read from the row it copies.
+    #[test]
+    fn duplicated_object_id_in_a_mostly_string_column_is_inserted_as_an_object_id() {
+        use crate::data_grid_panel::documents::columns::flatten;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let document = |owner: Value| {
+            Value::Document(BTreeMap::from([
+                ("_id".to_string(), Value::ObjectId("a".repeat(24))),
+                ("owner".to_string(), owner),
+            ]))
+        };
+        let documents = [
+            document(Value::ObjectId(HEX_ID.to_string())),
+            document(Value::Text("alice".into())),
+            document(Value::Text("bob".into())),
+        ];
+        let view = flatten(
+            &documents,
+            &["_id".to_string(), "owner".to_string()],
+            &BTreeSet::new(),
+            None,
+        );
+        let source =
+            dbflux_core::QueryResult::json(Vec::new(), Vec::new(), std::time::Duration::ZERO);
+        let result = view.to_query_result(&source, &["_id".to_string()]);
+        let owner_index = result
+            .columns
+            .iter()
+            .position(|column| column.name == "owner")
+            .unwrap();
+        assert_eq!(result.columns[owner_index].type_name, "str");
+
+        let anchor = result.rows[0].get(owner_index);
+        let json = inserted_value_json(
+            &Value::Text(HEX_ID.into()),
+            &result.columns[owner_index],
+            anchor,
+        );
+        assert_eq!(json, serde_json::json!({ "$oid": HEX_ID }));
+
+        let typed = inserted_value_json(
+            &Value::Text("0123456789abcdef0123ffff".into()),
+            &result.columns[owner_index],
+            anchor,
+        );
+        assert_eq!(
+            typed,
+            serde_json::json!("0123456789abcdef0123ffff"),
+            "only the copied ObjectId is restored, not any hex text"
+        );
+    }
+
     #[test]
     fn duplicated_object_id_field_in_a_collection_table_view_is_inserted_as_an_object_id() {
-        let json = inserted_value_json(&Value::Text(HEX_ID.into()), &owner_object_id_column());
+        let json =
+            inserted_value_json(&Value::Text(HEX_ID.into()), &owner_object_id_column(), None);
 
         assert_eq!(json, serde_json::json!({ "$oid": HEX_ID }));
     }
@@ -296,14 +358,18 @@ mod tests {
             "ref",
         );
 
-        let json = inserted_value_json(&Value::Text(HEX_ID.into()), &reference);
+        let json = inserted_value_json(&Value::Text(HEX_ID.into()), &reference, None);
 
         assert_eq!(json, serde_json::json!(HEX_ID));
     }
 
     #[test]
     fn inserted_non_hex_text_in_an_object_id_column_stays_a_string() {
-        let json = inserted_value_json(&Value::Text("not an id".into()), &owner_object_id_column());
+        let json = inserted_value_json(
+            &Value::Text("not an id".into()),
+            &owner_object_id_column(),
+            None,
+        );
 
         assert_eq!(json, serde_json::json!("not an id"));
     }

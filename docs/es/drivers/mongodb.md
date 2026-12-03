@@ -164,6 +164,6 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 - Los enteros escritos desde el grid se guardan como `Int32` si caben y como `Int64` si no, sin importar el ancho que tenía el campo.
 - El parser de shell del editor no lee constructores como `NumberDecimal(...)` o `ISODate(...)` dentro de argumentos JSON; las escrituras con tipo pasan por la edición de campos del grid.
 - La comprobación de cambios en el servidor compara una lectura nueva del documento con la copia de la página justo antes de escribir; un cambio que llegue entre esa lectura y la escritura no se detecta.
-- El constructor visual lee un valor de texto de 24 dígitos hexadecimales como `ObjectId`, así que una cadena así no se puede buscar como texto desde el constructor. En los campos de consulta es un `ObjectId` solo como valor de `_id`; en otro lugar escribe `{"$oid": "…"}`.
+- En el constructor visual, una condición de texto rechaza un valor de 24 dígitos hexadecimales y una condición ObjectId lo envía como `ObjectId`. Una cadena así no se puede buscar como texto desde el constructor. En los campos de consulta es un `ObjectId` solo como valor de `_id`; en otro lugar escribe `{"$oid": "…"}`.
 - Los valores decimales en las condiciones del constructor se comparan como double, así que no coinciden con campos `Decimal128`.
 - `{"$date": ...}` solo acepta una cadena RFC 3339; las formas numérica y `{"$numberLong": ...}` del JSON extendido no se decodifican.

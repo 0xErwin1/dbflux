@@ -86,6 +86,6 @@ Exposes tabular snapshots of running server state:
 - Integers written from the grid are stored as `Int32` when they fit and as `Int64` otherwise, whatever width the field had before.
 - The editor's shell parser does not read shell constructors such as `NumberDecimal(...)` or `ISODate(...)` inside JSON arguments; typed writes go through the grid's field edits.
 - The server-change check compares a fresh read of the document with the page's copy just before writing; a change that lands between that read and the write is not detected.
-- The visual builder reads a text value of 24 hexadecimal digits as an `ObjectId`, so such a string cannot be searched as text from the builder. In the query slots it is an `ObjectId` only as an `_id` value; elsewhere write `{"$oid": "…"}`.
+- In the visual builder a text condition rejects a value of 24 hexadecimal digits; an ObjectId condition sends it as an `ObjectId`. Such a string cannot be searched as text from the builder. In the query slots it is an `ObjectId` only as an `_id` value; elsewhere write `{"$oid": "…"}`.
 - Decimal values in builder conditions compare as doubles, so they do not match `Decimal128` fields.
 - `{"$date": ...}` accepts only an RFC 3339 string; the numeric and `{"$numberLong": ...}` forms of extended JSON are not decoded.

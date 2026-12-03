@@ -884,7 +884,9 @@ fn object_id_call_argument(rest: &str) -> Option<(&str, usize)> {
     let body = &argument[1..];
     let end = body.find(quote)?;
     let hex = &body[..end];
-    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    // Anything but a well-formed ObjectId is left as written, so it fails as
+    // invalid JSON instead of reaching a conversion error a caller may drop.
+    if hex.len() != 24 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let after_quote = body[end + 1..].trim_start();
@@ -1309,6 +1311,21 @@ mod tests {
             r#"{{"collection": "c", "filter": {{"owner": ObjectId("{HEX_ID}")}}}}"#
         ));
         assert_eq!(filter.get("owner"), Some(&hex_object_id()));
+    }
+
+    /// The JSON-format fallback drops a filter it cannot convert, so a
+    /// malformed ObjectId must fail as invalid JSON, never as an empty filter.
+    #[test]
+    fn test_object_id_call_with_a_wrong_length_fails_in_json_format() {
+        let Err(error) = parse_query(r#"{"collection": "c", "filter": {"owner": ObjectId("aa")}}"#)
+        else {
+            panic!("a malformed ObjectId must not run as an empty filter");
+        };
+
+        assert!(
+            error.to_string().contains("Invalid JSON"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

@@ -255,9 +255,10 @@ in editor, Save, las consultas guardadas y los modos. La lista completa está en
 
 ### Limitaciones
 
-- El constructor lee un valor de texto de 24 dígitos hexadecimales como
-  ObjectId y lo envía como tal, así que un campo de texto que contenga una
-  cadena así no se puede buscar como texto desde el constructor. En los campos
+- Una condición de texto rechaza con un error un valor de 24 dígitos
+  hexadecimales; cambia el tipo de la condición a ObjectId para enviarlo como
+  tal. Un campo de texto que contenga una cadena así no se puede buscar como
+  texto desde el constructor. En los campos
   de consulta, ese texto es un ObjectId solo como valor de `_id`; escribe
   `{"$oid": "..."}` para buscar un ObjectId en otro campo.
 - Los valores decimales se comparan como double, así que no coinciden con
