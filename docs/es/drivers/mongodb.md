@@ -33,7 +33,7 @@ Driver de documentos MongoDB para DBFlux.
   un documento de actualización o un pipeline de agregación con etapas de
   actualización (MongoDB 4.2+), tanto en una sentencia suelta como en scripts,
   así que un campo se puede actualizar a partir de su propio valor
-  (`[{ $set: { fullName: { $concat: ["$first", " ", "$last"] } } }]`);
+  (`[{ $set: { name: { $trim: { input: "$name" } } } }]`);
   un pipeline vacío se rechaza antes de llegar al servidor. Los errores de parseo llevan
   posiciones de byte-offset para los diagnósticos del editor.
 - Pipelines de agregación (`AGGREGATION`); las capacidades de query anuncian
