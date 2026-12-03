@@ -217,7 +217,10 @@ where
                     routing = Some(Error::Routing { host, port });
                 }
                 Some(_) => (),
-                None => return Err(crate::Error::Protocol("Never got DONE token.".into())),
+                None => match last_error {
+                    Some(error) => return Err(Error::Server(error)),
+                    None => return Err(crate::Error::Protocol("Never got DONE token.".into())),
+                },
             }
         }
     }

@@ -666,35 +666,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                         }
                         SspiOrDone::Sspi { token, routing } => {
                             pending_routing = routing;
-                            if client_done {
-                                break;
-                            }
-
-                            match client.step(Some(token.as_ref()))? {
-                                SspiStep::Continue(response) => {
-                                    if response.is_empty() {
-                                        return Err(crate::Error::Protocol(
-                                            "Windows SSPI requested continuation with an empty token".into(),
-                                        ));
+                            if !client_done {
+                                match client.step(Some(token.as_ref()))? {
+                                    SspiStep::Continue(response) => {
+                                        if response.is_empty() {
+                                            return Err(crate::Error::Protocol(
+                                                "Windows SSPI requested continuation with an empty token".into(),
+                                            ));
+                                        }
+                                        event!(Level::TRACE, sspi_response_len = response.len());
+                                        let id = self.context.next_packet_id();
+                                        self.send(PacketHeader::sspi(id), TokenSspi::new(response))
+                                            .await?;
                                     }
-                                    event!(Level::TRACE, sspi_response_len = response.len());
-                                    let id = self.context.next_packet_id();
-                                    self.send(PacketHeader::sspi(id), TokenSspi::new(response))
-                                        .await?;
+                                    SspiStep::Complete(Some(response)) => {
+                                        client_done = true;
+                                        event!(Level::TRACE, sspi_response_len = response.len());
+                                        let id = self.context.next_packet_id();
+                                        self.send(PacketHeader::sspi(id), TokenSspi::new(response))
+                                            .await?;
+                                    }
+                                    SspiStep::Complete(None) => {
+                                        // Mutual auth (Kerberos AP-REP) verified with no
+                                        // outgoing token. When the SSPI token ended a TDS
+                                        // message (EOM), clear `flushed` so the next round
+                                        // reads SQL Server's following LOGINACK + DONE
+                                        // message instead of seeing EOF immediately.
+                                        client_done = true;
+                                        if self.is_eof() {
+                                            self.flushed = false;
+                                        }
+                                    }
                                 }
-                                SspiStep::Complete(Some(response)) => {
-                                    client_done = true;
-                                    event!(Level::TRACE, sspi_response_len = response.len());
-                                    let id = self.context.next_packet_id();
-                                    self.send(PacketHeader::sspi(id), TokenSspi::new(response))
-                                        .await?;
-                                }
-                                SspiStep::Complete(None) => {
-                                    // Mutual auth (Kerberos AP-REP) verified with no
-                                    // outgoing token; LOGINACK + DONE follow in the
-                                    // current response stream.
-                                    break;
-                                }
+                            } else if self.is_eof() {
+                                self.flushed = false;
                             }
                         }
                     }
