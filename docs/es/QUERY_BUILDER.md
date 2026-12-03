@@ -255,10 +255,16 @@ in editor, Save, las consultas guardadas y los modos. La lista completa está en
 
 ### Limitaciones
 
-- Un valor de texto de 24 dígitos hexadecimales se ejecuta como ObjectId,
-  porque el driver convierte esas cadenas. El constructor pide introducirlo
-  como ObjectId, así que un campo de texto que contenga una cadena así no se
-  puede buscar como texto.
+- Una condición de texto rechaza con un error un valor de 24 dígitos
+  hexadecimales; cambia el tipo de la condición a ObjectId para enviarlo como
+  tal. Un campo de texto que contenga una cadena así no se puede buscar como
+  texto desde el constructor.
+- En los campos de consulta, ese texto es un ObjectId solo como valor de
+  `_id`; escribe `{"$oid": "..."}` para buscar un ObjectId en otro campo. Un
+  filtro de los campos como `{ "ref": "<24 dígitos hex>" }` busca una cadena,
+  pero el constructor lee ese valor como ObjectId: abrir el filtro en el
+  constructor y volver a aplicarlo lo convierte en
+  `{ "ref": {"$oid": "..."} }`, que encuentra otros documentos.
 - Los valores decimales se comparan como double, así que no coinciden con
   campos `Decimal128`.
 - En los campos de consulta, `{"$date": "..."}` solo acepta una marca de tiempo

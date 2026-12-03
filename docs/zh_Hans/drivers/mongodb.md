@@ -18,7 +18,7 @@
 - 支持多个逻辑数据库（`MULTIPLE_DATABASES`），带集合浏览与文档计数。
 - 支持身份认证（`AUTHENTICATION`）与 TLS/SSL（三种模式：`off`、`on`、`verify`），支持根证书与可选的客户端证书。
 - 支持 SSH 隧道，以便通过堡垒机访问 MongoDB。
-- 支持 `db.collection.method(...)` 与 `db.method(...)` 形式的 shell 风格查询解析，并保留 JSON 文档回退路径以向后兼容。支持的方法：`find`、`findOne`、`aggregate`、`count`/`countDocuments`、`insertOne`、`insertMany`、`updateOne`、`updateMany`、`deleteOne`、`deleteMany`。`updateOne` 与 `updateMany` 在单条语句和脚本中都接受更新文档或由更新阶段组成的聚合管道（MongoDB 4.2+），因此可以基于字段自身的值更新该字段（`[{ $set: { name: { $trim: { input: "$name" } } } }]`）；空管道会在到达服务器之前被拒绝。解析错误会携带字节偏移位置，供编辑器诊断使用。
+- 支持 `db.collection.method(...)` 与 `db.method(...)` 形式的 shell 风格查询解析，并保留 JSON 文档回退路径以向后兼容。支持的方法：`find`、`findOne`、`aggregate`、`count`/`countDocuments`、`insertOne`、`insertMany`、`updateOne`、`updateMany`、`deleteOne`、`deleteMany`。`updateOne` 与 `updateMany` 在单条语句和脚本中都接受更新文档或由更新阶段组成的聚合管道（MongoDB 4.2+），因此可以基于字段自身的值更新该字段（`[{ $set: { name: { $trim: { input: "$name" } } } }]`）；空管道会在到达服务器之前被拒绝。凡是过滤条件或文档以 JSON 形式到达驱动的地方（shell 语句、脚本、查询栏位、MCP 文档工具），由 24 位十六进制数字组成的字符串只有作为 `_id` 的值（包括 `author._id` 这类路径及其下的 `$in` 等运算符）时才会读作 `ObjectId`；在其他位置它仍是字符串。`{ "$oid": "…" }` 在任何位置都能显式写出 `ObjectId`，shell 语句与脚本中也可以用 `ObjectId("…")`。解析错误会携带字节偏移位置，供编辑器诊断使用。
 - 聚合管道（`AGGREGATION`）；查询能力声明了 order-by、group-by、having、limit 与 offset。
 - WHERE 运算符：`Eq`、`Ne`、`Gt`、`Gte`、`Lt`、`Lte`、`In`、`NotIn`，以及逻辑 `And`/`Or`/`Not`。
 - 通过游标与分页令牌两种方式分页（`PaginationStyle::Cursor`、`PaginationStyle::PageToken`）。
@@ -81,6 +81,6 @@
 - 从网格写入的整数在能容纳时存为 `Int32`，否则存为 `Int64`，与字段原先的宽度无关。
 - 编辑器的 Shell 解析器不识别 JSON 参数中的 `NumberDecimal(...)`、`ISODate(...)` 等构造函数；带类型的写入请通过网格的字段编辑完成。
 - 服务器更改检查在写入前重新读取文档并与页面中的副本比较；在这次读取与写入之间发生的更改无法被检测到。
-- 查询栏位中由 24 位十六进制数字组成的文本值会作为 `ObjectId` 运行，因此无法通过栏位或可视化构建器将此类字符串作为文本搜索。
+- 在可视化构建器中，文本条件会拒绝由 24 位十六进制数字组成的值，ObjectId 条件则把它作为 `ObjectId` 发送。无法在构建器中将此类字符串作为文本搜索。在查询栏位中，它只有作为 `_id` 的值时才是 `ObjectId`；在其他位置请写成 `{"$oid": "…"}`。
 - 构建器条件中的小数值按 double 比较，因此不会匹配 `Decimal128` 字段。
 - `{"$date": ...}` 只接受 RFC 3339 字符串；扩展 JSON 的数值形式和 `{"$numberLong": ...}` 形式不会被解码。
