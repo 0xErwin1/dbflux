@@ -34,7 +34,7 @@ Driver de documentos MongoDB para DBFlux.
   actualización (MongoDB 4.2+), tanto en una sentencia suelta como en scripts,
   así que un campo se puede actualizar a partir de su propio valor
   (`[{ $set: { name: { $trim: { input: "$name" } } } }]`);
-  un pipeline vacío se rechaza antes de llegar al servidor. Los errores de parseo llevan
+  un pipeline vacío se rechaza antes de llegar al servidor. En sentencias de shell y scripts, una cadena de 24 dígitos hexadecimales se lee como `ObjectId` solo como valor de `_id` (incluidas rutas como `author._id` y operadores como `$in` dentro de ellas); en cualquier otro lugar sigue siendo una cadena, y `ObjectId("…")` o `{ "$oid": "…" }` escriben un `ObjectId` de forma explícita. Los errores de parseo llevan
   posiciones de byte-offset para los diagnósticos del editor.
 - Pipelines de agregación (`AGGREGATION`); las capacidades de query anuncian
   order-by, group-by, having, limit y offset.

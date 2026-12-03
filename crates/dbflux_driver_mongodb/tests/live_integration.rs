@@ -144,6 +144,54 @@ fn mongodb_row_limit_accepts_writes_and_bounds_reads() -> Result<(), DbError> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn mongodb_hex_strings_are_object_ids_only_under_id() -> Result<(), DbError> {
+    const HEX: &str = "0123456789abcdef01234567";
+
+    containers::with_mongodb_url(|uri| {
+        let connection = connect_mongodb(uri)?;
+        let count = |filter: String| -> Result<Value, DbError> {
+            let result = connection.execute(&QueryRequest::new(format!(
+                "db.refs.countDocuments({filter})"
+            )))?;
+            Ok(result.rows[0][0].clone())
+        };
+
+        connection.execute(&QueryRequest::new(format!(
+            r#"db.refs.insertOne({{"_id": "{HEX}", "ref": "{HEX}", "owner": ObjectId("{HEX}"), "{HEX}": 1}})"#
+        )))?;
+
+        assert_eq!(count(format!(r#"{{"_id": "{HEX}"}}"#))?, Value::Int(1));
+        assert_eq!(
+            count(format!(r#"{{"_id": {{"$type": "objectId"}}}}"#))?,
+            Value::Int(1),
+            "_id is stored as an ObjectId"
+        );
+        assert_eq!(
+            count(format!(r#"{{"ref": {{"$type": "string"}}}}"#))?,
+            Value::Int(1),
+            "ref is stored as a string"
+        );
+        assert_eq!(count(format!(r#"{{"ref": "{HEX}"}}"#))?, Value::Int(1));
+        assert_eq!(
+            count(format!(r#"{{"owner": ObjectId("{HEX}")}}"#))?,
+            Value::Int(1)
+        );
+
+        connection.execute(&QueryRequest::new(format!(
+            r#"db.refs.updateOne({{"_id": "{HEX}"}}, [{{"$unset": "{HEX}"}}])"#
+        )))?;
+        assert_eq!(
+            count(format!(r#"{{"{HEX}": {{"$exists": true}}}}"#))?,
+            Value::Int(0),
+            "$unset removed the field named by the hex string"
+        );
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn mongodb_update_with_pipeline_rewrites_fields_from_their_own_value() -> Result<(), DbError> {
     containers::with_mongodb_url(|uri| {
         let connection = connect_mongodb(uri)?;
