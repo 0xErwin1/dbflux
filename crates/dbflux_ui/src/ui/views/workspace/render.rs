@@ -351,7 +351,7 @@ impl Render for Workspace {
         let inspector_entity = self.workspace_inspector.clone();
 
         let desk = ChromeColors::desk(cx.theme());
-        let sidebar_collapsed = self.is_sidebar_collapsed(cx);
+        let sidebar_open_fraction = self.sidebar_dock.read(cx).open_fraction(cx);
         let sidebar_context_menu = self.sidebar.read(cx).context_menu_state().cloned();
         let tab_context_menu = self.tab_bar.read(cx).context_menu_state().cloned();
         let child_picker_open = self.sidebar.read(cx).has_child_picker_open();
@@ -710,7 +710,7 @@ impl Render for Workspace {
                                 div()
                                     .id("sidebar-panel")
                                     .h_full()
-                                    .when(!sidebar_collapsed, |panel| panel.ml(IslandMetrics::GAP))
+                                    .ml(IslandMetrics::GAP * sidebar_open_fraction)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
