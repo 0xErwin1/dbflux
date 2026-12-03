@@ -13229,6 +13229,11 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
         self
     }
 
+    /// Whether long lines wrap to the editor width.
+    pub fn is_soft_wrap(&self) -> bool {
+        self.soft_wrap
+    }
+
     /// Update the soft wrap mode, default is true.
     pub fn set_soft_wrap(&mut self, wrap: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.soft_wrap = wrap;

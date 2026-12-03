@@ -176,6 +176,8 @@ In the data grid:
 - `y` — copy the selected row.
 - `Ctrl+c` (`Cmd+c`) — copy the selected cell(s) to the clipboard.
 
+A value longer than 100 characters, or one with a line break, is edited in the cell editor dialog. The dialog highlights JSON and XML values; a value with a line longer than 4096 bytes, such as HTML with an embedded base64 image, opens as plain text without wrapping, so it opens quickly and scrolls sideways.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/results/editing-dark.webp">
   <img src="images/results/editing-light.webp" alt="The customers table with one edited cell not yet saved, and the Save and Revert buttons enabled">
