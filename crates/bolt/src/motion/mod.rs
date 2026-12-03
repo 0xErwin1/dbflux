@@ -21,4 +21,6 @@ pub use first_seen::FirstSeen;
 pub use slide::Slide;
 
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
