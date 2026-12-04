@@ -509,14 +509,17 @@ impl McpRuntime {
             .to_string(),
         );
 
-        let recorded = self.record_audit_event(event)?;
-
+        // The rejection is written first, as in the approve path: a rejection
+        // that loses to another decision must not leave an audit row for a
+        // change that never happened.
         approval_handler::reject_execution(
             &mut self.approval_service,
             pending_id,
             given_reason.as_deref(),
         )
         .map_err(|error| GovernanceError::Operation(error.to_string()))?;
+
+        let recorded = self.record_audit_event(event)?;
 
         self.push_event(McpRuntimeEvent::PendingExecutionsUpdated);
 

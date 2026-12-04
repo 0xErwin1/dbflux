@@ -126,6 +126,28 @@ fn row_to_execution(raw: RawRow) -> Result<PendingExecution, PendingStoreError> 
     })
 }
 
+/// Reads the entry with `id` in any status, through a connection the caller
+/// already holds.
+fn read_execution(
+    conn: &Connection,
+    id: Uuid,
+) -> Result<Option<PendingExecution>, PendingStoreError> {
+    let result = conn.query_row(
+        "SELECT id, tool_id, connection_id, actor_id, classification, payload_json,
+                status, created_at, expires_at, rejection_reason
+         FROM app_pending_executions
+         WHERE id = ?1",
+        rusqlite::params![id.to_string()],
+        read_raw_row,
+    );
+
+    match result {
+        Ok(row) => Ok(Some(row_to_execution(row)?)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(PendingStoreError::Backend(e.to_string())),
+    }
+}
+
 impl PendingExecutionStore for SqlitePendingExecutionStore {
     fn create_pending(
         &self,
@@ -239,20 +261,7 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
 
-        let result = conn.query_row(
-            "SELECT id, tool_id, connection_id, actor_id, classification, payload_json,
-                    status, created_at, expires_at, rejection_reason
-             FROM app_pending_executions
-             WHERE id = ?1",
-            rusqlite::params![id.to_string()],
-            read_raw_row,
-        );
-
-        match result {
-            Ok(row) => Ok(Some(row_to_execution(row)?)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(PendingStoreError::Backend(e.to_string())),
-        }
+        read_execution(&conn, id)
     }
 
     fn record_rejection(
@@ -311,12 +320,14 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
                 rusqlite::params![status_to_str(status), reason, id.to_string(), now],
             )
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
-        drop(conn);
 
         if rows_changed == 0 {
             return Ok(None);
         }
-        self.get_execution(id)
+
+        // Read back under the same lock, so another owner of this connection
+        // cannot change or purge the row between the write and the read.
+        read_execution(&conn, id)
     }
 
     fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
