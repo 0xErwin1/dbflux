@@ -363,6 +363,15 @@ changed like any other binding. Recording keys that start with the leader key
 stores the leader itself, shown as `Leader`, so the binding moves with the
 leader.
 
+**Key hints.** A moment after you press the leader (200 ms by default), a hint
+lists the keys that can follow and the command each one runs, read from the
+keymap in force, so changed bindings show as you set them. While the hint is
+open, the one-second wait is paused, so it stays until you press the next key;
+any key that does not continue the sequence closes it. Turn it off, choose its
+style (Island, Bar or Corner), its delay and its order, or show it for every
+pending sequence (such as `d d` in the results grid) in **Settings →
+Keybindings → Key hints**. See [Settings](SETTINGS.md#keybindings).
+
 **Read-only editors** (routine definitions) accept motions, `yy`, and
 motion-based `y`; `x`, `r`, `R`, `o`, `O`, `p`, `P`, `Ctrl+Shift+V`, `dd`, `cc`, motion-based `c` / `d`, Visual `c`, and `u` do nothing there.
 A read-only delete does not change the clipboard.
