@@ -198,6 +198,14 @@ pub trait SqlDialect: Send + Sync {
     /// Escape a string for use inside a single-quoted literal.
     fn escape_string(&self, s: &str) -> String;
 
+    /// Whether `\` escapes the next character inside `'...'` and `"..."`
+    /// string literals (MySQL, ClickHouse). Scanners that skip quoted spans
+    /// rely on this to find where a literal really ends; it cannot be probed
+    /// through `escape_string` because a dialect may render literals as hex.
+    fn string_backslash_escapes(&self) -> bool {
+        false
+    }
+
     /// Returns the placeholder style for this dialect.
     fn placeholder_style(&self) -> PlaceholderStyle;
 
