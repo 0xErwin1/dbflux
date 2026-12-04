@@ -448,21 +448,6 @@ mod mod_053_snp_snippets;
 // Database verification utilities
 // ---------------------------------------------------------------------------
 
-/// Verifies database integrity using `PRAGMA integrity_check`.
-#[expect(
-    dead_code,
-    reason = "sealed with the connection surface; no in-crate caller remains"
-)]
-pub(crate) fn verify_integrity(conn: &Connection) -> Result<bool, StorageError> {
-    let result: String = conn
-        .pragma_query_value(None, "integrity_check", |row| row.get(0))
-        .map_err(|source| StorageError::Sqlite {
-            path: conn_path(conn),
-            source,
-        })?;
-    Ok(result == "ok")
-}
-
 /// Records, for the migrations of the current run, whether the database
 /// already held applied migrations when the run started, that is, whether this
 /// is an existing install rather than a fresh one. Kept in a connection-local

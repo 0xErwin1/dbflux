@@ -1066,7 +1066,7 @@ mod tests {
         let rt = StorageRuntime::in_memory().unwrap();
         let repositories = rt
             .shared_repositories()
-            .expect("viz connection should open in test");
+            .expect("shared repositories should open in test");
         let dashboards_repo = Arc::new(repositories.dashboards);
         let panels_repo = Arc::new(repositories.dashboard_panels);
         let mgr = DashboardManager::new(dashboards_repo, panels_repo);
@@ -1085,7 +1085,7 @@ mod tests {
         let rt = StorageRuntime::in_memory().unwrap();
         let repositories = rt
             .shared_repositories()
-            .expect("viz connection should open in test");
+            .expect("shared repositories should open in test");
         let dashboards_repo = Arc::new(repositories.dashboards);
         let panels_repo = Arc::new(repositories.dashboard_panels);
 
@@ -1663,7 +1663,7 @@ mod tests {
         let rt = StorageRuntime::in_memory().unwrap();
         let repositories = rt
             .shared_repositories()
-            .expect("viz connection should open in test");
+            .expect("shared repositories should open in test");
         let dashboards_repo = Arc::new(repositories.dashboards);
         let panels_repo = Arc::new(repositories.dashboard_panels);
         let mut manager =

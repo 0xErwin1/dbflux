@@ -298,7 +298,7 @@ mod tests {
 
     fn saved_query_repo(rt: &StorageRuntime) -> SavedQueryRepo {
         rt.shared_repositories()
-            .expect("viz connection should open in test")
+            .expect("shared repositories should open in test")
             .saved_queries
     }
 

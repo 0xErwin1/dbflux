@@ -24,14 +24,6 @@ impl QueryHistoryRepository {
         }
     }
 
-    #[expect(
-        dead_code,
-        reason = "sealed with the connection surface; no in-crate caller remains"
-    )]
-    pub(crate) fn with_max_entries(conn: OwnedConnection, max_entries: usize) -> Self {
-        Self { conn, max_entries }
-    }
-
     fn conn(&self) -> &Connection {
         &self.conn
     }

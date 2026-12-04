@@ -822,7 +822,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
 
@@ -856,7 +856,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
         let manager = SavedChartManager::new(repo);
@@ -916,7 +916,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
         let profile_id = Uuid::new_v4();
@@ -941,7 +941,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
         let mut mgr = SavedChartManager::new(repo);
@@ -956,7 +956,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
         let profile_id = Uuid::new_v4();
@@ -985,7 +985,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
         let profile_id = Uuid::new_v4();
@@ -1013,7 +1013,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
         let mut mgr = SavedChartManager::new(repo);
@@ -1028,7 +1028,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
 
@@ -1077,7 +1077,7 @@ mod tests {
         let rt = temp_storage();
         let repo = Arc::new(
             rt.shared_repositories()
-                .expect("viz connection should open in test")
+                .expect("shared repositories should open in test")
                 .saved_charts,
         );
 

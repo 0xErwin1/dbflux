@@ -364,7 +364,7 @@ mod tests {
         let rt = StorageRuntime::in_memory().unwrap();
         let repo = rt
             .shared_repositories()
-            .expect("viz connection should open in test")
+            .expect("shared repositories should open in test")
             .schema_snapshots;
 
         let profile_id = Uuid::now_v7();
