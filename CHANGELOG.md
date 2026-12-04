@@ -91,6 +91,11 @@ All notable changes to DBFlux will be documented in this file.
 * **A failed configuration read no longer deletes saved connection data** — When reading a connection's hooks, value references, settings or governance from `dbflux.db` failed at startup, the connection loaded without them and the next edit to any connection deleted them from storage; a failed read of the auth profiles let the next auth profile edit delete every stored auth profile. A connection or SSH tunnel whose stored rows cannot be read is now left out and logged, with its rows untouched. A failed read of the connection, auth profile, proxy, SSH tunnel or RPC service list, of an auth profile's fields, of a proxy's credentials or of a service's arguments or environment, stops startup instead of continuing with an empty list: the error names the list and is printed on stderr, shown in an error dialog and written to the audit log when the audit store can still be opened. A failed reload of the RPC services in Settings is reported as an error and blocks adding, editing and deleting services until DBFlux is restarted, so the stored services are not overwritten.
 * **A deleted proxy or SSH tunnel stays deleted** — Deleting a proxy or an SSH tunnel in Settings removed it only from memory, so it came back the next time DBFlux started. The row is now deleted from `dbflux.db`, and every connection that used it is switched to a direct connection at once, so it no longer fails with a "was not found" error and its next save is not rejected.
 
+### Security
+
+* **Grid edits no longer place values inside quoted names** — Saving a change from the data grid or the query builder put a cell value wherever a `?`, `$1` or `@p1` appeared, including inside a quoted table or column name such as `"id?"`. A value written into a name could change which rows an `UPDATE` or `DELETE` touched. Placeholders inside quoted names and string literals are now left as they are.
+* **MySQL database and table names with a backtick are escaped** — Switching database and reading a table's indexes put the name between backticks without escaping a backtick inside it, so a database or table whose name contains one could run extra SQL when its schema was expanded. The name is now escaped.
+
 ## [0.10.2] - 2026-11-19
 
 ### Fixed
