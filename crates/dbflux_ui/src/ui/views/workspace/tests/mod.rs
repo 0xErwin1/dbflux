@@ -993,6 +993,32 @@ fn the_approvals_keys_reach_the_approvals_tab(cx: &mut TestAppContext) {
     assert!(pending.is_empty(), "`a` approves the selected call");
 }
 
+/// The 2 s poll is the only signal for a request another process queued: it
+/// refreshes the snapshot and the status bar re-renders with the new badge.
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn the_poll_shows_a_request_from_another_process_in_the_status_bar(cx: &mut TestAppContext) {
+    let (_workspace, app_state, window) = new_workspace(cx);
+    window.run_until_parked();
+    assert!(window.debug_bounds("status-bar-approvals").is_none());
+
+    window.update(|_, cx| {
+        crate::ui::approvals_fixture::queue_from_another_process(&app_state, "update", cx)
+    });
+    window.run_until_parked();
+    assert!(
+        window.debug_bounds("status-bar-approvals").is_none(),
+        "no render may read the store"
+    );
+
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    window.run_until_parked();
+
+    assert!(window.debug_bounds("status-bar-approvals").is_some());
+}
+
 /// An open migrate wizard reports its own key context, and every command
 /// its layer binds reaches it through the workspace's dispatch domains.
 #[gpui::test]

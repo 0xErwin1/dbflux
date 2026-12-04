@@ -246,7 +246,7 @@ impl StatusBar {
     fn pending_approvals_count(&self, cx: &App) -> usize {
         #[cfg(feature = "mcp")]
         {
-            match self.app_state.read(cx).list_mcp_pending_executions() {
+            match self.app_state.read(cx).cached_mcp_pending_executions() {
                 Ok(pending) => pending.len(),
                 Err(error) => {
                     log::debug!("Failed to list pending MCP approvals: {error}");
@@ -792,6 +792,58 @@ mod tests {
             crate::ui::labels::tasks_cancelling_label(2),
             dbflux_i18n::t!("status_bar.tasks_cancelling", count = 2)
         );
+    }
+
+    /// The badge follows the snapshot: a request another process queued does
+    /// not reach the status bar through a render, and does once the snapshot
+    /// is refreshed.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn the_approvals_badge_reads_the_snapshot_not_the_store(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("status-bar-approvals").is_none());
+
+        window.update(|_, cx| {
+            crate::ui::approvals_fixture::queue_from_another_process(&app_state, "update", cx)
+        });
+        app_state.update(window, |_, cx| cx.emit(AppStateChanged));
+        window.run_until_parked();
+        assert!(
+            window.debug_bounds("status-bar-approvals").is_none(),
+            "a render must not read the store"
+        );
+
+        app_state.update(window, |state, cx| {
+            state.refresh_pending_approvals_snapshot();
+            cx.emit(AppStateChanged);
+        });
+        window.run_until_parked();
+        assert!(window.debug_bounds("status-bar-approvals").is_some());
+    }
+
+    /// A local request leaves the snapshot current, so the badge shows it on
+    /// the next render with no explicit refresh.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn a_local_request_shows_in_the_approvals_badge(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+
+        app_state.update(window, |state, cx| {
+            state
+                .request_mcp_execution(
+                    "agent-a".to_string(),
+                    "conn-a".to_string(),
+                    "update".to_string(),
+                    serde_json::from_value(serde_json::json!("write")).expect("write"),
+                    serde_json::json!({ "table": "items" }),
+                )
+                .expect("queue a pending execution");
+            cx.emit(AppStateChanged);
+        });
+        window.run_until_parked();
+
+        assert!(window.debug_bounds("status-bar-approvals").is_some());
     }
 
     #[test]
