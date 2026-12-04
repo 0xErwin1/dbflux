@@ -240,8 +240,15 @@ impl CodeDocument {
     pub(super) fn refresh_statements(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.input_state.read(cx).value();
         let ranges = self.effective_language().statement_ranges(&text);
+        let marker_offsets = ranges.as_ref().map(|ranges| {
+            ranges
+                .iter()
+                .map(|range| marker_offset(&text, range))
+                .collect::<Vec<_>>()
+        });
 
         let unchanged = ranges == self.editor.statement_ranges
+            && marker_offsets == self.editor.marker_offsets
             && self.editor.gutter_style.is_some()
             && self.editor.gutter_shown == self.shows_statement_gutter();
         if unchanged {
@@ -249,6 +256,7 @@ impl CodeDocument {
         }
 
         self.editor.statement_ranges = ranges;
+        self.editor.marker_offsets = marker_offsets;
         self.install_statement_gutter(cx);
     }
 
@@ -279,18 +287,15 @@ impl CodeDocument {
         self.editor.gutter_shown = shown;
 
         let document = cx.entity().downgrade();
-        let buffer = self.editor.input_state.read(cx).value().to_string();
 
         let gutter = self
             .editor
             .statement_ranges
             .clone()
+            .zip(self.editor.marker_offsets.clone())
             .filter(|_| shown)
-            .map(|ranges| GutterStatements {
-                marker_offsets: ranges
-                    .iter()
-                    .map(|range| marker_offset(&buffer, range))
-                    .collect(),
+            .map(|(ranges, marker_offsets)| GutterStatements {
+                marker_offsets,
                 ranges,
                 style,
                 on_run: Rc::new(move |range, window, cx| {
@@ -698,6 +703,26 @@ mod gutter_tests {
             Some(second_start),
             "the marker ran the statement it stands beside"
         );
+    }
+
+    #[gpui::test]
+    fn editing_a_comment_moves_the_marker_even_when_the_ranges_are_unchanged(
+        cx: &mut TestAppContext,
+    ) {
+        let (document, _toasts, window) = open_editor_with(cx, "-- x\nSELECT   1;\nSELECT 2;");
+        const EDITED: &str = "-- xxx\nSELECT 1;\nSELECT 2;";
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| document.set_content(EDITED, window, cx));
+        });
+        window.run_until_parked();
+
+        window.update(|_, cx| {
+            let editor = document.read(cx).editor.input_state.read(cx);
+            let gutter = editor.gutter_statements().expect("statement gutter");
+
+            assert_eq!(gutter.marker_offset(0), EDITED.find("SELECT 1"));
+        });
     }
 
     #[gpui::test]
