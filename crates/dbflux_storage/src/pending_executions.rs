@@ -173,11 +173,11 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
     }
 
     fn get_pending(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let now = now_epoch_ms();
 
         let result = conn.query_row(
             "SELECT id, tool_id, connection_id, actor_id, classification, payload_json,
@@ -284,11 +284,11 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
     }
 
     fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let now = now_epoch_ms();
 
         let mut stmt = conn
             .prepare(
@@ -317,11 +317,11 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
         &self,
         plan: &ExecutionPlan,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let now = now_epoch_ms();
 
         let mut stmt = conn
             .prepare(

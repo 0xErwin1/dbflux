@@ -155,9 +155,10 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
     }
 
     fn get_pending(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
+        let entries = self.lock()?;
         let now = now_epoch_ms();
-        Ok(self
-            .lock()?
+
+        Ok(entries
             .iter()
             .find(|entry| {
                 entry.id == id
@@ -203,9 +204,10 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
     }
 
     fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
+        let entries = self.lock()?;
         let now = now_epoch_ms();
-        Ok(self
-            .lock()?
+
+        Ok(entries
             .iter()
             .filter(|entry| {
                 entry.status == PendingStatus::Pending
@@ -219,9 +221,10 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
         &self,
         plan: &ExecutionPlan,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
-
+        // The clock is read under the lock: a caller that waited for it must
+        // not judge expiry by the time it started waiting.
         let mut entries = self.lock()?;
+        let now = now_epoch_ms();
         let entry = entries
             .iter_mut()
             .filter(|entry| {
