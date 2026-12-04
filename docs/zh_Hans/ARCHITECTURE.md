@@ -850,6 +850,7 @@ stateDiagram-v2
 - `migrations/`：基于 trait 的迁移系统（`Migration` trait，含 `name()` 与 `run(&Transaction)`）。`MigrationRegistry` 持有全部迁移并按顺序执行，在 `sys_migrations` 中跟踪完成情况。具幂等性 —— 执行前先检查 `sys_migrations`。
 - `repositories/`：所有领域存储库都实现 `Repository` trait（`all()`、`find_by_id()`、`upsert()`、`delete()`）。`AuditRepository` 用 `AuditEventDto` 处理审计事件。
 - `legacy.rs`：在首次启动时把旧版 JSON 文件导入 SQLite（幂等，在 `sys_legacy_imports` 中跟踪）
+- 边界：只有 `dbflux_storage` 访问内部的 `dbflux.db`，且不暴露任何连接类型。其他 crate 使用 `StorageRuntime` 访问器和仓库（测试使用 `dbflux_storage::test_support`）。`python3 scripts/lint.py storage-boundary` 负责检查；读取用户自己 SQLite 文件的代码列在 `scripts/storage_boundary_allowlist.txt` 中。
 
 **旧版 JSON 导入顺序**：先认证/代理/SSH，再是连接配置（外键依赖顺序）。导入来源：
 - `profiles.json` → `cfg_connection_profiles` + 子表

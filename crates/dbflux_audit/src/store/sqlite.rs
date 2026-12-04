@@ -5,28 +5,29 @@
 //! in `dbflux_storage::migrations::mod_001_initial`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use dbflux_core::observability::EventRecord;
-use dbflux_storage::migrations::aud_schema;
 use dbflux_storage::repositories::audit::AuditEventDto;
 use dbflux_storage::{
     AppendAuditEventExtended, AuditAggregateParams, AuditQueryFilter as StorageAuditQueryFilter,
-    AuditRepository, error::RepositoryError,
+    AuditRepository,
+    error::{RepositoryError, StorageError},
 };
-use rusqlite::Connection;
 
 use crate::query::AuditQueryFilter;
 use crate::{AuditError, AuditEvent};
 
 fn to_audit_error(e: RepositoryError) -> AuditError {
-    match e {
-        RepositoryError::Sqlite { source } => AuditError::Sqlite(source),
-        RepositoryError::NotFound(msg) => AuditError::NotFound(msg),
-        RepositoryError::Validation(msg) => AuditError::Validation(msg),
-        RepositoryError::Serialization { source: _ } => {
-            AuditError::Sqlite(rusqlite::Error::InvalidQuery)
-        }
+    AuditError::from(e)
+}
+
+/// Keeps the two failure classes of opening the store apart: a database
+/// failure stays a database error, and a failure to narrow the file
+/// permissions stays an I/O error.
+fn open_error(error: StorageError) -> AuditError {
+    match error {
+        StorageError::Sqlite { source, .. } => AuditError::Sqlite(source.to_string()),
+        other => AuditError::Io(std::io::Error::other(other.to_string())),
     }
 }
 
@@ -97,33 +98,7 @@ impl SqliteAuditStore {
     pub fn new(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         let path = path.as_ref().to_path_buf();
 
-        // Open the database and run migrations if needed
-        let conn = Connection::open(&path)?;
-
-        // Wait on a contended database instead of failing immediately with
-        // SQLITE_BUSY. The audit database can be opened concurrently (it shares
-        // the WAL file with StorageRuntime, and tests may race on a shared temp
-        // path), so a busy timeout serializes these openers rather than
-        // surfacing a spurious "database is locked" error.
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(AuditError::Sqlite)?;
-
-        // Enable WAL mode to be compatible with StorageRuntime's database configuration.
-        // This must be done before any other operations to ensure proper isolation.
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(AuditError::Sqlite)?;
-
-        aud_schema::create_aud_audit_events(&conn, false)?;
-
-        dbflux_storage::paths::secure_file_permissions(&path)
-            .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
-
-        dbflux_storage::paths::secure_db_sidecars(&path)
-            .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
-
-        // Wrap in Arc<Mutex<Connection>> for AuditRepository
-        let conn = Arc::new(Mutex::new(conn));
-        let repo = AuditRepository::new(conn);
+        let repo = AuditRepository::open_at(&path).map_err(open_error)?;
 
         Ok(Self { repo, path })
     }

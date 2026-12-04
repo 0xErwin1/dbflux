@@ -3870,18 +3870,12 @@ mod tests {
 
         // Insert a row into cfg_connection_profiles so that FK constraints
         // on viz_dashboards.profile_id and viz_saved_charts.profile_id succeed.
-        {
-            let conn = rt
-                .viz_connection()
-                .expect("viz connection should open in test");
-            let guard = conn.lock().unwrap();
-            guard
-                .execute(
-                    "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-                    rusqlite::params![profile_id.to_string(), "test"],
-                )
-                .unwrap();
-        }
+        dbflux_storage::test_support::insert_connection_profile(
+            &rt,
+            &profile_id.to_string(),
+            "test",
+        )
+        .unwrap();
 
         let state = dbflux_ui_base::AppStateEntity::new_with_storage_runtime(rt)
             .expect("test storage setup");

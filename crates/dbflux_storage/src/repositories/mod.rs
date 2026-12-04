@@ -85,6 +85,7 @@ pub(crate) fn readable_row<T>(table: &'static str) -> impl FnMut(rusqlite::Resul
 
 #[cfg(test)]
 mod tests {
+    mod governance_binding_repos;
     use super::saved_filters::{SavedFilterDto, SavedFiltersRepository};
     use crate::migrations::MigrationRegistry;
     use crate::sqlite::open_database;

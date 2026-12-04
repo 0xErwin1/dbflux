@@ -31,6 +31,9 @@ chrono = { workspace = true }
 
 [features]
 telemetry = ["dep:dbflux_telemetry"]
+# Raw SQL helpers for the tests of other crates. Enable it from
+# `[dev-dependencies]` only.
+test-support = []
 
 [dev-dependencies]
 dbflux_policy.workspace = true

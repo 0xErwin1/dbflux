@@ -435,13 +435,12 @@ mod keyboard_tests {
         // has to exist before the chart can be stored.
         let profile_id = Uuid::new_v4();
         let storage = StorageRuntime::in_memory().expect("in-memory storage");
-        storage
-            .dbflux_db()
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-                [profile_id.to_string(), "test-profile".to_string()],
-            )
-            .expect("profile stored");
+        dbflux_storage::test_support::insert_connection_profile(
+            &storage,
+            &profile_id.to_string(),
+            "test-profile",
+        )
+        .expect("profile stored");
         let app_state =
             cx.new(|_| AppStateEntity::new_with_storage_runtime(storage).expect("app state"));
 

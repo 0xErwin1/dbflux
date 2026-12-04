@@ -1,0 +1,23 @@
+# Files outside crates/dbflux_storage that may mention `rusqlite`.
+#
+# Checked by `python3 scripts/lint.py storage-boundary`. Only dbflux_storage talks
+# to the internal `dbflux.db`. An entry here is only for code that reads or
+# creates a user's own SQLite database or file, never `dbflux.db`; anything that
+# touches the internal database goes through a `StorageRuntime` accessor, a
+# repository method, or `dbflux_storage::test_support`.
+#
+# Format: `path: reason`, one line per file. A path ending in `/` covers every
+# file under that directory. An entry that matches no `rusqlite` hit is stale and
+# fails the lint.
+
+crates/dbflux_driver_sqlite/: SQLite driver, opens the user's own SQLite databases
+crates/dbflux_portability/Cargo.toml: dependency for reading the user's Beekeeper Studio file
+crates/dbflux_portability/src/external/beekeeper.rs: reads the user's Beekeeper Studio SQLite file
+crates/dbflux_core/Cargo.toml: dev-dependency for the in-memory relational-filter test executor
+crates/dbflux_core/src/query/relational_filter/integration_sqlite.rs: test executor over an in-memory user-style database
+crates/dbflux_mcp_server/Cargo.toml: dev-dependency for tests that open user SQLite fixtures
+crates/dbflux_mcp_server/src/tools/read.rs: tests open a user SQLite fixture (agent.sqlite style), not dbflux.db
+crates/dbflux_mcp_server/src/tools/write.rs: tests open a user SQLite fixture, not dbflux.db
+crates/dbflux_mcp_server/src/tools/ddl.rs: tests open a user SQLite fixture, not dbflux.db
+crates/dbflux_mcp_server/tests/mcp_agent_e2e/main.rs: opens the user SQLite fixture agent.sqlite, not dbflux.db
+crates/dbflux_mcp_server/tests/mcp_agent_e2e/sqlite_name_resolution.rs: opens the user SQLite fixture agent.sqlite, not dbflux.db

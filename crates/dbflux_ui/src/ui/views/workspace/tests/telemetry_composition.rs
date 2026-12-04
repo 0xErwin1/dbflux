@@ -707,11 +707,12 @@ fn five_gui_counters_compose_into_one_basic_payload(cx: &mut TestAppContext) {
         harness.window.update(|_, cx| {
             app_state.update(cx, |state, _| {
                 // The dashboard manager requires the profile row to exist.
-                state.storage_runtime().dbflux_db().execute(
-                        "INSERT OR IGNORE INTO cfg_connection_profiles (id, name) VALUES (?1, 'telemetry-stub')",
-                        [query_profile.to_string()],
-                    )
-                    .expect("profile row");
+                dbflux_storage::test_support::execute(
+                    state.storage_runtime(),
+                    "INSERT OR IGNORE INTO cfg_connection_profiles (id, name) VALUES (?1, 'telemetry-stub')",
+                    dbflux_storage::sql_values![query_profile.to_string()],
+                )
+                .expect("profile row");
                 state
                     .dashboards
                     .create_dashboard(

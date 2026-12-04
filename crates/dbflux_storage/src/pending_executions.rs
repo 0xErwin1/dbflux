@@ -23,7 +23,7 @@ impl SqlitePendingExecutionStore {
     ///
     /// Migration 018 must have been applied before this is called (migration
     /// registry handles this during `StorageRuntime::for_path`).
-    pub fn new(conn: Arc<Mutex<Connection>>) -> Result<Self, PendingStoreError> {
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Result<Self, PendingStoreError> {
         Ok(Self { conn })
     }
 }

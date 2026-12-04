@@ -5,13 +5,9 @@
 /// they also exercise the repository layer on top of the migrated schema.
 use rusqlite::Connection;
 
-use dbflux_storage::migrations::MigrationRegistry;
-use dbflux_storage::repositories::audit_settings::AuditSettingsRepository;
+use crate::migrations::MigrationRegistry;
+use crate::repositories::audit_settings::AuditSettingsRepository;
 
-#[expect(
-    clippy::unwrap_used,
-    reason = "non-#[test] fixture helper: SQLite setup failures must abort the test run with context"
-)]
 fn columns(conn: &Connection, table: &str) -> std::collections::HashSet<String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -68,7 +64,7 @@ fn repository_reads_log_capture_min_level_from_db() {
     let shared = std::sync::Arc::new(conn);
     let repo = AuditSettingsRepository::new(shared);
 
-    let defaults = dbflux_storage::repositories::audit_settings::AuditSettingsDto::default();
+    let defaults = crate::repositories::audit_settings::AuditSettingsDto::default();
     repo.upsert(&defaults).unwrap();
 
     let settings = repo
@@ -90,7 +86,7 @@ fn update_log_capture_min_level_persists_new_value() {
     let shared = std::sync::Arc::new(conn);
     let repo = AuditSettingsRepository::new(shared);
 
-    let defaults = dbflux_storage::repositories::audit_settings::AuditSettingsDto::default();
+    let defaults = crate::repositories::audit_settings::AuditSettingsDto::default();
     repo.upsert(&defaults).unwrap();
 
     repo.update_log_capture_min_level("warn").unwrap();

@@ -5,7 +5,7 @@ use rusqlite::Transaction;
 use crate::migrations::{Migration, MigrationError};
 
 /// Adds the `service_kind` column to `cfg_services` with a backward-compatible default.
-pub struct MigrationImpl;
+pub(crate) struct MigrationImpl;
 
 impl Migration for MigrationImpl {
     fn name(&self) -> &str {

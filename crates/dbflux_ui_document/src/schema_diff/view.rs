@@ -3016,18 +3016,14 @@ mod tests {
     #[test]
     fn schema_diff_snapshot_picker_excludes_deleted_profile_and_propagates_lookup_error() {
         let runtime = StorageRuntime::in_memory().expect("storage");
-        let connection = Arc::new(Mutex::new(runtime.open_dbflux_db().expect("connection")));
-        let repo = SchemaSnapshotRepo::new(Arc::clone(&connection));
+        let repo = runtime
+            .shared_repositories()
+            .expect("repositories")
+            .schema_snapshots;
         let profile = Uuid::now_v7();
         let profile_id = profile.to_string();
-        {
-            let conn = connection.lock().expect("lock");
-            conn.execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'test')",
-                [&profile_id],
-            )
+        dbflux_storage::test_support::insert_connection_profile(&runtime, &profile_id, "test")
             .expect("insert profile");
-        }
         let record = dbflux_core::SchemaSnapshotRecord {
             id: Uuid::now_v7(),
             profile_id: profile,
@@ -3046,14 +3042,12 @@ mod tests {
                 .len(),
             1
         );
-        connection
-            .lock()
-            .expect("lock")
-            .execute(
-                "DELETE FROM cfg_connection_profiles WHERE id = ?1",
-                [&profile_id],
-            )
-            .expect("delete profile");
+        dbflux_storage::test_support::execute(
+            &runtime,
+            "DELETE FROM cfg_connection_profiles WHERE id = ?1",
+            dbflux_storage::sql_values![&profile_id],
+        )
+        .expect("delete profile");
         assert_eq!(
             repo.list(&profile_id, None)
                 .expect("orphan directly listable")
@@ -3065,10 +3059,7 @@ mod tests {
                 .expect("picker must exclude orphan")
                 .is_empty()
         );
-        connection
-            .lock()
-            .expect("lock")
-            .execute("DROP TABLE cfg_connection_profiles", [])
+        dbflux_storage::test_support::execute_batch(&runtime, "DROP TABLE cfg_connection_profiles")
             .expect("drop profiles");
         assert!(load_existing_profile_snapshots(&repo, &profile_id, None).is_err());
     }

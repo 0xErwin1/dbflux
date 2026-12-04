@@ -39,6 +39,8 @@ cargo test --workspace
 
 `scripts/lint.py`는 `crates/` 아래의 자체 크레이트만 대상으로 하며, `vendor/` 아래의 서드파티 크레이트는 린트하거나 재포맷하지 않습니다.
 
+`python3 scripts/lint.py storage-boundary`는 `crates/dbflux_storage` 밖의 `rusqlite`와 SQLite 연결 타입을 노출하는 `dbflux_storage`의 공개 항목을 거부합니다. 내부 `dbflux.db`에는 `dbflux_storage`만 접근하며, 사용자 자신의 SQLite 파일을 읽는 코드는 `scripts/storage_boundary_allowlist.txt`에 나열합니다.
+
 테스트는 [`cargo-nextest`](https://nexte.st)로도 실행할 수 있습니다(이
 워크스페이스에서 더 빠르며, Nix 개발 셸이 제공합니다). nextest는 doctest를
 실행하지 않습니다:

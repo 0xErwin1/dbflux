@@ -859,6 +859,7 @@ stateDiagram-v2
 - `migrations/`: Trait-based migration system (`Migration` trait with `name()` and `run(&Transaction)`). `MigrationRegistry` holds all migrations and runs them in order, tracking completion in `sys_migrations`. Idempotent — checks `sys_migrations` before running.
 - `repositories/`: All domain repositories implement the `Repository` trait (`all()`, `find_by_id()`, `upsert()`, `delete()`). `AuditRepository` handles audit events with `AuditEventDto`.
 - `legacy.rs`: Imports legacy JSON files into SQLite on first startup (idempotent, tracked in `sys_legacy_imports`)
+- Boundary: only `dbflux_storage` talks to the internal `dbflux.db`, and it exposes no connection type. Other crates use `StorageRuntime` accessors and repositories (tests use `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary` enforces it; code that reads a user's own SQLite file is listed in `scripts/storage_boundary_allowlist.txt`.
 
 **Legacy JSON import order**: Auth/proxy/SSH first, then connection profiles (FK dependency order). Import sources:
 - `profiles.json` → `cfg_connection_profiles` + child tables

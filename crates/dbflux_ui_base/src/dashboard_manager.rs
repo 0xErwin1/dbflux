@@ -1032,10 +1032,7 @@ impl DashboardManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbflux_storage::{
-        bootstrap::StorageRuntime, repositories::viz_dashboard_panels::DashboardPanelsRepository,
-        repositories::viz_dashboards::DashboardsRepository,
-    };
+    use dbflux_storage::{bootstrap::StorageRuntime, test_support};
 
     fn sample_dashboard(name: &str) -> Dashboard {
         let now = Utc::now();
@@ -1067,11 +1064,11 @@ mod tests {
 
     fn make_manager_with_rt() -> (DashboardManager, StorageRuntime) {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&conn)));
-        let panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&conn)));
+        let repositories = rt
+            .shared_repositories()
+            .expect("shared repositories should open in test");
+        let dashboards_repo = Arc::new(repositories.dashboards);
+        let panels_repo = Arc::new(repositories.dashboard_panels);
         let mgr = DashboardManager::new(dashboards_repo, panels_repo);
         (mgr, rt)
     }
@@ -1079,26 +1076,18 @@ mod tests {
     /// Inserts a minimal profile row and returns its UUID.
     fn insert_profile(rt: &StorageRuntime) -> Uuid {
         let id = Uuid::new_v4();
-        let conn_guard = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let conn = conn_guard.lock().unwrap();
-        conn.execute(
-            "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-            rusqlite::params![id.to_string(), "test-profile"],
-        )
-        .unwrap();
+        test_support::insert_connection_profile(rt, &id.to_string(), "test-profile").unwrap();
         id
     }
 
     #[test]
     fn a_dashboard_whose_panels_failed_to_load_refuses_panel_writes() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&conn)));
-        let panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&conn)));
+        let repositories = rt
+            .shared_repositories()
+            .expect("shared repositories should open in test");
+        let dashboards_repo = Arc::new(repositories.dashboards);
+        let panels_repo = Arc::new(repositories.dashboard_panels);
 
         let mut writer =
             DashboardManager::new(Arc::clone(&dashboards_repo), Arc::clone(&panels_repo));
@@ -1119,13 +1108,12 @@ mod tests {
 
         // A BLOB keeps its storage class in a TEXT column, so reading
         // `title_override` fails for this panel row only.
-        conn.lock()
-            .unwrap()
-            .execute(
-                "UPDATE viz_dashboard_panels SET title_override = X'00' WHERE panel_index = 1",
-                [],
-            )
-            .unwrap();
+        test_support::execute(
+            &rt,
+            "UPDATE viz_dashboard_panels SET title_override = X'00' WHERE panel_index = 1",
+            &[],
+        )
+        .unwrap();
 
         let mut manager =
             DashboardManager::new(Arc::clone(&dashboards_repo), Arc::clone(&panels_repo));
@@ -1143,15 +1131,12 @@ mod tests {
                 .is_err()
         );
 
-        let stored_panels: i64 = conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM viz_dashboard_panels WHERE dashboard_id = ?1",
-                [dashboard_id.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let stored_panels = test_support::query_i64(
+            &rt,
+            "SELECT COUNT(*) FROM viz_dashboard_panels WHERE dashboard_id = ?1",
+            &[dashboard_id.to_string().into()],
+        )
+        .unwrap();
         assert_eq!(
             stored_panels, 2,
             "a refused write must leave the stored panels alone"
@@ -1676,11 +1661,11 @@ mod tests {
     #[test]
     fn test_replace_panels_atomic_cache_update() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&conn)));
-        let panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&conn)));
+        let repositories = rt
+            .shared_repositories()
+            .expect("shared repositories should open in test");
+        let dashboards_repo = Arc::new(repositories.dashboards);
+        let panels_repo = Arc::new(repositories.dashboard_panels);
         let mut manager =
             DashboardManager::new(Arc::clone(&dashboards_repo), Arc::clone(&panels_repo));
 
