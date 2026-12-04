@@ -373,6 +373,10 @@ pub static MARIADB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
 pub struct MysqlDialect;
 
 impl SqlDialect for MysqlDialect {
+    fn string_backslash_escapes(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -2240,9 +2244,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2596,9 +2601,10 @@ impl Connection for MysqlConnection {
 
         if let Some(db) = database {
             log::info!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
         }
 
@@ -2767,9 +2773,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2833,9 +2840,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2897,9 +2905,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(use_database_statement(db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -4187,8 +4196,12 @@ fn mysql_quote_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
-fn use_database_statement(database: &str) -> String {
-    format!("USE {}", mysql_quote_ident(database))
+fn use_database_statement(database: &str) -> Result<String, DbError> {
+    if database.is_empty() {
+        return Err(DbError::query_failed("database name cannot be empty"));
+    }
+
+    Ok(format!("USE {}", mysql_quote_ident(database)))
 }
 
 fn show_index_statement(database: &str, table: &str) -> String {
@@ -5226,11 +5239,27 @@ fn resolve_write_privilege(
 mod tests {
     #[test]
     fn use_database_statement_escapes_backticks() {
-        assert_eq!(super::use_database_statement("shop"), "USE `shop`");
         assert_eq!(
-            super::use_database_statement("x`; DROP DATABASE prod; -- "),
+            super::use_database_statement("shop").expect("valid name"),
+            "USE `shop`"
+        );
+        assert_eq!(
+            super::use_database_statement("x`; DROP DATABASE prod; -- ").expect("valid name"),
             "USE `x``; DROP DATABASE prod; -- `"
         );
+    }
+
+    #[test]
+    fn use_database_statement_rejects_an_empty_name() {
+        let error = super::use_database_statement("").expect_err("empty name");
+        assert!(error.to_string().contains("database name cannot be empty"));
+    }
+
+    #[test]
+    fn mysql_dialect_declares_backslash_string_escapes() {
+        use dbflux_core::SqlDialect;
+
+        assert!(super::MysqlDialect.string_backslash_escapes());
     }
 
     #[test]
