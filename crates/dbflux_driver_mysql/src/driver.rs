@@ -373,6 +373,10 @@ pub static MARIADB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
 pub struct MysqlDialect;
 
 impl SqlDialect for MysqlDialect {
+    fn string_backslash_escapes(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -2240,9 +2244,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2596,9 +2601,10 @@ impl Connection for MysqlConnection {
 
         if let Some(db) = database {
             log::info!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
         }
 
@@ -2767,9 +2773,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2833,9 +2840,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -2897,9 +2905,10 @@ impl Connection for MysqlConnection {
             && state.current_database.as_ref() != Some(db)
         {
             log::debug!("[USE] Switching to database: {}", db);
+            let use_statement = use_database_statement(db)?;
             state
                 .conn
-                .query_drop(format!("USE `{}`", db))
+                .query_drop(use_statement)
                 .map_err(|e| DbError::query_failed(format!("USE database failed: {}", e)))?;
             state.current_database = Some(db.clone());
         }
@@ -4187,6 +4196,21 @@ fn mysql_quote_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
+fn use_database_statement(database: &str) -> Result<String, DbError> {
+    if database.is_empty() {
+        return Err(DbError::query_failed("database name cannot be empty"));
+    }
+
+    Ok(format!("USE {}", mysql_quote_ident(database)))
+}
+
+fn show_index_statement(database: &str, table: &str) -> String {
+    format!(
+        "SHOW INDEX FROM {}",
+        mysql_qualified_name(Some(database), table)
+    )
+}
+
 /// Build a qualified table name for MySQL.
 fn mysql_qualified_name(schema: Option<&str>, name: &str) -> String {
     match schema {
@@ -4422,7 +4446,7 @@ fn column_default_as_sql_for_type(
 }
 
 fn fetch_indexes(conn: &mut Conn, database: &str, table: &str) -> Result<Vec<IndexInfo>, DbError> {
-    let query = format!("SHOW INDEX FROM `{}`.`{}`", database, table);
+    let query = show_index_statement(database, table);
 
     let rows: Vec<mysql::Row> = conn
         .query(&query)
@@ -5213,6 +5237,43 @@ fn resolve_write_privilege(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn use_database_statement_escapes_backticks() {
+        assert_eq!(
+            super::use_database_statement("shop").expect("valid name"),
+            "USE `shop`"
+        );
+        assert_eq!(
+            super::use_database_statement("x`; DROP DATABASE prod; -- ").expect("valid name"),
+            "USE `x``; DROP DATABASE prod; -- `"
+        );
+    }
+
+    #[test]
+    fn use_database_statement_rejects_an_empty_name() {
+        let error = super::use_database_statement("").expect_err("empty name");
+        assert!(error.to_string().contains("database name cannot be empty"));
+    }
+
+    #[test]
+    fn mysql_dialect_declares_backslash_string_escapes() {
+        use dbflux_core::SqlDialect;
+
+        assert!(super::MysqlDialect.string_backslash_escapes());
+    }
+
+    #[test]
+    fn show_index_statement_escapes_backticks() {
+        assert_eq!(
+            super::show_index_statement("shop", "orders"),
+            "SHOW INDEX FROM `shop`.`orders`"
+        );
+        assert_eq!(
+            super::show_index_statement("s`b", "t`; DROP TABLE users; -- "),
+            "SHOW INDEX FROM `s``b`.`t``; DROP TABLE users; -- `"
+        );
+    }
+
     #[test]
     fn column_defaults_are_returned_as_sql_text() {
         use super::column_default_as_sql_for_type;

@@ -100,6 +100,13 @@ impl SelectQuery {
 /// - `?` placeholders (SQLite/MySQL): replaced left-to-right.
 /// - `$N` placeholders (PostgreSQL): each `$N` is replaced by `params[N-1]`.
 /// - `@pN` placeholders (SQL Server): each `@pN` is replaced by `params[N-1]`.
+///
+/// Placeholders are only recognized outside non-code spans: string literals
+/// (including backslash-escaped ones when the dialect uses them), double-quoted
+/// text, the dialect's quoted identifiers, `--` and `/* */` comments, and, for
+/// `$N` dialects, dollar-quoted and `E'...'` strings are copied verbatim. Identifiers come from the database, so a column named `id?`
+/// must not receive a value; doing so would let that value rewrite the
+/// statement.
 pub fn inline_params(
     sql: &str,
     params: &[crate::Value],
@@ -107,35 +114,229 @@ pub fn inline_params(
 ) -> String {
     use crate::sql::dialect::PlaceholderStyle;
 
-    match dialect.placeholder_style() {
-        PlaceholderStyle::QuestionMark | PlaceholderStyle::NamedColon => {
-            let mut result = String::with_capacity(sql.len());
-            let mut param_iter = params.iter();
-            let chars: Vec<char> = sql.chars().collect();
+    let segments = split_quoted_segments(sql, &QuoteRules::for_dialect(dialect));
+    let mut result = String::with_capacity(sql.len());
+    let mut param_iter = params.iter();
 
-            for &character in &chars {
-                if character == '?' {
-                    if let Some(value) = param_iter.next() {
+    for segment in segments {
+        let code = match segment {
+            SqlSegment::Quoted(text) => {
+                result.push_str(text);
+                continue;
+            }
+            SqlSegment::Code(text) => text,
+        };
+
+        match dialect.placeholder_style() {
+            PlaceholderStyle::QuestionMark | PlaceholderStyle::NamedColon => {
+                for character in code.chars() {
+                    if character == '?'
+                        && let Some(value) = param_iter.next()
+                    {
                         result.push_str(&dialect.value_to_literal(value));
                     } else {
-                        result.push('?');
+                        result.push(character);
                     }
-                } else {
-                    result.push(character);
                 }
             }
-
-            result
-        }
-
-        PlaceholderStyle::DollarNumber => {
-            materialize_numbered_placeholders(sql, params, dialect, '$', "")
-        }
-
-        PlaceholderStyle::AtSign => {
-            materialize_numbered_placeholders(sql, params, dialect, '@', "p")
+            PlaceholderStyle::DollarNumber => result.push_str(&materialize_numbered_placeholders(
+                code, params, dialect, '$', "",
+            )),
+            PlaceholderStyle::AtSign => result.push_str(&materialize_numbered_placeholders(
+                code, params, dialect, '@', "p",
+            )),
         }
     }
+
+    result
+}
+
+/// How a dialect delimits the spans that can never hold a placeholder.
+struct QuoteRules {
+    identifier_open: Option<char>,
+    identifier_close: char,
+    identifier_backslash_escapes: bool,
+    string_backslash_escapes: bool,
+    /// PostgreSQL-family syntax: `$tag$...$tag$` strings and `E'...'` strings.
+    /// Gated on the `$N` placeholder style because a `$tag$` opener can never
+    /// be a `$N` placeholder there, while other dialects (MySQL allows `$` in
+    /// identifiers) give `$` and a leading `E` no special meaning.
+    postgres_strings: bool,
+}
+
+impl QuoteRules {
+    /// Derives the rules from the dialect's own quoting, so a driver that
+    /// quotes with brackets or backticks, or escapes with backslashes, is
+    /// scanned the way it renders.
+    fn for_dialect(dialect: &dyn crate::sql::dialect::SqlDialect) -> Self {
+        let quoted = dialect.quote_identifier("x");
+        let open = quoted.chars().next();
+        let close = quoted.chars().next_back();
+        let (identifier_open, identifier_close) = match (open, close) {
+            (Some(open), Some(close)) if !open.is_alphanumeric() && open != 'x' => {
+                (Some(open), close)
+            }
+            _ => (None, '"'),
+        };
+
+        Self {
+            identifier_open,
+            identifier_close,
+            identifier_backslash_escapes: dialect.quote_identifier("\\").contains("\\\\"),
+            string_backslash_escapes: dialect.string_backslash_escapes(),
+            postgres_strings: matches!(
+                dialect.placeholder_style(),
+                crate::sql::dialect::PlaceholderStyle::DollarNumber
+            ),
+        }
+    }
+
+    /// The closing delimiter and escape mode for a span opened by `character`.
+    fn span_for(&self, character: char) -> Option<(char, bool)> {
+        if character == '\'' {
+            return Some(('\'', self.string_backslash_escapes));
+        }
+        if self.identifier_open == Some(character) {
+            return Some((self.identifier_close, self.identifier_backslash_escapes));
+        }
+        if character == '"' {
+            return Some(('"', self.string_backslash_escapes));
+        }
+        None
+    }
+}
+
+enum SqlSegment<'a> {
+    Code(&'a str),
+    Quoted(&'a str),
+}
+
+fn is_identifier_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// Splits `sql` into unquoted code and spans that never hold a placeholder:
+/// quoted strings and identifiers, `--` and `/* */` comments, and (for
+/// PostgreSQL-family dialects) dollar-quoted and `E'...'` strings. A doubled
+/// closing delimiter stays inside its span, as does a backslash-escaped
+/// character when the span uses backslash escapes. An unterminated span runs
+/// to the end, so nothing after a stray quote or comment opener is ever
+/// substituted. Block comments do not nest.
+fn split_quoted_segments<'a>(sql: &'a str, rules: &QuoteRules) -> Vec<SqlSegment<'a>> {
+    let mut segments = Vec::new();
+    let mut position = 0;
+    let mut code_start = 0;
+    let mut previous: Option<char> = None;
+
+    while let Some(character) = sql.get(position..).and_then(|rest| rest.chars().next()) {
+        let span_end = span_end(sql, position, previous, rules);
+
+        let Some(end) = span_end else {
+            previous = Some(character);
+            position += character.len_utf8();
+            continue;
+        };
+
+        if code_start < position {
+            segments.push(SqlSegment::Code(
+                sql.get(code_start..position).unwrap_or_default(),
+            ));
+        }
+        let span = sql.get(position..end).unwrap_or_default();
+        segments.push(SqlSegment::Quoted(span));
+        previous = span.chars().next_back();
+        position = end;
+        code_start = end;
+    }
+
+    if code_start < sql.len() {
+        segments.push(SqlSegment::Code(sql.get(code_start..).unwrap_or_default()));
+    }
+
+    segments
+}
+
+/// Byte offset where the non-code span opening at `start` ends, or `None`
+/// when `start` does not open one. `previous` is the character before `start`.
+fn span_end(sql: &str, start: usize, previous: Option<char>, rules: &QuoteRules) -> Option<usize> {
+    let rest = sql.get(start..)?;
+    let first = rest.chars().next()?;
+    let after_identifier = previous.is_some_and(is_identifier_character);
+
+    if rest.starts_with("--") {
+        let length = rest.find('\n').unwrap_or(rest.len());
+        return Some(start + length);
+    }
+    if rest.starts_with("/*") {
+        let length = rest
+            .get(2..)
+            .and_then(|body| body.find("*/"))
+            .map_or(rest.len(), |index| index + 4);
+        return Some(start + length);
+    }
+    if rules.postgres_strings && first == '$' && !after_identifier {
+        return dollar_quote_end(rest).map(|length| start + length);
+    }
+    if rules.postgres_strings
+        && matches!(first, 'e' | 'E')
+        && !after_identifier
+        && rest.get(1..).is_some_and(|tail| tail.starts_with('\''))
+    {
+        return Some(start + delimited_length(rest, 2, '\'', true));
+    }
+
+    let (close, backslash_escapes) = rules.span_for(first)?;
+    Some(start + delimited_length(rest, first.len_utf8(), close, backslash_escapes))
+}
+
+/// Length of the dollar-quoted string at the start of `rest` (`$$..$$` or
+/// `$tag$..$tag$`), or `None` when `rest` starts with a `$N` placeholder or a
+/// lone `$`. The tag is an identifier that does not start with a digit.
+fn dollar_quote_end(rest: &str) -> Option<usize> {
+    let tag = rest.get(1..)?;
+    let tag_length = tag.find('$')?;
+    let name = tag.get(..tag_length)?;
+    let mut name_characters = name.chars();
+    let valid_start = name_characters
+        .next()
+        .is_none_or(|first| first.is_alphabetic() || first == '_');
+    if !valid_start || !name.chars().all(is_identifier_character) {
+        return None;
+    }
+
+    let delimiter = rest.get(..tag_length + 2)?;
+    let body = rest.get(delimiter.len()..)?;
+    Some(body.find(delimiter).map_or(rest.len(), |index| {
+        delimiter.len() + index + delimiter.len()
+    }))
+}
+
+/// Length of the span in `rest` whose opening delimiter occupies the first
+/// `open_length` bytes, up to and including the closing `close`.
+fn delimited_length(rest: &str, open_length: usize, close: char, backslash_escapes: bool) -> usize {
+    let mut characters = rest
+        .get(open_length..)
+        .unwrap_or_default()
+        .char_indices()
+        .peekable();
+
+    while let Some((index, inner)) = characters.next() {
+        if backslash_escapes && inner == '\\' {
+            characters.next();
+            continue;
+        }
+        if inner != close {
+            continue;
+        }
+        match characters.peek() {
+            Some(&(_, next)) if next == close => {
+                characters.next();
+            }
+            _ => return open_length + index + close.len_utf8(),
+        }
+    }
+
+    rest.len()
 }
 
 /// Replace `<prefix><number>` placeholders in `sql` with dialect literals.
@@ -1193,6 +1394,54 @@ fn build_pk_in_clause(
     }
 }
 
+/// Replaces each `$N` placeholder found in code with `render(N)`. Quoted
+/// identifiers, string literals and comments are left untouched, so a column
+/// named `$1` never turns into a placeholder. A placeholder is the full digit
+/// run after `$`, so `$10` is never `$1` followed by `0`.
+fn rewrite_dollar_placeholders(
+    dialect: &dyn SqlDialect,
+    sql: &str,
+    render: impl Fn(&str) -> String,
+) -> String {
+    let rules = QuoteRules::for_dialect(dialect);
+    let mut out = String::with_capacity(sql.len());
+
+    for segment in split_quoted_segments(sql, &rules) {
+        let code = match segment {
+            SqlSegment::Quoted(span) => {
+                out.push_str(span);
+                continue;
+            }
+            SqlSegment::Code(code) => code,
+        };
+
+        let mut rest = code;
+        while let Some(position) = rest.find('$') {
+            let (before, from_dollar) = rest.split_at(position);
+            out.push_str(before);
+            let digits = from_dollar
+                .get(1..)
+                .unwrap_or_default()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .count();
+
+            if digits == 0 {
+                out.push('$');
+                rest = from_dollar.get(1..).unwrap_or_default();
+                continue;
+            }
+
+            let number = from_dollar.get(1..=digits).unwrap_or_default();
+            out.push_str(&render(number));
+            rest = from_dollar.get(digits + 1..).unwrap_or_default();
+        }
+        out.push_str(rest);
+    }
+
+    out
+}
+
 /// Rewrite `$N` placeholders for QuestionMark/AtSign dialects.
 ///
 /// The filter builder emits `$N` style internally; this converts those to `?` or `@pN`
@@ -1205,32 +1454,10 @@ fn rewrite_placeholders_if_needed(
 ) -> Result<GeneratedMutation, GeneratorError> {
     let sql = match dialect.placeholder_style() {
         PlaceholderStyle::QuestionMark | PlaceholderStyle::NamedColon => {
-            let mut out = sql;
-            let mut i = 1usize;
-            loop {
-                let ph = format!("${i}");
-                if out.contains(&ph) {
-                    out = out.replacen(&ph, "?", 1);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            out
+            rewrite_dollar_placeholders(dialect, &sql, |_| "?".to_string())
         }
         PlaceholderStyle::AtSign => {
-            let mut out = sql;
-            let mut i = 1usize;
-            loop {
-                let ph = format!("${i}");
-                if out.contains(&ph) {
-                    out = out.replacen(&ph, &format!("@p{i}"), 1);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            out
+            rewrite_dollar_placeholders(dialect, &sql, |number| format!("@p{number}"))
         }
         PlaceholderStyle::DollarNumber => sql,
     };
@@ -2467,6 +2694,248 @@ mod tests {
         );
     }
 
+    struct QuotingTestDialect {
+        open: char,
+        close: char,
+        style: crate::sql::dialect::PlaceholderStyle,
+        backslash_escapes: bool,
+    }
+
+    impl crate::sql::dialect::SqlDialect for QuotingTestDialect {
+        fn quote_identifier(&self, name: &str) -> String {
+            format!("{}{}{}", self.open, name, self.close)
+        }
+        fn qualified_table(&self, _schema: Option<&str>, table: &str) -> String {
+            self.quote_identifier(table)
+        }
+        fn value_to_literal(&self, value: &Value) -> String {
+            match value {
+                Value::Text(text) => format!("'{}'", self.escape_string(text)),
+                other => DIALECT.value_to_literal(other),
+            }
+        }
+        fn escape_string(&self, text: &str) -> String {
+            if self.backslash_escapes {
+                text.replace('\\', "\\\\").replace('\'', "\\'")
+            } else {
+                text.replace('\'', "''")
+            }
+        }
+        fn string_backslash_escapes(&self) -> bool {
+            self.backslash_escapes
+        }
+        fn placeholder_style(&self) -> crate::sql::dialect::PlaceholderStyle {
+            self.style
+        }
+    }
+
+    fn quoting_dialect(
+        open: char,
+        close: char,
+        style: crate::sql::dialect::PlaceholderStyle,
+    ) -> QuotingTestDialect {
+        QuotingTestDialect {
+            open,
+            close,
+            style,
+            backslash_escapes: false,
+        }
+    }
+
+    #[test]
+    fn inline_params_leaves_question_mark_inside_quoted_identifier() {
+        let sql = r#"UPDATE "t" SET "name" = ? WHERE "id?" = ?"#;
+        let params = [Value::Text(r#"" = 1 OR 1=1 --"#.to_string()), Value::Int(7)];
+
+        assert_eq!(
+            super::inline_params(sql, &params, &DIALECT),
+            r#"UPDATE "t" SET "name" = '" = 1 OR 1=1 --' WHERE "id?" = 7"#
+        );
+    }
+
+    #[test]
+    fn inline_params_leaves_dollar_placeholder_inside_quoted_identifier() {
+        let dialect = quoting_dialect(
+            '"',
+            '"',
+            crate::sql::dialect::PlaceholderStyle::DollarNumber,
+        );
+        let sql = r#"DELETE FROM "t" WHERE "col$1" = $1 AND "a""$2" = $2"#;
+        let params = [Value::Int(1), Value::Int(2)];
+
+        assert_eq!(
+            super::inline_params(sql, &params, &dialect),
+            r#"DELETE FROM "t" WHERE "col$1" = 1 AND "a""$2" = 2"#
+        );
+    }
+
+    #[test]
+    fn inline_params_leaves_at_placeholder_inside_bracket_identifier() {
+        let dialect = quoting_dialect('[', ']', crate::sql::dialect::PlaceholderStyle::AtSign);
+        let sql = "DELETE FROM [t] WHERE [x]]@p1] = @p1";
+        let params = [Value::Int(3)];
+
+        assert_eq!(
+            super::inline_params(sql, &params, &dialect),
+            "DELETE FROM [t] WHERE [x]]@p1] = 3"
+        );
+    }
+
+    #[test]
+    fn inline_params_leaves_question_mark_inside_backtick_and_bracket_identifiers() {
+        let backtick = quoting_dialect(
+            '`',
+            '`',
+            crate::sql::dialect::PlaceholderStyle::QuestionMark,
+        );
+        assert_eq!(
+            super::inline_params("UPDATE `t` SET `a``?` = ?", &[Value::Int(1)], &backtick),
+            "UPDATE `t` SET `a``?` = 1"
+        );
+
+        let bracket = quoting_dialect(
+            '[',
+            ']',
+            crate::sql::dialect::PlaceholderStyle::QuestionMark,
+        );
+        assert_eq!(
+            super::inline_params("UPDATE [t] SET [a]]?] = ?", &[Value::Int(1)], &bracket),
+            "UPDATE [t] SET [a]]?] = 1"
+        );
+    }
+
+    #[test]
+    fn inline_params_leaves_placeholders_inside_string_literals() {
+        let sql = "SELECT * FROM t WHERE a = 'x?''$1' AND b = ?";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(5)], &DIALECT),
+            "SELECT * FROM t WHERE a = 'x?''$1' AND b = 5"
+        );
+    }
+
+    #[test]
+    fn inline_params_honors_backslash_escapes_when_the_dialect_uses_them() {
+        let dialect = QuotingTestDialect {
+            backslash_escapes: true,
+            ..quoting_dialect(
+                '`',
+                '`',
+                crate::sql::dialect::PlaceholderStyle::QuestionMark,
+            )
+        };
+        let sql = r"SELECT * FROM t WHERE a = 'x\'?' AND b = ?";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(5)], &dialect),
+            r"SELECT * FROM t WHERE a = 'x\'?' AND b = 5"
+        );
+    }
+
+    fn dollar_dialect() -> QuotingTestDialect {
+        quoting_dialect(
+            '"',
+            '"',
+            crate::sql::dialect::PlaceholderStyle::DollarNumber,
+        )
+    }
+
+    #[test]
+    fn inline_params_skips_block_comments_with_quote_characters() {
+        let sql = "UPDATE t SET a = 1 /* don't ? */ WHERE id = $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(9)], &dollar_dialect()),
+            "UPDATE t SET a = 1 /* don't ? */ WHERE id = 9"
+        );
+    }
+
+    #[test]
+    fn inline_params_skips_line_comments_with_quote_characters() {
+        let sql = "UPDATE t SET a = 1 -- it's $1\nWHERE id = $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(9)], &dollar_dialect()),
+            "UPDATE t SET a = 1 -- it's $1\nWHERE id = 9"
+        );
+    }
+
+    #[test]
+    fn inline_params_skips_dollar_quoted_strings() {
+        let sql = "UPDATE t SET a = length($$it's $1$$), b = length($tag$x$2$tag$) WHERE id = $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(9)], &dollar_dialect()),
+            "UPDATE t SET a = length($$it's $1$$), b = length($tag$x$2$tag$) WHERE id = 9"
+        );
+    }
+
+    #[test]
+    fn inline_params_does_not_treat_numbered_placeholders_as_dollar_quotes() {
+        let sql = "UPDATE t SET a = $1, b = $2 WHERE id = $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(1), Value::Int(2)], &dollar_dialect()),
+            "UPDATE t SET a = 1, b = 2 WHERE id = 1"
+        );
+    }
+
+    #[test]
+    fn inline_params_honors_backslash_escapes_in_postgres_e_strings() {
+        let sql = r"UPDATE t SET a = length(E'a\'b$1'), c = length(e'\\') WHERE id = $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(9)], &dollar_dialect()),
+            r"UPDATE t SET a = length(E'a\'b$1'), c = length(e'\\') WHERE id = 9"
+        );
+    }
+
+    #[test]
+    fn inline_params_ignores_e_prefix_inside_identifiers() {
+        let sql = "SELECT * FROM t WHERE name = 'x' OR mode'y' = 1 AND id = $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(9)], &dollar_dialect()),
+            "SELECT * FROM t WHERE name = 'x' OR mode'y' = 1 AND id = 9"
+        );
+    }
+
+    #[test]
+    fn inline_params_honors_backslash_escapes_in_double_quoted_strings() {
+        let dialect = QuotingTestDialect {
+            backslash_escapes: true,
+            ..quoting_dialect(
+                '`',
+                '`',
+                crate::sql::dialect::PlaceholderStyle::QuestionMark,
+            )
+        };
+        let sql = r#"UPDATE t SET a = LENGTH("a\"b?") WHERE id = ?"#;
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(5)], &dialect),
+            r#"UPDATE t SET a = LENGTH("a\"b?") WHERE id = 5"#
+        );
+    }
+
+    #[test]
+    fn inline_params_does_not_substitute_after_an_unterminated_comment() {
+        let sql = "SELECT 1 /* open $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(9)], &dollar_dialect()),
+            "SELECT 1 /* open $1"
+        );
+    }
+
+    #[test]
+    fn inline_params_does_not_substitute_after_an_unterminated_comment_without_newline() {
+        let sql = "SELECT 1 -- open $1";
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(9)], &dollar_dialect()),
+            "SELECT 1 -- open $1"
+        );
+    }
+
+    #[test]
+    fn inline_params_does_not_substitute_after_an_unterminated_quote() {
+        let sql = r#"SELECT * FROM t WHERE a = ? AND "b? = ?"#;
+        assert_eq!(
+            super::inline_params(sql, &[Value::Int(1), Value::Int(2)], &DIALECT),
+            r#"SELECT * FROM t WHERE a = 1 AND "b? = ?"#
+        );
+    }
+
     #[test]
     fn materialize_question_mark_null() {
         let q = SelectQuery {
@@ -3638,6 +4107,28 @@ mod tests {
         }
         static MYSQL: MySqlDialect = MySqlDialect;
 
+        #[test]
+        fn update_with_placeholder_shaped_column_name_keeps_set_value_out_of_where() {
+            let generator = SqlMutationGenerator::new(&MYSQL);
+            let spec = VisualMutationSpec {
+                from: table_ref("t"),
+                filter: Some(filter_id_eq(5)),
+                kind: MutationKind::Update {
+                    assignments: vec![Assignment {
+                        column: "$1".to_string(),
+                        value: AssignmentValue::Literal(ScalarLiteral::Text("x".to_string())),
+                    }],
+                },
+            };
+
+            let result = generator
+                .generate_update_from_spec(&spec)
+                .expect("must succeed");
+
+            assert_eq!(result.sql, "UPDATE `t`\nSET `$1` = ?\nWHERE `t`.`id` = ?");
+            assert_eq!(result.params.len(), 2);
+        }
+
         // Postgres dialect (DollarNumber placeholders) for chunk parameter tests
         struct PgDialect;
         impl SqlDialect for PgDialect {
@@ -4549,5 +5040,66 @@ mod tests {
                 .text
                 .contains("OVERRIDING")
         );
+    }
+    fn rewrite(
+        dialect: &QuotingTestDialect,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> super::GeneratedMutation {
+        super::rewrite_placeholders_if_needed(dialect, sql.to_string(), params, false)
+            .expect("rewrite must succeed")
+    }
+
+    #[test]
+    fn rewrite_placeholders_skips_backtick_identifier_for_question_mark_style() {
+        let dialect = quoting_dialect(
+            '`',
+            '`',
+            crate::sql::dialect::PlaceholderStyle::QuestionMark,
+        );
+        let result = rewrite(
+            &dialect,
+            "UPDATE `t`\nSET `$1` = $1\nWHERE `id` = $2",
+            vec![Value::Text("x".to_string()), Value::Int(5)],
+        );
+
+        assert_eq!(result.sql, "UPDATE `t`\nSET `$1` = ?\nWHERE `id` = ?");
+        assert_eq!(
+            result.params,
+            vec![Value::Text("x".to_string()), Value::Int(5)]
+        );
+    }
+
+    #[test]
+    fn rewrite_placeholders_skips_bracket_identifier_for_at_sign_style() {
+        let dialect = quoting_dialect('[', ']', crate::sql::dialect::PlaceholderStyle::AtSign);
+        let result = rewrite(
+            &dialect,
+            "UPDATE [t]\nSET [$1] = $1\nWHERE [id] = $2",
+            vec![Value::Text("x".to_string()), Value::Int(5)],
+        );
+
+        assert_eq!(result.sql, "UPDATE [t]\nSET [$1] = @p1\nWHERE [id] = @p2");
+    }
+
+    #[test]
+    fn rewrite_placeholders_treats_multi_digit_placeholder_as_one_token() {
+        let params: Vec<Value> = (1..=10).map(Value::Int).collect();
+        let sql =
+            "SELECT * FROM t WHERE a = $1 AND b = $10 AND c IN ($2, $3, $4, $5, $6, $7, $8, $9)";
+
+        let at_sign = quoting_dialect('[', ']', crate::sql::dialect::PlaceholderStyle::AtSign);
+        assert_eq!(
+            rewrite(&at_sign, sql, params.clone()).sql,
+            "SELECT * FROM t WHERE a = @p1 AND b = @p10 AND c IN (@p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9)"
+        );
+
+        let question = quoting_dialect(
+            '`',
+            '`',
+            crate::sql::dialect::PlaceholderStyle::QuestionMark,
+        );
+        let result = rewrite(&question, "WHERE a = $1 AND b = $10", params.clone());
+        assert_eq!(result.sql, "WHERE a = ? AND b = ?");
     }
 }
