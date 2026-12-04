@@ -450,6 +450,10 @@ pub(super) struct EditorState {
     /// splitter, refreshed on every edit. `None` when the language has no
     /// splitter, which also hides the statement gutter.
     pub(super) statement_ranges: Option<Vec<std::ops::Range<usize>>>,
+    /// Gutter marker offset of each statement in `statement_ranges`; kept so
+    /// an edit that moves a marker without moving a range still refreshes
+    /// the gutter.
+    pub(super) marker_offsets: Option<Vec<usize>>,
     /// The gutter style installed on the editor, compared against the theme
     /// on every render so a palette switch repaints the gutter.
     pub(super) gutter_style: Option<gpui_base::input::GutterStatementStyle>,
@@ -1206,6 +1210,7 @@ impl CodeDocument {
                 language_binding,
                 query_language,
                 statement_ranges: None,
+                marker_offsets: None,
                 gutter_style: None,
                 gutter_shown: false,
                 query_error: None,
