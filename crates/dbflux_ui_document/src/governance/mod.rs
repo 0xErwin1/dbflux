@@ -482,13 +482,13 @@ impl McpApprovalsView {
         let view = cx.entity().downgrade();
         let window_handle = window.window_handle();
         let app_state = self.app_state.clone();
-        let decided_id = decision.pending_id().to_string();
+        let reason_when_sent = self.reject_reason.read(cx).value().to_string();
 
         decide_pending_execution(&app_state, decision, cx, move |result, cx| {
             let updated = window_handle
                 .update(cx, |_, window, cx| {
                     view.update(cx, |view, cx| {
-                        view.finish_decision(&decided_id, result, window, cx)
+                        view.finish_decision(&reason_when_sent, result, window, cx)
                     })
                 })
                 .and_then(|view_updated| view_updated);
@@ -499,12 +499,13 @@ impl McpApprovalsView {
         });
     }
 
-    /// Applies the outcome of the decision on `decided_id`. The reject-reason
-    /// input is cleared only when that call is still the selected one: a
-    /// reason typed for another call while this decision was in flight stays.
+    /// Applies the outcome of a decision. The reject-reason input is cleared
+    /// only when it still holds what it held when the decision was sent: text
+    /// typed since then belongs to another call and stays, wherever the
+    /// selection is now.
     fn finish_decision(
         &mut self,
-        decided_id: &str,
+        reason_when_sent: &str,
         result: Result<ApprovalOutcome, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -515,7 +516,7 @@ impl McpApprovalsView {
             return;
         }
 
-        if self.selected_id.as_deref() == Some(decided_id) {
+        if self.reject_reason.read(cx).value().as_ref() == reason_when_sent {
             self.clear_reject_reason(window, cx);
         }
 
@@ -1212,6 +1213,51 @@ mod tests {
         assert!(
             still_pending.iter().any(|entry| entry.id == pending_id),
             "typing r or a in the reason field must neither reject nor approve"
+        );
+    }
+
+    #[gpui::test]
+    fn a_decision_finishing_clears_its_reason_after_the_selection_moved(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, app_state, first_id, window) = approvals_view_with_one_pending_call(cx);
+        let second_id = app_state.update(window, |state, _| {
+            state
+                .request_mcp_execution(
+                    "agent-b".to_string(),
+                    "conn-b".to_string(),
+                    "update_records".to_string(),
+                    ExecutionClassification::Write,
+                    serde_json::json!({ "table": "items" }),
+                )
+                .expect("queue a second pending execution")
+                .id
+        });
+        window.update(|_, cx| view.update(cx, |view, cx| view.refresh(cx)));
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.load_detail(&first_id, cx);
+                view.reject_reason.update(cx, |input, cx| {
+                    input.set_value("for the first call", window, cx);
+                });
+                view.reject_selected(window, cx);
+                view.load_detail(&second_id, cx);
+            });
+        });
+        window.run_until_parked();
+
+        let (selected, typed) = window.update(|_, cx| {
+            (
+                view.read(cx).selected_id.clone(),
+                view.read(cx).reject_reason.read(cx).value().to_string(),
+            )
+        });
+        assert_eq!(selected, Some(second_id));
+        assert_eq!(
+            typed, "",
+            "the reason sent with the first call's rejection must not stay next to the second call"
         );
     }
 
