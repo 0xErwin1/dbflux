@@ -1394,6 +1394,54 @@ fn build_pk_in_clause(
     }
 }
 
+/// Replaces each `$N` placeholder found in code with `render(N)`. Quoted
+/// identifiers, string literals and comments are left untouched, so a column
+/// named `$1` never turns into a placeholder. A placeholder is the full digit
+/// run after `$`, so `$10` is never `$1` followed by `0`.
+fn rewrite_dollar_placeholders(
+    dialect: &dyn SqlDialect,
+    sql: &str,
+    render: impl Fn(&str) -> String,
+) -> String {
+    let rules = QuoteRules::for_dialect(dialect);
+    let mut out = String::with_capacity(sql.len());
+
+    for segment in split_quoted_segments(sql, &rules) {
+        let code = match segment {
+            SqlSegment::Quoted(span) => {
+                out.push_str(span);
+                continue;
+            }
+            SqlSegment::Code(code) => code,
+        };
+
+        let mut rest = code;
+        while let Some(position) = rest.find('$') {
+            let (before, from_dollar) = rest.split_at(position);
+            out.push_str(before);
+            let digits = from_dollar
+                .get(1..)
+                .unwrap_or_default()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .count();
+
+            if digits == 0 {
+                out.push('$');
+                rest = from_dollar.get(1..).unwrap_or_default();
+                continue;
+            }
+
+            let number = from_dollar.get(1..=digits).unwrap_or_default();
+            out.push_str(&render(number));
+            rest = from_dollar.get(digits + 1..).unwrap_or_default();
+        }
+        out.push_str(rest);
+    }
+
+    out
+}
+
 /// Rewrite `$N` placeholders for QuestionMark/AtSign dialects.
 ///
 /// The filter builder emits `$N` style internally; this converts those to `?` or `@pN`
@@ -1406,32 +1454,10 @@ fn rewrite_placeholders_if_needed(
 ) -> Result<GeneratedMutation, GeneratorError> {
     let sql = match dialect.placeholder_style() {
         PlaceholderStyle::QuestionMark | PlaceholderStyle::NamedColon => {
-            let mut out = sql;
-            let mut i = 1usize;
-            loop {
-                let ph = format!("${i}");
-                if out.contains(&ph) {
-                    out = out.replacen(&ph, "?", 1);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            out
+            rewrite_dollar_placeholders(dialect, &sql, |_| "?".to_string())
         }
         PlaceholderStyle::AtSign => {
-            let mut out = sql;
-            let mut i = 1usize;
-            loop {
-                let ph = format!("${i}");
-                if out.contains(&ph) {
-                    out = out.replacen(&ph, &format!("@p{i}"), 1);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            out
+            rewrite_dollar_placeholders(dialect, &sql, |number| format!("@p{number}"))
         }
         PlaceholderStyle::DollarNumber => sql,
     };
@@ -4081,6 +4107,28 @@ mod tests {
         }
         static MYSQL: MySqlDialect = MySqlDialect;
 
+        #[test]
+        fn update_with_placeholder_shaped_column_name_keeps_set_value_out_of_where() {
+            let generator = SqlMutationGenerator::new(&MYSQL);
+            let spec = VisualMutationSpec {
+                from: table_ref("t"),
+                filter: Some(filter_id_eq(5)),
+                kind: MutationKind::Update {
+                    assignments: vec![Assignment {
+                        column: "$1".to_string(),
+                        value: AssignmentValue::Literal(ScalarLiteral::Text("x".to_string())),
+                    }],
+                },
+            };
+
+            let result = generator
+                .generate_update_from_spec(&spec)
+                .expect("must succeed");
+
+            assert_eq!(result.sql, "UPDATE `t`\nSET `$1` = ?\nWHERE `t`.`id` = ?");
+            assert_eq!(result.params.len(), 2);
+        }
+
         // Postgres dialect (DollarNumber placeholders) for chunk parameter tests
         struct PgDialect;
         impl SqlDialect for PgDialect {
@@ -4992,5 +5040,66 @@ mod tests {
                 .text
                 .contains("OVERRIDING")
         );
+    }
+    fn rewrite(
+        dialect: &QuotingTestDialect,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> super::GeneratedMutation {
+        super::rewrite_placeholders_if_needed(dialect, sql.to_string(), params, false)
+            .expect("rewrite must succeed")
+    }
+
+    #[test]
+    fn rewrite_placeholders_skips_backtick_identifier_for_question_mark_style() {
+        let dialect = quoting_dialect(
+            '`',
+            '`',
+            crate::sql::dialect::PlaceholderStyle::QuestionMark,
+        );
+        let result = rewrite(
+            &dialect,
+            "UPDATE `t`\nSET `$1` = $1\nWHERE `id` = $2",
+            vec![Value::Text("x".to_string()), Value::Int(5)],
+        );
+
+        assert_eq!(result.sql, "UPDATE `t`\nSET `$1` = ?\nWHERE `id` = ?");
+        assert_eq!(
+            result.params,
+            vec![Value::Text("x".to_string()), Value::Int(5)]
+        );
+    }
+
+    #[test]
+    fn rewrite_placeholders_skips_bracket_identifier_for_at_sign_style() {
+        let dialect = quoting_dialect('[', ']', crate::sql::dialect::PlaceholderStyle::AtSign);
+        let result = rewrite(
+            &dialect,
+            "UPDATE [t]\nSET [$1] = $1\nWHERE [id] = $2",
+            vec![Value::Text("x".to_string()), Value::Int(5)],
+        );
+
+        assert_eq!(result.sql, "UPDATE [t]\nSET [$1] = @p1\nWHERE [id] = @p2");
+    }
+
+    #[test]
+    fn rewrite_placeholders_treats_multi_digit_placeholder_as_one_token() {
+        let params: Vec<Value> = (1..=10).map(Value::Int).collect();
+        let sql =
+            "SELECT * FROM t WHERE a = $1 AND b = $10 AND c IN ($2, $3, $4, $5, $6, $7, $8, $9)";
+
+        let at_sign = quoting_dialect('[', ']', crate::sql::dialect::PlaceholderStyle::AtSign);
+        assert_eq!(
+            rewrite(&at_sign, sql, params.clone()).sql,
+            "SELECT * FROM t WHERE a = @p1 AND b = @p10 AND c IN (@p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9)"
+        );
+
+        let question = quoting_dialect(
+            '`',
+            '`',
+            crate::sql::dialect::PlaceholderStyle::QuestionMark,
+        );
+        let result = rewrite(&question, "WHERE a = $1 AND b = $10", params.clone());
+        assert_eq!(result.sql, "WHERE a = ? AND b = ?");
     }
 }
