@@ -1462,6 +1462,7 @@ tres stores separados (config.db, state.db, audit.sqlite).
   `AuditRepository` maneja los audit events con `AuditEventDto`.
 - `legacy.rs`: importa archivos JSON legacy a SQLite en el primer inicio
   (idempotente, rastreado en `sys_legacy_imports`)
+- Límite: solo `dbflux_storage` accede a la base de datos interna `dbflux.db` y no expone ningún tipo de conexión. Los demás crates usan los accesores de `StorageRuntime` y los repositorios (los tests usan `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary` lo verifica; el código que lee un archivo SQLite propio del usuario figura en `scripts/storage_boundary_allowlist.txt`.
 
 **Orden de import de JSON legacy**: Auth/proxy/SSH primero, luego connection
 profiles (orden de dependencia de FK). Fuentes de import:

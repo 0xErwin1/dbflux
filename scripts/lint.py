@@ -10,6 +10,7 @@ Usage:
     scripts/lint.py fmt [--check]
     scripts/lint.py clippy [extra cargo arguments...]
     scripts/lint.py mouse-down
+    scripts/lint.py storage-boundary [--root DIR]
 
 Arguments given to `clippy` are passed to cargo verbatim before `--`, for
 example `--locked --features "sqlite,postgres"` or `--tests`.
@@ -19,6 +20,18 @@ under `crates/` that is not listed in `scripts/mouse_down_allowlist.txt`.
 Activations belong in `on_click`, which runs on release and is exposed to
 assistive technology as a click action; `on_mouse_down` is reserved for press
 semantics such as drag starts, resize grips and focus guards.
+
+`storage-boundary` keeps every SQLite access to the internal `dbflux.db` inside
+`crates/dbflux_storage`. Rule (a): `rusqlite` may not be a key in any section of
+a `crates/*/Cargo.toml`, nor appear as a word in a `crates/*/**/*.rs` file,
+outside `dbflux_storage`, unless the file (or a directory prefix ending in `/`)
+is listed in `scripts/storage_boundary_allowlist.txt`; lines that start with
+`//` (comments and doc comments) are skipped, so prose never counts. Rule (b):
+inside `crates/dbflux_storage/src`, an item with plain `pub` visibility
+(`pub fn` signature, `pub type`, `pub use`, `pub` struct field) may not name
+`Connection`, `OwnedConnection` or `Transaction`; `#[cfg(test)]` modules are
+skipped. Rule (b) has no allowlist and never looks at error types.
+`--root DIR` scans another tree, which is how the scanner is tested.
 """
 
 import argparse
@@ -34,6 +47,17 @@ MOUSE_DOWN_ALLOWLIST = ROOT / "scripts" / "mouse_down_allowlist.txt"
 LEFT_MOUSE_DOWN = re.compile(r"\.on_mouse_down\(\s*(?:gpui::)?MouseButton::Left\b")
 FUNCTION_HEADER = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)")
 TEST_MODULE_HEADER = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+STORAGE_ALLOWLIST_NAME = "storage_boundary_allowlist.txt"
+STORAGE_CRATE = "dbflux_storage"
+RUSQLITE_WORD = re.compile(r"\brusqlite\b")
+RUSQLITE_MANIFEST_KEY = re.compile(r"^\s*(?:\"rusqlite\"|'rusqlite'|rusqlite)\s*[=.]")
+RUSQLITE_MANIFEST_TABLE = re.compile(r"^\s*\[[^\]]*\.\s*(?:\"rusqlite\"|'rusqlite'|rusqlite)\s*\]")
+CONNECTION_TYPE = re.compile(r"\b(?:Connection|OwnedConnection|Transaction)\b")
+PUBLIC_ITEM = re.compile(r"^\s*pub\s+(?!\()")
+PUBLIC_FN = re.compile(r"^\s*pub\s+(?:(?:const|async|unsafe|extern(?:\s+\"[^\"]*\")?)\s+)*fn\b")
+PUBLIC_TYPE_OR_USE = re.compile(r"^\s*pub\s+(?:type|use)\b")
+PUBLIC_TUPLE_STRUCT = re.compile(r"^\s*pub\s+struct\s+\w+(?:<[^>]*>)?\s*\(")
+PUBLIC_FIELD = re.compile(r"^\s*pub\s+\w+\s*:(?!:)")
 
 
 def first_party_packages() -> list[str]:
@@ -75,9 +99,9 @@ def run(command: list[str]) -> int:
     return subprocess.run(command, cwd=ROOT).returncode
 
 
-def is_test_path(path: Path) -> bool:
+def is_test_path(path: Path, root: Path = ROOT) -> bool:
     """Whether a source file only holds tests: a `tests/` directory or a `tests.rs` module."""
-    relative = path.relative_to(ROOT)
+    relative = path.relative_to(root)
 
     return "tests" in relative.parts[:-1] or path.stem == "tests" or path.stem.endswith("_tests")
 
@@ -222,6 +246,228 @@ def check_mouse_down() -> int:
     return 0
 
 
+STORAGE_RULE_A_FIX = (
+    "SQLite access to the internal database belongs in dbflux_storage. Call a StorageRuntime "
+    "accessor or a repository method (production code) or a dbflux_storage::test_support helper "
+    "(tests), and add one there if none fits. The allowlist is only for code that reads a user's "
+    "own SQLite file, never dbflux.db"
+)
+STORAGE_RULE_B_FIX = (
+    "dbflux_storage must not hand out connections. Make the item pub(crate) and expose a "
+    "repository or StorageRuntime method that performs the operation"
+)
+
+
+def storage_rust_files(root: Path, inside_storage: bool) -> list[Path]:
+    """List the `.rs` files under `crates/`, either only the storage crate or everything else."""
+    storage = root / "crates" / STORAGE_CRATE
+    files = []
+
+    for path in sorted((root / "crates").rglob("*.rs")):
+        if path.is_relative_to(storage) == inside_storage:
+            files.append(path)
+
+    return files
+
+
+def manifest_hits(path: Path) -> list[int]:
+    """One-based lines of a manifest that declare `rusqlite` as a dependency key or table."""
+    hits = []
+
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+
+        if RUSQLITE_MANIFEST_KEY.match(line) or RUSQLITE_MANIFEST_TABLE.match(line):
+            hits.append(number)
+
+    return hits
+
+
+def rusqlite_hits(root: Path) -> dict[str, list[int]]:
+    """Map each manifest or source file outside `dbflux_storage` to its `rusqlite` hit lines."""
+    found: dict[str, list[int]] = {}
+    storage = root / "crates" / STORAGE_CRATE
+
+    for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+        if manifest.parent == storage:
+            continue
+
+        lines = manifest_hits(manifest)
+        if lines:
+            found[manifest.relative_to(root).as_posix()] = lines
+
+    for path in storage_rust_files(root, inside_storage=False):
+        lines = [
+            number
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            if not line.lstrip().startswith("//") and RUSQLITE_WORD.search(line)
+        ]
+        if lines:
+            found[path.relative_to(root).as_posix()] = lines
+
+    return found
+
+
+def collect_signature(lines: list[str], start: int, stops: str, track_depth: bool) -> str:
+    """Join source lines from `start` until a stop character, skipping comments.
+
+    With `track_depth` the stop only counts outside `<>`, `()` and `[]`, so a
+    field such as `pub map: HashMap<String, Connection>,` ends at its own comma.
+    """
+    text = []
+    depth = 0
+
+    for line in lines[start:]:
+        code = line.split("//", 1)[0].replace("->", " ")
+
+        for index, character in enumerate(code):
+            if character in "<([":
+                depth += 1
+            elif character in ">)]":
+                depth -= 1
+            elif character in stops and (not track_depth or depth <= 0):
+                text.append(code[:index])
+                return " ".join(text)
+
+        text.append(code)
+
+    return " ".join(text)
+
+
+def public_connection_hits(root: Path) -> list[tuple[str, int, str]]:
+    """Find plain-`pub` storage items whose signature names a SQLite connection type.
+
+    Returns (path, one-based line, first line of the item). `pub(crate)`,
+    `pub(super)` and `pub(in ...)` items never match, and `#[cfg(test)]`
+    modules and test files are skipped.
+    """
+    hits = []
+    storage_source = root / "crates" / STORAGE_CRATE / "src"
+
+    for path in sorted(storage_source.rglob("*.rs")):
+        if is_test_path(path, root):
+            continue
+
+        lines = path.read_text(encoding="utf-8").split("\n")
+        excluded = test_module_lines(lines)
+        relative = path.relative_to(root).as_posix()
+
+        for index, line in enumerate(lines):
+            if index in excluded or line.lstrip().startswith("//") or not PUBLIC_ITEM.match(line):
+                continue
+
+            if PUBLIC_FN.match(line):
+                signature = collect_signature(lines, index, "{;", track_depth=False)
+            elif PUBLIC_TYPE_OR_USE.match(line) or PUBLIC_TUPLE_STRUCT.match(line):
+                signature = collect_signature(lines, index, ";", track_depth=False)
+            elif PUBLIC_FIELD.match(line):
+                signature = collect_signature(lines, index, ",;{}", track_depth=True)
+            else:
+                continue
+
+            if CONNECTION_TYPE.search(signature):
+                hits.append((relative, index + 1, line.strip()))
+
+    return hits
+
+
+def read_storage_allowlist(root: Path) -> dict[str, str] | None:
+    """Parse `path: reason` entries; a path ending in `/` covers a directory prefix.
+
+    Returns None after printing the offending lines when an entry is malformed.
+    """
+    allowlist = root / "scripts" / STORAGE_ALLOWLIST_NAME
+    allowed: dict[str, str] = {}
+    malformed = []
+
+    if not allowlist.exists():
+        return allowed
+
+    for number, raw in enumerate(allowlist.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        parts = [part.strip() for part in line.split(":", 1)]
+        if len(parts) != 2 or not all(parts):
+            malformed.append(f"{allowlist.name}:{number}: expected `path: reason`")
+            continue
+
+        allowed[parts[0]] = parts[1]
+
+    if malformed:
+        print("\n".join(malformed), file=sys.stderr)
+        return None
+
+    return allowed
+
+
+def crate_of(path: str) -> str:
+    """The crate directory name of a repository-relative `crates/<name>/...` path."""
+    return path.split("/")[1]
+
+
+def check_storage_boundary(root: Path = ROOT) -> int:
+    """Fail on `rusqlite` outside dbflux_storage, on public connection types in it, and on stale entries."""
+    allowed = read_storage_allowlist(root)
+    if allowed is None:
+        return 1
+
+    hits = rusqlite_hits(root)
+    errors = []
+    unlisted: dict[str, list[int]] = {}
+    covered_entries: set[str] = set()
+
+    for path, lines in sorted(hits.items()):
+        entries = [entry for entry in allowed if path == entry or (entry.endswith("/") and path.startswith(entry))]
+        covered_entries.update(entries)
+        if not entries:
+            unlisted[path] = lines
+
+    for path, lines in unlisted.items():
+        locations = ", ".join(str(line) for line in lines)
+        errors.append(f"rule (a) {path}: rusqlite outside dbflux_storage (lines {locations})")
+
+    public_hits = public_connection_hits(root)
+    for path, line, item in public_hits:
+        errors.append(f"rule (b) {path}:{line}: public item names a SQLite connection type: {item}")
+
+    stale = sorted(entry for entry in allowed if entry not in covered_entries)
+    for entry in stale:
+        errors.append(f"allowlist {entry}: stale entry, no rusqlite hit in that file or directory")
+
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+
+        by_crate: dict[str, list[int]] = {}
+        for path in unlisted:
+            by_crate.setdefault(crate_of(path), [0, 0])[0] += 1
+        for path, _, _ in public_hits:
+            by_crate.setdefault(crate_of(path), [0, 0])[1] += 1
+        for name, (rule_a, rule_b) in sorted(by_crate.items()):
+            print(f"  {name}: rule (a) {rule_a} file(s), rule (b) {rule_b} item(s)", file=sys.stderr)
+
+        if unlisted:
+            print(f"rule (a) fix: {STORAGE_RULE_A_FIX}.", file=sys.stderr)
+        if public_hits:
+            print(f"rule (b) fix: {STORAGE_RULE_B_FIX}.", file=sys.stderr)
+
+        print(
+            f"storage-boundary: {len(errors)} problem(s): {len(unlisted)} file(s) with rusqlite outside "
+            f"dbflux_storage, {len(public_hits)} public connection item(s), {len(stale)} stale allowlist entr"
+            f"{'y' if len(stale) == 1 else 'ies'}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"storage-boundary: {len(hits)} allowlisted user-database file(s), "
+        "no rusqlite outside dbflux_storage and no public connection types"
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run rustfmt, clippy, or static checks on first-party crates only (never vendor/)."
@@ -242,13 +488,24 @@ def main() -> int:
         help="Fail on left-button on_mouse_down handlers missing from scripts/mouse_down_allowlist.txt",
     )
 
+    storage_parser = subcommands.add_parser(
+        "storage-boundary",
+        help="Fail on rusqlite outside crates/dbflux_storage and on public connection types inside it",
+    )
+    storage_parser.add_argument(
+        "--root", type=Path, default=ROOT, help="Scan this tree instead of the repository (scanner tests)"
+    )
+
     arguments, extra = parser.parse_known_args()
 
-    if arguments.command in ("fmt", "mouse-down") and extra:
+    if arguments.command in ("fmt", "mouse-down", "storage-boundary") and extra:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
 
     if arguments.command == "mouse-down":
         return check_mouse_down()
+
+    if arguments.command == "storage-boundary":
+        return check_storage_boundary(arguments.root.resolve())
 
     packages = package_arguments(first_party_packages())
 
