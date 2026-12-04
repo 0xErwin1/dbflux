@@ -162,6 +162,7 @@ driver RPC 1.6 이상을 사용하고 드라이버가 `REQUEST_ROW_LIMIT`를 선
 | **Data grid font** | Same as editor, 또는 설치된 아무 글꼴 | Same as editor |
 | **Data grid font size** | 8~32 px, 소수 허용 | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **동작 줄이기** | 켜짐, 꺼짐 | 꺼짐 |
 
 **강조 색상**은 기본 버튼, 선택된 체크박스, 진행 표시줄, 텍스트 커서, 선택
 영역, 포커스 링, 선택된 행(사이드바와 데이터 그리드)과 그 hover, pressed, 텍스트
@@ -321,6 +322,14 @@ Cloudflare가 엣지에서 판별한 대략적인 국가를 저장합니다. 수
 표시할 수 있습니다. 다른 컨텍스트를 상속하는 컨텍스트(편집기는 전역을 상속)는
 자신이 가리지 않는 상속 바인딩도 함께 나열합니다. 전체 기본 키맵은
 [키보드 참조](KEYBOARD.md)에 문서화되어 있습니다.
+
+**키 힌트.** 페이지 맨 위의 키 힌트 그룹은 키 시퀀스가 대기 중일 때 다음에
+올 수 있는 키를 나열하는 which-key 팝업을 설정합니다. **키 힌트 표시**로 켜고
+끄고, **스타일**로 가운데 아일랜드, 상태 표시줄 위의 전체 폭 바 또는 한 열짜리
+모서리 목록을 고르고, **지연**으로 표시 전에 기다리는 시간(밀리초)을 정하고,
+**순서**로 키맵 순서를 유지하거나 알파벳순으로 정렬하고, **표시 조건**으로
+리더 키에만 한정하거나 결과 그리드의 `d d`와 `y y` 같은 모든 대기 시퀀스에
+표시합니다. 모든 변경은 즉시 적용되고 저장됩니다.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/settings/keybindings-dark.webp">

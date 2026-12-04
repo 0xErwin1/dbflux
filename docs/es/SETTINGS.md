@@ -178,6 +178,7 @@ Theme, color de acento, densidad, idioma, fuentes y barras de desplazamiento. Gu
 | **Fuente de la tabla de datos** | Igual que el editor o cualquier fuente instalada | Igual que el editor |
 | **Tamaño de fuente de la tabla de datos** | De 8 a 32 px, admite decimales | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **Reducir movimiento** | Activado, Desactivado | Desactivado |
 
 **Color de acento** controla los botones primarios, las casillas marcadas, la
 barra de progreso, el cursor de texto, la selección, el anillo de foco y las
@@ -362,6 +363,17 @@ tecla o predicado de contexto con el campo de texto, o muestra un solo contexto
 con el filtro de contexto. Un contexto que hereda de otro (el Editor hereda de
 Global) también lista los bindings heredados que no sombrea. El keymap por
 defecto completo está documentado en [Referencia de teclado](KEYBOARD.md).
+
+**Indicaciones de teclas.** El grupo Indicaciones de teclas, arriba de la
+página, configura el popup which-key que lista las teclas que pueden venir a
+continuación mientras una secuencia está pendiente. **Mostrar indicaciones de
+teclas** lo enciende y apaga, **Estilo** elige la isla centrada, la barra de
+ancho completo sobre la barra de estado o la lista de una columna en la
+esquina, **Retardo** fija cuánto espera antes de mostrarse (en milisegundos),
+**Orden** mantiene el orden del mapa de teclas u ordena las entradas
+alfabéticamente, y **Mostrar con** lo limita a la tecla líder o lo muestra
+para cada secuencia pendiente, como `d d` e `y y` en la cuadrícula de
+resultados. Cada cambio se aplica y se guarda al instante.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/settings/keybindings-dark.webp">

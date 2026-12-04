@@ -4399,6 +4399,11 @@ hooks:
   tab:
     intro: 설정 -> 훅에서 구성한 재사용 가능한 훅을 선택하세요.
     lua_process_run_note: 선택한 훅은 Lua process.run을 사용하도록 설정하며 사용자 권한으로 외부 프로그램을 실행할 수 있습니다.
+key_hints:
+  leader: "리더"
+  cancel: 다른 키를 누르면 취소됩니다
+  more: "+%{count}개 더 보기"
+  group: "바인딩 %{count}개"
 language:
   native_name: 한국어
 login:
@@ -4974,6 +4979,9 @@ settings:
     mcp_approval_notifications:
       label: "MCP 에이전트가 승인을 요청하면 알림"
       hint: "데스크톱 알림을 표시하며, DBFlux가 활성 상태일 때는 앱 내 알림으로 표시합니다."
+    reduce_motion:
+      label: "동작 줄이기"
+      hint: "인터페이스 변경을 애니메이션 없이 즉시 표시합니다."
     share_stable_db:
       label: 안정 데이터베이스 사용
       error: 공유 데이터베이스 설정을 업데이트하지 못했습니다
@@ -5003,6 +5011,32 @@ settings:
     title: "키보드 단축키"
     subtitle: "컨텍스트별 모든 명령과 키. 연필을 눌러 새 키 조합을 기록합니다."
     filter_placeholder: "명령 또는 키로 필터"
+    key_hints:
+      group: "키 힌트"
+      enabled:
+        label: "키 힌트 표시"
+        hint: "키 시퀀스가 대기 중일 때 다음에 올 수 있는 키를 나열합니다."
+      style:
+        label: "스타일"
+        island: 아일랜드
+        bar: 바
+        corner: 모서리
+      delay:
+        label: "지연"
+        hint: "모든 트리거에 대해 표시하기 전에 기다리는 시간입니다."
+        unit: "ms"
+      order:
+        label: "순서"
+        keymap: "키맵 순서"
+        alphabetical: 알파벳순
+        hint: "알파벳순은 키 기준으로 정렬합니다."
+      scope:
+        label: "표시 조건"
+        leader_only: "리더 키만"
+        any_pending: "대기 중인 모든 키"
+        hint: "대기 중인 모든 키는 결과 그리드의 d d와 y y도 포함합니다."
+    bindings:
+      group: 바인딩
     binding_count:
       one: "바인딩 1개"
       many: "바인딩 %{count}개"

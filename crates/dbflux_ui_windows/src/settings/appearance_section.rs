@@ -103,6 +103,7 @@ impl GeneralSection {
             GeneralFormRow::GridFontFamily,
             GeneralFormRow::GridFontSize,
             GeneralFormRow::Scrollbars,
+            GeneralFormRow::ReduceMotion,
             GeneralFormRow::SaveButton,
         ]
     }
@@ -361,6 +362,15 @@ impl GeneralSection {
                         this.gen_settings.scrollbar_visibility =
                             Self::scrollbar_visibility_for_index(index)
                     },
+                    cx,
+                ))
+                .child(self.render_gen_checkbox(
+                    "reduce-motion",
+                    dbflux_i18n::t!("settings.general.reduce_motion.label"),
+                    Some(dbflux_i18n::t!("settings.general.reduce_motion.hint")),
+                    self.gen_settings.reduce_motion,
+                    GeneralFormRow::ReduceMotion,
+                    |this, value, _cx| this.gen_settings.reduce_motion = value,
                     cx,
                 )),
             &self.form_scroll,

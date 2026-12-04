@@ -196,6 +196,8 @@ impl MigrationRegistry {
         registry.register(mod_051_general_settings_accent_color::MigrationImpl);
         registry.register(mod_052_general_settings_mcp_approval_notifications::MigrationImpl);
         registry.register(mod_053_snp_snippets::MigrationImpl);
+        registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
+        registry.register(mod_055_general_settings_key_hints::MigrationImpl);
         registry
     }
 
@@ -443,6 +445,8 @@ mod mod_050_cfg_telemetry;
 mod mod_051_general_settings_accent_color;
 mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
+mod mod_054_general_settings_reduce_motion;
+mod mod_055_general_settings_key_hints;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -1189,6 +1193,8 @@ mod tests {
             "051_general_settings_accent_color",
             "052_general_settings_mcp_approval_notifications",
             "053_snp_snippets",
+            "054_general_settings_reduce_motion",
+            "055_general_settings_key_hints",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

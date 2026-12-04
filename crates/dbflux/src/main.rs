@@ -519,6 +519,8 @@ fn run_gui() {
         let font_settings =
             dbflux_ui_base::app_state_entity::resolve_font_settings(&general_settings, cx);
         dbflux_ui::theme::init_with_settings(theme_setting, style_setting, font_settings, cx);
+        cx.set_reduce_motion(general_settings.reduce_motion);
+        dbflux_ui_base::app_state_entity::publish_key_hint_settings(&app_state, cx);
 
         let channel = dbflux_core::ReleaseChannel::current();
 

@@ -5,11 +5,11 @@ use dbflux_components::controls::{Checkbox, Dropdown, Input, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{SegmentedControl, SegmentedItem, Text};
 use dbflux_components::tokens::{Fields, ui};
-use dbflux_ui_base::AppStateChanged;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
 use dbflux_ui_base::settings_writer::persist_general_settings;
 use dbflux_ui_base::toast::{Toast, now_hms};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+use dbflux_ui_base::{AppStateChanged, AppStateEntity};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::select::Select;
@@ -44,6 +44,7 @@ impl GeneralSection {
             current.editor_font_family != saved.editor_font_family,
             current.grid_font_family != saved.grid_font_family,
             current.scrollbar_visibility != saved.scrollbar_visibility,
+            current.reduce_motion != saved.reduce_motion,
         ];
 
         let general_setting_changes = [
@@ -354,6 +355,10 @@ impl GeneralSection {
             Some(GeneralFormRow::PauseRefreshOnError) => {
                 self.gen_settings.auto_refresh_pause_on_error =
                     !self.gen_settings.auto_refresh_pause_on_error;
+                cx.notify();
+            }
+            Some(GeneralFormRow::ReduceMotion) => {
+                self.gen_settings.reduce_motion = !self.gen_settings.reduce_motion;
                 cx.notify();
             }
             Some(GeneralFormRow::McpApprovalNotifications) => {
@@ -888,7 +893,30 @@ impl GeneralSection {
 
         self.commit_general_settings(window, cx);
     }
+}
 
+/// Makes `settings` the live general settings of the running app and
+/// writes them to storage through the single settings writer. Shared by the
+/// General page's save and by the Keybindings page's immediate-apply Key
+/// hints group, so both persist the same way. `on_saved` runs on the
+/// foreground once the write finishes; the writer reports a failed write
+/// itself, so callers must not report it again.
+pub(super) fn apply_and_persist_general_settings(
+    app_state: &Entity<AppStateEntity>,
+    settings: dbflux_core::GeneralSettings,
+    on_saved: impl FnOnce(bool, &mut App) + 'static,
+    cx: &mut App,
+) {
+    // Open code editors pick up settings such as Vim mode from this event.
+    app_state.update(cx, |state, cx| {
+        state.update_general_settings(settings.clone());
+        cx.emit(AppStateChanged);
+    });
+
+    persist_general_settings(app_state, settings, on_saved, cx);
+}
+
+impl GeneralSection {
     /// Applies `gen_settings` to the running app and writes them to storage.
     /// Shared by the General and Appearance pages, which each validate only
     /// the fields they show.
@@ -903,11 +931,20 @@ impl GeneralSection {
             .workspace_inspector_width_px;
         self.gen_settings.workspace_inspector_width_px = inspector_width;
 
-        // Open code editors pick up settings such as Vim mode from this event.
-        self.app_state.update(cx, |state, cx| {
-            state.update_general_settings(self.gen_settings.clone());
-            cx.emit(AppStateChanged);
-        });
+        apply_and_persist_general_settings(
+            &self.app_state,
+            self.gen_settings.clone(),
+            |saved, cx| {
+                if saved {
+                    Toast::success(dbflux_i18n::t!("settings.general.save.success"))
+                        .meta_right(now_hms())
+                        .push(cx);
+                }
+            },
+            cx,
+        );
+
+        cx.set_reduce_motion(self.gen_settings.reduce_motion);
 
         // The theme applied below reads the accents from this global.
         dbflux_components::theme::set_accent_overrides(
@@ -925,20 +962,6 @@ impl GeneralSection {
             self.gen_settings.theme,
             self.gen_settings.style,
             Some(window),
-            cx,
-        );
-
-        // The writer reports a failed write itself.
-        persist_general_settings(
-            &self.app_state,
-            self.gen_settings.clone(),
-            |saved, cx| {
-                if saved {
-                    Toast::success(dbflux_i18n::t!("settings.general.save.success"))
-                        .meta_right(now_hms())
-                        .push(cx);
-                }
-            },
             cx,
         );
     }

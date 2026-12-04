@@ -149,6 +149,7 @@ where
             .child(
                 div()
                     .id("command-palette-container")
+                    .debug_selector(|| "command-palette-container".to_string())
                     .relative()
                     .w(PaletteMetrics::WIDTH)
                     .max_w_full()
@@ -197,8 +198,10 @@ where
                                 )
                             }),
                     )
-                    .child(Self::render_footer(cx)),
+                    .child(Self::render_footer(cx))
+                    .pop_in("command-palette-container-enter"),
             )
+            .scrim_in("command-palette-overlay-enter")
             .into_any_element()
     }
 }

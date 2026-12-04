@@ -139,6 +139,12 @@ fn save_general_settings_to(
         accent_dark: settings.accent_dark.map(dbflux_core::AccentColor::to_hex),
         accent_light: settings.accent_light.map(dbflux_core::AccentColor::to_hex),
         mcp_approval_notifications: i32::from(settings.mcp_approval_notifications),
+        reduce_motion: i32::from(settings.reduce_motion),
+        key_hints_enabled: i32::from(settings.key_hints_enabled),
+        key_hints_style: key_hints_style_to_storage(settings.key_hints_style).to_string(),
+        key_hints_delay_ms: i64::from(settings.key_hints_delay_ms),
+        key_hints_order: key_hints_order_to_storage(settings.key_hints_order).to_string(),
+        key_hints_scope: key_hints_scope_to_storage(settings.key_hints_scope).to_string(),
         updated_at: String::new(),
     };
     repo.upsert(&dto)?;
@@ -1191,6 +1197,15 @@ fn load_general_settings(
         accent_dark: accent_from_storage(dto.accent_dark.as_deref()),
         accent_light: accent_from_storage(dto.accent_light.as_deref()),
         mcp_approval_notifications: dto.mcp_approval_notifications != 0,
+        reduce_motion: dto.reduce_motion != 0,
+        key_hints_enabled: dto.key_hints_enabled != 0,
+        key_hints_style: key_hints_style_from_storage(&dto.key_hints_style),
+        key_hints_delay_ms: GeneralSettings::clamp_key_hints_delay_ms(
+            u32::try_from(dto.key_hints_delay_ms)
+                .unwrap_or(GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS),
+        ),
+        key_hints_order: key_hints_order_from_storage(&dto.key_hints_order),
+        key_hints_scope: key_hints_scope_from_storage(&dto.key_hints_scope),
     }
 }
 
@@ -1271,6 +1286,59 @@ fn scrollbar_visibility_from_storage(visibility: &str) -> dbflux_core::Scrollbar
         "on_hover" => dbflux_core::ScrollbarVisibility::OnHover,
         "always" => dbflux_core::ScrollbarVisibility::Always,
         _ => dbflux_core::ScrollbarVisibility::WhileScrolling,
+    }
+}
+
+fn key_hints_style_to_storage(style: dbflux_core::KeyHintStyleSetting) -> &'static str {
+    match style {
+        dbflux_core::KeyHintStyleSetting::Island => "island",
+        dbflux_core::KeyHintStyleSetting::Bar => "bar",
+        dbflux_core::KeyHintStyleSetting::Corner => "corner",
+    }
+}
+
+/// Maps a storage `key_hints_style` string to `KeyHintStyleSetting`.
+///
+/// Unknown values fall back to `Island`, the default style.
+fn key_hints_style_from_storage(style: &str) -> dbflux_core::KeyHintStyleSetting {
+    match style {
+        "bar" => dbflux_core::KeyHintStyleSetting::Bar,
+        "corner" => dbflux_core::KeyHintStyleSetting::Corner,
+        _ => dbflux_core::KeyHintStyleSetting::Island,
+    }
+}
+
+fn key_hints_order_to_storage(order: dbflux_core::KeyHintOrderSetting) -> &'static str {
+    match order {
+        dbflux_core::KeyHintOrderSetting::Keymap => "keymap",
+        dbflux_core::KeyHintOrderSetting::Alphabetical => "alphabetical",
+    }
+}
+
+/// Maps a storage `key_hints_order` string to `KeyHintOrderSetting`.
+///
+/// Unknown values fall back to `Keymap`, the default order.
+fn key_hints_order_from_storage(order: &str) -> dbflux_core::KeyHintOrderSetting {
+    match order {
+        "alphabetical" => dbflux_core::KeyHintOrderSetting::Alphabetical,
+        _ => dbflux_core::KeyHintOrderSetting::Keymap,
+    }
+}
+
+fn key_hints_scope_to_storage(scope: dbflux_core::KeyHintScopeSetting) -> &'static str {
+    match scope {
+        dbflux_core::KeyHintScopeSetting::LeaderOnly => "leader_only",
+        dbflux_core::KeyHintScopeSetting::AnyPending => "any_pending",
+    }
+}
+
+/// Maps a storage `key_hints_scope` string to `KeyHintScopeSetting`.
+///
+/// Unknown values fall back to `LeaderOnly`, the default scope.
+fn key_hints_scope_from_storage(scope: &str) -> dbflux_core::KeyHintScopeSetting {
+    match scope {
+        "any_pending" => dbflux_core::KeyHintScopeSetting::AnyPending,
+        _ => dbflux_core::KeyHintScopeSetting::LeaderOnly,
     }
 }
 
@@ -2874,6 +2942,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -2977,6 +3051,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
         runtime
@@ -3208,6 +3288,141 @@ mod tests {
         super::save_general_settings(&runtime, &loaded.general_settings).expect("save");
         let dto = runtime.general_settings().get().expect("dto").expect("row");
         assert_eq!(dto.mcp_approval_notifications, 0);
+    }
+
+    #[test]
+    fn reduce_motion_defaults_off_and_round_trips_through_save_and_load() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let loaded = load_config(&runtime).expect("load default configuration");
+        assert!(!loaded.general_settings.reduce_motion);
+
+        let mut settings = loaded.general_settings;
+        settings.reduce_motion = true;
+        settings.mcp_approval_notifications = false;
+        super::save_general_settings(&runtime, &settings).expect("save");
+
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 1);
+        assert_eq!(dto.mcp_approval_notifications, 0);
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(reloaded.general_settings.reduce_motion);
+        assert!(!reloaded.general_settings.mcp_approval_notifications);
+
+        settings.reduce_motion = false;
+        super::save_general_settings(&runtime, &settings).expect("save off");
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 0);
+    }
+
+    #[test]
+    fn key_hints_round_trip_with_non_default_values_in_every_column() {
+        use dbflux_core::{KeyHintOrderSetting, KeyHintScopeSetting, KeyHintStyleSetting};
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let loaded = load_config(&runtime).expect("load default configuration");
+        assert!(loaded.general_settings.key_hints_enabled);
+        assert_eq!(
+            loaded.general_settings.key_hints_style,
+            KeyHintStyleSetting::Island
+        );
+        assert_eq!(loaded.general_settings.key_hints_delay_ms, 200);
+        assert_eq!(
+            loaded.general_settings.key_hints_order,
+            KeyHintOrderSetting::Keymap
+        );
+        assert_eq!(
+            loaded.general_settings.key_hints_scope,
+            KeyHintScopeSetting::LeaderOnly
+        );
+
+        let mut settings = loaded.general_settings;
+        settings.key_hints_enabled = false;
+        settings.key_hints_style = KeyHintStyleSetting::Corner;
+        settings.key_hints_delay_ms = 1500;
+        settings.key_hints_order = KeyHintOrderSetting::Alphabetical;
+        settings.key_hints_scope = KeyHintScopeSetting::AnyPending;
+        settings.reduce_motion = true;
+        settings.mcp_approval_notifications = false;
+        super::save_general_settings(&runtime, &settings).expect("save");
+
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.key_hints_enabled, 0);
+        assert_eq!(dto.key_hints_style, "corner");
+        assert_eq!(dto.key_hints_delay_ms, 1500);
+        assert_eq!(dto.key_hints_order, "alphabetical");
+        assert_eq!(dto.key_hints_scope, "any_pending");
+        assert_eq!(dto.reduce_motion, 1, "reduce_motion keeps its own column");
+        assert_eq!(
+            dto.mcp_approval_notifications, 0,
+            "mcp_approval_notifications keeps its own column"
+        );
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(!reloaded.general_settings.key_hints_enabled);
+        assert_eq!(
+            reloaded.general_settings.key_hints_style,
+            KeyHintStyleSetting::Corner
+        );
+        assert_eq!(reloaded.general_settings.key_hints_delay_ms, 1500);
+        assert_eq!(
+            reloaded.general_settings.key_hints_order,
+            KeyHintOrderSetting::Alphabetical
+        );
+        assert_eq!(
+            reloaded.general_settings.key_hints_scope,
+            KeyHintScopeSetting::AnyPending
+        );
+        assert!(reloaded.general_settings.reduce_motion);
+        assert!(!reloaded.general_settings.mcp_approval_notifications);
+    }
+
+    #[test]
+    fn key_hints_delay_clamps_to_the_supported_range_on_load() {
+        use dbflux_core::KeyHintStyleSetting;
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let settings = dbflux_core::GeneralSettings {
+            key_hints_style: KeyHintStyleSetting::Bar,
+            ..dbflux_core::GeneralSettings::default()
+        };
+        super::save_general_settings(&runtime, &settings).expect("save a valid row");
+
+        runtime
+            .general_settings()
+            .upsert(&GeneralSettingsDto {
+                key_hints_delay_ms: 9999,
+                ..runtime
+                    .general_settings()
+                    .get()
+                    .expect("read dto")
+                    .expect("general settings row")
+            })
+            .expect("store a too-large delay");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        assert_eq!(
+            loaded.general_settings.key_hints_delay_ms,
+            dbflux_core::GeneralSettings::MAX_KEY_HINTS_DELAY_MS
+        );
+
+        runtime
+            .general_settings()
+            .upsert(&GeneralSettingsDto {
+                key_hints_delay_ms: -5,
+                ..runtime
+                    .general_settings()
+                    .get()
+                    .expect("read dto")
+                    .expect("general settings row")
+            })
+            .expect("store a negative delay");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        assert_eq!(
+            loaded.general_settings.key_hints_delay_ms,
+            dbflux_core::GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS
+        );
     }
 
     #[test]
@@ -3480,6 +3695,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
         runtime

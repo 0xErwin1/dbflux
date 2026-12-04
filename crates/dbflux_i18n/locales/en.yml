@@ -4399,6 +4399,11 @@ hooks:
   tab:
     intro: Select reusable hooks configured in Settings -> Hooks
     lua_process_run_note: Selected hook enables Lua process.run and can execute external programs with your user permissions
+key_hints:
+  leader: Leader
+  cancel: any other key cancels
+  more: "+%{count} more"
+  group: "%{count} bindings"
 language:
   native_name: English
 login:
@@ -4974,6 +4979,9 @@ settings:
     mcp_approval_notifications:
       label: "Notify when an MCP agent requests approval"
       hint: "Shows a desktop notification, or a toast when DBFlux is focused."
+    reduce_motion:
+      label: "Reduce motion"
+      hint: "Show interface changes instantly instead of animating them."
     share_stable_db:
       label: Use the stable database
       error: Failed to update the shared-database setting
@@ -5003,6 +5011,32 @@ settings:
     title: "Keyboard shortcuts"
     subtitle: "Every command and its keys, by context. Press the pencil to record a new chord."
     filter_placeholder: "Filter by command or key"
+    key_hints:
+      group: "Key hints"
+      enabled:
+        label: "Show key hints"
+        hint: "List the keys that can come next while a key sequence is pending."
+      style:
+        label: "Style"
+        island: Island
+        bar: Bar
+        corner: Corner
+      delay:
+        label: "Delay"
+        hint: "Wait before showing, for every trigger."
+        unit: "ms"
+      order:
+        label: "Order"
+        keymap: "Keymap order"
+        alphabetical: Alphabetical
+        hint: "Alphabetical sorts by key."
+      scope:
+        label: "Show for"
+        leader_only: "Leader key only"
+        any_pending: "Any pending keys"
+        hint: "Any pending keys also covers d d and y y in the results grid."
+    bindings:
+      group: Bindings
     binding_count:
       one: "1 binding"
       many: "%{count} bindings"
