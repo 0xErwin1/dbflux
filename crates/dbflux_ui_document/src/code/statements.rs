@@ -144,12 +144,59 @@ fn marker_offset(buffer: &str, range: &Range<usize>) -> usize {
         return range.start;
     };
 
-    let stripped = dbflux_core::strip_leading_comments(segment);
-    if stripped.is_empty() {
-        return range.start;
+    match first_token_offset(segment) {
+        Some(offset) => range.start + offset,
+        None => range.start,
+    }
+}
+
+/// Offset in `segment` of the first byte that is not whitespace or part of a
+/// `--` line comment or a `/* */` block comment, `None` when there is none
+/// (only comments, or an unterminated block comment). Block comments nest,
+/// as the statement splitter counts them.
+fn first_token_offset(segment: &str) -> Option<usize> {
+    let bytes = segment.as_bytes();
+    let mut index = 0;
+
+    while let Some(rest) = bytes.get(index..).filter(|rest| !rest.is_empty()) {
+        if rest.starts_with(b"--") {
+            index += rest.iter().position(|&byte| byte == b'\n')?;
+        } else if rest.starts_with(b"/*") {
+            index += block_comment_len(rest)?;
+        } else if rest.first().is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        } else {
+            return Some(index);
+        }
     }
 
-    range.start + (segment.len() - stripped.len())
+    None
+}
+
+/// Length of the nested block comment at the start of `rest`, `None` when
+/// it is never closed.
+fn block_comment_len(rest: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = 0;
+
+    while index < rest.len() {
+        let pair = rest.get(index..index + 2);
+
+        if pair == Some(b"/*") {
+            depth += 1;
+            index += 2;
+        } else if pair == Some(b"*/") {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return Some(index);
+            }
+        } else {
+            index += 1;
+        }
+    }
+
+    None
 }
 
 /// Caption of one statement: its lines in the buffer and the tables it
@@ -340,8 +387,8 @@ impl CodeDocument {
 #[cfg(test)]
 mod tests {
     use super::{
-        cursor_statement, guard_offers_script, is_transaction_boundary, result_statement_captions,
-        run_summary_label, statement_at_cursor,
+        cursor_statement, guard_offers_script, is_transaction_boundary, marker_offset,
+        result_statement_captions, run_summary_label, statement_at_cursor,
     };
     use dbflux_core::QueryLanguage;
 
@@ -517,6 +564,39 @@ mod tests {
         let captions = result_statement_captions(&QueryLanguage::Sql, buffer, buffer, Some(0), 1);
 
         assert_eq!(captions, vec![Some("Statement L4–5 · orders".to_string())]);
+    }
+
+    const NESTED: &str = "/* outer\n/* inner */\nouter */\nSELECT 1;";
+
+    #[test]
+    fn a_nested_block_comment_keeps_the_marker_on_the_sql_line() {
+        let ranges = QueryLanguage::Sql
+            .statement_ranges(NESTED)
+            .expect("SQL has a splitter");
+        let range = ranges.first().expect("one statement");
+
+        assert_eq!(Some(marker_offset(NESTED, range)), NESTED.find("SELECT 1"));
+    }
+
+    #[test]
+    fn a_nested_block_comment_keeps_the_caption_on_the_sql_line() {
+        let captions = result_statement_captions(&QueryLanguage::Sql, NESTED, NESTED, Some(0), 1);
+
+        assert_eq!(captions, vec![Some("Statement L4–4".to_string())]);
+    }
+
+    #[test]
+    fn the_marker_skips_flat_comments_and_stays_put_without_sql() {
+        let buffer = "-- a\n/* b */\n  SELECT 1";
+        let range = 0..buffer.len();
+        assert_eq!(Some(marker_offset(buffer, &range)), buffer.find("SELECT"));
+
+        let only_comments = "-- a\n/* b */";
+        assert_eq!(marker_offset(only_comments, &(0..only_comments.len())), 0);
+
+        let unterminated = "SELECT 1;\n/* open";
+        let range = 10..unterminated.len();
+        assert_eq!(marker_offset(unterminated, &range), 10);
     }
 
     #[test]
