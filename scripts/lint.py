@@ -60,6 +60,10 @@ PUBLIC_TUPLE_STRUCT = re.compile(r"^\s*pub\s+struct\s+\w+(?:<[^>]*>)?\s*\(")
 PUBLIC_FIELD = re.compile(r"^\s*pub\s+\w+\s*:(?!:)")
 PUBLIC_TRAIT = re.compile(r"^\s*pub\s+(?:unsafe\s+)?trait\b")
 TRAIT_METHOD = re.compile(r"^\s*(?:(?:const|async|unsafe)\s+)*fn\b")
+PUBLIC_ENUM = re.compile(r"^\s*pub\s+enum\b")
+ENUM_PAYLOAD = re.compile(r"\(([^()]*)\)|:\s*([^,{}]*)")
+RUST_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
+BLOCK_COMMENT = re.compile(r"/\*.*?\*/")
 
 
 def first_party_packages() -> list[str]:
@@ -315,7 +319,9 @@ def collect_signature(lines: list[str], start: int, stops: str, track_depth: boo
     """Join source lines from `start` until a stop character, skipping comments.
 
     With `track_depth` the stop only counts outside `<>`, `()` and `[]`, so a
-    field such as `pub map: HashMap<String, Connection>,` ends at its own comma.
+    field such as `pub map: HashMap<String, Connection>,` ends at its own comma
+    and the semicolon of an array type such as `[u8; 32]` does not end a
+    signature.
     """
     text = []
     depth = 0
@@ -337,6 +343,52 @@ def collect_signature(lines: list[str], start: int, stops: str, track_depth: boo
     return " ".join(text)
 
 
+def structural_code(line: str) -> str:
+    """The line without string and character literals and comments.
+
+    Braces inside a literal or a comment do not open or close a block. A
+    lifetime such as `'a` is not a character literal and stays as it is.
+    """
+    code = RUST_LITERAL.sub("", line)
+    code = BLOCK_COMMENT.sub("", code)
+    return code.split("//", 1)[0]
+
+
+def item_body(lines: list[str], start: int) -> str:
+    """The text of the braced body of the item declared at `start`, on one line."""
+    text = []
+    depth = 0
+    opened = False
+
+    for line in lines[start:]:
+        code = structural_code(line)
+
+        if opened:
+            text.append(code)
+        elif "{" in code:
+            text.append(code.split("{", 1)[1])
+
+        depth += code.count("{") - code.count("}")
+        opened = opened or "{" in code
+
+        if opened and depth <= 0:
+            break
+
+    return " ".join(text)
+
+
+def enum_names_connection(lines: list[str], start: int) -> bool:
+    """Whether a variant of the enum at `start` carries a connection type.
+
+    Only payloads count, tuple fields and the types of named fields, so a
+    variant that is merely called `Connection` does not match.
+    """
+    return any(
+        CONNECTION_TYPE.search(tuple_fields or field_type or "")
+        for tuple_fields, field_type in ENUM_PAYLOAD.findall(item_body(lines, start))
+    )
+
+
 def trait_method_hits(lines: list[str], start: int) -> list[int]:
     """Indexes of the methods of the trait declared at `start` that name a connection type.
 
@@ -348,10 +400,10 @@ def trait_method_hits(lines: list[str], start: int) -> list[int]:
     opened = False
 
     for index in range(start, len(lines)):
-        code = lines[index].split("//", 1)[0]
+        code = structural_code(lines[index])
 
         if opened and depth == 1 and TRAIT_METHOD.match(code):
-            signature = collect_signature(lines, index, "{;", track_depth=False)
+            signature = collect_signature(lines, index, "{;", track_depth=True)
             if CONNECTION_TYPE.search(signature):
                 hits.append(index)
 
@@ -393,10 +445,15 @@ def public_connection_hits(root: Path) -> list[tuple[str, int, str]]:
                 )
                 continue
 
+            if PUBLIC_ENUM.match(line):
+                if enum_names_connection(lines, index):
+                    hits.append((relative, index + 1, line.strip()))
+                continue
+
             if PUBLIC_FN.match(line):
-                signature = collect_signature(lines, index, "{;", track_depth=False)
+                signature = collect_signature(lines, index, "{;", track_depth=True)
             elif PUBLIC_TYPE_OR_USE.match(line) or PUBLIC_TUPLE_STRUCT.match(line):
-                signature = collect_signature(lines, index, ";", track_depth=False)
+                signature = collect_signature(lines, index, ";", track_depth=True)
             elif PUBLIC_FIELD.match(line):
                 signature = collect_signature(lines, index, ",;{}", track_depth=True)
             else:
