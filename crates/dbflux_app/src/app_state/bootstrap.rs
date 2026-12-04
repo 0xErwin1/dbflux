@@ -446,15 +446,15 @@ impl AppState {
         audit_service: &dbflux_audit::AuditService,
         storage_runtime: &dbflux_storage::bootstrap::StorageRuntime,
     ) -> McpRuntime {
-        let approval_store: Box<dyn dbflux_approval::PendingExecutionStore> =
+        let approval_store: Arc<dyn dbflux_approval::PendingExecutionStore> =
             match storage_runtime.pending_executions() {
-                Ok(store) => Box::new(store),
+                Ok(store) => Arc::new(store),
                 Err(e) => {
                     log::error!(
                         "Failed to open pending executions store; \
                          approvals will not survive restart: {e}"
                     );
-                    Box::new(dbflux_approval::InMemoryPendingExecutionStore::default())
+                    Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default())
                 }
             };
         McpRuntime::new(audit_service.clone(), approval_store)

@@ -23,7 +23,7 @@ fn local_request(state: &mut AppState, tool_id: &str) -> PendingExecutionSummary
 /// What the standalone `dbflux mcp` process does: a second handle on the same
 /// database file creates the request, with no call into this `AppState`.
 fn request_from_another_process(state: &AppState, tool_id: &str) {
-    let mut store = state
+    let store = state
         .storage_runtime()
         .pending_executions()
         .expect("second store handle on the same database");

@@ -2600,7 +2600,7 @@ mod alter_table_integration_tests {
 
         let mut runtime = McpRuntime::new(
             audit_service,
-            Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+            Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
         );
 
         for role in builtin_roles() {

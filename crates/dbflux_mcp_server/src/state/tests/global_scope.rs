@@ -2,6 +2,7 @@
 //! `create_global_assignments`.
 
 use dbflux_mcp::{McpRuntime, builtin_policies, builtin_roles};
+use std::sync::Arc;
 
 use crate::state::create_global_assignments;
 
@@ -15,7 +16,7 @@ fn runtime_with_clients(file_name: &str, client_ids: &[&str]) -> McpRuntime {
         dbflux_audit::AuditService::new_sqlite(&path).expect("audit service should initialize");
     let mut runtime = McpRuntime::new(
         audit,
-        Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
     );
 
     for role in builtin_roles() {
