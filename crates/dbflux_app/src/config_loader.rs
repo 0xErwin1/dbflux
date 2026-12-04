@@ -2083,6 +2083,7 @@ mod tests {
     };
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_storage::repositories::general_settings::GeneralSettingsDto;
+    use dbflux_storage::test_support;
     use uuid::Uuid;
 
     fn command_hook(command: &str) -> ConnectionHook {
@@ -2702,13 +2703,12 @@ mod tests {
             .insert("user".to_string(), dbflux_core::ValueRef::env("DB_USER"));
         save_profiles(&runtime, std::slice::from_ref(&profile)).expect("save sourced profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        let updated = conn
-            .execute(
-                "UPDATE cfg_connection_profile_value_refs SET env_key = NULL WHERE profile_id = ?1 AND ref_key = 'password'",
-                [profile.id.to_string()],
-            )
-            .expect("corrupt the dotenv row");
+        let updated = test_support::execute(
+            &runtime,
+            "UPDATE cfg_connection_profile_value_refs SET env_key = NULL WHERE profile_id = ?1 AND ref_key = 'password'",
+            &[profile.id.to_string().into()],
+        )
+        .expect("corrupt the dotenv row");
         assert_eq!(updated, 1);
 
         let loaded = load_config(&runtime).expect("load configuration").profiles;
@@ -3512,9 +3512,11 @@ mod tests {
         super::save_auth_profiles(&runtime, std::slice::from_ref(&auth_profile))
             .expect("save auth profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields")
-            .expect("break the fields table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields",
+        )
+        .expect("break the fields table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!(
@@ -3547,9 +3549,11 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_services RENAME TO broken_services")
-            .expect("break the services table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_services RENAME TO broken_services",
+        )
+        .expect("break the services table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!("an unreadable service list must fail the load"),
@@ -3566,9 +3570,11 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_service_args RENAME TO broken_args")
-            .expect("break the service args table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_service_args RENAME TO broken_args",
+        )
+        .expect("break the service args table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!("a service whose args cannot be read must fail the load"),
@@ -3582,8 +3588,7 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_service_env RENAME TO broken_env")
+        test_support::execute_batch(&runtime, "ALTER TABLE cfg_service_env RENAME TO broken_env")
             .expect("break the service env table");
 
         let error = match load_config(&runtime) {
@@ -3611,15 +3616,18 @@ mod tests {
     #[test]
     fn auth_row_with_invalid_id_is_skipped_even_when_its_fields_cannot_be_read() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
              VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
-            [],
+            &[],
         )
         .expect("insert invalid-id row");
-        conn.execute_batch("ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields")
-            .expect("break the fields table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields",
+        )
+        .expect("break the fields table");
 
         let loaded = load_config(&runtime).expect("an invalid-id row must be skipped");
 
@@ -3629,24 +3637,23 @@ mod tests {
     #[test]
     fn saving_auth_profiles_keeps_the_rows_skipped_on_load() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
              VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
-            [],
+            &[],
         )
         .expect("insert invalid-id row");
 
         let loaded = load_config(&runtime).expect("load configuration");
         super::save_auth_profiles(&runtime, &loaded.auth_profiles).expect("save auth profiles");
 
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count rows");
+        let remaining = test_support::query_i64(
+            &runtime,
+            "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
+            &[],
+        )
+        .expect("count rows");
         assert_eq!(remaining, 1, "the skipped row must survive the save");
     }
 
@@ -3675,9 +3682,11 @@ mod tests {
         super::save_proxy_profiles(&runtime, &[with_auth, without_auth])
             .expect("save proxy profiles");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_proxy_auth RENAME TO broken_proxy_auth")
-            .expect("break the proxy auth table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_proxy_auth RENAME TO broken_proxy_auth",
+        )
+        .expect("break the proxy auth table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!(
@@ -3700,12 +3709,17 @@ mod tests {
         });
         save_profiles(&runtime, std::slice::from_ref(&profile)).expect("save profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_connection_profile_hooks RENAME TO broken_hooks")
-            .expect("break the hooks table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_connection_profile_hooks RENAME TO broken_hooks",
+        )
+        .expect("break the hooks table");
         let loaded = load_config(&runtime).expect("load configuration");
-        conn.execute_batch("ALTER TABLE broken_hooks RENAME TO cfg_connection_profile_hooks")
-            .expect("restore the hooks table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE broken_hooks RENAME TO cfg_connection_profile_hooks",
+        )
+        .expect("restore the hooks table");
 
         // The next edit saves whatever was loaded.
         save_profiles(&runtime, &loaded.profiles).expect("save loaded profiles");
@@ -3801,16 +3815,11 @@ mod tests {
     #[test]
     fn load_config_defaults_legacy_service_rows_to_driver_kind() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms) VALUES (?1, ?2, ?3, ?4)",
-            [
-                "legacy-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-            ],
+            dbflux_storage::sql_values!["legacy-socket", "1", "dbflux-driver-host", "5000"],
         )
             .expect("insert legacy service row");
 
@@ -3897,17 +3906,11 @@ mod tests {
     #[test]
     fn load_config_defaults_unknown_service_kind_to_driver() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
-            [
-                "unknown-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-                "mystery_kind",
-            ],
+            dbflux_storage::sql_values!["unknown-socket", "1", "dbflux-driver-host", "5000", "mystery_kind"],
         )
         .expect("insert unknown-kind service row");
 
@@ -3920,17 +3923,11 @@ mod tests {
     #[test]
     fn load_config_defaults_missing_api_contract_to_driver_rpc_baseline() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
-            [
-                "driver-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-                "driver",
-            ],
+            dbflux_storage::sql_values!["driver-socket", "1", "dbflux-driver-host", "5000", "driver"],
         )
         .expect("insert driver service row");
 
@@ -3946,14 +3943,14 @@ mod tests {
     #[test]
     fn load_config_ignores_out_of_range_api_contract_versions() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             &format!(
                 "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind, api_family, api_major, api_minor) VALUES ('driver-socket', 1, 'dbflux-driver-host', 5000, 'driver', 'driver_rpc', {}, -1)",
                 i64::from(u16::MAX) + 1,
             ),
-            [],
+            &[],
         )
         .expect("insert malformed api contract row");
 

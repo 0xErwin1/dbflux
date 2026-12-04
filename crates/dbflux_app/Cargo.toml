@@ -83,5 +83,8 @@ lua = ["dbflux_lua"]
 aws = ["dbflux_aws", "dbflux_ssm", "dbflux_mcp_server?/aws"]
 mcp = ["dbflux_approval", "dbflux_mcp", "dbflux_mcp_server", "dbflux_policy", "dbflux_core/mcp"]
 
+[dev-dependencies]
+dbflux_storage = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

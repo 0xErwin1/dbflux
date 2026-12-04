@@ -1,6 +1,7 @@
 use super::*;
 use dbflux_core::observability::usage::UsageFeature;
 use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::test_support;
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
         .expect("clock")
@@ -89,12 +90,10 @@ fn usage_ticket(
         .expect("ticket")
 }
 fn fail_writes(storage: &StorageRuntime) {
-    storage.dbflux_db().execute_batch("CREATE TRIGGER fail_telemetry BEFORE UPDATE ON cfg_telemetry BEGIN SELECT RAISE(FAIL, 'fixture'); END;").expect("failure injection");
+    test_support::execute_batch(storage, "CREATE TRIGGER fail_telemetry BEFORE UPDATE ON cfg_telemetry BEGIN SELECT RAISE(FAIL, 'fixture'); END;").expect("failure injection");
 }
 fn restore_writes(storage: &StorageRuntime) {
-    storage
-        .dbflux_db()
-        .execute_batch("DROP TRIGGER fail_telemetry;")
+    test_support::execute_batch(storage, "DROP TRIGGER fail_telemetry;")
         .expect("restore fixture writes");
 }
 #[test]
@@ -139,19 +138,19 @@ fn telemetry_bridge_batches_six_once_and_ack_preserves_newer_credits() {
         assert!(!ticket.clone().record(feature).expect("duplicate"));
         assert!(usage_ticket(&mut scheduler).record(feature).expect("fresh"));
     }
-    let revision_before: i64 = storage
-        .dbflux_db()
-        .query_row("SELECT revision FROM cfg_telemetry WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .expect("revision");
+    let revision_before = test_support::query_i64(
+        &storage,
+        "SELECT revision FROM cfg_telemetry WHERE id=1",
+        &[],
+    )
+    .expect("revision");
     scheduler.flush_usage(now()).expect("atomic batch");
-    let revision_after: i64 = storage
-        .dbflux_db()
-        .query_row("SELECT revision FROM cfg_telemetry WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .expect("revision");
+    let revision_after = test_support::query_i64(
+        &storage,
+        "SELECT revision FROM cfg_telemetry WHERE id=1",
+        &[],
+    )
+    .expect("revision");
     assert_eq!(revision_after, revision_before + 1);
     let ping = job(&mut scheduler, now());
     scheduler
@@ -284,7 +283,7 @@ fn telemetry_failed_withdrawal_cancels_queued_basic_before_storage() {
         .complete(acknowledged(&ping), now())
         .expect("ping");
     let basic = job(&mut scheduler, now());
-    storage.dbflux_db().execute_batch("CREATE TRIGGER fail_telemetry BEFORE UPDATE ON cfg_telemetry BEGIN SELECT RAISE(FAIL, 'fixture'); END;").expect("failure injection");
+    fail_writes(&storage);
     assert_eq!(
         scheduler.set_basic(false, now()),
         Err(TelemetryError::Storage)
@@ -1154,17 +1153,12 @@ fn telemetry_completion_storage_failure_releases_lease_without_acknowledging() {
     scheduler.disclosure_dismissed(now()).expect("dismiss");
     let queued = job(&mut scheduler, now());
     let completion = acknowledged(&queued);
-    let connection = storage.dbflux_db();
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .expect("injected transaction contention");
+    fail_writes(&storage);
     assert_eq!(
         scheduler.complete(completion, now()),
         Err(TelemetryError::Storage)
     );
-    connection
-        .execute_batch("ROLLBACK")
-        .expect("end injected contention");
+    restore_writes(&storage);
     let retry = job(&mut scheduler, now());
     assert_eq!(retry.payload(), queued.payload());
 }
