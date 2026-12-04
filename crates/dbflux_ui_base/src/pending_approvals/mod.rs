@@ -20,10 +20,15 @@ mod tests;
 /// Reads the queue off the foreground and, once it arrives, stores it as the
 /// snapshot. The caller owns the returned task: dropping it before the read
 /// lands drops the read and leaves the snapshot as it was.
+///
+/// The task resolves to `None` when the read was superseded: a refresh or a
+/// decision that started later stored its result first, so this one is older
+/// than the snapshot and was discarded without touching it.
 pub fn read_pending_approvals(
     app_state: &Entity<AppStateEntity>,
     cx: &mut App,
-) -> Task<Result<Vec<PendingExecutionSummary>, String>> {
+) -> Task<Option<Result<Vec<PendingExecutionSummary>, String>>> {
+    let ticket = app_state.update(cx, |state, _| state.begin_pending_approvals_read());
     let queue = app_state.read(cx).pending_approvals_queue();
     let read = cx
         .background_executor()
@@ -34,13 +39,13 @@ pub fn read_pending_approvals(
         let listed = read.await;
         let snapshot = listed.clone();
 
-        app_state
+        let stored = app_state
             .update(cx, |state, _| {
-                state.store_pending_approvals_snapshot(snapshot)
+                state.store_pending_approvals_snapshot(ticket, snapshot)
             })
-            .ok();
+            .unwrap_or(false);
 
-        listed
+        stored.then_some(listed)
     })
 }
 
@@ -77,11 +82,11 @@ pub fn decide_pending_execution(
     on_done: impl FnOnce(Result<ApprovalOutcome, String>, &mut App) + 'static,
 ) -> bool {
     let pending_id = decision.pending_id().to_string();
-    let started = app_state.update(cx, |state, _| state.begin_pending_decision(&pending_id));
+    let claim = app_state.update(cx, |state, _| state.begin_pending_decision(&pending_id));
 
-    if !started {
+    let Some(claim) = claim else {
         return false;
-    }
+    };
 
     let queue = app_state.read(cx).pending_approvals_queue();
     let background = cx.background_executor().spawn(async move {
@@ -96,7 +101,7 @@ pub fn decide_pending_execution(
         let (decided, queue_after) = background.await;
 
         let result = app_state.update(cx, |state, cx| {
-            let result = state.complete_pending_decision(&pending_id, decided, queue_after);
+            let result = state.complete_pending_decision(claim, decided, queue_after);
 
             if result.is_ok() {
                 for event in state.drain_mcp_runtime_events() {

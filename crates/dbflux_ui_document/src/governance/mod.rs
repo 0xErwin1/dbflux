@@ -221,8 +221,20 @@ impl McpApprovalsView {
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let listed = read.await;
 
-            this.update(cx, |view, cx| view.apply_pending_list(listed, cx))
-                .ok();
+            this.update(cx, |view, cx| {
+                // A superseded read was discarded because a newer snapshot is
+                // stored; show that one instead of an older list.
+                let listed = listed.unwrap_or_else(|| {
+                    view.app_state
+                        .read(cx)
+                        .cached_mcp_pending_executions()
+                        .map(<[_]>::to_vec)
+                        .map_err(str::to_string)
+                });
+
+                view.apply_pending_list(listed, cx)
+            })
+            .ok();
         }));
     }
 
@@ -470,11 +482,14 @@ impl McpApprovalsView {
         let view = cx.entity().downgrade();
         let window_handle = window.window_handle();
         let app_state = self.app_state.clone();
+        let decided_id = decision.pending_id().to_string();
 
         decide_pending_execution(&app_state, decision, cx, move |result, cx| {
             let updated = window_handle
                 .update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| view.finish_decision(result, window, cx))
+                    view.update(cx, |view, cx| {
+                        view.finish_decision(&decided_id, result, window, cx)
+                    })
                 })
                 .and_then(|view_updated| view_updated);
 
@@ -484,8 +499,12 @@ impl McpApprovalsView {
         });
     }
 
+    /// Applies the outcome of the decision on `decided_id`. The reject-reason
+    /// input is cleared only when that call is still the selected one: a
+    /// reason typed for another call while this decision was in flight stays.
     fn finish_decision(
         &mut self,
+        decided_id: &str,
         result: Result<ApprovalOutcome, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -496,7 +515,10 @@ impl McpApprovalsView {
             return;
         }
 
-        self.clear_reject_reason(window, cx);
+        if self.selected_id.as_deref() == Some(decided_id) {
+            self.clear_reject_reason(window, cx);
+        }
+
         self.refresh(cx);
     }
 
@@ -1190,6 +1212,59 @@ mod tests {
         assert!(
             still_pending.iter().any(|entry| entry.id == pending_id),
             "typing r or a in the reason field must neither reject nor approve"
+        );
+    }
+
+    #[gpui::test]
+    fn a_decision_finishing_keeps_a_reason_typed_for_another_call(cx: &mut gpui::TestAppContext) {
+        let (view, app_state, first_id, window) = approvals_view_with_one_pending_call(cx);
+        let second_id = app_state.update(window, |state, _| {
+            state
+                .request_mcp_execution(
+                    "agent-b".to_string(),
+                    "conn-b".to_string(),
+                    "update_records".to_string(),
+                    ExecutionClassification::Write,
+                    serde_json::json!({ "table": "items" }),
+                )
+                .expect("queue a second pending execution")
+                .id
+        });
+        window.update(|_, cx| view.update(cx, |view, cx| view.refresh(cx)));
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| view.load_detail(&first_id, cx));
+        });
+
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.approve_selected(window, cx);
+                view.load_detail(&second_id, cx);
+                view.reject_reason.update(cx, |input, cx| {
+                    input.set_value("for the second call", window, cx);
+                });
+            });
+        });
+        window.run_until_parked();
+
+        let (selected, typed, still_pending) = window.update(|_, cx| {
+            (
+                view.read(cx).selected_id.clone(),
+                view.read(cx).reject_reason.read(cx).value().to_string(),
+                app_state
+                    .read(cx)
+                    .list_mcp_pending_executions()
+                    .expect("list pending executions"),
+            )
+        });
+        assert!(
+            still_pending.iter().all(|entry| entry.id != first_id),
+            "the first call was approved"
+        );
+        assert_eq!(selected, Some(second_id));
+        assert_eq!(
+            typed, "for the second call",
+            "finishing the first decision must not wipe the second call's reason"
         );
     }
 

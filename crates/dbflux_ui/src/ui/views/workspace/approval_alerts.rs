@@ -163,12 +163,19 @@ impl Workspace {
         self.approval_poll_read = Some(cx.spawn_in(window, async move |workspace, cx| {
             // A failed read is stored as the snapshot's error and read back
             // by `try_pending_approvals`, as before; only the timing changed.
-            read.await.ok();
+            // A superseded read (`None`) was discarded because a newer
+            // snapshot is already stored: skip it like a failed read, leave
+            // the announced-id set alone, and let the next tick observe the
+            // current snapshot, so no request is announced twice or missed.
+            let superseded = read.await.is_none();
 
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.approval_poll_in_flight = false;
-                    workspace.apply_polled_approvals(window, cx);
+
+                    if !superseded {
+                        workspace.apply_polled_approvals(window, cx);
+                    }
                 })
                 .ok();
         }));
