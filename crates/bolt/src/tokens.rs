@@ -1155,6 +1155,88 @@ impl ResultMetrics {
     pub const SEARCH_WIDTH: Rems = ui(240.0);
 }
 
+/// Geometry of `key_hints::KeyHints`, the pending-input hint's three styles.
+pub struct KeyHintMetrics;
+
+impl KeyHintMetrics {
+    /// Default delay before the hint appears. (200 ms)
+    pub const DEFAULT_DELAY: Duration = Duration::from_millis(200);
+
+    /// One entry column: its keycaps and label. (200 px)
+    pub const COLUMN_WIDTH: Pixels = px(200.0);
+    /// One entry row. (28 px)
+    pub const ROW_HEIGHT: Rems = ui(28.0);
+    /// Gap between an entry's keycaps and its label. (8 px)
+    pub const ENTRY_GAP: Pixels = px(8.0);
+    /// Horizontal padding of an entry cell. (6 px)
+    pub const ENTRY_PADDING_X: Pixels = px(6.0);
+    /// Narrowest a single-letter keycap draws before it yields to its label.
+    /// (10 px)
+    pub const KEYCAP_MIN_WIDTH: Pixels = px(10.0);
+    /// Entry label size. (12.5 px)
+    pub const ENTRY_FONT: Rems = ui(12.5);
+    /// Chevron of a grouped entry and the separator between the title row's
+    /// pending keycaps. (12 px)
+    pub const CHEVRON: Rems = ui(12.0);
+
+    /// Vertical padding of the island and corner surfaces. (10 px)
+    pub const SURFACE_PADDING_Y: Pixels = px(10.0);
+    /// Horizontal padding of the island and corner surfaces. (14 px)
+    pub const SURFACE_PADDING_X: Pixels = px(14.0);
+    /// Gap between the title row, the divider and the entry grid. (6 px)
+    pub const SURFACE_GAP: Pixels = px(6.0);
+    /// Title row height. (22 px)
+    pub const TITLE_HEIGHT: Rems = ui(22.0);
+    /// Title text size. (11.5 px)
+    pub const TITLE_FONT: Rems = ui(11.5);
+    /// Gap between the title row's items. (8 px)
+    pub const TITLE_GAP: Pixels = px(8.0);
+    /// Fill alpha of the tint wash behind a pending keycap. (0.14)
+    pub const PENDING_FILL_ALPHA: f32 = 0.14;
+
+    /// Distance from the bottom of the document area the island and corner
+    /// surfaces keep: the host's result footer (36 px) plus its 8 px gap.
+    pub const ISLAND_INSET: Rems = ui(44.0);
+    /// Side margin the island surface keeps inside the document area.
+    /// (16 px)
+    pub const ISLAND_MARGIN_X: Pixels = px(16.0);
+    /// Most columns the island surface draws at full width. (4)
+    pub const ISLAND_MAX_COLUMNS: usize = 4;
+    /// Most rows the island and bar draw before the last cell becomes
+    /// "+N more". (3)
+    pub const MAX_ROWS: usize = 3;
+    /// Column gap of the island and corner entry grids. (8 px)
+    pub const COLUMN_GAP: Pixels = px(8.0);
+
+    /// Vertical padding inside the bar band. (9 px)
+    pub const BAR_PADDING_Y: Pixels = px(9.0);
+    /// Horizontal padding inside the bar band. (12 px)
+    pub const BAR_PADDING_X: Pixels = px(12.0);
+    /// Gap between the bar's title slot, entry grid and cancel slot. (10 px)
+    pub const BAR_GAP: Pixels = px(10.0);
+    /// Fixed width of the bar's title slot. (104 px)
+    pub const BAR_TITLE_WIDTH: Rems = ui(104.0);
+    /// Fixed width of the bar's cancel slot. (124 px)
+    pub const BAR_CANCEL_WIDTH: Rems = ui(124.0);
+    /// Column gap of the bar's entry grid. (6 px)
+    pub const BAR_COLUMN_GAP: Pixels = px(6.0);
+
+    /// Corner surface width. (300 px)
+    pub const CORNER_WIDTH: Rems = ui(300.0);
+    /// Gap between the corner surface and the document area's right edge.
+    /// (16 px)
+    pub const CORNER_EDGE_INSET: Pixels = px(16.0);
+    /// Most of the document area height the corner column may grow to.
+    pub const CORNER_MAX_HEIGHT_FRACTION: f32 = 0.7;
+    /// Host chrome below the document area (the status bar) that the hint
+    /// cannot see when it sizes from the window viewport. (40 px)
+    pub const BOTTOM_CHROME_ALLOWANCE: Pixels = px(40.0);
+    /// Below this corner width the title row drops its cancel hint. (260 px)
+    pub const CANCEL_MIN_WIDTH: Pixels = px(260.0);
+    /// "+N more" cell: width of its centered ellipsis glyph. (24 px)
+    pub const MORE_ELLIPSIS_WIDTH: Pixels = px(24.0);
+}
+
 /// Geometry of the migrate wizard's Run phase, from the wizard design board.
 pub struct MigrateRunMetrics;
 

@@ -1,0 +1,42 @@
+{
+  "title": "DBFlux redesign: Which-key hint · dark",
+  "brief": "Customizable which-key hint for multi-key shortcuts (bolt-motion T10, S8, S10): while a key sequence is pending, a passive hint lists the keys that can come next and the command each runs, read from the live keymap so user overrides show. Three styles (Island, Bar, Corner) and four settings (Show key hints, Style, Delay, Order, Show for) under Settings → Keybindings → Key hints.",
+  "feature": "odd/tasks/bolt-motion.md",
+  "artboards": [
+    {
+      "file": "01-isl-which-key.html",
+      "title": "Island style: leader pressed in the editor",
+      "tradeoff": "Compact centered popup that teaches the eight Leader bindings and costs nothing when idle; lifted this round so it covers grid rows only and never a result-footer control.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "02-isl-which-key-states.html",
+      "title": "Every style, every state: group key, second level, single key, overflow, narrow, placement, comparison",
+      "tradeoff": "Island caps at three rows, Bar grows to three rows, Corner to 70% of the document height; each then shows “+N more” instead of scrolling because the hint takes no input.",
+      "width": 1920,
+      "height": 5655
+    },
+    {
+      "file": "03-isl-which-key-bar.html",
+      "title": "Bar style: leader pressed in the editor",
+      "tradeoff": "Flat band above the status bar with many columns in one row and the pending keys at the left; it is opaque over the bottom 47 px of every pane, so it hides the result footer while visible.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "04-isl-which-key-corner.html",
+      "title": "Corner style: leader pressed in the editor",
+      "tradeoff": "One-column popup at the bottom right that stays out of the center and scales to long lists; it covers the right side of the grid and the result toolbar’s search box while visible.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "05-isl-which-key-settings.html",
+      "title": "Settings → Keybindings → Key hints: dropdown open, and hints off",
+      "tradeoff": "A group at the top of the page keeps the five settings visible without scrolling but pushes the per-context binding lists down by about 360 px; variant B shows the rows disabled while Show key hints is off.",
+      "width": 1320,
+      "height": 1800
+    }
+  ]
+}

@@ -541,6 +541,49 @@ follows the pointer itself. A surface dismissed while the pointer still rests
 on its anchor waits for the pointer to leave and come back. Both timings are
 exported constants, so a test advances the gpui clock by them.
 
+### Key hints
+
+`bolt::key_hints` is the pending-input hint: while a keystroke sequence is
+open, one `KeyHints` entity per window lists the live keymap's bindings that
+continue the keys typed so far, so a user override shows without any product
+work. The product publishes the settings and the action-label resolver once
+and renders two slots:
+
+```rust
+bolt::key_hints::set_settings(bolt::key_hints::KeyHintSettings {
+    leader: Some(Keystroke::parse("space")?),
+    ..Default::default()
+}, cx);
+bolt::key_hints::install_labels(|action, cx| command_label(action), cx);
+
+let hints = cx.new(|cx| bolt::key_hints::KeyHints::new(window, cx));
+hints.read(cx).document_overlay(window, cx) // Island / Corner: last child of the document area
+hints.read(cx).bar(window, cx)              // Bar: directly above the status bar
+```
+
+The three styles share one model and one set of rules and differ only in
+placement and layout. **Island** (default) centers a popup surface above the
+document area's footer, wrapping entries into up to four 200 px columns and
+three rows. **Bar** is a flat full-width band above the status bar with as
+many columns as fit and up to three rows. **Corner** anchors one 300 px
+column to the bottom right, growing to at most 70% of the document height.
+In every style the last cell becomes `+N more` past the capacity, several
+bindings under one next key group into one entry (a chevron and `N
+bindings`), and the title row shows the pending keycaps, the leader word
+while the sequence is exactly the leader, and "any other key cancels".
+
+Visibility: the hint appears after the settings' delay — every newer
+keystroke restarts the timer through a generation counter — and hides at
+once when the sequence clears or has no continuation. While visible it
+pauses gpui's pending-input timeout so the sequence never flushes under the
+reader, and resumes it on hide. The hint is passive (no focus, no click
+handlers) and enters with `popover_in`.
+
+Actions get their labels only through the product's `install_labels`
+resolver; a binding without a label is skipped. Strings go through the text
+seam: `key_hints.leader`, `key_hints.cancel`, `key_hints.more` and
+`key_hints.group`.
+
 ## Reading colors
 
 A screen reads color roles from Bolt, never from a `gpui_component::Theme`
