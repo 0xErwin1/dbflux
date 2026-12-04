@@ -52,6 +52,7 @@ ui-automation = ["dbflux_ui_base/ui-automation"]
 vendored-openssl = ["dbflux_ssh/vendored-openssl"]
 
 [dev-dependencies]
+dbflux_storage = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }
 dbflux_ui_document = { workspace = true, features = ["test-support"] }

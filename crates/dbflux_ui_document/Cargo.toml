@@ -59,6 +59,7 @@ aws = ["dbflux_app/aws", "dbflux_ui_base/aws"]
 test-support = []
 
 [dev-dependencies]
+dbflux_storage = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 dbflux_components = { workspace = true, features = ["test-support"] }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }

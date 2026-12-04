@@ -5,7 +5,7 @@ use tokio::sync::RwLock;
 
 /// Helper to create a test ServerState with minimal setup
 pub(crate) fn create_test_state() -> ServerState {
-    // Use a temporary file for testing (in-memory doesn't work well with rusqlite's open pattern)
+    // Use a temporary file for testing (in-memory does not work with the open pattern)
     let temp_path = dbflux_audit::temp_sqlite_path("governance_test_audit.sqlite");
     let audit_service = dbflux_audit::AuditService::new_sqlite(&temp_path)
         .expect("failed to create test audit service");
@@ -1171,8 +1171,7 @@ async fn telemetry_audit_error_terminalizes_false_and_preserves_error() {
         scope_call(middleware.authorize_and_execute("list_connections", None,
             ExecutionClassification::Metadata, || async {
                 let path = runtime.read().await.audit_service().sqlite_path().to_path_buf();
-                let connection = rusqlite::Connection::open(path).expect("private audit fixture");
-                connection.execute_batch("CREATE TRIGGER fail_execution BEFORE INSERT ON aud_audit_events WHEN NEW.action = 'mcp_tool_execute' BEGIN SELECT RAISE(FAIL, 'private audit failure'); END;").expect("failure fixture");
+                dbflux_storage::test_support::execute_batch_at(&path, "CREATE TRIGGER fail_execution BEFORE INSERT ON aud_audit_events WHEN NEW.action = 'mcp_tool_execute' BEGIN SELECT RAISE(FAIL, 'private audit failure'); END;").expect("failure fixture");
                 Ok(CallToolResult::success(vec![to_json_content(&serde_json::json!({"connections": []}))?]))
             })).await
     }).await;
