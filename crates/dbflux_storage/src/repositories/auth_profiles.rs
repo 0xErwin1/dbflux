@@ -408,6 +408,120 @@ impl AuthProfileDto {
     }
 }
 
+/// Rebinds all `cfg_connection_profiles.auth_profile_id` rows that reference
+/// `old_id` to `new_id`, then deletes the `cfg_auth_profiles` row for `old_id`.
+///
+/// All SQL operations are wrapped in a single transaction. If verification fails
+/// (rebound count != referencing count before commit), the transaction is rolled
+/// back and an error is returned.
+///
+/// Foreign key enforcement is temporarily disabled for this connection because
+/// the new `auth_profile_id` values are deterministic UUIDs for virtual/reflected
+/// profiles — they do not have rows in `cfg_auth_profiles`. FK enforcement is
+/// restored after the commit (or rollback). This is safe because:
+/// - The SQLite pragma applies only to this connection.
+/// - The operation is atomic: either all rebinds + the delete commit, or nothing.
+pub fn rebind_references_and_delete(
+    runtime: &crate::bootstrap::StorageRuntime,
+    old_id: &str,
+    new_id: &str,
+) -> Result<usize, StorageError> {
+    // Use a fresh raw connection for the transaction to avoid shared-connection
+    // contention with repository-level connections.
+    let conn = runtime.open_dbflux_db()?;
+
+    // Disable FK enforcement before the transaction (SQLite requires this to be
+    // done outside any active transaction).
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .map_err(|source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        })?;
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        })?;
+
+    // Count connections referencing the old auth-profile ID.
+    let referencing_count: usize = tx
+        .query_row(
+            "SELECT COUNT(*) FROM cfg_connection_profiles WHERE auth_profile_id = ?1",
+            [old_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| n as usize)
+        .map_err(|source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        })?;
+
+    // Rebind connection profiles.
+    let rebound = tx
+        .execute(
+            "UPDATE cfg_connection_profiles SET auth_profile_id = ?2 WHERE auth_profile_id = ?1",
+            [old_id, new_id],
+        )
+        .map_err(|source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        })?;
+
+    // Verify: rebound count must match referencing count before commit.
+    if rebound != referencing_count {
+        tx.rollback().ok();
+        return Err(StorageError::Migration {
+            kind: "aws_config_reflect_migration".to_string(),
+            details: format!(
+                "rebind count mismatch for old_id={}: expected {}, got {}",
+                old_id, referencing_count, rebound
+            ),
+        });
+    }
+
+    // Also rebind access_params rows that reference the profile via the
+    // `auth_profile_id` param (for Managed access kind). These are string
+    // params in cfg_connection_profile_access_params; we update by value.
+    tx.execute(
+        "UPDATE cfg_connection_profile_access_params \
+         SET param_value = ?2 \
+         WHERE param_key = 'auth_profile_id' AND param_value = ?1",
+        [old_id, new_id],
+    )
+    .map_err(|source| StorageError::Sqlite {
+        path: "dbflux.db".into(),
+        source,
+    })?;
+
+    // Delete the now-redundant stored auth-profile row.
+    // Child fields in cfg_auth_profile_fields are deleted automatically via
+    // the ON DELETE CASCADE foreign key defined in migration 001.
+    tx.execute("DELETE FROM cfg_auth_profiles WHERE id = ?1", [old_id])
+        .map_err(|source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        })?;
+
+    tx.commit().map_err(|source| StorageError::Sqlite {
+        path: "dbflux.db".into(),
+        source,
+    })?;
+
+    // Re-enable FK enforcement after the transaction completes.
+    // Failure here is non-fatal for the migration itself (the connection will
+    // be dropped after this function returns), but log it for visibility.
+    if let Err(e) = conn.pragma_update(None, "foreign_keys", "ON") {
+        log::warn!(
+            "aws_config_reflect_migration: failed to re-enable foreign_keys after rebind: {}",
+            e
+        );
+    }
+
+    Ok(rebound)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

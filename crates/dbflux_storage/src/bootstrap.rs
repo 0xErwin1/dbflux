@@ -21,9 +21,13 @@ use crate::repositories::governance_settings::GovernanceSettingsRepository;
 use crate::repositories::hook_definitions::HookDefinitionRepository;
 use crate::repositories::keybinding_overrides::KeybindingOverridesRepository;
 use crate::repositories::proxy_profiles::ProxyProfileRepository;
+use crate::repositories::qry_saved_document_queries::DocumentQueryRepo;
+use crate::repositories::qry_saved_queries::SavedQueryRepo;
 use crate::repositories::saved_filters::SavedFiltersRepository;
+use crate::repositories::sch_schema_snapshots::SchemaSnapshotRepo;
 use crate::repositories::script_roots::ScriptRootsRepository;
 use crate::repositories::services::ServiceRepository;
+use crate::repositories::snp_snippets::SnippetRepo;
 use crate::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository;
 use crate::repositories::state::{
     query_history::QueryHistoryRepository, recent_items::RecentItemsRepository,
@@ -35,11 +39,27 @@ use crate::repositories::telemetry::TelemetryRepository;
 use crate::repositories::update_settings::UpdateSettingsRepository;
 use crate::repositories::viz_dashboard_panels::DashboardPanelsRepository;
 use crate::repositories::viz_dashboards::DashboardsRepository;
+use crate::repositories::viz_saved_chart_binding_y::SavedChartBindingYRepository;
+use crate::repositories::viz_saved_chart_series::SavedChartSeriesRepository;
 use crate::repositories::viz_saved_charts::SavedChartsRepository;
 use crate::sqlite;
 
 /// An owned database connection wrapped in Arc for shared access.
 pub type OwnedConnection = Arc<rusqlite::Connection>;
+
+/// The repositories [`StorageRuntime::shared_repositories`] builds over one
+/// shared connection.
+pub struct SharedRepositories {
+    pub saved_charts: SavedChartsRepository,
+    pub saved_chart_series: SavedChartSeriesRepository,
+    pub saved_chart_binding_y: SavedChartBindingYRepository,
+    pub dashboards: DashboardsRepository,
+    pub dashboard_panels: DashboardPanelsRepository,
+    pub saved_queries: SavedQueryRepo,
+    pub document_queries: DocumentQueryRepo,
+    pub snippets: SnippetRepo,
+    pub schema_snapshots: SchemaSnapshotRepo,
+}
 
 /// Holds the open connection for the unified DBFlux database.
 ///
@@ -435,6 +455,31 @@ impl StorageRuntime {
     ) -> Result<Arc<std::sync::Mutex<rusqlite::Connection>>, StorageError> {
         let conn = self.open_dbflux_db()?;
         Ok(Arc::new(std::sync::Mutex::new(conn)))
+    }
+
+    /// Creates the repositories that share one connection: saved charts with
+    /// their series and bindings, dashboards with their panels, saved queries,
+    /// snippets and schema snapshots.
+    ///
+    /// They serialize access through the same mutex, so a write through one is
+    /// visible to a read through another without waiting on a second
+    /// connection.
+    ///
+    /// Returns `Err` if a new database connection cannot be opened.
+    pub fn shared_repositories(&self) -> Result<SharedRepositories, StorageError> {
+        let connection = self.viz_connection()?;
+
+        Ok(SharedRepositories {
+            saved_charts: SavedChartsRepository::new(Arc::clone(&connection)),
+            saved_chart_series: SavedChartSeriesRepository::new(Arc::clone(&connection)),
+            saved_chart_binding_y: SavedChartBindingYRepository::new(Arc::clone(&connection)),
+            dashboards: DashboardsRepository::new(Arc::clone(&connection)),
+            dashboard_panels: DashboardPanelsRepository::new(Arc::clone(&connection)),
+            saved_queries: SavedQueryRepo::new(Arc::clone(&connection)),
+            document_queries: DocumentQueryRepo::new(Arc::clone(&connection)),
+            snippets: SnippetRepo::new(Arc::clone(&connection)),
+            schema_snapshots: SchemaSnapshotRepo::new(connection),
+        })
     }
 
     /// Creates a `SavedChartsRepository` backed by the unified database.

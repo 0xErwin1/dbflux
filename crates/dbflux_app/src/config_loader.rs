@@ -44,11 +44,7 @@ pub fn save_general_settings_at(
     db_path: &std::path::Path,
     settings: &GeneralSettings,
 ) -> Result<(), dbflux_storage::error::StorageError> {
-    let connection = dbflux_storage::sqlite::open_database(db_path)?;
-    // The repository takes the shared connection type; this one never leaves
-    // the thread that opened it.
-    #[allow(clippy::arc_with_non_send_sync)]
-    let repo = GeneralSettingsRepository::new(std::sync::Arc::new(connection));
+    let repo = GeneralSettingsRepository::open_at(db_path)?;
 
     save_general_settings_to(&repo, settings)
 }

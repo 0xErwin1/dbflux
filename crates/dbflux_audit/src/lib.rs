@@ -37,7 +37,7 @@ pub struct AuditEvent {
 #[derive(Debug, Error)]
 pub enum AuditError {
     #[error("audit database error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(String),
     #[error("audit serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("audit io error: {0}")]
@@ -69,7 +69,7 @@ impl From<AuditError> for EventSinkError {
 impl From<RepositoryError> for AuditError {
     fn from(err: RepositoryError) -> Self {
         match err {
-            RepositoryError::Sqlite { source } => AuditError::Sqlite(source),
+            RepositoryError::Sqlite { source } => AuditError::Sqlite(source.to_string()),
             RepositoryError::NotFound(msg) => AuditError::NotFound(msg),
             RepositoryError::Validation(msg) => AuditError::Validation(msg),
             RepositoryError::Serialization { source } => AuditError::Serialization(source),

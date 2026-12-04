@@ -25,7 +25,6 @@ use dbflux_mcp::{
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::paths as storage_paths;
 use dbflux_storage::repositories::governance_settings::GovernanceSettingsRepository;
-use dbflux_storage::sqlite as storage_sqlite;
 
 use crate::connection_cache::{CachedConnection, ConnectionCache};
 use crate::error_messages;
@@ -538,12 +537,14 @@ fn load_governance_into_runtime(
     Ok(governance)
 }
 
-fn open_config_db(_config_dir: Option<&std::path::Path>) -> Result<rusqlite::Connection, String> {
+fn open_governance_settings(
+    _config_dir: Option<&std::path::Path>,
+) -> Result<GovernanceSettingsRepository, String> {
     // Always use the unified dbflux.db for governance settings.
     let path = storage_paths::dbflux_db_path()
         .map_err(|e| format!("Failed to resolve unified dbflux.db path: {}", e))?;
 
-    storage_sqlite::open_database(&path)
+    GovernanceSettingsRepository::open_at(&path)
         .map_err(|e| error_messages::config_error("open unified database", Some(&path), e))
 }
 
@@ -1332,9 +1333,7 @@ fn default_db_config_for_kind(kind: dbflux_core::DbKind) -> dbflux_core::DbConfi
 fn load_governance_settings(
     config_dir: Option<&std::path::Path>,
 ) -> Result<GovernanceSettings, String> {
-    let conn = open_config_db(config_dir)?;
-    #[allow(clippy::arc_with_non_send_sync)]
-    let repo = GovernanceSettingsRepository::new(Arc::new(conn));
+    let repo = open_governance_settings(config_dir)?;
 
     // Load governance settings (mcp_enabled_by_default)
     let dto = repo
@@ -1626,13 +1625,10 @@ fn read_stored_read_only_flag(
     db_path: &std::path::Path,
     profile_id: &str,
 ) -> Result<Option<bool>, dbflux_storage::error::StorageError> {
-    let connection = storage_sqlite::open_database(db_path)?;
-
-    #[allow(clippy::arc_with_non_send_sync)]
     let repository =
-        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::new(
-            Arc::new(connection),
-        );
+        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+            db_path,
+        )?;
 
     Ok(repository.get(profile_id)?.map(|profile| profile.read_only))
 }

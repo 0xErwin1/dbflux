@@ -21,6 +21,18 @@ impl GovernanceSettingsRepository {
         Self { conn }
     }
 
+    /// Opens a repository over its own connection to the database at `path`,
+    /// for a caller that has no [`crate::StorageRuntime`] on its thread.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok(Self::new(connection))
+    }
+
     /// Borrows the underlying connection.
     fn conn(&self) -> &Connection {
         &self.conn

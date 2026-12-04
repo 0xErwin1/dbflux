@@ -2,12 +2,16 @@
 //!
 //! Uses the `aud_audit_events` table from the unified schema.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use crate::error::RepositoryError;
+use crate::error::{RepositoryError, StorageError};
+use crate::migrations::aud_schema;
+use crate::paths;
 use crate::repositories::traits::Repository;
 
 /// Extended DTO for audit events stored in the unified database.
@@ -406,6 +410,36 @@ impl AuditRepository {
     /// Creates a new repository with the given connection.
     pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
+    }
+
+    /// Opens a repository over its own connection to the database at `path`
+    /// and creates the `aud_audit_events` table when it does not exist yet.
+    ///
+    /// The audit log shares the WAL file with [`crate::StorageRuntime`] and
+    /// several processes can open it at once, so the connection waits on a
+    /// contended database instead of failing with `SQLITE_BUSY`.
+    pub fn open_at(path: &Path) -> Result<Self, StorageError> {
+        let sqlite_error = |source| StorageError::Sqlite {
+            path: path.to_path_buf(),
+            source,
+        };
+
+        let conn = Connection::open(path).map_err(sqlite_error)?;
+
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(sqlite_error)?;
+
+        // WAL must be set before any other operation so this connection is
+        // compatible with the ones StorageRuntime opens on the same file.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(sqlite_error)?;
+
+        aud_schema::create_aud_audit_events(&conn, false).map_err(sqlite_error)?;
+
+        paths::secure_file_permissions(path)?;
+        paths::secure_db_sidecars(path)?;
+
+        Ok(Self::new(Arc::new(Mutex::new(conn))))
     }
 
     /// Appends a new audit event with extended fields and returns the created record.
