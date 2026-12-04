@@ -466,21 +466,39 @@ pub struct GutterStatementStyle {
 }
 
 /// Statement decorations for a code editor's gutter: a run marker on the
-/// first line of every statement, and the statement under the cursor
+/// line of every statement's first executable token (see `marker_offsets`), and the statement under the cursor
 /// highlighted in the gutter with a bar, a fill and strong line numbers. The
 /// text area keeps the editor background.
 ///
 /// The ranges are byte ranges into the buffer in buffer order; the owner
 /// replaces them after every edit. Clicking a marker calls `on_run` with that
-/// statement's range.
+/// statement's full range.
 #[derive(Clone)]
 pub struct GutterStatements {
     pub ranges: Vec<Range<usize>>,
+    /// Offset of each range's first executable token, in `ranges` order. The
+    /// run marker is drawn on this offset's line, so leading comments inside a
+    /// range do not carry it. Missing or out-of-range entries fall back to the
+    /// range start.
+    pub marker_offsets: Vec<usize>,
     pub style: GutterStatementStyle,
     pub on_run: Rc<dyn Fn(Range<usize>, &mut Window, &mut App)>,
 }
 
 impl GutterStatements {
+    /// Where the run marker of the statement at `index` is drawn.
+    pub fn marker_offset(&self, index: usize) -> Option<usize> {
+        let range = self.ranges.get(index)?;
+
+        Some(
+            self.marker_offsets
+                .get(index)
+                .copied()
+                .filter(|offset| (range.start..=range.end).contains(offset))
+                .unwrap_or(range.start),
+        )
+    }
+
     /// The statement containing `offset`: its range with the `;` that ends
     /// it, so a cursor right after the separator still belongs to it.
     pub fn statement_at(&self, text: &Rope, offset: usize) -> Option<Range<usize>> {
