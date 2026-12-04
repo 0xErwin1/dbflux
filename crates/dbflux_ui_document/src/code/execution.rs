@@ -264,7 +264,11 @@ impl CodeDocument {
             // A lone BEGIN leaves a transaction open that later runs silently
             // join; a lone COMMIT or ROLLBACK ends nothing the script did.
             if statements::is_transaction_boundary(&statement) {
-                let statement_count = self.effective_language().statement_count(&query);
+                let statement_count = statements::script_statement_count(
+                    self.effective_language(),
+                    self.split_options(cx),
+                    &query,
+                );
                 let line = query
                     .get(..statement_start)
                     .map_or(0, |prefix| prefix.matches('\n').count())
@@ -354,7 +358,11 @@ impl CodeDocument {
     /// Returns `None` for a single statement or a driver that cannot execute
     /// batches, in which case no confirmation is shown.
     fn script_statement_count(&self, query: &str, cx: &Context<Self>) -> Option<usize> {
-        let count = self.effective_language().statement_count(query);
+        let count = statements::script_statement_count(
+            self.effective_language(),
+            self.split_options(cx),
+            query,
+        );
         if count <= 1 {
             return None;
         }
@@ -1893,9 +1901,13 @@ impl CodeDocument {
             1
         };
         let buffer = self.editor.input_state.read(cx).value().to_string();
+        let caption_options = super::statements::caption_split_options(
+            origin.as_ref().map(|origin| origin.context.root.dialect()),
+            self.split_options(cx),
+        );
         let captions = super::statements::result_statement_captions(
             self.effective_language(),
-            self.split_options(cx),
+            caption_options,
             &buffer,
             &query,
             self.execution.query_origin,
@@ -2159,15 +2171,16 @@ impl CodeDocument {
         }
 
         let language = self.effective_language();
-        if language.statement_count(query) != 1 {
-            return LimitedRowActions::default();
-        }
-
         let Some(connected) =
             connection_id.and_then(|id| self.app_state.read(cx).connections().get(&id))
         else {
             return LimitedRowActions::default();
         };
+
+        let options = dbflux_core::SqlSplitOptions::for_dialect(connected.connection.dialect());
+        if statements::script_statement_count(language, options, query) != 1 {
+            return LimitedRowActions::default();
+        }
 
         let classification = dbflux_core::classify_query_for_language_with_service(
             language,

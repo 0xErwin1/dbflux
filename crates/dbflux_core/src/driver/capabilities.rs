@@ -1284,6 +1284,12 @@ impl QueryLanguage {
         self.split_statements(text).len()
     }
 
+    /// [`QueryLanguage::statement_count`] with the splitter tuned to a
+    /// connection's dialect; see [`SqlSplitOptions`].
+    pub fn statement_count_with(&self, text: &str, options: SqlSplitOptions) -> usize {
+        self.split_statements_with(text, options).len()
+    }
+
     /// Byte bounds of the statement containing `offset` in `text`.
     ///
     /// Statement boundaries follow the same rules as
@@ -1453,6 +1459,10 @@ pub(crate) fn sql_statement_ranges(
     let mut ranges = Vec::new();
     let mut segment_start = 0usize;
     let mut index = 0;
+    // Where the last backslash-escaping `E'...'` literal (or a continuation of
+    // one) ended; a quoted fragment that follows it after a newline continues
+    // that literal and escapes the same way.
+    let mut escape_string_end: Option<usize> = None;
 
     while index < len {
         let (byte, ch) = chars[index];
@@ -1486,8 +1496,10 @@ pub(crate) fn sql_statement_ranges(
 
         // Single-quoted string literal ('' and backslash escapes).
         if ch == '\'' {
-            let backslash_escapes =
-                options.string_backslash_escapes || is_escape_string_prefix(&chars, index);
+            let escape_string = is_escape_string_prefix(&chars, index)
+                || escape_string_end
+                    .is_some_and(|end| is_continuation_gap(chars.get(end..index).unwrap_or(&[])));
+            let backslash_escapes = options.string_backslash_escapes || escape_string;
             index += 1;
 
             while index < len {
@@ -1510,6 +1522,7 @@ pub(crate) fn sql_statement_ranges(
 
                 index += 1;
             }
+            escape_string_end = escape_string.then_some(index);
             continue;
         }
 
@@ -1565,6 +1578,12 @@ pub(crate) fn sql_statement_ranges(
 
     ranges.push(segment_start..text.len());
     ranges
+}
+
+/// Whether `gap`, the text between two quoted fragments, joins them into one
+/// literal: only whitespace, with at least one newline.
+fn is_continuation_gap(gap: &[(usize, char)]) -> bool {
+    gap.iter().all(|(_, ch)| ch.is_whitespace()) && gap.iter().any(|(_, ch)| *ch == '\n')
 }
 
 /// Whether the quote at `chars[quote]` opens a PostgreSQL `E'...'` literal:
@@ -2729,6 +2748,50 @@ mod tests {
         assert_eq!(
             located("SELECT name'C:\\'; SELECT 2;", NO_BACKSLASH),
             vec!["SELECT name'C:\\'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn counting_with_options_follows_the_dialect() {
+        let text = "SELECT 'C:\\'; COMMIT;";
+        assert_eq!(
+            QueryLanguage::Sql.statement_count_with(text, NO_BACKSLASH),
+            2
+        );
+        assert_eq!(QueryLanguage::Sql.statement_count_with(text, BACKSLASH), 1);
+        assert_eq!(QueryLanguage::Sql.statement_count(text), 1);
+    }
+
+    #[test]
+    fn a_fragment_after_an_escape_string_and_a_newline_continues_it() {
+        assert_eq!(
+            located("SELECT E'a'\n'b\\';c'; SELECT 2;", NO_BACKSLASH),
+            vec!["SELECT E'a'\n'b\\';c'", "SELECT 2"]
+        );
+        assert_eq!(
+            QueryLanguage::Sql
+                .split_statements_with("SELECT E'a'\n'b\\';c'; SELECT 2;", NO_BACKSLASH),
+            vec!["SELECT E'a'\n'b\\';c'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_string_is_not_continued_with_backslash_escapes() {
+        assert_eq!(
+            located("SELECT 'a'\n'b\\'; SELECT 2;", NO_BACKSLASH),
+            vec!["SELECT 'a'\n'b\\'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn an_escape_string_is_not_continued_without_a_newline_or_across_a_semicolon() {
+        assert_eq!(
+            located("SELECT E'a' 'b\\'; SELECT 2;", NO_BACKSLASH),
+            vec!["SELECT E'a' 'b\\'", "SELECT 2"]
+        );
+        assert_eq!(
+            located("SELECT E'a';\n'b\\'; SELECT 2;", NO_BACKSLASH),
+            vec!["SELECT E'a'", "'b\\'", "SELECT 2"]
         );
     }
 
