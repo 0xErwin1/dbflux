@@ -98,7 +98,7 @@ impl From<rusqlite::Error> for MigrationError {
 /// - Contains all DDL in `run()` that creates/modifies schema
 ///
 /// Migrations are idempotent by nature (CREATE TABLE IF NOT EXISTS etc.).
-pub trait Migration: Send {
+pub(crate) trait Migration: Send {
     /// Returns the unique name of this migration.
     ///
     /// Must match the filename prefix (e.g., `001_initial` for `001_initial.rs`).
@@ -123,13 +123,13 @@ pub trait Migration: Send {
 /// let registry = MigrationRegistry::new();
 /// registry.run_all(&conn)?;
 /// ```
-pub struct MigrationRegistry {
+pub(crate) struct MigrationRegistry {
     migrations: Vec<Box<dyn Migration>>,
 }
 
 impl MigrationRegistry {
     /// Creates a new registry with all registered migrations.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut registry = Self {
             migrations: Vec::new(),
         };
@@ -202,7 +202,7 @@ impl MigrationRegistry {
     /// Registers a migration with the registry.
     ///
     /// Migrations are executed in the order they are registered.
-    pub fn register<M: Migration + 'static>(&mut self, migration: M) {
+    pub(crate) fn register<M: Migration + 'static>(&mut self, migration: M) {
         self.migrations.push(Box::new(migration));
     }
 
@@ -386,7 +386,7 @@ impl Default for MigrationRegistry {
     }
 }
 
-pub mod aud_schema;
+pub(crate) mod aud_schema;
 mod mod_001_initial;
 mod mod_002_audit_extended;
 mod mod_003_audit_settings;
@@ -443,16 +443,6 @@ mod mod_050_cfg_telemetry;
 mod mod_051_general_settings_accent_color;
 mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
-
-pub use mod_001_initial::MigrationImpl;
-pub use mod_002_audit_extended::MigrationImpl as MigrationImplAuditExtended;
-pub use mod_003_audit_settings::MigrationImpl as MigrationImplAuditSettings;
-pub use mod_004_audit_saved_filters::MigrationImpl as MigrationImplAuditSavedFilters;
-pub use mod_005_rpc_service_kind::MigrationImpl as MigrationImplRpcServiceKind;
-pub use mod_006_rpc_service_api_contract::MigrationImpl as MigrationImplRpcServiceApiContract;
-pub use mod_007_session_exec_ctx_json::MigrationImpl as MigrationImplSessionExecCtxJson;
-pub use mod_008_general_settings_style::MigrationImpl as MigrationImplGeneralSettingsStyle;
-pub use mod_010_aws_reflect_migration_flag::MigrationImpl as MigrationImplAwsReflectMigrationFlag;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities

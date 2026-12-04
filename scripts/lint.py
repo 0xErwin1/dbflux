@@ -58,6 +58,8 @@ PUBLIC_FN = re.compile(r"^\s*pub\s+(?:(?:const|async|unsafe|extern(?:\s+\"[^\"]*
 PUBLIC_TYPE_OR_USE = re.compile(r"^\s*pub\s+(?:type|use)\b")
 PUBLIC_TUPLE_STRUCT = re.compile(r"^\s*pub\s+struct\s+\w+(?:<[^>]*>)?\s*\(")
 PUBLIC_FIELD = re.compile(r"^\s*pub\s+\w+\s*:(?!:)")
+PUBLIC_TRAIT = re.compile(r"^\s*pub\s+(?:unsafe\s+)?trait\b")
+TRAIT_METHOD = re.compile(r"^\s*(?:(?:const|async|unsafe)\s+)*fn\b")
 
 
 def first_party_packages() -> list[str]:
@@ -335,6 +337,33 @@ def collect_signature(lines: list[str], start: int, stops: str, track_depth: boo
     return " ".join(text)
 
 
+def trait_method_hits(lines: list[str], start: int) -> list[int]:
+    """Indexes of the methods of the trait declared at `start` that name a connection type.
+
+    A method of a public trait is public without carrying `pub`, so an
+    implementation outside the crate could be handed a connection through it.
+    """
+    hits = []
+    depth = 0
+    opened = False
+
+    for index in range(start, len(lines)):
+        code = lines[index].split("//", 1)[0]
+
+        if opened and depth == 1 and TRAIT_METHOD.match(code):
+            signature = collect_signature(lines, index, "{;", track_depth=False)
+            if CONNECTION_TYPE.search(signature):
+                hits.append(index)
+
+        depth += code.count("{") - code.count("}")
+        opened = opened or "{" in code
+
+        if opened and depth <= 0:
+            break
+
+    return hits
+
+
 def public_connection_hits(root: Path) -> list[tuple[str, int, str]]:
     """Find plain-`pub` storage items whose signature names a SQLite connection type.
 
@@ -355,6 +384,13 @@ def public_connection_hits(root: Path) -> list[tuple[str, int, str]]:
 
         for index, line in enumerate(lines):
             if index in excluded or line.lstrip().startswith("//") or not PUBLIC_ITEM.match(line):
+                continue
+
+            if PUBLIC_TRAIT.match(line):
+                hits.extend(
+                    (relative, method + 1, f"{line.strip()} ... {lines[method].strip()}")
+                    for method in trait_method_hits(lines, index)
+                )
                 continue
 
             if PUBLIC_FN.match(line):

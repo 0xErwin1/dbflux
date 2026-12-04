@@ -1,7 +1,7 @@
 pub mod artifacts;
 pub mod bootstrap;
 pub mod error;
-pub mod migrations;
+pub(crate) mod migrations;
 pub mod paths;
 pub mod pending_executions;
 pub mod repositories;
