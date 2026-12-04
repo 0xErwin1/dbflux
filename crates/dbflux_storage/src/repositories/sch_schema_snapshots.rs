@@ -57,7 +57,7 @@ pub struct ConnectCaptureToken {
 
 impl SchemaSnapshotRepo {
     /// Creates a new repository wrapping the given shared connection.
-    pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self {
             conn,
             connect_gates: Arc::new(Mutex::new(HashMap::new())),

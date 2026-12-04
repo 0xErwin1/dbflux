@@ -11,7 +11,7 @@ pub struct ConnectionProfileHookArgsRepository {
 }
 
 impl ConnectionProfileHookArgsRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 

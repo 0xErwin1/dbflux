@@ -3256,7 +3256,6 @@ dependencies = [
  "dbflux_storage",
  "hex",
  "regex",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3970,6 +3969,7 @@ version = "0.13.0-dev.0"
 dependencies = [
  "arrow-array 59.3.3",
  "arrow-schema 59.3.3",
+ "bolt",
  "chrono",
  "dbflux_app",
  "dbflux_audit",
@@ -4018,7 +4018,6 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-linux",
  "log",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -4091,7 +4090,6 @@ dependencies = [
  "gpui-pre",
  "log",
  "rfd",
- "rusqlite",
  "secrecy",
  "uuid",
 ]

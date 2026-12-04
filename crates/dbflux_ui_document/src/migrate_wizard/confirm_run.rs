@@ -1264,19 +1264,12 @@ impl ConfirmRunPhase {
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
-        let spinner_frame = self
-            .run_started_at
-            .map(|started| {
-                (started.elapsed().as_millis() / u128::from(Spinner::INTERVAL_MS)) as usize
-            })
-            .unwrap_or_default();
-
         let marker = match status {
             TableRunStatus::Done => Icon::new(AppIcon::CircleCheck)
                 .size(MigrateRunMetrics::STATUS_ICON)
                 .color(theme.success)
                 .into_any_element(),
-            TableRunStatus::Running => Spinner::new(spinner_frame).into_any_element(),
+            TableRunStatus::Running => Spinner::live().into_any_element(),
             TableRunStatus::Pending => StatusIndicator::new(Status::Idle).into_any_element(),
         };
 

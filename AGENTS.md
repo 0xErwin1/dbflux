@@ -490,6 +490,10 @@ Key abstractions for UI adaptation:
 - `SourceContextSpec`: Lets drivers declare extra query-context controls while the UI stays generic
 - `FormFieldKind::AuthProfileRef { provider_id: Option<String> }`: Drives the connection-manager auth-profile dropdown. Drivers that need the picker declare a `profile` field as `AuthProfileRef { provider_id: None }`; the UI renders and field-syncs this arm generically instead of matching driver ids (DEC-1). A `None` filter enumerates built-in and external RPC-backed providers alike.
 
+### SQLite Storage Boundary
+
+Only `dbflux_storage` talks to the internal SQLite database (`dbflux.db`) and it exposes no connection type. Other crates use `StorageRuntime` accessors and repository methods (tests use `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary` enforces it; only code that reads a user's own SQLite file is listed in `scripts/storage_boundary_allowlist.txt`.
+
 ### Generic Deduplication Patterns
 
 **`JsonStore<T>`**: Single generic JSON-file store with type aliases (`ProfileStore`, `SshTunnelStore`, `ProxyStore`). Named constructors (`.profiles()`, `.ssh_tunnels()`, `.proxies()`) set the filename.

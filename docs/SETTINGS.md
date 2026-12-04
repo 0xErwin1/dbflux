@@ -172,6 +172,7 @@ Theme, accent color, density, language, fonts and scrollbars. Save works as desc
 | **Data grid font** | Same as editor, or any installed font | Same as editor |
 | **Data grid font size** | 8 to 32 px, decimals allowed | 12.5 |
 | **Show scrollbars** | While scrolling, On hover, Always | While scrolling |
+| **Reduce motion** | On, Off | Off |
 
 **Accent color** drives the primary buttons, checked boxes, the progress bar,
 the text cursor, the selection, the focus ring and selected rows (in the sidebar
@@ -337,6 +338,16 @@ key or context predicate with the text field, or show one context with the
 context filter. A context that inherits from another (the Editor inherits from
 Global) also lists the inherited bindings it does not shadow. The full default
 keymap is documented in [Keyboard Reference](KEYBOARD.md).
+
+**Key hints.** The Key hints group at the top of the page configures the
+which-key popup that lists the keys that can come next while a key sequence
+is pending. **Show key hints** turns it on and off, **Style** picks the
+centered island, the full-width bar above the status bar, or the
+single-column corner list, **Delay** sets how long it waits before showing
+(in milliseconds), **Order** keeps the keymap order or sorts the entries
+alphabetically, and **Show for** limits it to the leader key or shows it for
+every pending sequence, such as `d d` and `y y` in the results grid. Every
+change applies and is saved at once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/settings/keybindings-dark.webp">

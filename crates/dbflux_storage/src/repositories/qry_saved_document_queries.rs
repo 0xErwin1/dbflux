@@ -65,7 +65,7 @@ pub struct DocumentQueryRepo {
 }
 
 impl DocumentQueryRepo {
-    pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
     }
 

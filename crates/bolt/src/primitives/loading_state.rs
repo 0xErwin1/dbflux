@@ -1,6 +1,8 @@
 //! `LoadingState<T>` — generic primitive for representing async fetch state,
 //! and `Spinner`, the bolt-shaped loading indicator.
 
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ContentMask, ElementId, Hsla, IntoElement, PathBuilder, Pixels, Role,
@@ -9,6 +11,7 @@ use gpui::{
 
 use gpui_component::ActiveTheme;
 
+use crate::motion::{live_elapsed, request_live_frame, step_at};
 use crate::selector::id_selector;
 use crate::tokens::{Anim, ChromeColors, Feedback, Radii};
 
@@ -76,11 +79,14 @@ const BOLT_VIEW_HEIGHT: f32 = 14.0;
 /// The bolt sits as a faint tint outline and fills with the tint from top to
 /// bottom, one step per frame, like a strike. Callers advance `frame` every
 /// [`Spinner::INTERVAL_MS`] ms with [`Spinner::next_frame`] and call
-/// `cx.notify()`. When the app asks for reduced motion the bolt is drawn
+/// `cx.notify()`, or build it with [`Spinner::live`] to take the frame from
+/// the shared live clock, which redraws the view once per step however many
+/// spinners it holds. When the app asks for reduced motion the bolt is drawn
 /// fully charged and does not move.
 #[derive(IntoElement)]
 pub struct Spinner {
     frame: usize,
+    live: bool,
 }
 
 impl Spinner {
@@ -88,6 +94,15 @@ impl Spinner {
     pub fn new(frame: usize) -> Self {
         Self {
             frame: frame % SPINNER_FRAMES,
+            live: false,
+        }
+    }
+
+    /// Create a spinner that animates itself from the shared live clock.
+    pub fn live() -> Self {
+        Self {
+            frame: 0,
+            live: true,
         }
     }
 
@@ -105,13 +120,20 @@ impl Spinner {
 }
 
 impl RenderOnce for Spinner {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tint = ChromeColors::tint(cx.theme());
         let track = tint.opacity(Feedback::SPINNER_TRACK_ALPHA);
+        let frame = if self.live && !cx.reduce_motion() {
+            let interval = Duration::from_millis(Self::INTERVAL_MS);
+            request_live_frame(interval, window, cx);
+            step_at(live_elapsed(cx), interval, SPINNER_FRAMES)
+        } else {
+            self.frame
+        };
         let charged = if cx.reduce_motion() {
             1.0
         } else {
-            Self::charged_fraction(self.frame)
+            Self::charged_fraction(frame)
         };
 
         div()

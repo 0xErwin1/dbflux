@@ -2,6 +2,8 @@ use gpui::{AppContext as _, Context, Entity, Render, TestAppContext, Window};
 
 use super::{Toast, ToastAction, ToastHost};
 use crate::accessibility::{FrameCapture, accessible_name};
+use crate::motion::test_support::finish_entrance;
+use crate::tokens::Motion;
 
 /// A neutral brand at the default palette and density, so the tests
 /// render against the same theme engine the products install.
@@ -107,5 +109,76 @@ fn an_action_without_a_hint_renders_as_before(cx: &mut TestAppContext) {
     assert_eq!(
         accessible_name(&frame, ACTION_BUTTON).as_deref(),
         Some("Paste undone")
+    );
+}
+
+// Entrance: each card appears once, keyed by its toast id.
+
+const TOAST_CARD: &str = "toast-1";
+
+/// A themed window showing one toast, drawn once, and the host that owns it.
+fn entering_toast(
+    cx: &mut TestAppContext,
+    reduce_motion: bool,
+) -> (Entity<ToastHost>, &mut gpui::VisualTestContext) {
+    cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+    install_test_theme(cx);
+
+    let host = cx.new(|_| ToastHost::new());
+    host.update(cx, |host, cx| {
+        host.push_rich(Toast::error("Paste undone"), cx);
+    });
+
+    let (_view, window) = cx.add_window_view({
+        let host = host.clone();
+        move |_, _| HostView(host)
+    });
+    window.run_until_parked();
+    (host, window)
+}
+
+fn card_bounds(window: &mut gpui::VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+    window
+        .debug_bounds(TOAST_CARD)
+        .expect("the toast card is laid out")
+}
+
+/// Under reduced motion the card is in its final place on the first frame
+/// and nothing moves afterwards. Opacity is not observable through layout,
+/// so this proves position only.
+#[gpui::test]
+fn reduced_motion_draws_the_toast_in_its_final_place(cx: &mut TestAppContext) {
+    let (_host, window) = entering_toast(cx, true);
+    let first = card_bounds(window);
+
+    finish_entrance(window, Motion::ENTER);
+
+    assert_eq!(card_bounds(window), first);
+}
+
+/// With motion on, the card starts below its resting place and ends exactly
+/// where reduced motion puts it, and a later render of the stack leaves it
+/// there instead of replaying the entrance.
+#[gpui::test]
+fn the_toast_appears_once_and_settles_at_its_resting_place(cx: &mut TestAppContext) {
+    let resting = card_bounds(entering_toast(cx, true).1);
+
+    let (host, window) = entering_toast(cx, false);
+    let first = card_bounds(window);
+    assert!(
+        first.origin.y > resting.origin.y,
+        "the card starts below its resting place: {first:?} vs {resting:?}"
+    );
+    assert_eq!(first.size, resting.size, "the entrance never resizes");
+
+    finish_entrance(window, Motion::ENTER);
+    assert_eq!(card_bounds(window), resting);
+
+    window.update(|_, cx| host.update(cx, |_, cx| cx.notify()));
+    window.run_until_parked();
+    assert_eq!(
+        card_bounds(window),
+        resting,
+        "re-rendering the stack does not replay the entrance"
     );
 }

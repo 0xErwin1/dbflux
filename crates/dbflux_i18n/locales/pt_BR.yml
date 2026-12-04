@@ -4396,6 +4396,11 @@ hooks:
   tab:
     intro: Selecione hooks reutilizáveis configurados em Configurações -> Hooks
     lua_process_run_note: O hook selecionado habilita o process.run do Lua e pode executar programas externos com as permissões do seu usuário
+key_hints:
+  leader: "Líder"
+  cancel: qualquer outra tecla cancela
+  more: "+%{count} mais"
+  group: "%{count} atalhos"
 language:
   native_name: Português (Brasil)
 login:
@@ -4967,6 +4972,9 @@ settings:
     mcp_approval_notifications:
       label: "Notificar quando um agente MCP solicitar aprovação"
       hint: "Mostra uma notificação da área de trabalho, ou um aviso no app quando o DBFlux está em foco."
+    reduce_motion:
+      label: "Reduzir movimento"
+      hint: "Mostra as mudanças da interface instantaneamente em vez de animá-las."
     share_stable_db:
       label: Usar o banco de dados estável
       error: Falha ao atualizar a configuração de banco de dados compartilhado
@@ -4996,6 +5004,32 @@ settings:
     title: "Atalhos de teclado"
     subtitle: "Todos os comandos e suas teclas, por contexto. Pressione o lápis para gravar um novo atalho."
     filter_placeholder: "Filtrar por comando ou tecla"
+    key_hints:
+      group: "Dicas de teclas"
+      enabled:
+        label: "Mostrar dicas de teclas"
+        hint: "Lista as teclas que podem vir a seguir enquanto uma sequência está pendente."
+      style:
+        label: "Estilo"
+        island: Ilha
+        bar: Barra
+        corner: Canto
+      delay:
+        label: "Atraso"
+        hint: "Quanto esperar antes de mostrar, para cada gatilho."
+        unit: "ms"
+      order:
+        label: "Ordem"
+        keymap: "Ordem do mapa de teclas"
+        alphabetical: Alfabética
+        hint: "Alfabética ordena por tecla."
+      scope:
+        label: "Mostrar com"
+        leader_only: "Somente tecla líder"
+        any_pending: "Quaisquer teclas pendentes"
+        hint: "Quaisquer teclas pendentes também cobre d d e y y na grade de resultados."
+    bindings:
+      group: Atalhos
     binding_count:
       one: "1 atalho"
       many: "%{count} atalhos"

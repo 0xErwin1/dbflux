@@ -24,7 +24,7 @@ pub struct TelemetryRepository<C = OwnedConnection> {
 }
 
 impl<C: Borrow<Connection>> TelemetryRepository<C> {
-    pub fn new(connection: C) -> Self {
+    pub(crate) fn new(connection: C) -> Self {
         Self { connection }
     }
 

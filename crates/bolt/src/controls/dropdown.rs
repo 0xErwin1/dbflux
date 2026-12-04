@@ -934,6 +934,7 @@ impl Dropdown {
             .id("dropdown-trigger")
             .relative()
             .role(Role::Button)
+            .aria_disabled(disabled)
             // The trigger is named by the text it draws (the selection, or the
             // placeholder), unless the owner names it explicitly: a chevron
             // trigger draws nothing, and its value alone rarely says what the

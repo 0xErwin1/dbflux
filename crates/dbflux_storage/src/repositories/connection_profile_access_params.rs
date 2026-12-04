@@ -12,7 +12,7 @@ pub struct ConnectionProfileAccessParamsRepository {
 }
 
 impl ConnectionProfileAccessParamsRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 

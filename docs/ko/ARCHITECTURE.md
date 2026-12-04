@@ -839,6 +839,7 @@ stateDiagram-v2
 - `migrations/`: 트레이트 기반 마이그레이션 시스템(`name()`과 `run(&Transaction)`을 가진 `Migration` 트레이트). `MigrationRegistry`는 모든 마이그레이션을 보유하고 순서대로 실행하며, 완료 여부를 `sys_migrations`에 기록합니다. 멱등적입니다 — 실행 전에 `sys_migrations`를 확인합니다.
 - `repositories/`: 모든 도메인 리포지토리는 `Repository` 트레이트(`all()`, `find_by_id()`, `upsert()`, `delete()`)를 구현합니다. `AuditRepository`는 `AuditEventDto`로 감사 이벤트를 처리합니다.
 - `legacy.rs`: 첫 시작 시 레거시 JSON 파일을 SQLite로 가져옵니다(멱등적이며 `sys_legacy_imports`에 기록됨)
+- 경계: 내부 `dbflux.db`에는 `dbflux_storage`만 접근하며 연결 타입을 노출하지 않습니다. 다른 크레이트는 `StorageRuntime` 접근자와 리포지토리를 사용합니다(테스트는 `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary`가 이를 검사하며, 사용자 자신의 SQLite 파일을 읽는 코드는 `scripts/storage_boundary_allowlist.txt`에 나열합니다.
 
 **레거시 JSON 가져오기 순서**: 인증/프록시/SSH를 먼저 가져오고, 그다음 연결 프로필을 가져옵니다(FK 종속성 순서). 가져오기 원본:
 - `profiles.json` → `cfg_connection_profiles` + 하위 테이블

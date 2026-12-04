@@ -331,6 +331,164 @@ fn recording_keys_for_an_unbound_row_binds_them_and_reset_unbinds(cx: &mut TestA
     assert_eq!(effective_keymap().resolve(ContextId::Results, &chord), None);
 }
 
+/// The Key hints group applies at once: toggling "Show key hints" updates
+/// the live and stored general settings without arming the unsaved-changes
+/// guard, and the group's rows disable with the hints.
+#[gpui::test]
+fn key_hints_changes_apply_at_once_and_disable_the_other_rows(cx: &mut TestAppContext) {
+    use dbflux_core::{KeyHintScopeSetting, KeyHintStyleSetting};
+    use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Keybindings);
+    let capture = FrameCapture::observe(window);
+
+    let keybindings = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::Keybindings(section) => section.clone(),
+        _ => unreachable!("the keybindings section is open"),
+    });
+
+    let live_settings = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            keybindings
+                .read(cx)
+                .app_state
+                .read(cx)
+                .general_settings()
+                .clone()
+        })
+    };
+
+    assert!(
+        live_settings(window).key_hints_enabled,
+        "the hints start enabled"
+    );
+
+    // The checkbox's click handler path.
+    window.update(|_, cx| {
+        keybindings.update(cx, |section, cx| section.set_key_hints_enabled(false, cx))
+    });
+
+    assert!(
+        !live_settings(window).key_hints_enabled,
+        "the toggle applies to the live settings at once"
+    );
+    assert_eq!(
+        window.update(|_, cx| settings
+            .read(cx)
+            .active_section_entity
+            .unsaved_change_count(cx)),
+        0,
+        "an applied change never counts as unsaved"
+    );
+
+    window.run_until_parked();
+    let stored_enabled = window.update(|_, cx| {
+        keybindings
+            .read(cx)
+            .app_state
+            .read(cx)
+            .storage_runtime()
+            .general_settings()
+            .get()
+            .expect("stored general settings readable")
+            .map(|dto| dto.key_hints_enabled)
+    });
+    assert_eq!(
+        stored_enabled,
+        Some(0),
+        "the toggle reached the database without a save"
+    );
+
+    // The other rows are disabled while the hints are off.
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+    let frame = capture.frame(window);
+    let node_disabled =
+        |id: &str| control_accessibility_node(&frame, id).is_some_and(|node| node.is_disabled());
+    for id in [
+        "key-hints-style",
+        "key-hints-order",
+        "key-hints-scope",
+        "key-hints-delay",
+    ] {
+        assert!(
+            node_disabled(id),
+            "{id} must be disabled while the hints are off"
+        );
+    }
+
+    // A style change and a delay change take the same immediate path, and
+    // turning the hints back on enables the rows again.
+    window.update(|_, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.set_key_hints_enabled(true, cx);
+            section.set_key_hints_style(KeyHintStyleSetting::Corner, cx);
+            section.set_key_hints_scope(KeyHintScopeSetting::AnyPending, cx);
+        })
+    });
+    window.update(|window, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.key_hints_delay.update(cx, |input, cx| {
+                input.set_value("5000".to_string(), window, cx)
+            });
+            section.apply_key_hints_delay(window, cx);
+        })
+    });
+    window.run_until_parked();
+    assert_eq!(
+        window.update(|_, cx| keybindings
+            .read(cx)
+            .key_hints_delay
+            .read(cx)
+            .value()
+            .to_string()),
+        "2000",
+        "an out-of-range delay is saved clamped and the field shows the saved value"
+    );
+    assert_eq!(live_settings(window).key_hints_delay_ms, 2000);
+
+    window.update(|window, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.key_hints_delay.update(cx, |input, cx| {
+                input.set_value("1500".to_string(), window, cx)
+            });
+            section.apply_key_hints_delay(window, cx);
+        })
+    });
+    window.run_until_parked();
+
+    let live = live_settings(window);
+    assert!(live.key_hints_enabled);
+    assert_eq!(live.key_hints_style, KeyHintStyleSetting::Corner);
+    assert_eq!(live.key_hints_delay_ms, 1500);
+    assert_eq!(live.key_hints_scope, KeyHintScopeSetting::AnyPending);
+    assert_eq!(
+        window.update(|_, cx| settings
+            .read(cx)
+            .active_section_entity
+            .unsaved_change_count(cx)),
+        0,
+        "no change of the group counts as unsaved"
+    );
+
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+    let frame = capture.frame(window);
+    for id in [
+        "key-hints-style",
+        "key-hints-order",
+        "key-hints-scope",
+        "key-hints-delay",
+    ] {
+        let node = control_accessibility_node(&frame, id);
+        assert!(node.is_some(), "{id} is an accessible control");
+        assert!(
+            !node.is_some_and(|node| node.is_disabled()),
+            "{id} must be enabled again once the hints are on"
+        );
+    }
+}
+
 fn proxies_focus(
     settings: &Entity<SettingsCoordinator>,
     window: &mut VisualTestContext,
@@ -967,4 +1125,23 @@ fn the_accent_reset_buttons_are_covered(cx: &mut TestAppContext) {
         checked.iter().any(|id| id == "accent-reset-dark"),
         "{checked:?}"
     );
+}
+
+/// The accessible node of the control `id` names: the element itself when it
+/// carries a role, otherwise its first child that does (a dropdown's root has
+/// no role; its trigger button does).
+fn control_accessibility_node<'a>(
+    frame: &'a gpui::AccessibilityFrame,
+    id: &str,
+) -> Option<&'a gpui::accesskit::Node> {
+    let own = frame
+        .nodes()
+        .find(|(_, node)| node.id() == id)
+        .and_then(|(_, node)| frame.accessibility_node(node));
+    own.or_else(|| {
+        frame
+            .nodes()
+            .filter(|(_, node)| node.parent() == Some(id))
+            .find_map(|(_, node)| frame.accessibility_node(node))
+    })
 }

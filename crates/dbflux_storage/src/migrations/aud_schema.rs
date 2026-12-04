@@ -51,7 +51,10 @@ const EXTENDED_COLUMNS: &[&str] = &[
 /// The function creates the table with all 27 columns in one shot, then runs an
 /// idempotent `ADD COLUMN` loop for the 17 extended columns so that databases
 /// created by an older version of the standalone store are brought up to date.
-pub fn create_aud_audit_events(conn: &Connection, with_profile_fk: bool) -> rusqlite::Result<()> {
+pub(crate) fn create_aud_audit_events(
+    conn: &Connection,
+    with_profile_fk: bool,
+) -> rusqlite::Result<()> {
     let fk_clause = if with_profile_fk {
         ",\n    FOREIGN KEY (profile_id) REFERENCES cfg_connection_profiles(id) ON DELETE SET NULL"
     } else {

@@ -152,6 +152,13 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
             "keybindings-context-filter.*",
             KeyboardPath::Command(Command::FilterByContext),
         ),
+        // Key hints group: the checkbox and the dropdowns run with the form
+        // activation keys; the delay row is the number field.
+        ("key-hints-enabled", KeyboardPath::Command(Command::Execute)),
+        ("key-hints-style.*", KeyboardPath::Command(Command::Execute)),
+        ("key-hints-delay", KeyboardPath::Command(Command::Execute)),
+        ("key-hints-order.*", KeyboardPath::Command(Command::Execute)),
+        ("key-hints-scope.*", KeyboardPath::Command(Command::Execute)),
         // Drivers: the driver list moves with J and K.
         (
             "settings-driver-*",
@@ -188,6 +195,7 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
             "mcp-approval-notifications",
             KeyboardPath::Command(Command::Execute),
         ),
+        ("reduce-motion", KeyboardPath::Command(Command::Execute)),
         ("pause-on-error", KeyboardPath::Command(Command::Execute)),
         ("refresh-visible", KeyboardPath::Command(Command::Execute)),
         ("reopen-conns", KeyboardPath::Command(Command::Execute)),

@@ -4,7 +4,7 @@ use dbflux_app::keymap::{
     BindingSlot, ContextId, KeySequence, KeymapOverrides, RecordingState, default_slots,
 };
 use dbflux_components::composites::ListRow;
-use dbflux_components::controls::{Button, Input};
+use dbflux_components::controls::{Button, Checkbox, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::Text;
 use dbflux_components::primitives::{
@@ -49,6 +49,13 @@ const CONTEXT_FILTER_WIDTH: Rems = ui(170.0);
 
 /// Gap between the text filter and the context filter. (10 px)
 const FILTER_ROW_GAP: Pixels = px(10.0);
+
+/// Extra top space above the "Bindings" header: the section header brings
+/// its own 18 px, to the artboard's 30 px.
+const BINDINGS_HEADER_TOP_GAP: Pixels = Spacing::MD;
+
+/// Space between the "Bindings" header and the filter row. (10 px)
+const BINDINGS_FILTER_TOP_GAP: Pixels = px(10.0);
 
 /// Every binding of the default keymap, computed once.
 static DEFAULT_SLOTS: LazyLock<Vec<BindingSlot>> =
@@ -318,6 +325,7 @@ impl KeybindingsSection {
                         cx,
                     )),
             )
+            .child(self.render_key_hints_group(cx))
             .child(
                 div()
                     .flex_shrink_0()
@@ -325,7 +333,7 @@ impl KeybindingsSection {
                     .items_center()
                     .gap(FILTER_ROW_GAP)
                     .px(SettingsMetrics::BODY_PADDING_X)
-                    .pt(SettingsMetrics::PAGE_HEAD_PADDING_BOTTOM)
+                    .pt(BINDINGS_FILTER_TOP_GAP)
                     .pb(Spacing::SM)
                     .child(div().flex_1().min_w_0().child(self.render_filter_field(
                         filter_is_empty,
@@ -356,6 +364,89 @@ impl KeybindingsSection {
                         .size_full(),
                     ),
             )
+    }
+
+    /// The Key hints group at the top of the page: the which-key settings,
+    /// saved at once as they change, then the "Bindings" header above the
+    /// filter row. The group's rows disable while the hints are off.
+    fn render_key_hints_group(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.app_state.read(cx).general_settings().key_hints_enabled;
+        let style_label = dbflux_i18n::t!("settings.keybindings.key_hints.style.label");
+        let delay_label = dbflux_i18n::t!("settings.keybindings.key_hints.delay.label");
+        let order_label = dbflux_i18n::t!("settings.keybindings.key_hints.order.label");
+        let scope_label = dbflux_i18n::t!("settings.keybindings.key_hints.scope.label");
+
+        div()
+            .flex_shrink_0()
+            .px(SettingsMetrics::BODY_PADDING_X)
+            .child(dbflux_components::composites::section_header(
+                dbflux_i18n::t!("settings.keybindings.key_hints.group"),
+                Some(AppIcon::Keyboard.into()),
+                cx,
+            ))
+            .child(layout::check_row(
+                Checkbox::new("key-hints-enabled")
+                    .checked(enabled)
+                    .label(dbflux_i18n::t!(
+                        "settings.keybindings.key_hints.enabled.label"
+                    ))
+                    .on_click(cx.listener(|this, value: &bool, _, cx| {
+                        this.set_key_hints_enabled(*value, cx);
+                    })),
+                Some(SharedString::from(dbflux_i18n::t!(
+                    "settings.keybindings.key_hints.enabled.hint"
+                ))),
+            ))
+            .child(layout::form_row(
+                style_label.clone(),
+                div()
+                    .w(SettingsMetrics::SELECT_WIDTH)
+                    .child(self.key_hints_style.clone()),
+                None,
+            ))
+            .child(layout::form_row(
+                delay_label.clone(),
+                div().w(SettingsMetrics::NUMBER_FIELD_WIDTH).child(
+                    Input::new(&self.key_hints_delay)
+                        .id("key-hints-delay")
+                        .aria_label(delay_label)
+                        .suffix(
+                            Text::code(dbflux_i18n::t!(
+                                "settings.keybindings.key_hints.delay.unit"
+                            ))
+                            .muted_foreground(),
+                        )
+                        .disabled(!enabled),
+                ),
+                Some(SharedString::from(dbflux_i18n::t!(
+                    "settings.keybindings.key_hints.delay.hint"
+                ))),
+            ))
+            .child(layout::form_row(
+                order_label.clone(),
+                div()
+                    .w(SettingsMetrics::SELECT_WIDTH)
+                    .child(self.key_hints_order.clone()),
+                Some(SharedString::from(dbflux_i18n::t!(
+                    "settings.keybindings.key_hints.order.hint"
+                ))),
+            ))
+            .child(layout::form_row(
+                scope_label.clone(),
+                div()
+                    .w(SettingsMetrics::SELECT_WIDTH)
+                    .child(self.key_hints_scope.clone()),
+                Some(SharedString::from(dbflux_i18n::t!(
+                    "settings.keybindings.key_hints.scope.hint"
+                ))),
+            ))
+            .child(div().pt(BINDINGS_HEADER_TOP_GAP).child(
+                dbflux_components::composites::section_header(
+                    dbflux_i18n::t!("settings.keybindings.bindings.group"),
+                    Some(AppIcon::Rows3.into()),
+                    cx,
+                ),
+            ))
     }
 
     fn render_list_item(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1310,6 +1401,24 @@ mod tests {
         "settings.keybindings.title",
         "settings.keybindings.subtitle",
         "settings.keybindings.filter_placeholder",
+        "settings.keybindings.key_hints.group",
+        "settings.keybindings.key_hints.enabled.label",
+        "settings.keybindings.key_hints.enabled.hint",
+        "settings.keybindings.key_hints.style.label",
+        "settings.keybindings.key_hints.style.island",
+        "settings.keybindings.key_hints.style.bar",
+        "settings.keybindings.key_hints.style.corner",
+        "settings.keybindings.key_hints.delay.label",
+        "settings.keybindings.key_hints.delay.hint",
+        "settings.keybindings.key_hints.order.label",
+        "settings.keybindings.key_hints.order.keymap",
+        "settings.keybindings.key_hints.order.alphabetical",
+        "settings.keybindings.key_hints.order.hint",
+        "settings.keybindings.key_hints.scope.label",
+        "settings.keybindings.key_hints.scope.leader_only",
+        "settings.keybindings.key_hints.scope.any_pending",
+        "settings.keybindings.key_hints.scope.hint",
+        "settings.keybindings.bindings.group",
         "settings.keybindings.binding_count.one",
         "settings.keybindings.binding_count.many",
         "settings.keybindings.inherits_from",
@@ -1346,7 +1455,7 @@ mod tests {
 
     #[test]
     fn settings_keybindings_keys_resolve_in_every_locale() {
-        for locale in ["en", "es", "ko", "zh_Hans"] {
+        for locale in ["en", "es", "ko", "zh_Hans", "pt_BR"] {
             for key in KEYBINDINGS_CATALOG_KEYS {
                 let value = dbflux_i18n::t!(key, locale = locale);
 
@@ -1361,6 +1470,57 @@ mod tests {
                     "key {key} fell back to the raw locale-qualified form for locale {locale}"
                 );
             }
+        }
+    }
+
+    /// The Key hints copy, including the strings the bolt hint reads. A
+    /// missing key falls back to English, so a translation must differ from
+    /// it; the millisecond unit is the same symbol everywhere.
+    const KEY_HINTS_TRANSLATED_KEYS: &[&str] = &[
+        "key_hints.leader",
+        "key_hints.cancel",
+        "key_hints.more",
+        "key_hints.group",
+        "settings.keybindings.key_hints.group",
+        "settings.keybindings.key_hints.enabled.label",
+        "settings.keybindings.key_hints.enabled.hint",
+        "settings.keybindings.key_hints.style.label",
+        "settings.keybindings.key_hints.style.island",
+        "settings.keybindings.key_hints.style.bar",
+        "settings.keybindings.key_hints.style.corner",
+        "settings.keybindings.key_hints.delay.label",
+        "settings.keybindings.key_hints.delay.hint",
+        "settings.keybindings.key_hints.order.label",
+        "settings.keybindings.key_hints.order.keymap",
+        "settings.keybindings.key_hints.order.alphabetical",
+        "settings.keybindings.key_hints.order.hint",
+        "settings.keybindings.key_hints.scope.label",
+        "settings.keybindings.key_hints.scope.leader_only",
+        "settings.keybindings.key_hints.scope.any_pending",
+        "settings.keybindings.key_hints.scope.hint",
+        "settings.keybindings.bindings.group",
+    ];
+
+    #[test]
+    fn key_hints_copy_is_translated_in_every_locale() {
+        for key in KEY_HINTS_TRANSLATED_KEYS {
+            let english = dbflux_i18n::t!(key, locale = "en");
+            assert!(!english.is_empty(), "{key} resolved empty for en");
+            assert_ne!(english, format!("en.{key}"), "{key} missing in en");
+
+            for locale in ["es", "ko", "pt_BR", "zh_Hans"] {
+                let value = dbflux_i18n::t!(key, locale = locale);
+                assert!(!value.is_empty(), "{key} resolved empty for {locale}");
+                assert_ne!(value, english, "{key} is not translated in {locale}");
+            }
+        }
+
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
+            assert_eq!(
+                dbflux_i18n::t!("settings.keybindings.key_hints.delay.unit", locale = locale),
+                "ms",
+                "the delay unit in {locale}"
+            );
         }
     }
 

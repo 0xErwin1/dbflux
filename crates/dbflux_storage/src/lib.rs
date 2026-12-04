@@ -1,16 +1,18 @@
 pub mod artifacts;
 pub mod bootstrap;
 pub mod error;
-pub mod migrations;
+pub(crate) mod migrations;
 pub mod paths;
 pub mod pending_executions;
 pub mod repositories;
 pub mod service_configs;
-pub mod sqlite;
+pub(crate) mod sqlite;
 pub mod sqlite_tree_store;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use artifacts::ArtifactStore;
-pub use bootstrap::{OwnedConnection, StorageRuntime};
+pub use bootstrap::{SharedRepositories, StorageRuntime};
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{
     AppendAuditEvent, AppendAuditEventExtended, AuditAggregateParams, AuditEventDto,

@@ -782,6 +782,7 @@ impl RenderOnce for Input {
                 })
             })
             .role(accessibility_role)
+            .aria_disabled(disabled)
             .when(self.redacted, |this| this.frame_redacted(true))
             .when_some(self.accessibility_id, |this, id| this.accessibility_id(id))
             .when_some(aria_label, |this, label| this.aria_label(label))

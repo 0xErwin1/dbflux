@@ -70,12 +70,13 @@ uuid = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
-rusqlite.workspace = true
 
 log.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
+dbflux_storage = { workspace = true, features = ["test-support"] }
 # Test support
 dbflux_test_support = { workspace = true }
 

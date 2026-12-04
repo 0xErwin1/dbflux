@@ -1,5 +1,6 @@
 use crate::controls::Button;
 use crate::icon::IconSource;
+use crate::motion::Entrance;
 use crate::primitives::{Chamfer, Icon, Kbd, SurfaceRole, Text, inspect_surface_role, overlay_bg};
 use crate::selector::id_selector;
 use crate::tokens::{ChamferCut, ChromeColors, ModalMetrics};
@@ -696,6 +697,10 @@ impl RenderOnce for Modal {
         let key_scroll = self.key_scroll;
 
         let trap_id = self.id.clone();
+        // Derived from the modal's own id so two modals never share an
+        // entrance.
+        let scrim_id = ElementId::NamedChild(Arc::new(self.id.clone()), "scrim".into());
+        let card_id = ElementId::NamedChild(Arc::new(self.id.clone()), "card".into());
         let mut backdrop = div()
             .debug_selector(id_selector(&self.id))
             .id(self.id)
@@ -741,13 +746,19 @@ impl RenderOnce for Modal {
             });
         }
 
-        let backdrop = backdrop.child(card);
+        // Every placement lays the card out as a flex child of the backdrop,
+        // and the card is already `relative`, so the spring's offset moves it
+        // without touching the layout.
+        let backdrop = backdrop.child(card.pop_in(card_id));
 
         // The trap tracks the modal's focus handle and keeps Tab and Shift+Tab
         // cycling inside the modal, so they never reach the view behind it.
         match self.focus_handle {
-            Some(handle) => backdrop.focus_trap(trap_id, &handle).into_any_element(),
-            None => backdrop.into_any_element(),
+            Some(handle) => backdrop
+                .focus_trap(trap_id, &handle)
+                .scrim_in(scrim_id)
+                .into_any_element(),
+            None => backdrop.scrim_in(scrim_id).into_any_element(),
         }
     }
 }
@@ -807,11 +818,14 @@ mod tests {
     // with `#[gpui::test]` sends the gpui_macros expansion into unbounded
     // recursion.
     use super::{
-        KEY_SCROLL_STEP, MODAL_BACKDROP_ID, MODAL_CLOSE_ID, MODAL_KEY_CONTEXT, Modal, ModalFocus,
-        ModalKey, ModalKeyHandler, ModalSeams, ScrollKey, on_modal_key, scrolled_offset,
+        KEY_SCROLL_STEP, MODAL_BACKDROP_ID, MODAL_BODY_SELECTOR, MODAL_CLOSE_ID, MODAL_KEY_CONTEXT,
+        Modal, ModalFocus, ModalKey, ModalKeyHandler, ModalSeams, ScrollKey, on_modal_key,
+        scrolled_offset,
     };
     use crate::controls::{Input, InputState};
     use crate::icon::IconSource;
+    use crate::motion::test_support::finish_entrance;
+    use crate::tokens::Motion;
     use gpui::{
         AccessibilityFrame, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
         FrameObserver, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Pixels,
@@ -973,7 +987,18 @@ mod tests {
         log: Log,
     }
 
+    /// A modal at rest: entrances are off, so every test that measures or
+    /// clicks the card sees it in its final place on the first frame.
     fn setup(cx: &mut TestAppContext, confirm_enabled: bool) -> Setup<'_> {
+        setup_with_motion(cx, confirm_enabled, true)
+    }
+
+    fn setup_with_motion(
+        cx: &mut TestAppContext,
+        confirm_enabled: bool,
+        reduce_motion: bool,
+    ) -> Setup<'_> {
+        cx.update(|cx| cx.set_reduce_motion(reduce_motion));
         cx.update(gpui_component::init);
         bind_test_keys(cx);
 
@@ -1074,6 +1099,45 @@ mod tests {
             scrolled_offset(ScrollKey::LineDown, Pixels::ZERO, Pixels::ZERO, viewport),
             Pixels::ZERO
         );
+    }
+
+    fn body_bounds(window: &mut VisualTestContext) -> Bounds<Pixels> {
+        window
+            .debug_bounds(MODAL_BODY_SELECTOR)
+            .expect("the modal draws its body")
+    }
+
+    /// Under reduced motion the card is in its final place on the first
+    /// frame and nothing moves afterwards. Opacity is not observable through
+    /// layout, so this proves position only.
+    #[gpui::test]
+    fn reduced_motion_draws_the_card_in_its_final_place(cx: &mut TestAppContext) {
+        let setup = setup(cx, true);
+        let first = body_bounds(setup.window);
+
+        finish_entrance(setup.window, Motion::POP);
+
+        assert_eq!(body_bounds(setup.window), first);
+        assert!(setup.capture.bounds_of(MODAL_BACKDROP_ID).is_some());
+    }
+
+    /// With motion on, the card starts below its resting place and, once the
+    /// entrance has run, sits exactly where reduced motion puts it.
+    #[gpui::test]
+    fn the_card_springs_in_and_settles_at_its_resting_place(cx: &mut TestAppContext) {
+        let resting = body_bounds(setup(cx, true).window);
+
+        let setup = setup_with_motion(cx, true, false);
+        let first = body_bounds(setup.window);
+        assert!(
+            first.origin.y > resting.origin.y,
+            "the card starts below its resting place: {first:?} vs {resting:?}"
+        );
+        assert_eq!(first.size, resting.size, "the entrance never resizes");
+
+        finish_entrance(setup.window, Motion::POP);
+
+        assert_eq!(body_bounds(setup.window), resting);
     }
 
     #[gpui::test]

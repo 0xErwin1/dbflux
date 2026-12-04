@@ -44,11 +44,7 @@ pub fn save_general_settings_at(
     db_path: &std::path::Path,
     settings: &GeneralSettings,
 ) -> Result<(), dbflux_storage::error::StorageError> {
-    let connection = dbflux_storage::sqlite::open_database(db_path)?;
-    // The repository takes the shared connection type; this one never leaves
-    // the thread that opened it.
-    #[allow(clippy::arc_with_non_send_sync)]
-    let repo = GeneralSettingsRepository::new(std::sync::Arc::new(connection));
+    let repo = GeneralSettingsRepository::open_at(db_path)?;
 
     save_general_settings_to(&repo, settings)
 }
@@ -143,6 +139,12 @@ fn save_general_settings_to(
         accent_dark: settings.accent_dark.map(dbflux_core::AccentColor::to_hex),
         accent_light: settings.accent_light.map(dbflux_core::AccentColor::to_hex),
         mcp_approval_notifications: i32::from(settings.mcp_approval_notifications),
+        reduce_motion: i32::from(settings.reduce_motion),
+        key_hints_enabled: i32::from(settings.key_hints_enabled),
+        key_hints_style: key_hints_style_to_storage(settings.key_hints_style).to_string(),
+        key_hints_delay_ms: i64::from(settings.key_hints_delay_ms),
+        key_hints_order: key_hints_order_to_storage(settings.key_hints_order).to_string(),
+        key_hints_scope: key_hints_scope_to_storage(settings.key_hints_scope).to_string(),
         updated_at: String::new(),
     };
     repo.upsert(&dto)?;
@@ -1195,6 +1197,15 @@ fn load_general_settings(
         accent_dark: accent_from_storage(dto.accent_dark.as_deref()),
         accent_light: accent_from_storage(dto.accent_light.as_deref()),
         mcp_approval_notifications: dto.mcp_approval_notifications != 0,
+        reduce_motion: dto.reduce_motion != 0,
+        key_hints_enabled: dto.key_hints_enabled != 0,
+        key_hints_style: key_hints_style_from_storage(&dto.key_hints_style),
+        key_hints_delay_ms: GeneralSettings::clamp_key_hints_delay_ms(
+            u32::try_from(dto.key_hints_delay_ms)
+                .unwrap_or(GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS),
+        ),
+        key_hints_order: key_hints_order_from_storage(&dto.key_hints_order),
+        key_hints_scope: key_hints_scope_from_storage(&dto.key_hints_scope),
     }
 }
 
@@ -1275,6 +1286,59 @@ fn scrollbar_visibility_from_storage(visibility: &str) -> dbflux_core::Scrollbar
         "on_hover" => dbflux_core::ScrollbarVisibility::OnHover,
         "always" => dbflux_core::ScrollbarVisibility::Always,
         _ => dbflux_core::ScrollbarVisibility::WhileScrolling,
+    }
+}
+
+fn key_hints_style_to_storage(style: dbflux_core::KeyHintStyleSetting) -> &'static str {
+    match style {
+        dbflux_core::KeyHintStyleSetting::Island => "island",
+        dbflux_core::KeyHintStyleSetting::Bar => "bar",
+        dbflux_core::KeyHintStyleSetting::Corner => "corner",
+    }
+}
+
+/// Maps a storage `key_hints_style` string to `KeyHintStyleSetting`.
+///
+/// Unknown values fall back to `Island`, the default style.
+fn key_hints_style_from_storage(style: &str) -> dbflux_core::KeyHintStyleSetting {
+    match style {
+        "bar" => dbflux_core::KeyHintStyleSetting::Bar,
+        "corner" => dbflux_core::KeyHintStyleSetting::Corner,
+        _ => dbflux_core::KeyHintStyleSetting::Island,
+    }
+}
+
+fn key_hints_order_to_storage(order: dbflux_core::KeyHintOrderSetting) -> &'static str {
+    match order {
+        dbflux_core::KeyHintOrderSetting::Keymap => "keymap",
+        dbflux_core::KeyHintOrderSetting::Alphabetical => "alphabetical",
+    }
+}
+
+/// Maps a storage `key_hints_order` string to `KeyHintOrderSetting`.
+///
+/// Unknown values fall back to `Keymap`, the default order.
+fn key_hints_order_from_storage(order: &str) -> dbflux_core::KeyHintOrderSetting {
+    match order {
+        "alphabetical" => dbflux_core::KeyHintOrderSetting::Alphabetical,
+        _ => dbflux_core::KeyHintOrderSetting::Keymap,
+    }
+}
+
+fn key_hints_scope_to_storage(scope: dbflux_core::KeyHintScopeSetting) -> &'static str {
+    match scope {
+        dbflux_core::KeyHintScopeSetting::LeaderOnly => "leader_only",
+        dbflux_core::KeyHintScopeSetting::AnyPending => "any_pending",
+    }
+}
+
+/// Maps a storage `key_hints_scope` string to `KeyHintScopeSetting`.
+///
+/// Unknown values fall back to `LeaderOnly`, the default scope.
+fn key_hints_scope_from_storage(scope: &str) -> dbflux_core::KeyHintScopeSetting {
+    match scope {
+        "any_pending" => dbflux_core::KeyHintScopeSetting::AnyPending,
+        _ => dbflux_core::KeyHintScopeSetting::LeaderOnly,
     }
 }
 
@@ -2087,6 +2151,7 @@ mod tests {
     };
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_storage::repositories::general_settings::GeneralSettingsDto;
+    use dbflux_storage::test_support;
     use uuid::Uuid;
 
     fn command_hook(command: &str) -> ConnectionHook {
@@ -2706,13 +2771,12 @@ mod tests {
             .insert("user".to_string(), dbflux_core::ValueRef::env("DB_USER"));
         save_profiles(&runtime, std::slice::from_ref(&profile)).expect("save sourced profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        let updated = conn
-            .execute(
-                "UPDATE cfg_connection_profile_value_refs SET env_key = NULL WHERE profile_id = ?1 AND ref_key = 'password'",
-                [profile.id.to_string()],
-            )
-            .expect("corrupt the dotenv row");
+        let updated = test_support::execute(
+            &runtime,
+            "UPDATE cfg_connection_profile_value_refs SET env_key = NULL WHERE profile_id = ?1 AND ref_key = 'password'",
+            &[profile.id.to_string().into()],
+        )
+        .expect("corrupt the dotenv row");
         assert_eq!(updated, 1);
 
         let loaded = load_config(&runtime).expect("load configuration").profiles;
@@ -2878,6 +2942,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -2981,6 +3051,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
         runtime
@@ -3212,6 +3288,141 @@ mod tests {
         super::save_general_settings(&runtime, &loaded.general_settings).expect("save");
         let dto = runtime.general_settings().get().expect("dto").expect("row");
         assert_eq!(dto.mcp_approval_notifications, 0);
+    }
+
+    #[test]
+    fn reduce_motion_defaults_off_and_round_trips_through_save_and_load() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let loaded = load_config(&runtime).expect("load default configuration");
+        assert!(!loaded.general_settings.reduce_motion);
+
+        let mut settings = loaded.general_settings;
+        settings.reduce_motion = true;
+        settings.mcp_approval_notifications = false;
+        super::save_general_settings(&runtime, &settings).expect("save");
+
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 1);
+        assert_eq!(dto.mcp_approval_notifications, 0);
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(reloaded.general_settings.reduce_motion);
+        assert!(!reloaded.general_settings.mcp_approval_notifications);
+
+        settings.reduce_motion = false;
+        super::save_general_settings(&runtime, &settings).expect("save off");
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.reduce_motion, 0);
+    }
+
+    #[test]
+    fn key_hints_round_trip_with_non_default_values_in_every_column() {
+        use dbflux_core::{KeyHintOrderSetting, KeyHintScopeSetting, KeyHintStyleSetting};
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let loaded = load_config(&runtime).expect("load default configuration");
+        assert!(loaded.general_settings.key_hints_enabled);
+        assert_eq!(
+            loaded.general_settings.key_hints_style,
+            KeyHintStyleSetting::Island
+        );
+        assert_eq!(loaded.general_settings.key_hints_delay_ms, 200);
+        assert_eq!(
+            loaded.general_settings.key_hints_order,
+            KeyHintOrderSetting::Keymap
+        );
+        assert_eq!(
+            loaded.general_settings.key_hints_scope,
+            KeyHintScopeSetting::LeaderOnly
+        );
+
+        let mut settings = loaded.general_settings;
+        settings.key_hints_enabled = false;
+        settings.key_hints_style = KeyHintStyleSetting::Corner;
+        settings.key_hints_delay_ms = 1500;
+        settings.key_hints_order = KeyHintOrderSetting::Alphabetical;
+        settings.key_hints_scope = KeyHintScopeSetting::AnyPending;
+        settings.reduce_motion = true;
+        settings.mcp_approval_notifications = false;
+        super::save_general_settings(&runtime, &settings).expect("save");
+
+        let dto = runtime.general_settings().get().expect("dto").expect("row");
+        assert_eq!(dto.key_hints_enabled, 0);
+        assert_eq!(dto.key_hints_style, "corner");
+        assert_eq!(dto.key_hints_delay_ms, 1500);
+        assert_eq!(dto.key_hints_order, "alphabetical");
+        assert_eq!(dto.key_hints_scope, "any_pending");
+        assert_eq!(dto.reduce_motion, 1, "reduce_motion keeps its own column");
+        assert_eq!(
+            dto.mcp_approval_notifications, 0,
+            "mcp_approval_notifications keeps its own column"
+        );
+
+        let reloaded = load_config(&runtime).expect("reload configuration");
+        assert!(!reloaded.general_settings.key_hints_enabled);
+        assert_eq!(
+            reloaded.general_settings.key_hints_style,
+            KeyHintStyleSetting::Corner
+        );
+        assert_eq!(reloaded.general_settings.key_hints_delay_ms, 1500);
+        assert_eq!(
+            reloaded.general_settings.key_hints_order,
+            KeyHintOrderSetting::Alphabetical
+        );
+        assert_eq!(
+            reloaded.general_settings.key_hints_scope,
+            KeyHintScopeSetting::AnyPending
+        );
+        assert!(reloaded.general_settings.reduce_motion);
+        assert!(!reloaded.general_settings.mcp_approval_notifications);
+    }
+
+    #[test]
+    fn key_hints_delay_clamps_to_the_supported_range_on_load() {
+        use dbflux_core::KeyHintStyleSetting;
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let settings = dbflux_core::GeneralSettings {
+            key_hints_style: KeyHintStyleSetting::Bar,
+            ..dbflux_core::GeneralSettings::default()
+        };
+        super::save_general_settings(&runtime, &settings).expect("save a valid row");
+
+        runtime
+            .general_settings()
+            .upsert(&GeneralSettingsDto {
+                key_hints_delay_ms: 9999,
+                ..runtime
+                    .general_settings()
+                    .get()
+                    .expect("read dto")
+                    .expect("general settings row")
+            })
+            .expect("store a too-large delay");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        assert_eq!(
+            loaded.general_settings.key_hints_delay_ms,
+            dbflux_core::GeneralSettings::MAX_KEY_HINTS_DELAY_MS
+        );
+
+        runtime
+            .general_settings()
+            .upsert(&GeneralSettingsDto {
+                key_hints_delay_ms: -5,
+                ..runtime
+                    .general_settings()
+                    .get()
+                    .expect("read dto")
+                    .expect("general settings row")
+            })
+            .expect("store a negative delay");
+
+        let loaded = load_config(&runtime).expect("load configuration");
+        assert_eq!(
+            loaded.general_settings.key_hints_delay_ms,
+            dbflux_core::GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS
+        );
     }
 
     #[test]
@@ -3484,6 +3695,12 @@ mod tests {
             accent_dark: None,
             accent_light: None,
             mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
         runtime
@@ -3516,9 +3733,11 @@ mod tests {
         super::save_auth_profiles(&runtime, std::slice::from_ref(&auth_profile))
             .expect("save auth profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields")
-            .expect("break the fields table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields",
+        )
+        .expect("break the fields table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!(
@@ -3551,9 +3770,11 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_services RENAME TO broken_services")
-            .expect("break the services table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_services RENAME TO broken_services",
+        )
+        .expect("break the services table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!("an unreadable service list must fail the load"),
@@ -3570,9 +3791,11 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_service_args RENAME TO broken_args")
-            .expect("break the service args table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_service_args RENAME TO broken_args",
+        )
+        .expect("break the service args table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!("a service whose args cannot be read must fail the load"),
@@ -3586,8 +3809,7 @@ mod tests {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
         super::save_services(&runtime, &[stored_service("a.sock")]).expect("save services");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_service_env RENAME TO broken_env")
+        test_support::execute_batch(&runtime, "ALTER TABLE cfg_service_env RENAME TO broken_env")
             .expect("break the service env table");
 
         let error = match load_config(&runtime) {
@@ -3615,15 +3837,18 @@ mod tests {
     #[test]
     fn auth_row_with_invalid_id_is_skipped_even_when_its_fields_cannot_be_read() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
              VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
-            [],
+            &[],
         )
         .expect("insert invalid-id row");
-        conn.execute_batch("ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields")
-            .expect("break the fields table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_auth_profile_fields RENAME TO broken_fields",
+        )
+        .expect("break the fields table");
 
         let loaded = load_config(&runtime).expect("an invalid-id row must be skipped");
 
@@ -3633,24 +3858,23 @@ mod tests {
     #[test]
     fn saving_auth_profiles_keeps_the_rows_skipped_on_load() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
              VALUES ('not-a-uuid', 'legacy', 'aws-sso', 1)",
-            [],
+            &[],
         )
         .expect("insert invalid-id row");
 
         let loaded = load_config(&runtime).expect("load configuration");
         super::save_auth_profiles(&runtime, &loaded.auth_profiles).expect("save auth profiles");
 
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count rows");
+        let remaining = test_support::query_i64(
+            &runtime,
+            "SELECT COUNT(*) FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
+            &[],
+        )
+        .expect("count rows");
         assert_eq!(remaining, 1, "the skipped row must survive the save");
     }
 
@@ -3679,9 +3903,11 @@ mod tests {
         super::save_proxy_profiles(&runtime, &[with_auth, without_auth])
             .expect("save proxy profiles");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_proxy_auth RENAME TO broken_proxy_auth")
-            .expect("break the proxy auth table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_proxy_auth RENAME TO broken_proxy_auth",
+        )
+        .expect("break the proxy auth table");
 
         let error = match load_config(&runtime) {
             Ok(_) => panic!(
@@ -3704,12 +3930,17 @@ mod tests {
         });
         save_profiles(&runtime, std::slice::from_ref(&profile)).expect("save profile");
 
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
-        conn.execute_batch("ALTER TABLE cfg_connection_profile_hooks RENAME TO broken_hooks")
-            .expect("break the hooks table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE cfg_connection_profile_hooks RENAME TO broken_hooks",
+        )
+        .expect("break the hooks table");
         let loaded = load_config(&runtime).expect("load configuration");
-        conn.execute_batch("ALTER TABLE broken_hooks RENAME TO cfg_connection_profile_hooks")
-            .expect("restore the hooks table");
+        test_support::execute_batch(
+            &runtime,
+            "ALTER TABLE broken_hooks RENAME TO cfg_connection_profile_hooks",
+        )
+        .expect("restore the hooks table");
 
         // The next edit saves whatever was loaded.
         save_profiles(&runtime, &loaded.profiles).expect("save loaded profiles");
@@ -3805,16 +4036,11 @@ mod tests {
     #[test]
     fn load_config_defaults_legacy_service_rows_to_driver_kind() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms) VALUES (?1, ?2, ?3, ?4)",
-            [
-                "legacy-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-            ],
+            dbflux_storage::sql_values!["legacy-socket", "1", "dbflux-driver-host", "5000"],
         )
             .expect("insert legacy service row");
 
@@ -3901,17 +4127,11 @@ mod tests {
     #[test]
     fn load_config_defaults_unknown_service_kind_to_driver() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
-            [
-                "unknown-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-                "mystery_kind",
-            ],
+            dbflux_storage::sql_values!["unknown-socket", "1", "dbflux-driver-host", "5000", "mystery_kind"],
         )
         .expect("insert unknown-kind service row");
 
@@ -3924,17 +4144,11 @@ mod tests {
     #[test]
     fn load_config_defaults_missing_api_contract_to_driver_rpc_baseline() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
-            [
-                "driver-socket",
-                "1",
-                "dbflux-driver-host",
-                "5000",
-                "driver",
-            ],
+            dbflux_storage::sql_values!["driver-socket", "1", "dbflux-driver-host", "5000", "driver"],
         )
         .expect("insert driver service row");
 
@@ -3950,14 +4164,14 @@ mod tests {
     #[test]
     fn load_config_ignores_out_of_range_api_contract_versions() {
         let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
-        let conn = runtime.open_dbflux_db().expect("open runtime database");
 
-        conn.execute(
+        test_support::execute(
+            &runtime,
             &format!(
                 "INSERT INTO cfg_services (socket_id, enabled, command, startup_timeout_ms, service_kind, api_family, api_major, api_minor) VALUES ('driver-socket', 1, 'dbflux-driver-host', 5000, 'driver', 'driver_rpc', {}, -1)",
                 i64::from(u16::MAX) + 1,
             ),
-            [],
+            &[],
         )
         .expect("insert malformed api contract row");
 

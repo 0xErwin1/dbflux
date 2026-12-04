@@ -37,6 +37,7 @@ use crate::controls::{GpuiInput as Input, InputEvent, InputState};
 use crate::fonts::editor_family;
 use crate::icon::IconSource;
 use crate::keymap::{Command as KeymapCommand, CommandSet};
+use crate::motion::Entrance;
 use crate::primitives::{Chamfer, Icon, Kbd, SurfaceRole, Text, inspect_surface_role, overlay_bg};
 use crate::strings;
 use crate::tokens::{ChamferCut, ChromeColors, PaletteMetrics};
@@ -835,6 +836,8 @@ mod tests {
     };
     use crate::icon::IconSource;
     use crate::keymap::{Command as KeymapCommand, CommandSet};
+    use crate::motion::test_support::finish_entrance;
+    use crate::tokens::Motion;
 
     /// The rendering half of the palette, which is where the `impl Render`
     /// body lives since the module became a directory.
@@ -1131,6 +1134,64 @@ mod tests {
         assert!(source.contains(".id(\"command-palette-overlay\")"));
         assert!(source.contains("H::key_context()"));
         assert!(source.contains("this.hide(cx);"));
+    }
+
+    /// A window with the test palette open, drawn once.
+    fn open_test_palette(
+        cx: &mut TestAppContext,
+        reduce_motion: bool,
+    ) -> &mut gpui::VisualTestContext {
+        cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+        cx.update(gpui_component::init);
+        let (palette, window) = cx.add_window_view(CommandPalette::<TestItem, TestHost>::new);
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_with_items(vec![TestItem::command("Only")], window, cx);
+            });
+        });
+        window.run_until_parked();
+        window
+    }
+
+    fn container_bounds(window: &mut gpui::VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+        window
+            .debug_bounds("command-palette-container")
+            .expect("the open palette draws its container")
+    }
+
+    /// Under reduced motion the card is in its final place on the first
+    /// frame and nothing moves afterwards. Opacity is not observable through
+    /// layout, so this proves position only.
+    #[gpui::test]
+    fn reduced_motion_opens_the_palette_in_its_final_place(cx: &mut TestAppContext) {
+        let window = open_test_palette(cx, true);
+        let first = container_bounds(window);
+
+        finish_entrance(window, Motion::POP);
+
+        assert_eq!(container_bounds(window), first);
+        assert!(window.debug_bounds("command-palette-overlay").is_some());
+    }
+
+    /// With motion on, the card starts below its resting place and ends
+    /// exactly where reduced motion puts it.
+    #[gpui::test]
+    fn the_palette_springs_in_and_settles_at_its_resting_place(cx: &mut TestAppContext) {
+        let resting = container_bounds(open_test_palette(cx, true));
+
+        let window = open_test_palette(cx, false);
+        let first = container_bounds(window);
+        assert!(
+            first.origin.y > resting.origin.y,
+            "the card starts below its resting place: {first:?} vs {resting:?}"
+        );
+        assert_eq!(first.size, resting.size, "the entrance never resizes");
+
+        finish_entrance(window, Motion::POP);
+
+        assert_eq!(container_bounds(window), resting);
     }
 
     /// A host view standing in for the workspace: it renders the palette

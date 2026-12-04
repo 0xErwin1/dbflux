@@ -10,7 +10,7 @@ use crate::error::StorageError;
 /// On Unix the database file is narrowed to `0o600` immediately after opening.
 /// There is a brief TOCTOU window between `Connection::open` and the chmod; this
 /// matches the accepted pattern in `dbflux_ipc::auth`.
-pub fn open_database(path: &Path) -> Result<Connection, StorageError> {
+pub(crate) fn open_database(path: &Path) -> Result<Connection, StorageError> {
     let conn = Connection::open(path).map_err(|source| StorageError::Sqlite {
         path: path.to_path_buf(),
         source,
@@ -65,7 +65,7 @@ fn apply_default_pragmas(conn: &Connection, path: &Path) -> Result<(), StorageEr
 /// no-op while a transaction is active. Migrations that rebuild a table (drop +
 /// recreate to change constraints) require enforcement OFF, otherwise dropping
 /// a referenced parent triggers cascading deletes on its child rows.
-pub fn set_foreign_keys(conn: &Connection, enabled: bool) -> Result<(), StorageError> {
+pub(crate) fn set_foreign_keys(conn: &Connection, enabled: bool) -> Result<(), StorageError> {
     conn.pragma_update(None, "foreign_keys", if enabled { "ON" } else { "OFF" })
         .map_err(|source| StorageError::Sqlite {
             path: std::path::PathBuf::from("<dbflux>"),
