@@ -39,10 +39,11 @@ fn gutter_style(theme: &gpui_component::theme::Theme) -> GutterStatementStyle {
 /// standalone ones.
 pub(super) fn cursor_statement(
     language: &QueryLanguage,
+    options: SqlSplitOptions,
     buffer: &str,
     cursor: usize,
 ) -> Option<Range<usize>> {
-    let ranges = language.statement_ranges(buffer)?;
+    let ranges = language.statement_ranges_with(buffer, options)?;
 
     if dbflux_core::contains_compound_block(buffer) {
         return None;
@@ -237,6 +238,7 @@ fn statement_caption(buffer: &str, range: Range<usize>) -> Option<String> {
 /// be a guess.
 pub(super) fn result_statement_captions(
     language: &QueryLanguage,
+    options: SqlSplitOptions,
     buffer: &str,
     query: &str,
     origin: Option<usize>,
@@ -256,7 +258,7 @@ pub(super) fn result_statement_captions(
         return unnamed;
     };
 
-    let Some(ranges) = language.statement_ranges(query) else {
+    let Some(ranges) = language.statement_ranges_with(query, options) else {
         return unnamed;
     };
 
@@ -286,7 +288,10 @@ impl CodeDocument {
     /// after every edit and whenever the effective language changes.
     pub(super) fn refresh_statements(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.input_state.read(cx).value();
-        let ranges = self.effective_language().statement_ranges(&text);
+        let options = self.split_options(cx);
+        let ranges = self
+            .effective_language()
+            .statement_ranges_with(&text, options);
         let marker_offsets = ranges.as_ref().map(|ranges| {
             ranges
                 .iter()
@@ -390,7 +395,7 @@ mod tests {
         cursor_statement, guard_offers_script, is_transaction_boundary, marker_offset,
         result_statement_captions, run_summary_label, statement_at_cursor,
     };
-    use dbflux_core::QueryLanguage;
+    use dbflux_core::{QueryLanguage, SqlSplitOptions};
 
     #[test]
     fn statements_that_open_or_end_a_transaction_are_boundaries() {
@@ -464,6 +469,26 @@ mod tests {
     }
 
     #[test]
+    fn the_run_target_splits_by_the_connection_dialect() {
+        let buffer = "SELECT 'C:\\';\nSELECT 2;";
+        let second = buffer.find("SELECT 2").expect("second statement");
+        let plain = SqlSplitOptions {
+            string_backslash_escapes: false,
+        };
+
+        assert_eq!(
+            cursor_statement(&QueryLanguage::Sql, plain, buffer, second)
+                .map(|range| &buffer[range]),
+            Some("SELECT 2")
+        );
+        assert_eq!(
+            cursor_statement(&QueryLanguage::Sql, Default::default(), buffer, second),
+            None,
+            "without a dialect the backslash still escapes the quote"
+        );
+    }
+
+    #[test]
     fn statement_at_cursor_picks_the_statement_the_cursor_is_in() {
         let second = BUFFER.find("FROM orders o").expect("second statement");
         assert_eq!(
@@ -501,14 +526,19 @@ mod tests {
         let on_delete = buffer.find("DELETE").expect("delete line");
 
         assert_eq!(
-            cursor_statement(&QueryLanguage::Sql, buffer, on_delete),
+            cursor_statement(&QueryLanguage::Sql, Default::default(), buffer, on_delete),
             None
         );
 
         let transaction = "BEGIN;\nDELETE FROM logs;\nCOMMIT;";
         let on_delete = transaction.find("DELETE").expect("delete line");
-        let range = cursor_statement(&QueryLanguage::Sql, transaction, on_delete)
-            .expect("a transaction is not a compound block");
+        let range = cursor_statement(
+            &QueryLanguage::Sql,
+            Default::default(),
+            transaction,
+            on_delete,
+        )
+        .expect("a transaction is not a compound block");
         assert_eq!(&transaction[range], "DELETE FROM logs");
     }
 
@@ -536,7 +566,14 @@ mod tests {
         let query = "SELECT c.country,\n       o.total\nFROM orders o\nJOIN customers c ON c.id = o.customer_id";
         let origin = BUFFER.find("SELECT c.country");
 
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, query, origin, 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            query,
+            origin,
+            1,
+        );
 
         assert_eq!(
             captions,
@@ -546,7 +583,14 @@ mod tests {
 
     #[test]
     fn a_whole_buffer_run_pairs_statements_with_result_sets() {
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, BUFFER, Some(0), 2);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            BUFFER,
+            Some(0),
+            2,
+        );
 
         assert_eq!(
             captions,
@@ -561,7 +605,14 @@ mod tests {
     fn a_caption_starts_at_the_first_sql_line_after_leading_comments() {
         let buffer = "-- totals\n/* per\n   order */\nSELECT total\nFROM orders";
 
-        let captions = result_statement_captions(&QueryLanguage::Sql, buffer, buffer, Some(0), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            buffer,
+            buffer,
+            Some(0),
+            1,
+        );
 
         assert_eq!(captions, vec![Some("Statement L4–5 · orders".to_string())]);
     }
@@ -580,7 +631,14 @@ mod tests {
 
     #[test]
     fn a_nested_block_comment_keeps_the_caption_on_the_sql_line() {
-        let captions = result_statement_captions(&QueryLanguage::Sql, NESTED, NESTED, Some(0), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            NESTED,
+            NESTED,
+            Some(0),
+            1,
+        );
 
         assert_eq!(captions, vec![Some("Statement L4–4".to_string())]);
     }
@@ -601,7 +659,14 @@ mod tests {
 
     #[test]
     fn mismatched_counts_leave_every_result_unnamed() {
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, BUFFER, Some(0), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            BUFFER,
+            Some(0),
+            1,
+        );
 
         assert_eq!(captions, vec![None]);
     }
@@ -610,8 +675,14 @@ mod tests {
     fn a_language_without_a_splitter_gets_no_caption() {
         let query = "db.orders.find()";
 
-        let captions =
-            result_statement_captions(&QueryLanguage::MongoQuery, query, query, Some(0), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::MongoQuery,
+            Default::default(),
+            query,
+            query,
+            Some(0),
+            1,
+        );
 
         assert_eq!(captions, vec![None]);
     }
@@ -620,7 +691,14 @@ mod tests {
     fn a_stale_origin_falls_back_to_the_first_occurrence() {
         let query = "SELECT count(*) FROM orders";
 
-        let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, query, Some(40), 1);
+        let captions = result_statement_captions(
+            &QueryLanguage::Sql,
+            Default::default(),
+            BUFFER,
+            query,
+            Some(40),
+            1,
+        );
 
         assert_eq!(captions, vec![Some("Statement L1–1 · orders".to_string())]);
     }
@@ -634,7 +712,7 @@ mod gutter_tests {
     use crate::code::CodeDocument;
     use dbflux_components::theme;
     use dbflux_components::tokens::EditorMetrics;
-    use dbflux_core::QueryLanguage;
+    use dbflux_core::{QueryLanguage, SqlSplitOptions};
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::modals::test_host::host_modal;
@@ -897,7 +975,7 @@ mod transaction_guard_tests {
     use crate::code::CodeDocument;
     use dbflux_components::controls::InputPosition;
     use dbflux_components::theme;
-    use dbflux_core::QueryLanguage;
+    use dbflux_core::{QueryLanguage, SqlSplitOptions};
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::modals::test_host::host_modal;

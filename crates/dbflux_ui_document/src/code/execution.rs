@@ -252,9 +252,13 @@ impl CodeDocument {
         // one under the cursor; selecting everything runs the whole script.
         // `statement_start` is the offset of that statement in the buffer,
         // distinct from the `ExecutionOrigin` this run was started with.
-        let cursor_statement =
-            statements::cursor_statement(self.effective_language(), &query, cursor)
-                .and_then(|range| Some((range.start, query.get(range)?.to_string())));
+        let cursor_statement = statements::cursor_statement(
+            self.effective_language(),
+            self.split_options(cx),
+            &query,
+            cursor,
+        )
+        .and_then(|range| Some((range.start, query.get(range)?.to_string())));
 
         if let Some((statement_start, statement)) = cursor_statement {
             // A lone BEGIN leaves a transaction open that later runs silently
@@ -1891,6 +1895,7 @@ impl CodeDocument {
         let buffer = self.editor.input_state.read(cx).value().to_string();
         let captions = super::statements::result_statement_captions(
             self.effective_language(),
+            self.split_options(cx),
             &buffer,
             &query,
             self.execution.query_origin,

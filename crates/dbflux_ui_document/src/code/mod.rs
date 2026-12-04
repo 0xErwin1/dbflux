@@ -31,7 +31,8 @@ use dbflux_core::{
     DiagnosticSeverity as CoreDiagnosticSeverity, DriverCapabilities,
     EditorDiagnostic as CoreEditorDiagnostic, EditorLanguageProfile, ExecutionContext,
     ExecutionSourceContext, HistoryEntry, OutputReceiver, QueryLanguage, QueryRequest, QueryResult,
-    ReadOnlyEnforcement, RefreshPolicy, SchemaLoadingStrategy, TaskTarget, ValidationResult,
+    ReadOnlyEnforcement, RefreshPolicy, SchemaLoadingStrategy, SqlSplitOptions, TaskTarget,
+    ValidationResult,
 };
 use dbflux_ui_base::toast::{Toast, copy_action, now_hms};
 use dbflux_ui_base::{AppStateChanged, AppStateEntity};
@@ -1307,6 +1308,18 @@ impl CodeDocument {
         let (query, _from_selection) = self.auto_refresh_query(cx);
 
         self.connection_enforces_read_only(cx) && dbflux_core::is_safe_read_query(&query)
+    }
+
+    /// How the statement splitter reads string literals for this editor's
+    /// connection, from the connection's own dialect; the default (backslash
+    /// escapes on) while the editor has no live connection.
+    pub(super) fn split_options(&self, cx: &App) -> dbflux_core::SqlSplitOptions {
+        self.connection_id
+            .and_then(|id| self.app_state.read(cx).connections().get(&id))
+            .map(|connected| {
+                dbflux_core::SqlSplitOptions::for_dialect(connected.connection.dialect())
+            })
+            .unwrap_or_default()
     }
 
     fn connection_enforces_read_only(&self, cx: &App) -> bool {

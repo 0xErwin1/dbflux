@@ -1259,6 +1259,12 @@ impl QueryLanguage {
     /// For every other language the trimmed buffer is returned as a single
     /// statement, since they do not use `;`-delimited batches.
     pub fn split_statements(&self, text: &str) -> Vec<String> {
+        self.split_statements_with(text, SqlSplitOptions::default())
+    }
+
+    /// [`QueryLanguage::split_statements`] with the splitter tuned to a
+    /// connection's dialect; see [`SqlSplitOptions`].
+    pub fn split_statements_with(&self, text: &str, options: SqlSplitOptions) -> Vec<String> {
         if self.editor_mode() != "sql" {
             let trimmed = text.trim();
             return if trimmed.is_empty() {
@@ -1268,7 +1274,7 @@ impl QueryLanguage {
             };
         }
 
-        split_sql_statements(text)
+        split_sql_statements(text, options)
     }
 
     /// Number of executable statements in `text`.
@@ -1284,12 +1290,23 @@ impl QueryLanguage {
     /// [`QueryLanguage::split_statements`]; for non-SQL editor modes the whole
     /// buffer is a single statement.
     pub fn statement_bounds_at(&self, text: &str, offset: usize) -> std::ops::Range<usize> {
+        self.statement_bounds_at_with(text, offset, SqlSplitOptions::default())
+    }
+
+    /// [`QueryLanguage::statement_bounds_at`] with the splitter tuned to a
+    /// connection's dialect; see [`SqlSplitOptions`].
+    pub fn statement_bounds_at_with(
+        &self,
+        text: &str,
+        offset: usize,
+        options: SqlSplitOptions,
+    ) -> std::ops::Range<usize> {
         if self.editor_mode() != "sql" {
             return 0..text.len();
         }
 
         let offset = offset.min(text.len());
-        sql_statement_ranges(text)
+        sql_statement_ranges(text, options)
             .into_iter()
             .find(|range| offset <= range.end)
             .unwrap_or(0..text.len())
@@ -1303,12 +1320,22 @@ impl QueryLanguage {
     /// caller can tell a single statement apart from a language without a
     /// statement splitter.
     pub fn statement_ranges(&self, text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+        self.statement_ranges_with(text, SqlSplitOptions::default())
+    }
+
+    /// [`QueryLanguage::statement_ranges`] with the splitter tuned to a
+    /// connection's dialect; see [`SqlSplitOptions`].
+    pub fn statement_ranges_with(
+        &self,
+        text: &str,
+        options: SqlSplitOptions,
+    ) -> Option<Vec<std::ops::Range<usize>>> {
         if self.editor_mode() != "sql" {
             return None;
         }
 
         Some(
-            sql_statement_ranges(text)
+            sql_statement_ranges(text, options)
                 .into_iter()
                 .filter_map(|range| {
                     let segment = text.get(range.clone())?;
@@ -1358,10 +1385,42 @@ impl EditorLanguageProfile {
     }
 }
 
+/// How the SQL statement splitter reads string literals, which differs per
+/// dialect.
+///
+/// The default keeps a backslash as an escape inside `'...'` (MySQL rules),
+/// which is what a caller without a dialect gets. A caller that knows the
+/// connection builds the options with [`SqlSplitOptions::for_dialect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlSplitOptions {
+    /// Whether a backslash escapes the next character inside a `'...'`
+    /// literal. When off (PostgreSQL, SQLite, SQL Server), a backslash is an
+    /// ordinary character, except in an `E'...'` literal, which always
+    /// honours it.
+    pub string_backslash_escapes: bool,
+}
+
+impl Default for SqlSplitOptions {
+    fn default() -> Self {
+        Self {
+            string_backslash_escapes: true,
+        }
+    }
+}
+
+impl SqlSplitOptions {
+    /// Options for the dialect of a known connection.
+    pub fn for_dialect(dialect: &dyn crate::SqlDialect) -> Self {
+        Self {
+            string_backslash_escapes: dialect.string_backslash_escapes(),
+        }
+    }
+}
+
 /// `;`-delimited SQL statement splitter that is aware of strings, identifiers,
 /// comments, and dollar-quoted bodies. See [`QueryLanguage::split_statements`].
-fn split_sql_statements(text: &str) -> Vec<String> {
-    sql_statement_ranges(text)
+fn split_sql_statements(text: &str, options: SqlSplitOptions) -> Vec<String> {
+    sql_statement_ranges(text, options)
         .into_iter()
         .filter_map(|range| {
             let statement = text[range].trim();
@@ -1384,7 +1443,10 @@ fn split_sql_statements(text: &str) -> Vec<String> {
     clippy::indexing_slicing,
     reason = "every chars[index] is under `while index < len` and every chars[index + 1] lookahead under a separate `index + 1 < len` guard; offsets come from char_indices so text[range] slices stay on char boundaries"
 )]
-pub(crate) fn sql_statement_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn sql_statement_ranges(
+    text: &str,
+    options: SqlSplitOptions,
+) -> Vec<std::ops::Range<usize>> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let len = chars.len();
 
@@ -1424,12 +1486,14 @@ pub(crate) fn sql_statement_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 
         // Single-quoted string literal ('' and backslash escapes).
         if ch == '\'' {
+            let backslash_escapes =
+                options.string_backslash_escapes || is_escape_string_prefix(&chars, index);
             index += 1;
 
             while index < len {
                 let inner = chars[index].1;
 
-                if inner == '\\' && index + 1 < len {
+                if backslash_escapes && inner == '\\' && index + 1 < len {
                     index += 2;
                     continue;
                 }
@@ -1501,6 +1565,28 @@ pub(crate) fn sql_statement_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 
     ranges.push(segment_start..text.len());
     ranges
+}
+
+/// Whether the quote at `chars[quote]` opens a PostgreSQL `E'...'` literal:
+/// an `E`/`e` right before it that is not the tail of a longer identifier.
+fn is_escape_string_prefix(chars: &[(usize, char)], quote: usize) -> bool {
+    let Some(prefix_index) = quote.checked_sub(1) else {
+        return false;
+    };
+
+    if !chars
+        .get(prefix_index)
+        .is_some_and(|(_, ch)| matches!(ch, 'E' | 'e'))
+    {
+        return false;
+    }
+
+    let before = prefix_index
+        .checked_sub(1)
+        .and_then(|index| chars.get(index))
+        .map(|(_, ch)| *ch);
+
+    !before.is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
 }
 
 /// If `chars[start]` opens a dollar-quote tag, returns the index of the closing
@@ -2584,6 +2670,97 @@ mod tests {
 
         assert_eq!(located, QueryLanguage::Sql.split_statements(text));
         assert_eq!(located, vec!["SELECT 1", "SELECT 'a;b'\n  FROM t"]);
+    }
+
+    fn located(text: &str, options: SqlSplitOptions) -> Vec<&str> {
+        QueryLanguage::Sql
+            .statement_ranges_with(text, options)
+            .expect("SQL splits into statements")
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
+    }
+
+    const NO_BACKSLASH: SqlSplitOptions = SqlSplitOptions {
+        string_backslash_escapes: false,
+    };
+    const BACKSLASH: SqlSplitOptions = SqlSplitOptions {
+        string_backslash_escapes: true,
+    };
+
+    #[test]
+    fn a_trailing_backslash_ends_the_literal_without_backslash_escapes() {
+        assert_eq!(
+            located("SELECT 'C:\\'; SELECT 2;", NO_BACKSLASH),
+            vec!["SELECT 'C:\\'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn a_backslash_quote_stays_in_the_literal_with_backslash_escapes() {
+        assert_eq!(
+            located("SELECT 'a\\';b'; SELECT 2;", BACKSLASH),
+            vec!["SELECT 'a\\';b'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn splitting_without_a_dialect_keeps_backslash_escapes() {
+        let text = "SELECT 'a\\';b'; SELECT 2;";
+        assert_eq!(SqlSplitOptions::default(), BACKSLASH);
+        assert_eq!(
+            QueryLanguage::Sql.split_statements(text),
+            vec!["SELECT 'a\\';b'", "SELECT 2"]
+        );
+        assert_eq!(
+            QueryLanguage::Sql.statement_bounds_at(text, 0),
+            0..text.find("; SELECT 2").unwrap()
+        );
+    }
+
+    #[test]
+    fn escape_strings_honour_backslashes_even_without_backslash_escapes() {
+        for text in ["SELECT E'a\\'b'; SELECT 2;", "SELECT e'a\\'b'; SELECT 2;"] {
+            assert_eq!(located(text, NO_BACKSLASH).len(), 2, "{text}");
+            assert!(located(text, NO_BACKSLASH)[0].contains("b'"), "{text}");
+        }
+
+        // An `e` that ends a longer identifier is not an E-string prefix.
+        assert_eq!(
+            located("SELECT name'C:\\'; SELECT 2;", NO_BACKSLASH),
+            vec!["SELECT name'C:\\'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn split_options_follow_the_dialect() {
+        struct Escaping;
+        impl crate::SqlDialect for Escaping {
+            fn quote_identifier(&self, name: &str) -> String {
+                name.to_string()
+            }
+            fn qualified_table(&self, _schema: Option<&str>, table: &str) -> String {
+                table.to_string()
+            }
+            fn value_to_literal(&self, _value: &crate::Value) -> String {
+                String::new()
+            }
+            fn escape_string(&self, text: &str) -> String {
+                text.to_string()
+            }
+            fn string_backslash_escapes(&self) -> bool {
+                true
+            }
+            fn placeholder_style(&self) -> crate::PlaceholderStyle {
+                crate::PlaceholderStyle::QuestionMark
+            }
+        }
+
+        assert_eq!(
+            SqlSplitOptions::for_dialect(&crate::DefaultSqlDialect),
+            NO_BACKSLASH
+        );
+        assert_eq!(SqlSplitOptions::for_dialect(&Escaping), BACKSLASH);
     }
 
     #[test]
