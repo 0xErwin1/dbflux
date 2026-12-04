@@ -235,10 +235,13 @@ impl KeybindingsSection {
                 this.set_key_hints_scope(key_hints_scope_for_index(event.index), cx);
             },
         );
-        let delay_subscription = cx.subscribe(
+        let delay_subscription = cx.subscribe_in(
             &key_hints_delay,
-            |this, _, event: &InputEvent, cx| match event {
-                InputEvent::Blur | InputEvent::PressEnter { .. } => this.apply_key_hints_delay(cx),
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    this.apply_key_hints_delay(window, cx)
+                }
                 _ => {}
             },
         );
@@ -612,15 +615,23 @@ impl KeybindingsSection {
     }
 
     /// Reads the delay field and saves it when it parses; an invalid value
-    /// changes nothing until corrected.
-    pub(super) fn apply_key_hints_delay(&mut self, cx: &mut Context<Self>) {
+    /// changes nothing until corrected. A value out of range is saved
+    /// clamped and the field shows the value that was saved.
+    pub(super) fn apply_key_hints_delay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.key_hints_delay.read(cx).value().trim().to_string();
         let Ok(delay) = text.parse::<u32>() else {
             return;
         };
 
+        let clamped = GeneralSettings::clamp_key_hints_delay_ms(delay);
+        if clamped.to_string() != text {
+            self.key_hints_delay.update(cx, |input, cx| {
+                input.set_value(clamped.to_string(), window, cx)
+            });
+        }
+
         let mut settings = self.key_hints_settings(cx);
-        settings.key_hints_delay_ms = GeneralSettings::clamp_key_hints_delay_ms(delay);
+        settings.key_hints_delay_ms = clamped;
         self.commit_key_hints(settings, cx);
     }
 

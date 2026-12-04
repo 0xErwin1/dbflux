@@ -313,6 +313,10 @@ impl Render for SidebarDock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_default_width(cx);
         let now = cx.background_executor().now();
+        if cx.reduce_motion() && self.slide.is_running(now) {
+            // Reduce motion turned on mid-slide: finish where it was heading.
+            self.slide = Slide::settled(!self.is_collapsed());
+        }
         let fraction = self.slide.fraction(now);
         let sliding = self.slide.is_running(now);
         if sliding {

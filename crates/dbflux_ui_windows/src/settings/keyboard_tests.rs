@@ -429,9 +429,30 @@ fn key_hints_changes_apply_at_once_and_disable_the_other_rows(cx: &mut TestAppCo
     window.update(|window, cx| {
         keybindings.update(cx, |section, cx| {
             section.key_hints_delay.update(cx, |input, cx| {
+                input.set_value("5000".to_string(), window, cx)
+            });
+            section.apply_key_hints_delay(window, cx);
+        })
+    });
+    window.run_until_parked();
+    assert_eq!(
+        window.update(|_, cx| keybindings
+            .read(cx)
+            .key_hints_delay
+            .read(cx)
+            .value()
+            .to_string()),
+        "2000",
+        "an out-of-range delay is saved clamped and the field shows the saved value"
+    );
+    assert_eq!(live_settings(window).key_hints_delay_ms, 2000);
+
+    window.update(|window, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.key_hints_delay.update(cx, |input, cx| {
                 input.set_value("1500".to_string(), window, cx)
             });
-            section.apply_key_hints_delay(cx);
+            section.apply_key_hints_delay(window, cx);
         })
     });
     window.run_until_parked();

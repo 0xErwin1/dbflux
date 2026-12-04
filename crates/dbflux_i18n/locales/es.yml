@@ -5033,8 +5033,8 @@ settings:
       scope:
         label: "Mostrar con"
         leader_only: "Solo con la tecla líder"
-        any_pending: "Cualquier teclas pendientes"
-        hint: "Cualquier teclas pendientes también cubre d d e y y en la cuadrícula de resultados."
+        any_pending: "Cualquier tecla pendiente"
+        hint: "Cualquier tecla pendiente también cubre d d e y y en la cuadrícula de resultados."
     bindings:
       group: Atajos
     binding_count:

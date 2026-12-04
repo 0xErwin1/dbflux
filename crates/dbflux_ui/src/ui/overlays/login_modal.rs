@@ -54,6 +54,9 @@ pub struct LoginModal {
     pipeline_bound: bool,
     timeout_generation: u64,
     success_generation: u64,
+    /// Redraws the waiting state once a second so the elapsed caption and
+    /// the timeout bar advance even when Reduce motion stills the spinner.
+    _elapsed_refresh: Option<Task<()>>,
 }
 
 fn failed_state_shows_open_auth_profiles_button(provider_name: Option<&str>) -> bool {
@@ -70,7 +73,33 @@ impl LoginModal {
             pipeline_bound: false,
             timeout_generation: 0,
             success_generation: 0,
+            _elapsed_refresh: None,
         }
+    }
+
+    /// Replacing the stored task cancels a loop left over from an earlier
+    /// sign-in.
+    fn start_elapsed_refresh(&mut self, cx: &mut Context<Self>) {
+        self._elapsed_refresh = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+
+                let still_waiting = this
+                    .update(cx, |modal, cx| {
+                        let waiting = modal.visible
+                            && matches!(modal.state, LoginModalState::WaitingForBrowser { .. });
+                        if waiting {
+                            cx.notify();
+                        }
+                        waiting
+                    })
+                    .unwrap_or(false);
+
+                if !still_waiting {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn apply_pipeline_state(
@@ -102,6 +131,7 @@ impl LoginModal {
                 };
                 self.focus_handle.focus(window, cx);
                 self.schedule_timeout(cx);
+                self.start_elapsed_refresh(cx);
             }
             PipelineState::Failed { stage, error } => {
                 self.visible = true;
@@ -234,6 +264,7 @@ impl LoginModal {
             started_at: Instant::now(),
         };
         self.focus_handle.focus(window, cx);
+        self.start_elapsed_refresh(cx);
         self.schedule_timeout(cx);
         cx.notify();
     }

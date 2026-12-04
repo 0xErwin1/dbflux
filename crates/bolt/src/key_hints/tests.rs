@@ -149,7 +149,7 @@ fn the_any_pending_scope_shows_a_sequence_without_the_leader() {
     assert_eq!(
         model("d", &bindings, &settings),
         Some(KeyHintModel {
-            pending: caps(&["d"]),
+            pending: vec![caps(&["d"])],
             entries: vec![entry(&["d"], "Alpha", None)],
         })
     );
@@ -166,7 +166,7 @@ fn an_entry_holds_the_remaining_keystrokes_and_the_action_label() {
     assert_eq!(
         model("space", &bindings, &settings),
         Some(KeyHintModel {
-            pending: caps(&["Space"]),
+            pending: vec![caps(&["Space"])],
             entries: vec![entry(&["r"], "Alpha", None)],
         })
     );
@@ -187,7 +187,7 @@ fn the_first_labeled_binding_for_a_keystroke_wins() {
     assert_eq!(
         model("space", &bindings, &settings),
         Some(KeyHintModel {
-            pending: caps(&["Space"]),
+            pending: vec![caps(&["Space"])],
             // `r` keeps its highest-precedence label; the keymap order lists
             // the slice (gpui order) reversed.
             entries: vec![entry(&["s"], "Gamma", None), entry(&["r"], "Alpha", None)],
@@ -207,7 +207,7 @@ fn a_binding_without_a_label_is_skipped_and_the_next_one_claims_the_key() {
     assert_eq!(
         model("space", &bindings, &settings),
         Some(KeyHintModel {
-            pending: caps(&["Space"]),
+            pending: vec![caps(&["Space"])],
             entries: vec![entry(&["r"], "Alpha", None)],
         })
     );
@@ -255,7 +255,7 @@ fn bindings_with_a_longer_continuation_group_under_their_next_keystroke() {
     assert_eq!(
         model("space", &bindings, &settings),
         Some(KeyHintModel {
-            pending: caps(&["Space"]),
+            pending: vec![caps(&["Space"])],
             // The slice is in gpui's order, highest precedence first, so the
             // keymap order shows it reversed.
             entries: vec![
@@ -284,7 +284,7 @@ fn a_group_counts_every_binding_under_its_key_even_unlabeled_ones() {
     assert_eq!(
         model("space", &bindings, &settings),
         Some(KeyHintModel {
-            pending: caps(&["Space"]),
+            pending: vec![caps(&["Space"])],
             entries: vec![KeyHintEntry {
                 keycaps: caps(&["t"]),
                 label: SharedString::default(),
@@ -310,7 +310,7 @@ fn alphabetical_order_sorts_entries_by_the_keystroke_display_text() {
     assert_eq!(
         model("space", &bindings, &settings),
         Some(KeyHintModel {
-            pending: caps(&["Space"]),
+            pending: vec![caps(&["Space"])],
             entries: vec![
                 entry(&["a"], "Beta", None),
                 entry(&["m"], "Gamma", None),
@@ -362,11 +362,40 @@ fn the_leader_match_ignores_the_character_the_key_typed() {
 
 #[test]
 fn the_island_columns_follow_the_pane_width_and_cap_at_four() {
-    assert_eq!(island_columns(px(1500.0)), 4);
-    assert_eq!(island_columns(px(2000.0)), 4);
-    assert_eq!(island_columns(px(680.0)), 3);
-    assert_eq!(island_columns(px(480.0)), 2);
-    assert_eq!(island_columns(px(300.0)), 1);
+    let rem = px(BASE_REM);
+    assert_eq!(island_columns(px(1500.0), rem), 4);
+    assert_eq!(island_columns(px(2000.0), rem), 4);
+    assert_eq!(island_columns(px(680.0), rem), 3);
+    assert_eq!(island_columns(px(480.0), rem), 2);
+    assert_eq!(island_columns(px(300.0), rem), 1);
+}
+
+#[test]
+fn a_larger_interface_font_widens_the_columns() {
+    let doubled = px(BASE_REM * 2.0);
+    assert_eq!(island_columns(px(1000.0), px(BASE_REM)), 4);
+    assert_eq!(
+        island_columns(px(1000.0), doubled),
+        2,
+        "the text column scales with the interface font size"
+    );
+    assert!(bar_columns(px(1920.0), doubled) < bar_columns(px(1920.0), px(BASE_REM)));
+}
+
+#[test]
+fn a_chord_in_the_pending_sequence_stays_one_step() {
+    let settings = KeyHintSettings {
+        scope: KeyHintScope::AnyPending,
+        ..KeyHintSettings::default()
+    };
+    let bindings = [binding("ctrl-k ctrl-c", TestA {})];
+
+    let pending = model("ctrl-k", &bindings, &settings).map(|model| model.pending);
+    assert_eq!(
+        pending,
+        Some(vec![keystroke_caps(&keystroke("ctrl-k"))]),
+        "one keycap group per pending keystroke"
+    );
 }
 
 #[test]
@@ -399,7 +428,7 @@ fn group_labels_come_from_the_text_seam(cx: &mut TestAppContext) {
 
     cx.update(|cx| {
         let mut model = KeyHintModel {
-            pending: caps(&["t"]),
+            pending: vec![caps(&["t"])],
             entries: vec![
                 entry(&["n"], "Alpha", None),
                 KeyHintEntry {
@@ -761,7 +790,7 @@ fn each_style_renders_in_its_slot_with_its_geometry(cx: &mut TestAppContext) {
     window.simulate_keystrokes("space");
     show_the_hint(window);
 
-    let expected_island_width = KeyHintMetrics::COLUMN_WIDTH * 4.0
+    let expected_island_width = KeyHintMetrics::COLUMN_WIDTH.to_pixels(px(BASE_REM)) * 4.0
         + KeyHintMetrics::COLUMN_GAP * 3.0
         + KeyHintMetrics::SURFACE_PADDING_X * 2.0;
     assert_eq!(

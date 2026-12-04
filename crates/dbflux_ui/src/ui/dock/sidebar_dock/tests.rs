@@ -118,6 +118,27 @@ fn reduced_motion_changes_the_width_at_once(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn turning_on_reduced_motion_mid_slide_settles_the_dock(cx: &mut TestAppContext) {
+    let (dock, window) = new_dock(cx);
+
+    toggle(window, &dock);
+    advance(window, Motion::SLIDE / 4);
+    assert!(
+        rendered(window, &dock) > px(0.0),
+        "the collapse is mid-flight"
+    );
+
+    window.update(|_, cx| cx.set_reduce_motion(true));
+    window.run_until_parked();
+
+    assert_eq!(
+        rendered(window, &dock),
+        px(0.0),
+        "the dock settles where it was heading"
+    );
+}
+
+#[gpui::test]
 fn a_slide_never_changes_the_persisted_width(cx: &mut TestAppContext) {
     let (dock, window) = new_dock(cx);
     let full = open_width(window, &dock);

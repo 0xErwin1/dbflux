@@ -99,8 +99,9 @@ pub struct KeyHintEntry {
 /// The resolved hint: the pending keystrokes as keycaps and the entries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyHintModel {
-    /// One keycap per pending keystroke, in typed order.
-    pub pending: Vec<SharedString>,
+    /// The keycaps of each pending keystroke, one group per keystroke, in
+    /// typed order.
+    pub pending: Vec<Vec<SharedString>>,
     /// What the next keystroke can do, in the settings' order.
     pub entries: Vec<KeyHintEntry>,
 }
@@ -210,7 +211,7 @@ pub fn build_hint(
     }
 
     Some(KeyHintModel {
-        pending: pending.iter().flat_map(keystroke_caps).collect(),
+        pending: pending.iter().map(keystroke_caps).collect(),
         entries,
     })
 }

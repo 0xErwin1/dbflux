@@ -136,7 +136,7 @@ impl KeyHints {
 
         let (columns, width, capacity, max_height, narrow) = match hint_settings.style {
             KeyHintStyle::Island => {
-                let columns = island_columns(viewport.width);
+                let columns = island_columns(viewport.width, rem_size);
                 let capacity = columns * KeyHintMetrics::MAX_ROWS;
                 (columns, None, capacity, None, false)
             }
@@ -339,7 +339,9 @@ impl KeyHints {
 
         let mut chips = div().flex().items_center().gap(KeyHintMetrics::TITLE_GAP);
 
-        for (index, keycap) in model.pending.iter().enumerate() {
+        // One group per pending keystroke, so a chord such as `Ctrl K`
+        // reads as one step and chevrons only separate steps.
+        for (index, keycaps) in model.pending.iter().enumerate() {
             if index > 0 {
                 chips = chips.child(
                     Icon::new(IconName::ChevronRight)
@@ -348,7 +350,17 @@ impl KeyHints {
                 );
             }
 
-            chips = chips.child(pending_keycap(keycap.clone(), cx));
+            chips = chips.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(KeyHintMetrics::KEYCAP_GAP)
+                    .children(
+                        keycaps
+                            .iter()
+                            .map(|keycap| pending_keycap(keycap.clone(), cx)),
+                    ),
+            );
         }
 
         if leader_shown {
@@ -641,12 +653,11 @@ fn pending_keycap(keycap: SharedString, cx: &App) -> Div {
 
 /// The Island's column count: as many 200 px columns as the pane holds with
 /// its margins and padding, capped at [`KeyHintMetrics::ISLAND_MAX_COLUMNS`].
-fn island_columns(pane_width: Pixels) -> usize {
+fn island_columns(pane_width: Pixels, rem_size: Pixels) -> usize {
+    let column = KeyHintMetrics::COLUMN_WIDTH.to_pixels(rem_size);
     let available = (pane_width - KeyHintMetrics::ISLAND_MARGIN_X * 2.0).max(px(0.0));
-    let inner =
-        (available - KeyHintMetrics::SURFACE_PADDING_X * 2.0 - KeyHintMetrics::COLUMN_WIDTH)
-            .max(px(0.0));
-    let per_column = KeyHintMetrics::COLUMN_WIDTH + KeyHintMetrics::COLUMN_GAP;
+    let inner = (available - KeyHintMetrics::SURFACE_PADDING_X * 2.0 - column).max(px(0.0));
+    let per_column = column + KeyHintMetrics::COLUMN_GAP;
     let columns = (inner / per_column).floor() as usize + 1;
     columns.clamp(1, KeyHintMetrics::ISLAND_MAX_COLUMNS)
 }
@@ -659,9 +670,9 @@ fn bar_columns(viewport_width: Pixels, rem_size: Pixels) -> usize {
         + KeyHintMetrics::BAR_CANCEL_WIDTH.to_pixels(rem_size)
         + KeyHintMetrics::BAR_GAP * 2.0;
     let available = (viewport_width - fixed).max(px(0.0));
-    let per_column = KeyHintMetrics::COLUMN_WIDTH + KeyHintMetrics::BAR_COLUMN_GAP;
-    let fit =
-        ((available - KeyHintMetrics::COLUMN_WIDTH).max(px(0.0)) / per_column).floor() as usize;
+    let column = KeyHintMetrics::COLUMN_WIDTH.to_pixels(rem_size);
+    let per_column = column + KeyHintMetrics::BAR_COLUMN_GAP;
+    let fit = ((available - column).max(px(0.0)) / per_column).floor() as usize;
     fit + 1
 }
 

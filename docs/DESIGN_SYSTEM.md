@@ -580,7 +580,7 @@ reader, and resumes it on hide. The hint is passive (no focus, no click
 handlers) and enters with `popover_in`.
 
 Actions get their labels only through the product's `install_labels`
-resolver; a binding without a label is skipped. Strings go through the text
+resolver; a binding whose next key completes it is skipped when it has no label, while a longer binding counts in its group with or without one. Strings go through the text
 seam: `key_hints.leader`, `key_hints.cancel`, `key_hints.more` and
 `key_hints.group`.
 

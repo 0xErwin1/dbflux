@@ -1057,6 +1057,7 @@ mod tests {
             "mcp_approval_notifications keeps its own value"
         );
 
+        drop(repo);
         std::fs::remove_file(&path).expect("remove the test database");
     }
 

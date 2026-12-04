@@ -1163,7 +1163,7 @@ impl KeyHintMetrics {
     pub const DEFAULT_DELAY: Duration = Duration::from_millis(200);
 
     /// One entry column: its keycaps and label. (200 px)
-    pub const COLUMN_WIDTH: Pixels = px(200.0);
+    pub const COLUMN_WIDTH: Rems = ui(200.0);
     /// One entry row. (28 px)
     pub const ROW_HEIGHT: Rems = ui(28.0);
     /// Gap between an entry's keycaps and its label. (8 px)
@@ -1172,7 +1172,7 @@ impl KeyHintMetrics {
     pub const ENTRY_PADDING_X: Pixels = px(6.0);
     /// Narrowest a single-letter keycap draws before it yields to its label.
     /// (10 px)
-    pub const KEYCAP_MIN_WIDTH: Pixels = px(10.0);
+    pub const KEYCAP_MIN_WIDTH: Rems = ui(10.0);
     /// Entry label size. (12.5 px)
     pub const ENTRY_FONT: Rems = ui(12.5);
     /// Chevron of a grouped entry and the separator between the title row's
@@ -1191,6 +1191,9 @@ impl KeyHintMetrics {
     pub const TITLE_FONT: Rems = ui(11.5);
     /// Gap between the title row's items. (8 px)
     pub const TITLE_GAP: Pixels = px(8.0);
+
+    /// Gap between the keycaps of one pending chord, such as `Ctrl K`.
+    pub const KEYCAP_GAP: Pixels = px(3.0);
     /// Fill alpha of the tint wash behind a pending keycap. (0.14)
     pub const PENDING_FILL_ALPHA: f32 = 0.14;
 
@@ -1234,7 +1237,7 @@ impl KeyHintMetrics {
     /// Below this corner width the title row drops its cancel hint. (260 px)
     pub const CANCEL_MIN_WIDTH: Pixels = px(260.0);
     /// "+N more" cell: width of its centered ellipsis glyph. (24 px)
-    pub const MORE_ELLIPSIS_WIDTH: Pixels = px(24.0);
+    pub const MORE_ELLIPSIS_WIDTH: Rems = ui(24.0);
 }
 
 /// Geometry of the migrate wizard's Run phase, from the wizard design board.
