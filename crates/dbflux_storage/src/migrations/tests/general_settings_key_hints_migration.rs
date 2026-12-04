@@ -1,4 +1,4 @@
-use dbflux_storage::migrations::MigrationRegistry;
+use crate::migrations::MigrationRegistry;
 use rusqlite::{Connection, Result as SqlResult};
 
 fn read_key_hints(connection: &Connection) -> SqlResult<(i64, String, i64, String, String)> {

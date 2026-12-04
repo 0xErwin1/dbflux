@@ -514,6 +514,7 @@ mod tests {
     mod editor_row_limit_migration;
     mod general_settings_fonts_migration;
     mod general_settings_inspector_width_migration;
+    mod general_settings_key_hints_migration;
     mod general_settings_scrollbar_visibility_migration;
     mod get_applied_migrations_tests;
     mod grid_fk_labels_migration;
