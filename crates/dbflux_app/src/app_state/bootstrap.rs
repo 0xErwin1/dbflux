@@ -283,6 +283,8 @@ impl AppState {
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
+            #[cfg(feature = "mcp")]
+            pending_approvals_snapshot: Ok(Vec::new()),
             saved_charts_repo,
             saved_chart_series_repo,
             saved_chart_binding_y_repo,
@@ -500,8 +502,12 @@ impl AppState {
     /// audit settings bootstrap, and auth secret hydration/migration.
     fn run_post_construction_bootstraps(state: &mut Self) {
         #[cfg(feature = "mcp")]
-        if let Err(e) = state.bootstrap_mcp_runtime_from_persistence() {
-            log::warn!("Failed to bootstrap MCP runtime from persistence: {}", e);
+        {
+            if let Err(e) = state.bootstrap_mcp_runtime_from_persistence() {
+                log::warn!("Failed to bootstrap MCP runtime from persistence: {}", e);
+            }
+
+            state.refresh_pending_approvals_snapshot();
         }
 
         #[cfg(feature = "aws")]

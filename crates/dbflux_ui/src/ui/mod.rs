@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[cfg(feature = "mcp")]
+pub(crate) mod approvals_fixture;
 pub mod components;
 pub mod dock;
 pub mod document;

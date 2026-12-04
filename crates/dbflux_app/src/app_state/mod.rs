@@ -152,6 +152,11 @@ pub struct AppState {
     remembered_connection_passwords: HashMap<Uuid, SecretString>,
     #[cfg(feature = "mcp")]
     mcp_runtime: McpRuntime,
+    /// The last read of the pending-approvals queue, or why it failed. Render
+    /// and per-interaction paths read this instead of the store; see
+    /// [`AppState::cached_mcp_pending_executions`].
+    #[cfg(feature = "mcp")]
+    pending_approvals_snapshot: Result<Vec<PendingExecutionSummary>, String>,
 
     /// Repository for `viz_saved_charts` and its child tables.
     pub saved_charts_repo: Arc<SavedChartsRepository>,
@@ -3062,14 +3067,38 @@ impl AppState {
             tool_id,
         );
 
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .request_execution_mut(plan)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
+    /// Reads the pending-approvals queue from the store. For event handlers
+    /// that need fresh data; render paths use
+    /// [`Self::cached_mcp_pending_executions`].
     pub fn list_mcp_pending_executions(&self) -> Result<Vec<PendingExecutionSummary>, String> {
         dbflux_mcp::McpGovernanceService::list_pending_executions(&self.mcp_runtime)
             .map_err(|error| error.to_string())
+    }
+
+    /// The pending-approvals queue as of the last
+    /// [`Self::refresh_pending_approvals_snapshot`], or the error that read
+    /// returned. Never touches the store, so it is safe on a render path; it
+    /// can lag a request created by another process until the next poll.
+    pub fn cached_mcp_pending_executions(&self) -> Result<&[PendingExecutionSummary], &str> {
+        self.pending_approvals_snapshot
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(String::as_str)
+    }
+
+    /// Reads the store and replaces the snapshot, whether the read succeeded
+    /// or failed.
+    pub fn refresh_pending_approvals_snapshot(&mut self) {
+        self.pending_approvals_snapshot = self.list_mcp_pending_executions();
     }
 
     pub fn get_mcp_pending_execution(
@@ -3084,9 +3113,13 @@ impl AppState {
         &mut self,
         pending_id: &str,
     ) -> Result<ApprovalOutcome, String> {
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .approve_pending_execution_with_origin_mut(pending_id, "local", EventOrigin::local())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
     /// Rejects a pending MCP execution. `reason` is shown to the requesting
@@ -3096,14 +3129,18 @@ impl AppState {
         pending_id: &str,
         reason: Option<&str>,
     ) -> Result<ApprovalOutcome, String> {
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .reject_pending_execution_with_origin_mut(
                 pending_id,
                 "local",
                 reason,
                 EventOrigin::local(),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
     pub fn drain_mcp_runtime_events(&mut self) -> Vec<McpRuntimeEvent> {
@@ -3279,7 +3316,10 @@ impl AppState {
     #[allow(dead_code)]
     pub fn reload_mcp_runtime_from_db(&mut self) -> Result<(), String> {
         self.mcp_runtime.clear();
-        self.bootstrap_mcp_runtime_from_persistence()
+        let result = self.bootstrap_mcp_runtime_from_persistence();
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 }
 
@@ -3714,6 +3754,9 @@ mod tests {
     mod telemetry;
 
     mod target_claims;
+
+    #[cfg(feature = "mcp")]
+    mod pending_approvals;
 
     mod query_cancel;
 

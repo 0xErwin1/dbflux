@@ -148,6 +148,13 @@ impl Workspace {
     }
 
     fn poll_approval_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The poll is the one place that reads the store for the snapshot the
+        // render paths use, and it refreshes before anything is emitted so a
+        // subscriber re-rendering on the event sees the new queue.
+        #[cfg(feature = "mcp")]
+        self.app_state
+            .update(cx, |state, _| state.refresh_pending_approvals_snapshot());
+
         // A failed read is not an empty queue: forgetting every announced
         // request here would alert on all of them again at the next poll.
         let pending = match self.try_pending_approvals(cx) {
