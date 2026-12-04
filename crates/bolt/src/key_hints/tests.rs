@@ -188,7 +188,9 @@ fn the_first_labeled_binding_for_a_keystroke_wins() {
         model("space", &bindings, &settings),
         Some(KeyHintModel {
             pending: caps(&["Space"]),
-            entries: vec![entry(&["r"], "Alpha", None), entry(&["s"], "Gamma", None)],
+            // `r` keeps its highest-precedence label; the keymap order lists
+            // the slice (gpui order) reversed.
+            entries: vec![entry(&["s"], "Gamma", None), entry(&["r"], "Alpha", None)],
         })
     );
 }
@@ -212,6 +214,31 @@ fn a_binding_without_a_label_is_skipped_and_the_next_one_claims_the_key() {
 }
 
 #[test]
+fn the_keymap_order_lists_entries_in_definition_order() {
+    let settings = KeyHintSettings {
+        leader: Some(keystroke("space")),
+        ..KeyHintSettings::default()
+    };
+    // gpui returns continuations highest precedence first: the binding
+    // defined last comes first.
+    let bindings = [
+        binding("space c", TestC {}),
+        binding("space b", TestB {}),
+        binding("space a", TestA {}),
+    ];
+
+    let entries = model("space", &bindings, &settings).map(|model| model.entries);
+    assert_eq!(
+        entries,
+        Some(vec![
+            entry(&["a"], "Alpha", None),
+            entry(&["b"], "Beta", None),
+            entry(&["c"], "Gamma", None),
+        ])
+    );
+}
+
+#[test]
 fn bindings_with_a_longer_continuation_group_under_their_next_keystroke() {
     let settings = KeyHintSettings {
         leader: Some(keystroke("space")),
@@ -229,13 +256,15 @@ fn bindings_with_a_longer_continuation_group_under_their_next_keystroke() {
         model("space", &bindings, &settings),
         Some(KeyHintModel {
             pending: caps(&["Space"]),
+            // The slice is in gpui's order, highest precedence first, so the
+            // keymap order shows it reversed.
             entries: vec![
+                entry(&["r"], "Alpha", None),
                 KeyHintEntry {
                     keycaps: caps(&["t"]),
                     label: SharedString::default(),
                     group_size: Some(4),
                 },
-                entry(&["r"], "Alpha", None),
             ],
         })
     );

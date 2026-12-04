@@ -197,13 +197,16 @@ pub fn build_hint(
         return None;
     }
 
-    if settings.order == KeyHintOrder::Alphabetical {
-        entries.sort_by(|left, right| {
+    match settings.order {
+        // gpui lists bindings highest precedence first, which is the reverse
+        // of the order the keymap defines them in.
+        KeyHintOrder::Keymap => entries.reverse(),
+        KeyHintOrder::Alphabetical => entries.sort_by(|left, right| {
             left.keycaps
                 .join("")
                 .to_lowercase()
                 .cmp(&right.keycaps.join("").to_lowercase())
-        });
+        }),
     }
 
     Some(KeyHintModel {

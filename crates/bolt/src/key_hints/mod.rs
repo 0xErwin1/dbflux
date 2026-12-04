@@ -260,7 +260,7 @@ impl KeyHints {
         let theme = cx.theme();
         let grid = self.render_grid(hint_settings, model, columns, capacity, cx);
 
-        let mut surface = div()
+        let mut card = surface(SurfaceRole::Overlay, cx)
             .id("key-hints")
             .debug_selector(|| "key-hints".to_string())
             .relative()
@@ -268,21 +268,23 @@ impl KeyHints {
             .flex_col()
             .gap(KeyHintMetrics::SURFACE_GAP)
             .py(KeyHintMetrics::SURFACE_PADDING_Y)
-            .px(KeyHintMetrics::SURFACE_PADDING_X)
-            .child(surface(SurfaceRole::Overlay, cx));
+            .px(KeyHintMetrics::SURFACE_PADDING_X);
 
         if let Some(width) = width {
-            surface = surface.w(width);
+            card = card.w(width);
         }
 
         if let Some(max_height) = max_height {
-            surface = surface.max_h(max_height).overflow_hidden();
+            card = card.max_h(max_height).overflow_hidden();
         }
 
-        surface
+        let card = card
             .child(self.render_title_row(hint_settings, model, narrow, cx))
             .child(div().h(Borders::THIN).bg(theme.border))
-            .child(div().flex_col().children(grid))
+            .child(div().flex_col().children(grid));
+
+        div()
+            .child(card)
             .popover_in("key-hints-enter")
             .into_any_element()
     }
