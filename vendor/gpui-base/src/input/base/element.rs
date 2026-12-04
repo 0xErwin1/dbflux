@@ -1599,8 +1599,12 @@ impl<M: InputModeKind> TextElement<M> {
             let start_rows: Vec<(usize, Range<usize>)> = statements
                 .ranges
                 .iter()
-                .filter(|range| range.start <= text_len)
-                .map(|range| (state.text.offset_to_point(range.start).row, range.clone()))
+                .enumerate()
+                .filter(|(_, range)| range.start <= text_len)
+                .filter_map(|(index, range)| {
+                    let marker = statements.marker_offset(index)?.min(text_len);
+                    Some((state.text.offset_to_point(marker).row, range.clone()))
+                })
                 .collect();
 
             (statements, active_rows, start_rows, state.mode.is_folding())

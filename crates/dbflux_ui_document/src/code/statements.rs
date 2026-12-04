@@ -137,13 +137,28 @@ pub(super) fn line_at(text: &str, offset: usize) -> usize {
         + 1
 }
 
+/// Offset of the first executable token of `range`, past its leading
+/// comments, or the range start when nothing but comments is there.
+fn marker_offset(buffer: &str, range: &Range<usize>) -> usize {
+    let Some(segment) = buffer.get(range.clone()) else {
+        return range.start;
+    };
+
+    let stripped = dbflux_core::strip_leading_comments(segment);
+    if stripped.is_empty() {
+        return range.start;
+    }
+
+    range.start + (segment.len() - stripped.len())
+}
+
 /// Caption of one statement: its lines in the buffer and the tables it
 /// reads or writes, "Statement L7–16 · orders, customers".
 fn statement_caption(buffer: &str, range: Range<usize>) -> Option<String> {
     let statement = buffer.get(range.clone())?;
 
-    let first_line = line_at(buffer, range.start);
-    let last_line = first_line + statement.matches('\n').count();
+    let first_line = line_at(buffer, marker_offset(buffer, &range));
+    let last_line = line_at(buffer, range.end);
 
     let mut tables: Vec<String> = Vec::new();
     for reference in dbflux_core::extract_referenced_tables(statement) {
@@ -264,6 +279,7 @@ impl CodeDocument {
         self.editor.gutter_shown = shown;
 
         let document = cx.entity().downgrade();
+        let buffer = self.editor.input_state.read(cx).value().to_string();
 
         let gutter = self
             .editor
@@ -271,6 +287,10 @@ impl CodeDocument {
             .clone()
             .filter(|_| shown)
             .map(|ranges| GutterStatements {
+                marker_offsets: ranges
+                    .iter()
+                    .map(|range| marker_offset(&buffer, range))
+                    .collect(),
                 ranges,
                 style,
                 on_run: Rc::new(move |range, window, cx| {
@@ -486,6 +506,15 @@ mod tests {
     }
 
     #[test]
+    fn a_caption_starts_at_the_first_sql_line_after_leading_comments() {
+        let buffer = "-- totals\n/* per\n   order */\nSELECT total\nFROM orders";
+
+        let captions = result_statement_captions(&QueryLanguage::Sql, buffer, buffer, Some(0), 1);
+
+        assert_eq!(captions, vec![Some("Statement L4–5 · orders".to_string())]);
+    }
+
+    #[test]
     fn mismatched_counts_leave_every_result_unnamed() {
         let captions = result_statement_captions(&QueryLanguage::Sql, BUFFER, BUFFER, Some(0), 1);
 
@@ -538,6 +567,17 @@ mod gutter_tests {
         Entity<ToastHost>,
         &mut VisualTestContext,
     ) {
+        open_editor_with(cx, SCRIPT)
+    }
+
+    fn open_editor_with<'a>(
+        cx: &'a mut TestAppContext,
+        script: &'static str,
+    ) -> (
+        Entity<CodeDocument>,
+        Entity<ToastHost>,
+        &'a mut VisualTestContext,
+    ) {
         cx.update(theme::init);
         cx.update(dbflux_ui_base::keymap::init_keymap);
         let toasts = cx.update(|cx| {
@@ -557,7 +597,7 @@ mod gutter_tests {
         });
 
         window.update(|window, cx| {
-            document.update(cx, |document, cx| document.set_content(SCRIPT, window, cx));
+            document.update(cx, |document, cx| document.set_content(script, window, cx));
         });
         window.run_until_parked();
 
@@ -653,6 +693,54 @@ mod gutter_tests {
         window.run_until_parked();
 
         assert!(ran_a_query(window, &toasts), "the marker ran a query");
+        assert_eq!(
+            window.update(|_, cx| document.read(cx).execution.query_origin),
+            Some(second_start),
+            "the marker ran the statement it stands beside"
+        );
+    }
+
+    #[gpui::test]
+    fn a_leading_comment_keeps_the_run_marker_on_the_first_sql_line(cx: &mut TestAppContext) {
+        const COMMENTED: &str =
+            "SELECT 1;\n\n-- every person\n/* by name */\nSELECT name\nFROM people;\n";
+        let (document, toasts, window) = open_editor_with(cx, COMMENTED);
+
+        let (second_start, marker) = window.update(|_, cx| {
+            let editor = document.read(cx).editor.input_state.read(cx);
+            let gutter = editor.gutter_statements().expect("statement gutter");
+            let second = gutter.ranges.get(1).cloned().expect("second statement");
+            let marker_offset = gutter.marker_offset(1).expect("second marker");
+
+            assert_eq!(
+                COMMENTED.get(second.clone()),
+                Some("-- every person\n/* by name */\nSELECT name\nFROM people"),
+                "the statement still runs with its comments"
+            );
+            assert_eq!(Some(marker_offset), COMMENTED.find("SELECT name"));
+
+            let line = editor
+                .range_to_bounds(&(marker_offset..marker_offset))
+                .expect("the marker line is laid out");
+            let line_height = editor.line_height().expect("the editor is laid out");
+            let gutter_left = editor.input_bounds().origin.x;
+
+            (
+                second.start,
+                point(
+                    gutter_left + EditorMetrics::GUTTER_MARKER_SLOT / 2.0,
+                    line.origin.y + line_height / 2.0,
+                ),
+            )
+        });
+
+        window.simulate_click(marker, Modifiers::default());
+        window.run_until_parked();
+
+        assert!(
+            ran_a_query(window, &toasts),
+            "the marker beside the SQL line ran a query"
+        );
         assert_eq!(
             window.update(|_, cx| document.read(cx).execution.query_origin),
             Some(second_start),
