@@ -410,7 +410,12 @@ impl KeybindingsSection {
                     Input::new(&self.key_hints_delay)
                         .id("key-hints-delay")
                         .aria_label(delay_label)
-                        .suffix(Text::code("ms").muted_foreground())
+                        .suffix(
+                            Text::code(dbflux_i18n::t!(
+                                "settings.keybindings.key_hints.delay.unit"
+                            ))
+                            .muted_foreground(),
+                        )
                         .disabled(!enabled),
                 ),
                 Some(SharedString::from(dbflux_i18n::t!(
@@ -1450,7 +1455,7 @@ mod tests {
 
     #[test]
     fn settings_keybindings_keys_resolve_in_every_locale() {
-        for locale in ["en", "es", "ko", "zh_Hans"] {
+        for locale in ["en", "es", "ko", "zh_Hans", "pt_BR"] {
             for key in KEYBINDINGS_CATALOG_KEYS {
                 let value = dbflux_i18n::t!(key, locale = locale);
 
@@ -1465,6 +1470,57 @@ mod tests {
                     "key {key} fell back to the raw locale-qualified form for locale {locale}"
                 );
             }
+        }
+    }
+
+    /// The Key hints copy, including the strings the bolt hint reads. A
+    /// missing key falls back to English, so a translation must differ from
+    /// it; the millisecond unit is the same symbol everywhere.
+    const KEY_HINTS_TRANSLATED_KEYS: &[&str] = &[
+        "key_hints.leader",
+        "key_hints.cancel",
+        "key_hints.more",
+        "key_hints.group",
+        "settings.keybindings.key_hints.group",
+        "settings.keybindings.key_hints.enabled.label",
+        "settings.keybindings.key_hints.enabled.hint",
+        "settings.keybindings.key_hints.style.label",
+        "settings.keybindings.key_hints.style.island",
+        "settings.keybindings.key_hints.style.bar",
+        "settings.keybindings.key_hints.style.corner",
+        "settings.keybindings.key_hints.delay.label",
+        "settings.keybindings.key_hints.delay.hint",
+        "settings.keybindings.key_hints.order.label",
+        "settings.keybindings.key_hints.order.keymap",
+        "settings.keybindings.key_hints.order.alphabetical",
+        "settings.keybindings.key_hints.order.hint",
+        "settings.keybindings.key_hints.scope.label",
+        "settings.keybindings.key_hints.scope.leader_only",
+        "settings.keybindings.key_hints.scope.any_pending",
+        "settings.keybindings.key_hints.scope.hint",
+        "settings.keybindings.bindings.group",
+    ];
+
+    #[test]
+    fn key_hints_copy_is_translated_in_every_locale() {
+        for key in KEY_HINTS_TRANSLATED_KEYS {
+            let english = dbflux_i18n::t!(key, locale = "en");
+            assert!(!english.is_empty(), "{key} resolved empty for en");
+            assert_ne!(english, format!("en.{key}"), "{key} missing in en");
+
+            for locale in ["es", "ko", "pt_BR", "zh_Hans"] {
+                let value = dbflux_i18n::t!(key, locale = locale);
+                assert!(!value.is_empty(), "{key} resolved empty for {locale}");
+                assert_ne!(value, english, "{key} is not translated in {locale}");
+            }
+        }
+
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
+            assert_eq!(
+                dbflux_i18n::t!("settings.keybindings.key_hints.delay.unit", locale = locale),
+                "ms",
+                "the delay unit in {locale}"
+            );
         }
     }
 

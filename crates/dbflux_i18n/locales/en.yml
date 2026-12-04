@@ -5024,6 +5024,7 @@ settings:
       delay:
         label: "Delay"
         hint: "Wait before showing, for every trigger."
+        unit: "ms"
       order:
         label: "Order"
         keymap: "Keymap order"

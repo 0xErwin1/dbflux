@@ -5024,6 +5024,7 @@ settings:
       delay:
         label: "延迟"
         hint: "每次触发前等待显示的时间。"
+        unit: "ms"
       order:
         label: "顺序"
         keymap: "按键映射顺序"

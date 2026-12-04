@@ -1542,6 +1542,8 @@ fn appearance_copy_resolves_in_every_locale_and_general_no_longer_says_appearanc
         "settings.general.appearance.accent.reset",
         "settings.general.appearance.accent.error",
         "settings.general.appearance.accent.help",
+        "settings.general.reduce_motion.label",
+        "settings.general.reduce_motion.hint",
     ] {
         let english = dbflux_i18n::t!(key, locale = "en");
         assert!(!english.is_empty(), "{key} resolved empty for en");

@@ -4397,7 +4397,7 @@ hooks:
     intro: Selecione hooks reutilizáveis configurados em Configurações -> Hooks
     lua_process_run_note: O hook selecionado habilita o process.run do Lua e pode executar programas externos com as permissões do seu usuário
 key_hints:
-  leader: "Leader"
+  leader: "Líder"
   cancel: qualquer outra tecla cancela
   more: "+%{count} mais"
   group: "%{count} atalhos"
@@ -5017,6 +5017,7 @@ settings:
       delay:
         label: "Atraso"
         hint: "Quanto esperar antes de mostrar, para cada gatilho."
+        unit: "ms"
       order:
         label: "Ordem"
         keymap: "Ordem do mapa de teclas"

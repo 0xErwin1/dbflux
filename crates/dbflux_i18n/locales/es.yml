@@ -5024,6 +5024,7 @@ settings:
       delay:
         label: "Retardo"
         hint: "Cuánto esperar antes de mostrarlas, para cada disparo."
+        unit: "ms"
       order:
         label: "Orden"
         keymap: "Orden del mapa de teclas"

@@ -5024,6 +5024,7 @@ settings:
       delay:
         label: "지연"
         hint: "모든 트리거에 대해 표시하기 전에 기다리는 시간입니다."
+        unit: "ms"
       order:
         label: "순서"
         keymap: "키맵 순서"
