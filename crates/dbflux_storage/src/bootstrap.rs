@@ -45,7 +45,7 @@ use crate::repositories::viz_saved_charts::SavedChartsRepository;
 use crate::sqlite;
 
 /// An owned database connection wrapped in Arc for shared access.
-pub type OwnedConnection = Arc<rusqlite::Connection>;
+pub(crate) type OwnedConnection = Arc<rusqlite::Connection>;
 
 /// The repositories [`StorageRuntime::shared_repositories`] builds over one
 /// shared connection.
@@ -294,14 +294,14 @@ impl StorageRuntime {
     /// Each call creates a fresh `rusqlite::Connection`; the PRAGMA set is
     /// re-applied. This keeps `StorageRuntime` cheaply-cloneable (it only
     /// stores a path) and avoids sharing a single connection across threads.
-    pub fn open_dbflux_db(&self) -> Result<rusqlite::Connection, StorageError> {
+    pub(crate) fn open_dbflux_db(&self) -> Result<rusqlite::Connection, StorageError> {
         sqlite::open_database(&self.dbflux_db_path)
     }
 
     /// Returns an owned reference to the unified database connection.
     ///
     /// This is a cloneable reference stored in the Runtime.
-    pub fn dbflux_db(&self) -> OwnedConnection {
+    pub(crate) fn dbflux_db(&self) -> OwnedConnection {
         self.dbflux_db.clone()
     }
 
@@ -450,7 +450,7 @@ impl StorageRuntime {
     /// for each repository that needs it.
     ///
     /// Returns `Err` if a new database connection cannot be opened.
-    pub fn viz_connection(
+    pub(crate) fn viz_connection(
         &self,
     ) -> Result<Arc<std::sync::Mutex<rusqlite::Connection>>, StorageError> {
         let conn = self.open_dbflux_db()?;
@@ -557,6 +557,7 @@ pub fn initialize() -> Result<StorageRuntime, StorageError> {
 
 #[cfg(test)]
 mod tests {
+    mod bootstrap_accessor_tests;
     use super::*;
     use crate::sqlite;
     use std::path::Path;

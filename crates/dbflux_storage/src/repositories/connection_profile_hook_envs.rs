@@ -12,7 +12,7 @@ pub struct ConnectionProfileHookEnvsRepository {
 }
 
 impl ConnectionProfileHookEnvsRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 

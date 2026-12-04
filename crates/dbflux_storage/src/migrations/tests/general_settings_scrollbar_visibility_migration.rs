@@ -1,4 +1,4 @@
-use dbflux_storage::migrations::MigrationRegistry;
+use crate::migrations::MigrationRegistry;
 use rusqlite::{Connection, Result as SqlResult};
 
 fn read_scrollbar_visibility(connection: &Connection) -> SqlResult<String> {

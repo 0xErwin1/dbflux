@@ -33,7 +33,8 @@ pub struct EventLogRepository {
 }
 
 impl EventLogRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 

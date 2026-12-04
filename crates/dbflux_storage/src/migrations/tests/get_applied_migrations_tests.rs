@@ -1,7 +1,7 @@
 /// Tests for get_applied_migrations error propagation.
 use rusqlite::Connection;
 
-use dbflux_storage::migrations::MigrationRegistry;
+use crate::migrations::MigrationRegistry;
 
 /// `get_applied_migrations` must surface a per-row deserialization error rather
 /// than silently skipping it.  We create `sys_migrations` by hand with a NULL

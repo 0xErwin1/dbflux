@@ -25,7 +25,7 @@ pub struct HookDefinitionRepository {
 
 impl HookDefinitionRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 
@@ -377,7 +377,8 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn read_command_in_transaction(
+    #[cfg(test)]
+    pub(crate) fn read_command_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<Option<HookCommandDto>, StorageError> {
@@ -407,7 +408,7 @@ impl HookDefinitionRepository {
         }
     }
 
-    pub fn write_command_in_transaction(
+    pub(crate) fn write_command_in_transaction(
         tx: &Transaction<'_>,
         command: &HookCommandDto,
     ) -> Result<(), StorageError> {
@@ -437,7 +438,7 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn delete_command_in_transaction(
+    pub(crate) fn delete_command_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<(), StorageError> {
@@ -453,7 +454,8 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn read_environment_in_transaction(
+    #[cfg(test)]
+    pub(crate) fn read_environment_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<HashMap<String, String>, StorageError> {
@@ -479,7 +481,7 @@ impl HookDefinitionRepository {
             })
     }
 
-    pub fn write_environment_in_transaction(
+    pub(crate) fn write_environment_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
         environment: &HashMap<String, String>,
@@ -501,7 +503,7 @@ impl HookDefinitionRepository {
         Ok(())
     }
 
-    pub fn delete_environment_in_transaction(
+    pub(crate) fn delete_environment_in_transaction(
         tx: &Transaction<'_>,
         hook_id: &str,
     ) -> Result<(), StorageError> {

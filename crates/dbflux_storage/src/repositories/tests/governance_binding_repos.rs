@@ -1,16 +1,12 @@
 /// Tests for the governance binding role/policy repositories, running the
 /// repository SQL against the fully migrated schema.
-use dbflux_storage::bootstrap::StorageRuntime;
-use dbflux_storage::repositories::connection_profile_governance_binding_policies::ConnectionProfileGovernanceBindingPolicyDto;
-use dbflux_storage::repositories::connection_profile_governance_binding_roles::ConnectionProfileGovernanceBindingRoleDto;
-use dbflux_storage::repositories::connection_profile_governance_bindings::ConnectionProfileGovernanceBindingDto;
+use crate::bootstrap::StorageRuntime;
+use crate::repositories::connection_profile_governance_binding_policies::ConnectionProfileGovernanceBindingPolicyDto;
+use crate::repositories::connection_profile_governance_binding_roles::ConnectionProfileGovernanceBindingRoleDto;
+use crate::repositories::connection_profile_governance_bindings::ConnectionProfileGovernanceBindingDto;
 
 /// Builds a migrated runtime with one profile and one governance binding,
 /// returning the runtime and the binding id.
-#[expect(
-    clippy::expect_used,
-    reason = "non-#[test] fixture helper: setup failures must abort the test run with context"
-)]
 fn runtime_with_binding() -> (StorageRuntime, String) {
     let runtime = StorageRuntime::in_memory().expect("runtime should initialize");
 

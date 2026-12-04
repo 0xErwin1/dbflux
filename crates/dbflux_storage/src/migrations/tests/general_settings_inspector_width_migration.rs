@@ -1,4 +1,4 @@
-use dbflux_storage::migrations::MigrationRegistry;
+use crate::migrations::MigrationRegistry;
 use rusqlite::{Connection, Result as SqlResult};
 
 fn read_inspector_width(connection: &Connection) -> SqlResult<Option<f64>> {

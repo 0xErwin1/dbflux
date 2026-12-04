@@ -17,14 +17,18 @@ pub struct QueryHistoryRepository {
 }
 
 impl QueryHistoryRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self {
             conn,
             max_entries: 1000,
         }
     }
 
-    pub fn with_max_entries(conn: OwnedConnection, max_entries: usize) -> Self {
+    #[expect(
+        dead_code,
+        reason = "sealed with the connection surface; no in-crate caller remains"
+    )]
+    pub(crate) fn with_max_entries(conn: OwnedConnection, max_entries: usize) -> Self {
         Self { conn, max_entries }
     }
 

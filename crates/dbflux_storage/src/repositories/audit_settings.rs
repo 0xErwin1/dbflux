@@ -16,7 +16,7 @@ pub struct AuditSettingsRepository {
 
 impl AuditSettingsRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 

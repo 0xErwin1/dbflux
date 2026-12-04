@@ -408,7 +408,7 @@ impl AuditRepository {
     }
 
     /// Creates a new repository with the given connection.
-    pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
+    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
     }
 

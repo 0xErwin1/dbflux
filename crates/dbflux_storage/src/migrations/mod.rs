@@ -222,7 +222,7 @@ impl MigrationRegistry {
     /// Returns [`MigrationError`] if:
     /// - A database error occurs while checking applied migrations
     /// - A migration's `run()` method returns an error
-    pub fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
+    pub(crate) fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
         let mut remaining_migrations = {
             let outer_tx =
                 conn.unchecked_transaction()
@@ -328,7 +328,11 @@ impl MigrationRegistry {
     }
 
     /// Returns a list of migrations that have not yet been applied.
-    pub fn get_pending(&self, conn: &Connection) -> Result<Vec<&dyn Migration>, MigrationError> {
+    #[cfg(test)]
+    pub(crate) fn get_pending(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<&dyn Migration>, MigrationError> {
         self.ensure_sys_migrations(conn)?;
 
         let applied: std::collections::HashSet<String> = self
@@ -455,7 +459,11 @@ pub use mod_010_aws_reflect_migration_flag::MigrationImpl as MigrationImplAwsRef
 // ---------------------------------------------------------------------------
 
 /// Verifies database integrity using `PRAGMA integrity_check`.
-pub fn verify_integrity(conn: &Connection) -> Result<bool, StorageError> {
+#[expect(
+    dead_code,
+    reason = "sealed with the connection surface; no in-crate caller remains"
+)]
+pub(crate) fn verify_integrity(conn: &Connection) -> Result<bool, StorageError> {
     let result: String = conn
         .pragma_query_value(None, "integrity_check", |row| row.get(0))
         .map_err(|source| StorageError::Sqlite {
@@ -522,6 +530,15 @@ fn conn_path(conn: &Connection) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod aud_schema_tests;
+    mod audit_settings_migration_014;
+    mod editor_row_limit_migration;
+    mod general_settings_fonts_migration;
+    mod general_settings_inspector_width_migration;
+    mod general_settings_scrollbar_visibility_migration;
+    mod get_applied_migrations_tests;
+    mod grid_fk_labels_migration;
+    mod qry_saved_queries_migration;
     use super::*;
     use rusqlite::Connection;
 
