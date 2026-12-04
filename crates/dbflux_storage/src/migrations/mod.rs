@@ -197,6 +197,7 @@ impl MigrationRegistry {
         registry.register(mod_052_general_settings_mcp_approval_notifications::MigrationImpl);
         registry.register(mod_053_snp_snippets::MigrationImpl);
         registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
+        registry.register(mod_055_general_settings_key_hints::MigrationImpl);
         registry
     }
 
@@ -441,6 +442,7 @@ mod mod_051_general_settings_accent_color;
 mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
 mod mod_054_general_settings_reduce_motion;
+mod mod_055_general_settings_key_hints;
 
 pub use mod_001_initial::MigrationImpl;
 pub use mod_002_audit_extended::MigrationImpl as MigrationImplAuditExtended;
@@ -1200,6 +1202,7 @@ mod tests {
             "052_general_settings_mcp_approval_notifications",
             "053_snp_snippets",
             "054_general_settings_reduce_motion",
+            "055_general_settings_key_hints",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

@@ -4399,6 +4399,11 @@ hooks:
   tab:
     intro: 选择在 设置 -> Hook 中配置的可复用 Hook
     lua_process_run_note: 所选 Hook 会启用 Lua process.run，并可以您的用户权限执行外部程序
+key_hints:
+  leader: "Leader 键"
+  cancel: 按其他任意键取消
+  more: "还有 %{count} 条"
+  group: "%{count} 个绑定"
 language:
   native_name: 简体中文
 login:
@@ -5006,6 +5011,31 @@ settings:
     title: "键盘快捷键"
     subtitle: "按上下文列出的所有命令及其按键。点击铅笔可录制新的组合键。"
     filter_placeholder: "按命令或按键筛选"
+    key_hints:
+      group: "按键提示"
+      enabled:
+        label: "显示按键提示"
+        hint: "当按键序列等待继续时，列出接下来可用的按键。"
+      style:
+        label: "样式"
+        island: 浮岛
+        bar: 底栏
+        corner: 角落
+      delay:
+        label: "延迟"
+        hint: "每次触发前等待显示的时间。"
+      order:
+        label: "顺序"
+        keymap: "按键映射顺序"
+        alphabetical: 字母顺序
+        hint: "字母顺序按按键排序。"
+      scope:
+        label: "显示时机"
+        leader_only: "仅 Leader 键"
+        any_pending: "任何待处理的按键"
+        hint: "任何待处理的按键也包含结果网格中的 d d 和 y y。"
+    bindings:
+      group: 绑定
     binding_count:
       one: "1 个绑定"
       many: "%{count} 个绑定"

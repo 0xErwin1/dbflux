@@ -339,6 +339,16 @@ context filter. A context that inherits from another (the Editor inherits from
 Global) also lists the inherited bindings it does not shadow. The full default
 keymap is documented in [Keyboard Reference](KEYBOARD.md).
 
+**Key hints.** The Key hints group at the top of the page configures the
+which-key popup that lists the keys that can come next while a key sequence
+is pending. **Show key hints** turns it on and off, **Style** picks the
+centered island, the full-width bar above the status bar, or the
+single-column corner list, **Delay** sets how long it waits before showing
+(in milliseconds), **Order** keeps the keymap order or sorts the entries
+alphabetically, and **Show for** limits it to the leader key or shows it for
+every pending sequence, such as `d d` and `y y` in the results grid. Every
+change applies and is saved at once.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/settings/keybindings-dark.webp">
   <img src="images/settings/keybindings-light.webp" alt="The Keybindings section of the Settings window, listing the global shortcuts with a pencil to change each one">

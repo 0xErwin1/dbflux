@@ -4399,6 +4399,11 @@ hooks:
   tab:
     intro: Selecciona hooks reutilizables configurados en Ajustes -> Hooks
     lua_process_run_note: El hook seleccionado habilita Lua process.run y puede ejecutar programas externos con tus permisos de usuario
+key_hints:
+  leader: "Líder"
+  cancel: cualquier otra tecla cancela
+  more: "+%{count} más"
+  group: "%{count} atajos"
 language:
   native_name: Español
 login:
@@ -5006,6 +5011,31 @@ settings:
     title: "Atajos de teclado"
     subtitle: "Cada comando y sus teclas, por contexto. Pulsa el lápiz para grabar un atajo nuevo."
     filter_placeholder: "Filtrar por comando o tecla"
+    key_hints:
+      group: "Indicaciones de teclas"
+      enabled:
+        label: "Mostrar indicaciones de teclas"
+        hint: "Muestra las teclas que pueden venir a continuación mientras una secuencia está pendiente."
+      style:
+        label: "Estilo"
+        island: Isla
+        bar: Barra
+        corner: Esquina
+      delay:
+        label: "Retardo"
+        hint: "Cuánto esperar antes de mostrarlas, para cada disparo."
+      order:
+        label: "Orden"
+        keymap: "Orden del mapa de teclas"
+        alphabetical: Alfabético
+        hint: "Alfabético ordena por tecla."
+      scope:
+        label: "Mostrar con"
+        leader_only: "Solo con la tecla líder"
+        any_pending: "Cualquier teclas pendientes"
+        hint: "Cualquier teclas pendientes también cubre d d e y y en la cuadrícula de resultados."
+    bindings:
+      group: Atajos
     binding_count:
       one: "1 atajo"
       many: "%{count} atajos"

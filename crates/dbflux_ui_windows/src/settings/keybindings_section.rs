@@ -10,6 +10,7 @@ use dbflux_components::controls::{
 };
 use dbflux_components::icons::AppIcon;
 use dbflux_core::LogErr;
+use dbflux_core::{GeneralSettings, KeyHintOrderSetting, KeyHintScopeSetting, KeyHintStyleSetting};
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::{
     GpuiPredicateOverlap, PredicateError, apply_keymap_overrides, default_keymap,
@@ -125,6 +126,11 @@ pub(super) struct KeybindingsSection {
     recording_pause: Option<Task<()>>,
     /// The context predicate editor, while one is open.
     pub(super) predicate_editing: Option<PredicateEditing>,
+    /// Key hints group of the page: the immediate-apply which-key settings.
+    pub(super) key_hints_style: Entity<Dropdown>,
+    pub(super) key_hints_order: Entity<Dropdown>,
+    pub(super) key_hints_scope: Entity<Dropdown>,
+    pub(super) key_hints_delay: Entity<InputState>,
     /// Evaluates predicates for conflict detection; built once.
     pub(super) overlap: GpuiPredicateOverlap,
     _subscriptions: Vec<Subscription>,
@@ -146,6 +152,36 @@ impl KeybindingsSection {
                 .items(context_filter_items())
                 .selected_index(Some(0))
                 .leading_icon(AppIcon::Layers)
+        });
+
+        let general_settings = app_state.read(cx).general_settings().clone();
+        let key_hints_style = cx.new(|_cx| {
+            Dropdown::new("key-hints-style")
+                .items(key_hints_style_items())
+                .selected_index(Some(key_hints_style_index(
+                    general_settings.key_hints_style,
+                )))
+                .disabled(!general_settings.key_hints_enabled)
+        });
+        let key_hints_order = cx.new(|_cx| {
+            Dropdown::new("key-hints-order")
+                .items(key_hints_order_items())
+                .selected_index(Some(key_hints_order_index(
+                    general_settings.key_hints_order,
+                )))
+                .disabled(!general_settings.key_hints_enabled)
+        });
+        let key_hints_scope = cx.new(|_cx| {
+            Dropdown::new("key-hints-scope")
+                .items(key_hints_scope_items())
+                .selected_index(Some(key_hints_scope_index(
+                    general_settings.key_hints_scope,
+                )))
+                .disabled(!general_settings.key_hints_enabled)
+        });
+        let key_hints_delay = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(general_settings.key_hints_delay_ms.to_string())
         });
 
         let context_subscription = cx.subscribe(
@@ -181,6 +217,32 @@ impl KeybindingsSection {
             },
         );
 
+        let style_subscription = cx.subscribe(
+            &key_hints_style,
+            |this, _, event: &DropdownSelectionChanged, cx| {
+                this.set_key_hints_style(key_hints_style_for_index(event.index), cx);
+            },
+        );
+        let order_subscription = cx.subscribe(
+            &key_hints_order,
+            |this, _, event: &DropdownSelectionChanged, cx| {
+                this.set_key_hints_order(key_hints_order_for_index(event.index), cx);
+            },
+        );
+        let scope_subscription = cx.subscribe(
+            &key_hints_scope,
+            |this, _, event: &DropdownSelectionChanged, cx| {
+                this.set_key_hints_scope(key_hints_scope_for_index(event.index), cx);
+            },
+        );
+        let delay_subscription = cx.subscribe(
+            &key_hints_delay,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Blur | InputEvent::PressEnter { .. } => this.apply_key_hints_delay(cx),
+                _ => {}
+            },
+        );
+
         let recording_interceptor = Self::intercept_recording_keys(window, cx);
 
         let mut keybindings_expanded = HashSet::new();
@@ -205,10 +267,18 @@ impl KeybindingsSection {
             recording_group: None,
             recording_pause: None,
             predicate_editing: None,
+            key_hints_style,
+            key_hints_order,
+            key_hints_scope,
+            key_hints_delay,
             overlap: GpuiPredicateOverlap::new(),
             _subscriptions: vec![
                 context_subscription,
                 filter_subscription,
+                style_subscription,
+                order_subscription,
+                scope_subscription,
+                delay_subscription,
                 recording_interceptor,
             ],
         };
@@ -478,6 +548,82 @@ impl KeybindingsSection {
         cx.notify();
     }
 
+    /// The live general settings, which the Key hints group edits and saves
+    /// at once.
+    fn key_hints_settings(&self, cx: &App) -> GeneralSettings {
+        self.app_state.read(cx).general_settings().clone()
+    }
+
+    /// Makes `settings` the live general settings of the running app and
+    /// persists them, so the workspace applies the change without a save.
+    fn commit_key_hints(&mut self, settings: GeneralSettings, cx: &mut Context<Self>) {
+        super::general::apply_and_persist_general_settings(
+            &self.app_state,
+            settings,
+            |_saved, _cx| {},
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Toggles the key hints and enables or disables the group's other rows
+    /// with them.
+    pub(super) fn set_key_hints_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut settings = self.key_hints_settings(cx);
+        settings.key_hints_enabled = enabled;
+        for dropdown in [
+            &self.key_hints_style,
+            &self.key_hints_order,
+            &self.key_hints_scope,
+        ] {
+            dropdown.update(cx, |dropdown, cx| dropdown.set_disabled(!enabled, cx));
+        }
+        self.commit_key_hints(settings, cx);
+    }
+
+    pub(super) fn set_key_hints_style(
+        &mut self,
+        style: KeyHintStyleSetting,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.key_hints_settings(cx);
+        settings.key_hints_style = style;
+        self.commit_key_hints(settings, cx);
+    }
+
+    pub(super) fn set_key_hints_order(
+        &mut self,
+        order: KeyHintOrderSetting,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.key_hints_settings(cx);
+        settings.key_hints_order = order;
+        self.commit_key_hints(settings, cx);
+    }
+
+    pub(super) fn set_key_hints_scope(
+        &mut self,
+        scope: KeyHintScopeSetting,
+        cx: &mut Context<Self>,
+    ) {
+        let mut settings = self.key_hints_settings(cx);
+        settings.key_hints_scope = scope;
+        self.commit_key_hints(settings, cx);
+    }
+
+    /// Reads the delay field and saves it when it parses; an invalid value
+    /// changes nothing until corrected.
+    pub(super) fn apply_key_hints_delay(&mut self, cx: &mut Context<Self>) {
+        let text = self.key_hints_delay.read(cx).value().trim().to_string();
+        let Ok(delay) = text.parse::<u32>() else {
+            return;
+        };
+
+        let mut settings = self.key_hints_settings(cx);
+        settings.key_hints_delay_ms = GeneralSettings::clamp_key_hints_delay_ms(delay);
+        self.commit_key_hints(settings, cx);
+    }
+
     /// The binding under the keyboard selection, if a binding row is selected.
     fn selected_entry(&self, cx: &Context<Self>) -> Option<BindingEntry> {
         let KeybindingsSelection::Binding(ctx_idx, binding_idx) = self.keybindings_selection else {
@@ -515,6 +661,102 @@ fn context_for_filter_index(index: usize) -> Option<ContextId> {
     index
         .checked_sub(1)
         .and_then(|context_index| ContextId::all_variants().get(context_index).copied())
+}
+
+/// Items of the Key hints style dropdown.
+fn key_hints_style_items() -> Vec<DropdownItem> {
+    vec![
+        DropdownItem::with_value(
+            dbflux_i18n::t!("settings.keybindings.key_hints.style.island"),
+            "island",
+        ),
+        DropdownItem::with_value(
+            dbflux_i18n::t!("settings.keybindings.key_hints.style.bar"),
+            "bar",
+        ),
+        DropdownItem::with_value(
+            dbflux_i18n::t!("settings.keybindings.key_hints.style.corner"),
+            "corner",
+        ),
+    ]
+}
+
+/// The dropdown index of `style`, mirroring [`key_hints_style_items`].
+fn key_hints_style_index(style: KeyHintStyleSetting) -> usize {
+    match style {
+        KeyHintStyleSetting::Island => 0,
+        KeyHintStyleSetting::Bar => 1,
+        KeyHintStyleSetting::Corner => 2,
+    }
+}
+
+/// The style picked at `index` of [`key_hints_style_items`].
+fn key_hints_style_for_index(index: usize) -> KeyHintStyleSetting {
+    match index {
+        1 => KeyHintStyleSetting::Bar,
+        2 => KeyHintStyleSetting::Corner,
+        _ => KeyHintStyleSetting::Island,
+    }
+}
+
+/// Items of the Key hints order dropdown.
+fn key_hints_order_items() -> Vec<DropdownItem> {
+    vec![
+        DropdownItem::with_value(
+            dbflux_i18n::t!("settings.keybindings.key_hints.order.keymap"),
+            "keymap",
+        ),
+        DropdownItem::with_value(
+            dbflux_i18n::t!("settings.keybindings.key_hints.order.alphabetical"),
+            "alphabetical",
+        ),
+    ]
+}
+
+/// The dropdown index of `order`, mirroring [`key_hints_order_items`].
+fn key_hints_order_index(order: KeyHintOrderSetting) -> usize {
+    match order {
+        KeyHintOrderSetting::Keymap => 0,
+        KeyHintOrderSetting::Alphabetical => 1,
+    }
+}
+
+/// The order picked at `index` of [`key_hints_order_items`].
+fn key_hints_order_for_index(index: usize) -> KeyHintOrderSetting {
+    match index {
+        1 => KeyHintOrderSetting::Alphabetical,
+        _ => KeyHintOrderSetting::Keymap,
+    }
+}
+
+/// Items of the Key hints scope dropdown.
+fn key_hints_scope_items() -> Vec<DropdownItem> {
+    vec![
+        DropdownItem::with_value(
+            dbflux_i18n::t!("settings.keybindings.key_hints.scope.leader_only"),
+            "leader_only",
+        ),
+        DropdownItem::with_value(
+            dbflux_i18n::t!("settings.keybindings.key_hints.scope.any_pending"),
+            "any_pending",
+        ),
+    ]
+}
+
+/// The dropdown index of `scope`, mirroring [`key_hints_scope_items`].
+fn key_hints_scope_index(scope: KeyHintScopeSetting) -> usize {
+    match scope {
+        KeyHintScopeSetting::LeaderOnly => 0,
+        KeyHintScopeSetting::AnyPending => 1,
+    }
+}
+
+/// The scope picked at `index` of [`key_hints_scope_items`].
+fn key_hints_scope_for_index(index: usize) -> KeyHintScopeSetting {
+    match index {
+        1 => KeyHintScopeSetting::AnyPending,
+        _ => KeyHintScopeSetting::LeaderOnly,
+    }
 }
 
 impl SettingsSection for KeybindingsSection {
@@ -682,8 +924,13 @@ impl Render for KeybindingsSection {
 
 #[cfg(test)]
 mod tests {
-    use super::{context_filter_items, context_for_filter_index};
+    use super::{
+        context_filter_items, context_for_filter_index, key_hints_order_for_index,
+        key_hints_order_index, key_hints_scope_for_index, key_hints_scope_index,
+        key_hints_style_for_index, key_hints_style_index,
+    };
     use dbflux_app::keymap::ContextId;
+    use dbflux_core::{KeyHintOrderSetting, KeyHintScopeSetting, KeyHintStyleSetting};
 
     #[test]
     fn context_filter_lists_all_then_every_context() {
@@ -705,6 +952,42 @@ mod tests {
         assert_eq!(
             context_for_filter_index(ContextId::all_variants().len() + 1),
             None
+        );
+    }
+
+    #[test]
+    fn key_hints_dropdown_indices_round_trip_every_choice() {
+        for (style, index) in [
+            (KeyHintStyleSetting::Island, 0),
+            (KeyHintStyleSetting::Bar, 1),
+            (KeyHintStyleSetting::Corner, 2),
+        ] {
+            assert_eq!(key_hints_style_index(style), index);
+            assert_eq!(key_hints_style_for_index(index), style);
+        }
+
+        for (order, index) in [
+            (KeyHintOrderSetting::Keymap, 0),
+            (KeyHintOrderSetting::Alphabetical, 1),
+        ] {
+            assert_eq!(key_hints_order_index(order), index);
+            assert_eq!(key_hints_order_for_index(index), order);
+        }
+
+        for (scope, index) in [
+            (KeyHintScopeSetting::LeaderOnly, 0),
+            (KeyHintScopeSetting::AnyPending, 1),
+        ] {
+            assert_eq!(key_hints_scope_index(scope), index);
+            assert_eq!(key_hints_scope_for_index(index), scope);
+        }
+
+        // An index the dropdown cannot produce falls back to the default.
+        assert_eq!(key_hints_style_for_index(9), KeyHintStyleSetting::Island);
+        assert_eq!(key_hints_order_for_index(9), KeyHintOrderSetting::Keymap);
+        assert_eq!(
+            key_hints_scope_for_index(9),
+            KeyHintScopeSetting::LeaderOnly
         );
     }
 }

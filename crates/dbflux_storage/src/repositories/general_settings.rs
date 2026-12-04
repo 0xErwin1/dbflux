@@ -45,7 +45,9 @@ impl GeneralSettingsRepository {
                        grid_font_family, grid_font_size, toast_auto_dismiss_secs,
                        table_alias_completion, table_alias_use_as,
                        grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
-                       accent_dark, accent_light, mcp_approval_notifications, reduce_motion, updated_at
+                       accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
+                       key_hints_enabled, key_hints_style, key_hints_delay_ms,
+                       key_hints_order, key_hints_scope, updated_at
                 FROM cfg_general_settings WHERE id = 1
                 "#,
             )
@@ -95,7 +97,12 @@ impl GeneralSettingsRepository {
                 accent_light: row.get(36)?,
                 mcp_approval_notifications: row.get(37)?,
                 reduce_motion: row.get(38)?,
-                updated_at: row.get(39)?,
+                key_hints_enabled: row.get(39)?,
+                key_hints_style: row.get(40)?,
+                key_hints_delay_ms: row.get(41)?,
+                key_hints_order: row.get(42)?,
+                key_hints_scope: row.get(43)?,
+                updated_at: row.get(44)?,
             })
         });
 
@@ -128,8 +135,10 @@ impl GeneralSettingsRepository {
                     grid_font_family, grid_font_size, toast_auto_dismiss_secs,
                     table_alias_completion, table_alias_use_as,
                     grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
-                    accent_dark, accent_light, mcp_approval_notifications, reduce_motion, updated_at
-                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, datetime('now'))
+                    accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
+                    key_hints_enabled, key_hints_style, key_hints_delay_ms,
+                    key_hints_order, key_hints_scope, updated_at
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     theme = excluded.theme,
                     restore_session_on_startup = excluded.restore_session_on_startup,
@@ -169,6 +178,11 @@ impl GeneralSettingsRepository {
                     accent_light = excluded.accent_light,
                     mcp_approval_notifications = excluded.mcp_approval_notifications,
                     reduce_motion = excluded.reduce_motion,
+                    key_hints_enabled = excluded.key_hints_enabled,
+                    key_hints_style = excluded.key_hints_style,
+                    key_hints_delay_ms = excluded.key_hints_delay_ms,
+                    key_hints_order = excluded.key_hints_order,
+                    key_hints_scope = excluded.key_hints_scope,
                     updated_at = datetime('now')
                 "#,
                 params![
@@ -210,6 +224,11 @@ impl GeneralSettingsRepository {
                     settings.accent_light,
                     settings.mcp_approval_notifications,
                     settings.reduce_motion,
+                    settings.key_hints_enabled,
+                    settings.key_hints_style,
+                    settings.key_hints_delay_ms,
+                    settings.key_hints_order,
+                    settings.key_hints_scope,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -318,6 +337,23 @@ pub struct GeneralSettingsDto {
     pub mcp_approval_notifications: i32,
     /// Whether interface changes show instantly (1) or animate (0).
     pub reduce_motion: i32,
+    /// Whether the key-hints popup shows while a key sequence is pending: 1 on, 0 off.
+    pub key_hints_enabled: i32,
+    /// Serialized `KeyHintStyleSetting` value: `"island"`, `"bar"` or
+    /// `"corner"`. Unknown values fall back to `"island"` at the loader
+    /// layer.
+    pub key_hints_style: String,
+    /// How long the key hints wait after the first pending key, in
+    /// milliseconds.
+    pub key_hints_delay_ms: i64,
+    /// Serialized `KeyHintOrderSetting` value: `"keymap"` or
+    /// `"alphabetical"`. Unknown values fall back to `"keymap"` at the
+    /// loader layer.
+    pub key_hints_order: String,
+    /// Serialized `KeyHintScopeSetting` value: `"leader_only"` or
+    /// `"any_pending"`. Unknown values fall back to `"leader_only"` at the
+    /// loader layer.
+    pub key_hints_scope: String,
     pub updated_at: String,
 }
 
@@ -417,6 +453,11 @@ mod tests {
             accent_light: None,
             mcp_approval_notifications: 1,
             reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -485,6 +526,11 @@ mod tests {
                 accent_light: None,
                 mcp_approval_notifications: 1,
                 reduce_motion: 0,
+                key_hints_enabled: 1,
+                key_hints_style: "island".to_string(),
+                key_hints_delay_ms: 200,
+                key_hints_order: "keymap".to_string(),
+                key_hints_scope: "leader_only".to_string(),
                 updated_at: String::new(),
             };
 
@@ -573,6 +619,11 @@ mod tests {
             accent_light: None,
             mcp_approval_notifications: 1,
             reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -679,6 +730,11 @@ mod tests {
             accent_light: None,
             mcp_approval_notifications: 1,
             reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -741,6 +797,11 @@ mod tests {
             accent_light: None,
             mcp_approval_notifications: 1,
             reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -835,6 +896,11 @@ mod tests {
             accent_light: None,
             mcp_approval_notifications: 1,
             reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -919,6 +985,11 @@ mod tests {
             accent_light: None,
             mcp_approval_notifications: 1,
             reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -938,6 +1009,54 @@ mod tests {
         assert_eq!(fetched.grid_fk_labels, 1);
 
         drop(repo);
+        std::fs::remove_file(&path).expect("remove the test database");
+    }
+
+    #[test]
+    fn key_hints_round_trip_with_non_default_values_in_every_column() {
+        let path = temp_db("key_hints_round_trip");
+        let conn = open_database(&path).expect("should open");
+        MigrationRegistry::new()
+            .run_all(&conn)
+            .expect("migration should run");
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let repo = GeneralSettingsRepository::new(Arc::new(conn));
+
+        let seeded = repo.get().expect("should get").expect("the row is seeded");
+        assert_eq!(seeded.key_hints_enabled, 1);
+        assert_eq!(seeded.key_hints_style, "island");
+        assert_eq!(seeded.key_hints_delay_ms, 200);
+        assert_eq!(seeded.key_hints_order, "keymap");
+        assert_eq!(seeded.key_hints_scope, "leader_only");
+
+        repo.upsert(&GeneralSettingsDto {
+            key_hints_enabled: 0,
+            key_hints_style: "corner".to_string(),
+            key_hints_delay_ms: 1500,
+            key_hints_order: "alphabetical".to_string(),
+            key_hints_scope: "any_pending".to_string(),
+            reduce_motion: 1,
+            mcp_approval_notifications: 0,
+            ..seeded.clone()
+        })
+        .expect("should upsert key hints");
+
+        let fetched = repo.get().expect("should get").expect("should exist");
+        assert_eq!(fetched.key_hints_enabled, 0);
+        assert_eq!(fetched.key_hints_style, "corner");
+        assert_eq!(fetched.key_hints_delay_ms, 1500);
+        assert_eq!(fetched.key_hints_order, "alphabetical");
+        assert_eq!(fetched.key_hints_scope, "any_pending");
+        assert_eq!(
+            fetched.reduce_motion, 1,
+            "reduce_motion keeps its own value"
+        );
+        assert_eq!(
+            fetched.mcp_approval_notifications, 0,
+            "mcp_approval_notifications keeps its own value"
+        );
+
         std::fs::remove_file(&path).expect("remove the test database");
     }
 

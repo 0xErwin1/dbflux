@@ -364,6 +364,17 @@ con el filtro de contexto. Un contexto que hereda de otro (el Editor hereda de
 Global) también lista los bindings heredados que no sombrea. El keymap por
 defecto completo está documentado en [Referencia de teclado](KEYBOARD.md).
 
+**Indicaciones de teclas.** El grupo Indicaciones de teclas, arriba de la
+página, configura el popup which-key que lista las teclas que pueden venir a
+continuación mientras una secuencia está pendiente. **Mostrar indicaciones de
+teclas** lo enciende y apaga, **Estilo** elige la isla centrada, la barra de
+ancho completo sobre la barra de estado o la lista de una columna en la
+esquina, **Retardo** fija cuánto espera antes de mostrarse (en milisegundos),
+**Orden** mantiene el orden del mapa de teclas u ordena las entradas
+alfabéticamente, y **Mostrar con** lo limita a la tecla líder o lo muestra
+para cada secuencia pendiente, como `d d` e `y y` en la cuadrícula de
+resultados. Cada cambio se aplica y se guarda al instante.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/settings/keybindings-dark.webp">
   <img src="../images/settings/keybindings-light.webp" alt="La sección Keybindings de la ventana de Settings, con los atajos globales y un lápiz para cambiar cada uno">
