@@ -1743,3 +1743,47 @@ fn an_audit_failure_is_reported_as_a_failed_call() {
     );
     assert!(reported_as_failed(&handler_failed, &audited));
 }
+
+/// A declared root section action carries its own classification, so an
+/// `AdminDestructive` one (deleting an object-storage bucket) is denied on a
+/// read-only connection before the driver is reached, exactly like a write.
+#[tokio::test]
+async fn a_declared_root_section_action_above_read_is_denied_on_a_read_only_profile() {
+    let (state, connection_id) = state_with_profile(true).await;
+
+    let (result, handler_ran) = authorize_on(
+        state,
+        &connection_id,
+        "run_root_section_action",
+        ExecutionClassification::AdminDestructive,
+    )
+    .await;
+
+    let error = result.expect_err("a destructive root section action must be denied");
+    assert_eq!(
+        error.data,
+        Some(serde_json::json!({
+            "code": dbflux_mcp::server::authorization::READ_ONLY_CONNECTION_CODE
+        }))
+    );
+    assert!(!handler_ran, "the driver must not run the action");
+}
+
+/// Listing root sections only reads, so a read-only profile keeps it.
+#[tokio::test]
+async fn listing_root_sections_is_allowed_on_a_read_only_profile() {
+    let (state, connection_id) = state_with_profile(true).await;
+
+    for tool_id in ["list_root_sections", "list_root_section_items"] {
+        let classification = ExecutionClassification::Metadata;
+        let (result, handler_ran) =
+            authorize_on(state.clone(), &connection_id, tool_id, classification).await;
+
+        assert!(
+            result.is_ok(),
+            "{tool_id} only reads, so a read-only profile allows it: {:?}",
+            result.err().map(|error| error.message)
+        );
+        assert!(handler_ran);
+    }
+}

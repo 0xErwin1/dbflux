@@ -38,6 +38,9 @@ pub fn builtin_policies() -> Vec<ToolPolicyDto> {
                 "list_tables".to_string(),
                 "list_collections".to_string(),
                 "describe_object".to_string(),
+                "list_root_sections".to_string(),
+                "list_root_section_items".to_string(),
+                "run_root_section_action".to_string(),
                 "select_data".to_string(),
                 "count_records".to_string(),
                 "aggregate_data".to_string(),
@@ -64,6 +67,9 @@ pub fn builtin_policies() -> Vec<ToolPolicyDto> {
                 "list_tables".to_string(),
                 "list_collections".to_string(),
                 "describe_object".to_string(),
+                "list_root_sections".to_string(),
+                "list_root_section_items".to_string(),
+                "run_root_section_action".to_string(),
                 "select_data".to_string(),
                 "count_records".to_string(),
                 "aggregate_data".to_string(),
@@ -95,6 +101,9 @@ pub fn builtin_policies() -> Vec<ToolPolicyDto> {
                 "list_tables".to_string(),
                 "list_collections".to_string(),
                 "describe_object".to_string(),
+                "list_root_sections".to_string(),
+                "list_root_section_items".to_string(),
+                "run_root_section_action".to_string(),
                 "select_data".to_string(),
                 "count_records".to_string(),
                 "aggregate_data".to_string(),
@@ -209,6 +218,29 @@ mod tests {
                     policy.id
                 );
             }
+        }
+    }
+
+    /// A catalog tool no built-in policy lists is denied for every built-in
+    /// role, so a newly added tool would be unreachable until someone edits a
+    /// policy by hand. Approvals are excluded on purpose: they stay human-only.
+    #[test]
+    fn every_canonical_tool_reaches_a_builtin_policy_except_the_human_only_approvals() {
+        let human_only = ["approve_execution", "reject_execution"];
+        let allowed: Vec<String> = builtin_policies()
+            .into_iter()
+            .flat_map(|policy| policy.allowed_tools)
+            .collect();
+
+        for tool in crate::CANONICAL_V1_TOOLS {
+            if human_only.contains(tool) {
+                continue;
+            }
+
+            assert!(
+                allowed.iter().any(|candidate| candidate == tool),
+                "{tool} is in the MCP tool catalog but no built-in policy allows it"
+            );
         }
     }
 

@@ -469,6 +469,46 @@ mod tests {
     }
 
     #[test]
+    fn object_id_call_reaches_the_host_as_extended_json() {
+        let host = FakeHost::with_responses(vec![Ok(ScriptOperationOutcome::default())]);
+        let outcome = run(
+            config(
+                "db.users.find({owner: ObjectId('0123456789abcdef01234567')});",
+                ExecutionClassification::Read,
+            ),
+            &host,
+        )
+        .expect("run should not error");
+
+        assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(
+            calls[0].arguments.first(),
+            Some(&serde_json::json!({ "owner": { "$oid": "0123456789abcdef01234567" } }))
+        );
+    }
+
+    #[test]
+    fn object_id_call_rejects_text_that_is_not_an_object_id() {
+        let host = FakeHost::with_responses(vec![]);
+        let outcome = run(
+            config(
+                "db.users.find({owner: ObjectId('nope')});",
+                ExecutionClassification::Read,
+            ),
+            &host,
+        )
+        .expect("run should not error");
+
+        let failure = format!("{:?}", outcome.failure);
+        assert!(
+            failure.contains("ObjectId() expects a 24-digit hexadecimal string"),
+            "{failure}"
+        );
+        assert_eq!(host.call_count(), 0);
+    }
+
+    #[test]
     fn three_independent_statements_execute_in_order_and_produce_three_results() {
         let host = FakeHost::with_responses(vec![
             Ok(ScriptOperationOutcome::default()),

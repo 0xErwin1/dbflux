@@ -807,6 +807,7 @@ mod tests {
         table_names: true,
         column_names: true,
         databases: true,
+        section_items: true,
     };
 
     fn names(values: &[&str]) -> Vec<String> {

@@ -18,7 +18,7 @@ DBFlux용 MongoDB 문서 드라이버입니다.
 - 여러 논리 데이터베이스(`MULTIPLE_DATABASES`)와 컬렉션 탐색, 문서 수 세기를 지원합니다.
 - 인증(`AUTHENTICATION`)과 세 가지 모드(`off`, `on`, `verify`)의 TLS/SSL을 지원하며, 루트 인증서와 선택적 클라이언트 인증서를 사용할 수 있습니다.
 - 배스천 호스트를 거쳐 MongoDB에 도달하기 위한 SSH 터널을 지원합니다.
-- `db.collection.method(...)`와 `db.method(...)` 형태에 대한 셸 스타일 쿼리 파싱을 지원하며, 하위 호환을 위한 JSON 문서 폴백이 있습니다. 지원되는 메서드: `find`, `findOne`, `aggregate`, `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`. `updateOne`과 `updateMany`는 단일 문장과 스크립트 모두에서 업데이트 문서 또는 업데이트 스테이지로 이루어진 집계 파이프라인(MongoDB 4.2+)을 받으므로, 필드를 자기 값으로부터 갱신할 수 있습니다(`[{ $set: { name: { $trim: { input: "$name" } } } }]`). 빈 파이프라인은 서버에 도달하기 전에 거부됩니다. 파싱 오류는 에디터 진단을 위해 바이트 오프셋 위치를 담고 있습니다.
+- `db.collection.method(...)`와 `db.method(...)` 형태에 대한 셸 스타일 쿼리 파싱을 지원하며, 하위 호환을 위한 JSON 문서 폴백이 있습니다. 지원되는 메서드: `find`, `findOne`, `aggregate`, `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`. `updateOne`과 `updateMany`는 단일 문장과 스크립트 모두에서 업데이트 문서 또는 업데이트 스테이지로 이루어진 집계 파이프라인(MongoDB 4.2+)을 받으므로, 필드를 자기 값으로부터 갱신할 수 있습니다(`[{ $set: { name: { $trim: { input: "$name" } } } }]`). 빈 파이프라인은 서버에 도달하기 전에 거부됩니다. 필터나 문서가 JSON으로 드라이버에 전달되는 모든 곳(셸 문장, 스크립트, 쿼리 칸, MCP 문서 도구)에서 16진수 24자리 문자열은 `_id` 값(`author._id` 같은 경로와 그 아래의 `$in` 같은 연산자 포함)일 때만 `ObjectId`로 읽히고, 그 밖에서는 문자열로 남습니다. `{ "$oid": "…" }`는 어디서나 `ObjectId`를 명시적으로 쓰며, 셸 문장과 스크립트에서는 `ObjectId("…")`도 쓸 수 있습니다. 파싱 오류는 에디터 진단을 위해 바이트 오프셋 위치를 담고 있습니다.
 - 집계 파이프라인(`AGGREGATION`); 쿼리 기능은 order-by, group-by, having, limit, offset을 알립니다.
 - WHERE 연산자: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `In`, `NotIn`, 논리 `And`/`Or`/`Not`.
 - 커서 및 페이지 토큰 스타일의 페이지 나누기(`PaginationStyle::Cursor`, `PaginationStyle::PageToken`).
@@ -87,6 +87,6 @@ MongoDB `serverStatus` 명령에서 가져온 엄선된 실시간 서버 지표�
 - 그리드에서 쓰는 정수는 들어가면 `Int32`, 아니면 `Int64`로 저장되며 필드의 이전 폭과 무관합니다.
 - 편집기의 셸 파서는 JSON 인수 안의 `NumberDecimal(...)`, `ISODate(...)` 같은 셸 생성자를 읽지 못합니다. 유형이 있는 쓰기는 그리드의 필드 편집을 사용하세요.
 - 서버 변경 확인은 쓰기 직전에 문서를 다시 읽어 페이지의 사본과 비교합니다. 그 읽기와 쓰기 사이에 일어난 변경은 감지되지 않습니다.
-- 쿼리 칸에서 16진수 24자리로 된 텍스트 값은 `ObjectId`로 실행되므로, 그런 문자열은 칸이나 시각적 빌더에서 텍스트로 검색할 수 없습니다.
+- 시각적 빌더에서 텍스트 조건은 16진수 24자리 값을 거부하고, ObjectId 조건은 그 값을 `ObjectId`로 보냅니다. 그런 문자열은 빌더에서 텍스트로 검색할 수 없습니다. 쿼리 칸에서는 `_id` 값일 때만 `ObjectId`가 되며, 그 밖에서는 `{"$oid": "…"}`로 쓰세요.
 - 빌더 조건의 소수 값은 double로 비교되므로 `Decimal128` 필드와 일치하지 않습니다.
 - `{"$date": ...}`는 RFC 3339 문자열만 받습니다. 확장 JSON의 숫자 형식과 `{"$numberLong": ...}` 형식은 디코딩되지 않습니다.

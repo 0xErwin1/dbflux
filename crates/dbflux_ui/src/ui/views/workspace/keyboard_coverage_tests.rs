@@ -124,6 +124,50 @@ const SIDEBAR_HEADER: SurfaceRegistry = SurfaceRegistry {
     ],
 };
 
+/// The connections tree rows. Rows are walked with `j`/`k` and the arrows,
+/// and the selected row takes the same actions as its controls.
+const SIDEBAR_TREE: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar connections tree",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        ("row-*", KeyboardPath::Command(Command::SelectNext)),
+        ("chevron-*", KeyboardPath::Command(Command::ExpandCollapse)),
+        ("menu-btn-*", KeyboardPath::Command(Command::OpenItemMenu)),
+        // The inline Retry of a failed profile: the item menu lists Retry.
+        (
+            "connect-error-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+    ],
+};
+
+/// The error block under a profile whose last connect failed. Its rows are
+/// not selectable, so its buttons are reached from the profile row: the item
+/// menu (`m`) lists Retry, Edit and Dismiss error, and the audit viewer has
+/// its own command.
+const SIDEBAR_CONNECT_FAILURE: SurfaceRegistry = SurfaceRegistry {
+    name: "sidebar connect failure block",
+    contexts: &[ContextId::Sidebar],
+    entries: &[
+        (
+            "connect-failure-retry-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-edit-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-dismiss-*",
+            KeyboardPath::Command(Command::OpenItemMenu),
+        ),
+        (
+            "connect-failure-audit-*",
+            KeyboardPath::Command(Command::OpenAuditViewer),
+        ),
+    ],
+};
+
 const TASKS_PANEL: SurfaceRegistry = SurfaceRegistry {
     name: "tasks panel",
     contexts: &[ContextId::BackgroundTasks],
@@ -311,6 +355,30 @@ impl Harness<'_> {
         self.window.run_until_parked();
     }
 
+    /// Adds a profile to the connections tree and records a failed connect
+    /// for it, which shows the error block under its row.
+    fn add_profile_with_connect_failure(&mut self) {
+        let app_state = self
+            .window
+            .update(|_, cx| self.workspace.read(cx).app_state.clone());
+
+        app_state.update(self.window, |state, cx| {
+            let profile = dbflux_core::ConnectionProfile::new(
+                "failing",
+                dbflux_core::DbConfig::default_postgres(),
+            );
+            let profile_id = profile.id;
+            state.profiles_mut().push(profile);
+            state.connection_tree_mut().add_node(
+                dbflux_core::ConnectionTreeNode::new_connection_ref(profile_id, None, 1000),
+            );
+            state.record_connect_failure(profile_id, "connection refused");
+            cx.emit(AppStateChanged);
+        });
+        self.window.update(|window, _| window.refresh());
+        self.window.run_until_parked();
+    }
+
     fn pane_actions_menu_entries(&mut self) -> Vec<String> {
         let workspace = self.workspace.clone();
         self.window.update(|_, cx| {
@@ -353,6 +421,8 @@ fn shell_coverage() -> Coverage {
 
     Coverage::new(SHELL)
         .with_surface(SIDEBAR_HEADER)
+        .with_surface(SIDEBAR_TREE)
+        .with_surface(SIDEBAR_CONNECT_FAILURE)
         .with_surface(TASKS_PANEL)
         .with_surface(NOTIFICATIONS)
         .with_surface(TOASTS)
@@ -447,6 +517,23 @@ fn the_tab_bar_is_covered(cx: &mut TestAppContext) {
     harness.open_query_tab();
 
     harness.assert_covered(&[]);
+}
+
+#[gpui::test]
+fn the_sidebar_connect_failure_block_is_covered(cx: &mut TestAppContext) {
+    let mut harness = open_workspace(cx);
+    harness.add_profile_with_connect_failure();
+
+    let frame = harness.capture.frame(harness.window);
+    let checked = shell_coverage().assert_covered(&frame);
+
+    for button in ["retry", "edit", "audit", "dismiss"] {
+        let prefix = format!("connect-failure-{button}-");
+        assert!(
+            checked.iter().any(|id| id.starts_with(&prefix)),
+            "the error block must draw its {button} button, checked: {checked:?}"
+        );
+    }
 }
 
 #[gpui::test]

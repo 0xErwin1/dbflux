@@ -1699,6 +1699,7 @@ impl DbFluxServer {
                 + Self::schema_router()
                 + Self::query_router()
                 + Self::read_router()
+                + Self::root_section_router()
                 + Self::write_router()
                 + Self::destructive_router()
                 + Self::ddl_router()

@@ -730,13 +730,17 @@ impl Sidebar {
                     } else {
                         dbflux_i18n::t!("sidebar.menu.connect")
                     };
-                    Self::append_menu_section(
-                        &mut items,
-                        [ContextMenuItem::item(
-                            connect_label,
-                            ContextMenuAction::Connect,
-                        )],
-                    );
+                    let mut connect_items = vec![ContextMenuItem::item(
+                        connect_label,
+                        ContextMenuAction::Connect,
+                    )];
+                    if connect_failed {
+                        connect_items.push(ContextMenuItem::item(
+                            dbflux_i18n::t!("sidebar.menu.dismiss_error"),
+                            ContextMenuAction::DismissConnectError,
+                        ));
+                    }
+                    Self::append_menu_section(&mut items, connect_items);
                 }
 
                 Self::append_menu_section(
@@ -1959,6 +1963,11 @@ impl Sidebar {
             ContextMenuAction::Connect => {
                 if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
                     self.connect_to_profile(profile_id, cx);
+                }
+            }
+            ContextMenuAction::DismissConnectError => {
+                if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
+                    self.dismiss_connect_failure(profile_id, cx);
                 }
             }
             ContextMenuAction::Disconnect => {
@@ -3452,6 +3461,106 @@ mod menu_availability_tests {
                 .is_none(),
             "a connected profile must not show the error indicator"
         );
+    }
+
+    #[gpui::test]
+    async fn connect_failure_can_be_dismissed_without_reconnecting(cx: &mut TestAppContext) {
+        let state = test_app_state(cx);
+        let (connect_calls, fail_next_connect) = register_per_database_driver(&state, cx);
+
+        let mut profile = dbflux_core::ConnectionProfile::new(
+            "dismiss-test",
+            dbflux_core::DbConfig::default_postgres(),
+        );
+        let profile_id = Uuid::new_v4();
+        profile.id = profile_id;
+        state.update(cx, |state, _| {
+            state.profiles_mut().push(profile);
+            state.connection_tree_mut().add_node(
+                dbflux_core::ConnectionTreeNode::new_connection_ref(profile_id, None, 1000),
+            );
+        });
+
+        let (sidebar, cx) =
+            cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let profile_item = SchemaNodeId::Profile { profile_id }.to_string();
+
+        let fail_and_render = |cx: &mut VisualTestContext| {
+            fail_next_connect.store(true, Ordering::SeqCst);
+            sidebar.update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+            cx.run_until_parked();
+            assert!(
+                state.read_with(cx, |state, _| state.connect_failure(profile_id).is_some()),
+                "failed connect must be recorded"
+            );
+            rendered_bounds(cx, format!("connect-failure-{profile_id}-0"));
+        };
+
+        let assert_dismissed = |cx: &mut VisualTestContext, connects: usize| {
+            assert_eq!(
+                state.read_with(cx, |state, _| state
+                    .connect_failure(profile_id)
+                    .map(str::to_string)),
+                None,
+                "dismissing must clear the stored failure"
+            );
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds(format!("connect-failure-{profile_id}-0").leak())
+                    .is_none(),
+                "a dismissed failure must not show its block"
+            );
+            assert!(
+                cx.debug_bounds(format!("connect-error-{profile_id}").leak())
+                    .is_none(),
+                "a dismissed failure must not show the error indicator"
+            );
+            assert_eq!(
+                connect_calls.load(Ordering::SeqCst),
+                connects,
+                "dismissing must not start a connect"
+            );
+            state.read_with(cx, |state, _| {
+                assert!(!state.connections().contains_key(&profile_id));
+            });
+        };
+
+        // Context menu path.
+        fail_and_render(cx);
+        let dismiss_entry = sidebar.update(cx, |sidebar, cx| {
+            sidebar
+                .build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx)
+                .into_iter()
+                .find(|item| matches!(item.action, ContextMenuAction::DismissConnectError))
+        });
+        let dismiss_entry = dismiss_entry.expect("a failed profile must offer Dismiss error");
+        assert_eq!(
+            dismiss_entry.label,
+            dbflux_i18n::t!("sidebar.menu.dismiss_error")
+        );
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.run_menu_action(dismiss_entry.action, profile_item.clone(), cx)
+        });
+        cx.run_until_parked();
+        assert_dismissed(cx, 1);
+
+        let without_failure = sidebar.update(cx, |sidebar, cx| {
+            sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx)
+        });
+        assert!(
+            !without_failure
+                .iter()
+                .any(|item| matches!(item.action, ContextMenuAction::DismissConnectError)),
+            "a profile without a failure must not offer Dismiss error"
+        );
+
+        // Close button path.
+        fail_and_render(cx);
+        let close = rendered_bounds(cx, format!("connect-failure-dismiss-{profile_id}-0"));
+        cx.simulate_click(center(close), Modifiers::none());
+        cx.run_until_parked();
+        assert_dismissed(cx, 2);
     }
 }
 

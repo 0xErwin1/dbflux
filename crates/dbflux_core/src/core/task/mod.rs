@@ -75,6 +75,13 @@ pub enum TaskKind {
 }
 
 impl TaskKind {
+    /// Whether a failed task of this kind stays in the panel until the user
+    /// dismisses it. A failed MCP call is the agent's to handle, and its
+    /// record lives in the audit log, so it expires like a completed one.
+    pub fn keeps_failures(&self) -> bool {
+        !matches!(self, TaskKind::McpTool)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             TaskKind::Query => "Query",
@@ -1046,8 +1053,9 @@ impl TaskManager {
     /// Removes completed and cancelled tasks that finished at least
     /// `max_age_secs` ago.
     ///
-    /// Failed tasks are never removed here, so their error output stays
-    /// available until the user dismisses them with [`TaskManager::remove`].
+    /// Failed tasks are kept, so their error output stays available until the
+    /// user dismisses them with [`TaskManager::remove`], unless their kind
+    /// opts out through [`TaskKind::keeps_failures`].
     /// A finished task is also kept while a descendant is in flight, so the
     /// running stage stays reachable under it.
     pub fn cleanup_completed(&mut self, max_age_secs: u64) {
@@ -1060,7 +1068,9 @@ impl TaskManager {
             .collect();
 
         self.tasks.retain(|id, task| {
-            if anchors.contains(id) || matches!(task.status, TaskStatus::Failed(_)) {
+            if anchors.contains(id)
+                || (matches!(task.status, TaskStatus::Failed(_)) && task.kind.keeps_failures())
+            {
                 return true;
             }
 

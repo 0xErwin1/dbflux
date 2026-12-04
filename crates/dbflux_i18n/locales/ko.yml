@@ -5978,6 +5978,7 @@ sidebar:
     retry: "다시 시도"
     edit: "연결 편집"
     audit: "감사에서 보기"
+    dismiss: "닫기"
   confirm:
     delete_hint: 삭제를 확정하려면 x를 누르고, 취소하려면 ESC를 누르세요
     items:
@@ -6021,6 +6022,7 @@ sidebar:
     drop_collection: 컬렉션 삭제
     connect: 연결
     retry_connect: 다시 시도
+    dismiss_error: 오류 닫기
     disconnect: 연결 끊기
     edit: 편집
     duplicate: 복제

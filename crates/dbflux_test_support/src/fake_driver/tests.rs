@@ -2495,3 +2495,119 @@ fn the_fake_parameter_store_declares_choices_and_the_manager_store_none() {
         .expect("the fake manager store exists");
     assert_eq!(manager.descriptor().create_choices, None);
 }
+
+// ---------------------------------------------------------------------------
+// Root sections
+// ---------------------------------------------------------------------------
+
+use dbflux_core::{
+    ExecutionClassification, LocalizedText, RootItemPresentation, RootSectionAction,
+    RootSectionDef, RootSectionPage, RootSectionPresentation,
+};
+
+fn fake_bucket_section() -> RootSectionDef {
+    RootSectionDef {
+        id: "buckets".to_string(),
+        label: LocalizedText::plain("Buckets"),
+        counted_label_key: None,
+        empty_label: LocalizedText::plain("No buckets"),
+        presentation: Some(RootSectionPresentation::ObjectContainerTable),
+        item_presentation: RootItemPresentation::ObjectBrowser,
+        opens_on_profile_activation: true,
+        item_actions: vec![RootSectionAction {
+            id: "delete_bucket".to_string(),
+            label: LocalizedText::plain("Delete bucket"),
+            description: None,
+            classification: ExecutionClassification::AdminDestructive,
+        }],
+    }
+}
+
+fn fake_bucket_pages() -> HashMap<String, Vec<RootSectionPage>> {
+    let page = |ids: &[&str], token: Option<&str>| RootSectionPage {
+        items: ids.iter().map(|id| fake_section_item(*id)).collect(),
+        next_page_token: token.map(str::to_string),
+    };
+
+    HashMap::from([(
+        "buckets".to_string(),
+        vec![
+            page(&["alpha", "beta"], Some("page-1")),
+            page(&["gamma"], None),
+        ],
+    )])
+}
+
+fn connected_s3(driver: &FakeDriver) -> Box<dyn Connection> {
+    let profile = ConnectionProfile::new("fake-s3", DbConfig::default_s3());
+    driver.connect(&profile).expect("the fake driver connects")
+}
+
+#[test]
+fn root_sections_fake_lists_pages_and_records_actions() {
+    let driver = FakeDriver::new(DbKind::S3)
+        .with_root_sections(vec![fake_bucket_section()], fake_bucket_pages());
+    let connection = connected_s3(&driver);
+
+    let source = connection
+        .root_section_source()
+        .expect("the connection exposes the declared root sections");
+
+    let sections = source.sections().expect("the fake declares its sections");
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].id, "buckets");
+
+    let first = source.list_items("buckets", None).expect("the first page");
+    let first_ids: Vec<&str> = first.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(first_ids, ["alpha", "beta"]);
+    assert_eq!(first.next_page_token.as_deref(), Some("page-1"));
+
+    let second = source
+        .list_items("buckets", Some("page-1"))
+        .expect("the second page");
+    let second_ids: Vec<&str> = second.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(second_ids, ["gamma"]);
+    assert_eq!(second.next_page_token, None);
+
+    source
+        .execute_action("buckets", "alpha", "delete_bucket")
+        .expect("the declared action runs");
+    assert_eq!(
+        driver.executed_root_section_actions(),
+        vec![(
+            "buckets".to_string(),
+            "alpha".to_string(),
+            "delete_bucket".to_string()
+        )]
+    );
+}
+
+#[test]
+fn root_sections_listing_error_fails_like_an_unreachable_host() {
+    let driver = FakeDriver::new(DbKind::S3).with_root_sections_listing_error(
+        vec![fake_bucket_section()],
+        fake_bucket_pages(),
+        "host unreachable",
+    );
+    let connection = connected_s3(&driver);
+
+    let source = connection
+        .root_section_source()
+        .expect("the connection exposes the declared root sections");
+
+    let error = source
+        .list_items("buckets", None)
+        .expect_err("the listing fails the way an unreachable host does");
+    assert!(
+        matches!(error, DbError::ConnectionFailed(_)),
+        "the fake fails the listing as a connection failure: {error}"
+    );
+    assert!(
+        error.to_string().contains("host unreachable"),
+        "the listing error carries the configured message: {error}"
+    );
+    assert!(
+        driver.executed_root_section_actions().is_empty(),
+        "a failed listing runs no action"
+    );
+}

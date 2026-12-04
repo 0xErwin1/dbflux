@@ -1,6 +1,6 @@
 use super::edit_guard::OnStop;
 use super::expression_gate::HeldSave;
-use super::utils::{document_row_filter, value_to_json};
+use super::utils::{document_row_filter, inserted_value_json, value_to_json};
 use super::*;
 use super::{
     DataGridEvent, DataGridPanel, DataSource, PendingBatchRemaining, PendingDeleteConfirm,
@@ -1068,22 +1068,28 @@ impl DataGridPanel {
 
         let insert_data = {
             let state = table_state.read(cx);
-            state
-                .edit_buffer()
+            let buffer = state.edit_buffer();
+            let anchor_row = buffer
+                .pending_inserts()
+                .get(insert_idx)
+                .and_then(|insert| insert.insert_after());
+            buffer
                 .get_pending_insert_by_idx(insert_idx)
-                .map(|cells| cells.to_vec())
+                .map(|cells| (cells.to_vec(), anchor_row))
         };
 
-        let Some(cells) = insert_data else {
+        let Some((cells, anchor_row)) = insert_data else {
             return;
         };
+        let anchor_values = anchor_row.and_then(|row| self.result.rows.get(row));
 
         let mut doc = serde_json::Map::new();
         for (col_idx, cell) in cells.iter().enumerate() {
             if let Some(col) = self.result.columns.get(col_idx) {
                 let value = cell.to_value();
                 if !matches!(value, Value::Null) {
-                    doc.insert(col.name.clone(), value_to_json(&value));
+                    let anchor = anchor_values.and_then(|values| values.get(col_idx));
+                    doc.insert(col.name.clone(), inserted_value_json(&value, col, anchor));
                 }
             }
         }

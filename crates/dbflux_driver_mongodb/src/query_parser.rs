@@ -574,8 +574,9 @@ fn parse_aggregate_operation(args_str: &str) -> Result<MongoOperation, DbError> 
         .first()
         .ok_or_else(|| DbError::query_failed("aggregate requires a pipeline array".to_string()))?;
 
-    let pipeline_json: serde_json::Value = serde_json::from_str(pipeline_str)
-        .map_err(|e| DbError::query_failed(format!("Invalid pipeline JSON: {}", e)))?;
+    let pipeline_json: serde_json::Value =
+        serde_json::from_str(&expand_object_id_calls(pipeline_str))
+            .map_err(|e| DbError::query_failed(format!("Invalid pipeline JSON: {}", e)))?;
 
     let pipeline = json_array_to_bson_docs(&pipeline_json)?;
 
@@ -617,7 +618,7 @@ fn parse_insert_many_operation(args_str: &str) -> Result<MongoOperation, DbError
         DbError::query_failed("insertMany requires an array of documents".to_string())
     })?;
 
-    let array_json: serde_json::Value = serde_json::from_str(array_str)
+    let array_json: serde_json::Value = serde_json::from_str(&expand_object_id_calls(array_str))
         .map_err(|e| DbError::query_failed(format!("Invalid documents array: {}", e)))?;
 
     let documents = json_array_to_bson_docs(&array_json)?;
@@ -820,17 +821,82 @@ fn parse_relaxed_json_value(input: &str) -> Result<serde_json::Value, DbError> {
     }
 
     // Try to fix common relaxed JSON patterns:
+    // - Shell ObjectIds: ObjectId("...") -> {"$oid": "..."}
     // - Unquoted keys: {name: "value"} -> {"name": "value"}
     // - Single quotes: {'name': 'value'} -> {"name": "value"}
-    let normalized = dbflux_core::normalize_relaxed_json(trimmed);
+    let expanded = expand_object_id_calls(trimmed);
+    let normalized = dbflux_core::normalize_relaxed_json(&expanded);
 
     serde_json::from_str(&normalized)
         .map_err(|e| DbError::query_failed(format!("Invalid JSON: {}", e)))
 }
 
+/// Rewrites shell `ObjectId("<hex>")` calls, outside string literals, as
+/// extended JSON `{"$oid": "<hex>"}`. A call whose argument is not a single
+/// quoted string is left as written, so it fails as invalid JSON.
+fn expand_object_id_calls(input: &str) -> String {
+    const CALL: &str = "ObjectId";
+
+    let mut output = String::with_capacity(input.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut index = 0;
+
+    while let Some(character) = input[index..].chars().next() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+        } else if character == '"' || character == '\'' {
+            quote = Some(character);
+        } else if input[index..].starts_with(CALL)
+            && !output
+                .chars()
+                .next_back()
+                .is_some_and(|previous| previous.is_alphanumeric() || previous == '_')
+            && let Some((hex, consumed)) = object_id_call_argument(&input[index + CALL.len()..])
+        {
+            output.push_str(&format!("{{\"$oid\": \"{hex}\"}}"));
+            index += CALL.len() + consumed;
+            continue;
+        }
+
+        output.push(character);
+        index += character.len_utf8();
+    }
+
+    output
+}
+
+/// Parses `("<hex>")` or `('<hex>')`, with optional spaces, at the start of
+/// `rest`. Returns the hex digits and the bytes consumed.
+fn object_id_call_argument(rest: &str) -> Option<(&str, usize)> {
+    let after_paren = rest.trim_start().strip_prefix('(')?;
+    let argument = after_paren.trim_start();
+    let quote = argument
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')?;
+    let body = &argument[1..];
+    let end = body.find(quote)?;
+    let hex = &body[..end];
+    // Anything but a well-formed ObjectId is left as written, so it fails as
+    // invalid JSON instead of reaching a conversion error a caller may drop.
+    if hex.len() != 24 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let after_quote = body[end + 1..].trim_start();
+    let after_call = after_quote.strip_prefix(')')?;
+    Some((hex, rest.len() - after_call.len()))
+}
+
 /// Parse JSON format (backward compatibility)
 fn parse_json_format(input: &str) -> Result<MongoQuery, DbError> {
-    let json: serde_json::Value = serde_json::from_str(input)
+    let json: serde_json::Value = serde_json::from_str(&expand_object_id_calls(input))
         .map_err(|e| DbError::query_failed(format!("Invalid JSON: {}", e)))?;
 
     let obj = json
@@ -921,6 +987,7 @@ fn parse_json_format(input: &str) -> Result<MongoQuery, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bson::Bson;
     use mongodb::options::UpdateModifications;
 
     #[test]
@@ -1104,6 +1171,183 @@ mod tests {
                 .to_string()
                 .contains("updateMany requires at least one stage in the update pipeline"),
             "unexpected error: {error}"
+        );
+    }
+
+    const HEX_ID: &str = "0123456789abcdef01234567";
+
+    fn hex_object_id() -> Bson {
+        Bson::ObjectId(bson::oid::ObjectId::parse_str(HEX_ID).unwrap())
+    }
+
+    fn find_filter(query: &str) -> Document {
+        match parse_query(query).unwrap().operation {
+            MongoOperation::Find { filter, .. } => filter,
+            other => panic!("expected Find, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_hex_string_under_id_is_an_object_id() {
+        let filter = find_filter(&format!(r#"db.users.find({{"_id": "{HEX_ID}"}})"#));
+
+        assert_eq!(filter.get("_id"), Some(&hex_object_id()));
+    }
+
+    #[test]
+    fn test_hex_strings_in_id_operators_are_object_ids() {
+        let filter = find_filter(&format!(
+            r#"db.users.find({{"$or": [{{"_id": {{"$in": ["{HEX_ID}"]}}}}, {{"author._id": "{HEX_ID}"}}]}})"#
+        ));
+
+        let branches = filter.get_array("$or").unwrap();
+        let first = branches[0].as_document().unwrap();
+        assert_eq!(
+            first.get_document("_id").unwrap().get_array("$in").unwrap(),
+            &vec![hex_object_id()]
+        );
+        let second = branches[1].as_document().unwrap();
+        assert_eq!(second.get("author._id"), Some(&hex_object_id()));
+    }
+
+    #[test]
+    fn test_hex_string_outside_id_stays_a_string() {
+        let filter = find_filter(&format!(r#"db.users.find({{"ref": "{HEX_ID}"}})"#));
+
+        assert_eq!(filter.get("ref"), Some(&Bson::String(HEX_ID.to_string())));
+    }
+
+    #[test]
+    fn test_inserted_hex_string_stays_a_string_except_id() {
+        let query = parse_query(&format!(
+            r#"db.users.insertOne({{"_id": "{HEX_ID}", "ref": "{HEX_ID}"}})"#
+        ))
+        .unwrap();
+
+        match query.operation {
+            MongoOperation::InsertOne { document } => {
+                assert_eq!(document.get("_id"), Some(&hex_object_id()));
+                assert_eq!(document.get("ref"), Some(&Bson::String(HEX_ID.to_string())));
+            }
+            other => panic!("expected InsertOne, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_unset_stage_keeps_a_hex_field_name() {
+        let query = parse_query(&format!(
+            r#"db.users.updateOne({{}}, [{{"$unset": "{HEX_ID}"}}])"#
+        ))
+        .unwrap();
+
+        match query.operation {
+            MongoOperation::UpdateOne {
+                update: UpdateModifications::Pipeline(stages),
+                ..
+            } => assert_eq!(stages, vec![bson::doc! { "$unset": HEX_ID }]),
+            other => panic!("expected UpdateOne with a pipeline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_explicit_object_id_outside_id_is_an_object_id() {
+        let extended = find_filter(&format!(
+            r#"db.users.find({{"ref": {{"$oid": "{HEX_ID}"}}}})"#
+        ));
+        let shell = find_filter(&format!(r#"db.users.find({{ref: ObjectId("{HEX_ID}")}})"#));
+
+        assert_eq!(extended.get("ref"), Some(&hex_object_id()));
+        assert_eq!(shell.get("ref"), Some(&hex_object_id()));
+    }
+
+    #[test]
+    fn test_hex_under_negated_id_operator_and_elem_match_is_object_id() {
+        let filter = find_filter(&format!(
+            r#"db.c.find({{_id: {{$not: {{$in: ["{HEX_ID}"]}}}}, items: {{$elemMatch: {{_id: "{HEX_ID}"}}}}}})"#
+        ));
+
+        let negated = filter
+            .get_document("_id")
+            .unwrap()
+            .get_document("$not")
+            .unwrap();
+        assert_eq!(negated.get_array("$in").unwrap(), &vec![hex_object_id()]);
+        let element = filter
+            .get_document("items")
+            .unwrap()
+            .get_document("$elemMatch")
+            .unwrap();
+        assert_eq!(element.get("_id"), Some(&hex_object_id()));
+    }
+
+    #[test]
+    fn test_object_id_call_in_aggregate_insert_many_and_json_format() {
+        match parse_query(&format!(
+            r#"db.c.aggregate([{{"$match": {{"owner": ObjectId("{HEX_ID}")}}}}])"#
+        ))
+        .unwrap()
+        .operation
+        {
+            MongoOperation::Aggregate { pipeline } => assert_eq!(
+                pipeline,
+                vec![bson::doc! { "$match": { "owner": hex_object_id() } }]
+            ),
+            other => panic!("expected Aggregate, got {other:?}"),
+        }
+
+        match parse_query(&format!(
+            r#"db.c.insertMany([{{"owner": ObjectId("{HEX_ID}")}}])"#
+        ))
+        .unwrap()
+        .operation
+        {
+            MongoOperation::InsertMany { documents } => {
+                assert_eq!(documents, vec![bson::doc! { "owner": hex_object_id() }])
+            }
+            other => panic!("expected InsertMany, got {other:?}"),
+        }
+
+        let filter = find_filter(&format!(
+            r#"{{"collection": "c", "filter": {{"owner": ObjectId("{HEX_ID}")}}}}"#
+        ));
+        assert_eq!(filter.get("owner"), Some(&hex_object_id()));
+    }
+
+    /// The JSON-format fallback drops a filter it cannot convert, so a
+    /// malformed ObjectId must fail as invalid JSON, never as an empty filter.
+    #[test]
+    fn test_object_id_call_with_a_wrong_length_fails_in_json_format() {
+        let Err(error) = parse_query(r#"{"collection": "c", "filter": {"owner": ObjectId("aa")}}"#)
+        else {
+            panic!("a malformed ObjectId must not run as an empty filter");
+        };
+
+        assert!(
+            error.to_string().contains("Invalid JSON"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_object_id_call_needs_a_word_boundary_and_hex() {
+        assert!(parse_query(&format!(r#"db.c.find({{r: myObjectId("{HEX_ID}")}})"#)).is_err());
+        assert!(parse_query(r#"db.c.find({r: ObjectId("zz")})"#).is_err());
+
+        let mixed = format!(r#"{{ñ: 'é', r: ObjectId("{HEX_ID}"), z: "日"}}"#);
+        for end in (0..=mixed.len()).filter(|end| mixed.is_char_boundary(*end)) {
+            let _expanded = expand_object_id_calls(&mixed[..end]);
+        }
+    }
+
+    #[test]
+    fn test_object_id_call_inside_a_string_is_left_alone() {
+        let filter = find_filter(&format!(
+            r#"db.notes.find({{"text": "call ObjectId(\"{HEX_ID}\") here"}})"#
+        ));
+
+        assert_eq!(
+            filter.get("text"),
+            Some(&Bson::String(format!("call ObjectId(\"{HEX_ID}\") here")))
         );
     }
 

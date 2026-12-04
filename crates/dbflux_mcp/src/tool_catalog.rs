@@ -22,6 +22,11 @@ pub const CANONICAL_V1_TOOLS: &[&str] = &[
     "list_tables",
     "list_collections",
     "describe_object",
+    // Driver-declared root sections (object-storage buckets, and later object kinds
+    // such as Kafka topics), governed like every other operation
+    "list_root_sections",
+    "list_root_section_items",
+    "run_root_section_action",
     // Read operations
     "select_data",
     "count_records",
