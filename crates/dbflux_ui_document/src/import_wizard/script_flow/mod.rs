@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use dbflux_core::{Connection, ReadOnlyReason};
-use dbflux_transfer::sql_script::{OnError, ScriptError, ScriptSummary, SqlScript, load_script};
+use dbflux_transfer::sql_script::{
+    OnError, ScriptError, ScriptSummary, SqlScript, load_script_with,
+};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::*;
 
@@ -80,7 +82,11 @@ fn read_script(
     path: &Path,
     read_only_profile: bool,
 ) -> Result<ScriptFlow, ScriptError> {
-    let script = load_script(path, &connection.metadata().query_language)?;
+    let script = load_script_with(
+        path,
+        &connection.metadata().query_language,
+        dbflux_core::SqlSplitOptions::for_dialect(connection.dialect()),
+    )?;
     let summary = script.summarize(connection.as_ref(), PREVIEW_STATEMENTS);
     let rules = ConnectionRules::of(
         connection.as_ref(),

@@ -5,8 +5,9 @@ pub use capabilities::{
     DatabaseCategory, DdlCapabilities, DeploymentClass, DriverCapabilities, DriverLimits,
     DriverMetadata, DriverMetadataBuilder, EditorLanguageProfile, ExecutionClassification, Icon,
     IsolationLevel, MutationCapabilities, NativeConsoleProfile, OperationClassifier, OrderByMode,
-    PaginationStyle, QueryCapabilities, QueryLanguage, SslCertFields, SslModeOption, SyntaxInfo,
-    TransactionCapabilities, TransferFamily, WhereOperator, transfer_compatible,
+    PaginationStyle, QueryCapabilities, QueryLanguage, SqlSplitOptions, SslCertFields,
+    SslModeOption, SyntaxInfo, TransactionCapabilities, TransferFamily, WhereOperator,
+    transfer_compatible,
 };
 pub use form::{
     DriverFormDef, ExportFieldHint, FieldEquals, FieldExportTransform, FormFieldDef, FormFieldKind,

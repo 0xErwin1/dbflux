@@ -20,12 +20,24 @@ fn upper(text: &str) -> Option<String> {
 #[test]
 fn a_selection_is_the_target() {
     assert_eq!(
-        format_target(&QueryLanguage::Sql, TWO_STATEMENTS, 7..13, 13),
+        format_target(
+            &QueryLanguage::Sql,
+            Default::default(),
+            TWO_STATEMENTS,
+            7..13,
+            13
+        ),
         7..13
     );
     let backwards = Range { start: 13, end: 7 };
     assert_eq!(
-        format_target(&QueryLanguage::Sql, TWO_STATEMENTS, backwards, 7),
+        format_target(
+            &QueryLanguage::Sql,
+            Default::default(),
+            TWO_STATEMENTS,
+            backwards,
+            7
+        ),
         7..13
     );
 }
@@ -35,13 +47,20 @@ fn without_a_selection_the_statement_under_the_cursor_is_the_target() {
     let second = TWO_STATEMENTS.find("select b").expect("second statement");
     let target = format_target(
         &QueryLanguage::Sql,
+        Default::default(),
         TWO_STATEMENTS,
         second + 3..second + 3,
         second + 3,
     );
     assert!(TWO_STATEMENTS[target].starts_with("select b from u"));
 
-    let target = format_target(&QueryLanguage::Sql, TWO_STATEMENTS, 2..2, 2);
+    let target = format_target(
+        &QueryLanguage::Sql,
+        Default::default(),
+        TWO_STATEMENTS,
+        2..2,
+        2,
+    );
     assert!(TWO_STATEMENTS[target].starts_with("select a from t"));
 }
 
@@ -49,7 +68,7 @@ fn without_a_selection_the_statement_under_the_cursor_is_the_target() {
 fn a_single_statement_formats_the_whole_buffer() {
     let buffer = "select a from t";
     assert_eq!(
-        format_target(&QueryLanguage::Sql, buffer, 3..3, 3),
+        format_target(&QueryLanguage::Sql, Default::default(), buffer, 3..3, 3),
         0..buffer.len()
     );
 }

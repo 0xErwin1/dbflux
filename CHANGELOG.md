@@ -63,6 +63,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **A backslash no longer joins two statements in PostgreSQL** — In the SQL editor and the SQL script import, `SELECT 'C:\'; SELECT 2;` was treated as one statement on PostgreSQL, SQLite and SQL Server because a backslash was always read as escaping the closing quote, so Run Statement, the gutter markers and result captions covered both. The editor now follows the connection's dialect: only MySQL and ClickHouse treat a backslash in a string as an escape, and PostgreSQL `E'...'` strings still do. Running a SQL script from the import wizard splits it the same way.
 * **Disabled dropdowns and text fields read as disabled to screen readers** — They already looked disabled, but their accessibility nodes still reported them as enabled.
 * **The shutdown spinner turns** — The spinner shown while DBFlux shuts down never moved: its timer stopped on the first tick at startup.
 * **The Run button sits on the query, not on the comment above it** — In the SQL editor, a statement with a comment directly above it showed its Run button and its result caption ("Statement L7–16") on the comment line. Both now sit on the first line of SQL. The comment is still sent with the statement, so optimizer hints such as `/*+ ... */` keep working.
