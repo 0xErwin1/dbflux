@@ -427,6 +427,12 @@ pub struct Workspace {
     /// Poll of the approval queue that raises those alerts.
     #[cfg(feature = "mcp")]
     _approval_alert_task: Option<Task<()>>,
+    /// The poll's queue read while one is in flight, which makes the next
+    /// tick skip instead of queueing a second read.
+    #[cfg(feature = "mcp")]
+    approval_poll_read: Option<Task<()>>,
+    #[cfg(feature = "mcp")]
+    approval_poll_in_flight: bool,
     #[cfg(feature = "telemetry")]
     _telemetry_task: Option<Task<()>>,
     #[cfg(feature = "telemetry")]
@@ -1859,6 +1865,10 @@ impl Workspace {
             approval_alerts: approval_alerts::ApprovalAlertTracker::default(),
             #[cfg(feature = "mcp")]
             _approval_alert_task: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_read: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_in_flight: false,
             #[cfg(feature = "telemetry")]
             _telemetry_task: None,
             #[cfg(feature = "telemetry")]

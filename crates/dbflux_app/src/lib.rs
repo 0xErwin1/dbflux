@@ -13,6 +13,8 @@ pub mod hook_executor;
 pub mod keymap;
 pub mod mcp_command;
 pub mod metric_catalog_cache;
+#[cfg(all(feature = "mcp", any(test, feature = "test-support")))]
+pub mod pending_store_probe;
 pub mod portability;
 pub mod proxy;
 pub mod remote_dashboard_cache;

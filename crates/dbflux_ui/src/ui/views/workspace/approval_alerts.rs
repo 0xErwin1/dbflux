@@ -147,14 +147,34 @@ impl Workspace {
         });
     }
 
+    /// Starts one read of the queue off the foreground, unless the previous
+    /// one has not come back yet, and applies it when it lands. The read
+    /// stores the snapshot the render paths use before this method sees the
+    /// result, so a subscriber re-rendering on the event emitted below sees
+    /// the new queue.
     fn poll_approval_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The poll is the one place that reads the store for the snapshot the
-        // render paths use, and it refreshes before anything is emitted so a
-        // subscriber re-rendering on the event sees the new queue.
-        #[cfg(feature = "mcp")]
-        self.app_state
-            .update(cx, |state, _| state.refresh_pending_approvals_snapshot());
+        if self.approval_poll_in_flight {
+            return;
+        }
 
+        self.approval_poll_in_flight = true;
+        let read = dbflux_ui_base::pending_approvals::read_pending_approvals(&self.app_state, cx);
+
+        self.approval_poll_read = Some(cx.spawn_in(window, async move |workspace, cx| {
+            // A failed read is stored as the snapshot's error and read back
+            // by `try_pending_approvals`, as before; only the timing changed.
+            read.await.ok();
+
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.approval_poll_in_flight = false;
+                    workspace.apply_polled_approvals(window, cx);
+                })
+                .ok();
+        }));
+    }
+
+    fn apply_polled_approvals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A failed read is not an empty queue: forgetting every announced
         // request here would alert on all of them again at the next poll.
         let pending = match self.try_pending_approvals(cx) {

@@ -157,6 +157,11 @@ pub struct AppState {
     /// [`AppState::cached_mcp_pending_executions`].
     #[cfg(feature = "mcp")]
     pending_approvals_snapshot: Result<Vec<PendingExecutionSummary>, String>,
+    /// Pending executions with a decision on its way to the store, so a
+    /// second decision for the same one is ignored instead of repeating the
+    /// store call. See [`AppState::begin_pending_decision`].
+    #[cfg(feature = "mcp")]
+    pending_decisions_in_flight: HashSet<String>,
 
     /// Repository for `viz_saved_charts` and its child tables.
     pub saved_charts_repo: Arc<SavedChartsRepository>,
@@ -3099,6 +3104,61 @@ impl AppState {
     /// or failed.
     pub fn refresh_pending_approvals_snapshot(&mut self) {
         self.pending_approvals_snapshot = self.list_mcp_pending_executions();
+    }
+
+    /// Replaces the snapshot with a read the caller made off the foreground
+    /// through [`Self::pending_approvals_queue`], so the foreground never
+    /// reads the store to refresh it.
+    pub fn store_pending_approvals_snapshot(
+        &mut self,
+        read: Result<Vec<PendingExecutionSummary>, String>,
+    ) {
+        self.pending_approvals_snapshot = read;
+    }
+
+    /// A `Send` handle on the pending queue for reading it or deciding on it
+    /// from a background thread. The caller applies the result with
+    /// [`Self::store_pending_approvals_snapshot`] or
+    /// [`Self::complete_pending_decision`] on the foreground.
+    pub fn pending_approvals_queue(&self) -> dbflux_mcp::PendingQueue {
+        self.mcp_runtime.pending_queue()
+    }
+
+    /// Replaces the runtime on a store the test controls.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_pending_approvals_store(
+        &mut self,
+        store: Arc<dyn dbflux_approval::PendingExecutionStore>,
+    ) {
+        self.mcp_runtime = McpRuntime::new(self.audit_service.clone(), store);
+    }
+
+    /// Claims the decision slot of `pending_id`. Returns `false` when a
+    /// decision for it is already on its way to the store, and the caller
+    /// must then do nothing.
+    pub fn begin_pending_decision(&mut self, pending_id: &str) -> bool {
+        self.pending_decisions_in_flight
+            .insert(pending_id.to_string())
+    }
+
+    /// Applies a decision whose store part ran off the foreground: releases
+    /// the slot, writes the audit row and queues the runtime event when the
+    /// store accepted it, and replaces the snapshot with the queue read the
+    /// background step made right after, accepted or not.
+    pub fn complete_pending_decision(
+        &mut self,
+        pending_id: &str,
+        decided: Result<dbflux_mcp::DecidedExecution, dbflux_mcp::GovernanceError>,
+        queue_after: Result<Vec<PendingExecutionSummary>, String>,
+    ) -> Result<ApprovalOutcome, String> {
+        self.pending_decisions_in_flight.remove(pending_id);
+
+        let result = decided
+            .and_then(|decided| self.mcp_runtime.record_decision(decided))
+            .map_err(|error| error.to_string());
+
+        self.pending_approvals_snapshot = queue_after;
+        result
     }
 
     pub fn get_mcp_pending_execution(

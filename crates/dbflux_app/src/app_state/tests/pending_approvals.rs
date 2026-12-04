@@ -138,3 +138,101 @@ fn a_failed_store_read_is_kept_in_the_snapshot_as_the_store_error() {
         Err(store_error.as_str())
     );
 }
+
+fn approve_decision(pending_id: &str) -> dbflux_mcp::PendingDecision {
+    dbflux_mcp::PendingDecision::Approve {
+        pending_id: pending_id.to_string(),
+        approver_actor_id: "local".to_string(),
+        origin: dbflux_core::observability::EventOrigin::local(),
+    }
+}
+
+#[test]
+fn a_second_decision_for_the_same_request_is_refused_until_the_first_completes() {
+    let mut state = state();
+    let pending = local_request(&mut state, "update_records");
+
+    assert!(state.begin_pending_decision(&pending.id));
+    assert!(
+        !state.begin_pending_decision(&pending.id),
+        "the slot is taken while the decision is on its way"
+    );
+    assert!(
+        state.begin_pending_decision("another-request"),
+        "another request has its own slot"
+    );
+
+    let queue = state.pending_approvals_queue();
+    let decided = queue.decide(approve_decision(&pending.id));
+    let queue_after = queue.list().map_err(|error| error.to_string());
+    state
+        .complete_pending_decision(&pending.id, decided, queue_after)
+        .expect("the decision completes");
+
+    assert!(
+        state.begin_pending_decision(&pending.id),
+        "completing releases the slot"
+    );
+}
+
+#[test]
+fn a_decision_completed_from_a_background_read_audits_and_replaces_the_snapshot() {
+    let mut state = state();
+    let kept = local_request(&mut state, "update_records");
+    let approved = local_request(&mut state, "delete_records");
+    state.drain_mcp_runtime_events();
+
+    let queue = state.pending_approvals_queue();
+    assert!(state.begin_pending_decision(&approved.id));
+    let decided = queue.decide(approve_decision(&approved.id));
+    let queue_after = queue.list().map_err(|error| error.to_string());
+
+    assert_eq!(
+        cached_ids(&state).len(),
+        2,
+        "the snapshot waits for the foreground step"
+    );
+
+    let outcome = state
+        .complete_pending_decision(&approved.id, decided, queue_after)
+        .expect("the decision completes");
+
+    assert_eq!(outcome.status, "approved");
+    assert_eq!(cached_ids(&state), vec![kept.id]);
+    assert!(
+        state
+            .drain_mcp_runtime_events()
+            .contains(&McpRuntimeEvent::PendingExecutionsUpdated)
+    );
+}
+
+#[test]
+fn a_refused_decision_replaces_the_snapshot_and_audits_nothing() {
+    let mut state = state();
+    let pending = local_request(&mut state, "update_records");
+    state.drain_mcp_runtime_events();
+
+    let queue = state.pending_approvals_queue();
+    assert!(state.begin_pending_decision(&pending.id));
+    queue
+        .decide(dbflux_mcp::PendingDecision::Reject {
+            pending_id: pending.id.clone(),
+            rejector_actor_id: "other".to_string(),
+            reason: None,
+            origin: dbflux_core::observability::EventOrigin::local(),
+        })
+        .expect("another owner decides first");
+    let decided = queue.decide(approve_decision(&pending.id));
+    let queue_after = queue.list().map_err(|error| error.to_string());
+
+    let error = state
+        .complete_pending_decision(&pending.id, decided, queue_after)
+        .expect_err("the losing decision fails");
+
+    assert!(error.contains("pending execution not found"), "{error}");
+    assert!(
+        cached_ids(&state).is_empty(),
+        "the snapshot follows the queue"
+    );
+    assert!(state.drain_mcp_runtime_events().is_empty());
+}

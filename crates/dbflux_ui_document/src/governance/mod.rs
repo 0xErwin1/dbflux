@@ -10,10 +10,16 @@ use dbflux_components::tokens::{
 };
 use dbflux_components::typography::AppFonts;
 use dbflux_core::keymap_types::{Command, ContextId};
-use dbflux_mcp::{PendingExecutionDetail, PendingExecutionSummary};
+use dbflux_core::observability::EventOrigin;
+use dbflux_mcp::{
+    ApprovalOutcome, PendingDecision, PendingExecutionDetail, PendingExecutionSummary,
+};
 use dbflux_policy::ExecutionClassification;
 use dbflux_ui_base::keymap::shortcut_label;
-use dbflux_ui_base::{AppStateChanged, AppStateEntity, McpRuntimeEventRaised};
+use dbflux_ui_base::pending_approvals::{
+    decide_pending_execution, load_pending_execution, read_pending_approvals,
+};
+use dbflux_ui_base::{AppStateEntity, McpRuntimeEventRaised};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -36,6 +42,14 @@ pub struct McpApprovalsView {
     selected_detail: Option<PendingExecutionDetail>,
     status_message: Option<String>,
     reject_reason: Entity<InputState>,
+    /// A call a notification asked to show, kept until a list read applies
+    /// it so a refresh that supersedes the one that took it does not lose it.
+    requested_selection: Option<String>,
+    /// Reads of the queue and of one call. Replacing a task drops the older
+    /// read, so a stale answer never lands. Both are reads with no side
+    /// effects; decisions are not kept here (see `decide`).
+    refresh_task: Option<Task<()>>,
+    detail_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -65,6 +79,9 @@ impl McpApprovalsView {
             selected_detail: None,
             status_message: None,
             reject_reason,
+            requested_selection: None,
+            refresh_task: None,
+            detail_task: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![runtime_events],
         };
@@ -189,12 +206,34 @@ impl McpApprovalsView {
     /// Reloads the pending list. A call another view asked to show (a
     /// notification's "Review") is selected when it is still pending;
     /// otherwise the current selection is kept, or the first call selected.
+    /// The store is read off the foreground; the view changes when the list
+    /// arrives.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let requested = self
+        if let Some(requested) = self
             .app_state
-            .update(cx, |state, _| state.pending_approval_focus.take());
+            .update(cx, |state, _| state.pending_approval_focus.take())
+        {
+            self.requested_selection = Some(requested);
+        }
 
-        match self.app_state.read(cx).list_mcp_pending_executions() {
+        let read = read_pending_approvals(&self.app_state, cx);
+
+        self.refresh_task = Some(cx.spawn(async move |this, cx| {
+            let listed = read.await;
+
+            this.update(cx, |view, cx| view.apply_pending_list(listed, cx))
+                .ok();
+        }));
+    }
+
+    fn apply_pending_list(
+        &mut self,
+        listed: Result<Vec<PendingExecutionSummary>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let requested = self.requested_selection.take();
+
+        match listed {
             Ok(mut pending) => {
                 pending.sort_by(|left, right| left.id.cmp(&right.id));
                 self.pending = pending;
@@ -212,6 +251,7 @@ impl McpApprovalsView {
                     None => {
                         self.selected_id = None;
                         self.selected_detail = None;
+                        self.detail_task = None;
                     }
                 }
             }
@@ -225,14 +265,38 @@ impl McpApprovalsView {
         cx.notify();
     }
 
+    /// Selects `pending_id` at once and loads its detail off the foreground.
+    /// A detail of another call is dropped meanwhile, so the buttons never sit
+    /// next to the payload of a different call.
     fn load_detail(&mut self, pending_id: &str, cx: &mut Context<Self>) {
         self.selected_id = Some(pending_id.to_string());
 
-        match self
-            .app_state
-            .read(cx)
-            .get_mcp_pending_execution(pending_id)
+        if self
+            .selected_detail
+            .as_ref()
+            .is_some_and(|detail| detail.summary.id != pending_id)
         {
+            self.selected_detail = None;
+        }
+
+        let read = load_pending_execution(&self.app_state, pending_id.to_string(), cx);
+        let requested_id = pending_id.to_string();
+
+        self.detail_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = read.await;
+
+            this.update(cx, |view, cx| view.apply_detail(&requested_id, loaded, cx))
+                .ok();
+        }));
+    }
+
+    fn apply_detail(
+        &mut self,
+        pending_id: &str,
+        loaded: Result<PendingExecutionDetail, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match loaded {
             Ok(detail) => {
                 self.selected_detail = Some(detail);
                 self.status_message = None;
@@ -246,6 +310,8 @@ impl McpApprovalsView {
                 ));
             }
         }
+
+        cx.notify();
     }
 
     /// Moves the selection `step` entries along the pending list, clamped
@@ -364,28 +430,15 @@ impl McpApprovalsView {
             return;
         };
 
-        let mut result: Result<(), String> = Ok(());
-
-        self.app_state.update(cx, |state, cx| {
-            result = state.approve_mcp_pending_execution(&pending_id).map(|_| ());
-
-            if result.is_ok() {
-                for event in state.drain_mcp_runtime_events() {
-                    cx.emit(McpRuntimeEventRaised { event });
-                }
-
-                cx.emit(AppStateChanged);
-            }
-        });
-
-        if let Err(error) = result {
-            self.status_message = Some(error);
-            cx.notify();
-            return;
-        }
-
-        self.clear_reject_reason(window, cx);
-        self.refresh(cx);
+        self.decide(
+            PendingDecision::Approve {
+                pending_id,
+                approver_actor_id: "local".to_string(),
+                origin: EventOrigin::local(),
+            },
+            window,
+            cx,
+        );
     }
 
     /// Rejects the selected call with the typed reason, which the runtime
@@ -396,22 +449,47 @@ impl McpApprovalsView {
         };
 
         let reason = self.reject_reason.read(cx).value().to_string();
-        let mut result: Result<(), String> = Ok(());
 
-        self.app_state.update(cx, |state, cx| {
-            result = state
-                .reject_mcp_pending_execution(&pending_id, Some(&reason))
-                .map(|_| ());
+        self.decide(
+            PendingDecision::Reject {
+                pending_id,
+                rejector_actor_id: "local".to_string(),
+                reason: Some(reason),
+                origin: EventOrigin::local(),
+            },
+            window,
+            cx,
+        );
+    }
 
-            if result.is_ok() {
-                for event in state.drain_mcp_runtime_events() {
-                    cx.emit(McpRuntimeEventRaised { event });
-                }
+    /// Sends a decision to the store off the foreground. The work that
+    /// follows the store call (audit row, snapshot, events) belongs to the
+    /// app state and is not cancelled by this view going away; only the
+    /// update of this view at the end is, through its weak handle.
+    fn decide(&mut self, decision: PendingDecision, window: &Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let window_handle = window.window_handle();
+        let app_state = self.app_state.clone();
 
-                cx.emit(AppStateChanged);
+        decide_pending_execution(&app_state, decision, cx, move |result, cx| {
+            let updated = window_handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| view.finish_decision(result, window, cx))
+                })
+                .and_then(|view_updated| view_updated);
+
+            if let Err(error) = updated {
+                log::debug!("Approvals view gone before its decision finished: {error}");
             }
         });
+    }
 
+    fn finish_decision(
+        &mut self,
+        result: Result<ApprovalOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(error) = result {
             self.status_message = Some(error);
             cx.notify();
@@ -1077,6 +1155,7 @@ mod tests {
             });
             view.update(cx, |view, cx| view.refresh(cx));
         });
+        window.run_until_parked();
 
         let (selected, request_left) = window.update(|_, cx| {
             (
@@ -1160,6 +1239,482 @@ mod tests {
         });
         assert_eq!(rejections.len(), 1);
         assert_eq!(rejections[0].error_message.as_deref(), Some("wrong table"));
+    }
+
+    /// A view over one pending call whose store records where each call runs,
+    /// plus a handle on the real store for another owner to decide through.
+    struct Probed {
+        view: gpui::Entity<McpApprovalsView>,
+        app_state: gpui::Entity<dbflux_ui_base::AppStateEntity>,
+        probe: std::sync::Arc<dbflux_app::pending_store_probe::ProbedPendingStore>,
+        other_owner: std::sync::Arc<dyn dbflux_approval::PendingExecutionStore>,
+        pending_id: String,
+        raised: std::rc::Rc<std::cell::RefCell<Vec<dbflux_mcp::McpRuntimeEvent>>>,
+    }
+
+    fn probed_approvals_view(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Probed, &mut gpui::VisualTestContext) {
+        use gpui::AppContext as _;
+
+        crate::keyboard_test_support::init_keyboard_runtime(cx);
+
+        let executor = cx.executor();
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                let storage_runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
+                    .expect("isolated storage runtime");
+                dbflux_ui_base::AppStateEntity::new_with_storage_runtime(storage_runtime)
+                    .expect("test storage setup")
+            })
+        });
+
+        let other_owner: std::sync::Arc<dyn dbflux_approval::PendingExecutionStore> =
+            std::sync::Arc::new(
+                app_state
+                    .read_with(cx, |state, _| state.storage_runtime().pending_executions())
+                    .expect("a second handle on the approvals store"),
+            );
+        let probe = std::sync::Arc::new(dbflux_app::pending_store_probe::ProbedPendingStore::new(
+            std::sync::Arc::clone(&other_owner),
+            move || executor.is_main_thread(),
+        ));
+        let pending_id = app_state.update(cx, |state, _| {
+            state.use_pending_approvals_store(probe.clone());
+            state
+                .request_mcp_execution(
+                    "agent-a".to_string(),
+                    "conn-a".to_string(),
+                    "delete_records".to_string(),
+                    ExecutionClassification::Destructive,
+                    serde_json::json!({ "table": "items" }),
+                )
+                .expect("queue a pending execution")
+                .id
+        });
+
+        let (host, window) = crate::keyboard_test_support::host_document(
+            cx,
+            {
+                let app_state = app_state.clone();
+                move |window, cx| cx.new(|cx| McpApprovalsView::new(app_state, window, cx))
+            },
+            |view, _cx| view.active_context(),
+            |view, command, window, cx| view.dispatch_command(command, window, cx),
+        );
+        let view = window.update(|_, cx| host.read(cx).document.clone());
+        window.run_until_parked();
+
+        // The request above queued its own event; count only the decision's.
+        app_state.update(window, |state, _| state.drain_mcp_runtime_events());
+        let raised = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        window.update(|_, cx| {
+            let raised = raised.clone();
+            cx.subscribe(
+                &app_state,
+                move |_, event: &dbflux_ui_base::McpRuntimeEventRaised, _| {
+                    raised.borrow_mut().push(event.event.clone());
+                },
+            )
+            .detach();
+        });
+        probe.forget_calls();
+
+        (
+            Probed {
+                view,
+                app_state,
+                probe,
+                other_owner,
+                pending_id,
+                raised,
+            },
+            window,
+        )
+    }
+
+    /// The audit rows of one action as comparable text, with the request id
+    /// replaced so two runs can be compared.
+    fn audit_rows(
+        app_state: &gpui::Entity<dbflux_ui_base::AppStateEntity>,
+        action: &dbflux_core::observability::actions::AuditAction,
+        pending_id: &str,
+        cx: &gpui::App,
+    ) -> Vec<String> {
+        app_state
+            .read(cx)
+            .audit_service()
+            .query_extended(&dbflux_audit::query::AuditQueryFilter {
+                action: Some(action.as_str().to_string()),
+                ..Default::default()
+            })
+            .expect("query the audit log")
+            .into_iter()
+            .map(|row| {
+                format!(
+                    "{:?}",
+                    (
+                        (
+                            row.level,
+                            row.category,
+                            row.action,
+                            row.outcome,
+                            row.actor_type,
+                            row.actor_id,
+                            row.source_id,
+                        ),
+                        (
+                            row.connection_id,
+                            row.object_type,
+                            row.object_id,
+                            row.summary,
+                            row.details_json,
+                            row.error_code,
+                            row.error_message,
+                        ),
+                    )
+                )
+                .replace(pending_id, "<id>")
+            })
+            .collect()
+    }
+
+    /// What the synchronous path writes for the same request, on a fresh
+    /// app state.
+    fn synchronous_audit_rows(
+        cx: &mut gpui::TestAppContext,
+        reject_reason: Option<&str>,
+    ) -> Vec<String> {
+        use gpui::AppContext as _;
+
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                let storage_runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
+                    .expect("isolated storage runtime");
+                dbflux_ui_base::AppStateEntity::new_with_storage_runtime(storage_runtime)
+                    .expect("test storage setup")
+            })
+        });
+        let pending_id = app_state.update(cx, |state, _| {
+            let id = state
+                .request_mcp_execution(
+                    "agent-a".to_string(),
+                    "conn-a".to_string(),
+                    "delete_records".to_string(),
+                    ExecutionClassification::Destructive,
+                    serde_json::json!({ "table": "items" }),
+                )
+                .expect("queue a pending execution")
+                .id;
+
+            match reject_reason {
+                Some(reason) => state.reject_mcp_pending_execution(&id, Some(reason)),
+                None => state.approve_mcp_pending_execution(&id),
+            }
+            .expect("the synchronous decision succeeds");
+
+            id
+        });
+
+        let action = if reject_reason.is_some() {
+            dbflux_core::observability::actions::MCP_REJECT_EXECUTION
+        } else {
+            dbflux_core::observability::actions::MCP_APPROVE_EXECUTION
+        };
+
+        cx.update(|cx| audit_rows(&app_state, &action, &pending_id, cx))
+    }
+
+    fn click_approve(probed: &Probed, window: &mut gpui::VisualTestContext) {
+        window.update(|window, cx| {
+            probed
+                .view
+                .update(cx, |view, cx| view.approve_selected(window, cx));
+        });
+    }
+
+    fn stored_entry(probed: &Probed) -> dbflux_approval::PendingExecution {
+        let id = uuid::Uuid::parse_str(&probed.pending_id).expect("pending id is a uuid");
+
+        probed
+            .other_owner
+            .get_execution(id)
+            .expect("read the stored entry")
+            .expect("the entry exists")
+    }
+
+    fn approve_rows(probed: &Probed, window: &mut gpui::VisualTestContext) -> Vec<String> {
+        window.update(|_, cx| {
+            audit_rows(
+                &probed.app_state,
+                &dbflux_core::observability::actions::MCP_APPROVE_EXECUTION,
+                &probed.pending_id,
+                cx,
+            )
+        })
+    }
+
+    fn updated_events(probed: &Probed) -> usize {
+        probed
+            .raised
+            .borrow()
+            .iter()
+            .filter(|event| matches!(event, dbflux_mcp::McpRuntimeEvent::PendingExecutionsUpdated))
+            .count()
+    }
+
+    #[gpui::test]
+    fn the_list_and_the_detail_are_read_off_the_foreground(cx: &mut gpui::TestAppContext) {
+        let (probed, window) = probed_approvals_view(cx);
+
+        window.update(|_, cx| probed.view.update(cx, |view, cx| view.refresh(cx)));
+        assert!(
+            probed.probe.calls().is_empty(),
+            "refresh returns before any store call: {:?}",
+            probed.probe.calls()
+        );
+
+        window.run_until_parked();
+
+        assert!(
+            probed.probe.count("list_pending") >= 2,
+            "the list and the detail were read: {:?}",
+            probed.probe.calls()
+        );
+        assert_eq!(
+            probed.probe.foreground_calls(),
+            0,
+            "{:?}",
+            probed.probe.calls()
+        );
+        let (selected, detail_id) = window.update(|_, cx| {
+            let view = probed.view.read(cx);
+
+            (
+                view.selected_id.clone(),
+                view.selected_detail
+                    .as_ref()
+                    .map(|detail| detail.summary.id.clone()),
+            )
+        });
+        assert_eq!(selected.as_deref(), Some(probed.pending_id.as_str()));
+        assert_eq!(detail_id.as_deref(), Some(probed.pending_id.as_str()));
+    }
+
+    #[gpui::test]
+    fn approving_decides_off_the_foreground_and_audits_like_the_synchronous_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let synchronous_rows = synchronous_audit_rows(cx, None);
+        let (probed, window) = probed_approvals_view(cx);
+
+        click_approve(&probed, window);
+        assert_eq!(
+            stored_entry(&probed).status,
+            dbflux_approval::PendingStatus::Pending,
+            "the click returns before the store is written"
+        );
+
+        window.run_until_parked();
+
+        assert_eq!(
+            stored_entry(&probed).status,
+            dbflux_approval::PendingStatus::Approved
+        );
+        assert_eq!(probed.probe.count("decide_pending"), 1);
+        assert_eq!(
+            probed.probe.foreground_calls(),
+            0,
+            "every store call ran off the foreground: {:?}",
+            probed.probe.calls()
+        );
+        assert_eq!(updated_events(&probed), 1);
+
+        let rows = approve_rows(&probed, window);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows, synchronous_rows);
+
+        let listed = window.update(|_, cx| {
+            probed
+                .app_state
+                .read(cx)
+                .cached_mcp_pending_executions()
+                .map(|pending| {
+                    pending
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .map_err(str::to_string)
+        });
+        assert_eq!(listed, Ok(Vec::new()), "the snapshot no longer lists it");
+    }
+
+    #[gpui::test]
+    fn rejecting_decides_off_the_foreground_and_audits_the_reason(cx: &mut gpui::TestAppContext) {
+        let synchronous_rows = synchronous_audit_rows(cx, Some("wrong table"));
+        let (probed, window) = probed_approvals_view(cx);
+
+        window.update(|window, cx| {
+            probed.view.update(cx, |view, cx| {
+                view.reject_reason.update(cx, |input, cx| {
+                    input.set_value("wrong table", window, cx);
+                });
+                view.reject_selected(window, cx);
+            });
+        });
+        assert_eq!(
+            stored_entry(&probed).status,
+            dbflux_approval::PendingStatus::Pending,
+            "the click returns before the store is written"
+        );
+
+        window.run_until_parked();
+
+        let stored = stored_entry(&probed);
+        assert_eq!(stored.status, dbflux_approval::PendingStatus::Rejected);
+        assert_eq!(stored.rejection_reason.as_deref(), Some("wrong table"));
+        assert_eq!(
+            probed.probe.foreground_calls(),
+            0,
+            "{:?}",
+            probed.probe.calls()
+        );
+        assert_eq!(updated_events(&probed), 1);
+
+        let rows = window.update(|_, cx| {
+            audit_rows(
+                &probed.app_state,
+                &dbflux_core::observability::actions::MCP_REJECT_EXECUTION,
+                &probed.pending_id,
+                cx,
+            )
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows, synchronous_rows);
+
+        let (listed, reason_left) = window.update(|_, cx| {
+            (
+                probed
+                    .app_state
+                    .read(cx)
+                    .cached_mcp_pending_executions()
+                    .map(<[_]>::len)
+                    .map_err(str::to_string),
+                probed
+                    .view
+                    .read(cx)
+                    .reject_reason
+                    .read(cx)
+                    .value()
+                    .to_string(),
+            )
+        });
+        assert_eq!(listed, Ok(0));
+        assert!(reason_left.is_empty());
+    }
+
+    #[gpui::test]
+    fn a_decision_that_loses_the_race_shows_the_synchronous_error_and_audits_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (probed, window) = probed_approvals_view(cx);
+        let id = uuid::Uuid::parse_str(&probed.pending_id).expect("pending id is a uuid");
+
+        click_approve(&probed, window);
+        probed
+            .other_owner
+            .decide_pending(
+                id,
+                dbflux_approval::PendingStatus::Rejected,
+                Some("too risky"),
+            )
+            .expect("the other owner decides")
+            .expect("the other owner wins");
+        window.run_until_parked();
+
+        let message = window.update(|_, cx| probed.view.read(cx).status_message.clone());
+        let expected = probed.app_state.update(window, |state, _| {
+            state
+                .approve_mcp_pending_execution(&probed.pending_id)
+                .expect_err("the synchronous path fails the same way")
+        });
+        assert_eq!(message, Some(expected));
+        assert_eq!(
+            window.update(|_, cx| probed.view.read(cx).state()),
+            crate::types::DocumentState::Error
+        );
+
+        let stored = stored_entry(&probed);
+        assert_eq!(stored.status, dbflux_approval::PendingStatus::Rejected);
+        assert_eq!(stored.rejection_reason.as_deref(), Some("too risky"));
+        assert!(
+            approve_rows(&probed, window).is_empty(),
+            "the losing decision leaves no audit row"
+        );
+        assert_eq!(updated_events(&probed), 0);
+    }
+
+    #[gpui::test]
+    fn a_second_decision_for_the_same_call_in_flight_is_ignored(cx: &mut gpui::TestAppContext) {
+        let (probed, window) = probed_approvals_view(cx);
+
+        click_approve(&probed, window);
+        click_approve(&probed, window);
+        window.run_until_parked();
+
+        assert_eq!(probed.probe.count("decide_pending"), 1);
+        assert_eq!(
+            stored_entry(&probed).status,
+            dbflux_approval::PendingStatus::Approved
+        );
+        assert_eq!(approve_rows(&probed, window).len(), 1);
+        assert_eq!(
+            window.update(|_, cx| probed.view.read(cx).status_message.clone()),
+            None,
+            "the ignored decision shows no error"
+        );
+    }
+
+    #[gpui::test]
+    fn closing_the_view_with_a_decision_in_flight_still_audits_it(cx: &mut gpui::TestAppContext) {
+        let (probed, window) = probed_approvals_view(cx);
+        let weak_view = probed.view.downgrade();
+
+        click_approve(&probed, window);
+        let Probed {
+            app_state,
+            other_owner,
+            pending_id,
+            view,
+            ..
+        } = probed;
+        drop(view);
+        window.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+
+        assert!(
+            weak_view.upgrade().is_none(),
+            "the view is gone before the decision lands"
+        );
+        let id = uuid::Uuid::parse_str(&pending_id).expect("pending id is a uuid");
+        assert_eq!(
+            other_owner
+                .get_execution(id)
+                .expect("read the stored entry")
+                .expect("the entry exists")
+                .status,
+            dbflux_approval::PendingStatus::Approved
+        );
+        let rows = cx.update(|cx| {
+            audit_rows(
+                &app_state,
+                &dbflux_core::observability::actions::MCP_APPROVE_EXECUTION,
+                &pending_id,
+                cx,
+            )
+        });
+        assert_eq!(rows.len(), 1, "the decision the store accepted is audited");
     }
 
     /// Two pending calls in a view hosted like the workspace hosts it, with

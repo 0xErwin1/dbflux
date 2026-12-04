@@ -4035,6 +4035,7 @@ dependencies = [
  "bolt",
  "chrono",
  "dbflux_app",
+ "dbflux_approval",
  "dbflux_audit",
  "dbflux_byte_source",
  "dbflux_components",
