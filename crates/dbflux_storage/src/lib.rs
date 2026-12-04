@@ -8,6 +8,8 @@ pub mod repositories;
 pub mod service_configs;
 pub mod sqlite;
 pub mod sqlite_tree_store;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use artifacts::ArtifactStore;
 pub use bootstrap::{OwnedConnection, SharedRepositories, StorageRuntime};
