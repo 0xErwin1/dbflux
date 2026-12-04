@@ -12,6 +12,25 @@ use dbflux_components::tokens::{ChromeColors, EditorMetrics};
 use gpui_base::input::{GutterStatementStyle, GutterStatements};
 use std::ops::Range;
 
+/// How many statements `query` holds, split by the rules of the connection
+/// that will run it, so the count agrees with the statement under the cursor.
+pub(super) fn script_statement_count(
+    language: &QueryLanguage,
+    options: SqlSplitOptions,
+    query: &str,
+) -> usize {
+    language.statement_count_with(query, options)
+}
+
+/// The split options for a result's captions: those of the connection that
+/// produced it (`origin`), else the document's own.
+pub(super) fn caption_split_options(
+    origin: Option<&dyn dbflux_core::SqlDialect>,
+    fallback: SqlSplitOptions,
+) -> SqlSplitOptions {
+    origin.map_or(fallback, SqlSplitOptions::for_dialect)
+}
+
 /// Gutter colours and sizes from the active theme: line-2 markers, the tint
 /// for the statement under the cursor, the byzantine bar.
 fn gutter_style(theme: &gpui_component::theme::Theme) -> GutterStatementStyle {
@@ -391,11 +410,51 @@ impl CodeDocument {
 
 #[cfg(test)]
 mod tests {
+    use super::{caption_split_options, script_statement_count};
     use super::{
         cursor_statement, guard_offers_script, is_transaction_boundary, marker_offset,
         result_statement_captions, run_summary_label, statement_at_cursor,
     };
     use dbflux_core::{QueryLanguage, SqlSplitOptions};
+
+    #[test]
+    fn a_script_is_counted_by_the_connection_dialect() {
+        let plain = SqlSplitOptions {
+            string_backslash_escapes: false,
+        };
+
+        assert_eq!(
+            script_statement_count(&QueryLanguage::Sql, plain, "SELECT 'C:\\'; COMMIT;"),
+            2
+        );
+        assert_eq!(
+            script_statement_count(
+                &QueryLanguage::Sql,
+                Default::default(),
+                "SELECT 'C:\\'; COMMIT;"
+            ),
+            1,
+            "without a dialect the backslash still escapes the quote"
+        );
+    }
+
+    #[test]
+    fn captions_split_by_the_dialect_of_the_connection_that_ran_the_query() {
+        let escaping = SqlSplitOptions {
+            string_backslash_escapes: true,
+        };
+        let plain = SqlSplitOptions {
+            string_backslash_escapes: false,
+        };
+
+        // The origin speaks plain strings; the document has since moved to a
+        // connection that escapes with backslashes.
+        assert_eq!(
+            caption_split_options(Some(&dbflux_core::DefaultSqlDialect), escaping),
+            plain
+        );
+        assert_eq!(caption_split_options(None, escaping), escaping);
+    }
 
     #[test]
     fn statements_that_open_or_end_a_transaction_are_boundaries() {
