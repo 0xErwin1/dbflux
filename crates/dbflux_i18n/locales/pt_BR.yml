@@ -5939,6 +5939,7 @@ sidebar:
     retry: "Tentar novamente"
     edit: "Editar conexão"
     audit: "Ver na Auditoria"
+    dismiss: "Descartar"
   confirm:
     delete_hint: Pressione x para confirmar a exclusão, ESC para cancelar
     items:
@@ -5982,6 +5983,7 @@ sidebar:
     drop_collection: Remover coleção
     connect: Conectar
     retry_connect: Tentar novamente
+    dismiss_error: Descartar erro
     disconnect: Desconectar
     edit: Editar
     duplicate: Duplicar

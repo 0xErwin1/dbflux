@@ -153,6 +153,15 @@ async fn wait_for_connection_teardown(
 }
 
 impl Sidebar {
+    /// Forgets the profile's last connect failure without reconnecting, so
+    /// its error block and indicator leave the tree.
+    pub(crate) fn dismiss_connect_failure(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
+        self.app_state.update(cx, |state, cx| {
+            state.clear_connect_failure(profile_id);
+            cx.emit(AppStateChanged);
+        });
+    }
+
     pub fn connect_to_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
         let (prompt, remembered_password) = {
             let state = self.app_state.read(cx);

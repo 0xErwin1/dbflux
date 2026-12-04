@@ -1247,6 +1247,18 @@ fn render_failure_slice(
     let retry_sidebar = params.sidebar_entity.clone();
     let edit_sidebar = params.sidebar_entity.clone();
     let audit_sidebar = params.sidebar_entity.clone();
+    let dismiss_sidebar = params.sidebar_entity.clone();
+
+    let dismiss = action(
+        "dismiss",
+        AppIcon::X,
+        dbflux_i18n::t!("sidebar.failure.dismiss"),
+    )
+    .on_click(move |_, _, cx| {
+        dismiss_sidebar.update(cx, |sidebar, cx| {
+            sidebar.dismiss_connect_failure(profile_id, cx);
+        });
+    });
 
     let block = div()
         .absolute()
@@ -1262,23 +1274,39 @@ fn render_failure_slice(
         .border_color(danger)
         .child(
             div()
-                .font_family(dbflux_components::fonts::editor_family(cx))
-                .text_size(ShellMetrics::FAILURE_FONT)
-                .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
-                .text_color(muted)
-                .map(|text| match failure.detail {
-                    Some(detail) => text
-                        .child(div().truncate().child(failure.summary))
-                        .child(div().truncate().child(detail)),
-                    // A one-line error gets both lines of the block.
-                    None => text.child(
-                        div()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .line_clamp(2)
-                            .child(failure.summary),
-                    ),
-                }),
+                .flex()
+                .items_start()
+                .gap(ShellMetrics::FAILURE_ACTION_GAP)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(dbflux_components::fonts::editor_family(cx))
+                        .text_size(ShellMetrics::FAILURE_FONT)
+                        .line_height(ShellMetrics::FAILURE_LINE_HEIGHT)
+                        .text_color(muted)
+                        .map(|text| match failure.detail {
+                            Some(detail) => text
+                                .child(div().truncate().child(failure.summary))
+                                .child(div().truncate().child(detail)),
+                            // A one-line error gets both lines of the block.
+                            None => text.child(
+                                div()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .line_clamp(2)
+                                    .child(failure.summary),
+                            ),
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || {
+                            format!("connect-failure-dismiss-{profile_id}-{slice}")
+                        })
+                        .child(dismiss),
+                ),
         )
         .child(
             div()
@@ -1330,6 +1358,7 @@ fn render_failure_slice(
             .id(SharedString::from(failure_slice_element_id(
                 profile_id, slice,
             )))
+            .debug_selector(move || failure_slice_element_id(profile_id, slice))
             .relative()
             .w_full()
             .h(row_height)

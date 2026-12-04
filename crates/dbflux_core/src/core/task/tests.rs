@@ -168,6 +168,33 @@ fn cleanup_keeps_a_finished_parent_while_its_child_still_runs() {
 }
 
 #[test]
+fn cleanup_expires_failed_mcp_tool_calls_but_keeps_other_failures() {
+    let mut manager = TaskManager::new();
+    let (mcp_id, _token) = manager.start(TaskKind::McpTool, "select_data");
+    let (query_id, _token) = manager.start(TaskKind::Query, "SELECT 1");
+    manager.fail(mcp_id, "tool call failed");
+    manager.fail(query_id, "syntax error");
+
+    manager.cleanup_completed(60);
+
+    assert!(
+        manager.get(mcp_id).is_some(),
+        "a failed MCP call stays inside the retention window"
+    );
+
+    manager.cleanup_completed(0);
+
+    assert!(
+        manager.get(mcp_id).is_none(),
+        "a failed MCP call expires like a completed one"
+    );
+    assert!(
+        manager.get(query_id).is_some(),
+        "other failures stay until the user dismisses them"
+    );
+}
+
+#[test]
 fn cleanup_removes_completed_and_cancelled_tasks_past_the_retention_window() {
     let mut manager = TaskManager::new();
     let (completed_id, _token) = manager.start(TaskKind::Query, "SELECT 1");
