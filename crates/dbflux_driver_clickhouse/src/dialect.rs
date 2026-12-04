@@ -3,6 +3,10 @@ use dbflux_core::{PlaceholderStyle, SqlDialect, Value};
 pub struct ClickHouseDialect;
 
 impl SqlDialect for ClickHouseDialect {
+    fn string_backslash_escapes(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -90,6 +94,13 @@ pub static CLICKHOUSE_DIALECT: ClickHouseDialect = ClickHouseDialect;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clickhouse_declares_backslash_string_escapes() {
+        use dbflux_core::SqlDialect as _;
+
+        assert!(super::ClickHouseDialect.string_backslash_escapes());
+    }
+
     #[test]
     fn clickhouse_type_value_expressions() {
         use dbflux_core::SqlDialect as _;
