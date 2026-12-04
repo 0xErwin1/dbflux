@@ -29,6 +29,7 @@ anyhow = { workspace = true }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+futures = "0.3"
 
 # `gpui_linux::restore_child_environment` owns the rule that keeps the Vulkan driver selection
 # this process may carry out of the children this crate starts (the system handler a download

@@ -4013,6 +4013,7 @@ dependencies = [
  "dbflux_i18n",
  "dbflux_mcp",
  "dbflux_storage",
+ "futures",
  "gpui-component",
  "gpui-mcp",
  "gpui-pre",

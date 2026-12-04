@@ -23,6 +23,7 @@ pub mod open_external;
 pub mod platform;
 pub mod saved_chart_manager;
 pub mod saved_document_query_manager;
+pub mod saved_queries;
 pub mod saved_query_manager;
 pub mod schema_snapshot_manager;
 pub mod settings_writer;
