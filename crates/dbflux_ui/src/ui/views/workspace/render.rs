@@ -358,6 +358,8 @@ impl Render for Workspace {
 
         let title_bar = self.render_title_bar(window, cx).into_any_element();
         let rail = self.render_rail(cx).into_any_element();
+        let key_hints_overlay = self.key_hints.read(cx).document_overlay(window, cx);
+        let key_hints_bar = self.key_hints.read(cx).bar(window, cx);
 
         let document_area = if has_tabs {
             div()
@@ -405,6 +407,7 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("document-area")
+                            .relative()
                             .flex()
                             .flex_col()
                             .size_full()
@@ -432,7 +435,8 @@ impl Render for Workspace {
                                     }
                                 }),
                             )
-                            .child(document_area),
+                            .child(document_area)
+                            .when_some(key_hints_overlay, |this, overlay| this.child(overlay)),
                     ),
             )
             .when(tasks_expanded, |panels| {
@@ -692,6 +696,7 @@ impl Render for Workspace {
             }))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .size_full()
@@ -731,7 +736,19 @@ impl Render for Workspace {
                             )
                             .when(inspector_open, |body| body.child(inspector_entity.clone())),
                     )
-                    .child(status_bar),
+                    .child(status_bar)
+                    .when_some(key_hints_bar, |body, bar| {
+                        body.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(
+                                    ShellMetrics::STATUS_BAR_HEIGHT.to_pixels(window.rem_size()),
+                                )
+                                .child(bar),
+                        )
+                    }),
             )
             .children(self.render_notifications_popover(window, cx))
             .child(command_palette)
