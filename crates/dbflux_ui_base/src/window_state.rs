@@ -563,18 +563,12 @@ mod tests {
 
     mod stored {
         use super::*;
-        use dbflux_storage::migrations::MigrationRegistry;
-        use dbflux_storage::sqlite::open_database;
-        use std::sync::Arc;
+        use dbflux_storage::bootstrap::StorageRuntime;
 
         fn migrated_storage(directory: &tempfile::TempDir) -> UiStateRepository {
-            let conn = open_database(&directory.path().join("dbflux.db")).expect("should open");
-            MigrationRegistry::new()
-                .run_all(&conn)
-                .expect("migrations should run");
-
-            #[allow(clippy::arc_with_non_send_sync)]
-            UiStateRepository::new(Arc::new(conn))
+            StorageRuntime::for_path(directory.path().join("dbflux.db"))
+                .expect("should open and migrate")
+                .ui_state()
         }
 
         #[test]

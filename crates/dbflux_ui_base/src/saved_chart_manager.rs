@@ -751,6 +751,7 @@ mod tests {
         AggKind, AxisKind, AxisSpec, BindingSpec, ChartKind, ChartSpec, SeriesSpec, YScale,
     };
     use dbflux_storage::bootstrap::StorageRuntime;
+    use dbflux_storage::test_support;
     use std::sync::Arc;
 
     fn temp_storage() -> StorageRuntime {
@@ -759,16 +760,8 @@ mod tests {
 
     /// Insert a row into `cfg_connection_profiles` so FK constraints on
     /// `viz_saved_charts.profile_id` are satisfied during tests.
-    fn insert_test_profile(
-        conn: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
-        profile_id: Uuid,
-    ) {
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-                rusqlite::params![profile_id.to_string(), "test-profile"],
-            )
+    fn insert_test_profile(runtime: &StorageRuntime, profile_id: Uuid) {
+        test_support::insert_connection_profile(runtime, &profile_id.to_string(), "test-profile")
             .expect("insert test profile");
     }
 
@@ -827,13 +820,14 @@ mod tests {
     #[test]
     fn test_upsert_writes_through_and_updates_cache() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(Arc::clone(&conn)));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
 
         let profile_id = Uuid::new_v4();
-        insert_test_profile(&conn, profile_id);
+        insert_test_profile(&rt, profile_id);
         let chart = sample_chart("my chart", profile_id);
         let chart_id = chart.id;
 
@@ -860,10 +854,11 @@ mod tests {
     #[test]
     fn test_empty_database_yields_empty_cache() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(conn));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
         let manager = SavedChartManager::new(repo);
         assert!(
             manager.all_charts().is_empty(),
@@ -919,12 +914,13 @@ mod tests {
     #[test]
     fn test_rename_chart_updates_name_in_cache() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(Arc::clone(&conn)));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
         let profile_id = Uuid::new_v4();
-        insert_test_profile(&conn, profile_id);
+        insert_test_profile(&rt, profile_id);
 
         let chart = sample_chart("Original", profile_id);
         let id = chart.id;
@@ -943,10 +939,11 @@ mod tests {
     #[test]
     fn test_rename_chart_not_found_returns_err() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(conn));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
         let mut mgr = SavedChartManager::new(repo);
         let result = mgr.rename_chart(Uuid::new_v4(), "X".to_string());
         assert!(result.is_err());
@@ -957,12 +954,13 @@ mod tests {
     #[test]
     fn test_delete_chart_removes_from_cache_and_storage() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(Arc::clone(&conn)));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
         let profile_id = Uuid::new_v4();
-        insert_test_profile(&conn, profile_id);
+        insert_test_profile(&rt, profile_id);
 
         let chart = sample_chart("ToDelete", profile_id);
         let id = chart.id;
@@ -985,12 +983,13 @@ mod tests {
     #[test]
     fn test_duplicate_chart_creates_copy_with_copy_of_prefix() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(Arc::clone(&conn)));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
         let profile_id = Uuid::new_v4();
-        insert_test_profile(&conn, profile_id);
+        insert_test_profile(&rt, profile_id);
 
         let chart = sample_chart("Original", profile_id);
         let orig_id = chart.id;
@@ -1012,10 +1011,11 @@ mod tests {
     #[test]
     fn test_duplicate_chart_not_found_returns_err() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(conn));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
         let mut mgr = SavedChartManager::new(repo);
         let result = mgr.duplicate_chart(Uuid::new_v4());
         assert!(result.is_err());
@@ -1026,13 +1026,14 @@ mod tests {
     #[test]
     fn test_metric_source_roundtrip_via_manager() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(Arc::clone(&conn)));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
 
         let profile_id = Uuid::new_v4();
-        insert_test_profile(&conn, profile_id);
+        insert_test_profile(&rt, profile_id);
 
         let chart = sample_metric_chart("my-metric", profile_id);
         let chart_id = chart.id;
@@ -1074,13 +1075,14 @@ mod tests {
     #[test]
     fn test_saved_chart_instance_metric_source_roundtrip() {
         let rt = temp_storage();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        let repo = Arc::new(SavedChartsRepository::new(Arc::clone(&conn)));
+        let repo = Arc::new(
+            rt.shared_repositories()
+                .expect("viz connection should open in test")
+                .saved_charts,
+        );
 
         let profile_id = Uuid::new_v4();
-        insert_test_profile(&conn, profile_id);
+        insert_test_profile(&rt, profile_id);
 
         let now = Utc::now();
         let chart = SavedChart {

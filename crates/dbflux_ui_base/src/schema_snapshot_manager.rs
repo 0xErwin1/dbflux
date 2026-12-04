@@ -358,23 +358,20 @@ mod tests {
         QueryRequest, QueryResult, SchemaLoadingStrategy, SchemaSnapshot,
     };
     use dbflux_storage::bootstrap::StorageRuntime;
+    use dbflux_storage::test_support;
 
     fn make_manager() -> (SchemaSnapshotManager, String) {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
+        let repo = rt
+            .shared_repositories()
+            .expect("viz connection should open in test")
+            .schema_snapshots;
 
         let profile_id = Uuid::now_v7();
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, 'test-profile')",
-                rusqlite::params![profile_id.to_string()],
-            )
+        test_support::insert_connection_profile(&rt, &profile_id.to_string(), "test-profile")
             .expect("insert test profile");
 
-        let manager = SchemaSnapshotManager::new(Arc::new(SchemaSnapshotRepo::new(conn)));
+        let manager = SchemaSnapshotManager::new(Arc::new(repo));
         (manager, profile_id.to_string())
     }
 

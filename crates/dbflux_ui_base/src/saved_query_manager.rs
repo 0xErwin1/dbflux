@@ -282,21 +282,24 @@ mod tests {
     use super::*;
     use dbflux_core::{Projection, SourceTable, VisualQuerySpec};
     use dbflux_storage::bootstrap::StorageRuntime;
-    use rusqlite::Connection as RusqliteConn;
-    use std::sync::{Arc, Mutex};
+    use dbflux_storage::test_support;
+    use std::sync::Arc;
 
     // ---- helpers -----------------------------------------------------------
 
     fn make_manager() -> SavedQueryManager {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        SavedQueryManager::new(Arc::new(SavedQueryRepo::new(conn)))
+        make_manager_from_runtime(&rt)
     }
 
-    fn make_manager_from_conn(conn: Arc<Mutex<RusqliteConn>>) -> SavedQueryManager {
-        SavedQueryManager::new(Arc::new(SavedQueryRepo::new(conn)))
+    fn make_manager_from_runtime(rt: &StorageRuntime) -> SavedQueryManager {
+        SavedQueryManager::new(Arc::new(saved_query_repo(rt)))
+    }
+
+    fn saved_query_repo(rt: &StorageRuntime) -> SavedQueryRepo {
+        rt.shared_repositories()
+            .expect("viz connection should open in test")
+            .saved_queries
     }
 
     fn sample_spec(table: &str) -> VisualQuerySpec {
@@ -318,13 +321,8 @@ mod tests {
         }
     }
 
-    fn insert_profile(conn: &Arc<Mutex<RusqliteConn>>, profile_id: &str) {
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-                rusqlite::params![profile_id, "test-profile"],
-            )
+    fn insert_profile(rt: &StorageRuntime, profile_id: &str) {
+        test_support::insert_connection_profile(rt, profile_id, "test-profile")
             .expect("insert test profile");
     }
 
@@ -360,11 +358,8 @@ mod tests {
     #[test]
     fn test_list_returns_saved_query_after_save() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         mgr.save("p1", "My Query", &sample_spec("users")).unwrap();
 
@@ -377,11 +372,8 @@ mod tests {
     #[test]
     fn test_save_updates_cache_on_success() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         mgr.save("p1", "Q1", &sample_spec("orders")).unwrap();
         mgr.save("p1", "Q2", &sample_spec("products")).unwrap();
@@ -393,11 +385,8 @@ mod tests {
     #[test]
     fn test_save_same_name_overwrites_existing_row() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(Arc::clone(&conn));
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let first = mgr
             .save("p1", "Active users", &sample_spec("users"))
@@ -418,12 +407,9 @@ mod tests {
     #[test]
     fn test_list_order_stable_by_updated_at_desc() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
+        insert_profile(&rt, "p1");
 
-        let repo = Arc::new(SavedQueryRepo::new(Arc::clone(&conn)));
+        let repo = Arc::new(saved_query_repo(&rt));
 
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -438,13 +424,12 @@ mod tests {
         )
         .unwrap();
 
-        conn.lock()
-            .unwrap()
-            .execute(
-                "UPDATE qry_saved_queries SET updated_at = ?1 WHERE name = 'First'",
-                rusqlite::params![now_ms - 1000],
-            )
-            .unwrap();
+        test_support::execute(
+            &rt,
+            "UPDATE qry_saved_queries SET updated_at = ?1 WHERE name = 'First'",
+            &[(now_ms - 1000).into()],
+        )
+        .unwrap();
 
         repo.upsert_by_id(
             &Uuid::now_v7().to_string(),
@@ -464,11 +449,8 @@ mod tests {
     #[test]
     fn test_delete_removes_from_cache() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let summary = mgr.save("p1", "ToDelete", &sample_spec("t")).unwrap();
         mgr.delete(&summary.id, "p1").unwrap();
@@ -481,11 +463,8 @@ mod tests {
     #[test]
     fn test_rename_updates_cache() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let summary = mgr.save("p1", "OldName", &sample_spec("t")).unwrap();
         mgr.rename(&summary.id, "p1", "NewName").unwrap();
@@ -498,11 +477,8 @@ mod tests {
     #[test]
     fn test_rename_conflict_returns_err_and_cache_unchanged() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         mgr.save("p1", "Alpha", &sample_spec("t1")).unwrap();
         let beta = mgr.save("p1", "Beta", &sample_spec("t2")).unwrap();
@@ -522,11 +498,8 @@ mod tests {
     #[test]
     fn test_fork_creates_new_row_with_copy_suffix() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr.save("p1", "MyQuery", &sample_spec("t")).unwrap();
         let forked = mgr.fork(&original.id, "p1").unwrap();
@@ -543,12 +516,9 @@ mod tests {
     #[test]
     fn test_import_to_succeeds_when_table_exists() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "source-profile");
-        insert_profile(&conn, "target-profile");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "source-profile");
+        insert_profile(&rt, "target-profile");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr
             .save("source-profile", "ImportMe", &sample_spec("users"))
@@ -569,12 +539,9 @@ mod tests {
     #[test]
     fn test_import_to_fails_when_table_absent() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "source-profile");
-        insert_profile(&conn, "target-profile");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "source-profile");
+        insert_profile(&rt, "target-profile");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr
             .save("source-profile", "Query", &sample_spec("missing_table"))
@@ -593,12 +560,9 @@ mod tests {
     #[test]
     fn test_import_to_fails_when_connection_offline() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "source-profile");
-        insert_profile(&conn, "target-profile");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "source-profile");
+        insert_profile(&rt, "target-profile");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr
             .save("source-profile", "Query", &sample_spec("t"))

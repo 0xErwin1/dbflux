@@ -2,12 +2,13 @@
 
 use super::*;
 use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::test_support;
 
-fn manager_and_connection() -> (SnippetManager, Arc<std::sync::Mutex<rusqlite::Connection>>) {
+fn manager_and_runtime() -> (SnippetManager, StorageRuntime) {
     let runtime = StorageRuntime::in_memory().expect("runtime");
-    let conn = runtime.viz_connection().expect("connection");
-    let manager = SnippetManager::new(Arc::new(SnippetRepo::new(Arc::clone(&conn))));
-    (manager, conn)
+    let repositories = runtime.shared_repositories().expect("repositories");
+    let manager = SnippetManager::new(Arc::new(repositories.snippets));
+    (manager, runtime)
 }
 
 fn draft(prefix: &str, language: &str) -> SnippetDraft {
@@ -21,7 +22,7 @@ fn draft(prefix: &str, language: &str) -> SnippetDraft {
 
 #[test]
 fn the_built_ins_are_listed_per_language() {
-    let mut manager = manager_and_connection().0;
+    let mut manager = manager_and_runtime().0;
 
     assert_eq!(manager.snippets_for_language("sql").unwrap().len(), 6);
     assert!(manager.snippets_for_language("mongodb").unwrap().is_empty());
@@ -30,7 +31,7 @@ fn the_built_ins_are_listed_per_language() {
 
 #[test]
 fn create_update_and_delete_refresh_the_cache() {
-    let mut manager = manager_and_connection().0;
+    let mut manager = manager_and_runtime().0;
     assert_eq!(manager.all().unwrap().len(), 6);
 
     let created = manager.create(&draft("top", "sql")).unwrap();
@@ -51,7 +52,7 @@ fn create_update_and_delete_refresh_the_cache() {
 
 #[test]
 fn a_failed_write_leaves_the_cache_untouched() {
-    let mut manager = manager_and_connection().0;
+    let mut manager = manager_and_runtime().0;
     let before = manager.all().unwrap();
 
     assert!(matches!(
@@ -73,18 +74,16 @@ fn a_failed_write_leaves_the_cache_untouched() {
 
 #[test]
 fn a_committed_write_succeeds_when_the_cache_cannot_be_reloaded() {
-    let (mut manager, conn) = manager_and_connection();
+    let (mut manager, runtime) = manager_and_runtime();
     manager.all().unwrap();
 
-    conn.lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO snp_snippets
+    test_support::execute_batch(
+        &runtime,
+        "INSERT INTO snp_snippets
                  (id, name, prefix, language, body, builtin_key, created_at, updated_at)
              VALUES ('bad', 'bad', 'bad', 'sql', 'x', NULL, 1, 'not a timestamp')",
-            [],
-        )
-        .unwrap();
+    )
+    .unwrap();
     assert!(manager.repo.list_all().is_err());
 
     let created = manager.create(&draft("top", "sql")).unwrap();

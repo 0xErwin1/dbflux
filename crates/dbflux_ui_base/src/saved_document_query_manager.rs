@@ -110,20 +110,17 @@ mod tests {
     use super::*;
     use dbflux_core::DocumentQueryMode;
     use dbflux_storage::bootstrap::StorageRuntime;
+    use dbflux_storage::test_support;
 
     fn manager() -> SavedDocumentQueryManager {
-        manager_and_connection().0
+        manager_and_runtime().0
     }
 
-    fn manager_and_connection() -> (
-        SavedDocumentQueryManager,
-        Arc<std::sync::Mutex<rusqlite::Connection>>,
-    ) {
+    fn manager_and_runtime() -> (SavedDocumentQueryManager, StorageRuntime) {
         let runtime = StorageRuntime::in_memory().expect("runtime");
-        let conn = runtime.viz_connection().expect("connection");
-        let manager =
-            SavedDocumentQueryManager::new(Arc::new(DocumentQueryRepo::new(Arc::clone(&conn))));
-        (manager, conn)
+        let repositories = runtime.shared_repositories().expect("repositories");
+        let manager = SavedDocumentQueryManager::new(Arc::new(repositories.document_queries));
+        (manager, runtime)
     }
 
     fn scope() -> DocumentQueryScope {
@@ -197,20 +194,18 @@ mod tests {
 
     #[test]
     fn a_committed_write_succeeds_when_the_list_cannot_be_reloaded() {
-        let (mut manager, conn) = manager_and_connection();
+        let (mut manager, runtime) = manager_and_runtime();
         let kept = manager.save(&scope(), "kept", &spec(1)).unwrap();
 
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO qry_saved_document_queries
+        test_support::execute_batch(
+            &runtime,
+            "INSERT INTO qry_saved_document_queries
                      (id, profile_id, database_name, collection_name, name, mode,
                       format_version, spec_json, created_at, updated_at)
                  VALUES ('unlistable', 'profile-1', 'shop', 'orders', 'unlistable', 'find', 1,
                          '{}', 1, 'not a timestamp')",
-                [],
-            )
-            .unwrap();
+        )
+        .unwrap();
         assert!(manager.repo.list_for_scope(&scope()).is_err());
 
         let saved = manager.save(&scope(), "recent", &spec(10));
