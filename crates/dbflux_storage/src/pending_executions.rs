@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dbflux_approval::{
     ExecutionPlan, PendingExecution, PendingExecutionStore, PendingStatus, PendingStoreError,
-    approval_matches_plan,
+    approval_matches_plan, ensure_decision_status,
 };
 use rusqlite::Connection;
 use uuid::Uuid;
@@ -280,6 +280,42 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
             }
         }
 
+        self.get_execution(id)
+    }
+
+    fn decide_pending(
+        &self,
+        id: Uuid,
+        status: PendingStatus,
+        rejection_reason: Option<&str>,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        ensure_decision_status(status)?;
+        let reason = if status == PendingStatus::Rejected {
+            rejection_reason
+        } else {
+            None
+        };
+        let now = now_epoch_ms();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+
+        let rows_changed = conn
+            .execute(
+                "UPDATE app_pending_executions
+                 SET status = ?1, rejection_reason = ?2
+                 WHERE id = ?3
+                   AND status = 'pending'
+                   AND (expires_at IS NULL OR expires_at > ?4)",
+                rusqlite::params![status_to_str(status), reason, id.to_string(), now],
+            )
+            .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        drop(conn);
+
+        if rows_changed == 0 {
+            return Ok(None);
+        }
         self.get_execution(id)
     }
 

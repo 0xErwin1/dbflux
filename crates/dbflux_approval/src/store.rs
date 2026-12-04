@@ -82,6 +82,23 @@ pub trait PendingExecutionStore: Send + Sync {
         reason: Option<&str>,
     ) -> Result<Option<PendingExecution>, PendingStoreError>;
 
+    /// Decides a pending execution in one atomic step: moves the entry with
+    /// `id` to `status` (`Approved` or `Rejected`) only while it is still
+    /// `Pending` and unexpired, with the expiry rule `get_pending` applies.
+    /// `rejection_reason` is stored when `status` is `Rejected` and ignored
+    /// otherwise.
+    ///
+    /// Returns the updated entry, or `Ok(None)` when `id` is unknown, expired
+    /// or already decided, so of several concurrent deciders exactly one gets
+    /// `Some` and the others leave the entry untouched. Any other `status`
+    /// is a `PendingStoreError::Backend` error.
+    fn decide_pending(
+        &self,
+        id: Uuid,
+        status: PendingStatus,
+        rejection_reason: Option<&str>,
+    ) -> Result<Option<PendingExecution>, PendingStoreError>;
+
     /// Returns only entries whose status is `Pending` AND whose `expires_at` is
     /// either absent or in the future relative to the current wall-clock time.
     fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError>;
@@ -101,6 +118,16 @@ pub trait PendingExecutionStore: Send + Sync {
     /// because they still authorize the call they were approved for. Call
     /// once at startup to prevent unbounded table growth.
     fn purge_terminal_and_expired(&self, now_ms: i64) -> Result<usize, PendingStoreError>;
+}
+
+/// Rejects a `decide_pending` target status that is not a decision.
+pub fn ensure_decision_status(status: PendingStatus) -> Result<(), PendingStoreError> {
+    match status {
+        PendingStatus::Approved | PendingStatus::Rejected => Ok(()),
+        other => Err(PendingStoreError::Backend(format!(
+            "decide_pending accepts only Approved or Rejected, got {other:?}"
+        ))),
+    }
 }
 
 /// Whether an approved entry authorizes `plan`: same actor, connection,
@@ -200,6 +227,32 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
             pending.status = PendingStatus::Rejected;
             pending.rejection_reason = reason.map(str::to_string);
             pending.clone()
+        }))
+    }
+
+    fn decide_pending(
+        &self,
+        id: Uuid,
+        status: PendingStatus,
+        rejection_reason: Option<&str>,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        ensure_decision_status(status)?;
+        let now = now_epoch_ms();
+        let mut entries = self.lock()?;
+        let entry = entries.iter_mut().find(|entry| {
+            entry.id == id
+                && entry.status == PendingStatus::Pending
+                && entry.expires_at.is_none_or(|exp| exp > now)
+        });
+
+        Ok(entry.map(|entry| {
+            entry.status = status;
+            entry.rejection_reason = if status == PendingStatus::Rejected {
+                rejection_reason.map(str::to_string)
+            } else {
+                None
+            };
+            entry.clone()
         }))
     }
 
@@ -538,43 +591,176 @@ mod tests {
     #[test]
     fn concurrent_consume_approved_yields_exactly_one_winner() {
         const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
 
         let store = Arc::new(InMemoryPendingExecutionStore::default());
+
+        for _ in 0..ROUNDS {
+            let entry = store
+                .create_pending(&sample_plan(), None)
+                .expect("create should succeed");
+            store
+                .update_status(entry.id, PendingStatus::Approved)
+                .expect("update should succeed");
+
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let store = Arc::clone(&store);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        store.consume_approved(&sample_plan())
+                    })
+                })
+                .collect();
+
+            let mut winners = 0;
+            for worker in workers {
+                let outcome = worker
+                    .join()
+                    .expect("worker must not panic")
+                    .expect("consume should succeed");
+                if outcome.is_some() {
+                    winners += 1;
+                }
+            }
+
+            assert_eq!(winners, 1, "one approval must authorize exactly one call");
+            let stored = store
+                .get_execution(entry.id)
+                .expect("get should succeed")
+                .expect("entry must still exist");
+            assert_eq!(stored.status, PendingStatus::Consumed);
+        }
+    }
+
+    #[test]
+    fn concurrent_decide_pending_yields_exactly_one_winner() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 200;
+
+        let store = Arc::new(InMemoryPendingExecutionStore::default());
+
+        for _ in 0..ROUNDS {
+            let entry = store
+                .create_pending(&sample_plan(), None)
+                .expect("create should succeed");
+
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let workers: Vec<_> = (0..THREADS)
+                .map(|index| {
+                    let store = Arc::clone(&store);
+                    let barrier = Arc::clone(&barrier);
+                    let status = if index % 2 == 0 {
+                        PendingStatus::Approved
+                    } else {
+                        PendingStatus::Rejected
+                    };
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        store
+                            .decide_pending(entry.id, status, Some("no"))
+                            .map(|outcome| (status, outcome))
+                    })
+                })
+                .collect();
+
+            let mut winners = Vec::new();
+            for worker in workers {
+                let (status, outcome) = worker
+                    .join()
+                    .expect("worker must not panic")
+                    .expect("decide should succeed");
+                if let Some(decided) = outcome {
+                    assert_eq!(decided.status, status);
+                    winners.push(status);
+                }
+            }
+
+            assert_eq!(winners.len(), 1, "exactly one decider may win");
+            let stored = store
+                .get_execution(entry.id)
+                .expect("get should succeed")
+                .expect("entry must still exist");
+            assert_eq!(stored.status, winners[0]);
+            assert_eq!(
+                stored.rejection_reason.is_some(),
+                winners[0] == PendingStatus::Rejected,
+                "a reason is stored only when a reject won"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_pending_ignores_expired_unknown_and_decided_entries() {
+        let store = InMemoryPendingExecutionStore::default();
+
+        let expired = store
+            .create_pending(&sample_plan(), Some(1_000i64))
+            .expect("create should succeed");
+        assert!(
+            store
+                .decide_pending(expired.id, PendingStatus::Approved, None)
+                .expect("decide should not error")
+                .is_none()
+        );
+        let stored = store
+            .get_execution(expired.id)
+            .expect("get should succeed")
+            .expect("entry must still exist");
+        assert_eq!(stored, expired, "an expired entry must stay unchanged");
+
+        assert!(
+            store
+                .decide_pending(uuid::Uuid::new_v4(), PendingStatus::Approved, None)
+                .expect("decide should not error")
+                .is_none()
+        );
+
+        let live = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+        let rejected = store
+            .decide_pending(live.id, PendingStatus::Rejected, Some("unsafe"))
+            .expect("decide should succeed")
+            .expect("a live pending entry can be decided");
+        assert_eq!(rejected.status, PendingStatus::Rejected);
+        assert_eq!(rejected.rejection_reason.as_deref(), Some("unsafe"));
+        assert!(
+            store
+                .decide_pending(live.id, PendingStatus::Approved, None)
+                .expect("decide should not error")
+                .is_none()
+        );
+        let stored = store
+            .get_execution(live.id)
+            .expect("get should succeed")
+            .expect("entry must still exist");
+        assert_eq!(stored, rejected, "a decided entry must stay unchanged");
+    }
+
+    #[test]
+    fn decide_pending_refuses_a_status_that_is_not_a_decision() {
+        let store = InMemoryPendingExecutionStore::default();
         let entry = store
             .create_pending(&sample_plan(), None)
             .expect("create should succeed");
-        store
-            .update_status(entry.id, PendingStatus::Approved)
-            .expect("update should succeed");
 
-        let barrier = Arc::new(Barrier::new(THREADS));
-        let workers: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let store = Arc::clone(&store);
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    store.consume_approved(&sample_plan())
-                })
-            })
-            .collect();
-
-        let mut winners = 0;
-        for worker in workers {
-            let outcome = worker
-                .join()
-                .expect("worker must not panic")
-                .expect("consume should succeed");
-            if outcome.is_some() {
-                winners += 1;
-            }
-        }
-
-        assert_eq!(winners, 1, "one approval must authorize exactly one call");
+        assert!(
+            store
+                .decide_pending(entry.id, PendingStatus::Consumed, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .decide_pending(entry.id, PendingStatus::Pending, None)
+                .is_err()
+        );
         let stored = store
             .get_execution(entry.id)
             .expect("get should succeed")
             .expect("entry must still exist");
-        assert_eq!(stored.status, PendingStatus::Consumed);
+        assert_eq!(stored.status, PendingStatus::Pending);
     }
 }
