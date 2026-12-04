@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use dbflux_core::QueryLanguage;
+use dbflux_core::{QueryLanguage, SqlSplitOptions};
 
 use super::control::{conditional_transaction_control_line, session_commit_mode_change};
 use super::directives::find_directive;
@@ -21,6 +21,16 @@ pub const MAX_SCRIPT_BYTES: u64 = 100 * 1024 * 1024;
 /// language that is not SQL, and a script with no statements (empty, or only
 /// comments).
 pub fn load_script(path: &Path, language: &QueryLanguage) -> Result<SqlScript, ScriptError> {
+    load_script_with(path, language, SqlSplitOptions::default())
+}
+
+/// [`load_script`] with the splitter tuned to the target connection's
+/// dialect (see [`SqlSplitOptions::for_dialect`]).
+pub fn load_script_with(
+    path: &Path,
+    language: &QueryLanguage,
+    options: SqlSplitOptions,
+) -> Result<SqlScript, ScriptError> {
     let unreadable = |error: std::io::Error| ScriptError::Unreadable {
         path: path.display().to_string(),
         message: error.to_string(),
@@ -46,7 +56,7 @@ pub fn load_script(path: &Path, language: &QueryLanguage) -> Result<SqlScript, S
         position: error.utf8_error().valid_up_to() + 1,
     })?;
 
-    SqlScript::from_text(&text, language)
+    SqlScript::from_text_with(&text, language, options)
 }
 
 impl SqlScript {
@@ -59,6 +69,16 @@ impl SqlScript {
     /// A MySQL conditional comment (`/*! ... */`) is executable, so it counts
     /// as a statement. A leading byte order mark is ignored.
     pub fn from_text(text: &str, language: &QueryLanguage) -> Result<Self, ScriptError> {
+        Self::from_text_with(text, language, SqlSplitOptions::default())
+    }
+
+    /// [`SqlScript::from_text`] with the splitter tuned to the target
+    /// connection's dialect (see [`SqlSplitOptions::for_dialect`]).
+    pub fn from_text_with(
+        text: &str,
+        language: &QueryLanguage,
+        options: SqlSplitOptions,
+    ) -> Result<Self, ScriptError> {
         if !matches!(language, QueryLanguage::Sql) {
             return Err(ScriptError::NotSql {
                 language: language_label(language),
@@ -75,7 +95,9 @@ impl SqlScript {
             });
         }
 
-        let ranges = language.statement_ranges(text).unwrap_or_default();
+        let ranges = language
+            .statement_ranges_with(text, options)
+            .unwrap_or_default();
 
         let mut statements = Vec::with_capacity(ranges.len());
         let mut line = 1;

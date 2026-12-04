@@ -37,7 +37,7 @@ pub fn count_query_from_spec(spec: &VisualQuerySpec, dialect: &dyn SqlDialect) -
 /// trailing comment, and the statement sits on its own lines so a trailing
 /// `--` comment cannot swallow the closing parenthesis.
 pub fn count_query_from_sql(sql: &str) -> String {
-    let statement = crate::driver::capabilities::sql_statement_ranges(sql)
+    let statement = crate::driver::capabilities::sql_statement_ranges(sql, Default::default())
         .into_iter()
         .filter_map(|range| sql.get(range).map(str::trim))
         .filter(|segment| !segment.is_empty())

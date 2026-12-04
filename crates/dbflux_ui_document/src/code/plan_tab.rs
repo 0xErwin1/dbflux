@@ -186,7 +186,8 @@ impl CodeDocument {
             return None;
         }
 
-        if let Some(range) = statements::cursor_statement(language, &buffer, state.cursor())
+        if let Some(range) =
+            statements::cursor_statement(language, self.split_options(cx), &buffer, state.cursor())
             && let Some(statement) = buffer.get(range.clone())
         {
             let start = statements::line_at(&buffer, range.start);

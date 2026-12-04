@@ -129,6 +129,20 @@ fn script(text: &str) -> SqlScript {
     SqlScript::from_text(text, &QueryLanguage::Sql).expect("script")
 }
 
+#[test]
+fn the_dialect_decides_whether_a_backslash_joins_two_statements() {
+    let text = "SELECT 'C:\\'; SELECT 2;";
+    let plain = dbflux_core::SqlSplitOptions {
+        string_backslash_escapes: false,
+    };
+
+    let split = SqlScript::from_text_with(text, &QueryLanguage::Sql, plain).expect("script");
+    assert_eq!(split.statements.len(), 2);
+
+    let joined = script(text);
+    assert_eq!(joined.statements.len(), 1);
+}
+
 fn run(
     connection: &dyn Connection,
     script: &SqlScript,
