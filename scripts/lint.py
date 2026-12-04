@@ -61,7 +61,6 @@ PUBLIC_FIELD = re.compile(r"^\s*pub\s+\w+\s*:(?!:)")
 PUBLIC_TRAIT = re.compile(r"^\s*pub\s+(?:unsafe\s+)?trait\b")
 TRAIT_METHOD = re.compile(r"^\s*(?:(?:const|async|unsafe)\s+)*fn\b")
 PUBLIC_ENUM = re.compile(r"^\s*pub\s+enum\b")
-ENUM_PAYLOAD = re.compile(r"\(([^()]*)\)|:\s*([^,{}]*)")
 RUST_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 BLOCK_COMMENT = re.compile(r"/\*.*?\*/")
 
@@ -380,13 +379,22 @@ def item_body(lines: list[str], start: int) -> str:
 def enum_names_connection(lines: list[str], start: int) -> bool:
     """Whether a variant of the enum at `start` carries a connection type.
 
-    Only payloads count, tuple fields and the types of named fields, so a
-    variant that is merely called `Connection` does not match.
+    Only payloads count, the text inside the `()` or `{}` of a variant at any
+    nesting, so `Open(fn() -> Connection)` matches and a variant that is
+    merely called `Connection` does not.
     """
-    return any(
-        CONNECTION_TYPE.search(tuple_fields or field_type or "")
-        for tuple_fields, field_type in ENUM_PAYLOAD.findall(item_body(lines, start))
-    )
+    payload = []
+    depth = 0
+
+    for character in item_body(lines, start).replace("->", "  "):
+        if character in "({":
+            depth += 1
+        elif character in ")}":
+            depth -= 1
+
+        payload.append(character if depth > 0 else " ")
+
+    return bool(CONNECTION_TYPE.search("".join(payload)))
 
 
 def trait_method_hits(lines: list[str], start: int) -> list[int]:
