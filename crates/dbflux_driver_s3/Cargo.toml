@@ -14,8 +14,8 @@ path = "src/lib.rs"
 
 [dependencies]
 dbflux_core.workspace = true
-aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-s3 = "1"
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a", "http-1x"] }
 aws-smithy-types = "1"
 chrono = { workspace = true }
 log.workspace = true

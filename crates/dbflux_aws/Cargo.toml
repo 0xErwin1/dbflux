@@ -17,12 +17,12 @@ workspace = true
 
 [dependencies]
 dbflux_core = { path = "../dbflux_core" }
-aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-runtime = "1"
-aws-sdk-sso = "1"
-aws-sdk-sts = "1"
-aws-sdk-secretsmanager = "1"
-aws-sdk-ssm = "1"
+aws-sdk-sso = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-sts = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a"] }
+aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-ssm = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 async-trait = { workspace = true }
 log = "0.4"
 secrecy = "0.10"
