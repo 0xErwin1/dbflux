@@ -70,6 +70,8 @@ Embedded analytical database, with optional DuckLake catalogs.
   statements only, checked with DuckDB's own parser, and runs them in a
   `READ ONLY` transaction. Other statements, and requests inside an open
   transaction, are refused with `NotSupported`.
+- `explain` previews accept SELECT statements only and run them in a `READ ONLY`
+  transaction. A preview of a mutation is refused with `NotSupported`.
 - A `READ ONLY` transaction still lets a SELECT read files and URLs, so
   read-only requests also refuse table functions other than `range`,
   `generate_series`, `unnest`, `json_each`, `json_tree`, and the `duckdb_*`
