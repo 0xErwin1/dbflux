@@ -1,6 +1,7 @@
 pub mod built_ins;
 pub mod governance_service;
 pub mod handlers;
+pub mod pending_queue;
 pub mod runtime;
 pub mod server;
 pub mod tool_catalog;
@@ -14,6 +15,7 @@ pub use governance_service::{
     PendingExecutionDetail, PendingExecutionSummary, PolicyRoleDto, ToolPolicyDto,
     TrustedClientDto, execution_class_id, parse_execution_class_id,
 };
+pub use pending_queue::{DecidedExecution, PendingDecision, PendingQueue};
 pub use runtime::{APPROVAL_QUEUE_TOOLS, McpRuntime, McpRuntimeEvent};
 pub use tool_catalog::{
     CANONICAL_V1_TOOLS, DEFERRED_TOOL_IDS, DEFERRED_TOOL_REJECTION_REASON,

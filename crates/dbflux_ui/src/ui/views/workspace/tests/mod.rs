@@ -1019,6 +1019,138 @@ fn the_poll_shows_a_request_from_another_process_in_the_status_bar(cx: &mut Test
     assert!(window.debug_bounds("status-bar-approvals").is_some());
 }
 
+/// An app state whose approvals store records where each call runs.
+#[cfg(feature = "mcp")]
+fn app_state_with_probed_approvals(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<AppStateEntity>,
+    std::sync::Arc<dbflux_app::pending_store_probe::ProbedPendingStore>,
+) {
+    let executor = cx.executor();
+    let app_state: Entity<AppStateEntity> = cx.update(|cx| {
+        cx.new(|_| {
+            let runtime =
+                dbflux_storage::bootstrap::StorageRuntime::in_memory().expect("in-memory storage");
+            AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+        })
+    });
+    let store = app_state
+        .read_with(cx, |state, _| state.storage_runtime().pending_executions())
+        .expect("a second handle on the approvals store");
+    let probe = std::sync::Arc::new(dbflux_app::pending_store_probe::ProbedPendingStore::new(
+        std::sync::Arc::new(store),
+        move || executor.is_main_thread(),
+    ));
+
+    app_state.update(cx, |state, _| {
+        state.use_pending_approvals_store(probe.clone())
+    });
+
+    (app_state, probe)
+}
+
+/// The poll reads the store on the background executor and the badge only
+/// changes after that read landed. The deterministic executor runs both
+/// kinds of task on one thread, so "off the foreground" is observed through
+/// the executor's own answer at the moment of each store call, and the order
+/// through a tick-by-tick run: the snapshot never changes before the store
+/// was read.
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn the_poll_reads_the_store_off_the_foreground(cx: &mut TestAppContext) {
+    let (app_state, probe) = app_state_with_probed_approvals(cx);
+    let (_workspace, app_state, window) = new_workspace_with(cx, app_state);
+    window.run_until_parked();
+    probe.forget_calls();
+
+    window.update(|_, cx| {
+        crate::ui::approvals_fixture::queue_from_another_process(&app_state, "update", cx)
+    });
+    let cached = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            app_state
+                .read(cx)
+                .cached_mcp_pending_executions()
+                .map(<[_]>::len)
+                .unwrap_or(0)
+        })
+    };
+    assert_eq!(cached(window), 0, "the new request is not known yet");
+
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+
+    let mut changed_before_the_read = false;
+    while window.executor().tick() {
+        if cached(window) == 1 && probe.count("list_pending") == 0 {
+            changed_before_the_read = true;
+        }
+    }
+
+    assert!(
+        !changed_before_the_read,
+        "the snapshot changed before the store was read"
+    );
+    assert_eq!(cached(window), 1, "the poll brought the request in");
+    assert!(
+        probe.count("list_pending") >= 1,
+        "the poll read the store: {:?}",
+        probe.calls()
+    );
+    assert_eq!(
+        probe.foreground_calls(),
+        0,
+        "no store call ran on the foreground: {:?}",
+        probe.calls()
+    );
+    assert!(window.debug_bounds("status-bar-approvals").is_some());
+}
+
+/// A tick that finds the previous read still in flight is skipped, not queued.
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn a_poll_tick_is_skipped_while_the_previous_read_is_in_flight(cx: &mut TestAppContext) {
+    let (app_state, probe) = app_state_with_probed_approvals(cx);
+    let (workspace, app_state, window) = new_workspace_with(cx, app_state);
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        crate::ui::approvals_fixture::queue_from_another_process(&app_state, "update", cx)
+    });
+    window.update(|_, cx| {
+        workspace.update(cx, |workspace, _| workspace.approval_poll_in_flight = true)
+    });
+    probe.forget_calls();
+
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    window.run_until_parked();
+
+    assert_eq!(
+        probe.count("list_pending"),
+        0,
+        "no read starts while one is in flight"
+    );
+    assert!(window.debug_bounds("status-bar-approvals").is_none());
+
+    window.update(|_, cx| {
+        workspace.update(cx, |workspace, _| workspace.approval_poll_in_flight = false)
+    });
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    window.run_until_parked();
+
+    assert!(
+        probe.count("list_pending") >= 1,
+        "the next tick reads again"
+    );
+    assert!(window.debug_bounds("status-bar-approvals").is_some());
+}
+
 /// An open migrate wizard reports its own key context, and every command
 /// its layer binds reaches it through the workspace's dispatch domains.
 #[gpui::test]

@@ -157,6 +157,17 @@ pub struct AppState {
     /// [`AppState::cached_mcp_pending_executions`].
     #[cfg(feature = "mcp")]
     pending_approvals_snapshot: Result<Vec<PendingExecutionSummary>, String>,
+    /// Pending executions with a decision on its way to the store, so a
+    /// second decision for the same one is ignored instead of repeating the
+    /// store call. See [`AppState::begin_pending_decision`].
+    #[cfg(feature = "mcp")]
+    pending_decisions_in_flight: HashSet<String>,
+    /// Orders writes to `pending_approvals_snapshot`: the last ticket handed
+    /// out, and the newest one whose result was stored.
+    #[cfg(feature = "mcp")]
+    snapshot_tickets_issued: u64,
+    #[cfg(feature = "mcp")]
+    snapshot_ticket_stored: u64,
 
     /// Repository for `viz_saved_charts` and its child tables.
     pub saved_charts_repo: Arc<SavedChartsRepository>,
@@ -3096,9 +3107,106 @@ impl AppState {
     }
 
     /// Reads the store and replaces the snapshot, whether the read succeeded
-    /// or failed.
+    /// or failed. The read and the store are one foreground step, so it is
+    /// newer than every background read that is still in flight and wins
+    /// over it.
     pub fn refresh_pending_approvals_snapshot(&mut self) {
-        self.pending_approvals_snapshot = self.list_mcp_pending_executions();
+        let read = self.list_mcp_pending_executions();
+
+        self.store_newest_snapshot(read);
+    }
+
+    /// Marks the start of a background read of the queue. Call it on the
+    /// foreground before the read is spawned and hand the ticket to
+    /// [`Self::store_pending_approvals_snapshot`] with the result.
+    pub fn begin_pending_approvals_read(&mut self) -> SnapshotTicket {
+        self.snapshot_tickets_issued += 1;
+
+        SnapshotTicket {
+            order: self.snapshot_tickets_issued,
+        }
+    }
+
+    /// Replaces the snapshot with a read the caller made off the foreground
+    /// through [`Self::pending_approvals_queue`], so the foreground never
+    /// reads the store to refresh it. Returns `false` and changes nothing
+    /// when a read or decision that started later already stored its result:
+    /// this one is older than the snapshot, and the caller must not announce
+    /// it. The ticket is consumed either way.
+    pub fn store_pending_approvals_snapshot(
+        &mut self,
+        ticket: SnapshotTicket,
+        read: Result<Vec<PendingExecutionSummary>, String>,
+    ) -> bool {
+        if ticket.order <= self.snapshot_ticket_stored {
+            return false;
+        }
+
+        self.snapshot_ticket_stored = ticket.order;
+        self.pending_approvals_snapshot = read;
+        true
+    }
+
+    /// Stores a result produced in the same foreground step that asks for it.
+    fn store_newest_snapshot(&mut self, read: Result<Vec<PendingExecutionSummary>, String>) {
+        self.snapshot_tickets_issued += 1;
+        self.snapshot_ticket_stored = self.snapshot_tickets_issued;
+        self.pending_approvals_snapshot = read;
+    }
+
+    /// A `Send` handle on the pending queue for reading it or deciding on it
+    /// from a background thread. The caller applies the result with
+    /// [`Self::store_pending_approvals_snapshot`] or
+    /// [`Self::complete_pending_decision`] on the foreground.
+    pub fn pending_approvals_queue(&self) -> dbflux_mcp::PendingQueue {
+        self.mcp_runtime.pending_queue()
+    }
+
+    /// Replaces the runtime on a store the test controls.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_pending_approvals_store(
+        &mut self,
+        store: Arc<dyn dbflux_approval::PendingExecutionStore>,
+    ) {
+        self.mcp_runtime = McpRuntime::new(self.audit_service.clone(), store);
+    }
+
+    /// Claims the decision slot of `pending_id`. Returns `None` when a
+    /// decision for it is already on its way to the store, and the caller
+    /// must then do nothing. The claim goes to
+    /// [`Self::complete_pending_decision`], which releases the slot.
+    pub fn begin_pending_decision(&mut self, pending_id: &str) -> Option<DecisionClaim> {
+        self.pending_decisions_in_flight
+            .insert(pending_id.to_string())
+            .then(|| DecisionClaim {
+                pending_id: pending_id.to_string(),
+            })
+    }
+
+    /// Applies a decision whose store part ran off the foreground: releases
+    /// the slot, writes the audit row and queues the runtime event when the
+    /// store accepted it, and replaces the snapshot with the queue read the
+    /// background step made right after, accepted or not.
+    ///
+    /// The snapshot is ordered as of this call, not of the decision's start:
+    /// the queue read behind it ran after the store write, so it is newer
+    /// than any read that was still in flight when this decision completes,
+    /// including one that started after the decision did but listed the
+    /// queue before the write.
+    pub fn complete_pending_decision(
+        &mut self,
+        claim: DecisionClaim,
+        decided: Result<dbflux_mcp::DecidedExecution, dbflux_mcp::GovernanceError>,
+        queue_after: Result<Vec<PendingExecutionSummary>, String>,
+    ) -> Result<ApprovalOutcome, String> {
+        self.pending_decisions_in_flight.remove(&claim.pending_id);
+
+        let result = decided
+            .and_then(|decided| self.mcp_runtime.record_decision(decided))
+            .map_err(|error| error.to_string());
+
+        self.store_newest_snapshot(queue_after);
+        result
     }
 
     pub fn get_mcp_pending_execution(
@@ -3616,6 +3724,27 @@ impl AppState {
                 )
             })
     }
+}
+
+/// Position of a background read of the pending queue among the writes to the
+/// snapshot. Only [`AppState::begin_pending_approvals_read`] makes one; it is
+/// neither `Clone` nor `Copy` and storing a result consumes it, so a ticket
+/// cannot be invented or used for two results.
+#[cfg(feature = "mcp")]
+#[derive(Debug)]
+#[must_use = "a read without its ticket cannot be stored"]
+pub struct SnapshotTicket {
+    order: u64,
+}
+
+/// Proof that the decision slot of one pending execution is held. Only
+/// [`AppState::begin_pending_decision`] makes one and
+/// [`AppState::complete_pending_decision`] consumes it.
+#[cfg(feature = "mcp")]
+#[derive(Debug)]
+#[must_use = "the slot stays taken until the claim completes"]
+pub struct DecisionClaim {
+    pending_id: String,
 }
 
 /// A driver cancel that failed after it was dispatched, so the task could

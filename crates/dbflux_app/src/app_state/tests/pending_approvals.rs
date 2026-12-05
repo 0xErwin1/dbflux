@@ -138,3 +138,201 @@ fn a_failed_store_read_is_kept_in_the_snapshot_as_the_store_error() {
         Err(store_error.as_str())
     );
 }
+
+fn approve_decision(pending_id: &str) -> dbflux_mcp::PendingDecision {
+    dbflux_mcp::PendingDecision::Approve {
+        pending_id: pending_id.to_string(),
+        approver_actor_id: "local".to_string(),
+        origin: dbflux_core::observability::EventOrigin::local(),
+    }
+}
+
+#[test]
+fn a_second_decision_for_the_same_request_is_refused_until_the_first_completes() {
+    let mut state = state();
+    let pending = local_request(&mut state, "update_records");
+
+    let claim = state
+        .begin_pending_decision(&pending.id)
+        .expect("the first claim succeeds");
+    assert!(
+        state.begin_pending_decision(&pending.id).is_none(),
+        "the slot is taken while the decision is on its way"
+    );
+    assert!(
+        state.begin_pending_decision("another-request").is_some(),
+        "another request has its own slot"
+    );
+
+    let queue = state.pending_approvals_queue();
+    let decided = queue.decide(approve_decision(&pending.id));
+    let queue_after = queue.list().map_err(|error| error.to_string());
+    state
+        .complete_pending_decision(claim, decided, queue_after)
+        .expect("the decision completes");
+
+    assert!(
+        state.begin_pending_decision(&pending.id).is_some(),
+        "completing releases the slot"
+    );
+}
+
+#[test]
+fn a_decision_completed_from_a_background_read_audits_and_replaces_the_snapshot() {
+    let mut state = state();
+    let kept = local_request(&mut state, "update_records");
+    let approved = local_request(&mut state, "delete_records");
+    state.drain_mcp_runtime_events();
+
+    let queue = state.pending_approvals_queue();
+    let claim = state
+        .begin_pending_decision(&approved.id)
+        .expect("claim the slot");
+    let decided = queue.decide(approve_decision(&approved.id));
+    let queue_after = queue.list().map_err(|error| error.to_string());
+
+    assert_eq!(
+        cached_ids(&state).len(),
+        2,
+        "the snapshot waits for the foreground step"
+    );
+
+    let outcome = state
+        .complete_pending_decision(claim, decided, queue_after)
+        .expect("the decision completes");
+
+    assert_eq!(outcome.status, "approved");
+    assert_eq!(cached_ids(&state), vec![kept.id]);
+    assert!(
+        state
+            .drain_mcp_runtime_events()
+            .contains(&McpRuntimeEvent::PendingExecutionsUpdated)
+    );
+}
+
+#[test]
+fn a_refused_decision_replaces_the_snapshot_and_audits_nothing() {
+    let mut state = state();
+    let pending = local_request(&mut state, "update_records");
+    state.drain_mcp_runtime_events();
+
+    let queue = state.pending_approvals_queue();
+    let claim = state
+        .begin_pending_decision(&pending.id)
+        .expect("claim the slot");
+    queue
+        .decide(dbflux_mcp::PendingDecision::Reject {
+            pending_id: pending.id.clone(),
+            rejector_actor_id: "other".to_string(),
+            reason: None,
+            origin: dbflux_core::observability::EventOrigin::local(),
+        })
+        .expect("another owner decides first");
+    let decided = queue.decide(approve_decision(&pending.id));
+    let queue_after = queue.list().map_err(|error| error.to_string());
+
+    let error = state
+        .complete_pending_decision(claim, decided, queue_after)
+        .expect_err("the losing decision fails");
+
+    assert!(error.contains("pending execution not found"), "{error}");
+    assert!(
+        cached_ids(&state).is_empty(),
+        "the snapshot follows the queue"
+    );
+    assert!(state.drain_mcp_runtime_events().is_empty());
+}
+
+#[test]
+fn a_synchronous_refresh_wins_over_a_background_read_still_in_flight() {
+    let mut state = state();
+    let pending = local_request(&mut state, "update_records");
+
+    // A background read starts and lists the queue while it still has the
+    // request, but its result is applied only after the refresh below.
+    let ticket = state.begin_pending_approvals_read();
+    let queue = state.pending_approvals_queue();
+    let stale_read = queue.list().map_err(|error| error.to_string());
+
+    state
+        .pending_approvals_queue()
+        .decide(dbflux_mcp::PendingDecision::Reject {
+            pending_id: pending.id.clone(),
+            rejector_actor_id: "other".to_string(),
+            reason: None,
+            origin: dbflux_core::observability::EventOrigin::local(),
+        })
+        .expect("another owner decides");
+    state.refresh_pending_approvals_snapshot();
+    assert!(cached_ids(&state).is_empty());
+
+    let stored = state.store_pending_approvals_snapshot(ticket, stale_read);
+
+    assert!(!stored, "the older read is discarded");
+    assert!(
+        cached_ids(&state).is_empty(),
+        "the older read did not put the decided request back"
+    );
+}
+
+#[test]
+fn reads_stored_in_the_order_they_started_all_land() {
+    let mut state = state();
+    local_request(&mut state, "update_records");
+
+    let first = state.begin_pending_approvals_read();
+    let second = state.begin_pending_approvals_read();
+
+    assert!(state.store_pending_approvals_snapshot(first, Ok(Vec::new())));
+    assert!(cached_ids(&state).is_empty());
+
+    let queue = state.pending_approvals_queue();
+    let listed = queue.list().map_err(|error| error.to_string());
+    assert!(state.store_pending_approvals_snapshot(second, listed));
+    assert_eq!(cached_ids(&state).len(), 1);
+}
+
+#[test]
+fn a_read_that_started_earlier_is_discarded_when_a_later_one_landed_first() {
+    let mut state = state();
+    local_request(&mut state, "update_records");
+
+    let older = state.begin_pending_approvals_read();
+    let newer = state.begin_pending_approvals_read();
+    let listed = state
+        .pending_approvals_queue()
+        .list()
+        .map_err(|error| error.to_string());
+
+    assert!(state.store_pending_approvals_snapshot(newer, listed));
+    assert!(
+        !state.store_pending_approvals_snapshot(older, Ok(Vec::new())),
+        "the older read arrives last and is dropped"
+    );
+    assert_eq!(cached_ids(&state).len(), 1);
+}
+
+#[test]
+fn a_completed_decision_wins_over_a_read_that_started_during_it() {
+    let mut state = state();
+    let pending = local_request(&mut state, "update_records");
+
+    let claim = state
+        .begin_pending_decision(&pending.id)
+        .expect("claim the slot");
+    let during = state.begin_pending_approvals_read();
+    let stale_read = state
+        .pending_approvals_queue()
+        .list()
+        .map_err(|error| error.to_string());
+
+    let queue = state.pending_approvals_queue();
+    let decided = queue.decide(approve_decision(&pending.id));
+    let queue_after = queue.list().map_err(|error| error.to_string());
+    state
+        .complete_pending_decision(claim, decided, queue_after)
+        .expect("the decision completes");
+
+    assert!(!state.store_pending_approvals_snapshot(during, stale_read));
+    assert!(cached_ids(&state).is_empty());
+}

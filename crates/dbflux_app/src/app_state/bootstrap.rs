@@ -285,6 +285,12 @@ impl AppState {
             mcp_runtime,
             #[cfg(feature = "mcp")]
             pending_approvals_snapshot: Ok(Vec::new()),
+            #[cfg(feature = "mcp")]
+            pending_decisions_in_flight: std::collections::HashSet::new(),
+            #[cfg(feature = "mcp")]
+            snapshot_tickets_issued: 0,
+            #[cfg(feature = "mcp")]
+            snapshot_ticket_stored: 0,
             saved_charts_repo,
             saved_chart_series_repo,
             saved_chart_binding_y_repo,

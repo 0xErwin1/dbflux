@@ -20,6 +20,8 @@ pub mod modals;
 pub mod notifications;
 pub mod object_tree;
 pub mod open_external;
+#[cfg(feature = "mcp")]
+pub mod pending_approvals;
 pub mod platform;
 pub mod saved_chart_manager;
 pub mod saved_document_query_manager;
