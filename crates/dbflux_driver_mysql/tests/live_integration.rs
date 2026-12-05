@@ -1750,3 +1750,53 @@ fn mysql_decimal_values_keep_exact_precision() -> Result<(), DbError> {
         Ok(())
     })
 }
+
+/// A DDL `DEFAULT` rendered by the dialect for a non-ASCII text that also
+/// needs the hex path (it holds a quote and a backslash) is stored exactly,
+/// in a `latin1` column as well as a `utf8mb4` one.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_ddl_default_with_hex_literal_round_trips_through_latin1_and_utf8mb4() -> Result<(), DbError>
+{
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+        connection.set_active_database(Some("testdb"))?;
+
+        let input = "é'\\ü";
+        let literal = connection
+            .dialect()
+            .value_to_literal(&Value::Text(input.to_string()));
+        assert!(
+            literal.starts_with("_utf8mb4 X'"),
+            "the input must take the hex branch, got {literal}"
+        );
+
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE hex_default_roundtrip (\
+             id INT PRIMARY KEY, \
+             latin1_value VARCHAR(32) CHARACTER SET latin1 DEFAULT ({literal}), \
+             utf8_value VARCHAR(32) CHARACTER SET utf8mb4 DEFAULT ({literal}))"
+        )))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO hex_default_roundtrip (id) VALUES (1)",
+        ))?;
+
+        // HEX() of the UTF-8 conversion avoids any client-side charset decoding.
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT HEX(CONVERT(latin1_value USING utf8mb4)), HEX(utf8_value) \
+             FROM hex_default_roundtrip WHERE id = 1",
+        ))?;
+        let expected_hex = hex::encode(input.as_bytes()).to_uppercase();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0], Value::Text(expected_hex.clone()));
+        assert_eq!(result.rows[0][1], Value::Text(expected_hex));
+
+        let values = connection.execute(&QueryRequest::new(
+            "SELECT latin1_value, utf8_value FROM hex_default_roundtrip WHERE id = 1",
+        ))?;
+        assert_eq!(values.rows[0][0], Value::Text(input.to_string()));
+        assert_eq!(values.rows[0][1], Value::Text(input.to_string()));
+
+        Ok(())
+    })
+}

@@ -27,7 +27,8 @@ use dbflux_core::{
     TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
     field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, when_checked, when_unchecked, with_default,
+    sanitize_uri, ssh_tab, validate_column_type, validate_ddl_fragment, when_checked,
+    when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -587,7 +588,7 @@ impl CodeGenerator for MysqlCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_column_type(req.type_name, "column type")?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
@@ -629,7 +630,7 @@ impl CodeGenerator for MysqlCodeGenerator {
     /// form is used instead, which does not touch type or nullability.
     fn generate_alter_column(&self, req: &AlterColumnRequest) -> Result<Vec<String>, DdlRejection> {
         if let Some(new_type) = req.new_type {
-            validate_ddl_fragment(new_type, "column type")?;
+            validate_column_type(new_type, "column type")?;
         }
         if let Some(DefaultSpec::Set(value)) = req.default {
             validate_ddl_fragment(value, "column default")?;
@@ -4223,7 +4224,7 @@ fn mysql_qualified_name(schema: Option<&str>, name: &str) -> String {
 /// including `NO_BACKSLASH_ESCAPES`.
 ///
 /// If the value contains a single quote, a backslash, or any control character
-/// (which includes NUL), it is emitted as a hex string literal `X'<hex>'` — a form
+/// (which includes NUL), it is emitted as a hex string literal `_utf8mb4 X'<hex>'` — a form
 /// MySQL interprets identically regardless of `sql_mode`. Otherwise the value has no
 /// characters needing escaping and is emitted verbatim inside single quotes, keeping
 /// the common case human-readable.
@@ -4233,9 +4234,14 @@ fn mysql_qualified_name(schema: Option<&str>, name: &str) -> String {
 /// reopening injection. Quote-doubling-without-backslash is also rejected: under the
 /// DEFAULT mode a trailing backslash would escape the doubled closing quote. Conditional
 /// hex is the only form correct under BOTH modes.
+///
+/// A bare `X'..'` is a binary string, which MySQL stores byte-for-byte: a UTF-8
+/// default in a latin1 column would be stored mis-encoded. The `_utf8mb4`
+/// introducer types the bytes as UTF-8 text, so the server transcodes them to
+/// the target column's character set.
 fn mysql_text_literal(s: &str) -> String {
     if s.chars().any(|c| c == '\'' || c == '\\' || c.is_control()) {
-        format!("X'{}'", hex::encode(s.as_bytes()))
+        format!("_utf8mb4 X'{}'", hex::encode(s.as_bytes()))
     } else {
         format!("'{}'", s)
     }
@@ -6142,7 +6148,7 @@ mod tests {
             "literal must not contain backslash-quote (unsafe under NO_BACKSLASH_ESCAPES): {lit}"
         );
         assert!(
-            lit.starts_with("X'"),
+            lit.starts_with("_utf8mb4 X'"),
             "literal containing a single quote must be hex-encoded: {lit}"
         );
     }
@@ -6153,7 +6159,7 @@ mod tests {
         let lit = mysql_text_literal(input);
         assert_eq!(
             lit,
-            format!("X'{}'", hex::encode(input.as_bytes())),
+            format!("_utf8mb4 X'{}'", hex::encode(input.as_bytes())),
             "trailing backslash must be hex-encoded, not quote-escaped"
         );
         assert!(
@@ -6190,6 +6196,160 @@ mod tests {
             statements,
             vec!["ALTER TABLE `users` ADD COLUMN `age` INT NOT NULL DEFAULT 0;"]
         );
+    }
+
+    #[test]
+    fn mysql_codegen_rejects_clause_smuggling_column_types() {
+        let generator = MysqlCodeGenerator;
+
+        let smuggled_add = AddColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            type_name: "int, DROP COLUMN x",
+            nullable: true,
+            default: None,
+        };
+        assert!(generator.generate_add_column(&smuggled_add).is_err());
+
+        let smuggled_alter = AlterColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            new_type: Some("int, DROP COLUMN x"),
+            nullable: None,
+            default: None,
+        };
+        assert!(generator.generate_alter_column(&smuggled_alter).is_err());
+    }
+
+    #[test]
+    fn mysql_codegen_accepts_set_columns_but_not_set_clauses() {
+        let generator = MysqlCodeGenerator;
+
+        let add_set = AddColumnRequest {
+            table_name: "t",
+            schema_name: None,
+            column_name: "c",
+            type_name: "SET('a','b')",
+            nullable: true,
+            default: None,
+        };
+        assert_eq!(
+            generator
+                .generate_add_column(&add_set)
+                .expect("SET type must be accepted on ADD"),
+            vec!["ALTER TABLE `t` ADD COLUMN `c` SET('a','b');"]
+        );
+
+        let alter_set = AlterColumnRequest {
+            table_name: "t",
+            schema_name: None,
+            column_name: "c",
+            new_type: Some("SET('a','b')"),
+            nullable: None,
+            default: None,
+        };
+        let statements = generator
+            .generate_alter_column(&alter_set)
+            .expect("SET type must be accepted on ALTER");
+        assert!(
+            statements
+                .iter()
+                .any(|statement| statement.contains("SET('a','b')")),
+            "{statements:?}"
+        );
+
+        let add_clause = AddColumnRequest {
+            type_name: "int SET DEFAULT 1",
+            ..add_set
+        };
+        assert!(generator.generate_add_column(&add_clause).is_err());
+    }
+
+    #[test]
+    fn mysql_codegen_accepts_enum_values_with_commas() {
+        let generator = MysqlCodeGenerator;
+        let request = AddColumnRequest {
+            table_name: "t",
+            schema_name: None,
+            column_name: "c",
+            type_name: "enum('a,b','c')",
+            nullable: true,
+            default: None,
+        };
+        assert_eq!(
+            generator
+                .generate_add_column(&request)
+                .expect("enum with a comma inside a literal"),
+            vec!["ALTER TABLE `t` ADD COLUMN `c` enum('a,b','c');"]
+        );
+    }
+
+    #[test]
+    fn mysql_hex_string_literals_carry_a_charset_introducer() {
+        let dialect = MysqlDialect;
+
+        let non_ascii = "é'";
+        assert_eq!(
+            dialect.value_to_literal(&Value::Text(non_ascii.to_string())),
+            format!("_utf8mb4 X'{}'", hex::encode(non_ascii.as_bytes()))
+        );
+
+        let ascii = "it's";
+        assert_eq!(
+            dialect.value_to_literal(&Value::Text(ascii.to_string())),
+            format!("_utf8mb4 X'{}'", hex::encode(ascii.as_bytes()))
+        );
+
+        assert_eq!(
+            dialect.value_to_literal(&Value::Bytes(vec![0xC3, 0xA9])),
+            "X'c3a9'",
+            "binary values stay binary"
+        );
+        assert_eq!(
+            dialect.value_to_literal(&Value::Text("plain".to_string())),
+            "'plain'"
+        );
+    }
+
+    #[test]
+    fn mysql_codegen_accepts_legitimate_column_types() {
+        let generator = MysqlCodeGenerator;
+
+        for type_name in [
+            "decimal(10,2)",
+            "varchar(255)",
+            "int unsigned",
+            "enum('a','b')",
+            "datetime(3)",
+        ] {
+            let add = AddColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                type_name,
+                nullable: true,
+                default: None,
+            };
+            assert!(
+                generator.generate_add_column(&add).is_ok(),
+                "{type_name} must be accepted"
+            );
+
+            let alter = AlterColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                new_type: Some(type_name),
+                nullable: None,
+                default: None,
+            };
+            assert!(
+                generator.generate_alter_column(&alter).is_ok(),
+                "{type_name} must be accepted"
+            );
+        }
     }
 
     #[test]

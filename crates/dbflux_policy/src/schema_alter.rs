@@ -27,7 +27,7 @@ pub fn classify_schema_alter(kind: SchemaAlterKind) -> ExecutionClassification {
         SchemaAlterKind::AddColumn { safe: true } => ExecutionClassification::AdminSafe,
         SchemaAlterKind::AddColumn { safe: false } => ExecutionClassification::Admin,
         SchemaAlterKind::DropColumn => ExecutionClassification::AdminDestructive,
-        SchemaAlterKind::RenameColumn => ExecutionClassification::AdminSafe,
+        SchemaAlterKind::RenameColumn => ExecutionClassification::Admin,
         SchemaAlterKind::AlterColumn => ExecutionClassification::Admin,
         SchemaAlterKind::AddConstraint => ExecutionClassification::Admin,
         SchemaAlterKind::DropConstraint => ExecutionClassification::AdminDestructive,
@@ -67,10 +67,10 @@ mod tests {
     }
 
     #[test]
-    fn rename_column_is_admin_safe() {
+    fn rename_column_is_admin() {
         assert_eq!(
             classify_schema_alter(SchemaAlterKind::RenameColumn),
-            ExecutionClassification::AdminSafe
+            ExecutionClassification::Admin
         );
     }
 

@@ -24,7 +24,8 @@ use dbflux_core::{
     SqlQueryBuilder, SyntaxInfo, TableInfo, TransactionCapabilities, TransactionStateNote,
     TransferFamily, Value, ViewInfo, WhereOperator, field_file_path, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_update_template,
-    render_semantic_filter_sql, strip_leading_comments, validate_ddl_fragment,
+    render_semantic_filter_sql, strip_leading_comments, validate_column_type,
+    validate_ddl_fragment,
 };
 use rusqlite::{Connection as RusqliteConnection, InterruptHandle, OptionalExtension};
 
@@ -194,6 +195,10 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
 pub struct SqliteDialect;
 
 impl SqlDialect for SqliteDialect {
+    fn allows_typeless_columns(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -357,18 +362,25 @@ impl CodeGenerator for SqliteCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        // SQLite allows a column with no declared type and introspection
+        // reports it as an empty type name, so only a non-empty one is parsed.
+        if !req.type_name.is_empty() {
+            validate_column_type(req.type_name, "column type")?;
+        }
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
 
         let table = self.qualified(req.schema_name, req.table_name);
         let mut sql = format!(
-            "ALTER TABLE {} ADD COLUMN {} {}",
+            "ALTER TABLE {} ADD COLUMN {}",
             table,
             self.quote(req.column_name),
-            req.type_name
         );
+        if !req.type_name.is_empty() {
+            sql.push(' ');
+            sql.push_str(req.type_name);
+        }
 
         if !req.nullable {
             sql.push_str(" NOT NULL");
@@ -3691,6 +3703,37 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_codegen_adds_a_typeless_column_but_still_rejects_bad_types() {
+        let generator = SqliteCodeGenerator;
+        let request = AddColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "blob_ish",
+            type_name: "",
+            nullable: false,
+            default: Some("0"),
+        };
+
+        assert_eq!(
+            generator
+                .generate_add_column(&request)
+                .expect("an empty type is a typeless SQLite column"),
+            vec!["ALTER TABLE \"users\" ADD COLUMN \"blob_ish\" NOT NULL DEFAULT 0;"]
+        );
+
+        for type_name in ["int, DROP COLUMN x", "  ", "\t"] {
+            let smuggled = AddColumnRequest {
+                type_name,
+                ..request
+            };
+            assert!(
+                generator.generate_add_column(&smuggled).is_err(),
+                "{type_name:?} must stay rejected"
+            );
+        }
+    }
+
+    #[test]
     fn sqlite_codegen_generates_add_column_nullable_without_default() {
         let generator = SqliteCodeGenerator;
         let request = AddColumnRequest {
@@ -3709,6 +3752,25 @@ mod tests {
         assert_eq!(
             statements,
             vec!["ALTER TABLE \"users\" ADD COLUMN \"nickname\" TEXT;"]
+        );
+    }
+
+    #[test]
+    fn sqlite_declares_typeless_columns_for_the_mcp_type_gate() {
+        assert!(SqliteDialect.allows_typeless_columns());
+        assert!(
+            dbflux_core::validate_dialect_column_type("", "column type", &SqliteDialect).is_ok()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type("  ", "column type", &SqliteDialect).is_err()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type(
+                "int, DROP COLUMN x",
+                "column type",
+                &SqliteDialect
+            )
+            .is_err()
         );
     }
 

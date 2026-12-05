@@ -306,7 +306,8 @@ pub use sql::{
     classify_sql_transaction_control, generate_create_table, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_sql,
     generate_truncate, generate_update_template, quote_double_quoted_identifier, type_family,
-    validate_ddl_fragment,
+    validate_check_condition, validate_column_type, validate_ddl_fragment,
+    validate_dialect_column_type,
 };
 
 pub use pipeline::{
