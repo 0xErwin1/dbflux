@@ -45,7 +45,7 @@ const files = await htmlFiles(DIST);
  * broken relative href.
  */
 const markup = (html: string) => {
-  const script = /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi;
+  const script = /<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi;
   let stripped = html;
   // One pass can join the halves of a nested tag into a new `<script`, so strip until stable.
   for (let previous = ''; previous !== stripped;) {
