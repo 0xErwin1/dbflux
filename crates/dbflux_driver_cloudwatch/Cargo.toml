@@ -17,9 +17,9 @@ workspace = true
 
 [dependencies]
 dbflux_core.workspace = true
-aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-cloudwatchlogs = "1"
-aws-sdk-cloudwatch = "1"
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-cloudwatch = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 tokio = { workspace = true, features = ["time"] }
 serde_json = { workspace = true }
 log = "0.4"

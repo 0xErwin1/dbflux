@@ -14,8 +14,8 @@ path = "src/lib.rs"
 
 [dependencies]
 dbflux_core.workspace = true
-aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-dynamodb = "1"
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 log.workspace = true
 tokio = { workspace = true }
 serde_json = { workspace = true }
