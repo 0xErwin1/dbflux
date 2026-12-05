@@ -114,6 +114,43 @@ fn mysql_fetch_dependents_lists_views_and_foreign_key_children() -> Result<(), D
     })
 }
 
+/// A database or table named like an injected statement is only a name: browsing
+/// its indexes and switching to it must not run the statement planted in it.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_crafted_database_and_table_names_do_not_run_sql() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri.clone())?;
+
+        let crafted_table = "zz`;CREATE TABLE testdb.injected_tbl (id INT)#";
+        let crafted_database = "real`;CREATE TABLE testdb.injected_db (id INT)#";
+
+        let mut setup =
+            mysql::Conn::new(uri.as_str()).map_err(|e| DbError::query_failed(e.to_string()))?;
+        for statement in [
+            format!(
+                "CREATE TABLE testdb.`{}` (id INT, KEY idx_id (id))",
+                crafted_table.replace('`', "``")
+            ),
+            format!("CREATE DATABASE `{}`", crafted_database.replace('`', "``")),
+        ] {
+            setup
+                .query_drop(statement)
+                .map_err(|e| DbError::query_failed(e.to_string()))?;
+        }
+
+        let details = connection.table_details("testdb", None, crafted_table)?;
+        assert_eq!(details.name, crafted_table);
+        connection.set_active_database(Some(crafted_database))?;
+
+        let injected: Vec<String> = setup
+            .query("SHOW TABLES FROM testdb LIKE 'injected%'")
+            .map_err(|e| DbError::query_failed(e.to_string()))?;
+        assert!(injected.is_empty(), "planted statement ran: {injected:?}");
+        Ok(())
+    })
+}
+
 /// The text type MySQL uses for an untyped column holds a value longer than
 /// `TEXT`'s 65,535-byte limit, in strict mode.
 #[test]
