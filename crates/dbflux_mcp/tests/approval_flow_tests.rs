@@ -1,6 +1,7 @@
 use dbflux_approval::{ApprovalService, ExecutionPlan, InMemoryPendingExecutionStore};
 use dbflux_mcp::handlers::approval::{approve_execution, reject_execution, request_execution};
 use dbflux_policy::ExecutionClassification;
+use std::sync::Arc;
 
 fn mutation_plan(query: &str) -> ExecutionPlan {
     ExecutionPlan {
@@ -13,7 +14,7 @@ fn mutation_plan(query: &str) -> ExecutionPlan {
 }
 
 fn service() -> ApprovalService {
-    ApprovalService::new(Box::new(InMemoryPendingExecutionStore::default()))
+    ApprovalService::new(Arc::new(InMemoryPendingExecutionStore::default()))
 }
 
 #[test]

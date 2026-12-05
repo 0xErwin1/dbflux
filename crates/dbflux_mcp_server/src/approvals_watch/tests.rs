@@ -33,7 +33,7 @@ fn kinds(events: &[WatchEvent]) -> Vec<(WatchEventKind, String)> {
 
 #[test]
 fn announces_pending_at_start_and_new_requests_once() {
-    let mut store = InMemoryPendingExecutionStore::default();
+    let store = InMemoryPendingExecutionStore::default();
     let first = store.create_pending(&plan("agent"), far_future()).unwrap();
     let mut tracked = HashSet::new();
 
@@ -59,7 +59,7 @@ fn announces_pending_at_start_and_new_requests_once() {
 
 #[test]
 fn reports_approved_and_rejected_with_reason() {
-    let mut store = InMemoryPendingExecutionStore::default();
+    let store = InMemoryPendingExecutionStore::default();
     let approved = store.create_pending(&plan("agent"), far_future()).unwrap();
     let rejected = store.create_pending(&plan("agent"), far_future()).unwrap();
     let mut tracked = HashSet::new();
@@ -95,7 +95,7 @@ fn reports_approved_and_rejected_with_reason() {
 
 #[test]
 fn reports_expired_for_an_undecided_request_and_for_a_stale_approval() {
-    let mut store = InMemoryPendingExecutionStore::default();
+    let store = InMemoryPendingExecutionStore::default();
     // Already past its deadline, so no wall-clock race decides the outcome;
     // the watcher announced both while they were still pending.
     let past = Some(now_epoch_ms() - 1_000);
@@ -125,7 +125,7 @@ fn reports_expired_for_an_undecided_request_and_for_a_stale_approval() {
 
 #[test]
 fn client_filter_hides_other_actors_requests() {
-    let mut store = InMemoryPendingExecutionStore::default();
+    let store = InMemoryPendingExecutionStore::default();
     store.create_pending(&plan("other"), far_future()).unwrap();
     let mine = store.create_pending(&plan("mine"), far_future()).unwrap();
     let mut tracked = HashSet::new();
@@ -139,7 +139,7 @@ fn client_filter_hides_other_actors_requests() {
 
 #[test]
 fn single_event_covers_every_outcome_and_the_client_filter() {
-    let mut store = InMemoryPendingExecutionStore::default();
+    let store = InMemoryPendingExecutionStore::default();
     let pending = store.create_pending(&plan("agent"), far_future()).unwrap();
     let rejected = store.create_pending(&plan("agent"), far_future()).unwrap();
     store.record_rejection(rejected.id, Some("no")).unwrap();
@@ -212,7 +212,7 @@ fn watch_single_id(
 #[test]
 fn single_id_mode_exit_codes_and_lines_on_a_sqlite_store() {
     let directory = tempfile::tempdir().unwrap();
-    let mut writer = sqlite_store(&directory);
+    let writer = sqlite_store(&directory);
     let watcher = sqlite_store(&directory);
     let short = Duration::from_millis(100);
 
@@ -242,7 +242,7 @@ fn single_id_mode_exit_codes_and_lines_on_a_sqlite_store() {
         writer
     });
     let (code, lines) = watch_single_id(&watcher, &waiting.id.to_string(), Duration::from_secs(10));
-    let mut writer = decider.join().unwrap();
+    let writer = decider.join().unwrap();
     assert_eq!(code, 0);
     assert_eq!(
         lines,
@@ -272,7 +272,7 @@ fn single_id_mode_exit_codes_and_lines_on_a_sqlite_store() {
 
 #[test]
 fn stream_mode_ends_with_exit_zero_when_the_timeout_elapses() {
-    let mut store = InMemoryPendingExecutionStore::default();
+    let store = InMemoryPendingExecutionStore::default();
     let waiting = store.create_pending(&plan("agent"), far_future()).unwrap();
     let options = WatchOptions {
         pending_id: None,

@@ -128,7 +128,7 @@ fn row_to_execution(raw: RawRow) -> Result<PendingExecution, PendingStoreError> 
 
 impl PendingExecutionStore for SqlitePendingExecutionStore {
     fn create_pending(
-        &mut self,
+        &self,
         plan: &ExecutionPlan,
         expires_at: Option<i64>,
     ) -> Result<PendingExecution, PendingStoreError> {
@@ -173,11 +173,11 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
     }
 
     fn get_pending(&self, id: Uuid) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let now = now_epoch_ms();
 
         let result = conn.query_row(
             "SELECT id, tool_id, connection_id, actor_id, classification, payload_json,
@@ -198,7 +198,7 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
     }
 
     fn update_status(
-        &mut self,
+        &self,
         id: Uuid,
         status: PendingStatus,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
@@ -256,7 +256,7 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
     }
 
     fn record_rejection(
-        &mut self,
+        &self,
         id: Uuid,
         reason: Option<&str>,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
@@ -284,11 +284,11 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
     }
 
     fn list_pending(&self) -> Result<Vec<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let now = now_epoch_ms();
 
         let mut stmt = conn
             .prepare(
@@ -314,14 +314,14 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
     }
 
     fn consume_approved(
-        &mut self,
+        &self,
         plan: &ExecutionPlan,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
-        let now = now_epoch_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let now = now_epoch_ms();
 
         let mut stmt = conn
             .prepare(
@@ -375,7 +375,7 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
         Ok(None)
     }
 
-    fn purge_terminal_and_expired(&mut self, now_ms: i64) -> Result<usize, PendingStoreError> {
+    fn purge_terminal_and_expired(&self, now_ms: i64) -> Result<usize, PendingStoreError> {
         let conn = self
             .conn
             .lock()

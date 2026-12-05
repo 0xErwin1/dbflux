@@ -11,7 +11,7 @@ pub(crate) fn create_test_state() -> ServerState {
         .expect("failed to create test audit service");
     let mut runtime = McpRuntime::new(
         audit_service,
-        Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
     );
 
     // Register built-in roles and policies

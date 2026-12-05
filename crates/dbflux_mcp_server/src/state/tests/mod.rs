@@ -1,6 +1,7 @@
 mod global_scope;
 
 use super::*;
+use std::sync::Arc;
 
 use dbflux_core::auth::{AuthProfile, AuthSessionState, UrlCallback};
 use dbflux_core::secrecy::ExposeSecret;
@@ -796,7 +797,7 @@ fn runtime_for_governance_tests(file_name: &str) -> McpRuntime {
         dbflux_audit::AuditService::new_sqlite(&path).expect("audit service should initialize");
     McpRuntime::new(
         audit,
-        Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
     )
 }
 

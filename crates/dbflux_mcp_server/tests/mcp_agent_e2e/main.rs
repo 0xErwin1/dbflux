@@ -298,7 +298,7 @@ fn build_runtime(connection_id: Option<&str>, role: &str) -> McpRuntime {
         dbflux_audit::AuditService::new_sqlite(&audit_path).expect("create the audit database");
     let mut runtime = McpRuntime::new(
         audit_service,
-        Box::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
+        Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default()),
     );
 
     for builtin_role in builtin_roles() {

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -60,12 +61,12 @@ pub enum ApprovalError {
 }
 
 pub struct ApprovalService {
-    store: Box<dyn PendingExecutionStore>,
+    store: Arc<dyn PendingExecutionStore>,
     ttl_ms: i64,
 }
 
 impl ApprovalService {
-    pub fn new(store: Box<dyn PendingExecutionStore>) -> Self {
+    pub fn new(store: Arc<dyn PendingExecutionStore>) -> Self {
         Self {
             store,
             ttl_ms: DEFAULT_APPROVAL_TTL_MS,
@@ -73,8 +74,17 @@ impl ApprovalService {
     }
 
     /// Creates an `ApprovalService` with a custom TTL for pending executions.
-    pub fn with_ttl(store: Box<dyn PendingExecutionStore>, ttl_ms: i64) -> Self {
+    pub fn with_ttl(store: Arc<dyn PendingExecutionStore>, ttl_ms: i64) -> Self {
         Self { store, ttl_ms }
+    }
+
+    /// Returns a clone of the handle to the queue this service works on.
+    ///
+    /// Another owner that holds it reads and writes the same pending
+    /// executions as the service, so a request made through either side is
+    /// visible to the other.
+    pub fn store(&self) -> Arc<dyn PendingExecutionStore> {
+        Arc::clone(&self.store)
     }
 
     /// Sets the TTL for newly created pending executions.
@@ -171,6 +181,8 @@ impl ApprovalService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use dbflux_policy::ExecutionClassification;
 
     use crate::store::{ExecutionPlan, InMemoryPendingExecutionStore, PendingStatus};
@@ -188,7 +200,7 @@ mod tests {
     }
 
     fn service() -> ApprovalService {
-        ApprovalService::new(Box::new(InMemoryPendingExecutionStore::default()))
+        ApprovalService::new(Arc::new(InMemoryPendingExecutionStore::default()))
     }
 
     #[test]
@@ -293,7 +305,7 @@ mod tests {
     #[test]
     fn purge_removes_expired_entries_from_list() {
         let store = InMemoryPendingExecutionStore::default();
-        let mut service = ApprovalService::new(Box::new(store));
+        let mut service = ApprovalService::new(Arc::new(store));
 
         // Force TTL of 1ms so the row expires almost immediately.
         service.set_ttl_ms(1);
@@ -402,5 +414,30 @@ mod tests {
             normalized.chars().count(),
             super::MAX_REJECTION_REASON_CHARS
         );
+    }
+
+    #[test]
+    fn store_handle_shares_the_queue_with_the_service() {
+        let mut service = service();
+        let handle = service.store();
+
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+
+        let listed = handle.list_pending().expect("list should succeed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, pending.id);
+
+        handle
+            .update_status(pending.id, PendingStatus::Approved)
+            .expect("update should succeed")
+            .expect("the entry must be found through the handle");
+
+        let consumed = service
+            .consume_approved(&sample_plan())
+            .expect("consume should succeed")
+            .expect("an approval recorded through the handle must be consumed by the service");
+        assert_eq!(consumed.id, pending.id);
     }
 }

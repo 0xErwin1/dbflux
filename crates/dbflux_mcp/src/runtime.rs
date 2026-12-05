@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use dbflux_approval::{ApprovalService, ExecutionPlan, PendingExecutionStore};
 use dbflux_audit::AuditService;
@@ -55,7 +56,7 @@ pub struct McpRuntime {
 }
 
 impl McpRuntime {
-    pub fn new(audit_service: AuditService, store: Box<dyn PendingExecutionStore>) -> Self {
+    pub fn new(audit_service: AuditService, store: Arc<dyn PendingExecutionStore>) -> Self {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let mut approval_service = ApprovalService::new(store);
@@ -730,6 +731,7 @@ mod tests {
     use crate::{ConnectionPolicyAssignmentDto, McpGovernanceService, TrustedClientDto};
 
     use dbflux_approval::InMemoryPendingExecutionStore;
+    use std::sync::Arc;
 
     use super::{GovernanceError, McpRuntime, McpRuntimeEvent};
 
@@ -739,7 +741,7 @@ mod tests {
         let audit = dbflux_audit::AuditService::new_sqlite(&path)
             .expect("audit service should initialize for runtime tests");
 
-        McpRuntime::new(audit, Box::new(InMemoryPendingExecutionStore::default()))
+        McpRuntime::new(audit, Arc::new(InMemoryPendingExecutionStore::default()))
     }
 
     #[test]
@@ -1103,7 +1105,7 @@ mod tests {
             }
         };
         let mut runtime =
-            McpRuntime::new(audit, Box::new(InMemoryPendingExecutionStore::default()));
+            McpRuntime::new(audit, Arc::new(InMemoryPendingExecutionStore::default()));
 
         let pending = runtime
             .request_execution_mut(runtime.classify_plan(

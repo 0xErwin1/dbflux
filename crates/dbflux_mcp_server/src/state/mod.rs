@@ -408,15 +408,15 @@ fn build_runtime(
 /// Pending Approvals and an approval given there reaches this server.
 fn pending_execution_store(
     storage_runtime: &StorageRuntime,
-) -> Box<dyn dbflux_approval::PendingExecutionStore> {
+) -> Arc<dyn dbflux_approval::PendingExecutionStore> {
     match storage_runtime.pending_executions() {
-        Ok(store) => Box::new(store),
+        Ok(store) => Arc::new(store),
         Err(error) => {
             log::error!(
                 "Failed to open the shared pending executions store; calls that need \
                  approval will be queued in memory and cannot be approved from the app: {error}"
             );
-            Box::new(dbflux_approval::InMemoryPendingExecutionStore::default())
+            Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default())
         }
     }
 }
@@ -425,13 +425,13 @@ fn pending_execution_store(
 /// only reads and watches the queue. Unlike the server's own store, it never
 /// falls back to memory: an empty private queue would make a watcher report
 /// that nothing is pending.
-pub fn open_shared_pending_store() -> Result<Box<dyn dbflux_approval::PendingExecutionStore>, String>
+pub fn open_shared_pending_store() -> Result<Arc<dyn dbflux_approval::PendingExecutionStore>, String>
 {
     let storage_runtime = open_storage_runtime()?;
     let store = storage_runtime
         .pending_executions()
         .map_err(|error| format!("Failed to open the shared pending executions store: {error}"))?;
-    Ok(Box::new(store))
+    Ok(Arc::new(store))
 }
 
 fn validate_client_id(
