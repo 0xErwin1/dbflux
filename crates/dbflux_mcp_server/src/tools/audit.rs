@@ -7,6 +7,7 @@
 
 use dbflux_audit::export::AuditExportFormat;
 use dbflux_audit::query::AuditQueryFilter;
+use dbflux_audit::{AuditEvent, AuditService};
 use rmcp::{
     ErrorData,
     handler::server::wrapper::Parameters,
@@ -21,9 +22,17 @@ use crate::{
     server::DbFluxServer,
 };
 
+/// Entries returned when the caller does not pass a `limit`.
+pub const DEFAULT_AUDIT_LIMIT: usize = 100;
+
+/// Largest `limit` honored; a bigger one is lowered to this.
+pub const MAX_AUDIT_LIMIT: usize = 1000;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryAuditLogsParams {
-    #[schemars(description = "Filter by actor ID (optional)")]
+    #[schemars(
+        description = "Ignored: results are always limited to the calling client's own events (optional)"
+    )]
     pub actor_id: Option<String>,
 
     #[schemars(description = "Filter by tool ID (optional)")]
@@ -44,7 +53,9 @@ pub struct QueryAuditLogsParams {
     )]
     pub end_date: Option<String>,
 
-    #[schemars(description = "Maximum number of entries to return (optional)")]
+    #[schemars(
+        description = "Maximum number of entries to return (optional, default 100, maximum 1000)"
+    )]
     pub limit: Option<usize>,
 
     #[schemars(description = "Filter by category (e.g., 'mcp', 'query', 'governance') (optional)")]
@@ -67,7 +78,9 @@ pub struct GetAuditEntryParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExportAuditLogsParams {
-    #[schemars(description = "Filter by actor ID (optional)")]
+    #[schemars(
+        description = "Ignored: results are always limited to the calling client's own events (optional)"
+    )]
     pub actor_id: Option<String>,
 
     #[schemars(description = "Filter by tool ID (optional)")]
@@ -88,7 +101,9 @@ pub struct ExportAuditLogsParams {
     )]
     pub end_date: Option<String>,
 
-    #[schemars(description = "Maximum number of entries to return (optional)")]
+    #[schemars(
+        description = "Maximum number of entries to return (optional, default 100, maximum 1000)"
+    )]
     pub limit: Option<usize>,
 
     #[schemars(description = "Filter by category (e.g., 'mcp', 'query', 'governance') (optional)")]
@@ -117,7 +132,6 @@ fn parse_iso8601_to_epoch_ms(date_str: &str) -> Result<i64, String> {
 
 /// Common filter fields shared by query and export audit params.
 struct AuditFilterInput {
-    actor_id: Option<String>,
     tool_id: Option<String>,
     decision: Option<String>,
     start_date: Option<String>,
@@ -131,7 +145,6 @@ struct AuditFilterInput {
 impl AuditFilterInput {
     fn from_query(p: &QueryAuditLogsParams) -> Self {
         Self {
-            actor_id: p.actor_id.clone(),
             tool_id: p.tool_id.clone(),
             decision: p.decision.clone(),
             start_date: p.start_date.clone(),
@@ -145,7 +158,6 @@ impl AuditFilterInput {
 
     fn from_export(p: &ExportAuditLogsParams) -> Self {
         Self {
-            actor_id: p.actor_id.clone(),
             tool_id: p.tool_id.clone(),
             decision: p.decision.clone(),
             start_date: p.start_date.clone(),
@@ -157,7 +169,9 @@ impl AuditFilterInput {
         }
     }
 
-    fn into_filter(self) -> Result<AuditQueryFilter, String> {
+    /// Builds the filter for `client_id`: the actor is always the caller,
+    /// whatever the input asked for, and the limit is defaulted and capped.
+    fn into_filter(self, client_id: &str) -> Result<AuditQueryFilter, String> {
         let start_epoch_ms = self
             .start_date
             .as_deref()
@@ -171,12 +185,16 @@ impl AuditFilterInput {
             .transpose()?;
 
         Ok(AuditQueryFilter {
-            actor_id: self.actor_id,
+            actor_id: Some(client_id.to_string()),
             tool_id: self.tool_id,
             decision: self.decision,
             start_epoch_ms,
             end_epoch_ms,
-            limit: self.limit,
+            limit: Some(
+                self.limit
+                    .unwrap_or(DEFAULT_AUDIT_LIMIT)
+                    .min(MAX_AUDIT_LIMIT),
+            ),
             level: self.level,
             category: self.category,
             action: None,
@@ -189,10 +207,59 @@ impl AuditFilterInput {
     }
 }
 
+fn query_for_client(
+    audit_service: &AuditService,
+    client_id: &str,
+    input: AuditFilterInput,
+) -> Result<Vec<AuditEvent>, String> {
+    let filter = input.into_filter(client_id)?;
+
+    audit_service
+        .query(&filter)
+        .map_err(|e| format!("Failed to query audit logs: {}", e))
+}
+
+/// An entry written by another actor looks exactly like a missing one.
+fn get_for_client(
+    audit_service: &AuditService,
+    client_id: &str,
+    id: i64,
+) -> Result<AuditEvent, String> {
+    audit_service
+        .get(id)
+        .map_err(|e| format!("Failed to get audit entry: {}", e))?
+        .filter(|entry| entry.actor_id == client_id)
+        .ok_or_else(|| format!("Audit entry with ID {} not found", id))
+}
+
+fn export_for_client(
+    audit_service: &AuditService,
+    client_id: &str,
+    input: AuditFilterInput,
+    format: &str,
+) -> Result<String, String> {
+    let filter = input.into_filter(client_id)?;
+
+    let export_format = match format.to_lowercase().as_str() {
+        "csv" => AuditExportFormat::Csv,
+        "json" => AuditExportFormat::Json,
+        _ => {
+            return Err(format!(
+                "Invalid export format '{}'. Must be 'csv' or 'json'",
+                format
+            ));
+        }
+    };
+
+    audit_service
+        .export(&filter, export_format)
+        .map_err(|e| format!("Failed to export audit logs: {}", e))
+}
+
 #[tool_router(router = audit_router, vis = "pub")]
 impl DbFluxServer {
     #[tool(
-        description = "Query audit logs with optional filters (actor, tool, decision, date range, limit)"
+        description = "Query your own audit logs with optional filters (tool, decision, date range, limit). Only events recorded for the calling client are returned; actor_id is ignored. Default limit 100, maximum 1000"
     )]
     async fn query_audit_logs(
         &self,
@@ -210,17 +277,11 @@ impl DbFluxServer {
                 None,
                 ExecutionClassification::Read,
                 move || async move {
-                    let filter = filter_input
-                        .into_filter()
-                        .map_err(|e| e.into_error_data())?;
-
                     let runtime = state.runtime.read().await;
-                    let audit_service = runtime.audit_service();
 
-                    let events = audit_service
-                        .query(&filter)
-                        .map_err(|e| format!("Failed to query audit logs: {}", e))
-                        .map_err(|e| e.into_error_data())?;
+                    let events =
+                        query_for_client(runtime.audit_service(), &state.client_id, filter_input)
+                            .map_err(|e| e.into_error_data())?;
 
                     Ok(CallToolResult::success(vec![to_json_content(&events)?]))
                 },
@@ -228,7 +289,9 @@ impl DbFluxServer {
             .await
     }
 
-    #[tool(description = "Get a specific audit entry by ID")]
+    #[tool(
+        description = "Get a specific audit entry by ID. Only entries recorded for the calling client are visible; any other entry is reported as not found"
+    )]
     async fn get_audit_entry(
         &self,
         Parameters(params): Parameters<GetAuditEntryParams>,
@@ -246,25 +309,19 @@ impl DbFluxServer {
                 ExecutionClassification::Read,
                 move || async move {
                     let runtime = state.runtime.read().await;
-                    let audit_service = runtime.audit_service();
 
-                    let event = audit_service
-                        .get(id)
-                        .map_err(|e| format!("Failed to get audit entry: {}", e))
+                    let entry = get_for_client(runtime.audit_service(), &state.client_id, id)
                         .map_err(|e| e.into_error_data())?;
 
-                    match event {
-                        Some(entry) => Ok(CallToolResult::success(vec![to_json_content(&entry)?])),
-                        None => {
-                            Err(format!("Audit entry with ID {} not found", id).into_error_data())
-                        }
-                    }
+                    Ok(CallToolResult::success(vec![to_json_content(&entry)?]))
                 },
             )
             .await
     }
 
-    #[tool(description = "Export audit logs in CSV or JSON format with optional filters")]
+    #[tool(
+        description = "Export your own audit logs in CSV or JSON format with optional filters. Only events recorded for the calling client are exported; actor_id is ignored. Default limit 100, maximum 1000"
+    )]
     async fn export_audit_logs(
         &self,
         Parameters(params): Parameters<ExportAuditLogsParams>,
@@ -282,29 +339,15 @@ impl DbFluxServer {
                 None,
                 ExecutionClassification::Read,
                 move || async move {
-                    let filter = filter_input
-                        .into_filter()
-                        .map_err(|e| e.into_error_data())?;
-
-                    let export_format = match format.to_lowercase().as_str() {
-                        "csv" => AuditExportFormat::Csv,
-                        "json" => AuditExportFormat::Json,
-                        _ => {
-                            return Err(format!(
-                                "Invalid export format '{}'. Must be 'csv' or 'json'",
-                                format
-                            )
-                            .into_error_data());
-                        }
-                    };
-
                     let runtime = state.runtime.read().await;
-                    let audit_service = runtime.audit_service();
 
-                    let output = audit_service
-                        .export(&filter, export_format)
-                        .map_err(|e| format!("Failed to export audit logs: {}", e))
-                        .map_err(|e| e.into_error_data())?;
+                    let output = export_for_client(
+                        runtime.audit_service(),
+                        &state.client_id,
+                        filter_input,
+                        &format,
+                    )
+                    .map_err(|e| e.into_error_data())?;
 
                     Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
                 },
@@ -312,3 +355,6 @@ impl DbFluxServer {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;
