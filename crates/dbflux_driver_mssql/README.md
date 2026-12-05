@@ -290,6 +290,7 @@ Requires the `VIEW SERVER STATE` permission.
 
 ## Limitations
 
+- The read-only check (read-only profiles and MCP `read_query`) is a lexical T-SQL classifier, not a parser. A batch counts as a read only when it is a single `SELECT` or `WITH` statement with no other statement keyword, `INTO` clause or side-effect function outside comments, strings and quoted names. It cannot see what a called procedure or function does, and it refuses some harmless text, such as a column named like a statement keyword. The database role remains the boundary.
 - Analyzed query plans (actual rows and timings) are not supported yet; only the estimated plan from `SHOWPLAN_XML` is available.
 - The `required` mode's CA certificate is trusted in addition to the system
   trust store, not instead of it, so a certificate a public CA issued for

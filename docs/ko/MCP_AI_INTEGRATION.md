@@ -213,6 +213,8 @@ MCP 클라이언트는 절대 승인하거나 거부할 수 없습니다: `appro
 
 SQL Server, Turso, 외부 IPC 드라이버, DynamoDB, CloudWatch, InfluxDB는 읽기 전용을 강제할 수 없으며, Redis Cluster 연결과 `COMMAND INFO`에 응답하지 못하는 Redis 서버도 마찬가지입니다. 이러한 연결과, 세션에 이미 열린 트랜잭션이 있는 모든 연결에서는 스크립트가 `write`로 통제됩니다: 정책의 `write` 결정(Allow, Ask 또는 Deny)이 적용되고, 감사에는 `write`가 기록됩니다.
 
+SQL Server와 InfluxDB에서는 텍스트를 어휘적으로 읽어 등급을 정하며, 판단할 수 없으면 거부하는 방식(fail closed)입니다. SQL Server에서 배치는 주석, 문자열, 따옴표 이름 밖에 다른 문 키워드, `INTO` 절, 부작용이 있는 함수가 없는 단일 `SELECT` 또는 `WITH` 문일 때만 `read`입니다. T-SQL은 문 사이에 `;`가 필요 없고 알 수 없는 첫 단어가 실패해도 배치의 나머지를 실행하기 때문입니다. `EXPLAIN`, `DESC`, `DESCRIBE`, `SHOW`는 T-SQL이 아니므로 `read`보다 높은 등급이 됩니다. InfluxDB에서는 `SELECT ... INTO`, `;` 뒤의 모든 문(가장 위험한 문이 결정), 어떤 표기든 Flux `to()`, `host:` 인수, 순수 패키지 목록 밖의 Flux import가 `read`보다 높은 등급이 됩니다. 이 검사는 파서가 아니므로 호출되는 프로시저가 무엇을 하는지는 볼 수 없고, 문 키워드와 같은 이름의 열처럼 무해한 텍스트도 거부합니다. 데이터베이스 역할이 여전히 경계입니다.
+
 데이터베이스는 세션 안의 데이터 수정을 막지만, PostgreSQL과 MySQL의 읽기 전용 트랜잭션에서도 변경할 수 있는 임시 테이블은 예외이며, 외부 효과가 있는 함수는 막지 않습니다. 예를 들어 PostgreSQL의 `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend`, advisory lock, 그리고 MySQL의 `GET_LOCK`과 사용자 정의 함수가 그렇습니다. 읽기 전용 MCP 클라이언트의 경우 최소 권한 데이터베이스 자격 증명이 여전히 실제 경계입니다.
 
 편집기의 자동 새로고침도 같은 강제를 사용합니다. 드라이버가 읽기 전용을 강제할 수 없는 연결에서는 자동 새로고침이 Manual로 돌아갑니다.

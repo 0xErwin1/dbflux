@@ -148,6 +148,7 @@ Microsoft SQL Server 关系型数据库。
 
 ## 限制
 
+- 只读检查（只读配置文件和 MCP `read_query`）是词法层面的 T-SQL 分类器，不是解析器。批处理只有在是单条 `SELECT` 或 `WITH` 语句、且在注释、字符串和带引号的名称之外没有其他语句关键字、`INTO` 子句或带副作用的函数时才算读取。它看不到被调用的过程或函数做了什么，也会拒绝无害的文本，例如与语句关键字同名的列。数据库角色仍然是边界。
 - `required` 模式的 CA 证书是在系统信任库之外额外信任，而非替换它，因此公共 CA 为同一主机名签发的证书也能通过校验；tiberius 没有提供只信任指定 CA 的方式。文件必须使用 `.pem`、`.crt` 或 `.der` 扩展名，PEM 文件可包含多个证书（使用 rustls 的 tiberius）。`sqlserver://` URL 没有 CA 证书参数；ADO 与 JDBC 连接字符串则可改用 tiberius 的 `TrustServerCertificateCA=<路径>` 键，将它与 `TrustServerCertificate=true` 组合使用会报错失败。
 - 若登录握手（prelogin、TLS 与登录）在 15 秒内未完成，连接即放弃（tiberius 默认值）。查询没有时间限制。
 - 经 SSH 隧道时驱动程序连接的是 `127.0.0.1`，因此 `required` 模式下校验的服务器名也是它：为真实主机名签发的私有 CA 证书会在主机名校验时失败。

@@ -1,7 +1,9 @@
 use dbflux_core::{
-    DangerousQueryKind, EditorDiagnostic, LanguageService, SqlFormatDialect, ValidationResult,
-    detect_dangerous_sql, format_sql_text,
+    DangerousQueryKind, EditorDiagnostic, ExecutionClassification, LanguageService,
+    SqlFormatDialect, ValidationResult, detect_dangerous_sql, format_sql_text,
 };
+
+use crate::classify::classify_tsql_execution;
 
 /// Language service for T-SQL (Microsoft SQL Server).
 ///
@@ -13,6 +15,10 @@ use dbflux_core::{
 /// table hints like `WITH (NOLOCK)`, `OFFSET … ROWS FETCH NEXT … ROWS ONLY`,
 /// etc. The server is the source of truth for syntax validity; surfacing parser
 /// false-positives in the editor only adds noise.
+///
+/// Execution classification uses a T-SQL lexer (`classify`) because T-SQL needs
+/// no `;` between statements and runs the rest of a batch after an unknown
+/// first word fails.
 pub struct TSqlLanguageService;
 
 impl LanguageService for TSqlLanguageService {
@@ -22,6 +28,10 @@ impl LanguageService for TSqlLanguageService {
 
     fn detect_dangerous(&self, query: &str) -> Option<DangerousQueryKind> {
         detect_dangerous_sql(query)
+    }
+
+    fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
+        Some(classify_tsql_execution(query))
     }
 
     fn editor_diagnostics(&self, _query: &str) -> Vec<EditorDiagnostic> {

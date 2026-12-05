@@ -289,6 +289,8 @@ datos (en MongoDB y Redis la rechaza DBFlux, como muestra la tabla), y la llamad
 
 SQL Server, Turso, los drivers externos por IPC, DynamoDB, CloudWatch e
 InfluxDB no pueden aplicar solo lectura, ni tampoco las conexiones a Redis
+En SQL Server e InfluxDB la clase sale de una lectura léxica del texto que falla de forma cerrada. En SQL Server un lote es `read` solo si es una única sentencia `SELECT` o `WITH` sin otra palabra de sentencia, cláusula `INTO` ni función con efectos fuera de comentarios, cadenas y nombres entrecomillados, porque T-SQL no necesita `;` entre sentencias y ejecuta el resto del lote cuando falla una primera palabra desconocida: `EXPLAIN`, `DESC`, `DESCRIBE` y `SHOW` no son T-SQL y se clasifican por encima de `read`. En InfluxDB, `SELECT ... INTO`, cada sentencia tras un `;` (decide la más peligrosa), el `to()` de Flux con cualquier grafía, un argumento `host:` y cualquier import de Flux fuera de una lista corta de paquetes puros se clasifican por encima de `read`. La comprobación no es un analizador: no ve qué hace un procedimiento al que se llama y también rechaza texto inofensivo, como una columna con nombre de palabra de sentencia. El rol de la base de datos sigue siendo el límite.
+
 Cluster ni los servidores Redis que no responden a `COMMAND INFO`. En esas conexiones, y en
 cualquier conexión cuya sesión ya tenga una transacción abierta, el script se
 gobierna como `write`: se aplica la decisión de la policy para `write` (Allow,
