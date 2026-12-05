@@ -9,7 +9,7 @@ pub use code_generation::{
     AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest, AlterColumnRequest,
     CodeGenCapabilities, CodeGenerator, CreateIndexRequest, CreateTypeRequest, DdlRejection,
     DefaultSpec, DropColumnRequest, DropForeignKeyRequest, DropIndexRequest, DropTypeRequest,
-    NoOpCodeGenerator, OwnedDefaultSpec, PreparedTableAlter, ReindexRequest,
+    NoOpCodeGenerator, OwnedDefaultSpec, PreparedTableAlter, ReindexRequest, RenameColumnRequest,
     TableAlterExpectedColumn, TableAlterOperation, TableAlterOutcome, TableAlterPlanner,
     TableAlterPreview, TableAlterRequest, TableAlterRoute, TypeAttributeDefinition, TypeDefinition,
     validate_ddl_fragment,

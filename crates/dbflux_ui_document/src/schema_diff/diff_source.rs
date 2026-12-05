@@ -439,6 +439,49 @@ mod tests {
     // -- Managed table-alter selection ----------------------------------------
 
     #[test]
+    fn rename_alone_stays_on_the_generated_sql_route_with_a_planner() {
+        let selected = vec![risked(
+            SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            },
+            ExecutionClassification::Admin,
+        )];
+
+        let route = select_table_alter_route(table(), &selected, true).unwrap();
+
+        assert_eq!(route, SelectedTableAlterRoute::Legacy);
+    }
+
+    #[test]
+    fn rename_mixed_into_a_managed_alteration_is_refused_with_a_reason() {
+        let selected = vec![
+            risked(
+                SchemaChange::ColumnRenamed {
+                    from: "name".to_string(),
+                    to: "full_name".to_string(),
+                },
+                ExecutionClassification::Admin,
+            ),
+            risked(
+                SchemaChange::NullabilityChanged {
+                    column: "status".to_string(),
+                    before: true,
+                    after: false,
+                },
+                ExecutionClassification::Admin,
+            ),
+        ];
+
+        let reason = select_table_alter_route(table(), &selected, true).unwrap_err();
+
+        assert!(
+            reason.contains("renaming column name to full_name"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn planner_opt_in_routes_selected_alter_to_a_normalized_managed_request() {
         let selected = vec![
             risked(

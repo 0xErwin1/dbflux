@@ -36,6 +36,7 @@ bitflags! {
         const ADD_COLUMN = 1 << 15;
         const DROP_COLUMN = 1 << 16;
         const ALTER_COLUMN = 1 << 17;
+        const RENAME_COLUMN = 1 << 18;
 
         // Common combinations
         const INDEXES = Self::CREATE_INDEX.bits() | Self::DROP_INDEX.bits();
@@ -183,6 +184,14 @@ pub struct DropColumnRequest<'a> {
     pub table_name: &'a str,
     pub schema_name: Option<&'a str>,
     pub column_name: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenameColumnRequest<'a> {
+    pub table_name: &'a str,
+    pub schema_name: Option<&'a str>,
+    pub from_column: &'a str,
+    pub to_column: &'a str,
 }
 
 /// The desired state of a column's default when altering it.
@@ -419,6 +428,13 @@ pub trait CodeGenerator: Send + Sync {
     fn generate_alter_column(
         &self,
         _request: &AlterColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    fn generate_rename_column(
+        &self,
+        _request: &RenameColumnRequest,
     ) -> Result<Vec<String>, DdlRejection> {
         Err(DdlRejection::unsupported())
     }
@@ -682,6 +698,21 @@ mod tests {
         };
 
         let result = generator.generate_alter_column(&request);
+
+        assert_eq!(result, Err(DdlRejection::unsupported()));
+    }
+
+    #[test]
+    fn default_generate_rename_column_rejects_as_unsupported() {
+        let generator = NoOpCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            from_column: "age",
+            to_column: "years",
+        };
+
+        let result = generator.generate_rename_column(&request);
 
         assert_eq!(result, Err(DdlRejection::unsupported()));
     }

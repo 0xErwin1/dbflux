@@ -26,6 +26,7 @@ Popular open-source relational database.
 - Row inserts and updates accept SQL expressions (`NOW()`, `UUID()`, `DEFAULT`) in a cell, written verbatim instead of as a quoted literal.
 - Sends the `program_name` connection attribute as `dbflux/<version>`, visible in `performance_schema.session_connect_attrs`.
 - Write-privilege probe: after connecting, checks `@@read_only`/`@@super_read_only` and `SHOW GRANTS` for the current user to detect a read-only replica or a role without `INSERT`/`UPDATE`/`DELETE` grants, tightening the resolved mutation policy to read-only when the server would reject writes anyway (side-effect free; falls back to `@@read_only` alone on MariaDB, which has no `@@super_read_only`).
+- Column rename through the schema diff: `ALTER TABLE ... RENAME COLUMN ... TO ...` (`CodeGenerator::generate_rename_column`), classified as `Admin`. Requires MySQL 8.0+ or MariaDB 10.5.2+.
 - Batched primary-key row lookup (`fetch_rows_by_pks`): one `WHERE pk IN (...)` statement per chunk of at most 100 values, with an optional column projection; used to resolve foreign-key labels in the data grid.
 
 ### Instance Metrics

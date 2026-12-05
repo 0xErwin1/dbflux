@@ -3,7 +3,7 @@ use std::sync::Arc;
 use dbflux_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenerator, Connection, DdlRejection, DefaultSpec,
     DropColumnRequest, EventCategory, EventOutcome, EventRecord, EventSeverity, EventSink,
-    MutationPolicy, QueryRequest, ReadOnlyReason, RiskedChange, SchemaChange,
+    MutationPolicy, QueryRequest, ReadOnlyReason, RenameColumnRequest, RiskedChange, SchemaChange,
     TableCreationMetadata, TableInfo, TableRef, TransactionVocab,
 };
 
@@ -124,11 +124,21 @@ pub(crate) fn build_statements_for_change(
                 column_name: &column.name,
             })
         }
-        SchemaChange::ColumnTypeChanged { before, after } => {
+        SchemaChange::ColumnRenamed { from, to } => {
+            code_generator.generate_rename_column(&RenameColumnRequest {
+                table_name: &table.name,
+                schema_name: table.schema.as_deref(),
+                from_column: from,
+                to_column: to,
+            })
+        }
+        // Statements run in change order, so a column renamed earlier in the
+        // same apply is addressed by its new name.
+        SchemaChange::ColumnTypeChanged { after, .. } => {
             code_generator.generate_alter_column(&AlterColumnRequest {
                 table_name: &table.name,
                 schema_name: table.schema.as_deref(),
-                column_name: &before.name,
+                column_name: &after.name,
                 new_type: Some(after.type_name.as_str()),
                 nullable: None,
                 default: None,
@@ -946,6 +956,16 @@ mod tests {
                 )])
             }
 
+            fn generate_rename_column(
+                &self,
+                request: &dbflux_core::RenameColumnRequest,
+            ) -> Result<Vec<String>, DdlRejection> {
+                Ok(vec![format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                    request.table_name, request.from_column, request.to_column
+                )])
+            }
+
             fn generate_alter_column(
                 &self,
                 request: &AlterColumnRequest,
@@ -980,6 +1000,41 @@ mod tests {
             let change = SchemaChange::ColumnRemoved(column("email", "text", true, None));
             let stmts = build_statements_for_change(&table(), &change, &StubCodeGenerator).unwrap();
             assert_eq!(stmts, vec!["ALTER TABLE users DROP COLUMN email"]);
+        }
+
+        #[test]
+        fn column_renamed_maps_to_generate_rename_column() {
+            let change = SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            };
+            let stmts = build_statements_for_change(&table(), &change, &StubCodeGenerator).unwrap();
+            assert_eq!(
+                stmts,
+                vec!["ALTER TABLE users RENAME COLUMN name TO full_name"]
+            );
+        }
+
+        #[test]
+        fn type_change_on_a_renamed_column_addresses_the_new_name() {
+            let change = SchemaChange::ColumnTypeChanged {
+                before: column("name", "text", true, None),
+                after: column("full_name", "varchar(80)", true, None),
+            };
+            let stmts = build_statements_for_change(&table(), &change, &StubCodeGenerator).unwrap();
+            assert!(stmts[0].starts_with("ALTER TABLE users ALTER COLUMN full_name "));
+        }
+
+        #[test]
+        fn column_renamed_without_a_driver_generator_is_a_named_rejection() {
+            let change = SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            };
+            let rejection =
+                build_statements_for_change(&table(), &change, &dbflux_core::NoOpCodeGenerator)
+                    .unwrap_err();
+            assert_eq!(rejection, DdlRejection::unsupported());
         }
 
         #[test]

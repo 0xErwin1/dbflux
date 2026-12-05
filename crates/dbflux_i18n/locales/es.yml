@@ -3757,6 +3757,7 @@ document:
     change:
       column_added: "Agregar columna %{name} %{type_name}"
       column_removed: "Eliminar columna %{name}"
+      column_renamed: "Renombrar columna %{from} a %{to}"
       default_dropped: "Eliminar el valor predeterminado de %{column}"
       default_set: "Establecer el valor predeterminado de %{column} en %{value}"
       foreign_key_changed: Cambiar claves foráneas
@@ -4577,6 +4578,7 @@ modals:
     change:
       new_column: columna nueva
       removed: eliminada
+      renamed: renombrada
       type_changed: tipo modificado
       nullability_changed: nulabilidad modificada
       pk_changed: PK modificada

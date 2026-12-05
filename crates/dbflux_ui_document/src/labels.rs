@@ -1302,6 +1302,11 @@ pub(crate) fn schema_change_description(change: &dbflux_core::SchemaChange) -> S
             "document.schema_diff.change.column_removed",
             name = column.name.as_str()
         ),
+        SchemaChange::ColumnRenamed { from, to } => dbflux_i18n::t!(
+            "document.schema_diff.change.column_renamed",
+            from = from.as_str(),
+            to = to.as_str()
+        ),
         SchemaChange::ColumnTypeChanged { before, after } => dbflux_i18n::t!(
             "document.schema_diff.change.type_changed",
             column = before.name.as_str(),
@@ -5432,6 +5437,10 @@ mod tests {
         vec![
             SchemaChange::ColumnAdded(column("email", "text")),
             SchemaChange::ColumnRemoved(column("legacy", "text")),
+            SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            },
             SchemaChange::ColumnTypeChanged {
                 before: column("id", "integer"),
                 after: column("id", "bigint"),
@@ -5471,6 +5480,7 @@ mod tests {
         let expected = [
             "Add column email text",
             "Drop column legacy",
+            "Rename column name to full_name",
             "Change id type integer → bigint",
             "Make email nullable",
             "Make email NOT NULL",
@@ -5496,6 +5506,7 @@ mod tests {
         const SCHEMA_CHANGE_KEYS: &[&str] = &[
             "document.schema_diff.change.column_added",
             "document.schema_diff.change.column_removed",
+            "document.schema_diff.change.column_renamed",
             "document.schema_diff.change.default_dropped",
             "document.schema_diff.change.default_set",
             "document.schema_diff.change.foreign_key_changed",

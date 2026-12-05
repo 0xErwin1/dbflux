@@ -3757,6 +3757,7 @@ document:
     change:
       column_added: "열 추가: %{name} %{type_name}"
       column_removed: "열 삭제: %{name}"
+      column_renamed: "열 이름 변경: %{from} → %{to}"
       default_dropped: "%{column}의 기본값 삭제"
       default_set: "%{column}의 기본값을 %{value}(으)로 설정"
       foreign_key_changed: 외래 키 변경
@@ -4577,6 +4578,7 @@ modals:
     change:
       new_column: 새 컬럼
       removed: 삭제됨
+      renamed: 이름 변경됨
       type_changed: 타입 변경
       nullability_changed: NULL 허용 여부 변경
       pk_changed: PK 변경

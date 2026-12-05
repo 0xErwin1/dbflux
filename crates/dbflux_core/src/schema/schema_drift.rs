@@ -45,6 +45,13 @@ impl From<&IndexInfo> for IndexSnapshot {
 pub enum SchemaChange {
     ColumnAdded(ColumnSnapshot),
     ColumnRemoved(ColumnSnapshot),
+    /// A column renamed in place. Only produced when the caller supplies an
+    /// explicit rename map; any type, nullability or default change on the
+    /// same column is reported separately under the new name.
+    ColumnRenamed {
+        from: String,
+        to: String,
+    },
     ColumnTypeChanged {
         before: ColumnSnapshot,
         after: ColumnSnapshot,
@@ -167,6 +174,11 @@ pub fn normalize_selected_table_alter(
                 return unsupported_selected_change(format!(
                     "adding column {} cannot be mixed into a table alteration request",
                     column.name
+                ));
+            }
+            SchemaChange::ColumnRenamed { from, to } => {
+                return unsupported_selected_change(format!(
+                    "renaming column {from} to {to} cannot be mixed into a table alteration request"
                 ));
             }
             SchemaChange::PrimaryKeyChanged { .. }
@@ -322,47 +334,207 @@ fn validate_identifier(value: &str, kind: &str) -> Result<(), TableAlterNormaliz
     Ok(())
 }
 
+/// Explicit column rename intent for one table: original column name -> new name.
+///
+/// A rename is never inferred from the two snapshots; the caller states it.
+/// An entry whose source and target are equal is ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnRenames {
+    renames: std::collections::BTreeMap<String, String>,
+}
+
+impl ColumnRenames {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that `from` (a column of the before snapshot) becomes `to`.
+    /// Recording the same `from` again replaces its target.
+    pub fn insert(&mut self, from: impl Into<String>, to: impl Into<String>) {
+        self.renames.insert(from.into(), to.into());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.renames.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.renames
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+    }
+
+    fn target_of<'a>(&'a self, name: &'a str) -> &'a str {
+        self.renames.get(name).map_or(name, String::as_str)
+    }
+}
+
+/// Column renames for several tables, keyed by the table's `(schema, name)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaRenames {
+    tables: Vec<(TableRef, ColumnRenames)>,
+}
+
+impl SchemaRenames {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the renames for `table`, replacing any previously recorded for it.
+    pub fn insert(&mut self, table: TableRef, renames: ColumnRenames) {
+        match self
+            .tables
+            .iter_mut()
+            .find(|(existing, _)| *existing == table)
+        {
+            Some(entry) => entry.1 = renames,
+            None => self.tables.push((table, renames)),
+        }
+    }
+
+    fn for_table(&self, schema: Option<&str>, name: &str) -> Option<&ColumnRenames> {
+        self.tables
+            .iter()
+            .find(|(table, _)| table.schema.as_deref() == schema && table.name == name)
+            .map(|(_, renames)| renames)
+    }
+}
+
+/// Why a rename map cannot be applied to a pair of snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnRenameError {
+    /// The original column does not exist in the before snapshot.
+    SourceColumnMissing { from: String },
+    /// The new column does not exist in the after snapshot.
+    TargetColumnMissing { from: String, to: String },
+    /// Two before columns would end up with the same name in the after snapshot.
+    DuplicateTarget { to: String },
+    /// Renames were given for a table that is not present in both snapshots.
+    UnknownTable { table: String },
+}
+
+impl std::fmt::Display for ColumnRenameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SourceColumnMissing { from } => {
+                write!(
+                    f,
+                    "cannot rename column {from}: it does not exist before the change"
+                )
+            }
+            Self::TargetColumnMissing { from, to } => write!(
+                f,
+                "cannot rename column {from} to {to}: {to} does not exist after the change"
+            ),
+            Self::DuplicateTarget { to } => write!(
+                f,
+                "more than one column would be named {to}: a rename target must be unique"
+            ),
+            Self::UnknownTable { table } => write!(
+                f,
+                "renames were given for table {table}, which is not present before and after"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ColumnRenameError {}
+
+fn column_snapshots(table: &TableInfo) -> Vec<ColumnSnapshot> {
+    table
+        .columns
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|c| ColumnSnapshot {
+            name: c.name.clone(),
+            type_name: c.type_name.clone(),
+            nullable: c.nullable,
+            is_primary_key: c.is_primary_key,
+            default_value: c.default_value.clone(),
+        })
+        .collect()
+}
+
+fn validate_renames(
+    before_cols: &[ColumnSnapshot],
+    after_cols: &[ColumnSnapshot],
+    renames: &ColumnRenames,
+) -> Result<(), ColumnRenameError> {
+    for (from, to) in renames.iter() {
+        if !before_cols.iter().any(|c| c.name == from) {
+            return Err(ColumnRenameError::SourceColumnMissing {
+                from: from.to_string(),
+            });
+        }
+        if !after_cols.iter().any(|c| c.name == to) {
+            return Err(ColumnRenameError::TargetColumnMissing {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
+        }
+    }
+
+    let mut targets = std::collections::BTreeSet::new();
+    for column in before_cols {
+        let target = renames.target_of(&column.name);
+        if !targets.insert(target) {
+            return Err(ColumnRenameError::DuplicateTarget {
+                to: target.to_string(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 /// Compute the list of schema changes between `before` and `after` for one table.
 ///
 /// Both arguments are expected to have their `columns` and `foreign_keys` fields
 /// populated (`Some`). If either is `None`, that aspect is treated as an empty
 /// set and any difference relative to the other snapshot is reported accordingly.
+///
+/// Columns are matched by name, so a renamed column is reported as a removal
+/// plus an addition. Use [`diff_table_info_with_renames`] to state a rename.
 pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChange> {
+    // An empty rename map names no column, so validation cannot fail.
+    diff_table_info_with_renames(before, after, &ColumnRenames::new()).unwrap_or_default()
+}
+
+/// Like [`diff_table_info`], with explicit column renames.
+///
+/// A column listed in `renames` is matched to its new name, emits
+/// [`SchemaChange::ColumnRenamed`] and has its type, nullability and default
+/// compared against the new column; those changes carry the new name. A primary
+/// key change caused only by renaming a key column is not reported.
+///
+/// The map is rejected when a source column is absent from `before`, a target
+/// column is absent from `after`, or two columns would share a target name.
+pub fn diff_table_info_with_renames(
+    before: &TableInfo,
+    after: &TableInfo,
+    renames: &ColumnRenames,
+) -> Result<Vec<SchemaChange>, ColumnRenameError> {
     let mut changes = Vec::new();
 
-    let before_cols: Vec<ColumnSnapshot> = before
-        .columns
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| ColumnSnapshot {
-            name: c.name.clone(),
-            type_name: c.type_name.clone(),
-            nullable: c.nullable,
-            is_primary_key: c.is_primary_key,
-            default_value: c.default_value.clone(),
-        })
-        .collect();
+    let before_cols = column_snapshots(before);
+    let after_cols = column_snapshots(after);
 
-    let after_cols: Vec<ColumnSnapshot> = after
-        .columns
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| ColumnSnapshot {
-            name: c.name.clone(),
-            type_name: c.type_name.clone(),
-            nullable: c.nullable,
-            is_primary_key: c.is_primary_key,
-            default_value: c.default_value.clone(),
-        })
-        .collect();
+    validate_renames(&before_cols, &after_cols, renames)?;
 
-    // Detect removed and changed columns (iterate before).
+    // Detect removed, renamed and changed columns (iterate before).
     for bc in &before_cols {
-        match after_cols.iter().find(|ac| ac.name == bc.name) {
+        let target = renames.target_of(&bc.name);
+        match after_cols.iter().find(|ac| ac.name == target) {
             None => changes.push(SchemaChange::ColumnRemoved(bc.clone())),
             Some(ac) => {
+                if target != bc.name {
+                    changes.push(SchemaChange::ColumnRenamed {
+                        from: bc.name.clone(),
+                        to: ac.name.clone(),
+                    });
+                }
+
                 if ac.type_name != bc.type_name {
                     changes.push(SchemaChange::ColumnTypeChanged {
                         before: bc.clone(),
@@ -377,7 +549,7 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
                 // apply plan would silently keep the column nullable.
                 if ac.nullable != bc.nullable {
                     changes.push(SchemaChange::NullabilityChanged {
-                        column: bc.name.clone(),
+                        column: ac.name.clone(),
                         before: bc.nullable,
                         after: ac.nullable,
                     });
@@ -385,7 +557,7 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
 
                 if ac.default_value != bc.default_value {
                     changes.push(SchemaChange::DefaultChanged {
-                        column: bc.name.clone(),
+                        column: ac.name.clone(),
                         before: bc.default_value.clone(),
                         after: ac.default_value.clone(),
                     });
@@ -394,18 +566,26 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
         }
     }
 
-    // Detect added columns (in after but not in before).
+    // Detect added columns (in after but not the target of a before column).
     for ac in &after_cols {
-        if !before_cols.iter().any(|bc| bc.name == ac.name) {
+        if !before_cols
+            .iter()
+            .any(|bc| renames.target_of(&bc.name) == ac.name)
+        {
             changes.push(SchemaChange::ColumnAdded(ac.clone()));
         }
     }
 
-    // Detect primary key set changes.
+    // Detect primary key set changes, comparing before's key columns under
+    // their new names so a rename alone never reads as a key change.
     let before_pks: Vec<String> = before_cols
         .iter()
         .filter(|c| c.is_primary_key)
         .map(|c| c.name.clone())
+        .collect();
+    let before_pks_renamed: Vec<&str> = before_pks
+        .iter()
+        .map(|name| renames.target_of(name))
         .collect();
 
     let after_pks: Vec<String> = after_cols
@@ -414,7 +594,7 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
         .map(|c| c.name.clone())
         .collect();
 
-    if before_pks != after_pks {
+    if !before_pks_renamed.iter().eq(after_pks.iter()) {
         changes.push(SchemaChange::PrimaryKeyChanged {
             before: before_pks,
             after: after_pks,
@@ -455,7 +635,7 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
         }
     }
 
-    changes
+    Ok(changes)
 }
 
 /// Comparable, order-independent identity for a foreign key: the fields that
@@ -497,6 +677,7 @@ fn classify_schema_change(change: &SchemaChange) -> dbflux_policy::ExecutionClas
             safe: column.nullable || column.default_value.is_some(),
         },
         SchemaChange::ColumnRemoved(_) => SchemaAlterKind::DropColumn,
+        SchemaChange::ColumnRenamed { .. } => SchemaAlterKind::RenameColumn,
         SchemaChange::ColumnTypeChanged { .. } => SchemaAlterKind::AlterColumn,
         SchemaChange::NullabilityChanged { .. } => SchemaAlterKind::AlterColumn,
         SchemaChange::DefaultChanged { .. } => SchemaAlterKind::AlterColumn,
@@ -543,6 +724,32 @@ fn table_identity(table: &TableInfo) -> (Option<&str>, &str) {
 /// classified into a `RiskedChange` via `classify_schema_change`. Identical
 /// schemas yield an empty diff.
 pub fn diff_schema(before: &[TableInfo], after: &[TableInfo]) -> Vec<TableChange> {
+    // An empty rename set names no table or column, so validation cannot fail.
+    diff_schema_with_renames(before, after, &SchemaRenames::new()).unwrap_or_default()
+}
+
+/// Like [`diff_schema`], with explicit per-table column renames.
+///
+/// Renames given for a table that is not present in both snapshots, or an
+/// invalid map for a matched table, reject the whole diff.
+pub fn diff_schema_with_renames(
+    before: &[TableInfo],
+    after: &[TableInfo],
+    renames: &SchemaRenames,
+) -> Result<Vec<TableChange>, ColumnRenameError> {
+    for (table, _) in &renames.tables {
+        let in_both = [before, after].iter().all(|side| {
+            side.iter()
+                .any(|info| table_identity(info) == (table.schema.as_deref(), table.name.as_str()))
+        });
+        if !in_both {
+            return Err(ColumnRenameError::UnknownTable {
+                table: table.name.clone(),
+            });
+        }
+    }
+
+    let no_renames = ColumnRenames::new();
     let mut table_changes = Vec::new();
 
     for before_table in before {
@@ -558,7 +765,11 @@ pub fn diff_schema(before: &[TableInfo], after: &[TableInfo]) -> Vec<TableChange
                 }));
             }
             Some(after_table) => {
-                let raw_changes = diff_table_info(before_table, after_table);
+                let table_renames = renames
+                    .for_table(before_table.schema.as_deref(), &before_table.name)
+                    .unwrap_or(&no_renames);
+                let raw_changes =
+                    diff_table_info_with_renames(before_table, after_table, table_renames)?;
                 if raw_changes.is_empty() {
                     continue;
                 }
@@ -593,7 +804,7 @@ pub fn diff_schema(before: &[TableInfo], after: &[TableInfo]) -> Vec<TableChange
         }
     }
 
-    table_changes
+    Ok(table_changes)
 }
 
 #[cfg(test)]
@@ -1342,5 +1553,233 @@ mod tests {
             classify_table_removed(),
             ExecutionClassification::AdminDestructive
         );
+    }
+
+    fn renames(pairs: &[(&str, &str)]) -> ColumnRenames {
+        let mut map = ColumnRenames::new();
+        for (from, to) in pairs {
+            map.insert(*from, *to);
+        }
+        map
+    }
+
+    #[test]
+    fn rename_emits_column_renamed_not_drop_plus_add() {
+        let before = make_table(vec![
+            col("id", "integer", false, true),
+            col("name", "text", true, false),
+        ]);
+        let after = make_table(vec![
+            col("id", "integer", false, true),
+            col("full_name", "text", true, false),
+        ]);
+
+        let changes =
+            diff_table_info_with_renames(&before, &after, &renames(&[("name", "full_name")]))
+                .expect("a valid rename map should diff");
+
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(
+            &changes[0],
+            SchemaChange::ColumnRenamed { from, to } if from == "name" && to == "full_name"
+        ));
+    }
+
+    #[test]
+    fn rename_with_type_change_reports_type_change_under_new_name() {
+        let before = make_table(vec![col("name", "text", true, false)]);
+        let after = make_table(vec![col("full_name", "varchar(80)", false, false)]);
+
+        let changes =
+            diff_table_info_with_renames(&before, &after, &renames(&[("name", "full_name")]))
+                .expect("a valid rename map should diff");
+
+        assert!(matches!(&changes[0], SchemaChange::ColumnRenamed { .. }));
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::ColumnTypeChanged { before, after }
+                if before.name == "name" && after.name == "full_name"
+        )));
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::NullabilityChanged { column, .. } if column == "full_name"
+        )));
+        assert!(!changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::ColumnAdded(_) | SchemaChange::ColumnRemoved(_)
+        )));
+    }
+
+    #[test]
+    fn rename_with_default_change_reports_default_under_new_name() {
+        let before = make_table(vec![col("name", "text", true, false)]);
+        let after = make_table(vec![col_with_default(
+            "full_name",
+            "text",
+            true,
+            false,
+            Some("'x'"),
+        )]);
+
+        let changes =
+            diff_table_info_with_renames(&before, &after, &renames(&[("name", "full_name")]))
+                .expect("a valid rename map should diff");
+
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::DefaultChanged { column, .. } if column == "full_name"
+        )));
+    }
+
+    #[test]
+    fn renaming_a_primary_key_column_is_not_a_primary_key_change() {
+        let before = make_table(vec![
+            col("id", "integer", false, true),
+            col("a", "text", true, false),
+        ]);
+        let after = make_table(vec![
+            col("user_id", "integer", false, true),
+            col("a", "text", true, false),
+        ]);
+
+        let changes = diff_table_info_with_renames(&before, &after, &renames(&[("id", "user_id")]))
+            .expect("a valid rename map should diff");
+
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(&changes[0], SchemaChange::ColumnRenamed { .. }));
+    }
+
+    #[test]
+    fn real_primary_key_change_is_still_reported_with_a_rename() {
+        let before = make_table(vec![
+            col("id", "integer", false, true),
+            col("a", "text", false, false),
+        ]);
+        let after = make_table(vec![
+            col("user_id", "integer", false, false),
+            col("a", "text", false, true),
+        ]);
+
+        let changes = diff_table_info_with_renames(&before, &after, &renames(&[("id", "user_id")]))
+            .expect("a valid rename map should diff");
+
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::PrimaryKeyChanged { before, after }
+                if before == &["id".to_string()] && after == &["a".to_string()]
+        )));
+    }
+
+    #[test]
+    fn invalid_rename_maps_are_rejected_with_a_reason() {
+        let before = make_table(vec![
+            col("a", "text", true, false),
+            col("b", "text", true, false),
+        ]);
+        let after = make_table(vec![
+            col("c", "text", true, false),
+            col("b", "text", true, false),
+        ]);
+
+        let missing_source =
+            diff_table_info_with_renames(&before, &after, &renames(&[("zzz", "c")]))
+                .expect_err("unknown source column must be rejected");
+        assert_eq!(
+            missing_source,
+            ColumnRenameError::SourceColumnMissing { from: "zzz".into() }
+        );
+        assert!(missing_source.to_string().contains("zzz"));
+
+        let missing_target =
+            diff_table_info_with_renames(&before, &after, &renames(&[("a", "nope")]))
+                .expect_err("unknown target column must be rejected");
+        assert_eq!(
+            missing_target,
+            ColumnRenameError::TargetColumnMissing {
+                from: "a".into(),
+                to: "nope".into()
+            }
+        );
+
+        let collides = diff_table_info_with_renames(&before, &after, &renames(&[("a", "b")]))
+            .expect_err("renaming onto an existing column must be rejected");
+        assert_eq!(
+            collides,
+            ColumnRenameError::DuplicateTarget { to: "b".into() }
+        );
+
+        let duplicate = diff_table_info_with_renames(
+            &before,
+            &make_table(vec![col("c", "text", true, false)]),
+            &renames(&[("a", "c"), ("b", "c")]),
+        )
+        .expect_err("two columns renamed to one target must be rejected");
+        assert_eq!(
+            duplicate,
+            ColumnRenameError::DuplicateTarget { to: "c".into() }
+        );
+    }
+
+    #[test]
+    fn empty_rename_map_matches_the_name_based_diff() {
+        let before = make_table(vec![col("name", "text", true, false)]);
+        let after = make_table(vec![col("full_name", "text", true, false)]);
+
+        let changes = diff_table_info_with_renames(&before, &after, &ColumnRenames::new())
+            .expect("an empty map is always valid");
+
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, SchemaChange::ColumnRemoved(_)))
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, SchemaChange::ColumnAdded(_)))
+        );
+        assert_eq!(changes.len(), diff_table_info(&before, &after).len());
+    }
+
+    #[test]
+    fn diff_schema_with_renames_classifies_rename_as_admin() {
+        use dbflux_policy::ExecutionClassification;
+
+        let before = vec![make_table(vec![col("name", "text", true, false)])];
+        let after = vec![make_table(vec![col("full_name", "text", true, false)])];
+        let mut schema_renames = SchemaRenames::new();
+        schema_renames.insert(
+            TableRef {
+                schema: Some("public".to_string()),
+                name: "users".to_string(),
+            },
+            renames(&[("name", "full_name")]),
+        );
+
+        let changes = diff_schema_with_renames(&before, &after, &schema_renames)
+            .expect("a valid rename map should diff");
+
+        let [TableChange::TableModified { changes, .. }] = changes.as_slice() else {
+            panic!("expected one modified table");
+        };
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(
+            changes[0].change,
+            SchemaChange::ColumnRenamed { .. }
+        ));
+        assert_eq!(changes[0].risk, ExecutionClassification::Admin);
+    }
+
+    #[test]
+    fn diff_schema_with_renames_rejects_renames_for_an_unknown_table() {
+        let before = vec![make_table(vec![col("name", "text", true, false)])];
+        let after = before.clone();
+        let mut schema_renames = SchemaRenames::new();
+        schema_renames.insert(TableRef::new("ghost"), renames(&[("a", "b")]));
+
+        let error = diff_schema_with_renames(&before, &after, &schema_renames)
+            .expect_err("renames for a table absent from the diff must be rejected");
+
+        assert!(error.to_string().contains("ghost"));
     }
 }

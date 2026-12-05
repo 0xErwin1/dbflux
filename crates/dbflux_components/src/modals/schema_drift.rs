@@ -243,7 +243,8 @@ fn change_tone(change: &SchemaChange) -> BadgeTone {
     match change {
         SchemaChange::ColumnAdded(_) | SchemaChange::IndexAdded(_) => BadgeTone::Success,
         SchemaChange::ColumnRemoved(_) | SchemaChange::IndexRemoved(_) => BadgeTone::Danger,
-        SchemaChange::ColumnTypeChanged { .. }
+        SchemaChange::ColumnRenamed { .. }
+        | SchemaChange::ColumnTypeChanged { .. }
         | SchemaChange::NullabilityChanged { .. }
         | SchemaChange::PrimaryKeyChanged { .. }
         | SchemaChange::ForeignKeyChanged
@@ -267,6 +268,12 @@ fn change_cells(change: &SchemaChange) -> (String, String, String, String) {
             snap_label(snap),
             dash,
             dbflux_i18n::t!("modals.schema_drift.change.removed"),
+        ),
+        SchemaChange::ColumnRenamed { from, to } => (
+            from.clone(),
+            from.clone(),
+            to.clone(),
+            dbflux_i18n::t!("modals.schema_drift.change.renamed"),
         ),
         SchemaChange::ColumnTypeChanged { before, after } => (
             before.name.clone(),

@@ -3757,6 +3757,7 @@ document:
     change:
       column_added: "Add column %{name} %{type_name}"
       column_removed: "Drop column %{name}"
+      column_renamed: "Rename column %{from} to %{to}"
       default_dropped: "Drop default on %{column}"
       default_set: "Set default on %{column} to %{value}"
       foreign_key_changed: Change foreign keys
@@ -4577,6 +4578,7 @@ modals:
     change:
       new_column: new column
       removed: removed
+      renamed: renamed
       type_changed: type changed
       nullability_changed: nullability changed
       pk_changed: PK changed

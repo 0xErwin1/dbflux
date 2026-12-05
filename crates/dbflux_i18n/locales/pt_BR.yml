@@ -3754,6 +3754,7 @@ document:
     change:
       column_added: "Adicionar coluna %{name} %{type_name}"
       column_removed: "Remover coluna %{name}"
+      column_renamed: "Renomear coluna %{from} para %{to}"
       default_dropped: "Remover o valor padrão de %{column}"
       default_set: "Definir o valor padrão de %{column} como %{value}"
       foreign_key_changed: Alterar chaves estrangeiras
@@ -4571,6 +4572,7 @@ modals:
     change:
       new_column: nova coluna
       removed: removida
+      renamed: renomeada
       type_changed: tipo alterado
       nullability_changed: anulabilidade alterada
       pk_changed: PK alterada

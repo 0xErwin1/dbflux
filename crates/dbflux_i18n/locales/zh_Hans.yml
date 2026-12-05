@@ -3757,6 +3757,7 @@ document:
     change:
       column_added: "添加列 %{name} %{type_name}"
       column_removed: "删除列 %{name}"
+      column_renamed: "将列 %{from} 重命名为 %{to}"
       default_dropped: "删除 %{column} 上的默认值"
       default_set: "将 %{column} 的默认值设为 %{value}"
       foreign_key_changed: 更改外键
@@ -4577,6 +4578,7 @@ modals:
     change:
       new_column: 新列
       removed: 已移除
+      renamed: 已重命名
       type_changed: 类型已更改
       nullability_changed: 可空性已更改
       pk_changed: 主键已更改
