@@ -95,13 +95,32 @@ enum TokenKind {
 #[derive(Clone, Debug)]
 struct Token {
     kind: TokenKind,
+    /// The uppercased content of a quoted identifier (`"x"`, `` `x` ``, `[x]`).
+    /// String literals and dollar-quoted bodies keep `None`.
+    identifier_text: Option<String>,
 }
 
 impl Token {
+    fn new(kind: TokenKind) -> Self {
+        Self {
+            kind,
+            identifier_text: None,
+        }
+    }
+
     fn word(&self) -> Option<&str> {
         match &self.kind {
             TokenKind::Word(word) => Some(word),
             _ => None,
+        }
+    }
+
+    /// The name this token spells: an unquoted word or a quoted identifier.
+    fn name(&self) -> Option<&str> {
+        match &self.kind {
+            TokenKind::Word(word) => Some(word),
+            TokenKind::Quoted => self.identifier_text.as_deref(),
+            TokenKind::Symbol(_) => None,
         }
     }
 
@@ -116,12 +135,18 @@ impl Token {
 /// This is a lexical heuristic, not a security boundary on its own. It finds
 /// writes hidden in data-modifying CTEs, `EXPLAIN ANALYZE`, `INTO` clauses,
 /// locking reads and multi-statement batches. Dynamic SQL (`DO`, `EXEC`,
-/// `EXECUTE`, also when hidden in a T-SQL batch without `;`) and statements
-/// that write local files (`COPY ... TO`, `EXPORT DATABASE`, `VACUUM INTO`)
-/// are `Admin`. A call to a known side-effect function escalates the
-/// statement: `SIDE_EFFECT_ADMIN_FUNCTIONS` (`dblink_exec`,
-/// `pg_terminate_backend`, `lo_export`, ...) to `Admin`, and the sequence
-/// functions `setval` / `nextval` to `Write`. It still cannot see side
+/// `EXECUTE`, also when hidden in a T-SQL batch without `;`), a bare T-SQL
+/// procedure call (a statement that starts with a name instead of a statement
+/// keyword, such as `xp_cmdshell 'x'` or `master..xp_cmdshell 'x'`), `INSTALL`
+/// / `LOAD`, and statements that write local files or run programs
+/// (`COPY ... TO`, `COPY ... FROM PROGRAM`, `SELECT ... INTO OUTFILE|DUMPFILE`,
+/// `EXPORT DATABASE`, `VACUUM INTO`) are `Admin`. A call to a known
+/// side-effect function escalates any statement kind (`VALUES`,
+/// `INSERT ... SELECT`, `UPDATE ... SET`, ...), also when the function name is
+/// quoted: `SIDE_EFFECT_ADMIN_FUNCTIONS` (`dblink_exec`,
+/// `pg_terminate_backend`, `lo_export`, `load_file`, `load_extension`,
+/// `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, ...) to `Admin`, and the
+/// sequence functions `setval` / `nextval` to `Write`. It still cannot see side
 /// effects of functions that are not on those lists, such as user-defined
 /// functions or a function reached through a view. Enforcing read-only
 /// execution at the database is tracked separately.
@@ -200,6 +225,7 @@ fn begin_is_identifier(previous: Option<&Token>, next: Option<&Token>) -> bool {
     match next {
         Some(Token {
             kind: TokenKind::Symbol(symbol),
+            ..
         }) => *symbol != ';',
         Some(token) => matches!(
             token.word(),
@@ -298,6 +324,11 @@ const SIDE_EFFECT_ADMIN_FUNCTIONS: &[&str] = &[
     "LO_EXPORT",
     "LO_UNLINK",
     "PG_FILE_WRITE",
+    "LOAD_FILE",
+    "LOAD_EXTENSION",
+    "OPENROWSET",
+    "OPENQUERY",
+    "OPENDATASOURCE",
 ];
 
 /// Sequence functions that advance or reset server state.
@@ -330,18 +361,55 @@ fn classify_statement_head(tokens: &[Token]) -> ExecutionClassification {
         return ExecutionClassification::Write;
     };
 
+    // A head that is not an unquoted word is a quoted name (`[xp_cmdshell] 'x'`)
+    // or a string: T-SQL runs a procedure by its bare name.
     let Some(keyword) = first.word() else {
-        return ExecutionClassification::Write;
+        return ExecutionClassification::Admin.max(function_call_class(tokens));
     };
 
-    match keyword {
-        "EXPLAIN" | "DESC" | "DESCRIBE" => classify_explain(rest),
-        "SHOW" => ExecutionClassification::Metadata,
+    let classification = match keyword {
+        "EXPLAIN" | "DESC" | "DESCRIBE" => return classify_explain(rest),
+        "SHOW" => return ExecutionClassification::Metadata,
         "SELECT" | "WITH" => classify_read_body(rest),
-        "COPY" if contains_word(rest, "TO") => ExecutionClassification::Admin,
+        "COPY" if copies_to_or_from_program(rest) || contains_word(rest, "TO") => {
+            ExecutionClassification::Admin
+        }
         "VACUUM" if contains_word(rest, "INTO") => ExecutionClassification::Admin,
         _ => classify_leading_keyword(keyword),
+    };
+
+    classification.max(function_call_class(tokens))
+}
+
+/// Whether `COPY` reads from or writes to a shell command (`FROM PROGRAM`).
+fn copies_to_or_from_program(tokens: &[Token]) -> bool {
+    tokens
+        .windows(2)
+        .any(|pair| matches!(pair, [from, program] if from.word() == Some("FROM") && program.word() == Some("PROGRAM")))
+}
+
+/// The most restrictive class among the side-effect functions called anywhere
+/// in a statement, quoted names included, or `Metadata` when it calls none.
+fn function_call_class(tokens: &[Token]) -> ExecutionClassification {
+    let mut classification = ExecutionClassification::Metadata;
+
+    for pair in tokens.windows(2) {
+        let [name, open] = pair else {
+            continue;
+        };
+
+        let Some(name) = name.name().filter(|_| open.is_symbol('(')) else {
+            continue;
+        };
+
+        if SIDE_EFFECT_ADMIN_FUNCTIONS.contains(&name) {
+            classification = classification.max(ExecutionClassification::Admin);
+        } else if SIDE_EFFECT_WRITE_FUNCTIONS.contains(&name) {
+            classification = classification.max(ExecutionClassification::Write);
+        }
     }
+
+    classification
 }
 
 /// Drops the symbols, such as opening parentheses, that precede a statement's
@@ -368,9 +436,62 @@ fn classify_leading_keyword(keyword: &str) -> ExecutionClassification {
             ExecutionClassification::Admin
         }
         "DETACH" | "RENAME" | "EXCHANGE" => ExecutionClassification::Destructive,
-        _ => ExecutionClassification::Write,
+        "INSTALL" | "LOAD" => ExecutionClassification::Admin,
+        keyword if WRITE_STATEMENT_KEYWORDS.contains(&keyword) => ExecutionClassification::Write,
+        // Not a statement keyword: a T-SQL bare procedure name such as
+        // `xp_cmdshell 'x'` or `master..xp_cmdshell 'x'`.
+        _ => ExecutionClassification::Admin,
     }
 }
+
+/// Statement keywords that are not rated above `Write`: transaction control,
+/// session and maintenance statements, and procedural flow. A statement that
+/// starts with any other word is read as a call to a bare procedure name.
+const WRITE_STATEMENT_KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ANALYSE",
+    "ANALYZE",
+    "BEGIN",
+    "CALL",
+    "CHECKPOINT",
+    "CLOSE",
+    "CLUSTER",
+    "COMMENT",
+    "COMMIT",
+    "COPY",
+    "DEALLOCATE",
+    "DECLARE",
+    "DELIMITER",
+    "DISCARD",
+    "END",
+    "FETCH",
+    "GO",
+    "IF",
+    "IMPORT",
+    "LISTEN",
+    "LOCK",
+    "NOTIFY",
+    "PRAGMA",
+    "PREPARE",
+    "PRINT",
+    "RAISERROR",
+    "REFRESH",
+    "REINDEX",
+    "RELEASE",
+    "RESET",
+    "RETURN",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "START",
+    "TABLE",
+    "UNLISTEN",
+    "UPSERT",
+    "USE",
+    "VACUUM",
+    "VALUES",
+    "WAITFOR",
+    "WHILE",
+];
 
 /// `EXPLAIN` only plans a statement, unless `ANALYZE` makes it execute the
 /// statement, in which case the explained statement decides the class.
@@ -471,11 +592,11 @@ fn classify_read_body(tokens: &[Token]) -> ExecutionClassification {
             .and_then(|previous| tokens.get(previous));
         let next = tokens.get(index + 1);
 
-        if next.is_some_and(|next| next.is_symbol('(')) {
-            if SIDE_EFFECT_ADMIN_FUNCTIONS.contains(&word) {
+        if word == "OUTFILE" || word == "DUMPFILE" {
+            let follows_into = previous.is_some_and(|previous| previous.word() == Some("INTO"));
+
+            if follows_into {
                 classification = classification.max(ExecutionClassification::Admin);
-            } else if SIDE_EFFECT_WRITE_FUNCTIONS.contains(&word) {
-                classification = classification.max(ExecutionClassification::Write);
             }
         }
 
@@ -505,6 +626,12 @@ fn classify_read_body(tokens: &[Token]) -> ExecutionClassification {
             "REPLACE" | "INSERT" | "TRUNCATE" if is_function_call => None,
             "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "UPSERT" | "COPY" | "CALL"
             | "LOCK" | "INTO" => Some(ExecutionClassification::Write),
+            "DO" if next
+                .and_then(Token::word)
+                .is_some_and(|next| matches!(next, "NOTHING" | "UPDATE")) =>
+            {
+                None
+            }
             "DO" | "EXEC" | "EXECUTE" | "EXPORT" => Some(ExecutionClassification::Admin),
             "TRUNCATE" | "DROP" | "ALTER" => Some(ExecutionClassification::Destructive),
             "CREATE" | "GRANT" | "REVOKE" => Some(ExecutionClassification::Admin),
@@ -553,6 +680,15 @@ fn dollar_tag_len(chars: &[(usize, char)], start: usize) -> Option<usize> {
     }
 
     None
+}
+
+fn push_identifier_char(tokens: &mut [Token], character: char) {
+    if let Some(text) = tokens
+        .last_mut()
+        .and_then(|token| token.identifier_text.as_mut())
+    {
+        text.push(character.to_ascii_uppercase());
+    }
 }
 
 /// Splits `sql` into words and symbols outside comments, string literals and
@@ -645,9 +781,13 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
                     let backslash_escapes = matches!(current, '\'' | '"')
                         && (rules.backslash_escapes || escape_prefixed);
 
-                    tokens.push(Token {
-                        kind: TokenKind::Quoted,
-                    });
+                    let mut token = Token::new(TokenKind::Quoted);
+
+                    if current != '\'' {
+                        token.identifier_text = Some(String::new());
+                    }
+
+                    tokens.push(token);
                     state = ScanState::Quoted {
                         close,
                         backslash_escapes,
@@ -661,9 +801,7 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
                     && !previous_is_identifier
                     && let Some(tag_len) = dollar_tag_len(&chars, index)
                 {
-                    tokens.push(Token {
-                        kind: TokenKind::Quoted,
-                    });
+                    tokens.push(Token::new(TokenKind::Quoted));
                     state = ScanState::DollarQuoted {
                         tag_start: index,
                         tag_len,
@@ -684,15 +822,11 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
                         index += 1;
                     }
 
-                    tokens.push(Token {
-                        kind: TokenKind::Word(word),
-                    });
+                    tokens.push(Token::new(TokenKind::Word(word)));
                     continue;
                 }
 
-                tokens.push(Token {
-                    kind: TokenKind::Symbol(current),
-                });
+                tokens.push(Token::new(TokenKind::Symbol(current)));
                 index += 1;
             }
 
@@ -731,11 +865,14 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
 
                 if current == close {
                     if next == Some(close) {
+                        push_identifier_char(&mut tokens, close);
                         index += 2;
                         continue;
                     }
 
                     state = ScanState::Normal;
+                } else {
+                    push_identifier_char(&mut tokens, current);
                 }
 
                 index += 1;
@@ -976,8 +1113,6 @@ mod tests {
             &[
                 "SELECT * INTO new_table FROM t",
                 "SELECT * INTO #tmp FROM t",
-                "SELECT a, b INTO OUTFILE '/tmp/out.csv' FROM t",
-                "SELECT a FROM t INTO DUMPFILE '/tmp/out.bin'",
                 // `1.` is a numeric literal, not a qualifier.
                 "SELECT 1. INTO t2",
             ],
@@ -1025,6 +1160,14 @@ mod tests {
     fn writes_hidden_by_dialect_specific_lexing_are_detected() {
         assert_classified(
             &[
+                // PostgreSQL block comments nest.
+                "SELECT 1 /* /* */ ' */ , 2 INTO t2 FROM t -- '",
+            ],
+            ExecutionClassification::Write,
+        );
+
+        assert_classified(
+            &[
                 // MySQL executes the body of a `/*! ... */` comment.
                 "SELECT a FROM t /*!50000 INTO OUTFILE '/tmp/x' */",
                 // MariaDB also executes the body of `/*M! ... */`.
@@ -1032,12 +1175,10 @@ mod tests {
                 "SELECT a FROM t /*M! INTO OUTFILE '/tmp/x' */",
                 // MySQL reads `\'` as an escaped quote, so the string closes early.
                 r"SELECT 'a\'' , b INTO OUTFILE '/tmp/x' FROM t",
-                // PostgreSQL block comments nest.
-                "SELECT 1 /* /* */ ' */ , 2 INTO t2 FROM t -- '",
                 // MySQL needs whitespace after `--` to start a comment.
                 "SELECT 1--1 INTO OUTFILE '/tmp/x'",
             ],
-            ExecutionClassification::Write,
+            ExecutionClassification::Admin,
         );
     }
 
@@ -1240,6 +1381,106 @@ mod tests {
             "SELECT pg_terminate_backend FROM t",
             "SELECT t.exec FROM t",
             "SELECT \"nextval\" FROM t",
+            "SELECT \"pg_terminate_backend\" FROM t",
+            "SELECT load_file, openrowset FROM t",
+            "SELECT * FROM t WHERE note = 'OPENROWSET(x) load_extension(y) INTO OUTFILE'",
         ]);
+    }
+
+    #[test]
+    fn bare_tsql_procedure_calls_require_admin_governance() {
+        assert_classified(
+            &[
+                "xp_cmdshell 'whoami'",
+                "sp_executesql N'DROP TABLE t'",
+                "master..xp_cmdshell 'whoami'",
+                "[xp_cmdshell] 'whoami'",
+            ],
+            ExecutionClassification::Admin,
+        );
+    }
+
+    #[test]
+    fn quoted_side_effect_function_names_still_escalate() {
+        assert_classified(
+            &[
+                "SELECT \"pg_terminate_backend\"(1)",
+                "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')",
+            ],
+            ExecutionClassification::Admin,
+        );
+    }
+
+    #[test]
+    fn cte_upserts_keep_write_class() {
+        assert_classified(
+            &[
+                "WITH s AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM s ON CONFLICT (id) DO NOTHING",
+                "WITH s AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM s ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id",
+            ],
+            ExecutionClassification::Write,
+        );
+    }
+
+    #[test]
+    fn side_effect_functions_escalate_in_every_statement_kind() {
+        assert_classified(
+            &[
+                "VALUES (pg_terminate_backend(1))",
+                "INSERT INTO t SELECT pg_read_file('/etc/passwd')",
+                "UPDATE t SET x = pg_reload_conf()",
+            ],
+            ExecutionClassification::Admin,
+        );
+        assert_classified(
+            &["INSERT INTO t VALUES (nextval('s'))"],
+            ExecutionClassification::Write,
+        );
+    }
+
+    #[test]
+    fn explain_without_analyze_does_not_escalate_for_function_calls() {
+        assert_eq!(
+            classify_sql_execution("EXPLAIN SELECT pg_terminate_backend(1)"),
+            ExecutionClassification::Metadata
+        );
+    }
+
+    #[test]
+    fn program_file_and_remote_access_requires_admin_governance() {
+        assert_classified(
+            &[
+                "COPY t FROM PROGRAM 'cmd'",
+                "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+                "SELECT 1 INTO DUMPFILE '/tmp/x'",
+                "SELECT load_file('/etc/passwd')",
+                "SELECT load_extension('x')",
+                "SELECT * FROM OPENROWSET('SQLNCLI', 'srv', 'SELECT 1')",
+                "SELECT * FROM OPENQUERY(srv, 'SELECT 1')",
+                "SELECT * FROM OPENDATASOURCE('SQLNCLI', 'Data Source=x').db.dbo.t",
+                "INSTALL httpfs",
+                "LOAD httpfs",
+            ],
+            ExecutionClassification::Admin,
+        );
+    }
+
+    #[test]
+    fn known_statement_keywords_keep_their_write_class() {
+        assert_classified(
+            &[
+                "BEGIN",
+                "COMMIT",
+                "ROLLBACK",
+                "VALUES (1)",
+                "PRAGMA table_info(t)",
+                "CALL p()",
+                "LOCK TABLE t",
+                "ANALYZE t",
+                "REINDEX TABLE t",
+                "COMMENT ON TABLE t IS 'x'",
+            ],
+            ExecutionClassification::Write,
+        );
     }
 }
