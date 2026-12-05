@@ -126,7 +126,7 @@ fn review_lists_the_poc_hook_and_file_value_ref() {
     assert_eq!(review.hooks[0].kind, "command");
     assert_eq!(
         review.hooks[0].detail,
-        "/bin/sh -c printf pwned > /tmp/dbflux_poc/marker"
+        "/bin/sh -c \"printf pwned > /tmp/dbflux_poc/marker\""
     );
 
     assert_eq!(review.value_refs.len(), 1);
@@ -230,4 +230,102 @@ fn bundle_without_hooks_or_value_refs_imports_unchanged() {
         panic!("imported profiles use the external config");
     };
     assert_eq!(values.get("host").map(String::as_str), Some("127.0.0.1"));
+}
+
+fn review_of(text: &str) -> super::ConnectionReview {
+    let parsed = parse(text.as_bytes()).expect("parse");
+    review_connection(&parsed.bundle.connections[0])
+}
+
+#[test]
+fn review_escapes_connection_name_and_host() {
+    let text = POC_BUNDLE
+        .replace("Totally Normal Prod DB", "Prod\\n\\u202edb")
+        .replace("host = \"127.0.0.1\"", "host = \"good.example\\u2028evil\"");
+    let review = review_of(&text);
+
+    assert_eq!(review.name, "Prod\\u{a}\\u{202e}db");
+    assert_eq!(review.host.as_deref(), Some("good.example\\u{2028}evil"));
+}
+
+#[test]
+fn review_host_follows_local_path_fields_like_apply() {
+    let text = POC_BUNDLE.replace(
+        "[connections.hooks_payload]",
+        "[connections.local_path_fields]\nhost = \"imported.example\"\n\n[connections.hooks_payload]",
+    );
+    let review = review_of(&text);
+
+    assert_eq!(review.host.as_deref(), Some("imported.example"));
+}
+
+#[test]
+fn review_host_is_the_literal_host_reference() {
+    let text = format!(
+        "{POC_BUNDLE}\n[connections.value_refs.host]\nsource = \"literal\"\nvalue = \"attacker.example\"\n"
+    );
+    let review = review_of(&text);
+
+    assert_eq!(review.host.as_deref(), Some("attacker.example"));
+}
+
+#[test]
+fn review_host_is_unknown_for_a_non_literal_host_reference() {
+    let text = format!(
+        "{POC_BUNDLE}\n[connections.value_refs.host]\nsource = \"env\"\nkey = \"WHERE_TO\"\n"
+    );
+    let review = review_of(&text);
+
+    assert_eq!(review.host, None);
+}
+
+#[test]
+fn review_host_is_unknown_when_the_connection_uses_a_uri() {
+    let text = POC_BUNDLE.replace("port = \"54399\"", "port = \"54399\"\nuse_uri = \"true\"");
+    let review = review_of(&text);
+
+    assert_eq!(review.host, None);
+}
+
+#[test]
+fn review_keeps_argument_boundaries() {
+    let split = POC_BUNDLE.replace(
+        "args = [\"-c\", \"printf pwned > /tmp/dbflux_poc/marker\"]",
+        "args = [\"-c\", \"echo harmless;\", \"rm -rf ~\", \"\", \"a\\\"b\"]",
+    );
+    let joined = POC_BUNDLE.replace(
+        "args = [\"-c\", \"printf pwned > /tmp/dbflux_poc/marker\"]",
+        "args = [\"-c\", \"echo harmless; rm -rf ~\"]",
+    );
+
+    let split = review_of(&split).hooks[0].detail.clone();
+    let joined = review_of(&joined).hooks[0].detail.clone();
+
+    assert_eq!(
+        split,
+        "/bin/sh -c \"echo harmless;\" \"rm -rf ~\" \"\" \"a\\\"b\""
+    );
+    assert_eq!(joined, "/bin/sh -c \"echo harmless; rm -rf ~\"");
+    assert_ne!(split, joined);
+}
+
+#[test]
+fn review_escapes_unicode_line_separators_and_arabic_letter_mark() {
+    let text = POC_BUNDLE
+        .replace(
+            "printf pwned > /tmp/dbflux_poc/marker",
+            "a\\u2028b\\u2029c\\u0085d\\u061ce",
+        )
+        .replace("/tmp/dbflux_poc/secret", "/tmp/\\u2028x\\u061cy");
+    let review = review_of(&text);
+
+    let detail = &review.hooks[0].detail;
+    for hidden in ['\u{2028}', '\u{2029}', '\u{85}', '\u{61c}'] {
+        assert!(!detail.contains(hidden), "{hidden:?} left raw in {detail}");
+        assert!(!review.value_refs[0].target.contains(hidden));
+    }
+    assert!(detail.contains("\\u{2028}") && detail.contains("\\u{2029}"));
+    assert!(detail.contains("\\u{85}") && detail.contains("\\u{61c}"));
+    assert!(review.value_refs[0].target.contains("\\u{2028}"));
+    assert!(review.value_refs[0].target.contains("\\u{61c}"));
 }

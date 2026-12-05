@@ -464,15 +464,18 @@ actúan en tu máquina al conectar, así que la vista previa de la importación 
 lista antes de guardar nada:
 
 - Los **hooks** se listan por conexión con su fase y el comando y los argumentos
-  que ejecutan (o el script o el código Lua). Un hook de un paquete siempre se
-  importa **desactivado**, diga lo que diga el paquete. No se ejecuta nada hasta
-  que lo leas y lo actives en la pestaña Hooks de la conexión.
+  que ejecutan (o el script o el código Lua). Si el script o el código Lua de un
+  hook está en un archivo, la vista previa muestra la ruta del archivo, no su
+  contenido: abre ese archivo y léelo antes de activar el hook. Un hook de un
+  paquete siempre se importa **desactivado**, diga lo que diga el paquete. No se
+  ejecuta nada hasta que lo leas y lo actives en la pestaña Hooks de la
+  conexión.
 - Las **referencias de valores** se listan por conexión con el campo que
   rellenan, su origen (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` o
   `literal`) y lo que leen: la variable, la ruta del archivo, la clave de dotenv
   o el proveedor y el localizador. Al conectar, cada una se lee en esta máquina,
-  y la referencia que rellena la contraseña se envía al host que indica el
-  paquete.
+  y la referencia que rellena la contraseña se envía al host que usa la
+  conexión, que la vista previa muestra cuando el paquete lo fija.
 
 Importa solo paquetes de personas de confianza y lee la vista previa antes de
 continuar.

@@ -571,7 +571,7 @@ connection_manager:
     hint:
       no_native_picker: No native file picker on this system — type or paste the bundle path above.
       external_refs: Listed value references are read on this machine
-      external_refs_body: "When you connect, each reference listed above (environment variable, file, dotenv, SSM or Secrets Manager) is read on this machine, and a reference that fills the password is sent to the host the bundle names. Import only bundles you trust."
+      external_refs_body: "When you connect, each reference listed above (environment variable, file, dotenv, SSM or Secrets Manager) is read on this machine, and a reference that fills the password is sent to the host the connection uses. Import only bundles you trust."
       leave_empty_skip: Leave empty to skip.
       select_profile_or_skip: "Select a profile or skip:"
     modal_title: Import
@@ -600,8 +600,8 @@ connection_manager:
       hooks_disabled_banner: "Imported hooks are disabled"
       hooks_disabled_body: "Hooks from a bundle never run until you enable them in the connection's Hooks tab. Read each one below first."
       hooks_title: "Hooks in “%{name}”"
-      value_refs_title_host: "“%{name}” reads these on this machine and sends them to %{host}"
-      value_refs_title: "“%{name}” reads these on this machine and sends them to the host it names"
+      value_refs_title_host: "“%{name}” reads these on this machine and connects to %{host}"
+      value_refs_title: "“%{name}” reads these on this machine"
     conflict_kind:
       auth_profile: Auth profile
       ssh_tunnel: SSH tunnel

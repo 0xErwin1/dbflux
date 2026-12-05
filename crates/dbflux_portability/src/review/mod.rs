@@ -39,7 +39,10 @@ pub struct ValueRefReview {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionReview {
     pub name: String,
-    /// The `host` field the connection will talk to, when it has one.
+    /// The host the connect pipeline will use, escaped for display: a literal
+    /// `host` reference wins over a `host` field, and `local_path_fields` wins
+    /// over `fields`, as in `apply`. `None` when the host is not known from
+    /// the bundle alone (a non-literal `host` reference, or a connection URI).
     pub host: Option<String>,
     pub hooks: Vec<HookReview>,
     pub value_refs: Vec<ValueRefReview>,
@@ -77,27 +80,48 @@ pub fn review_connection(entry: &ConnectionEntry) -> ConnectionReview {
         }
     }
 
-    let mut value_refs: Vec<ValueRefReview> = restore_value_refs(entry)
+    let restored_refs = restore_value_refs(entry);
+    let host = effective_host(entry, restored_refs.get("host"));
+    let mut value_refs: Vec<ValueRefReview> = restored_refs
         .iter()
         .map(|(key, value_ref)| review_value_ref(key, value_ref))
         .collect();
     value_refs.sort_by(|a, b| a.key.cmp(&b.key));
 
     ConnectionReview {
-        name: entry.name.clone(),
-        host: entry.fields.get("host").cloned(),
+        name: escape(&entry.name),
+        host,
         hooks,
         value_refs,
+    }
+}
+
+fn effective_host(entry: &ConnectionEntry, host_ref: Option<&ValueRef>) -> Option<String> {
+    let field = |name: &str| {
+        entry
+            .local_path_fields
+            .get(name)
+            .or_else(|| entry.fields.get(name))
+    };
+
+    if field("use_uri").is_some_and(|value| value == "true") {
+        return None;
+    }
+
+    match host_ref {
+        Some(ValueRef::Literal { value }) => Some(escape(value)),
+        Some(_) => None,
+        None => field("host").map(|host| escape(host)),
     }
 }
 
 fn review_hook(phase: HookPhase, hook: &ConnectionHook) -> HookReview {
     let (kind, detail) = match &hook.kind {
         HookKind::Command { command, args } => {
-            let mut line = escape(command);
+            let mut line = quote_if_ambiguous(command);
             for arg in args {
                 line.push(' ');
-                line.push_str(&escape(arg));
+                line.push_str(&quote_if_ambiguous(arg));
             }
             ("command", line)
         }
@@ -171,6 +195,29 @@ fn review_value_ref(key: &str, value_ref: &ValueRef) -> ValueRefReview {
     }
 }
 
+/// Shows one command-line word so its boundary stays visible: a word that is
+/// empty or holds whitespace, a quote or a backslash is wrapped in double
+/// quotes, with `"` and `\` backslash-escaped. Other words stay as written.
+fn quote_if_ambiguous(word: &str) -> String {
+    let ambiguous = word.is_empty()
+        || word
+            .chars()
+            .any(|character| character.is_whitespace() || matches!(character, '"' | '\\'));
+    if !ambiguous {
+        return escape(word);
+    }
+
+    let mut quoted = String::from("\"");
+    for character in word.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push_str(&escape(&character.to_string()));
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// Escapes control characters and invisible or direction-changing characters
 /// (newlines, bidi overrides, zero-width marks) so a displayed value cannot
 /// hide or reorder what follows it. Quotes and backslashes stay as written.
@@ -181,8 +228,10 @@ fn escape(text: &str) -> String {
                 || matches!(
                     character,
                     '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2028}'..='\u{202E}'
                         | '\u{2060}'..='\u{2069}'
+                        | '\u{061C}'
+                        | '\u{0085}'
                         | '\u{FEFF}'
                 );
             if hidden {

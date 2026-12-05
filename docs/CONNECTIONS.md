@@ -440,14 +440,17 @@ machine when you connect, so the import preview lists them before anything is
 saved:
 
 - **Hooks** are listed per connection with their phase and the command and
-  arguments they run (or the script or Lua source). A hook from a bundle is
-  always imported **disabled**, whatever the bundle says. Nothing runs until you
-  read it and enable it in the connection's Hooks tab.
+  arguments they run (or the script or Lua source). For a hook whose script or
+  Lua code lives in a file, the preview shows the file's path, not its
+  contents: open that file and read it before you enable the hook. A hook from a
+  bundle is always imported **disabled**, whatever the bundle says. Nothing runs
+  until you read it and enable it in the connection's Hooks tab.
 - **Value references** are listed per connection with the field they fill, their
   source (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` or `literal`)
   and what they read: the variable, the file path, the dotenv key, or the
   provider and locator. When you connect, each one is read on this machine, and
-  the reference that fills the password is sent to the host the bundle names.
+  the reference that fills the password is sent to the host the connection uses,
+  which the preview shows when the bundle fixes it.
 
 Import only bundles from people you trust, and read the preview before you
 continue.
