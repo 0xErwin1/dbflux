@@ -2582,6 +2582,17 @@ mod tests {
         )
     }
 
+    /// The page an unfiltered browse answers: other rows than the one the
+    /// referenced key selects, so a tab showing it is told apart.
+    fn unfiltered_orders_page() -> dbflux_core::QueryResult {
+        let mut page = orders_page();
+        page.rows = vec![
+            vec![dbflux_core::Value::Int(1), dbflux_core::Value::Int(2)],
+            vec![dbflux_core::Value::Int(3), dbflux_core::Value::Int(4)],
+        ];
+        page
+    }
+
     impl dbflux_core::Connection for ReferencedRowConnection {
         fn metadata(&self) -> &dbflux_core::DriverMetadata {
             static METADATA: std::sync::OnceLock<dbflux_core::DriverMetadata> =
@@ -2633,7 +2644,11 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(request.clone());
-            Ok(orders_page())
+            Ok(if request.filter.is_some() {
+                orders_page()
+            } else {
+                unfiltered_orders_page()
+            })
         }
 
         fn cancel(&self, _handle: &dbflux_core::QueryHandle) -> Result<(), dbflux_core::DbError> {
@@ -2718,58 +2733,34 @@ mod tests {
         }
     }
 
-    /// Runs `body` on a test context whose executor starts ready tasks in the
-    /// order they were spawned, instead of the seeded random order
-    /// `#[gpui::test]` uses.
-    ///
-    /// The fresh tab of a referenced row spawns two background browses in one
-    /// call (its first load, then the one under the equality), and the
-    /// connection stub logs them in the order they run. A real pool runs them
-    /// in either order and the grid discards the superseded result, so the
-    /// order of the log is not behavior; the test below reads it as request
-    /// order, which only this executor guarantees.
-    fn run_with_spawn_order(name: &'static str, body: impl FnOnce(&mut TestAppContext)) {
-        let seed = std::env::var("SEED")
-            .ok()
-            .and_then(|seed| seed.parse::<u64>().ok())
-            .unwrap_or(0);
-        let scheduler = std::sync::Arc::new(scheduler::TestScheduler::new(
-            scheduler::TestSchedulerConfig {
-                randomize_order: false,
-                ..scheduler::TestSchedulerConfig::with_seed(seed)
-            },
-        ));
-        let dispatcher = gpui::TestDispatcher::from_scheduler(scheduler.clone());
-        let mut cx = TestAppContext::build(dispatcher.clone(), Some(name));
-
-        body(&mut cx);
-
-        cx.run_until_parked();
-        cx.update(|cx| {
-            cx.background_executor().forbid_parking();
-            cx.quit();
-        });
-        cx.run_until_parked();
-        drop(cx);
-        dispatcher.drain_tasks();
-        drop(dispatcher);
-        scheduler.end_test();
-    }
-
     /// A referenced row opened into a tab whose rows an applied builder query
     /// owns lands in a tab of its own: the builder tab keeps its query (the
     /// equality would land in a filter input the builder hides), and the
     /// fresh tab browses under the dialect-quoted equality from the first
     /// page.
-    #[test]
-    fn a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query() {
-        run_with_spawn_order(
-            "a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query",
-            referenced_row_opens_a_fresh_tab_for_a_builder_query,
-        );
-    }
-
-    fn referenced_row_opens_a_fresh_tab_for_a_builder_query(cx: &mut TestAppContext) {
+    ///
+    /// The fresh tab's first load and its reload under the equality are two
+    /// background tasks that may start in either order, so the test reads
+    /// what the user gets (the rows the tab ends up showing) and that the
+    /// filtered browse was requested, never the order of the stub's log.
+    #[gpui::test]
+    fn a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query(
+        cx: &mut TestAppContext,
+    ) {
+        let opened_documents: std::rc::Rc<
+            std::cell::RefCell<Vec<Entity<dbflux_ui_document::DataDocument>>>,
+        > = Default::default();
+        cx.update(|cx| {
+            let opened_documents = opened_documents.clone();
+            cx.observe_new(
+                move |_: &mut dbflux_ui_document::DataDocument,
+                      _,
+                      cx: &mut gpui::Context<dbflux_ui_document::DataDocument>| {
+                    opened_documents.borrow_mut().push(cx.entity());
+                },
+            )
+            .detach();
+        });
         let (workspace, _app_state, window) = new_workspace(cx);
 
         let connection = std::sync::Arc::new(ReferencedRowConnection::default());
@@ -2850,11 +2841,12 @@ mod tests {
         });
 
         let browses = connection.browses();
-        let reload = browses
-            .last()
-            .expect("the fresh tab reloaded under the equality");
-        assert_eq!(reload.pagination.offset(), 0);
-        assert_eq!(reload.filter.as_deref(), Some("\"id\" = 7"));
+        assert!(
+            browses.iter().any(|browse| {
+                browse.pagination.offset() == 0 && browse.filter.as_deref() == Some("\"id\" = 7")
+            }),
+            "the fresh tab browsed from the first page under the equality: {browses:?}"
+        );
         assert_eq!(
             browses
                 .iter()
@@ -2863,6 +2855,23 @@ mod tests {
             1,
             "only the fresh tab browsed under the equality"
         );
+
+        // Whichever browse ran first, the tab ends up showing the filtered
+        // rows: the grid discards the superseded unfiltered result.
+        let fresh_tab = opened_documents
+            .borrow()
+            .last()
+            .cloned()
+            .expect("the fresh tab's document was created");
+        window.update(|_, cx| {
+            let grid = fresh_tab.read(cx).data_grid_for_tests().read(cx);
+
+            assert_eq!(
+                grid.result().rows,
+                orders_page().rows,
+                "the fresh tab shows the row of the referenced key"
+            );
+        });
     }
 
     /// Opens the section's containers table the way activating its sidebar

@@ -3989,7 +3989,6 @@ dependencies = [
  "fuzzy-matcher",
  "gpui-component",
  "gpui-pre",
- "gpui-pre-scheduler",
  "interprocess",
  "libc",
  "log",
