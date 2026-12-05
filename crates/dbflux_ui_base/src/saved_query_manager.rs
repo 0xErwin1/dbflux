@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use dbflux_core::{Connection, VisualQuerySpec};
 use dbflux_storage::{SavedQueryRepo, SavedQuerySummary, error::StorageError};
-use futures::channel::oneshot;
 use uuid::Uuid;
+
+use crate::write_turn::{WriteQueue, WriteTurn};
 
 // ---------------------------------------------------------------------------
 // TableProbe trait — seam for cross-connection table-existence check
@@ -68,27 +69,7 @@ impl<'a> TableProbe for ConnectionTableProbe<'a> {
 pub struct SavedQueryManager {
     repo: Arc<SavedQueryRepo>,
     cache: std::collections::HashMap<String, Vec<SavedQuerySummary>>,
-    write_tail: Option<oneshot::Receiver<()>>,
-}
-
-/// A place in the line of background writes. Writes started through
-/// [`SavedQueryManager::next_write_turn`] reach the repository in the order
-/// they were requested, so the last edit the user asked for is the one that
-/// is stored. Dropping the turn (the write finished or was cancelled) lets the
-/// next one go.
-pub struct WriteTurn {
-    previous: Option<oneshot::Receiver<()>>,
-    _finished: oneshot::Sender<()>,
-}
-
-impl WriteTurn {
-    /// Resolves once every write requested before this one has finished.
-    pub async fn wait(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            // A cancelled sender means the earlier write is over, not an error.
-            previous.await.ok();
-        }
-    }
+    write_queue: WriteQueue,
 }
 
 /// Reads the spec an import starts from: the first repository step of
@@ -132,7 +113,7 @@ impl SavedQueryManager {
         Self {
             repo,
             cache: std::collections::HashMap::new(),
-            write_tail: None,
+            write_queue: WriteQueue::default(),
         }
     }
 
@@ -144,12 +125,7 @@ impl SavedQueryManager {
 
     /// Takes the next place in the line of background writes.
     pub fn next_write_turn(&mut self) -> WriteTurn {
-        let (finished, tail) = oneshot::channel();
-
-        WriteTurn {
-            previous: self.write_tail.replace(tail),
-            _finished: finished,
-        }
+        self.write_queue.next_turn()
     }
 
     /// Applies a write the repository already accepted to the cache, without

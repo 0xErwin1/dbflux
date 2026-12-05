@@ -530,6 +530,10 @@ impl Workspace {
         // slow or unmounted folder never delays the window.
         rescan_scripts_in_background(&app_state, cx);
 
+        // Fills the saved document queries cache once, in the background; the
+        // rail lists it as empty until then. Later windows find it requested.
+        dbflux_ui_base::saved_document_queries::warm(&app_state, cx);
+
         let sidebar = cx.new(|cx| Sidebar::new(app_state.clone(), window, cx));
         let sidebar_dock = cx.new(|cx| SidebarDock::new(sidebar.clone(), cx));
         let tasks_panel = cx.new(|cx| TasksPanel::new(app_state.clone(), window, cx));
