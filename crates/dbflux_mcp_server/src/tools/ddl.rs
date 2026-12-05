@@ -744,6 +744,15 @@ async fn lookup_postgres_custom_type_kind(
     })
 }
 
+fn validate_column_types(columns: &[ColumnDef]) -> Result<(), String> {
+    for col in columns {
+        dbflux_core::validate_column_type(&col.r#type, "column type")
+            .map_err(|rejection| rejection.reason)?;
+    }
+
+    Ok(())
+}
+
 fn non_empty(s: String) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
@@ -830,7 +839,7 @@ fn selected_table_alter_request(
                     let type_name = value.as_str().ok_or_else(|| {
                         format!("ALTER_COLUMN type at operation {operation_index} must be a string")
                     })?;
-                    dbflux_core::validate_ddl_fragment(type_name, "column type")
+                    dbflux_core::validate_column_type(type_name, "column type")
                         .map_err(|rejection| rejection.reason)?;
                     let after = ColumnSnapshot {
                         type_name: type_name.to_string(),
@@ -933,6 +942,8 @@ fn build_alter_op_sql(
                 .ok_or_else(|| "ADD_COLUMN requires definition".to_string())?;
             let col_name = op.column.as_deref().unwrap_or("");
             let col_type = def.get("type").and_then(|v| v.as_str()).unwrap_or("TEXT");
+            dbflux_core::validate_column_type(col_type, "column type")
+                .map_err(|rejection| rejection.reason)?;
 
             let request = dbflux_core::AddColumnRequest {
                 table_name: &table_ref.name,
@@ -985,6 +996,10 @@ fn build_alter_op_sql(
             let col_name = op.column.as_deref().unwrap_or("");
 
             let new_type = def.get("type").and_then(|v| v.as_str());
+            if let Some(new_type) = new_type {
+                dbflux_core::validate_column_type(new_type, "column type")
+                    .map_err(|rejection| rejection.reason)?;
+            }
             let nullable = def.get("nullable").and_then(|v| v.as_bool());
 
             // Three-state per JSON: key absent (`None`) means no change; a
@@ -1364,10 +1379,7 @@ impl DbFluxServer {
         // `VARCHAR(255)` etc. are legitimate), so gate them through the shared
         // validator to keep a crafted type like `TEXT; DROP TABLE x; --` from
         // smuggling a second statement into the generated DDL.
-        for col in columns {
-            dbflux_core::validate_ddl_fragment(&col.r#type, "column type")
-                .map_err(|rejection| rejection.reason)?;
-        }
+        validate_column_types(columns)?;
 
         // Build column definitions
         let column_defs: Vec<String> = columns
@@ -3376,6 +3388,109 @@ mod build_alter_op_sql_tests {
             result.unwrap_err().contains("FLORP_COLUMN"),
             "error message should name the unsupported action"
         );
+    }
+
+    #[test]
+    fn build_alter_op_sql_rejects_clause_smuggling_column_types() {
+        let add = AlterOperation {
+            action: "ADD_COLUMN".to_string(),
+            column: Some("c".to_string()),
+            definition: Some(serde_json::json!({"type": "int, DROP COLUMN x"})),
+        };
+        assert!(
+            build_alter_op_sql(&add, &table_quoted(), &DIALECT, &CODEGEN, &table_ref()).is_err()
+        );
+
+        let alter = AlterOperation {
+            action: "ALTER_COLUMN".to_string(),
+            column: Some("c".to_string()),
+            definition: Some(serde_json::json!({"type": "int, DROP COLUMN x"})),
+        };
+        assert!(
+            build_alter_op_sql(&alter, &table_quoted(), &DIALECT, &CODEGEN, &table_ref()).is_err()
+        );
+    }
+
+    #[test]
+    fn build_alter_op_sql_accepts_legitimate_column_types() {
+        for type_name in [
+            "numeric(10,2)",
+            "double precision",
+            "enum('a','b')",
+            "int[]",
+        ] {
+            let add = AlterOperation {
+                action: "ADD_COLUMN".to_string(),
+                column: Some("c".to_string()),
+                definition: Some(serde_json::json!({ "type": type_name })),
+            };
+            assert!(
+                build_alter_op_sql(&add, &table_quoted(), &DIALECT, &CODEGEN, &table_ref()).is_ok(),
+                "{type_name} must be accepted"
+            );
+
+            let alter = AlterOperation {
+                action: "ALTER_COLUMN".to_string(),
+                column: Some("c".to_string()),
+                definition: Some(serde_json::json!({ "type": type_name })),
+            };
+            assert!(
+                build_alter_op_sql(&alter, &table_quoted(), &DIALECT, &CODEGEN, &table_ref())
+                    .is_ok(),
+                "{type_name} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn planner_alter_request_rejects_clause_smuggling_column_type() {
+        let columns = vec![dbflux_core::ColumnInfo {
+            name: "c".to_string(),
+            type_name: "integer".to_string(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            enum_values: None,
+        }];
+        let operations = |type_name: &str| {
+            vec![AlterOperation {
+                action: "ALTER_COLUMN".to_string(),
+                column: Some("c".to_string()),
+                definition: Some(serde_json::json!({ "type": type_name })),
+            }]
+        };
+
+        let rejected = selected_table_alter_request(
+            table_ref(),
+            &operations("int, DROP COLUMN x"),
+            &columns,
+            &DIALECT,
+        );
+        assert!(rejected.is_err());
+
+        let accepted = selected_table_alter_request(
+            table_ref(),
+            &operations("numeric(10,2)"),
+            &columns,
+            &DIALECT,
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    #[test]
+    fn create_table_column_types_reject_clause_smuggling() {
+        let column = |type_name: &str| crate::tools::ColumnDef {
+            name: "c".to_string(),
+            r#type: type_name.to_string(),
+            nullable: None,
+            primary_key: None,
+            auto_increment: None,
+            default: None,
+            references: None,
+        };
+
+        assert!(validate_column_types(&[column("int, DROP COLUMN x")]).is_err());
+        assert!(validate_column_types(&[column("numeric(10,2)"), column("text[]")]).is_ok());
     }
 
     #[test]

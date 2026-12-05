@@ -211,6 +211,10 @@ The `preview_mutation` tool allows AI agents to see what SQL/query will be execu
 | `ADD CONSTRAINT` (FK CASCADE DELETE) | `Admin` | Yes | Cascading deletes | Review cascade behavior |
 | `DROP CONSTRAINT` | `Admin` | Yes (re-add) | Data integrity loss | Document constraint logic |
 
+### Column type grammar
+
+The `type` of `ADD COLUMN`, `ALTER COLUMN` and `CREATE TABLE` columns is interpolated into the generated DDL, so it is parsed with `validate_column_type` (`dbflux_core`) instead of passed through. A type is one or more words (letters, digits, `_`; schema-qualified `a.b` or a double-quoted identifier allowed), each optionally followed by one flat parenthesised list of integers, identifiers or simple single-quoted literals (`numeric(10,2)`, `enum('a','b')`, `geometry(Point,4326)`), then optional `[]` / `[n]` array suffixes; multi-word types such as `double precision` and `timestamp with time zone` are accepted. Top-level commas, `;`, comments, unbalanced or nested parentheses, and clause keywords (`DROP`, `ADD`, `ALTER`, `RENAME`, `CONSTRAINT`, `REFERENCES`, `DEFAULT`, `NOT`, `NULL`, `PRIMARY`, `CHECK`, `COLLATE`, `USING`, `AS`, `SELECT`, `GENERATED`, …) are rejected, so `int, DROP COLUMN x` never reaches the database. Default values keep the lighter `validate_ddl_fragment` check and are rendered through the connection dialect's literal rules.
+
 ### CREATE/DROP Operations
 
 | Operation | Classification | Reversible | Risks | Recommendations |

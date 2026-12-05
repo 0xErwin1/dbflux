@@ -31,8 +31,8 @@ use dbflux_core::{
     field_password, field_required, field_use_uri, generate_create_table, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_truncate,
     generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
-    strip_leading_comments, validate_ddl_fragment, when_checked, when_unchecked, with_default,
-    with_help,
+    strip_leading_comments, validate_column_type, validate_ddl_fragment, when_checked,
+    when_unchecked, with_default, with_help,
 };
 use dbflux_core::{
     StatementLocator, char_position_to_byte_offset, decode_uri_component, split_uri_host_port,
@@ -525,7 +525,7 @@ impl CodeGenerator for PostgresCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_column_type(req.type_name, "column type")?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
@@ -560,7 +560,7 @@ impl CodeGenerator for PostgresCodeGenerator {
 
     fn generate_alter_column(&self, req: &AlterColumnRequest) -> Result<Vec<String>, DdlRejection> {
         if let Some(new_type) = req.new_type {
-            validate_ddl_fragment(new_type, "column type")?;
+            validate_column_type(new_type, "column type")?;
         }
         if let Some(DefaultSpec::Set(value)) = req.default {
             validate_ddl_fragment(value, "column default")?;
@@ -8857,6 +8857,72 @@ mod tests {
             generator.generate_add_column(&legit).is_ok(),
             "legitimate VARCHAR(255)/now() must still pass"
         );
+    }
+
+    #[test]
+    fn postgres_codegen_rejects_clause_smuggling_column_types() {
+        let generator = PostgresCodeGenerator;
+
+        let smuggled_add = AddColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            type_name: "int, DROP COLUMN x",
+            nullable: true,
+            default: None,
+        };
+        assert!(generator.generate_add_column(&smuggled_add).is_err());
+
+        let smuggled_alter = AlterColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "age",
+            new_type: Some("int, DROP COLUMN x"),
+            nullable: None,
+            default: None,
+        };
+        assert!(generator.generate_alter_column(&smuggled_alter).is_err());
+    }
+
+    #[test]
+    fn postgres_codegen_accepts_legitimate_column_types() {
+        let generator = PostgresCodeGenerator;
+
+        for type_name in [
+            "numeric(10,2)",
+            "double precision",
+            "timestamp with time zone",
+            "geometry(Point,4326)",
+            "vector(3)",
+            "text[]",
+            "character varying(20)",
+        ] {
+            let add = AddColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                type_name,
+                nullable: true,
+                default: None,
+            };
+            assert!(
+                generator.generate_add_column(&add).is_ok(),
+                "{type_name} must be accepted"
+            );
+
+            let alter = AlterColumnRequest {
+                table_name: "t",
+                schema_name: None,
+                column_name: "c",
+                new_type: Some(type_name),
+                nullable: None,
+                default: None,
+            };
+            assert!(
+                generator.generate_alter_column(&alter).is_ok(),
+                "{type_name} must be accepted"
+            );
+        }
     }
 
     #[test]

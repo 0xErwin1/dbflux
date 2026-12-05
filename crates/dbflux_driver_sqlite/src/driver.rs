@@ -24,7 +24,8 @@ use dbflux_core::{
     SqlQueryBuilder, SyntaxInfo, TableInfo, TransactionCapabilities, TransactionStateNote,
     TransferFamily, Value, ViewInfo, WhereOperator, field_file_path, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_update_template,
-    render_semantic_filter_sql, strip_leading_comments, validate_ddl_fragment,
+    render_semantic_filter_sql, strip_leading_comments, validate_column_type,
+    validate_ddl_fragment,
 };
 use rusqlite::{Connection as RusqliteConnection, InterruptHandle, OptionalExtension};
 
@@ -357,7 +358,7 @@ impl CodeGenerator for SqliteCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_column_type(req.type_name, "column type")?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }

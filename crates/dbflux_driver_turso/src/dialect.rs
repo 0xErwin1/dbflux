@@ -5,7 +5,8 @@
 use dbflux_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnInfo,
     ColumnKind, CreateIndexRequest, DbError, DdlRejection, DropColumnRequest, DropIndexRequest,
-    PlaceholderStyle, ReindexRequest, SqlDialect, TableInfo, Value, validate_ddl_fragment,
+    PlaceholderStyle, ReindexRequest, SqlDialect, TableInfo, Value, validate_column_type,
+    validate_ddl_fragment,
 };
 use turso_serverless::Value as TursoValue;
 
@@ -387,7 +388,7 @@ impl CodeGenerator for TursoCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        validate_column_type(req.type_name, "column type")?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }

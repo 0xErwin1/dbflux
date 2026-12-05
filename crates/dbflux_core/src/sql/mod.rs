@@ -1,4 +1,5 @@
 pub(crate) mod code_generation;
+mod column_type;
 pub(crate) mod dialect;
 pub(crate) mod generation;
 pub(crate) mod query_builder;
@@ -13,6 +14,7 @@ pub use code_generation::{
     TableAlterPreview, TableAlterRequest, TableAlterRoute, TypeAttributeDefinition, TypeDefinition,
     validate_ddl_fragment,
 };
+pub use column_type::validate_column_type;
 pub use dialect::{
     DefaultSqlDialect, MutationTargetAlias, PlaceholderStyle, SqlDialect, TypeFamily,
     quote_double_quoted_identifier, type_family,
