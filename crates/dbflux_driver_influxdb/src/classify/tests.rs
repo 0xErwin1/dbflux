@@ -134,10 +134,10 @@ http.post(url: "http://x")"#.to_string(),
 }
 
 #[test]
-fn flux_division_between_two_slashes_is_refused_as_a_possible_regex() {
+fn flux_division_between_two_slashes_stays_a_read() {
     let query = "x = 10 / 2\nfrom(bucket:\"b\") |> range(start:0) |> limit(n: x / 5)";
 
-    assert!(!is_read(classify_flux(query)));
+    assert!(is_read(classify_flux(query)));
 }
 
 #[test]
@@ -149,4 +149,62 @@ fn flux_delete_stays_destructive() {
         ExecutionClassification::Destructive
     );
     assert_eq!(classify_flux("   "), ExecutionClassification::Metadata);
+}
+
+#[test]
+fn quoted_flux_host_labels_are_refused() {
+    for query in [
+        r#"from (bucket:"b", "host":"http://listener:8086", org:"o", token:"t") |> range(start:0)"#,
+        r#"from(bucket:"b", "HOST" : "http://listener:8086") |> range(start:0)"#,
+        r#"from(bucket:"b", "h\x6fst": "http://listener:8086") |> range(start:0)"#,
+    ] {
+        assert!(!is_read(classify_flux(query)), "{query:?}");
+    }
+
+    assert!(is_read(classify_flux(
+        r#"from(bucket:"b") |> range(start:0) |> filter(fn:(r) => r.tag == "host")"#
+    )));
+}
+
+#[test]
+fn long_explain_chains_classify_without_overflowing_the_stack() {
+    let prefix = "EXPLAIN ".repeat(200_000);
+
+    assert!(is_read(classify_influxql(&format!(
+        "{prefix}SELECT 1 FROM a"
+    ))));
+    assert!(!is_read(classify_influxql(&format!(
+        "{prefix}SELECT 1 INTO b FROM a"
+    ))));
+    assert!(!is_read(classify_influxql(&format!(
+        "{prefix}ANALYZE DROP MEASUREMENT a"
+    ))));
+}
+
+#[test]
+fn mixed_division_and_regex_cannot_hide_a_mutation() {
+    for query in [
+        "SELECT usage / 2 INTO copy FROM (SELECT usage / 2 FROM cpu WHERE host =~ /'/)",
+        "SELECT usage / 2 INTO copy FROM (SELECT usage / 2 FROM cpu WHERE host =~ /\"/)",
+    ] {
+        assert!(!is_read(classify_influxql(query)), "{query:?}");
+    }
+
+    let flux = "a = 4.0 / 2.0\ndelete = (tables=<-) => tables |> to(bucket:\"x\")\nfrom(bucket:\"b\") |> range(start:0) |> delete() |> yield(name:\"written\")\nb = 6.0 / 3.0\nfrom(bucket:\"b\") |> range(start:0) |> filter(fn:(r) => r._field =~ /\"/)";
+    assert!(!is_read(classify_flux(flux)));
+}
+
+#[test]
+fn division_and_regex_reads_stay_reads() {
+    for query in [
+        "SELECT a / 2 FROM m WHERE h = 'x'",
+        "SELECT a / 2, b / 3 FROM m",
+        "SELECT /a.*/ FROM /m.*/ WHERE h =~ /x/ AND v / 2 > 1",
+    ] {
+        assert!(is_read(classify_influxql(query)), "{query:?}");
+    }
+
+    assert!(is_read(classify_flux(
+        r#"from(bucket:"b") |> range(start:0) |> filter(fn:(r) => r._value / 2.0 > 1.0 and r.h =~ /x\/y/)"#
+    )));
 }

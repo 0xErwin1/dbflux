@@ -3,8 +3,8 @@
 //! Both dialects are lexed with the same scanner. A `/` is a regular
 //! expression in some positions and a division in others, and the lexer does
 //! not parse, so every text is lexed both ways and rated by the stricter
-//! reading. Text that no reading can lex (an unterminated string or comment)
-//! is refused.
+//! reading. Text that either reading cannot lex (an unterminated string or comment, or
+//! a regex holding a quote) is refused.
 //!
 //! This is a lexer, not a parser, and the database role remains the boundary.
 
@@ -48,42 +48,73 @@ struct LexRules {
     dash_comments: bool,
     slash_comments: bool,
     block_comments: bool,
-    regex_literals: bool,
+    slash: Slash,
+}
+
+/// How a `/` outside a comment is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slash {
+    Division,
+    /// A regex literal where an operand is expected, a division after one.
+    Contextual,
 }
 
 const INFLUXQL_RULES: LexRules = LexRules {
     dash_comments: true,
     slash_comments: false,
     block_comments: true,
-    regex_literals: false,
+    slash: Slash::Division,
 };
 
 const FLUX_RULES: LexRules = LexRules {
     dash_comments: false,
     slash_comments: true,
     block_comments: false,
-    regex_literals: false,
+    slash: Slash::Division,
 };
 
-fn with_regex_literals(rules: LexRules) -> LexRules {
+fn with_contextual_slash(rules: LexRules) -> LexRules {
     LexRules {
-        regex_literals: true,
+        slash: Slash::Contextual,
         ..rules
     }
 }
 
-/// Rates `text` under both readings of `/` and keeps the stricter one.
-/// `rate` receives the tokens of one reading. Text that neither reading can
-/// lex is `unreadable`.
+/// Words after which an operand starts, so a `/` there opens a regex.
+const OPERAND_KEYWORDS: &[&str] = &[
+    "and", "as", "by", "from", "in", "into", "not", "on", "or", "return", "select", "where",
+];
+
+/// Whether a `/` after `previous` is a division. A name, number, literal or
+/// closing bracket ends an operand; anything else expects one.
+fn ends_operand(previous: Option<&Token>) -> bool {
+    match previous {
+        Some(Token::Word(word)) => !OPERAND_KEYWORDS.contains(&word.as_str()),
+        Some(Token::Number | Token::Text(_) | Token::Regex) => true,
+        Some(Token::Symbol(symbol)) => matches!(symbol, ')' | ']'),
+        None => false,
+    }
+}
+
+/// Rates `text` with `/` read as a division everywhere and with `/` read from
+/// its position, and keeps the stricter rating. `rate` receives the tokens of
+/// one reading. Text that either reading cannot lex is `unreadable`: a regex
+/// literal holding a quote lexes only one way, and the reading that survives
+/// must not be trusted to have seen everything.
 fn rate_both_readings(
     text: &str,
     rules: LexRules,
     unreadable: ExecutionClassification,
     rate: impl Fn(&[Token]) -> ExecutionClassification,
 ) -> ExecutionClassification {
-    [rules, with_regex_literals(rules)]
+    let readings = [rules, with_contextual_slash(rules)]
         .into_iter()
-        .filter_map(|reading| tokenize(text, reading))
+        .map(|reading| tokenize(text, reading))
+        .collect::<Option<Vec<_>>>();
+
+    readings
+        .into_iter()
+        .flatten()
         .map(|tokens| rate(&tokens))
         .reduce(ExecutionClassification::max)
         .unwrap_or(unreadable)
@@ -110,7 +141,10 @@ fn tokenize(text: &str, rules: LexRules) -> Option<Vec<Token>> {
 
             tokens.push(Token::Text(content));
             index = end;
-        } else if character == '/' && rules.regex_literals {
+        } else if character == '/'
+            && rules.slash == Slash::Contextual
+            && !ends_operand(tokens.last())
+        {
             let (_, end) = read_delimited(&characters, index + 1, '/')?;
 
             tokens.push(Token::Regex);

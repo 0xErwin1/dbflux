@@ -99,10 +99,16 @@ fn is_refused_token(token: &Token) -> bool {
     }
 }
 
+/// A quoted label is an argument name too (`"host": ...`). An escaped label
+/// may spell `host` in a way not decoded here, so it is refused as well.
 fn has_host_argument(tokens: &[Token]) -> bool {
-    tokens.windows(2).any(
-        |pair| matches!(pair, [name, colon] if name.word() == Some("host") && colon.is_symbol(':')),
-    )
+    tokens.windows(2).any(|pair| match pair {
+        [Token::Word(name), colon] => name == "host" && colon.is_symbol(':'),
+        [Token::Text(label), colon] => {
+            colon.is_symbol(':') && (label.contains('\\') || label.to_lowercase() == "host")
+        }
+        _ => false,
+    })
 }
 
 /// Every `import` must name one of [`PURE_IMPORTS`], optionally behind an

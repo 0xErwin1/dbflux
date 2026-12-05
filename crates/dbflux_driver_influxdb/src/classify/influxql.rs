@@ -46,7 +46,33 @@ fn has_single_colon(tokens: &[Token]) -> bool {
 }
 
 fn classify_statement(tokens: &[Token]) -> ExecutionClassification {
-    let Some((first, rest)) = tokens.split_first() else {
+    let mut statement = tokens;
+    let mut explained = false;
+
+    // `EXPLAIN ANALYZE` executes the statement, so the statement decides.
+    while let Some((first, rest)) = statement.split_first() {
+        if first.word() != Some("explain") {
+            break;
+        }
+
+        explained = true;
+        statement = match rest.split_first() {
+            Some((token, tail)) if token.word() == Some("analyze") => tail,
+            _ => rest,
+        };
+    }
+
+    let classification = classify_plain_statement(statement);
+
+    if explained {
+        classification.max(ExecutionClassification::Metadata)
+    } else {
+        classification
+    }
+}
+
+fn classify_plain_statement(tokens: &[Token]) -> ExecutionClassification {
+    let Some((first, _)) = tokens.split_first() else {
         return ExecutionClassification::Metadata;
     };
 
@@ -56,15 +82,6 @@ fn classify_statement(tokens: &[Token]) -> ExecutionClassification {
             ExecutionClassification::Write
         }
         Some("select") => ExecutionClassification::Read,
-        // `EXPLAIN ANALYZE` executes the statement, so the statement decides.
-        Some("explain") => {
-            let statement = match rest.split_first() {
-                Some((token, tail)) if token.word() == Some("analyze") => tail,
-                _ => rest,
-            };
-
-            classify_statement(statement).max(ExecutionClassification::Metadata)
-        }
         Some("delete" | "drop") => ExecutionClassification::Destructive,
         _ => ExecutionClassification::Write,
     }

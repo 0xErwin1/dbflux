@@ -152,13 +152,17 @@ fn skip_quoted(characters: &[char], mut index: usize, close: char) -> Option<usi
     }
 }
 
+const LONGEST_KEYWORD: usize = 64;
+
 fn is_hex_literal(characters: &[char], index: usize) -> bool {
     characters.get(index) == Some(&'0') && matches!(characters.get(index + 1), Some('x' | 'X'))
 }
 
 /// A hex literal takes every hex digit, so `0x1FDELETE` is `0x1FDE` and
 /// `LETE`. Where the server stops a hex literal is not certain, so every
-/// suffix of the glued run is also read as a word.
+/// suffix of the glued run is also read as a word. A suffix longer than
+/// [`LONGEST_KEYWORD`] cannot be a keyword, so only the tail is read, which
+/// keeps a long run linear.
 fn push_hex_run_suffixes(
     characters: &[char],
     digits_start: usize,
@@ -170,7 +174,7 @@ fn push_hex_run_suffixes(
         run_end += 1;
     }
 
-    for start in digits_start..run_end {
+    for start in digits_start.max(run_end.saturating_sub(LONGEST_KEYWORD))..run_end {
         let suffix: String = characters.get(start..run_end)?.iter().collect();
 
         tokens.push(Token::Word(suffix.to_uppercase()));

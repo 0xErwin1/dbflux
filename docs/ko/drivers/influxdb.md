@@ -83,7 +83,7 @@ DBFlux용 InfluxDB 드라이버입니다.
 
 ## 제한 사항
 
-- **읽기 전용 검사는 어휘 기반입니다** — 읽기 전용 프로필과 MCP `read_query`는 InfluxQL과 Flux를 파싱하지 않고 텍스트를 읽어 등급을 정합니다. `SELECT ... INTO`, `;` 뒤의 두 번째 문, Flux `to()`, `host:` 인수, 순수 패키지 짧은 목록(`array`, `date`, `dict`, `influxdata/influxdb/schema`, `interpolate`, `json`, `math`, `regexp`, `strings`, `timezone`, `types`) 밖의 Flux import는 읽기보다 높은 등급이 됩니다. 슬래시 두 개 사이의 Flux 나눗셈처럼 무해한 텍스트도 거부됩니다. 데이터베이스 토큰이나 역할이 여전히 경계입니다.
+- **읽기 전용 검사는 어휘 기반입니다** — 읽기 전용 프로필과 MCP `read_query`는 InfluxQL과 Flux를 파싱하지 않고 텍스트를 읽어 등급을 정합니다. `SELECT ... INTO`, `;` 뒤의 쓰기 또는 파괴적 문(이후의 읽기는 계속 읽기), Flux `to()`, `host:` 인수, 순수 패키지 짧은 목록(`array`, `date`, `dict`, `influxdata/influxdb/schema`, `interpolate`, `json`, `math`, `regexp`, `strings`, `timezone`, `types`) 밖의 Flux import는 읽기보다 높은 등급이 됩니다. 따옴표를 포함한 정규식 리터럴처럼 무해한 텍스트도 거부됩니다. 데이터베이스 토큰이나 역할이 여전히 경계입니다.
 - `execute()`는 `QueryRequest::limit`을 평탄화된 결과 전체에 대한 하나의 예산으로 적용하지만, HTTP 응답 전체를 읽은 뒤에만 적용합니다. 명령문 시간 제한과 인스턴스 지표 또는 검사기 쿼리의 행 제한에는 디스패치 전에 `NotSupported`를 반환합니다.
 
 - **쿼리 취소 없음** — `cancel()`은 `NotSupported`를 반환하며, 진행 중인 쿼리는 UI에서 중단할 수 없습니다(`QUERY_CANCELLATION`이 선언되지 않음).

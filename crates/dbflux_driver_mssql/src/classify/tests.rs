@@ -160,3 +160,14 @@ fn ratings_name_the_statement_that_is_found() {
         ExecutionClassification::Write
     );
 }
+
+#[test]
+fn a_long_hex_literal_classifies_in_bounded_time() {
+    let digits = "1".repeat(300_000);
+    let started = std::time::Instant::now();
+
+    assert!(is_read(&format!("SELECT 0x{digits}")));
+    assert!(!is_read(&format!("SELECT 0x{digits}DELETE FROM t")));
+    assert!(!is_read("SELECT 0x1DELETE FROM t"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}

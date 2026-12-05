@@ -215,7 +215,7 @@ MCP 客户端永远不能批准或驳回：无论策略如何设置，`approve_e
 
 SQL Server、Turso、外部 IPC 驱动程序、DynamoDB、CloudWatch 和 InfluxDB 无法强制只读，Redis Cluster 连接以及无法响应 `COMMAND INFO` 的 Redis 服务器也不能。在这些连接上，以及在会话中已有未结束事务的任何连接上，脚本按 `write` 进行治理：适用策略对 `write` 的决定（Allow、Ask 或 Deny），审计记录为 `write`。
 
-在 SQL Server 和 InfluxDB 上，类别来自对文本的词法读取，无法判断时一律拒绝。在 SQL Server 上，批处理只有在是单条 `SELECT` 或 `WITH` 语句、且在注释、字符串和带引号的名称之外没有其他语句关键字、`INTO` 子句或带副作用的函数时才是 `read`，因为 T-SQL 的语句之间不需要 `;`，并且在未知的首个单词失败后会继续执行批处理的其余部分：`EXPLAIN`、`DESC`、`DESCRIBE` 和 `SHOW` 不是 T-SQL，会被评为高于 `read`。在 InfluxDB 上，`SELECT ... INTO`、`;` 之后的每条语句（由最危险的一条决定）、任何写法的 Flux `to()`、`host:` 参数，以及不在纯包短名单内的 Flux import，都会被评为高于 `read`。该检查不是解析器：它看不到被调用的过程做了什么，也会拒绝无害的文本，例如与语句关键字同名的列。数据库角色仍然是边界。
+在 SQL Server 和 InfluxDB 上，类别来自对文本的词法读取，无法判断时一律拒绝。在 SQL Server 上，批处理只有在是单条 `SELECT` 或 `WITH` 语句、且在注释、字符串和带引号的名称之外没有其他语句关键字、`INTO` 子句或带副作用的函数时才是 `read`，因为 T-SQL 的语句之间不需要 `;`，并且在未知的首个单词失败后会继续执行批处理的其余部分：`EXPLAIN`、`DESC`、`DESCRIBE` 和 `SHOW` 不是 T-SQL，会被评为高于 `read`。在 InfluxDB 上，`SELECT ... INTO`、`;` 之后的写入或破坏性语句（之后的读取仍是读取；由最危险的一条决定）、任何写法的 Flux `to()`、`host:` 参数，以及不在纯包短名单内的 Flux import，都会被评为高于 `read`。该检查不是解析器：它看不到被调用的过程做了什么，也会拒绝无害的文本，例如与语句关键字同名的列。数据库角色仍然是边界。
 
 数据库阻止的是会话中的数据修改，但临时表除外，PostgreSQL 和 MySQL 的只读事务仍可修改它们；数据库也不会阻止具有外部影响的函数，例如 PostgreSQL 的 `dblink_exec`、`COPY ... TO PROGRAM`、`lo_export`、`pg_terminate_backend` 和咨询锁（advisory lock），或 MySQL 的 `GET_LOCK` 和用户定义函数。对于只读的 MCP 客户端，最小权限的数据库凭据仍然是真正的边界。
 
