@@ -66,6 +66,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "net", "sy
 tokio-util = "0.7"
 
 # Utilities
+sha2 = { workspace = true }
+hex = { workspace = true }
 uuid = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

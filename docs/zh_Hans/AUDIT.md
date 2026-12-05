@@ -84,6 +84,17 @@ DBFlux 将所有重要操作记录到存储在 SQLite 中的统一审计追踪�
 | `SecretStore` | `connection_id`、`object_type`（存储库 id）、`object_id`（密钥名称） |
 | `Governance`、`System` | 无附加字段 |
 
+### MCP 执行目标
+
+下列工具的 `mcp_tool_execute`、`mcp_tool_execute_failed`、`script_execute` 和 `script_execute_failed` 事件会在 `details_json` 中与 `content_count` 一起记录调用作用于什么对象。失败的执行同样包含这些字段。
+
+| 工具 | `details_json` 字段 |
+|------|---------------------|
+| `execute_script` | `path`（相对于脚本根目录）和 `content_sha256`（实际运行的脚本内容的 SHA-256） |
+| `run_root_section_action` | `section_id`、`item_id` 和 `action_id` |
+
+`content_sha256` 是原样的 64 位小写十六进制摘要。下文的脱敏只对该键下的这个值做精确豁免，因此它保持可读；其他任何较长的十六进制串仍会被脱敏。同一哈希也是人工为 `execute_script` 批准的内容的一部分：批准后改写脚本，下一次调用就会成为新的待处理执行。
+
 ## 隐私与脱敏
 
 默认情况下，`AuditService` 按以下设置运行：

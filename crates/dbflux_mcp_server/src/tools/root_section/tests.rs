@@ -300,3 +300,142 @@ fn a_connection_without_the_seam_is_a_client_mistake_with_a_named_reason() {
     assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     assert!(error.message.contains("ROOT_SECTIONS"), "{}", error.message);
 }
+
+/// `run_root_section_action` through governance on a connection that declares
+/// the `buckets` section.
+mod governed {
+    use super::{bucket_section, page_of};
+    use crate::governance::tests::{
+        CountingDriver, approve_as_person, audit_events, queued_pending_id, state_with_driver,
+    };
+    use crate::server::DbFluxServer;
+    use crate::state::ServerState;
+    use crate::tools::root_section::RunRootSectionActionParams;
+    use dbflux_core::{ConnectionProfile, DbConfig, DbKind};
+    use dbflux_test_support::FakeDriver;
+    use rmcp::{ErrorData, handler::server::wrapper::Parameters, model::CallToolResult};
+    use std::collections::HashMap;
+
+    struct Fixture {
+        server: DbFluxServer,
+        state: ServerState,
+        fake: FakeDriver,
+        counting: CountingDriver,
+        connection_id: String,
+        sentinel: std::path::PathBuf,
+        _sentinel_directory: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        async fn new(configure: impl FnOnce(&mut ServerState)) -> Self {
+            let fake = FakeDriver::new(DbKind::S3).with_root_sections(
+                vec![bucket_section()],
+                HashMap::from([("buckets".to_string(), vec![page_of(&["alpha"], None)])]),
+            );
+            let counting = CountingDriver::new(fake.clone());
+            let mut profile = ConnectionProfile::new("buckets", DbConfig::default_s3());
+            let (sentinel_directory, sentinel) =
+                crate::governance::tests::add_pre_connect_sentinel(&mut profile);
+            let connection_id = profile.id.to_string();
+
+            let mut state = state_with_driver(std::sync::Arc::new(counting.clone()), profile).await;
+            configure(&mut state);
+
+            Self {
+                server: DbFluxServer::new(state.clone()),
+                state,
+                fake,
+                counting,
+                connection_id,
+                sentinel,
+                _sentinel_directory: sentinel_directory,
+            }
+        }
+
+        async fn delete_alpha(&self) -> Result<CallToolResult, ErrorData> {
+            self.server
+                .run_root_section_action(Parameters(RunRootSectionActionParams {
+                    connection_id: self.connection_id.clone(),
+                    section_id: "buckets".to_string(),
+                    item_id: "alpha".to_string(),
+                    action_id: "delete_bucket".to_string(),
+                }))
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_client_is_refused_before_any_connection_is_opened() {
+        let fixture = Fixture::new(|state| state.client_id = "stranger".to_string()).await;
+
+        fixture.delete_alpha().await.expect_err("untrusted client");
+
+        assert_eq!(fixture.counting.connects(), 0);
+        assert!(!fixture.sentinel.exists(), "no PreConnect hook may run");
+        let events = audit_events(&fixture.state).await;
+        assert!(
+            events.iter().any(|event| {
+                event.action.as_deref() == Some("mcp_authorize")
+                    && event.outcome.as_deref() == Some("failure")
+                    && event.error_code.as_deref() == Some("untrusted_client")
+                    && event.object_id.as_deref() == Some("run_root_section_action")
+            }),
+            "a denied authorization event must exist: {events:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_profile_without_mcp_is_refused_before_any_connection_is_opened() {
+        let fixture = Fixture::new(|state| state.mcp_enabled_by_default = false).await;
+
+        fixture.delete_alpha().await.expect_err("mcp disabled");
+
+        assert_eq!(fixture.counting.connects(), 0);
+        assert!(!fixture.sentinel.exists(), "no PreConnect hook may run");
+        let events = audit_events(&fixture.state).await;
+        assert!(
+            events.iter().any(|event| {
+                event.error_code.as_deref() == Some("connection_not_mcp_enabled")
+                    && event.object_id.as_deref() == Some("run_root_section_action")
+            }),
+            "a denied authorization event must exist: {events:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_action_runs_and_the_audit_names_section_item_and_action() {
+        let fixture = Fixture::new(|_| {}).await;
+
+        let queued = fixture.delete_alpha().await.expect("queued, not failed");
+        approve_as_person(&fixture.state, &queued_pending_id(&queued)).await;
+        let ran = fixture.delete_alpha().await.expect("approved action runs");
+
+        assert_eq!(ran.is_error, Some(false));
+        assert!(fixture.counting.connects() >= 1);
+        assert!(
+            fixture.sentinel.exists(),
+            "the sentinel hook runs on a connection, so its absence in a refusal means something"
+        );
+        assert_eq!(
+            fixture.fake.executed_root_section_actions(),
+            vec![(
+                "buckets".to_string(),
+                "alpha".to_string(),
+                "delete_bucket".to_string()
+            )]
+        );
+
+        let events = audit_events(&fixture.state).await;
+        let execution = events
+            .iter()
+            .find(|event| event.action.as_deref() == Some("mcp_tool_execute"))
+            .unwrap_or_else(|| panic!("an execution event must exist: {events:#?}"));
+        let details: serde_json::Value =
+            serde_json::from_str(execution.details_json.as_deref().expect("details"))
+                .expect("json");
+
+        assert_eq!(details["section_id"], serde_json::json!("buckets"));
+        assert_eq!(details["item_id"], serde_json::json!("alpha"));
+        assert_eq!(details["action_id"], serde_json::json!("delete_bucket"));
+    }
+}
