@@ -1,0 +1,49 @@
+{
+  "title": "DBFlux redesign: Table structure editor (#1497) · dark",
+  "brief": "Visual table and constraint editor for issue #1497: edit columns and constraints of an existing table, create a table, and review the generated DDL with the schema diff risk badges before applying. One direction, drawn dark and light.",
+  "feature": "odd/tasks/table-constraint-editor.md",
+  "artboards": [
+    {
+      "file": "01-isl-entry-points.html",
+      "title": "Entry points: table and schema menus",
+      "tradeoff": "Structure editor, dark: One direction: Edit structure… next to the table actions, New table… on the schema node, both opening a document tab.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "02-isl-columns.html",
+      "title": "Columns and constraints with staged edits",
+      "tradeoff": "Structure editor, dark: One document for columns and constraints; staged edits stay visible in place, with chips and a pending count. Review is one step away, so the grid never changes shape.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "03-isl-constraints.html",
+      "title": "Foreign key form in the inspector",
+      "tradeoff": "Structure editor, dark: Constraint edits reuse the row-inspector island instead of a modal; the grid stays visible while the form is open.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "04-isl-review.html",
+      "title": "Review and apply",
+      "tradeoff": "Structure editor, dark: Review opens as the bottom panel and mirrors the schema diff list; the document keeps its place above it. The DDL is shown per change instead of in a modal.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "05-isl-new-table.html",
+      "title": "New table",
+      "tradeoff": "Structure editor, dark: New table is the same document with an empty draft; no wizard.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "06-isl-states.html",
+      "title": "States sheet",
+      "tradeoff": "Structure editor, dark: Every state on one sheet so the refusals and failures are reviewed as carefully as the happy path.",
+      "width": 1920,
+      "height": 1040
+    }
+  ]
+}
