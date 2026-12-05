@@ -103,6 +103,8 @@ All notable changes to DBFlux will be documented in this file.
 
 * **Grid edits no longer place values inside quoted names** — Saving a change from the data grid or the query builder put a cell value wherever a `?`, `$1` or `@p1` appeared, including inside a quoted table or column name such as `"id?"`. A value written into a name could change which rows an `UPDATE` or `DELETE` touched. Placeholders inside quoted names and string literals are now left as they are.
 * **MySQL database and table names with a backtick are escaped** — Switching database and reading a table's indexes put the name between backticks without escaping a backtick inside it, so a database or table whose name contains one could run extra SQL when its schema was expanded. The name is now escaped.
+* **MCP clients read only their own audit events** — `query_audit_logs`, `get_audit_entry` and `export_audit_logs` return the calling client's events only, 100 by default and at most 1000.
+* **The MCP approval queue is bounded** — A request identical to a pending one returns the pending request, and an agent can have at most 20 pending approvals; the next one is refused and audited as `pending_approval_limit_reached`. `SECURITY.md` now states that approvals, policies and trusted clients in `dbflux.db` are not protected against a process with shell access.
 
 ## [0.10.2] - 2026-11-19
 
