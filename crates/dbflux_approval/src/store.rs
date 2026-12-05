@@ -237,8 +237,8 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
         rejection_reason: Option<&str>,
     ) -> Result<Option<PendingExecution>, PendingStoreError> {
         ensure_decision_status(status)?;
-        let now = now_epoch_ms();
         let mut entries = self.lock()?;
+        let now = now_epoch_ms();
         let entry = entries.iter_mut().find(|entry| {
             entry.id == id
                 && entry.status == PendingStatus::Pending

@@ -304,11 +304,11 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
         } else {
             None
         };
-        let now = now_epoch_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let now = now_epoch_ms();
 
         let rows_changed = conn
             .execute(
