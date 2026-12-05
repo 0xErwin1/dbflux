@@ -570,8 +570,8 @@ connection_manager:
       hide_passphrase: Ocultar frase de contraseña
     hint:
       no_native_picker: No hay selector de archivos nativo en este sistema — escribe o pega la ruta del paquete arriba.
-      external_refs: Las referencias a valores externos se mantienen igual
-      external_refs_body: Las referencias SSM, Secrets Manager y de entorno se importan sin cambios y se resuelven en esta máquina al conectar.
+      external_refs: Las referencias de valor listadas se leen en esta máquina
+      external_refs_body: "Al conectar, cada referencia listada arriba (variable de entorno, archivo, dotenv, SSM o Secrets Manager) se lee en esta máquina, y la que rellena la contraseña se envía al host que usa la conexión. Importa solo paquetes de confianza."
       leave_empty_skip: Déjalo vacío para omitir.
       select_profile_or_skip: "Selecciona un perfil u omítelo:"
     modal_title: Importar
@@ -597,6 +597,11 @@ connection_manager:
         one: "%{count} valor puede ser necesario después de importar — los secretos omitidos del paquete se pueden introducir u omitir."
         many: "%{count} valores pueden ser necesarios después de importar — los secretos omitidos del paquete se pueden introducir u omitir."
       driver_not_installed_banner: Una o más conexiones hacen referencia a un driver no instalado en esta máquina y se omitirán.
+      hooks_disabled_banner: "Los hooks importados quedan desactivados"
+      hooks_disabled_body: "Los hooks de un paquete no se ejecutan hasta que los actives en la pestaña Hooks de la conexión. Lee cada uno antes."
+      hooks_title: "Hooks de «%{name}»"
+      value_refs_title_host: "«%{name}» lee esto en esta máquina y se conecta a %{host}"
+      value_refs_title: "«%{name}» lee esto en esta máquina"
     conflict_kind:
       auth_profile: Perfil de autenticación
       ssh_tunnel: Túnel SSH
