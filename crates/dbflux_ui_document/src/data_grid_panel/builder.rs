@@ -1033,39 +1033,44 @@ impl DataGridPanel {
             _ => return,
         };
 
-        let result = self.app_state.update(cx, |app, _cx| {
-            app.saved_queries.save(&profile_id, &name, &spec)
-        });
+        let builder_panel = self.builder.builder_panel.as_ref().map(Entity::downgrade);
 
-        match result {
-            Ok(summary) => {
-                if let Some(panel) = &self.builder.builder_panel {
-                    panel.update(cx, |p, _| {
-                        p.loaded_id = Some(summary.id);
-                    });
-                }
-                dbflux_ui_base::toast::Toast::success(crate::labels::saved_query_saved_as_toast(
-                    &name,
-                ))
-                .meta_right(dbflux_ui_base::toast::now_hms())
-                .push(cx);
-            }
-            Err(e) => {
-                dbflux_ui_base::user_error::report_error(
-                    dbflux_ui_base::user_error::UserFacingError::new(
-                        dbflux_ui_base::user_error::ErrorKind::Storage,
-                        crate::labels::saved_query_already_exists_error(&name),
+        dbflux_ui_base::saved_queries::save_query(
+            &self.app_state,
+            profile_id,
+            name.clone(),
+            spec,
+            cx,
+            move |result, cx| match result {
+                Ok(summary) => {
+                    if let Some(panel) = builder_panel.and_then(|panel| panel.upgrade()) {
+                        panel.update(cx, |p, _| {
+                            p.loaded_id = Some(summary.id);
+                        });
+                    }
+                    dbflux_ui_base::toast::Toast::success(
+                        crate::labels::saved_query_saved_as_toast(&name),
                     )
-                    .with_cause(e.to_string()),
-                    cx,
-                );
-            }
-        }
+                    .meta_right(dbflux_ui_base::toast::now_hms())
+                    .push(cx);
+                }
+                Err(e) => {
+                    dbflux_ui_base::user_error::report_error(
+                        dbflux_ui_base::user_error::UserFacingError::new(
+                            dbflux_ui_base::user_error::ErrorKind::Storage,
+                            crate::labels::saved_query_already_exists_error(&name),
+                        )
+                        .with_cause(e.to_string()),
+                        cx,
+                    );
+                }
+            },
+        );
     }
 
     /// Imports a saved query from another connection into this panel's profile.
     pub(super) fn import_builder_query(&mut self, source_id: String, cx: &mut Context<Self>) {
-        use dbflux_ui_base::saved_query_manager::ConnectionTableProbe;
+        use dbflux_ui_base::saved_query_manager::{ConnectionTableProbe, TableProbe};
 
         let profile_id = match &self.source {
             DataSource::Table { profile_id, .. } => *profile_id,
@@ -1099,32 +1104,39 @@ impl DataGridPanel {
             .and_then(|c| c.active_database.clone())
             .unwrap_or_default();
 
-        let probe = ConnectionTableProbe::new(conn.as_ref(), &database);
+        // The probe borrows the live connection, so it runs on the foreground
+        // between the repository's read and its write.
+        let probe = move |spec: &dbflux_core::VisualQuerySpec| {
+            ConnectionTableProbe::new(conn.as_ref(), &database)
+                .check_table_exists(spec.source.schema.as_deref(), &spec.source.table)
+        };
 
-        let result = self.app_state.update(cx, |app, _cx| {
-            app.saved_queries
-                .import_to(&source_id, &profile_id_str, &probe)
-        });
-
-        match result {
-            Ok(_summary) => {
-                dbflux_ui_base::toast::Toast::success(dbflux_i18n::t!(
-                    "document.data.grid.toast.query_imported"
-                ))
-                .meta_right(dbflux_ui_base::toast::now_hms())
-                .push(cx);
-            }
-            Err(e) => {
-                dbflux_ui_base::user_error::report_error(
-                    dbflux_ui_base::user_error::UserFacingError::new(
-                        dbflux_ui_base::user_error::ErrorKind::User,
-                        dbflux_i18n::t!("document.data.saved_query.error.import_failed"),
-                    )
-                    .with_cause(e.to_string()),
-                    cx,
-                );
-            }
-        }
+        dbflux_ui_base::saved_queries::import_query(
+            &self.app_state,
+            source_id,
+            profile_id_str,
+            probe,
+            cx,
+            |result, cx| match result {
+                Ok(_summary) => {
+                    dbflux_ui_base::toast::Toast::success(dbflux_i18n::t!(
+                        "document.data.grid.toast.query_imported"
+                    ))
+                    .meta_right(dbflux_ui_base::toast::now_hms())
+                    .push(cx);
+                }
+                Err(e) => {
+                    dbflux_ui_base::user_error::report_error(
+                        dbflux_ui_base::user_error::UserFacingError::new(
+                            dbflux_ui_base::user_error::ErrorKind::User,
+                            dbflux_i18n::t!("document.data.saved_query.error.import_failed"),
+                        )
+                        .with_cause(e.to_string()),
+                        cx,
+                    );
+                }
+            },
+        );
     }
 
     /// Returns a reference to the driver's `QueryGenerator`, if connected.

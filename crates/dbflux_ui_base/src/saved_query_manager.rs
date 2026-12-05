@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use dbflux_core::{Connection, VisualQuerySpec};
 use dbflux_storage::{SavedQueryRepo, SavedQuerySummary, error::StorageError};
+use futures::channel::oneshot;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -67,6 +68,59 @@ impl<'a> TableProbe for ConnectionTableProbe<'a> {
 pub struct SavedQueryManager {
     repo: Arc<SavedQueryRepo>,
     cache: std::collections::HashMap<String, Vec<SavedQuerySummary>>,
+    write_tail: Option<oneshot::Receiver<()>>,
+}
+
+/// A place in the line of background writes. Writes started through
+/// [`SavedQueryManager::next_write_turn`] reach the repository in the order
+/// they were requested, so the last edit the user asked for is the one that
+/// is stored. Dropping the turn (the write finished or was cancelled) lets the
+/// next one go.
+pub struct WriteTurn {
+    previous: Option<oneshot::Receiver<()>>,
+    _finished: oneshot::Sender<()>,
+}
+
+impl WriteTurn {
+    /// Resolves once every write requested before this one has finished.
+    pub async fn wait(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            // A cancelled sender means the earlier write is over, not an error.
+            previous.await.ok();
+        }
+    }
+}
+
+/// Reads the spec an import starts from: the first repository step of
+/// [`SavedQueryManager::import_to`], run on the background by the async path.
+pub fn read_import_source(
+    repo: &SavedQueryRepo,
+    source_id: &str,
+) -> Result<VisualQuerySpec, StorageError> {
+    repo.get(source_id)?
+        .ok_or_else(|| StorageError::Data(format!("saved query not found: {source_id}")))
+}
+
+/// Writes the imported copy: the last repository step of
+/// [`SavedQueryManager::import_to`], after the table probe passed. The copy
+/// keeps the source's name; a row already holding that name in the target
+/// profile is replaced by the repository's `INSERT OR REPLACE`.
+pub fn write_import(
+    repo: &SavedQueryRepo,
+    source_id: &str,
+    source_spec: &VisualQuerySpec,
+    target_profile_id: &str,
+) -> Result<SavedQuerySummary, StorageError> {
+    let source_name = repo
+        .list_all()?
+        .into_iter()
+        .find(|s| s.id == source_id)
+        .map(|s| s.name)
+        .unwrap_or_else(|| source_spec.source.table.clone());
+
+    let new_id = Uuid::now_v7().to_string();
+
+    repo.upsert_by_id(&new_id, target_profile_id, &source_name, source_spec)
 }
 
 impl SavedQueryManager {
@@ -78,7 +132,53 @@ impl SavedQueryManager {
         Self {
             repo,
             cache: std::collections::HashMap::new(),
+            write_tail: None,
         }
+    }
+
+    /// A clone of the repository handle, for a step that runs off the
+    /// foreground.
+    pub fn repo(&self) -> Arc<SavedQueryRepo> {
+        Arc::clone(&self.repo)
+    }
+
+    /// Takes the next place in the line of background writes.
+    pub fn next_write_turn(&mut self) -> WriteTurn {
+        let (finished, tail) = oneshot::channel();
+
+        WriteTurn {
+            previous: self.write_tail.replace(tail),
+            _finished: finished,
+        }
+    }
+
+    /// Applies a write the repository already accepted to the cache, without
+    /// touching the repository.
+    ///
+    /// A profile that was never listed stays uncached, so the next `list`
+    /// reads it whole instead of finding a partial list. For a cached profile
+    /// the row replaces the one with its id (and the one holding its name,
+    /// which the repository replaces too) and the list is kept in the
+    /// repository's `updated_at DESC` order; a summary older than the cached
+    /// row with the same id is ignored, so writes applied out of order keep
+    /// the newest. Rows with equal `updated_at` have no order in the
+    /// repository either; the one applied last goes first.
+    pub fn apply_saved(&mut self, summary: &SavedQuerySummary) {
+        let Some(cached) = self.cache.get_mut(&summary.profile_id) else {
+            return;
+        };
+
+        let is_older_than_cached = cached
+            .iter()
+            .any(|row| row.id == summary.id && row.updated_at > summary.updated_at);
+
+        if is_older_than_cached {
+            return;
+        }
+
+        cached.retain(|row| row.id != summary.id && row.name != summary.name);
+        cached.insert(0, summary.clone());
+        cached.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
     }
 
     /// Lists saved queries for `profile_id`, ordered by `updated_at DESC`.
@@ -229,28 +329,14 @@ impl SavedQueryManager {
         target_profile_id: &str,
         probe: &dyn TableProbe,
     ) -> Result<SavedQuerySummary, StorageError> {
-        let source_spec = self
-            .repo
-            .get(source_id)?
-            .ok_or_else(|| StorageError::Data(format!("saved query not found: {source_id}")))?;
+        let source_spec = read_import_source(&self.repo, source_id)?;
 
         probe.check_table_exists(
             source_spec.source.schema.as_deref(),
             &source_spec.source.table,
         )?;
 
-        let source_name = self
-            .repo
-            .list_all()?
-            .into_iter()
-            .find(|s| s.id == source_id)
-            .map(|s| s.name)
-            .unwrap_or_else(|| source_spec.source.table.clone());
-
-        let new_id = Uuid::now_v7().to_string();
-        let summary =
-            self.repo
-                .upsert_by_id(&new_id, target_profile_id, &source_name, &source_spec)?;
+        let summary = write_import(&self.repo, source_id, &source_spec, target_profile_id)?;
 
         self.invalidate_and_reload(target_profile_id);
 
