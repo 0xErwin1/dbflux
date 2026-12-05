@@ -30,8 +30,11 @@ use dbflux_core::{
     Connection, DatabaseCategory, DocumentFeatures, DocumentFindSlots, DocumentQueryMode,
     DocumentQuerySpec, Pagination,
 };
-use dbflux_storage::{DocumentQueryScope, SavedDocumentQuerySummary};
+use dbflux_storage::error::StorageError;
+use dbflux_storage::{DocumentQueryScope, SavedDocumentQuery, SavedDocumentQuerySummary};
+use dbflux_ui_base::saved_document_queries::{self, SaveOutcome};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+use dbflux_ui_base::{AppStateEntity, SavedDocumentQueriesWarmed};
 use gpui::*;
 
 use super::CollectionTab;
@@ -60,6 +63,9 @@ pub(in crate::data_grid_panel) struct DocumentBuilderState {
     pub panel: Option<Entity<DocumentBuilderPanel>>,
     /// Whether the builder owns the inspector rail.
     pub open: bool,
+    /// The saved query being read for the rail. A newer request replaces it,
+    /// which cancels the older read: the last one asked for is the one opened.
+    open_saved_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -170,6 +176,11 @@ impl DataGridPanel {
                 this.handle_document_builder_event(event, window, cx);
             },
         )];
+
+        subscriptions.push(cx.subscribe(
+            &self.app_state,
+            |this, _, _: &SavedDocumentQueriesWarmed, cx| this.send_saved_document_queries(cx),
+        ));
 
         let on_slot_change = |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
@@ -361,59 +372,64 @@ impl DataGridPanel {
             return;
         };
 
-        let result = self.app_state.update(cx, |app, _| {
-            let existed = app
-                .saved_document_queries
-                .list(&scope)?
-                .iter()
-                .any(|saved| saved.name == name.trim());
-            let summary = app.saved_document_queries.save(&scope, name, spec)?;
-            Ok::<_, dbflux_storage::error::StorageError>((summary, existed))
-        });
+        let grid = cx.weak_entity();
+        let app_state = self.app_state.clone();
+        let driver_id = self.collection_driver_id(cx);
 
-        match result {
-            Ok((summary, existed)) => {
-                if let Some(panel) = self.collection.builder.panel.clone() {
-                    let id = summary.id.clone();
-                    panel.update(cx, |builder, cx| builder.mark_saved(id, cx));
+        let requested = saved_document_queries::save_query(
+            &self.app_state,
+            scope.clone(),
+            name,
+            spec.clone(),
+            cx,
+            move |result, cx| match result {
+                Ok(SaveOutcome { summary, existed }) => {
+                    grid.update(cx, |grid, cx| {
+                        if let Some(panel) = grid.collection.builder.panel.clone() {
+                            let id = summary.id.clone();
+                            panel.update(cx, |builder, cx| builder.mark_saved(id, cx));
+                        }
+                        grid.send_saved_document_queries(cx);
+                    })
+                    .ok();
+
+                    let action = if existed {
+                        audit_actions::CONFIG_UPDATE
+                    } else {
+                        audit_actions::CONFIG_CREATE
+                    };
+                    record_saved_query_audit(
+                        &app_state,
+                        saved_query_audit_event(
+                            action,
+                            &format!("Saved document query \"{}\"", summary.name),
+                            &summary.id,
+                            &scope,
+                            driver_id.as_deref(),
+                        ),
+                        cx,
+                    );
+
+                    dbflux_ui_base::toast::Toast::success(dbflux_i18n::t!(
+                        "document.collection.builder.saved.toast.saved",
+                        name = summary.name
+                    ))
+                    .meta_right(dbflux_ui_base::toast::now_hms())
+                    .push(cx);
                 }
-                self.send_saved_document_queries(cx);
+                Err(error) => report_save_failed(&error, cx),
+            },
+        );
 
-                let action = if existed {
-                    audit_actions::CONFIG_UPDATE
-                } else {
-                    audit_actions::CONFIG_CREATE
-                };
-                self.record_saved_query_audit(
-                    saved_query_audit_event(
-                        action,
-                        &format!("Saved document query \"{}\"", summary.name),
-                        &summary.id,
-                        &scope,
-                        self.collection_driver_id(cx).as_deref(),
-                    ),
-                    cx,
-                );
-
-                dbflux_ui_base::toast::Toast::success(dbflux_i18n::t!(
-                    "document.collection.builder.saved.toast.saved",
-                    name = summary.name
-                ))
-                .meta_right(dbflux_ui_base::toast::now_hms())
-                .push(cx);
-            }
-            Err(error) => report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("document.collection.builder.saved.error.save_failed"),
-                )
-                .with_cause(error.to_string()),
-                cx,
-            ),
+        if let Err(error) = requested {
+            report_save_failed(&error, cx);
         }
     }
 
-    /// Sends the saved queries of this collection to the rail.
+    /// Sends the saved queries of this collection to the rail, from the
+    /// manager's cache. A list that is not loaded sends empty and starts a
+    /// background attempt to load it; the `SavedDocumentQueriesWarmed` event
+    /// sends it again once it lands.
     fn send_saved_document_queries(&mut self, cx: &mut Context<Self>) {
         let Some(scope) = self.document_query_scope() else {
             return;
@@ -422,39 +438,47 @@ impl DataGridPanel {
             return;
         };
 
-        let result = self
-            .app_state
-            .update(cx, |app, _| app.saved_document_queries.list(&scope));
+        saved_document_queries::ensure_loaded(&self.app_state, &scope, cx);
 
-        match result {
-            Ok(saved) => {
-                let entries = saved.into_iter().map(saved_query_entry).collect();
-                panel.update(cx, |builder, cx| builder.set_saved_queries(entries, cx));
-            }
-            Err(error) => report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("document.collection.builder.saved.error.list_failed"),
-                )
-                .with_cause(error.to_string()),
-                cx,
-            ),
-        }
+        let saved = self
+            .app_state
+            .read(cx)
+            .saved_document_queries
+            .cached(&scope);
+        let entries = saved.into_iter().map(saved_query_entry).collect();
+        panel.update(cx, |builder, cx| builder.set_saved_queries(entries, cx));
     }
 
     fn open_saved_document_query(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(panel) = self.collection.builder.panel.clone() else {
+        if self.collection.builder.panel.is_none() {
             return;
-        };
+        }
         let Some(scope) = self.document_query_scope() else {
             return;
         };
 
-        let loaded = self
-            .app_state
-            .read(cx)
-            .saved_document_queries
-            .load(id, &scope);
+        let load = saved_document_queries::load_query(&self.app_state, scope, id.to_string(), cx);
+
+        self.collection.builder.open_saved_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+
+            this.update(cx, |grid, cx| {
+                grid.finish_open_saved_document_query(loaded, cx)
+            })
+            .ok();
+        }));
+    }
+
+    fn finish_open_saved_document_query(
+        &mut self,
+        loaded: Result<Option<SavedDocumentQuery>, StorageError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection.builder.open_saved_task = None;
+
+        let Some(panel) = self.collection.builder.panel.clone() else {
+            return;
+        };
 
         let saved = match loaded {
             Ok(Some(saved)) => saved,
@@ -504,47 +528,51 @@ impl DataGridPanel {
             return;
         };
 
-        let result = self
-            .app_state
-            .update(cx, |app, _| app.saved_document_queries.delete(id, &scope));
+        let grid = cx.weak_entity();
+        let app_state = self.app_state.clone();
+        let driver_id = self.collection_driver_id(cx);
+        let id = id.to_string();
 
-        match result {
-            Ok(deleted) => {
-                self.send_saved_document_queries(cx);
-                if deleted {
-                    self.record_saved_query_audit(
-                        saved_query_audit_event(
-                            audit_actions::CONFIG_DELETE,
-                            "Deleted a saved document query",
-                            id,
-                            &scope,
-                            self.collection_driver_id(cx).as_deref(),
-                        ),
-                        cx,
-                    );
+        saved_document_queries::delete_query(
+            &self.app_state,
+            scope.clone(),
+            id.clone(),
+            cx,
+            move |result, cx| match result {
+                Ok(deleted) => {
+                    grid.update(cx, |grid, cx| grid.send_saved_document_queries(cx))
+                        .ok();
+
+                    if deleted {
+                        record_saved_query_audit(
+                            &app_state,
+                            saved_query_audit_event(
+                                audit_actions::CONFIG_DELETE,
+                                "Deleted a saved document query",
+                                &id,
+                                &scope,
+                                driver_id.as_deref(),
+                            ),
+                            cx,
+                        );
+                    }
                 }
-            }
-            Err(error) => report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("document.collection.builder.saved.error.delete_failed"),
-                )
-                .with_cause(error.to_string()),
-                cx,
-            ),
-        }
+                Err(error) => report_error(
+                    UserFacingError::new(
+                        ErrorKind::Storage,
+                        dbflux_i18n::t!("document.collection.builder.saved.error.delete_failed"),
+                    )
+                    .with_cause(error.to_string()),
+                    cx,
+                ),
+            },
+        );
     }
 
     /// Driver of the collection's connection, for audit events.
     fn collection_driver_id(&self, cx: &App) -> Option<String> {
         self.collection_connection(cx)
             .map(|connection| connection.metadata().id.clone())
-    }
-
-    fn record_saved_query_audit(&self, event: EventRecord, cx: &App) {
-        if let Err(error) = self.app_state.read(cx).audit_service().record(event) {
-            log::error!("saved document query audit event failed to record: {error}");
-        }
     }
 
     /// Writes the builder's pipeline into the Aggregate view and runs it
@@ -813,6 +841,23 @@ impl DataGridPanel {
         };
 
         Some(div().id(id).flex_shrink_0().child(badge).into_any_element())
+    }
+}
+
+fn report_save_failed(error: &StorageError, cx: &mut App) {
+    report_error(
+        UserFacingError::new(
+            ErrorKind::Storage,
+            dbflux_i18n::t!("document.collection.builder.saved.error.save_failed"),
+        )
+        .with_cause(error.to_string()),
+        cx,
+    );
+}
+
+fn record_saved_query_audit(app_state: &Entity<AppStateEntity>, event: EventRecord, cx: &App) {
+    if let Err(error) = app_state.read(cx).audit_service().record(event) {
+        log::error!("saved document query audit event failed to record: {error}");
     }
 }
 

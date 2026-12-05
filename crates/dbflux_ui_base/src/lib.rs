@@ -24,6 +24,7 @@ pub mod open_external;
 pub mod pending_approvals;
 pub mod platform;
 pub mod saved_chart_manager;
+pub mod saved_document_queries;
 pub mod saved_document_query_manager;
 pub mod saved_queries;
 pub mod saved_query_manager;
@@ -37,6 +38,7 @@ pub mod ui_automation;
 pub mod updates;
 pub mod user_error;
 pub mod window_state;
+pub mod write_turn;
 
 mod style_guardrails;
 
@@ -60,6 +62,7 @@ pub use object_tree::{
     project_object_tree, project_profile_tree,
 };
 pub use saved_chart_manager::SavedChartManager;
+pub use saved_document_queries::SavedDocumentQueriesWarmed;
 pub use saved_document_query_manager::SavedDocumentQueryManager;
 pub use saved_query_manager::{ConnectionTableProbe, SavedQueryManager, TableProbe};
 pub use schema_snapshot_manager::{CaptureOutcome, SchemaSnapshotManager};

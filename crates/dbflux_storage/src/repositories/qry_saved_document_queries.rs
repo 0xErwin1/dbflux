@@ -97,6 +97,28 @@ impl DocumentQueryRepo {
         Ok(rows)
     }
 
+    /// Every saved query of every collection, most recently saved first. For
+    /// each collection the rows come in the order `list_for_scope` returns.
+    pub fn list_all(&self) -> Result<Vec<SavedDocumentQuerySummary>, StorageError> {
+        let conn = self.conn.lock().map_err(lock_err)?;
+
+        let mut statement = conn
+            .prepare(
+                "SELECT id, profile_id, database_name, collection_name, name, mode, updated_at
+                 FROM qry_saved_document_queries
+                 ORDER BY updated_at DESC, name ASC",
+            )
+            .map_err(sqlite_err)?;
+
+        let rows = statement
+            .query_map([], map_summary_row)
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+
+        Ok(rows)
+    }
+
     /// The saved query `id` of `scope`, or `None` when that collection has
     /// no such row.
     pub fn get(
@@ -352,6 +374,42 @@ mod tests {
                 .spec,
             find_spec(21)
         );
+    }
+
+    #[test]
+    fn list_all_holds_every_collection_in_the_order_of_a_scope_list() {
+        let (repo, conn) = repo();
+
+        for (target, name, updated_at) in [
+            (scope("orders"), "older", 10),
+            (scope("orders"), "newer", 30),
+            (scope("customers"), "adults", 20),
+            (
+                DocumentQueryScope::new("profile-2", "archive", "orders"),
+                "elsewhere",
+                5,
+            ),
+        ] {
+            let summary = repo.upsert_by_name(&target, name, &find_spec(1)).unwrap();
+            conn.lock()
+                .unwrap()
+                .execute(
+                    "UPDATE qry_saved_document_queries SET updated_at = ?1 WHERE id = ?2",
+                    rusqlite::params![updated_at, summary.id],
+                )
+                .unwrap();
+        }
+
+        let all = repo.list_all().unwrap();
+        let names: Vec<&str> = all.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, vec!["newer", "adults", "older", "elsewhere"]);
+
+        let of_orders: Vec<_> = all
+            .iter()
+            .filter(|row| row.scope == scope("orders"))
+            .cloned()
+            .collect();
+        assert_eq!(of_orders, repo.list_for_scope(&scope("orders")).unwrap());
     }
 
     #[test]

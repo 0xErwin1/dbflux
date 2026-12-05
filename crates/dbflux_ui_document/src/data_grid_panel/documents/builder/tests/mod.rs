@@ -19,6 +19,7 @@ use crate::document_builder::AccumulatorOp;
 use crate::document_builder::DocumentBuilderEvent;
 
 mod rail;
+mod saved;
 mod slot_sync;
 
 /// A document connection whose builder support is set per test. It
