@@ -323,6 +323,7 @@ Requiere el permiso `VIEW SERVER STATE`.
 
 ## Limitaciones
 
+- La comprobación de solo lectura (perfiles de solo lectura y `read_query` de MCP) es un clasificador léxico de T-SQL, no un analizador. Un lote cuenta como lectura solo si es una única sentencia `SELECT` o `WITH` sin otra palabra de sentencia, cláusula `INTO` ni función con efectos fuera de comentarios, cadenas y nombres entrecomillados. No ve qué hace un procedimiento o función al que se llama y rechaza algún texto inofensivo, como una columna con nombre de palabra de sentencia. El rol de la base de datos sigue siendo el límite.
 - El certificado de CA del modo `required` se suma al almacén de confianza
   del sistema en lugar de reemplazarlo, así que un certificado que una CA
   pública emitió para el mismo hostname también se valida; tiberius no ofrece

@@ -304,7 +304,8 @@ pub fn classify_query_for_language(
 /// Classify a query's execution impact, optionally delegating driver-owned
 /// languages to the driver's own [`LanguageService`].
 ///
-/// `Sql` and `RedisCommands` have a shared heuristic in core and are
+/// `Sql` has a shared heuristic in core; a `service` that rates the text itself
+/// (the SQL Server driver) can only raise that rating. `RedisCommands` is
 /// classified directly from the language, ignoring `service`. `MongoQuery`
 /// consults `service.classify_execution` first — this is how a mongosh-style
 /// script's dispatch-boundary classification (computed method names, ops
@@ -326,7 +327,16 @@ pub fn classify_query_for_language_with_service(
     service: Option<&dyn LanguageService>,
 ) -> ExecutionClassification {
     match query_language {
-        QueryLanguage::Sql => classify_sql_execution(query),
+        // The shared heuristic is the floor. A dialect whose service rates the
+        // text itself (T-SQL) can only raise it, so a driver cannot weaken the
+        // shared rules.
+        QueryLanguage::Sql => {
+            let shared = classify_sql_execution(query);
+
+            service
+                .and_then(|service| service.classify_execution(query))
+                .map_or(shared, |rated| rated.max(shared))
+        }
 
         // These languages are fixed (non-`Custom`) variants, but like `Custom`
         // they are driver-owned dialects with no shared heuristic in core. A
@@ -2504,10 +2514,7 @@ END $$;"#;
     }
 
     #[test]
-    fn sql_variant_is_unaffected_by_service_delegation() {
-        // Sql keeps its own core heuristic and never consults the service,
-        // even when one is supplied and would otherwise classify this query
-        // as Destructive.
+    fn sql_service_rating_can_raise_the_shared_rating() {
         let service = DestructiveOnDropService;
 
         assert_eq!(
@@ -2516,8 +2523,65 @@ END $$;"#;
                 "SELECT * FROM t WHERE note = 'DROP'",
                 Some(&service),
             ),
-            ExecutionClassification::Read
+            ExecutionClassification::Destructive
         );
+    }
+
+    #[test]
+    fn sql_service_rating_cannot_lower_the_shared_rating() {
+        struct AlwaysRead;
+        impl LanguageService for AlwaysRead {
+            fn validate(&self, _query: &str) -> ValidationResult {
+                ValidationResult::Valid
+            }
+            fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+                None
+            }
+            fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
+                Some(ExecutionClassification::Read)
+            }
+        }
+
+        assert_eq!(
+            classify_query_for_language_with_service(
+                &QueryLanguage::Sql,
+                "DELETE FROM t",
+                Some(&AlwaysRead),
+            ),
+            ExecutionClassification::Write
+        );
+    }
+
+    #[test]
+    fn sql_without_a_rating_from_the_service_keeps_the_shared_rating() {
+        let service = NeverOverridesService;
+
+        for (query, expected) in [
+            ("SELECT * FROM t", ExecutionClassification::Read),
+            (
+                "SELECT * FROM t WHERE note = 'DROP'",
+                ExecutionClassification::Read,
+            ),
+            ("EXPLAIN SELECT 1", ExecutionClassification::Metadata),
+            ("INSERT INTO t VALUES (1)", ExecutionClassification::Write),
+            ("DROP TABLE t", ExecutionClassification::Destructive),
+            ("SELECT 1; SELECT 2", ExecutionClassification::Write),
+        ] {
+            assert_eq!(
+                classify_query_for_language_with_service(
+                    &QueryLanguage::Sql,
+                    query,
+                    Some(&service),
+                ),
+                expected,
+                "{query}"
+            );
+            assert_eq!(
+                classify_query_for_language_with_service(&QueryLanguage::Sql, query, None),
+                expected,
+                "{query}"
+            );
+        }
     }
 
     #[test]

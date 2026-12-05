@@ -83,6 +83,7 @@ InfluxDB driver for DBFlux.
 
 ## Limitations
 
+- **The read-only check is lexical** — read-only profiles and MCP `read_query` rate InfluxQL and Flux by reading the text, not by parsing it. `SELECT ... INTO`, a write or destructive statement after `;` (later reads stay reads), Flux `to()`, a `host:` argument and any Flux import outside a short list of pure packages (`array`, `date`, `dict`, `influxdata/influxdb/schema`, `interpolate`, `json`, `math`, `regexp`, `strings`, `timezone`, `types`) rate above read. Some harmless text is refused too, such as a regex literal that holds a quote. The database token or role remains the boundary.
 - `execute()` enforces `QueryRequest::limit` as one budget over the flattened result, but only after the whole HTTP response is read. It rejects a statement timeout, and a row limit on instance metric or inspector queries, with `NotSupported` before dispatch.
 
 - **No query cancellation** — `cancel()` returns `NotSupported`; in-flight queries cannot be aborted from the UI (`QUERY_CANCELLATION` is not declared).
