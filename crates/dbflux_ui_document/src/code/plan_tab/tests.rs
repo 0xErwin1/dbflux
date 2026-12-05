@@ -2283,3 +2283,34 @@ fn a_closed_plan_that_settles_late_keeps_a_newer_querys_state(cx: &mut TestAppCo
     assert_eq!(active, Some(newer));
     assert_eq!(state, crate::types::DocumentState::Executing);
 }
+
+#[gpui::test]
+fn explaining_a_selection_with_a_write_behind_the_first_statement_runs_nothing(
+    cx: &mut TestAppContext,
+) {
+    let text = "EXPLAIN SELECT 1; DELETE FROM t WHERE id = 1";
+    let mut doc = open(cx, pg(Some(sample_plan())), text);
+    doc.select(0..text.len());
+
+    doc.explain_and_settle();
+
+    assert!(
+        doc.driver.stats().executed_requests.is_empty(),
+        "Explain never executes the buffer"
+    );
+    assert!(doc.plan_state(|state| matches!(state, PlanState::MultiStatement { .. })));
+}
+
+#[gpui::test]
+fn explaining_a_write_asks_for_its_plan_and_never_sends_explain_text(cx: &mut TestAppContext) {
+    let text = "DELETE FROM dbo.t WHERE id = 3";
+    let mut doc = open(cx, pg(Some(sample_plan())), text);
+
+    doc.explain_and_settle();
+
+    assert_eq!(doc.requests(), [text], "the driver is asked for the plan");
+    assert!(
+        doc.driver.stats().executed_requests.is_empty(),
+        "no `EXPLAIN DELETE ...` text is executed"
+    );
+}
