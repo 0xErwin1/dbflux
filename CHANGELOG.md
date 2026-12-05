@@ -103,6 +103,9 @@ All notable changes to DBFlux will be documented in this file.
 
 * **Grid edits no longer place values inside quoted names** — Saving a change from the data grid or the query builder put a cell value wherever a `?`, `$1` or `@p1` appeared, including inside a quoted table or column name such as `"id?"`. A value written into a name could change which rows an `UPDATE` or `DELETE` touched. Placeholders inside quoted names and string literals are now left as they are.
 * **MySQL database and table names with a backtick are escaped** — Switching database and reading a table's indexes put the name between backticks without escaping a backtick inside it, so a database or table whose name contains one could run extra SQL when its schema was expanded. The name is now escaped.
+* **An approved MCP script cannot be swapped** — An `execute_script` approval is bound to the SHA-256 of the script's content, so rewriting the file after approval needs a new approval. `create_script` and `update_script` accept only query-language extensions (`sql`, `js`, `redis`, …), so an agent can no longer leave a Lua, Python or shell script for a person to run.
+* **MCP refuses scripts and root-section actions before connecting** — `execute_script` and `run_root_section_action` check the client, the connection's MCP setting and the policy before connecting, so a refused call no longer runs connection hooks or reads stored secrets, and it is recorded in the audit log. The audit event of a script records its path and content hash, and that of a root-section action its section, item and action.
+* **MCP results are bounded** — `aggregate_data` returns 100 rows by default and caps its limit like the browse tools, and a script returns at most as many rows per result set.
 
 ## [0.10.2] - 2026-11-19
 
