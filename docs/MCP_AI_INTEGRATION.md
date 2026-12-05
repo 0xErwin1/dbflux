@@ -23,6 +23,8 @@ AI Client (Claude Desktop / Cursor / any MCP client)
 
 The MCP server and the DBFlux GUI app are independent processes. They share the same unified SQLite database at `~/.local/share/dbflux/dbflux.db` (profiles, governance, audit, history, sessions). Governance configured in the GUI (trusted clients, roles, policies, per-connection settings) is read by the server from that database on startup. The `--config-dir` flag is accepted for CLI compatibility but does not relocate the unified database; governance and audit always read from `~/.local/share/dbflux/dbflux.db`.
 
+**Trust boundary.** Approvals, policies and trusted clients are stored in the local `dbflux.db` without integrity protection. Any process running as your user with shell or file access, including an agent that has a shell, can edit them directly, for example approve its own pending execution with `sqlite3`. MCP governance is therefore a boundary only against agents restricted to the MCP surface; do not give an agent both MCP access and a shell or file access to your data directory.
+
 ## 2. Running the MCP Server
 
 ### Build
@@ -132,9 +134,11 @@ All six layers run inside the server process on every `tools/call` request. None
 | Approval | `wait_for_approval` | read | Wait, without polling, until one of the calling client's pending executions is decided or `timeout_secs` (default 60, from 1 to 120) elapse. Returns `approved`, `rejected` (with the reason), `expired`, `still_pending` or `not_found`; another client's request is reported as not found |
 | Approval | `approve_execution` | — | Always denied over MCP. A person approves in DBFlux |
 | Approval | `reject_execution` | — | Always denied over MCP. A person rejects in DBFlux |
-| Audit | `query_audit_logs` | read | Search and filter the audit trail |
-| Audit | `get_audit_entry` | read | Retrieve a single audit log entry by ID |
-| Audit | `export_audit_logs` | read | Download audit log entries as CSV or JSON |
+| Audit | `query_audit_logs` | read | Search and filter the calling client's own audit trail (default limit 100, maximum 1000) |
+| Audit | `get_audit_entry` | read | Retrieve one of the calling client's audit log entries by ID; another actor's entry is reported as not found |
+| Audit | `export_audit_logs` | read | Download the calling client's audit log entries as CSV or JSON (default limit 100, maximum 1000) |
+
+The audit tools only see the calling client's own events. `query_audit_logs` and `export_audit_logs` force the actor filter to the calling client's id (an `actor_id` argument is ignored), and `get_audit_entry` reports an entry recorded for another actor as not found. `limit` defaults to 100 and is capped at 1000 for both query and export.
 
 Root sections are the driver-declared object kinds shown at the root of a connection, exposed through the same seam the sidebar uses. A connection that does not advertise `DriverCapabilities::ROOT_SECTIONS` declares none, and both listing tools then refuse with an error rather than an empty list. Section ids, action ids and item ids come from the connection's own declaration: a pair the declaration does not carry, or an item the section's listing never shows, is refused as invalid parameters before any action runs. Proving an item is listed reads the listing, so it happens before the policy decision only for a client already allowed to list that section's items; another client is refused inside the authorized call, where a denial cannot observe the difference. The walk reads at most 100 pages: an item it finds is verified whatever the listing's length, and only an item it has not found with another page still unread is refused, with an error saying the item could not be verified and no action ran. Such an item is never reported as missing. An action's classification belongs to the driver that declares it, which is why `run_root_section_action` is not a fixed class: the policy engine, the approval flow and the audit row all see the class the driver declared, and an action above `read` on a read-only profile is denied with `connection_read_only`. The built-in policies list these three tools, so a read-only role can list sections and run only the actions declared as reads.
 
@@ -183,6 +187,8 @@ An actor can hold several policies on a connection, directly and through roles. 
 4. After `approved`, the agent calls the same tool again with the same arguments. The server finds the approval that matches the actor, connection, tool and arguments, consumes it, and runs the call. The `mcp_authorize` event of that call has outcome `success` and names the approval in `details_json.pending_execution_id`.
 
 One approval runs one call. Repeating the call again queues a new request, and so does changing any argument. A rejected call never runs. An approval expires 24 hours after the call was queued.
+
+The approval queue is bounded per actor. Requesting a call that is identical (same actor, connection, tool and arguments) to one already pending and unexpired returns that pending entry instead of creating another. An actor may have at most 20 pending, unexpired approvals; the 21st distinct request is denied with an error whose message says the per-actor limit of 20 pending approvals was reached and to resolve or wait for expiry of the existing ones. On the policy-ask path, the denial is audited as an `mcp_authorize` event with outcome `failure`. An explicit `request_execution` call that reaches the limit is audited as an `mcp_tool_execute_failed` event with outcome `failure`. Expired entries do not count toward the limit. The cap and the deduplication are enforced by each runtime against the shared `dbflux.db` and are not atomic across runtimes: two runtimes that read the queue at the same time can both add an entry, so an actor may briefly exceed 20 pending approvals or hold duplicate entries.
 
 `wait_for_approval` returns `next_action`: `repeat_identical_call` for `approved`, `do_not_retry` for `rejected` and `expired`, and `call_wait_for_approval_again` for `still_pending`. `get_pending_execution` reports the same real status (`approved`, `rejected`, `expired`) instead of not found, so agents can tell them apart, but agents should prefer `wait_for_approval` over polling it.
 
