@@ -14,8 +14,9 @@ use super::section_trait::SectionFocusEvent;
 use dbflux_components::controls::{Dropdown, DropdownItem, DropdownSelectionChanged};
 use dbflux_components::controls::{InputEvent, InputState};
 use dbflux_components::modals::{ConfirmOutcome, ModalConfirm};
-use dbflux_storage::SnippetRecord;
-use dbflux_ui_base::AppStateEntity;
+use dbflux_storage::{SnippetError, SnippetRecord};
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+use dbflux_ui_base::{AppStateEntity, SnippetsWarmed};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme as _;
@@ -32,6 +33,18 @@ pub(super) enum PendingSnippetAction {
     Select(String),
     /// Open a blank form.
     New,
+}
+
+/// Reports that the snippet list could not be read.
+pub(super) fn report_load_failed(error: &SnippetError, cx: &mut App) {
+    report_error(
+        UserFacingError::new(
+            ErrorKind::Storage,
+            dbflux_i18n::t!("settings.snippets.error.load"),
+        )
+        .with_cause(error.to_string()),
+        cx,
+    );
 }
 
 /// Stable id of the SQL language, as snippets store it.
@@ -103,6 +116,15 @@ impl SnippetFormErrors {
     }
 }
 
+/// What the form held when Save was pressed, so the outcome of the write
+/// only touches the form while it still holds that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Submission {
+    pub(super) values: FormValues,
+    pub(super) language: String,
+    pub(super) editing_id: Option<String>,
+}
+
 pub(super) struct SnippetsSection {
     pub(super) app_state: Entity<AppStateEntity>,
     /// Every snippet, as the manager last returned them.
@@ -114,6 +136,9 @@ pub(super) struct SnippetsSection {
     /// Whether the form holds a snippet that is not saved yet.
     pub(super) new_form_open: bool,
     pub(super) pending_delete_id: Option<String>,
+    /// Whether a save or a delete of this section is being written in the
+    /// background. A second one is ignored until it finishes.
+    pub(super) write_in_flight: bool,
     /// Confirmation of the delete, opened by `render` while one is pending.
     pub(super) delete_confirm: Entity<ModalConfirm>,
     /// Outcome of `delete_confirm`, drained in `render` where a `Window` is
@@ -222,6 +247,12 @@ impl SnippetsSection {
                 cx.notify();
             });
 
+        let warmed_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, _: &SnippetsWarmed, window, cx| this.snippets_warmed(window, cx),
+        );
+
         let mut section = Self {
             app_state,
             snippets: Vec::new(),
@@ -229,6 +260,7 @@ impl SnippetsSection {
             return_to_id: None,
             new_form_open: false,
             pending_delete_id: None,
+            write_in_flight: false,
             delete_confirm,
             pending_delete_confirm_resolution: None,
             pending_discard_action: None,
@@ -257,9 +289,13 @@ impl SnippetsSection {
                 language_sub,
                 delete_confirm_subscription,
                 discard_confirm_subscription,
+                warmed_sub,
             ],
         };
 
+        // The cache is normally warmed at startup; a section opened before
+        // that, or after a failed attempt, asks for it itself.
+        dbflux_ui_base::snippets::warm(&section.app_state, cx, report_load_failed);
         section.reload_snippets(cx);
 
         if let Some(first_id) = section.snippets.first().map(|snippet| snippet.id.clone()) {

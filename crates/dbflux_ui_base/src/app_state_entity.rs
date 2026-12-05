@@ -359,7 +359,7 @@ pub struct AppStateEntity {
     /// Queries saved from the document query builder, listed per collection.
     pub saved_document_queries: SavedDocumentQueryManager,
 
-    /// Code snippets of every language, loaded lazily from SQLite.
+    /// Code snippets of every language, warmed from SQLite in the background.
     pub snippets: SnippetManager,
 
     /// Persisted schema-snapshot manager — mutated via `capture`/`capture_deep`

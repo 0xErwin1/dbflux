@@ -31,6 +31,7 @@ fn open(cx: &mut TestAppContext) -> Fixture<'_> {
         })
     });
 
+    let state_to_warm = app_state.clone();
     let (host, window) = host_document(
         cx,
         move |window, cx| {
@@ -54,6 +55,11 @@ fn open(cx: &mut TestAppContext) -> Fixture<'_> {
     );
     let document = window.update(|_, cx| host.read(cx).document.clone());
     window.update(|window, cx| document.update(cx, |document, cx| document.focus(window, cx)));
+    window.update(|_, cx| {
+        dbflux_ui_base::snippets::warm(&state_to_warm, cx, |error, _| {
+            panic!("the snippet cache did not warm: {error}")
+        })
+    });
     window.run_until_parked();
 
     Fixture {

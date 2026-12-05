@@ -171,6 +171,12 @@ struct Fixture<'a> {
 }
 
 fn open(cx: &mut TestAppContext, language: QueryLanguage) -> Fixture<'_> {
+    open_with(cx, language, true)
+}
+
+/// Opens an editor. With `warm` the snippet cache is warmed the way startup
+/// does it; without it the cache stays cold.
+fn open_with(cx: &mut TestAppContext, language: QueryLanguage, warm: bool) -> Fixture<'_> {
     init_keyboard_runtime(cx);
 
     let app_state = cx.update(|cx| {
@@ -191,6 +197,13 @@ fn open(cx: &mut TestAppContext, language: QueryLanguage) -> Fixture<'_> {
     });
     let document = slot.borrow().clone().expect("document");
     window.update(|window, cx| document.update(cx, |document, cx| document.focus(window, cx)));
+    if warm {
+        window.update(|_, cx| {
+            dbflux_ui_base::snippets::warm(&app_state, cx, |error, _| {
+                panic!("the snippet cache did not warm: {error}")
+            })
+        });
+    }
     window.run_until_parked();
 
     Fixture {
@@ -442,4 +455,93 @@ fn a_tab_preview_starts_nothing_until_enter_commits_it(cx: &mut TestAppContext) 
     editor.keys("enter");
     assert!(editor.session_active());
     assert_eq!(&editor.text()[editor.selection()], "a");
+}
+
+fn break_snippet_table(editor: &mut Fixture<'_>) {
+    editor.app_state.update(editor.window, |state, _| {
+        dbflux_storage::test_support::execute_batch(
+            state.storage_runtime(),
+            "ALTER TABLE snp_snippets RENAME TO snp_snippets_gone",
+        )
+        .expect("break the table");
+    });
+}
+
+fn repair_snippet_table(editor: &mut Fixture<'_>) {
+    editor.app_state.update(editor.window, |state, _| {
+        dbflux_storage::test_support::execute_batch(
+            state.storage_runtime(),
+            "ALTER TABLE snp_snippets_gone RENAME TO snp_snippets",
+        )
+        .expect("repair the table");
+    });
+}
+
+fn offers_a_snippet(editor: &mut Fixture<'_>) -> bool {
+    editor
+        .menu()
+        .iter()
+        .any(|item| item.kind == Some(CompletionItemKind::SNIPPET))
+}
+
+#[gpui::test]
+fn a_cold_cache_offers_no_snippets_and_asks_the_repository_for_none(cx: &mut TestAppContext) {
+    let mut editor = open_with(cx, QueryLanguage::Sql, false);
+    break_snippet_table(&mut editor);
+
+    editor.type_text("sel");
+
+    assert!(!offers_a_snippet(&mut editor), "{:?}", editor.menu());
+
+    repair_snippet_table(&mut editor);
+    editor.window.run_until_parked();
+    let (loaded, needs_retry) = editor.app_state.read_with(editor.window, |state, _| {
+        (state.snippets.is_loaded(), state.snippets.needs_warm_up())
+    });
+    assert!(
+        !loaded && !needs_retry,
+        "no background read was requested either: the startup hook owns a cold cache"
+    );
+}
+
+#[gpui::test]
+fn snippets_are_offered_from_the_first_request_after_the_cache_lands(cx: &mut TestAppContext) {
+    let mut editor = open_with(cx, QueryLanguage::Sql, false);
+    editor.type_text("sel");
+    assert!(!offers_a_snippet(&mut editor));
+
+    let state = editor.app_state.clone();
+    editor.window.update(|_, cx| {
+        dbflux_ui_base::snippets::warm(&state, cx, |error, _| {
+            panic!("the snippet cache did not warm: {error}")
+        })
+    });
+    editor.window.run_until_parked();
+    editor.type_text(" sel");
+
+    assert!(offers_a_snippet(&mut editor), "{:?}", editor.menu());
+}
+
+#[gpui::test]
+fn a_failed_warm_up_is_retried_by_the_next_completion_request(cx: &mut TestAppContext) {
+    let mut editor = open_with(cx, QueryLanguage::Sql, false);
+    break_snippet_table(&mut editor);
+    let state = editor.app_state.clone();
+    editor
+        .window
+        .update(|_, cx| dbflux_ui_base::snippets::warm(&state, cx, |_, _| {}));
+    editor.window.run_until_parked();
+    editor.type_text("sel");
+    assert!(!offers_a_snippet(&mut editor));
+
+    repair_snippet_table(&mut editor);
+    editor.type_text(" sel");
+    assert!(
+        !offers_a_snippet(&mut editor),
+        "the retry runs on the executor, not in the request"
+    );
+    editor.window.run_until_parked();
+    editor.type_text(" sel");
+
+    assert!(offers_a_snippet(&mut editor), "{:?}", editor.menu());
 }

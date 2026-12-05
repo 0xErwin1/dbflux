@@ -177,17 +177,15 @@ impl QueryCompletionProvider {
         };
 
         let language = snippet_language_id(&self.query_language);
-        let listed = self.app_state.update(cx, |state, _| {
-            state.snippets.snippets_for_language(&language)
+        let warnings = Rc::clone(&self.snippet_warnings);
+        dbflux_ui_base::snippets::ensure_loaded(&self.app_state, cx, move |error, _| {
+            warnings.listing_failed(error)
         });
-        let snippets = match listed {
-            Ok(snippets) => snippets,
-            Err(error) => {
-                self.snippet_warnings.listing_failed(&error);
-                offers.replace(Vec::new());
-                return Vec::new();
-            }
-        };
+        let snippets = self
+            .app_state
+            .read(cx)
+            .snippets
+            .snippets_for_language(&language);
 
         let mut items =
             snippet_completion_items(&snippets, source, cursor, offers, &self.snippet_warnings);

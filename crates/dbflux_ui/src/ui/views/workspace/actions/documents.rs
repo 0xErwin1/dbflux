@@ -2582,6 +2582,17 @@ mod tests {
         )
     }
 
+    /// The page an unfiltered browse answers: other rows than the one the
+    /// referenced key selects, so a tab showing it is told apart.
+    fn unfiltered_orders_page() -> dbflux_core::QueryResult {
+        let mut page = orders_page();
+        page.rows = vec![
+            vec![dbflux_core::Value::Int(1), dbflux_core::Value::Int(2)],
+            vec![dbflux_core::Value::Int(3), dbflux_core::Value::Int(4)],
+        ];
+        page
+    }
+
     impl dbflux_core::Connection for ReferencedRowConnection {
         fn metadata(&self) -> &dbflux_core::DriverMetadata {
             static METADATA: std::sync::OnceLock<dbflux_core::DriverMetadata> =
@@ -2633,7 +2644,11 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(request.clone());
-            Ok(orders_page())
+            Ok(if request.filter.is_some() {
+                orders_page()
+            } else {
+                unfiltered_orders_page()
+            })
         }
 
         fn cancel(&self, _handle: &dbflux_core::QueryHandle) -> Result<(), dbflux_core::DbError> {
@@ -2723,10 +2738,29 @@ mod tests {
     /// equality would land in a filter input the builder hides), and the
     /// fresh tab browses under the dialect-quoted equality from the first
     /// page.
+    ///
+    /// The fresh tab's first load and its reload under the equality are two
+    /// background tasks that may start in either order, so the test reads
+    /// what the user gets (the rows the tab ends up showing) and that the
+    /// filtered browse was requested, never the order of the stub's log.
     #[gpui::test]
     fn a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query(
         cx: &mut TestAppContext,
     ) {
+        let opened_documents: std::rc::Rc<
+            std::cell::RefCell<Vec<Entity<dbflux_ui_document::DataDocument>>>,
+        > = Default::default();
+        cx.update(|cx| {
+            let opened_documents = opened_documents.clone();
+            cx.observe_new(
+                move |_: &mut dbflux_ui_document::DataDocument,
+                      _,
+                      cx: &mut gpui::Context<dbflux_ui_document::DataDocument>| {
+                    opened_documents.borrow_mut().push(cx.entity());
+                },
+            )
+            .detach();
+        });
         let (workspace, _app_state, window) = new_workspace(cx);
 
         let connection = std::sync::Arc::new(ReferencedRowConnection::default());
@@ -2807,11 +2841,12 @@ mod tests {
         });
 
         let browses = connection.browses();
-        let reload = browses
-            .last()
-            .expect("the fresh tab reloaded under the equality");
-        assert_eq!(reload.pagination.offset(), 0);
-        assert_eq!(reload.filter.as_deref(), Some("\"id\" = 7"));
+        assert!(
+            browses.iter().any(|browse| {
+                browse.pagination.offset() == 0 && browse.filter.as_deref() == Some("\"id\" = 7")
+            }),
+            "the fresh tab browsed from the first page under the equality: {browses:?}"
+        );
         assert_eq!(
             browses
                 .iter()
@@ -2820,6 +2855,23 @@ mod tests {
             1,
             "only the fresh tab browsed under the equality"
         );
+
+        // Whichever browse ran first, the tab ends up showing the filtered
+        // rows: the grid discards the superseded unfiltered result.
+        let fresh_tab = opened_documents
+            .borrow()
+            .last()
+            .cloned()
+            .expect("the fresh tab's document was created");
+        window.update(|_, cx| {
+            let grid = fresh_tab.read(cx).data_grid_for_tests().read(cx);
+
+            assert_eq!(
+                grid.result().rows,
+                orders_page().rows,
+                "the fresh tab shows the row of the referenced key"
+            );
+        });
     }
 
     /// Opens the section's containers table the way activating its sidebar
