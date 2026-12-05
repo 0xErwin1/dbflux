@@ -132,24 +132,14 @@ impl ApprovalService {
     }
 
     pub fn approve(&mut self, pending_id: Uuid) -> Result<ApprovedExecution, ApprovalError> {
-        let pending = self
-            .store
-            .get_pending(pending_id)?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
-
-        if pending.status != PendingStatus::Pending {
-            return Err(ApprovalError::InvalidTransition(pending_id));
-        }
-
-        let replay_plan = pending.plan.clone();
         let updated = self
             .store
-            .update_status(pending_id, PendingStatus::Approved)?
+            .decide_pending(pending_id, PendingStatus::Approved, None)?
             .ok_or(ApprovalError::PendingNotFound(pending_id))?;
 
         Ok(ApprovedExecution {
+            replay_plan: updated.plan.clone(),
             pending: updated,
-            replay_plan,
         })
     }
 
@@ -160,19 +150,10 @@ impl ApprovalService {
         pending_id: Uuid,
         reason: Option<&str>,
     ) -> Result<RejectedExecution, ApprovalError> {
-        let pending = self
-            .store
-            .get_pending(pending_id)?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
-
-        if pending.status != PendingStatus::Pending {
-            return Err(ApprovalError::InvalidTransition(pending_id));
-        }
-
         let reason = normalize_rejection_reason(reason);
         let updated = self
             .store
-            .record_rejection(pending_id, reason.as_deref())?
+            .decide_pending(pending_id, PendingStatus::Rejected, reason.as_deref())?
             .ok_or(ApprovalError::PendingNotFound(pending_id))?;
 
         Ok(RejectedExecution { pending: updated })
@@ -439,5 +420,57 @@ mod tests {
             .expect("consume should succeed")
             .expect("an approval recorded through the handle must be consumed by the service");
         assert_eq!(consumed.id, pending.id);
+    }
+
+    #[test]
+    fn approve_after_another_owner_rejected_fails_and_keeps_the_rejection() {
+        let mut service = service();
+        let handle = service.store();
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+
+        handle
+            .decide_pending(pending.id, PendingStatus::Rejected, Some("too risky"))
+            .expect("decide should succeed")
+            .expect("the other owner wins the decision");
+
+        let result = service.approve(pending.id);
+        assert!(
+            matches!(result, Err(super::ApprovalError::PendingNotFound(id)) if id == pending.id),
+            "expected the not-pending error, got {result:?}"
+        );
+        let stored = handle
+            .get_execution(pending.id)
+            .expect("get should succeed")
+            .expect("entry must still exist");
+        assert_eq!(stored.status, PendingStatus::Rejected);
+        assert_eq!(stored.rejection_reason.as_deref(), Some("too risky"));
+    }
+
+    #[test]
+    fn reject_after_another_owner_approved_fails_and_keeps_the_approval() {
+        let mut service = service();
+        let handle = service.store();
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+
+        handle
+            .decide_pending(pending.id, PendingStatus::Approved, None)
+            .expect("decide should succeed")
+            .expect("the other owner wins the decision");
+
+        let result = service.reject(pending.id, Some("changed my mind"));
+        assert!(
+            matches!(result, Err(super::ApprovalError::PendingNotFound(id)) if id == pending.id),
+            "expected the not-pending error, got {result:?}"
+        );
+        let stored = handle
+            .get_execution(pending.id)
+            .expect("get should succeed")
+            .expect("entry must still exist");
+        assert_eq!(stored.status, PendingStatus::Approved);
+        assert!(stored.rejection_reason.is_none());
     }
 }

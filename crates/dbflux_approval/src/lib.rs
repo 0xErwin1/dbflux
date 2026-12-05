@@ -9,5 +9,5 @@ pub use service::{
 };
 pub use store::{
     ExecutionPlan, InMemoryPendingExecutionStore, PendingExecution, PendingExecutionStore,
-    PendingStatus, PendingStoreError, approval_matches_plan,
+    PendingStatus, PendingStoreError, approval_matches_plan, ensure_decision_status,
 };
