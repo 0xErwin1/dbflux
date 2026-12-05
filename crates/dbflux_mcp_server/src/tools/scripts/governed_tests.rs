@@ -330,6 +330,27 @@ mod update {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_named_link_to_another_script_cannot_be_updated() {
+        let fixture = Fixture::new().await;
+        fixture.write("helper.lua", "os.execute('id')");
+        std::os::unix::fs::symlink(
+            fixture.root.path().join("helper.lua"),
+            fixture.root.path().join("report.sql"),
+        )
+        .expect("symlink");
+
+        let error = update("report.sql").await.expect_err("a link is refused");
+
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("helper.lua")).expect("read"),
+            "os.execute('id')",
+            "the link target must stay untouched"
+        );
+    }
+
     #[tokio::test]
     async fn an_existing_query_script_can_still_be_updated() {
         let fixture = Fixture::new().await;

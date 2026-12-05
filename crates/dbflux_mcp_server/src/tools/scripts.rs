@@ -984,6 +984,12 @@ impl DbFluxServer {
         let root = scripts_dir.root_path();
         let full_path = resolve_in_scripts_root(root, script_path)?;
 
+        // The extension check reads the path, but a write follows a link to its
+        // target, so a `.sql` link could rewrite a script of another language.
+        if std::fs::symlink_metadata(&full_path).is_ok_and(|metadata| metadata.is_symlink()) {
+            return Err("Script is a symbolic link and cannot be updated".to_string());
+        }
+
         if !full_path.exists() {
             return Err("Script not found".to_string());
         }
