@@ -1233,6 +1233,8 @@ document:
       no_connection_selected: 未选择连接
       connection_not_found: 未找到连接
       connection_error: "连接错误：%{error}"
+      several_statements: "图表只执行一条语句；此查询包含 %{count} 条。"
+      not_a_read: "图表只执行读取数据的语句。"
       collection_source_unsupported: ChartDocument 不支持集合数据源；请通过 DataDocument 打开
     metric_picker:
       apply: 应用

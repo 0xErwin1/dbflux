@@ -9,6 +9,7 @@
 #[cfg(test)]
 mod keyboard_tests;
 pub mod pane;
+mod query_guard;
 mod render;
 
 use super::chart::keyboard::{
@@ -1101,7 +1102,25 @@ impl ChartDocument {
         let macro_window = self.pending_time_window;
         let query_language = conn.metadata().query_language.clone();
         request.sql =
-            dbflux_core::substitute_time_macros(&request.sql, macro_window, query_language);
+            dbflux_core::substitute_time_macros(&request.sql, macro_window, query_language.clone());
+
+        // Every run (open, refresh, interval, time-range change) passes
+        // through here, so the read check sits on the exact text that is sent.
+        if let Some(refusal) = query_guard::refusal(
+            &query_language,
+            dbflux_core::SqlSplitOptions::for_dialect(conn.dialect()),
+            Some(conn.language_service()),
+            &request.sql,
+        ) {
+            self.exec_state = ExecState::Error;
+            self.state = DocumentState::Error;
+            self.pending_toast = Some(PendingToast {
+                message: refusal.message(),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
 
         let (task_id, cancel_token) = self.runner.start_primary_query(
             dbflux_i18n::t!("document.chart.status.task_label"),
@@ -1725,6 +1744,12 @@ impl ChartDocument {
         });
         self.last_result = Some(result);
         cx.notify();
+    }
+
+    /// Whether the last run ended in the chart's error state.
+    #[cfg(test)]
+    pub(crate) fn is_in_error_state(&self) -> bool {
+        self.exec_state == ExecState::Error
     }
 
     /// The chart shell, for tests that read the chart state.

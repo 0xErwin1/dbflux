@@ -198,6 +198,8 @@ barra de acciones del borde izquierdo del editor de queries, haz clic en el bot�
 current query in a chart document") para abrir la query actual en un documento
 de gráfico.
 
+Un gráfico vuelve a ejecutar su query al abrirse, en cada actualización (manual o por intervalo) y cuando cambia el rango de tiempo, sin que nadie lea el texto. Por eso cada ejecución comprueba primero que el texto sea una sola sentencia que solo lee datos (o metadatos), en cualquier perfil, de solo lectura o no. Un gráfico sobre una escritura, o sobre un búfer con más de una sentencia, no se ejecuta: su estado de error explica el motivo y nada llega a la base de datos. Deja una sola `SELECT` en el editor antes de crear el gráfico.
+
 ### Chart this query
 
 El menú contextual de un data grid ofrece un elemento "Chart this query". El

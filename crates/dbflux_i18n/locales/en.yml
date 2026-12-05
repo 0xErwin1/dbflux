@@ -1233,6 +1233,8 @@ document:
       no_connection_selected: No connection selected
       connection_not_found: Connection not found
       connection_error: "Connection error: %{error}"
+      several_statements: "A chart runs one statement; this query has %{count}."
+      not_a_read: "A chart only runs statements that read data."
       collection_source_unsupported: "Collection source not supported in ChartDocument; open via DataDocument"
     metric_picker:
       apply: Apply

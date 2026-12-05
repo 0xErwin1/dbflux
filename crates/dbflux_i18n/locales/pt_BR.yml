@@ -1230,6 +1230,8 @@ document:
       no_connection_selected: Nenhuma conexão selecionada
       connection_not_found: Conexão não encontrada
       connection_error: "Erro de conexão: %{error}"
+      several_statements: "Um gráfico executa uma única instrução; esta consulta tem %{count}."
+      not_a_read: "Um gráfico só executa instruções que leem dados."
       collection_source_unsupported: "Origem de coleção não compatível com ChartDocument; abra por meio de DataDocument"
     metric_picker:
       apply: Aplicar

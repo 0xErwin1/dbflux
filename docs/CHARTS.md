@@ -189,6 +189,13 @@ Any query that produces tabular results can be charted. In the action strip on
 the query editor's left edge, click the chart button (tooltip: "Open current query in a chart
 document") to open the current query in a chart document.
 
+A chart runs its query again on open, on every refresh (manual or on an interval)
+and when the time range changes, with nobody reading the text. So each run first
+checks that the text is a single statement that only reads data (or reads
+metadata), on every profile, read-only or not. A chart on a write, or on a buffer
+with more than one statement, does not run: its error state says why, and nothing
+reaches the database. Put one `SELECT` in the editor before charting it.
+
 ### Chart this query
 
 A data grid's context menu offers a "Chart this query" item. The item is gated
