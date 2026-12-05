@@ -1238,6 +1238,8 @@ document:
       no_connection_selected: 선택한 연결이 없습니다
       connection_not_found: 연결을 찾을 수 없습니다
       connection_error: "연결 오류: %{error}"
+      several_statements: "차트는 하나의 문만 실행합니다. 이 쿼리에는 %{count}개가 있습니다."
+      not_a_read: "차트는 데이터를 읽는 문만 실행합니다."
       collection_source_unsupported: "ChartDocument에서는 컬렉션 소스를 지원하지 않습니다. DataDocument를 통해 열어야 합니다."
     metric_picker:
       apply: 적용

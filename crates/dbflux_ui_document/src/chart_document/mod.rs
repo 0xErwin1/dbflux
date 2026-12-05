@@ -9,6 +9,7 @@
 #[cfg(test)]
 mod keyboard_tests;
 pub mod pane;
+mod query_guard;
 mod render;
 
 use super::chart::keyboard::{
@@ -39,6 +40,7 @@ use dbflux_components::saved_chart::{SavedChart, SavedChartSource};
 use dbflux_core::{QueryResult, RefreshPolicy};
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::toast::PendingToast;
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, Subscription, Task, Window,
@@ -167,6 +169,9 @@ pub struct ChartDocument {
     saved_chart_id: Option<Uuid>,
     name_prompt: Option<NamePromptState>,
     pending_toast: Option<PendingToast>,
+    /// Why the last run was refused by the read check; shown in place of the
+    /// chart until an accepted run starts.
+    refusal_reason: Option<String>,
 
     // Focus
     focus_handle: FocusHandle,
@@ -314,6 +319,7 @@ impl ChartDocument {
             saved_chart_id: None,
             name_prompt: None,
             pending_toast: None,
+            refusal_reason: None,
             focus_handle: cx.focus_handle(),
             focus_mode: ChartDocFocus::default(),
             result_panel: None,
@@ -542,6 +548,7 @@ impl ChartDocument {
             saved_chart_id: None,
             name_prompt: None,
             pending_toast: None,
+            refusal_reason: None,
             result_panel: None,
             embedded: false,
             focus_handle: cx.focus_handle(),
@@ -1101,7 +1108,28 @@ impl ChartDocument {
         let macro_window = self.pending_time_window;
         let query_language = conn.metadata().query_language.clone();
         request.sql =
-            dbflux_core::substitute_time_macros(&request.sql, macro_window, query_language);
+            dbflux_core::substitute_time_macros(&request.sql, macro_window, query_language.clone());
+
+        // Every run (open, refresh, interval, time-range change) passes
+        // through here, so the read check sits on the exact text that is sent.
+        if let Some(refusal) = query_guard::refusal(
+            &query_language,
+            dbflux_core::SqlSplitOptions::for_dialect(conn.dialect()),
+            Some(conn.language_service()),
+            &request.sql,
+        ) {
+            let message = refusal.message();
+            self.exec_state = ExecState::Error;
+            self.state = DocumentState::Error;
+            self.refusal_reason = Some(message.clone());
+            report_error(UserFacingError::new(ErrorKind::User, message), cx);
+            // A dashboard counts this run as in flight until the panel says
+            // it finished; a refusal is a terminal outcome like any other.
+            cx.emit(DocumentEvent::ExecutionFinished);
+            cx.notify();
+            return;
+        }
+        self.refusal_reason = None;
 
         let (task_id, cancel_token) = self.runner.start_primary_query(
             dbflux_i18n::t!("document.chart.status.task_label"),
@@ -1725,6 +1753,12 @@ impl ChartDocument {
         });
         self.last_result = Some(result);
         cx.notify();
+    }
+
+    /// Whether the last run ended in the chart's error state.
+    #[cfg(test)]
+    pub(crate) fn is_in_error_state(&self) -> bool {
+        self.exec_state == ExecState::Error
     }
 
     /// The chart shell, for tests that read the chart state.
