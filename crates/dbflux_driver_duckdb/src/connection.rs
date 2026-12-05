@@ -1073,7 +1073,10 @@ impl Connection for DuckDbConnection {
                 request.table.quoted_with(self.dialect())
             ),
         };
-        self.run(&format!("EXPLAIN {query}"), &[], None)
+        // `ANALYZE` makes EXPLAIN execute the statement, so DuckDB's parser
+        // must accept the text as SELECT statements only and it runs in a
+        // read-only transaction.
+        self.run_read_only_as(&query, &format!("EXPLAIN {query}"), &[], None)
     }
 
     fn query_plan(
@@ -1903,6 +1906,39 @@ mod tests {
             connection.execute(&read_only("SELECT 1")),
             Err(DbError::NotSupported(_))
         ));
+    }
+
+    #[test]
+    fn explain_never_executes_the_explained_statement() {
+        let connection = connect();
+        connection
+            .execute(&QueryRequest::new("CREATE TABLE t AS SELECT 1 AS id"))
+            .unwrap();
+
+        let explain = |query: &str| {
+            connection.explain(&dbflux_core::ExplainRequest {
+                table: dbflux_core::TableRef::new("t"),
+                query: Some(query.to_string()),
+            })
+        };
+
+        for query in [
+            "ANALYZE DELETE FROM t",
+            "DELETE FROM t",
+            "ANALYZE INSERT INTO t VALUES (2)",
+        ] {
+            assert!(
+                matches!(explain(query), Err(DbError::NotSupported(_))),
+                "{query}"
+            );
+        }
+
+        let count = connection
+            .execute(&QueryRequest::new("SELECT count(*) FROM t"))
+            .unwrap();
+        assert_eq!(count.rows, vec![vec![Value::Int(1)]]);
+
+        assert!(explain("SELECT * FROM t").is_ok());
     }
 
     #[test]

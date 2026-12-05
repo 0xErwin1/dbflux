@@ -115,10 +115,16 @@ impl Token {
 ///
 /// This is a lexical heuristic, not a security boundary on its own. It finds
 /// writes hidden in data-modifying CTEs, `EXPLAIN ANALYZE`, `INTO` clauses,
-/// locking reads and multi-statement batches, but it cannot see side effects
-/// of function calls such as `pg_terminate_backend`, `setval` or
-/// `dblink_exec`. Enforcing read-only execution at the database is tracked
-/// separately.
+/// locking reads and multi-statement batches. Dynamic SQL (`DO`, `EXEC`,
+/// `EXECUTE`, also when hidden in a T-SQL batch without `;`) and statements
+/// that write local files (`COPY ... TO`, `EXPORT DATABASE`, `VACUUM INTO`)
+/// are `Admin`. A call to a known side-effect function escalates the
+/// statement: `SIDE_EFFECT_ADMIN_FUNCTIONS` (`dblink_exec`,
+/// `pg_terminate_backend`, `lo_export`, ...) to `Admin`, and the sequence
+/// functions `setval` / `nextval` to `Write`. It still cannot see side
+/// effects of functions that are not on those lists, such as user-defined
+/// functions or a function reached through a view. Enforcing read-only
+/// execution at the database is tracked separately.
 pub fn classify_sql_execution(sql: &str) -> ExecutionClassification {
     DIALECT_RULES
         .iter()
@@ -273,7 +279,53 @@ fn classify_with_rules(sql: &str, rules: &LexRules) -> ExecutionClassification {
     }
 }
 
+/// Functions whose call has an effect outside the result set: they reach other
+/// servers, signal backends, change server configuration or touch server-side
+/// files and large objects.
+const SIDE_EFFECT_ADMIN_FUNCTIONS: &[&str] = &[
+    "DBLINK_EXEC",
+    "DBLINK",
+    "DBLINK_CONNECT",
+    "DBLINK_CONNECT_U",
+    "DBLINK_SEND_QUERY",
+    "PG_TERMINATE_BACKEND",
+    "PG_CANCEL_BACKEND",
+    "PG_RELOAD_CONF",
+    "PG_READ_FILE",
+    "PG_READ_BINARY_FILE",
+    "PG_LS_DIR",
+    "LO_IMPORT",
+    "LO_EXPORT",
+    "LO_UNLINK",
+    "PG_FILE_WRITE",
+];
+
+/// Sequence functions that advance or reset server state.
+const SIDE_EFFECT_WRITE_FUNCTIONS: &[&str] = &["SETVAL", "NEXTVAL"];
+
 fn classify_statement(tokens: &[Token]) -> ExecutionClassification {
+    let classification = classify_statement_head(tokens);
+
+    if contains_dynamic_exec(tokens) {
+        classification.max(ExecutionClassification::Admin)
+    } else {
+        classification
+    }
+}
+
+/// `EXEC` / `EXECUTE` run dynamic SQL or a stored procedure, and T-SQL lets
+/// them follow another statement without a `;`.
+fn contains_dynamic_exec(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        matches!(token.word(), Some("EXEC" | "EXECUTE"))
+            && !index
+                .checked_sub(1)
+                .and_then(|previous| tokens.get(previous))
+                .is_some_and(|previous| previous.is_symbol('.'))
+    })
+}
+
+fn classify_statement_head(tokens: &[Token]) -> ExecutionClassification {
     let Some((first, rest)) = skip_leading_symbols(tokens).split_first() else {
         return ExecutionClassification::Write;
     };
@@ -286,6 +338,8 @@ fn classify_statement(tokens: &[Token]) -> ExecutionClassification {
         "EXPLAIN" | "DESC" | "DESCRIBE" => classify_explain(rest),
         "SHOW" => ExecutionClassification::Metadata,
         "SELECT" | "WITH" => classify_read_body(rest),
+        "COPY" if contains_word(rest, "TO") => ExecutionClassification::Admin,
+        "VACUUM" if contains_word(rest, "INTO") => ExecutionClassification::Admin,
         _ => classify_leading_keyword(keyword),
     }
 }
@@ -301,12 +355,18 @@ fn skip_leading_symbols(tokens: &[Token]) -> &[Token] {
     tokens.get(first_index..).unwrap_or_default()
 }
 
+fn contains_word(tokens: &[Token], expected: &str) -> bool {
+    tokens.iter().any(|token| token.word() == Some(expected))
+}
+
 fn classify_leading_keyword(keyword: &str) -> ExecutionClassification {
     match keyword {
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" => ExecutionClassification::Write,
         "TRUNCATE" | "DROP" | "ALTER" => ExecutionClassification::Destructive,
         "GRANT" | "REVOKE" | "CREATE" | "SET" | "SYSTEM" | "KILL" | "ATTACH" | "OPTIMIZE"
-        | "BACKUP" | "RESTORE" | "UNDROP" | "MOVE" => ExecutionClassification::Admin,
+        | "BACKUP" | "RESTORE" | "UNDROP" | "MOVE" | "DO" | "EXEC" | "EXECUTE" | "EXPORT" => {
+            ExecutionClassification::Admin
+        }
         "DETACH" | "RENAME" | "EXCHANGE" => ExecutionClassification::Destructive,
         _ => ExecutionClassification::Write,
     }
@@ -411,6 +471,14 @@ fn classify_read_body(tokens: &[Token]) -> ExecutionClassification {
             .and_then(|previous| tokens.get(previous));
         let next = tokens.get(index + 1);
 
+        if next.is_some_and(|next| next.is_symbol('(')) {
+            if SIDE_EFFECT_ADMIN_FUNCTIONS.contains(&word) {
+                classification = classification.max(ExecutionClassification::Admin);
+            } else if SIDE_EFFECT_WRITE_FUNCTIONS.contains(&word) {
+                classification = classification.max(ExecutionClassification::Write);
+            }
+        }
+
         let qualifier = index
             .checked_sub(2)
             .and_then(|qualifier| tokens.get(qualifier));
@@ -436,7 +504,8 @@ fn classify_read_body(tokens: &[Token]) -> ExecutionClassification {
         let found = match word {
             "REPLACE" | "INSERT" | "TRUNCATE" if is_function_call => None,
             "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "UPSERT" | "COPY" | "CALL"
-            | "DO" | "LOCK" | "INTO" => Some(ExecutionClassification::Write),
+            | "LOCK" | "INTO" => Some(ExecutionClassification::Write),
+            "DO" | "EXEC" | "EXECUTE" | "EXPORT" => Some(ExecutionClassification::Admin),
             "TRUNCATE" | "DROP" | "ALTER" => Some(ExecutionClassification::Destructive),
             "CREATE" | "GRANT" | "REVOKE" => Some(ExecutionClassification::Admin),
             "FOR"
@@ -1072,5 +1141,105 @@ mod tests {
                 "query must require destructive governance: {query}"
             );
         }
+    }
+
+    #[test]
+    fn dynamic_sql_requires_admin_governance() {
+        assert_classified(
+            &[
+                "DO $$ BEGIN EXECUTE 'DROP TABLE t'; END $$",
+                "EXEC('DROP TABLE t')",
+                "EXEC xp_cmdshell 'whoami'",
+                "EXECUTE sp_executesql N'DROP TABLE t'",
+            ],
+            ExecutionClassification::Admin,
+        );
+    }
+
+    #[test]
+    fn tsql_batches_without_semicolons_rate_as_their_most_dangerous_statement() {
+        assert_classified(
+            &[
+                "SELECT 1 EXEC xp_cmdshell 'x'",
+                "SELECT 1\nEXEC xp_cmdshell 'x'",
+                "INSERT INTO t VALUES (1) EXEC xp_cmdshell 'x'",
+            ],
+            ExecutionClassification::Admin,
+        );
+        assert_classified(
+            &["SELECT 1\nGO\nDROP TABLE t"],
+            ExecutionClassification::Destructive,
+        );
+    }
+
+    #[test]
+    fn file_writing_statements_require_admin_governance() {
+        assert_classified(
+            &[
+                "COPY t TO '/tmp/out.csv'",
+                "COPY (SELECT * FROM t) TO '/tmp/out.csv' (FORMAT CSV)",
+                "EXPORT DATABASE '/tmp/dump'",
+                "VACUUM INTO '/tmp/copy.db'",
+            ],
+            ExecutionClassification::Admin,
+        );
+    }
+
+    #[test]
+    fn copy_from_and_plain_vacuum_keep_their_class() {
+        assert_classified(
+            &["COPY t FROM '/tmp/in.csv'", "VACUUM"],
+            ExecutionClassification::Write,
+        );
+    }
+
+    #[test]
+    fn side_effect_functions_escalate_to_admin() {
+        assert_classified(
+            &[
+                "SELECT dblink_exec('host=x', 'DROP TABLE t')",
+                "SELECT * FROM dblink('host=x', 'SELECT 1') AS r(a int)",
+                "SELECT dblink_connect('host=x')",
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity",
+                "SELECT pg_cancel_backend(1)",
+                "SELECT pg_reload_conf()",
+                "SELECT pg_read_file('/etc/passwd')",
+                "SELECT pg_read_binary_file('/etc/passwd')",
+                "SELECT pg_ls_dir('/')",
+                "SELECT lo_import('/etc/passwd')",
+                "SELECT lo_export(1, '/tmp/x')",
+                "SELECT lo_unlink(1)",
+                "SELECT pg_file_write('/tmp/x', 'y', false)",
+                "SELECT pg_catalog.pg_terminate_backend (1)",
+            ],
+            ExecutionClassification::Admin,
+        );
+    }
+
+    #[test]
+    fn sequence_functions_escalate_to_write() {
+        assert_classified(
+            &[
+                "SELECT setval('s', 1)",
+                "SELECT nextval('s')",
+                "SELECT pg_catalog.nextval('s')",
+            ],
+            ExecutionClassification::Write,
+        );
+    }
+
+    #[test]
+    fn dynamic_sql_and_function_words_in_ordinary_reads_do_not_reclassify() {
+        assert_safe_reads(&[
+            "SELECT * FROM t",
+            "SELECT 'EXEC' AS x",
+            "SELECT do_flag, exec_count FROM t",
+            "SELECT 1 -- EXEC xp_cmdshell 'x'",
+            "SELECT /* DO $$ x $$ */ 1",
+            "SELECT 'pg_terminate_backend(1)' AS f, 'COPY t TO x' AS g",
+            "SELECT pg_terminate_backend FROM t",
+            "SELECT t.exec FROM t",
+            "SELECT \"nextval\" FROM t",
+        ]);
     }
 }

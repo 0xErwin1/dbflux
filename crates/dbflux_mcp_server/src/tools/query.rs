@@ -235,9 +235,22 @@ impl DbFluxServer {
                         .execute(&planned_query.into_query_request())
                         .map_err(|e| format!("{} error: {}", error_prefix, e))
                 }
-                Err(dbflux_core::DbError::NotSupported(_)) => connection
-                    .explain(&request)
-                    .map_err(|e| format!("{} error: {}", error_prefix, e)),
+                Err(dbflux_core::DbError::NotSupported(_)) => {
+                    // `explain` runs the text a driver cannot plan, and with
+                    // `ANALYZE` that executes it, so it is classified first.
+                    if let Some(text) = request.query.as_deref()
+                        && !fallback_explain_is_safe(connection.as_ref(), text)
+                    {
+                        return Err(format!(
+                            "{} planning error: non-read-only preview query rejected",
+                            error_prefix
+                        ));
+                    }
+
+                    connection
+                        .explain(&request)
+                        .map_err(|e| format!("{} error: {}", error_prefix, e))
+                }
                 Err(e) => Err(format!("{} planning error: {}", error_prefix, e)),
             },
         )
@@ -258,6 +271,46 @@ impl DbFluxServer {
             TableRef::from_qualified(table)
         }
     }
+}
+
+/// Decides whether a query a driver cannot plan may go to `Connection::explain`,
+/// which prefixes it with the dialect's plan statement. A plain mutation is
+/// allowed, because explaining it without `ANALYZE` only plans it. Rejected:
+/// anything that makes the plan statement execute (`ANALYZE` options, a nested
+/// `EXPLAIN`, a second statement after the first) and Admin-class text such
+/// as dynamic SQL or file writes.
+fn fallback_explain_is_safe(connection: &dyn Connection, text: &str) -> bool {
+    use dbflux_policy::ExecutionClassification as Class;
+
+    let language = &connection.metadata().query_language;
+    let classify = |query: &str| {
+        classify_query_for_governance(language, query, Some(connection.language_service()))
+    };
+
+    let starts_with_plan_keyword = text
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .find(|word| !word.is_empty())
+        .is_some_and(|word| {
+            ["EXPLAIN", "ANALYZE", "ANALYSE", "DESC", "DESCRIBE"]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        });
+
+    if starts_with_plan_keyword {
+        return false;
+    }
+
+    if matches!(
+        classify(text),
+        Class::Admin | Class::AdminSafe | Class::AdminDestructive
+    ) {
+        return false;
+    }
+
+    matches!(
+        classify(&format!("EXPLAIN {text}")),
+        Class::Metadata | Class::Read
+    )
 }
 
 #[cfg(test)]
@@ -508,6 +561,47 @@ mod tests {
                 .as_slice(),
             [Some("UPDATE users SET active = true".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn run_explain_request_rejects_non_read_only_queries_when_planning_is_unsupported() {
+        for query in [
+            "ANALYZE DELETE FROM users",
+            "(ANALYZE) DELETE FROM users",
+            "SELECT 1; DELETE FROM users",
+            "EXEC xp_cmdshell 'whoami'",
+            "COPY users TO '/tmp/users.csv'",
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "DO $$ BEGIN DELETE FROM users; END $$",
+        ] {
+            let connection = Arc::new(TestConnection::new(None, false));
+            let request = ExplainRequest::new(TableRef::new("users")).with_query(query);
+
+            let error = DbFluxServer::run_explain_request(connection.clone(), request, "Preview")
+                .await
+                .expect_err(query);
+
+            assert!(
+                error.contains("non-read-only preview query"),
+                "{query}: {error}"
+            );
+            assert!(
+                connection
+                    .explain_queries
+                    .lock()
+                    .expect("explain queries mutex poisoned")
+                    .is_empty(),
+                "{query}"
+            );
+            assert!(
+                connection
+                    .executed_queries
+                    .lock()
+                    .expect("executed queries mutex poisoned")
+                    .is_empty(),
+                "{query}"
+            );
+        }
     }
 
     #[tokio::test]
