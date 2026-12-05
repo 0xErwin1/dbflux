@@ -34,6 +34,13 @@ risk.
   can connect. It is not a cryptographic guarantee, and the MCP server should not
   be exposed beyond localhost without an additional authentication layer. See
   [AI + MCP integration](docs/MCP_AI_INTEGRATION.md).
+- **MCP governance is not a boundary against a process with file or shell
+  access.** Approvals, policies and trusted clients are stored in the local
+  `dbflux.db` without integrity protection, so any process running as your user
+  with shell or file access, including an agent that has a shell, can edit them
+  directly, for example approving its own pending execution with `sqlite3`. The
+  governance layer only holds against an agent restricted to the MCP surface. See
+  [AI + MCP integration](docs/MCP_AI_INTEGRATION.md).
 - **Connection hooks and Lua scripts run code you configured.** They execute with
   the privileges of the DBFlux process by design; that is what a hook is. See
   [Settings and hooks](docs/SETTINGS.md) and [Lua scripting](docs/LUA.md).
