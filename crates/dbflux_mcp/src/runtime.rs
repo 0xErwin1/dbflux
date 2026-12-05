@@ -526,8 +526,17 @@ impl McpRuntime {
         &mut self,
         plan: ExecutionPlan,
     ) -> Result<PendingExecutionSummary, GovernanceError> {
-        let pending = approval_handler::request_execution(&mut self.approval_service, &plan)
-            .map_err(|e| GovernanceError::Operation(e.to_string()))?;
+        self.queue_execution(plan)
+            .map_err(|e| GovernanceError::Operation(e.to_string()))
+    }
+
+    /// Queues `plan`, or returns the identical entry already pending. Fails
+    /// with `PendingLimitReached` when the actor's queue is full.
+    fn queue_execution(
+        &mut self,
+        plan: ExecutionPlan,
+    ) -> Result<PendingExecutionSummary, approval_handler::ApprovalHandlerError> {
+        let pending = approval_handler::request_execution(&mut self.approval_service, &plan)?;
 
         self.push_event(McpRuntimeEvent::PendingExecutionsUpdated);
 
@@ -698,10 +707,17 @@ impl ApprovalGate for RuntimeApprovalGate<'_> {
             });
         }
 
-        let queued = self
-            .runtime
-            .request_execution_mut(plan)
-            .map_err(|error| AuthorizationError::Approval(error.to_string()))?;
+        let queued = match self.runtime.queue_execution(plan) {
+            Ok(queued) => queued,
+            Err(approval_handler::ApprovalHandlerError::Approval(
+                error @ dbflux_approval::ApprovalError::PendingLimitReached { .. },
+            )) => {
+                return Ok(ApprovalResolution::LimitReached {
+                    reason: error.to_string(),
+                });
+            }
+            Err(error) => return Err(AuthorizationError::Approval(error.to_string())),
+        };
 
         Ok(ApprovalResolution::Queued {
             pending_id: queued.id,
@@ -723,7 +739,7 @@ fn now_epoch_ms() -> i64 {
 mod tests {
     use dbflux_core::observability::{
         EventCategory,
-        actions::{MCP_APPROVE_EXECUTION, MCP_REJECT_EXECUTION},
+        actions::{MCP_APPROVE_EXECUTION, MCP_AUTHORIZE, MCP_REJECT_EXECUTION},
     };
     use dbflux_policy::ConnectionPolicyAssignment;
 
@@ -1130,5 +1146,285 @@ mod tests {
             .expect("list_pending should succeed");
         assert_eq!(still_pending.len(), 1);
         assert_eq!(still_pending[0].id.to_string(), pending.id);
+    }
+    fn authorize_ask_call(
+        runtime: &mut McpRuntime,
+        row: usize,
+    ) -> crate::server::authorization::AuthorizationOutcome {
+        use crate::server::authorization::AuthorizationRequest;
+        use crate::server::request_context::RequestIdentity;
+        use dbflux_policy::{
+            ConnectionPolicyAssignment, ExecutionClassification, PolicyBindingScope, PolicyEngine,
+            ToolPolicy, TrustedClient, TrustedClientRegistry,
+        };
+
+        let engine = PolicyEngine::new(
+            vec![ConnectionPolicyAssignment {
+                actor_id: "agent-a".to_string(),
+                scope: PolicyBindingScope {
+                    connection_id: "conn-a".to_string(),
+                },
+                role_ids: Vec::new(),
+                policy_ids: vec!["ask-writes".to_string()],
+            }],
+            Vec::new(),
+            vec![ToolPolicy {
+                id: "ask-writes".to_string(),
+                allowed_tools: vec!["update_records".to_string()],
+                allowed_classes: Vec::new(),
+                approval_classes: vec![ExecutionClassification::Write],
+            }],
+        );
+        let clients = TrustedClientRegistry::new(vec![TrustedClient {
+            id: "agent-a".to_string(),
+            name: "Agent A".to_string(),
+            issuer: None,
+            active: true,
+        }]);
+        let request = AuthorizationRequest {
+            identity: RequestIdentity {
+                client_id: "agent-a".to_string(),
+                issuer: None,
+            },
+            connection_id: "conn-a".to_string(),
+            tool_id: "update_records".to_string(),
+            classification: ExecutionClassification::Write,
+            mcp_enabled_for_connection: true,
+            read_only_connection: false,
+            correlation_id: None,
+        };
+
+        runtime
+            .authorize_with_approval_mut(
+                &clients,
+                &engine,
+                &request,
+                serde_json::json!({ "row": row }),
+                1,
+            )
+            .expect("authorization should not fail")
+    }
+
+    #[test]
+    fn repeated_identical_ask_call_reuses_the_pending_entry() {
+        let mut runtime = runtime_for_tests("dbflux-mcp-runtime-ask-dedup.sqlite");
+
+        let first = authorize_ask_call(&mut runtime, 1);
+        let second = authorize_ask_call(&mut runtime, 1);
+
+        assert!(first.pending_execution_id.is_some());
+        assert_eq!(first.pending_execution_id, second.pending_execution_id);
+        assert_eq!(
+            runtime
+                .list_pending_executions()
+                .expect("list pending should succeed")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn ask_call_beyond_the_pending_limit_is_denied_and_audited() {
+        use crate::server::authorization::PENDING_APPROVAL_LIMIT_CODE;
+
+        let mut runtime = runtime_for_tests("dbflux-mcp-runtime-ask-limit.sqlite");
+
+        for row in 0..dbflux_approval::MAX_PENDING_PER_ACTOR {
+            let queued = authorize_ask_call(&mut runtime, row);
+            assert!(queued.pending_execution_id.is_some());
+        }
+
+        let outcome = authorize_ask_call(&mut runtime, 1000);
+
+        assert!(!outcome.allowed);
+        assert_eq!(outcome.deny_code, Some(PENDING_APPROVAL_LIMIT_CODE));
+        assert!(outcome.pending_execution_id.is_none());
+        assert!(
+            outcome
+                .deny_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("per-actor limit of 20 pending approvals")),
+            "unexpected reason: {:?}",
+            outcome.deny_reason
+        );
+        assert_eq!(
+            runtime
+                .list_pending_executions()
+                .expect("list pending should succeed")
+                .len(),
+            20
+        );
+
+        let mut events = runtime
+            .audit_service()
+            .query_extended(&dbflux_audit::query::AuditQueryFilter {
+                action: Some(MCP_AUTHORIZE.as_str().to_string()),
+                ..Default::default()
+            })
+            .expect("audit query should succeed");
+        events.sort_by_key(|event| event.id);
+        let last = events.last().expect("the denial must be audited");
+        assert_eq!(last.outcome.as_deref(), Some("failure"));
+        assert_eq!(
+            last.error_code.as_deref(),
+            Some(PENDING_APPROVAL_LIMIT_CODE)
+        );
+    }
+
+    fn request_for_split_tests(runtime: &mut McpRuntime, row: u32) -> String {
+        let plan = runtime.classify_plan(
+            dbflux_policy::ExecutionClassification::Write,
+            serde_json::json!({ "sql": format!("DELETE FROM users WHERE id = {row}") }),
+            "agent-a".to_string(),
+            "conn-a".to_string(),
+            "delete_rows".to_string(),
+        );
+
+        runtime
+            .request_execution_mut(plan)
+            .expect("request_execution_mut should succeed")
+            .id
+    }
+
+    fn audit_rows_for_split_tests(runtime: &McpRuntime, pending_ids: &[&str]) -> Vec<String> {
+        runtime
+            .audit_service()
+            .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+            .expect("audit rows should be readable")
+            .into_iter()
+            .map(|row| {
+                let text = format!(
+                    "{:?}",
+                    (
+                        (
+                            row.level,
+                            row.category,
+                            row.action,
+                            row.outcome,
+                            row.actor_type,
+                            row.actor_id,
+                            row.source_id,
+                        ),
+                        (
+                            row.connection_id,
+                            row.object_type,
+                            row.object_id,
+                            row.summary,
+                            row.details_json,
+                            row.error_code,
+                            row.error_message,
+                        ),
+                    )
+                );
+
+                pending_ids
+                    .iter()
+                    .fold(text, |text, id| text.replace(id, "<id>"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_decision_in_two_steps_leaves_what_the_synchronous_method_leaves() {
+        use super::{PendingDecision, PendingQueue};
+        use dbflux_core::observability::EventOrigin;
+
+        let mut synchronous = runtime_for_tests("dbflux-mcp-runtime-split-sync.sqlite");
+        let mut split = runtime_for_tests("dbflux-mcp-runtime-split-two-step.sqlite");
+        let sync_approved = request_for_split_tests(&mut synchronous, 1);
+        let split_approved = request_for_split_tests(&mut split, 1);
+        let sync_rejected = request_for_split_tests(&mut synchronous, 2);
+        let split_rejected = request_for_split_tests(&mut split, 2);
+        synchronous.drain_events();
+        split.drain_events();
+
+        let queue: PendingQueue = split.pending_queue();
+
+        synchronous
+            .approve_pending_execution_with_origin_mut(
+                &sync_approved,
+                "local",
+                EventOrigin::local(),
+            )
+            .expect("synchronous approve");
+        synchronous
+            .reject_pending_execution_with_origin_mut(
+                &sync_rejected,
+                "local",
+                Some("  not now  "),
+                EventOrigin::local(),
+            )
+            .expect("synchronous reject");
+
+        let approved = queue
+            .decide(PendingDecision::Approve {
+                pending_id: split_approved.clone(),
+                approver_actor_id: "local".to_string(),
+                origin: EventOrigin::local(),
+            })
+            .expect("store part of the approve");
+        let rejected = queue
+            .decide(PendingDecision::Reject {
+                pending_id: split_rejected.clone(),
+                rejector_actor_id: "local".to_string(),
+                reason: Some("  not now  ".to_string()),
+                origin: EventOrigin::local(),
+            })
+            .expect("store part of the reject");
+
+        assert!(
+            audit_rows_for_split_tests(&split, &[&split_approved]).is_empty(),
+            "the store part writes no audit row"
+        );
+        assert!(
+            split.drain_events().is_empty(),
+            "the store part raises no event"
+        );
+
+        let approved_outcome = split.record_decision(approved).expect("record approve");
+        let rejected_outcome = split.record_decision(rejected).expect("record reject");
+
+        assert_eq!(approved_outcome.status, "approved");
+        assert_eq!(rejected_outcome.status, "rejected");
+        assert_eq!(split.drain_events(), synchronous.drain_events());
+        let split_rows = audit_rows_for_split_tests(&split, &[&split_approved, &split_rejected]);
+        assert_eq!(split_rows.len(), 2);
+        assert_eq!(
+            split_rows,
+            audit_rows_for_split_tests(&synchronous, &[&sync_approved, &sync_rejected])
+        );
+    }
+
+    #[test]
+    fn a_decision_that_loses_the_race_fails_in_the_store_part_and_writes_no_audit_row() {
+        use super::PendingDecision;
+        use dbflux_core::observability::EventOrigin;
+
+        let mut runtime = runtime_for_tests("dbflux-mcp-runtime-split-lost-race.sqlite");
+        let pending_id = request_for_split_tests(&mut runtime, 1);
+        runtime.drain_events();
+        let queue = runtime.pending_queue();
+
+        queue
+            .decide(PendingDecision::Reject {
+                pending_id: pending_id.clone(),
+                rejector_actor_id: "other".to_string(),
+                reason: Some("too risky".to_string()),
+                origin: EventOrigin::local(),
+            })
+            .expect("the first decision wins");
+
+        let lost = queue.decide(PendingDecision::Approve {
+            pending_id: pending_id.clone(),
+            approver_actor_id: "local".to_string(),
+            origin: EventOrigin::local(),
+        });
+
+        assert!(
+            matches!(&lost, Err(GovernanceError::Operation(message)) if message.contains("pending execution not found")),
+            "got {lost:?}"
+        );
+        assert!(audit_rows_for_split_tests(&runtime, &[&pending_id]).is_empty());
+        assert!(runtime.drain_events().is_empty());
     }
 }

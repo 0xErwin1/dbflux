@@ -35,6 +35,8 @@ servidor desde esa base de datos al arrancar. El flag `--config-dir` se acepta
 por compatibilidad de CLI, pero no reubica la base de datos unificada;
 governance y audit siempre leen desde `~/.local/share/dbflux/dbflux.db`.
 
+**Frontera de confianza.** Las aprobaciones, las políticas y los clientes de confianza se guardan en el `dbflux.db` local sin protección de integridad. Cualquier proceso que se ejecute como tu usuario con acceso a una shell o a archivos, incluido un agente que tenga una shell, puede editarlos directamente, por ejemplo aprobar su propia ejecución pendiente con `sqlite3`. Por eso la governance de MCP es una frontera solo frente a agentes restringidos a la superficie MCP; no des a un agente acceso a MCP y a la vez una shell o acceso a archivos de tu directorio de datos.
+
 ## 2. Ejecutar el servidor MCP
 
 ### Build
@@ -163,9 +165,11 @@ Las seis capas se ejecutan dentro del proceso del servidor en cada solicitud
 | Aprobación      | `wait_for_approval`       | read                                   | Espera, sin sondeo, hasta que se decide una ejecución pendiente del cliente que llama o transcurre `timeout_secs` (por defecto 60, de 1 a 120). Devuelve `approved`, `rejected` (con el motivo), `expired`, `still_pending` o `not_found`; la solicitud de otro cliente se informa como no encontrada |
 | Aprobación      | `approve_execution`       | —                                      | Siempre se deniega por MCP. Una persona aprueba en DBFlux                                                            |
 | Aprobación      | `reject_execution`        | —                                      | Siempre se deniega por MCP. Una persona rechaza en DBFlux                                                            |
-| Auditoría       | `query_audit_logs`        | read                                   | Busca y filtra el audit trail                                                                                        |
-| Auditoría       | `get_audit_entry`         | read                                   | Obtiene una entrada específica del audit log por ID                                                                  |
-| Auditoría       | `export_audit_logs`       | read                                   | Descarga entradas del audit log como CSV o JSON                                                                      |
+| Auditoría       | `query_audit_logs`        | read                                   | Busca y filtra el audit trail del propio cliente que llama (límite por defecto 100, máximo 1000)                      |
+| Auditoría       | `get_audit_entry`         | read                                   | Obtiene por ID una entrada del audit log del cliente que llama; la de otro actor se informa como no encontrada        |
+| Auditoría       | `export_audit_logs`       | read                                   | Descarga como CSV o JSON las entradas del audit log del cliente que llama (límite por defecto 100, máximo 1000)       |
+
+Las tools de auditoría solo ven los eventos del propio cliente que llama. `query_audit_logs` y `export_audit_logs` fuerzan el filtro de actor al id del cliente que llama (un argumento `actor_id` se ignora), y `get_audit_entry` informa como no encontrada una entrada registrada para otro actor. `limit` vale 100 por defecto y se limita a 1000, tanto en la consulta como en la exportación.
 
 Cuando el driver hace fallar una llamada a `select_data`, `count_records`, `aggregate_data` o `describe_object` y la tabla o colección no figura en los metadatos de esquema de la base de datos o del esquema consultado, el error indica dónde se buscó el nombre y lista los nombres listados más parecidos. Dice "is not listed" (no figura), porque la tabla puede no existir o la conexión puede no tener acceso a ella. Si la llamada no pasó `database` y el servidor lista más de una base de datos, el error agrega que la tabla puede estar en otra. Para tablas, no para colecciones, `count_records`, `aggregate_data` y `select_data` donde no se revisa antes de ejecutarse (ver abajo) hacen lo mismo con una columna nombrada en `where` u `order_by`. Una sugerencia solo incluye los nombres que el cliente tiene permitido listar: los nombres de tablas requieren `list_tables`, los de columnas requieren `describe_object` y los datos de bases de datos requieren `list_databases`. El texto de error del driver se conserva al final. La búsqueda solo se ejecuta después de que el driver hace fallar la llamada, y los drivers que no exponen estos metadatos devuelven el error original.
 
@@ -236,6 +240,8 @@ que ninguna otra policy asignada al actor la permita.
 Una aprobación ejecuta una llamada. Repetir la llamada otra vez encola una nueva
 solicitud, igual que cambiar cualquier argumento. Una llamada rechazada nunca se
 ejecuta. Una aprobación vence 24 horas después de encolarse la llamada.
+
+La cola de aprobaciones tiene un tope por actor. Solicitar una llamada idéntica (mismo actor, conexión, tool y argumentos) a una que ya está pendiente y sin vencer devuelve esa entrada pendiente en lugar de crear otra. Un actor puede tener como máximo 20 aprobaciones pendientes y sin vencer; la solicitud distinta número 21 se deniega con un error cuyo mensaje indica que se alcanzó el límite por actor de 20 aprobaciones pendientes y que hay que resolver las existentes o esperar a que venzan. En la ruta de política Ask, la denegación se audita como un evento `mcp_authorize` con outcome `failure`. Una llamada explícita a `request_execution` que alcanza el límite se audita como un evento `mcp_tool_execute_failed` con outcome `failure`. Las entradas vencidas no cuentan para el límite. El tope y la deduplicación los aplica cada runtime contra el `dbflux.db` compartido y no son atómicos entre runtimes: dos runtimes que lean la cola al mismo tiempo pueden añadir ambos una entrada, así que un actor puede superar brevemente las 20 aprobaciones pendientes o tener entradas duplicadas.
 
 `wait_for_approval` devuelve `next_action`: `repeat_identical_call` para `approved`,
 `do_not_retry` para `rejected` y `expired`, y `call_wait_for_approval_again` para

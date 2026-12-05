@@ -35,6 +35,14 @@ no divulgado.
   criptográfica, y el servidor MCP no debería exponerse más allá de localhost
   sin una capa de autenticación adicional. Ver [integración de IA +
   MCP](docs/MCP_AI_INTEGRATION.md).
+- **La governance de MCP no es una frontera frente a un proceso con acceso a
+  archivos o a una shell.** Las aprobaciones, las políticas y los clientes de
+  confianza se guardan en el `dbflux.db` local sin protección de integridad, así
+  que cualquier proceso que se ejecute como tu usuario con acceso a una shell o
+  a archivos, incluido un agente que tenga una shell, puede editarlos
+  directamente, por ejemplo aprobar su propia ejecución pendiente con `sqlite3`.
+  La capa de governance solo contiene a un agente restringido a la superficie
+  MCP. Ver [integración de IA + MCP](docs/MCP_AI_INTEGRATION.md).
 - **Los hooks de conexión y los scripts Lua ejecutan el código que
   configuraste.** Se ejecutan con los privilegios del proceso de DBFlux por
   diseño; eso es lo que hace un hook. Ver [ajustes y

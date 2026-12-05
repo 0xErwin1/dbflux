@@ -23,6 +23,8 @@ AI 客户端（Claude Desktop / Cursor / 任意 MCP 客户端）
 
 MCP 服务器与 DBFlux 界面应用是两个相互独立的进程。它们共享同一个统一的 SQLite 数据库 `~/.local/share/dbflux/dbflux.db`（连接配置、治理、审计、历史记录、会话）。在界面中配置的治理规则（受信客户端、角色、策略、按连接的设置），由服务器在启动时从该数据库读取。`--config-dir` 参数仅为兼容命令行而保留，并不会改变统一数据库的位置；治理与审计始终从 `~/.local/share/dbflux/dbflux.db` 读取。
 
+**信任边界。** 批准、策略和受信客户端以不带完整性保护的方式保存在本地 `dbflux.db` 中。任何以你的用户身份运行、拥有 shell 或文件访问权限的进程（包括拥有 shell 的智能体）都可以直接编辑它们，例如用 `sqlite3` 批准自己待处理的执行。因此 MCP 治理只对被限制在 MCP 接口内的智能体构成边界；不要同时给智能体 MCP 访问权限以及对你数据目录的 shell 或文件访问权限。
+
 ## 2. 运行 MCP 服务器
 
 ### 构建
@@ -129,9 +131,11 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 | 审批 | `wait_for_approval` | read | 无需轮询，等待调用方客户端的某个待审批执行被决定，或等到 `timeout_secs`（默认 60，范围 1 到 120）秒。返回 `approved`、`rejected`（附原因）、`expired`、`still_pending` 或 `not_found`；其他客户端的请求会报告为未找到 |
 | 审批 | `approve_execution` | — | 通过 MCP 调用时始终被拒绝。由人在 DBFlux 中批准 |
 | 审批 | `reject_execution` | — | 通过 MCP 调用时始终被拒绝。由人在 DBFlux 中驳回 |
-| 审计 | `query_audit_logs` | read | 搜索并筛选审计追踪 |
-| 审计 | `get_audit_entry` | read | 按 ID 获取单条审计日志 |
-| 审计 | `export_audit_logs` | read | 以 CSV 或 JSON 下载审计日志条目 |
+| 审计 | `query_audit_logs` | read | 搜索并筛选调用方客户端自己的审计追踪（默认 limit 100，最大 1000） |
+| 审计 | `get_audit_entry` | read | 按 ID 获取调用方客户端的一条审计日志；其他执行者的条目会被报告为未找到 |
+| 审计 | `export_audit_logs` | read | 以 CSV 或 JSON 下载调用方客户端的审计日志条目（默认 limit 100，最大 1000） |
+
+审计工具只能看到调用方客户端自己的事件。`query_audit_logs` 与 `export_audit_logs` 会把执行者过滤条件强制设为调用方客户端的 id（`actor_id` 参数会被忽略），`get_audit_entry` 会把其他执行者记录的条目报告为未找到。`limit` 默认为 100，查询与导出都以 1000 为上限。
 
 当驱动使 `select_data`、`count_records`、`aggregate_data` 或 `describe_object` 调用失败，且所查询的数据库或 schema 的元数据中没有列出该表或集合时，错误信息会说明在哪里查找了这个名称，并列出最接近的已列出名称。错误信息的措辞是 "is not listed"（未列出），因为该表可能不存在，也可能是该连接无权访问它。如果调用没有传入 `database`，而服务器列出了多个数据库，错误信息还会提示该表可能位于另一个数据库中。对于表（不包括集合），`count_records`、`aggregate_data`，以及在执行前不做检查的引擎上的 `select_data`（见下文），对 `where` 或 `order_by` 中引用的列做同样的处理。提示只包含客户端有权列出的名称：表名需要 `list_tables`，列名需要 `describe_object`，数据库信息需要 `list_databases`。驱动自身的错误文本保留在末尾。只有在驱动使调用失败之后才会执行这项查找，不提供这些元数据的驱动会返回原始错误。
 
@@ -178,6 +182,8 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 4. 在 `approved` 之后，智能体以相同参数再次调用同一工具。服务器找到与执行者、连接、工具及参数都匹配的批准记录，消耗它并执行该调用。该调用的 `mcp_authorize` 事件 outcome 为 `success`，并在 `details_json.pending_execution_id` 中注明所用的批准记录。
 
 一次批准只执行一次调用。再次重复调用会排入新的请求，修改任何参数也是如此。被驳回的调用永远不会执行。批准在调用排队 24 小时后失效。
+
+审批队列按执行者设有上限。请求一个与已在待处理且未过期的调用完全相同（相同执行者、连接、工具和参数）的调用时，会返回那条待处理记录，而不会再创建一条。每个执行者最多可有 20 条待处理且未过期的批准；第 21 个不同的请求会被拒绝，错误消息说明已达到每个执行者 20 条待处理批准的上限，并提示处理现有项或等待其过期。在策略 Ask 路径上，该拒绝会作为 outcome 为 `failure` 的 `mcp_authorize` 事件写入审计。达到上限的显式 `request_execution` 调用会作为 outcome 为 `failure` 的 `mcp_tool_execute_failed` 事件写入审计。已过期的条目不计入上限。上限和去重由各个运行时针对共享的 `dbflux.db` 执行，跨运行时并非原子操作：两个运行时同时读取队列时都可能新增条目，因此某个执行者可能短暂超过 20 条待处理批准，或出现重复条目。
 
 `wait_for_approval` 会返回 `next_action`：`approved` 为 `repeat_identical_call`，`rejected` 与 `expired` 为 `do_not_retry`，`still_pending` 为 `call_wait_for_approval_again`。`get_pending_execution` 也会报告同样的真实状态（`approved`、`rejected`、`expired`），而不是未找到，但智能体应优先使用 `wait_for_approval` 而不是轮询。
 

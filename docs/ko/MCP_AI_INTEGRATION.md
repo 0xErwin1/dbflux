@@ -23,6 +23,8 @@ AI 클라이언트 (Claude Desktop / Cursor / 모든 MCP 클라이언트)
 
 MCP 서버와 DBFlux GUI 앱은 서로 독립적인 프로세스입니다. 두 프로세스는 `~/.local/share/dbflux/dbflux.db`에 있는 동일한 통합 SQLite 데이터베이스(프로필, 거버넌스, 감사, 기록, 세션)를 공유합니다. GUI에서 구성한 거버넌스(신뢰할 수 있는 클라이언트, 역할, 정책, 연결별 설정)는 서버가 시작 시점에 이 데이터베이스에서 읽습니다. `--config-dir` 플래그는 CLI 호환성을 위해 허용되지만 통합 데이터베이스의 위치를 바꾸지는 않으며, 거버넌스와 감사는 항상 `~/.local/share/dbflux/dbflux.db`에서 읽습니다.
 
+**신뢰 경계.** 승인, 정책, 신뢰할 수 있는 클라이언트는 무결성 보호 없이 로컬 `dbflux.db`에 저장됩니다. 셸이 있는 에이전트를 포함해 셸 또는 파일 접근 권한을 가진 채 사용자 계정으로 실행되는 모든 프로세스가 이를 직접 편집할 수 있으며, 예를 들어 `sqlite3`로 자신의 대기 중인 실행을 스스로 승인할 수 있습니다. 따라서 MCP 거버넌스는 MCP 표면으로 제한된 에이전트에 대해서만 경계가 됩니다. 에이전트에 MCP 접근 권한과 함께 데이터 디렉터리에 대한 셸 또는 파일 접근 권한을 모두 주지 마세요.
+
 ## 2. MCP 서버 실행
 
 ### 빌드
@@ -129,9 +131,11 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 | 승인 | `wait_for_approval` | read | 폴링 없이, 호출한 클라이언트의 대기 중 실행이 결정되거나 `timeout_secs`(기본 60, 1~120)가 지날 때까지 기다립니다. `approved`, `rejected`(사유 포함), `expired`, `still_pending`, `not_found`를 반환하며, 다른 클라이언트의 요청은 찾을 수 없음으로 보고됩니다 |
 | 승인 | `approve_execution` | — | MCP로는 항상 거부됩니다. 사람이 DBFlux에서 승인합니다 |
 | 승인 | `reject_execution` | — | MCP로는 항상 거부됩니다. 사람이 DBFlux에서 거부합니다 |
-| 감사 | `query_audit_logs` | read | 감사 기록을 검색하고 필터링합니다 |
-| 감사 | `get_audit_entry` | read | ID로 단일 감사 로그 항목을 가져옵니다 |
-| 감사 | `export_audit_logs` | read | 감사 로그 항목을 CSV 또는 JSON으로 내려받습니다 |
+| 감사 | `query_audit_logs` | read | 호출한 클라이언트 자신의 감사 기록을 검색하고 필터링합니다 (기본 limit 100, 최대 1000) |
+| 감사 | `get_audit_entry` | read | ID로 호출한 클라이언트의 감사 로그 항목 하나를 가져옵니다. 다른 액터의 항목은 찾을 수 없음으로 보고됩니다 |
+| 감사 | `export_audit_logs` | read | 호출한 클라이언트의 감사 로그 항목을 CSV 또는 JSON으로 내려받습니다 (기본 limit 100, 최대 1000) |
+
+감사 도구는 호출한 클라이언트 자신의 이벤트만 볼 수 있습니다. `query_audit_logs`와 `export_audit_logs`는 액터 필터를 호출한 클라이언트의 id로 강제하며(`actor_id` 인수는 무시됩니다), `get_audit_entry`는 다른 액터가 기록한 항목을 찾을 수 없음으로 보고합니다. `limit`의 기본값은 100이며 조회와 내보내기 모두 최대 1000으로 제한됩니다.
 
 드라이버가 `select_data`, `count_records`, `aggregate_data` 또는 `describe_object` 호출을 실패시켰고 조회한 데이터베이스나 스키마의 메타데이터에 해당 테이블이나 컬렉션이 나열되어 있지 않으면, 오류는 이름을 어디에서 찾았는지 알려 주고 나열된 이름 중 가장 비슷한 것을 보여 줍니다. 테이블이 존재하지 않을 수도 있고 연결에 접근 권한이 없을 수도 있으므로, 오류 문구는 "is not listed"(나열되지 않음)입니다. 호출에 `database`를 전달하지 않았고 서버가 둘 이상의 데이터베이스를 나열하면, 오류는 테이블이 다른 데이터베이스에 있을 수 있다는 내용을 덧붙입니다. 컬렉션이 아닌 테이블의 경우, `count_records`, `aggregate_data`, 그리고 실행 전에 확인하지 않는 엔진의 `select_data`(아래 참조)는 `where`나 `order_by`에 지정된 열에 대해서도 같은 방식으로 동작합니다. 힌트에는 클라이언트가 나열할 수 있는 이름만 포함됩니다. 테이블 이름에는 `list_tables`, 열 이름에는 `describe_object`, 데이터베이스 정보에는 `list_databases` 권한이 필요합니다. 드라이버의 원래 오류 텍스트는 끝에 그대로 유지됩니다. 이 조회는 드라이버가 호출을 실패시킨 뒤에만 실행되며, 이 메타데이터를 제공하지 않는 드라이버는 원래 오류를 반환합니다.
 
@@ -178,6 +182,8 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 4. `approved` 이후 에이전트가 같은 도구를 같은 인수로 다시 호출합니다. 서버는 액터, 연결, 도구, 인수가 일치하는 승인을 찾아 소비하고 호출을 실행합니다. 그 호출의 `mcp_authorize` 이벤트는 outcome이 `success`이며 `details_json.pending_execution_id`에 사용된 승인을 기록합니다.
 
 승인 하나는 호출 하나를 실행합니다. 호출을 다시 반복하면 새 요청이 큐에 들어가며, 인수를 바꿔도 마찬가지입니다. 거부된 호출은 절대 실행되지 않습니다. 승인은 호출이 큐에 들어간 지 24시간 후에 만료됩니다.
+
+승인 큐는 액터별로 상한이 있습니다. 이미 대기 중이며 만료되지 않은 호출과 동일한(같은 액터, 연결, 도구, 인수) 호출을 요청하면 새 항목을 만들지 않고 그 대기 항목을 반환합니다. 한 액터는 대기 중이며 만료되지 않은 승인을 최대 20개까지 가질 수 있으며, 서로 다른 21번째 요청은 오류와 함께 거부되며, 오류 메시지는 액터별 대기 승인 한도 20개에 도달했으며 기존 항목을 처리하거나 만료를 기다리라고 안내합니다. 정책 Ask 경로에서는 거부가 outcome이 `failure`인 `mcp_authorize` 이벤트로 감사됩니다. 한도에 도달한 명시적 `request_execution` 호출은 outcome이 `failure`인 `mcp_tool_execute_failed` 이벤트로 감사됩니다. 만료된 항목은 한도에 포함되지 않습니다. 상한과 중복 제거는 각 런타임이 공유된 `dbflux.db`를 기준으로 적용하며 런타임 간에는 원자적이지 않습니다. 두 런타임이 동시에 큐를 읽으면 둘 다 항목을 추가할 수 있으므로, 한 액터가 일시적으로 대기 중인 승인 20개를 초과하거나 중복 항목을 가질 수 있습니다.
 
 `wait_for_approval`은 `next_action`을 반환합니다: `approved`는 `repeat_identical_call`, `rejected`와 `expired`는 `do_not_retry`, `still_pending`은 `call_wait_for_approval_again`입니다. `get_pending_execution`도 찾을 수 없음 대신 같은 실제 상태(`approved`, `rejected`, `expired`)를 보고하지만, 에이전트는 폴링보다 `wait_for_approval`을 사용해야 합니다.
 
