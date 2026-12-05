@@ -61,6 +61,17 @@ const SENSITIVE_PATTERNS: &[(&str, &str); 6] = &[
     ("hex_secret", r"(?i)[0-9a-f]{32,}"),
 ];
 
+/// Key whose value is a content digest; a well-formed SHA-256 is not a secret and must stay readable.
+const DIGEST_JSON_KEY: &str = "content_sha256";
+
+/// Whether `value` is exactly a lowercase hex SHA-256 digest (64 characters).
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Default redaction replacement string.
 const REDACTED: &str = "[REDACTED]";
 
@@ -137,7 +148,11 @@ fn redact_json_value(
                 let is_sensitive = sensitive_keys.contains(key.as_str())
                     || sensitive_keys.contains(lower_key.as_str());
 
-                if is_sensitive {
+                let is_digest = key == DIGEST_JSON_KEY && val.as_str().is_some_and(is_sha256_hex);
+
+                if is_digest {
+                    new_map.insert(key.clone(), val.clone());
+                } else if is_sensitive {
                     // Redact the value
                     *count += 1;
                     new_map.insert(key.clone(), serde_json::Value::String(REDACTED.to_string()));
@@ -369,6 +384,56 @@ mod tests {
                 .redacted
                 .contains("postgresql://alice:[REDACTED]@db:5432/app")
         );
+    }
+
+    const DIGEST: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    fn redacted_digest_under(key: &str, value: &str) -> String {
+        let json = serde_json::json!({ key: value }).to_string();
+        redact_json(&json, true).redacted
+    }
+
+    #[test]
+    fn content_sha256_digest_survives_redaction() {
+        let result = redact_json(&format!(r#"{{"content_sha256": "{DIGEST}"}}"#), true);
+        let value: serde_json::Value = serde_json::from_str(&result.redacted).unwrap();
+        assert_eq!(value["content_sha256"], DIGEST);
+        assert_eq!(result.redaction_count, 0);
+    }
+
+    #[test]
+    fn content_sha256_digest_survives_nested_in_details() {
+        let json = format!(r#"{{"target": [{{"content_sha256": "{DIGEST}"}}]}}"#);
+        assert!(redact_json(&json, true).redacted.contains(DIGEST));
+    }
+
+    #[test]
+    fn digest_under_another_key_is_still_redacted() {
+        for key in ["token", "detail", "sha256", "content_sha256_extra"] {
+            let redacted = redacted_digest_under(key, DIGEST);
+            assert!(!redacted.contains(DIGEST), "{key} leaked: {redacted}");
+        }
+    }
+
+    #[test]
+    fn malformed_content_sha256_is_still_redacted() {
+        let uppercase = DIGEST.to_uppercase();
+        let embedded = format!("sha {DIGEST}");
+        let too_short = &DIGEST[..63];
+        let too_long = format!("{DIGEST}0");
+
+        for value in [
+            too_short,
+            uppercase.as_str(),
+            embedded.as_str(),
+            too_long.as_str(),
+        ] {
+            let redacted = redacted_digest_under("content_sha256", value);
+            assert!(
+                !redacted.to_lowercase().contains(too_short),
+                "{value} leaked: {redacted}"
+            );
+        }
     }
 
     #[test]

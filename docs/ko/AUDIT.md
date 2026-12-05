@@ -84,6 +84,17 @@ DBFlux는 모든 중요한 작업을 SQLite에 저장된 통합 감사 트레일
 | `SecretStore` | `connection_id`, `object_type` (저장소 id), `object_id` (시크릿 이름) |
 | `Governance`, `System` | 추가 필드 없음 |
 
+### MCP 실행 대상
+
+아래 도구의 `mcp_tool_execute`, `mcp_tool_execute_failed`, `script_execute`, `script_execute_failed` 이벤트는 `content_count`와 함께 호출이 어떤 대상에 작용했는지를 `details_json`에 기록합니다. 실패한 실행에도 이 필드가 포함됩니다.
+
+| 도구 | `details_json` 필드 |
+|------|---------------------|
+| `execute_script` | `path`(스크립트 루트 기준 상대 경로)와 `content_sha256`(실행된 스크립트 내용 그대로의 SHA-256) |
+| `run_root_section_action` | `section_id`, `item_id`, `action_id` |
+
+`content_sha256`은 64자 소문자 16진수 해시 그대로 기록됩니다. 아래의 마스킹은 이 키의 해당 값만 정확히 예외로 두므로 그대로 읽을 수 있고, 그 밖의 긴 16진수 문자열은 여전히 마스킹됩니다. 같은 해시는 사람이 `execute_script`에 대해 승인하는 내용의 일부이기도 합니다. 승인 후 스크립트를 수정하면 다음 호출은 새로운 대기 실행이 됩니다.
+
 ## 개인정보 및 마스킹
 
 기본적으로 `AuditService`는 다음 설정으로 실행됩니다:
