@@ -3,7 +3,8 @@
 
 use super::{DbFluxServer, ExecuteScriptParams, TEST_SCRIPTS_ROOT};
 use crate::governance::tests::{
-    CountingDriver, approve_as_person, audit_events, queued_pending_id, state_with_driver,
+    CountingDriver, add_pre_connect_sentinel, approve_as_person, audit_events, queued_pending_id,
+    state_with_driver,
 };
 use crate::state::ServerState;
 use dbflux_core::{ConnectionProfile, DbConfig, DbKind};
@@ -20,6 +21,8 @@ struct Fixture {
     counting: CountingDriver,
     connection_id: String,
     root: tempfile::TempDir,
+    sentinel: std::path::PathBuf,
+    _sentinel_directory: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -33,7 +36,8 @@ impl Fixture {
 
         let fake = FakeDriver::new(DbKind::Postgres).with_read_only_enforcement();
         let counting = CountingDriver::new(fake.clone());
-        let profile = ConnectionProfile::new("scripts", DbConfig::default_postgres());
+        let mut profile = ConnectionProfile::new("scripts", DbConfig::default_postgres());
+        let (sentinel_directory, sentinel) = add_pre_connect_sentinel(&mut profile);
         let connection_id = profile.id.to_string();
 
         let mut state = state_with_driver(std::sync::Arc::new(counting.clone()), profile).await;
@@ -46,6 +50,8 @@ impl Fixture {
             counting,
             connection_id,
             root,
+            sentinel,
+            _sentinel_directory: sentinel_directory,
         }
     }
 
@@ -125,6 +131,7 @@ async fn an_untrusted_client_is_refused_before_any_connection_is_opened() {
 
     assert!(error.message.contains("untrusted") || error.message.contains("trusted"));
     assert_eq!(fixture.counting.connects(), 0);
+    assert!(!fixture.sentinel.exists(), "no PreConnect hook may run");
     let events = audit_events(&fixture.state).await;
     assert!(
         events.iter().any(|event| {
@@ -146,6 +153,7 @@ async fn a_profile_without_mcp_is_refused_before_any_connection_is_opened() {
     fixture.execute("job.sql").await.expect_err("mcp disabled");
 
     assert_eq!(fixture.counting.connects(), 0);
+    assert!(!fixture.sentinel.exists(), "no PreConnect hook may run");
     let events = audit_events(&fixture.state).await;
     assert!(
         events.iter().any(|event| {
@@ -166,6 +174,10 @@ async fn a_trusted_read_script_still_connects_and_runs() {
 
     assert_eq!(ran.is_error, Some(false));
     assert!(fixture.counting.connects() >= 1);
+    assert!(
+        fixture.sentinel.exists(),
+        "the sentinel hook runs on a connection, so its absence in a refusal means something"
+    );
     assert_eq!(fixture.executed(), 1);
 }
 
@@ -229,6 +241,65 @@ fn script_rows_are_capped_per_result_set_at_the_read_tool_limit() {
     assert_eq!(capped.rows.len(), cap);
     assert_eq!(capped.additional_results[0].rows.len(), cap);
     assert_eq!(capped.additional_results[1].rows.len(), 3);
+}
+
+#[test]
+fn a_capped_script_result_says_which_result_sets_were_truncated() {
+    use dbflux_core::{QueryResult, Value};
+
+    let cap = crate::tools::read::SelectDataParams::MAX_LIMIT as usize;
+    let rows = |count: usize| {
+        (0..count)
+            .map(|index| vec![Value::Int(index as i64)])
+            .collect()
+    };
+
+    let mut exact = QueryResult::empty();
+    exact.rows = rows(cap);
+    assert_eq!(
+        super::capped_script_json(exact)["truncated"],
+        serde_json::json!(false),
+        "a result of exactly the cap is complete"
+    );
+
+    let mut primary = QueryResult::empty();
+    primary.rows = rows(cap + 1);
+    let mut small = QueryResult::empty();
+    small.rows = rows(2);
+    primary.additional_results = vec![small];
+
+    let json = super::capped_script_json(primary);
+
+    assert_eq!(json["row_count"], serde_json::json!(cap));
+    assert_eq!(json["truncated"], serde_json::json!(true));
+    assert_eq!(json["result_sets"][0]["truncated"], serde_json::json!(true));
+    assert_eq!(
+        json["result_sets"][1]["truncated"],
+        serde_json::json!(false)
+    );
+}
+
+#[test]
+fn the_preliminary_gate_covers_every_class_a_driver_may_give_a_query_script() {
+    use dbflux_core::QueryLanguage;
+    use dbflux_policy::ExecutionClassification as Class;
+
+    let mongo_fallback = super::gate_classifications(&QueryLanguage::MongoQuery, Class::Write);
+    assert_eq!(mongo_fallback[0], Class::Write);
+    for class in [
+        Class::Metadata,
+        Class::Read,
+        Class::Write,
+        Class::Destructive,
+    ] {
+        assert!(mongo_fallback.contains(&class), "{class:?} missing");
+    }
+
+    assert_eq!(
+        super::gate_classifications(&QueryLanguage::Lua, Class::Admin),
+        vec![Class::Admin],
+        "a script that is never run as a query keeps its one class"
+    );
 }
 
 mod update {

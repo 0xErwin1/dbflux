@@ -381,23 +381,28 @@ impl GovernanceMiddleware {
             dbflux_policy::TrustedClientMatch::Trusted { .. }
         );
 
-        let mut every_class_denied = true;
-        for classification in classifications {
-            let decision = policy_engine
-                .evaluate(&dbflux_policy::PolicyEvaluationRequest {
-                    actor_id: self.state.client_id.clone(),
-                    connection_id: connection_id.to_string(),
-                    tool_id: tool_id.to_string(),
-                    classification: *classification,
-                })
-                .map_err(|e| {
-                    McpError::internal_error(format!("Authorization error: {}", e), None)
-                })?;
-            every_class_denied &= matches!(decision, dbflux_policy::PolicyDecision::Deny(_));
-        }
+        // The policy is evaluated only for a client and connection that already
+        // pass: a refusal for trust or MCP must be audited even when the policy
+        // cannot be evaluated (a stale binding to a deleted role).
+        if trusted && mcp_enabled_for_connection {
+            let mut every_class_denied = true;
+            for classification in classifications {
+                let decision = policy_engine
+                    .evaluate(&dbflux_policy::PolicyEvaluationRequest {
+                        actor_id: self.state.client_id.clone(),
+                        connection_id: connection_id.to_string(),
+                        tool_id: tool_id.to_string(),
+                        classification: *classification,
+                    })
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Authorization error: {}", e), None)
+                    })?;
+                every_class_denied &= matches!(decision, dbflux_policy::PolicyDecision::Deny(_));
+            }
 
-        if trusted && mcp_enabled_for_connection && !every_class_denied {
-            return Ok(());
+            if !every_class_denied {
+                return Ok(());
+            }
         }
 
         let outcome = dbflux_mcp::server::authorization::authorize_request(

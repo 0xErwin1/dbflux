@@ -322,6 +322,8 @@ mod governed {
         fake: FakeDriver,
         counting: CountingDriver,
         connection_id: String,
+        sentinel: std::path::PathBuf,
+        _sentinel_directory: tempfile::TempDir,
     }
 
     impl Fixture {
@@ -331,7 +333,9 @@ mod governed {
                 HashMap::from([("buckets".to_string(), vec![page_of(&["alpha"], None)])]),
             );
             let counting = CountingDriver::new(fake.clone());
-            let profile = ConnectionProfile::new("buckets", DbConfig::default_s3());
+            let mut profile = ConnectionProfile::new("buckets", DbConfig::default_s3());
+            let (sentinel_directory, sentinel) =
+                crate::governance::tests::add_pre_connect_sentinel(&mut profile);
             let connection_id = profile.id.to_string();
 
             let mut state = state_with_driver(std::sync::Arc::new(counting.clone()), profile).await;
@@ -343,6 +347,8 @@ mod governed {
                 fake,
                 counting,
                 connection_id,
+                sentinel,
+                _sentinel_directory: sentinel_directory,
             }
         }
 
@@ -365,6 +371,7 @@ mod governed {
         fixture.delete_alpha().await.expect_err("untrusted client");
 
         assert_eq!(fixture.counting.connects(), 0);
+        assert!(!fixture.sentinel.exists(), "no PreConnect hook may run");
         let events = audit_events(&fixture.state).await;
         assert!(
             events.iter().any(|event| {
@@ -384,6 +391,7 @@ mod governed {
         fixture.delete_alpha().await.expect_err("mcp disabled");
 
         assert_eq!(fixture.counting.connects(), 0);
+        assert!(!fixture.sentinel.exists(), "no PreConnect hook may run");
         let events = audit_events(&fixture.state).await;
         assert!(
             events.iter().any(|event| {
@@ -404,6 +412,10 @@ mod governed {
 
         assert_eq!(ran.is_error, Some(false));
         assert!(fixture.counting.connects() >= 1);
+        assert!(
+            fixture.sentinel.exists(),
+            "the sentinel hook runs on a connection, so its absence in a refusal means something"
+        );
         assert_eq!(
             fixture.fake.executed_root_section_actions(),
             vec![(

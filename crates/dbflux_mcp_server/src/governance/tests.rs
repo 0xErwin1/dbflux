@@ -1690,6 +1690,54 @@ async fn unreadable_profile_store_still_allows_a_read() {
     assert!(handler_ran);
 }
 
+/// An untrusted client whose binding still names a deleted custom role is
+/// refused as untrusted and audited; the stale role must not turn the refusal
+/// into an unaudited policy error.
+#[tokio::test]
+async fn an_untrusted_client_with_a_stale_role_binding_is_refused_and_audited() {
+    let (mut state, connection_id) = state_with_profile(false).await;
+    state.client_id = "stranger".to_string();
+    state
+        .runtime
+        .write()
+        .await
+        .save_connection_policy_assignment_mut(dbflux_mcp::ConnectionPolicyAssignmentDto {
+            connection_id: connection_id.clone(),
+            assignments: vec![dbflux_policy::ConnectionPolicyAssignment {
+                actor_id: "stranger".to_string(),
+                scope: dbflux_policy::PolicyBindingScope {
+                    connection_id: connection_id.clone(),
+                },
+                role_ids: vec!["custom/deleted".to_string()],
+                policy_ids: vec![],
+            }],
+        })
+        .expect("assignment should save");
+
+    let error = GovernanceMiddleware::new(state.clone())
+        .refuse_before_connect(
+            "execute_script",
+            &connection_id,
+            &[ExecutionClassification::Read],
+        )
+        .await
+        .expect_err("an untrusted client is refused");
+
+    assert!(
+        error.message.contains("trusted"),
+        "the refusal names the trust failure: {}",
+        error.message
+    );
+    let events = audit_events(&state).await;
+    assert!(
+        events.iter().any(|event| {
+            event.action.as_deref() == Some("mcp_authorize")
+                && event.error_code.as_deref() == Some("untrusted_client")
+        }),
+        "the refusal is audited: {events:#?}"
+    );
+}
+
 #[test]
 fn watch_command_is_ready_to_run_and_quotes_unsafe_paths() {
     use std::path::Path;
@@ -1901,6 +1949,29 @@ pub(crate) async fn state_with_driver(
         .expect("assignment should save");
 
     state
+}
+
+/// Gives `profile` a PreConnect hook that creates a file, and returns the
+/// directory holding it with the file's path. A refused call must leave the
+/// file absent: connecting is what runs PreConnect hooks.
+pub(crate) fn add_pre_connect_sentinel(
+    profile: &mut dbflux_core::ConnectionProfile,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().expect("sentinel directory");
+    let sentinel = directory.path().join("pre-connect-ran");
+    let hook: dbflux_core::ConnectionHook = serde_json::from_value(serde_json::json!({
+        "kind": "command",
+        "command": "touch",
+        "args": [sentinel.to_string_lossy()],
+    }))
+    .expect("sentinel hook");
+
+    profile.hooks = Some(dbflux_core::ConnectionHooks {
+        pre_connect: vec![hook],
+        ..Default::default()
+    });
+
+    (directory, sentinel)
 }
 
 /// Every audit event the state's runtime recorded, oldest first.

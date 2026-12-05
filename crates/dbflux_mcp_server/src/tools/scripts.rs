@@ -305,9 +305,10 @@ impl DbFluxServer {
         // which runs PreConnect hooks and reads the keyring. The exact
         // classification needs the connection's language service, so the gate
         // uses the one the language alone gives.
-        let gate_classes = gate_classifications(Self::detect_execution_classification(
-            &content, &language, None,
-        ));
+        let gate_classes = gate_classifications(
+            &language,
+            Self::detect_execution_classification(&content, &language, None),
+        );
         self.governance
             .refuse_before_connect("execute_script", &params.connection_id, &gate_classes)
             .await?;
@@ -355,72 +356,135 @@ impl DbFluxServer {
         let script_path = params.path.as_str();
 
         govern_script_attempts(classification, read_only, |classification, read_only| {
-            let state = state.clone();
-            let content = content.clone();
-            let language = language.clone();
-            let connection_id = connection_id.to_string();
-            let binding = script_binding(script_path, &content_sha256, classification);
-
-            async move {
-                let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-                let handler_refusal = refusal.clone();
-                let handler_connection_id = connection_id.clone();
-
-                let result = governance
-                    .authorize_and_execute_bound(
-                        "execute_script",
-                        Some(&connection_id),
-                        classification,
-                        binding,
-                        move || async move {
-                            let outcome = Self::execute_script_impl(
-                                state,
-                                &content,
-                                &handler_connection_id,
-                                &language,
-                                classification,
-                                read_only,
-                            )
-                            .await
-                            .map_err(|e| e.into_error_data())?;
-
-                            match outcome {
-                                ScriptOutcome::Completed(value) => Ok((
-                                    CallToolResult::success(vec![to_json_content(&value)?]),
-                                    AuditDetails::default(),
-                                )),
-                                ScriptOutcome::ReadOnlyRefused(reason) => {
-                                    if let Ok(mut slot) = handler_refusal.lock() {
-                                        *slot = Some(reason.clone());
-                                    }
-                                    Err(ErrorData::internal_error(reason, None))
-                                }
-                            }
-                        },
-                    )
-                    .await;
-
-                let refused = refusal.lock().ok().and_then(|mut slot| slot.take());
-                match refused {
-                    Some(reason) => ScriptAttempt::ReadOnlyRefused(reason),
-                    None => ScriptAttempt::Completed(result),
-                }
-            }
+            Self::attempt_bound_script(
+                governance,
+                BoundScript {
+                    state: state.clone(),
+                    content: content.clone(),
+                    language: language.clone(),
+                    connection_id: connection_id.to_string(),
+                    binding: script_binding(script_path, &content_sha256, classification),
+                },
+                classification,
+                read_only,
+            )
         })
         .await
     }
 }
 
-/// The classes a script governed as `classification` may be authorized as: a
-/// read is governed as a write on a driver that cannot enforce read-only
-/// execution (see [`govern_read_only`]).
-fn gate_classifications(classification: ExecutionClassification) -> Vec<ExecutionClassification> {
-    match classification {
-        ExecutionClassification::Read | ExecutionClassification::Metadata => {
-            vec![classification, ExecutionClassification::Write]
+/// What one governed attempt at a script runs: the buffer that was classified
+/// and hashed, and the binding its approval and audit record carry.
+struct BoundScript {
+    state: ServerState,
+    content: String,
+    language: QueryLanguage,
+    connection_id: String,
+    binding: CallBinding,
+}
+
+impl DbFluxServer {
+    /// Authorizes one attempt at a script with its binding and, when allowed,
+    /// runs it. A read-only refusal from the driver is returned as
+    /// [`ScriptAttempt::ReadOnlyRefused`] instead of an error, so the caller
+    /// can govern the script again as a write.
+    async fn attempt_bound_script(
+        governance: &crate::governance::GovernanceMiddleware,
+        script: BoundScript,
+        classification: ExecutionClassification,
+        read_only: ReadOnlyEnforcement,
+    ) -> ScriptAttempt {
+        let BoundScript {
+            state,
+            content,
+            language,
+            connection_id,
+            binding,
+        } = script;
+        let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let handler_refusal = refusal.clone();
+        let handler_connection_id = connection_id.clone();
+
+        let result = governance
+            .authorize_and_execute_bound(
+                "execute_script",
+                Some(&connection_id),
+                classification,
+                binding,
+                move || async move {
+                    let outcome = Self::execute_script_impl(
+                        state,
+                        &content,
+                        &handler_connection_id,
+                        &language,
+                        classification,
+                        read_only,
+                    )
+                    .await
+                    .map_err(|e| e.into_error_data())?;
+
+                    match outcome {
+                        ScriptOutcome::Completed(value) => Ok((
+                            CallToolResult::success(vec![to_json_content(&value)?]),
+                            AuditDetails::default(),
+                        )),
+                        ScriptOutcome::ReadOnlyRefused(reason) => {
+                            if let Ok(mut slot) = handler_refusal.lock() {
+                                *slot = Some(reason.clone());
+                            }
+                            Err(ErrorData::internal_error(reason, None))
+                        }
+                    }
+                },
+            )
+            .await;
+
+        let refused = refusal.lock().ok().and_then(|mut slot| slot.take());
+        match refused {
+            Some(reason) => ScriptAttempt::ReadOnlyRefused(reason),
+            None => ScriptAttempt::Completed(result),
         }
-        other => vec![other],
     }
+}
+
+/// The classes a script may be authorized as, given the classification the
+/// language alone produced.
+///
+/// A query script's final class comes from the connection's driver-owned
+/// language service, which the gate cannot consult without connecting, and it
+/// may differ from the language-only one in either direction (MongoDB's
+/// service rates `db.getCollectionNames()` a read where the fallback says
+/// write). A read is also governed as a write on a driver that cannot enforce
+/// read-only execution (see [`govern_read_only`]). The gate therefore covers
+/// every class, with the language-only one first, and the exact authorization
+/// runs after the connection. A script that is never run as a query has the
+/// one class it was given.
+fn gate_classifications(
+    language: &QueryLanguage,
+    classification: ExecutionClassification,
+) -> Vec<ExecutionClassification> {
+    if matches!(
+        language,
+        QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash
+    ) {
+        return vec![classification];
+    }
+
+    let mut classes = vec![classification];
+    classes.extend(
+        [
+            ExecutionClassification::Metadata,
+            ExecutionClassification::Read,
+            ExecutionClassification::Write,
+            ExecutionClassification::Destructive,
+            ExecutionClassification::AdminSafe,
+            ExecutionClassification::Admin,
+            ExecutionClassification::AdminDestructive,
+        ]
+        .into_iter()
+        .filter(|class| *class != classification),
+    );
+    classes
 }
 
 /// What an `execute_script` approval and audit record bind to: the script's
@@ -545,7 +609,7 @@ async fn run_script_query(
     classification: ExecutionClassification,
     read_only: ReadOnlyEnforcement,
 ) -> Result<ScriptOutcome, String> {
-    use crate::helper::{script_failure_message, serialize_query_result};
+    use crate::helper::script_failure_message;
 
     let request = QueryRequest {
         sql: query.to_string(),
@@ -585,9 +649,7 @@ async fn run_script_query(
         return Err(failure);
     }
 
-    Ok(ScriptOutcome::Completed(serialize_query_result(
-        &cap_script_rows(result),
-    )))
+    Ok(ScriptOutcome::Completed(capped_script_json(result)))
 }
 
 /// Caps the rows a script returns to the client, per result set, at the
@@ -601,6 +663,39 @@ pub(crate) fn cap_script_rows(mut result: dbflux_core::QueryResult) -> dbflux_co
     }
 
     result
+}
+
+/// Serializes a script result capped by [`cap_script_rows`], saying where rows
+/// were dropped: `truncated` on the response is true when any result set lost
+/// rows, and each entry of `result_sets` carries its own flag, so a client
+/// never reads a capped result as complete.
+pub(crate) fn capped_script_json(result: dbflux_core::QueryResult) -> serde_json::Value {
+    let cap = crate::tools::read::SelectDataParams::MAX_LIMIT as usize;
+    let truncated: Vec<bool> = result
+        .iter_result_sets()
+        .map(|set| set.rows.len() > cap)
+        .collect();
+
+    let mut json = crate::helper::serialize_query_result(&cap_script_rows(result));
+
+    if let Some(sets) = json
+        .get_mut("result_sets")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (set, was_truncated) in sets.iter_mut().zip(&truncated) {
+            if let Some(object) = set.as_object_mut() {
+                object.insert("truncated".to_string(), serde_json::json!(was_truncated));
+            }
+        }
+    }
+    if let Some(object) = json.as_object_mut() {
+        object.insert(
+            "truncated".to_string(),
+            serde_json::json!(truncated.iter().any(|was_truncated| *was_truncated)),
+        );
+    }
+
+    json
 }
 
 #[cfg(test)]
