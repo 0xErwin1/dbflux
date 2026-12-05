@@ -10,8 +10,9 @@
 //! it is gone, so no caller-owned task can cancel the work. `on_done` is where
 //! a caller reaches back to its own, possibly dropped, entities.
 //!
-//! The cache is warmed once by [`warm`]; [`SavedDocumentQueriesWarmed`] tells
-//! whoever shows a saved list to read it again.
+//! The cache is warmed by [`warm`] at startup and again by a list request
+//! after a failed attempt; [`SavedDocumentQueriesWarmed`] tells whoever shows
+//! a saved list to read it again.
 
 use dbflux_core::DocumentQuerySpec;
 use dbflux_storage::{
@@ -28,7 +29,8 @@ use crate::user_error::{ErrorKind, UserFacingError, report_error_async};
 #[cfg(test)]
 mod tests;
 
-/// Emitted by the app state when the startup warm-up filled the cache.
+/// Emitted by the app state when a warm-up or the re-read of one scope
+/// filled the cache.
 pub struct SavedDocumentQueriesWarmed;
 
 impl EventEmitter<SavedDocumentQueriesWarmed> for AppStateEntity {}

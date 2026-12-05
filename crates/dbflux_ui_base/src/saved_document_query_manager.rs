@@ -4,8 +4,8 @@
 //! Wraps `DocumentQueryRepo` from `dbflux_storage` and caches the list of each
 //! collection scope for synchronous reads. In production the repository is
 //! only called off the foreground, through [`crate::saved_document_queries`]:
-//! the cache is warmed once after startup and every write comes back with the
-//! fresh list of its scope. [`Self::cached`] reads the cache and never the
+//! the cache is warmed after startup, a failed warm-up is retried when a list
+//! is asked for, and every write comes back with the fresh list of its scope. [`Self::cached`] reads the cache and never the
 //! repository; a scope that is not loaded yet reads as empty.
 //!
 //! Every background operation takes a sequence number when it is requested
@@ -136,7 +136,9 @@ impl SavedDocumentQueryManager {
 
         self.applied_sequence.insert(scope.clone(), sequence);
         self.cache.remove(scope);
-        self.unloaded.insert(scope.clone(), false);
+        // A re-read of this scope may already be running: keep its flag so a
+        // second one is not started beside it.
+        self.unloaded.entry(scope.clone()).or_insert(false);
 
         true
     }

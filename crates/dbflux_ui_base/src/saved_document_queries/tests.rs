@@ -709,3 +709,29 @@ fn a_delete_whose_reread_fails_does_not_bring_the_row_back(cx: &mut TestAppConte
     assert_eq!(names(&cached(cx, &app_state, &orders())), ["kept"]);
     assert_eq!(error_count(cx, &app_state), 1);
 }
+
+#[gpui::test]
+fn a_failed_reread_never_unloads_a_list_from_a_later_operation(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    seed(cx, &app_state, &orders(), "kept");
+    cx.update(|cx| warm(&app_state, cx));
+    cx.run_until_parked();
+
+    app_state.update(cx, |state, _| {
+        let manager = &mut state.saved_document_queries;
+        let first = manager.next_operation().sequence;
+        let second = manager.next_operation().sequence;
+        let rows = manager.cached(&orders());
+        assert!(manager.apply_scope(second, &orders(), rows.clone()));
+
+        assert!(
+            !manager.mark_unloaded(first, &orders()),
+            "a failure older than the cached list is ignored"
+        );
+        assert_eq!(manager.cached(&orders()), rows, "the fresh list is kept");
+        assert!(
+            manager.next_scope_reload(&orders()).is_none(),
+            "the scope is not marked for a re-read"
+        );
+    });
+}
