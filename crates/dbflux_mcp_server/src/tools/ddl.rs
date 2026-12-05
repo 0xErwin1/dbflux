@@ -744,9 +744,12 @@ async fn lookup_postgres_custom_type_kind(
     })
 }
 
-fn validate_column_types(columns: &[ColumnDef]) -> Result<(), String> {
+fn validate_column_types(
+    columns: &[ColumnDef],
+    dialect: &dyn dbflux_core::SqlDialect,
+) -> Result<(), String> {
     for col in columns {
-        dbflux_core::validate_column_type(&col.r#type, "column type")
+        dbflux_core::validate_dialect_column_type(&col.r#type, "column type", dialect)
             .map_err(|rejection| rejection.reason)?;
     }
 
@@ -839,7 +842,7 @@ fn selected_table_alter_request(
                     let type_name = value.as_str().ok_or_else(|| {
                         format!("ALTER_COLUMN type at operation {operation_index} must be a string")
                     })?;
-                    dbflux_core::validate_column_type(type_name, "column type")
+                    dbflux_core::validate_dialect_column_type(type_name, "column type", dialect)
                         .map_err(|rejection| rejection.reason)?;
                     let after = ColumnSnapshot {
                         type_name: type_name.to_string(),
@@ -942,7 +945,7 @@ fn build_alter_op_sql(
                 .ok_or_else(|| "ADD_COLUMN requires definition".to_string())?;
             let col_name = op.column.as_deref().unwrap_or("");
             let col_type = def.get("type").and_then(|v| v.as_str()).unwrap_or("TEXT");
-            dbflux_core::validate_column_type(col_type, "column type")
+            dbflux_core::validate_dialect_column_type(col_type, "column type", dialect)
                 .map_err(|rejection| rejection.reason)?;
 
             let request = dbflux_core::AddColumnRequest {
@@ -997,7 +1000,7 @@ fn build_alter_op_sql(
 
             let new_type = def.get("type").and_then(|v| v.as_str());
             if let Some(new_type) = new_type {
-                dbflux_core::validate_column_type(new_type, "column type")
+                dbflux_core::validate_dialect_column_type(new_type, "column type", dialect)
                     .map_err(|rejection| rejection.reason)?;
             }
             let nullable = def.get("nullable").and_then(|v| v.as_bool());
@@ -1385,13 +1388,17 @@ impl DbFluxServer {
         // `VARCHAR(255)` etc. are legitimate), so gate them through the shared
         // validator to keep a crafted type like `TEXT; DROP TABLE x; --` from
         // smuggling a second statement into the generated DDL.
-        validate_column_types(columns)?;
+        validate_column_types(columns, dialect)?;
 
         // Build column definitions
         let column_defs: Vec<String> = columns
             .iter()
             .map(|col| {
-                let mut def = format!("{} {}", dialect.quote_identifier(&col.name), col.r#type);
+                let mut def = dialect.quote_identifier(&col.name);
+                if !col.r#type.is_empty() {
+                    def.push(' ');
+                    def.push_str(&col.r#type);
+                }
 
                 if col.nullable == Some(false) {
                     def.push_str(" NOT NULL");
@@ -3495,8 +3502,16 @@ mod build_alter_op_sql_tests {
             references: None,
         };
 
-        assert!(validate_column_types(&[column("int, DROP COLUMN x")]).is_err());
-        assert!(validate_column_types(&[column("numeric(10,2)"), column("text[]")]).is_ok());
+        assert!(
+            validate_column_types(&[column("int, DROP COLUMN x")], &DefaultSqlDialect).is_err()
+        );
+        assert!(
+            validate_column_types(
+                &[column("numeric(10,2)"), column("text[]")],
+                &DefaultSqlDialect
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -3522,7 +3537,7 @@ mod build_alter_op_sql_tests {
             "enum('a,b','c')",
         ] {
             assert!(
-                validate_column_types(&[column(type_name)]).is_ok(),
+                validate_column_types(&[column(type_name)], &DefaultSqlDialect).is_ok(),
                 "{type_name} must be accepted"
             );
         }
@@ -3535,7 +3550,7 @@ mod build_alter_op_sql_tests {
             "int SET DEFAULT 1",
         ] {
             assert!(
-                validate_column_types(&[column(type_name)]).is_err(),
+                validate_column_types(&[column(type_name)], &DefaultSqlDialect).is_err(),
                 "{type_name} must be rejected"
             );
         }
@@ -3613,6 +3628,181 @@ mod build_alter_op_sql_tests {
                 "{statements:?}"
             );
         }
+    }
+
+    /// The default dialect with the identifier and column rules of SQLite
+    /// (typeless columns) or SQL Server (`[bracket]` identifiers).
+    struct RulesDialect {
+        brackets: bool,
+        typeless: bool,
+    }
+
+    impl SqlDialect for RulesDialect {
+        fn quote_identifier(&self, name: &str) -> String {
+            DIALECT.quote_identifier(name)
+        }
+
+        fn qualified_table(&self, schema: Option<&str>, table: &str) -> String {
+            DIALECT.qualified_table(schema, table)
+        }
+
+        fn value_to_literal(&self, value: &dbflux_core::Value) -> String {
+            DIALECT.value_to_literal(value)
+        }
+
+        fn escape_string(&self, text: &str) -> String {
+            DIALECT.escape_string(text)
+        }
+
+        fn placeholder_style(&self) -> dbflux_core::PlaceholderStyle {
+            DIALECT.placeholder_style()
+        }
+
+        fn bracket_quoted_identifiers(&self) -> bool {
+            self.brackets
+        }
+
+        fn allows_typeless_columns(&self) -> bool {
+            self.typeless
+        }
+    }
+
+    const TYPELESS: RulesDialect = RulesDialect {
+        brackets: false,
+        typeless: true,
+    };
+    const BRACKETS: RulesDialect = RulesDialect {
+        brackets: true,
+        typeless: false,
+    };
+
+    fn add_column_op(definition: serde_json::Value) -> AlterOperation {
+        AlterOperation {
+            action: "ADD_COLUMN".to_string(),
+            column: Some("c".to_string()),
+            definition: Some(definition),
+        }
+    }
+
+    #[test]
+    fn add_column_keeps_an_explicitly_empty_type_only_where_columns_can_be_typeless() {
+        let build = |definition: serde_json::Value, dialect: &dyn SqlDialect| {
+            build_alter_op_sql(
+                &add_column_op(definition),
+                &table_quoted(),
+                dialect,
+                &CODEGEN,
+                &table_ref(),
+            )
+        };
+
+        let typeless = build(serde_json::json!({ "type": "" }), &TYPELESS)
+            .expect("an explicit empty type must reach the generator");
+        assert_eq!(typeless.len(), 1);
+        assert!(!typeless[0].contains("TEXT"), "{typeless:?}");
+
+        let omitted = build(serde_json::json!({}), &TYPELESS).expect("an omitted type is TEXT");
+        assert!(omitted[0].contains("TEXT"), "{omitted:?}");
+
+        for definition in [
+            serde_json::json!({ "type": "   " }),
+            serde_json::json!({ "type": "\n" }),
+            serde_json::json!({ "type": ", DROP COLUMN x" }),
+        ] {
+            assert!(
+                build(definition.clone(), &TYPELESS).is_err(),
+                "{definition}"
+            );
+        }
+
+        let rejection = build(serde_json::json!({ "type": "" }), &DIALECT)
+            .expect_err("a dialect without typeless columns still needs a type");
+        assert!(rejection.contains("type name is required"), "{rejection}");
+    }
+
+    #[test]
+    fn create_table_column_types_allow_an_empty_type_only_on_typeless_dialects() {
+        let column = |type_name: &str| crate::tools::ColumnDef {
+            name: "c".to_string(),
+            r#type: type_name.to_string(),
+            nullable: None,
+            primary_key: None,
+            auto_increment: None,
+            default: None,
+            references: None,
+        };
+
+        assert!(validate_column_types(&[column("")], &TYPELESS).is_ok());
+        assert!(validate_column_types(&[column("")], &DIALECT).is_err());
+        assert!(validate_column_types(&[column("  ")], &TYPELESS).is_err());
+        assert!(validate_column_types(&[column("text"), column("")], &TYPELESS).is_ok());
+    }
+
+    #[test]
+    fn bracket_quoted_alias_types_pass_both_mcp_gates_on_sql_server_only() {
+        let column = |type_name: &str| crate::tools::ColumnDef {
+            name: "c".to_string(),
+            r#type: type_name.to_string(),
+            nullable: None,
+            primary_key: None,
+            auto_increment: None,
+            default: None,
+            references: None,
+        };
+
+        assert!(validate_column_types(&[column("[dbo].[Order Code]")], &BRACKETS).is_ok());
+        assert!(validate_column_types(&[column("[dbo].[Order Code]")], &DIALECT).is_err());
+        assert!(
+            validate_column_types(&[column("[dbo].[Order Code], DROP COLUMN x")], &BRACKETS)
+                .is_err()
+        );
+
+        for (action, type_name, accepted) in [
+            ("ADD_COLUMN", "[dbo].[Order Code]", true),
+            ("ALTER_COLUMN", "[dbo].[Order Code]", true),
+            ("ADD_COLUMN", "[dbo].[Order Code] DROP COLUMN x", false),
+            ("ALTER_COLUMN", "[x], DROP COLUMN y", false),
+        ] {
+            let op = AlterOperation {
+                action: action.to_string(),
+                column: Some("c".to_string()),
+                definition: Some(serde_json::json!({ "type": type_name })),
+            };
+            let result =
+                build_alter_op_sql(&op, &table_quoted(), &BRACKETS, &CODEGEN, &table_ref());
+            assert_eq!(result.is_ok(), accepted, "{action} {type_name}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn build_alter_op_sql_check_condition_rejects_hash_comments_and_reads_array_constructors() {
+        let check = |condition: &str| AlterOperation {
+            action: "ADD_CONSTRAINT".to_string(),
+            column: None,
+            definition: Some(serde_json::json!({
+                "name": "c1",
+                "type": "CHECK",
+                "condition": condition,
+            })),
+        };
+        let build = |condition: &str| {
+            build_alter_op_sql(
+                &check(condition),
+                &table_quoted(),
+                &DIALECT,
+                &CODEGEN,
+                &table_ref(),
+            )
+        };
+
+        let rejection = build("1 #\n((\n), DROP COLUMN x # )")
+            .expect_err("a MySQL hash comment must not hide parentheses");
+        assert!(rejection.contains("hash"), "{rejection}");
+
+        assert!(build("ARRAY[a, b] IS NOT NULL").is_ok());
+        assert!(build("note <> 'a#b'").is_ok());
+        assert!(build("ARRAY[a, b]), DROP COLUMN x, ADD CHECK (true").is_err());
+        assert!(build("a, b").is_err());
     }
 
     #[test]

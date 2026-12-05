@@ -1,4 +1,5 @@
 use super::*;
+use crate::DefaultSqlDialect;
 
 #[test]
 fn accepts_legitimate_column_types() {
@@ -288,7 +289,6 @@ fn check_condition_bracket_identifiers_cannot_hide_a_closing_parenthesis() {
         "[a > 0",
         "[a] ), DROP COLUMN y, ADD CHECK ([b]",
         "x > 0), [DROP] COLUMN y, ADD CHECK (true",
-        "[a[b]] > 0",
     ] {
         assert!(
             validate_check_condition(value, "check condition", true).is_err(),
@@ -342,7 +342,6 @@ fn accepts_punctuation_inside_quoted_literals() {
 fn quoted_literals_still_cannot_break_out() {
     for value in [
         "enum('a\\','b')",
-        "enum('a'',b')",
         "enum('a'), DROP COLUMN x, ADD y int('b')",
         "enum('a;b')",
         "enum('a -- b')",
@@ -353,4 +352,306 @@ fn quoted_literals_still_cannot_break_out() {
             "expected {value:?} to be rejected"
         );
     }
+}
+
+struct TestDialect {
+    brackets: bool,
+    typeless: bool,
+}
+
+impl SqlDialect for TestDialect {
+    fn quote_identifier(&self, name: &str) -> String {
+        DefaultSqlDialect.quote_identifier(name)
+    }
+
+    fn qualified_table(&self, schema: Option<&str>, table: &str) -> String {
+        DefaultSqlDialect.qualified_table(schema, table)
+    }
+
+    fn value_to_literal(&self, value: &crate::Value) -> String {
+        DefaultSqlDialect.value_to_literal(value)
+    }
+
+    fn escape_string(&self, text: &str) -> String {
+        DefaultSqlDialect.escape_string(text)
+    }
+
+    fn placeholder_style(&self) -> crate::PlaceholderStyle {
+        DefaultSqlDialect.placeholder_style()
+    }
+
+    fn bracket_quoted_identifiers(&self) -> bool {
+        self.brackets
+    }
+
+    fn allows_typeless_columns(&self) -> bool {
+        self.typeless
+    }
+}
+
+const PLAIN: TestDialect = TestDialect {
+    brackets: false,
+    typeless: false,
+};
+const BRACKETS: TestDialect = TestDialect {
+    brackets: true,
+    typeless: false,
+};
+const TYPELESS: TestDialect = TestDialect {
+    brackets: false,
+    typeless: true,
+};
+
+#[test]
+fn check_condition_rejects_a_hash_outside_quoted_text() {
+    for value in [
+        "1 #\n((\n), DROP COLUMN x # )",
+        "x > 0 # c",
+        "a # b > 0",
+        "x > 0 #",
+    ] {
+        for brackets in [false, true] {
+            let rejection = validate_check_condition(value, "check condition", brackets)
+                .expect_err(&format!(
+                    "{value:?} must be rejected (brackets: {brackets})"
+                ));
+            assert!(rejection.reason.contains("hash"), "{}", rejection.reason);
+        }
+    }
+
+    for value in ["note <> 'a#b'", "\"a#b\" > 0", "`a#b` > 0"] {
+        assert!(
+            validate_check_condition(value, "check condition", false).is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+    assert!(validate_check_condition("[a#b] > 0", "check condition", true).is_ok());
+}
+
+#[test]
+fn accepts_a_union_type_only_in_type_position_with_arguments() {
+    for value in [
+        "UNION(num INTEGER, str VARCHAR)",
+        "union (a int)",
+        "UNION(a STRUCT(b INT))",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+
+    for value in [
+        "UNION",
+        "UNION ALL",
+        "UNION ALL SELECT 1",
+        "UNION(SELECT 1)",
+        "int UNION(a int)",
+        "UNION(a int) UNION(b int)",
+        "UNION(a int), DROP COLUMN x",
+        "a.UNION(a int)",
+        "STRUCT(a UNION(b int))",
+        "UNION(a int) DROP COLUMN x",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn accepts_signed_dimensions_and_rejects_a_bare_sign() {
+    for value in ["NUMERIC(+10,2)", "NUMERIC(10,+2)", "NUMERIC(-5, +5)"] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+
+    for value in [
+        "NUMERIC(+)",
+        "NUMERIC(+,2)",
+        "NUMERIC(-)",
+        "NUMERIC(+a)",
+        "NUMERIC(+10), DROP COLUMN x",
+        "NUMERIC(+10,2) DROP COLUMN x",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn doubled_apostrophes_stay_inside_the_literal() {
+    for value in [
+        "ENUM('O''Brien','other')",
+        "enum('a'',b')",
+        "enum('''')",
+        "enum('')",
+        "enum('it''s', 'x')",
+        "enum('a''')",
+        "enum('a''), DROP COLUMN x, ADD y int(''b')",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+
+    for value in [
+        "enum('a''",
+        "enum('O''Brien\\')",
+        "enum('a''b;c')",
+        "enum('a''-- b')",
+        "enum('a''\"b')",
+        "enum('a'), DROP COLUMN x, ADD y int('b')",
+        "enum('a'''''), DROP COLUMN x",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn check_condition_accepts_commas_inside_array_constructors_only() {
+    for value in [
+        "ARRAY[a, b] IS NOT NULL",
+        "array[1,2,3] && tags",
+        "tags @> ARRAY['a','b']",
+        "ARRAY[[1,2],[3,4]] IS NOT NULL",
+        "f(ARRAY[a, (b), c[1]]) > 0",
+        "ARRAY['a,b', 'c)'] IS NOT NULL",
+        "a[1] > 0",
+    ] {
+        assert!(
+            validate_check_condition(value, "check condition", false).is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+
+    for value in [
+        "ARRAY[a, b]), DROP COLUMN x, ADD CHECK (true",
+        "ARRAY[a), DROP COLUMN x, ADD CHECK (true, b] IS NULL",
+        "ARRAY[a, b",
+        "ARRAY[a, b)",
+        "(ARRAY[a, b)] > 0",
+        "ARRAY[a], b",
+        "ARRAY[a] , DROP COLUMN x",
+        "a[1], b > 0",
+        "a[ , DROP COLUMN x ]",
+        "a[1, 2], b",
+        "x > 0], DROP COLUMN y",
+        "[a, b",
+        "ARRAY[a, b]] , DROP COLUMN x",
+        "ARRAY[a, 'b], DROP COLUMN x, ADD CHECK (true",
+    ] {
+        assert!(
+            validate_check_condition(value, "check condition", false).is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn check_condition_reads_an_interior_bracket_in_a_sql_server_identifier() {
+    for value in ["[a[b] > 0", "[a[b]]c] > 0", "[dbo].[a[b] > 0 AND [c] < 1"] {
+        assert!(
+            validate_check_condition(value, "check condition", true).is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+
+    for value in [
+        "[a[b] ), DROP COLUMN y, ADD CHECK (true",
+        "[a[b > 0",
+        "[a[b]] > 0",
+        "x > 0), [a[b] COLUMN y, ADD CHECK (true",
+    ] {
+        assert!(
+            validate_check_condition(value, "check condition", true).is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn bracketed_type_names_need_the_sql_server_dialect() {
+    for value in [
+        "[dbo].[Order Code]",
+        "[Order Code]",
+        "dbo.[Order Code]",
+        "[dbo].[Order]]Code]",
+        "[a[b]",
+        "[dbo].[Order Code](10)",
+    ] {
+        assert!(
+            validate_dialect_column_type(value, "column type", &BRACKETS).is_ok(),
+            "expected {value:?} to be accepted on SQL Server"
+        );
+    }
+
+    for value in ["[dbo].[Order Code]", "[Order Code]"] {
+        assert!(
+            validate_dialect_column_type(value, "column type", &PLAIN).is_err(),
+            "expected {value:?} to be rejected without bracket identifiers"
+        );
+    }
+
+    for value in [
+        "[dbo].[Order Code], DROP COLUMN x",
+        "[dbo].[Order Code] DROP COLUMN x",
+        "[x]; DROP TABLE t",
+        "[DROP COLUMN x",
+        "[]",
+        "[a]]",
+        "[a'b]",
+        "[a\"b]",
+        "[a\\b]",
+        "[a;b]",
+        "[a--b]",
+        "[a/*b]",
+        "int [x]",
+        "int [DROP COLUMN x]",
+        "[x] PARTITION BY HASH(c)",
+        "[x](a), DROP COLUMN y",
+        "[x](SELECT 1)",
+        "[a](b) [c]",
+        "int, [x]",
+        "int[x]",
+    ] {
+        assert!(
+            validate_dialect_column_type(value, "column type", &BRACKETS).is_err(),
+            "expected {value:?} to be rejected on SQL Server"
+        );
+    }
+
+    assert!(validate_dialect_column_type("int[]", "column type", &BRACKETS).is_ok());
+}
+
+#[test]
+fn an_empty_type_is_valid_only_where_columns_can_be_typeless() {
+    assert!(validate_dialect_column_type("", "column type", &TYPELESS).is_ok());
+
+    for dialect in [&PLAIN, &BRACKETS] {
+        assert!(validate_dialect_column_type("", "column type", dialect).is_err());
+    }
+
+    for value in ["   ", " ", "\t", "\n"] {
+        for dialect in [&PLAIN, &BRACKETS, &TYPELESS] {
+            assert!(
+                validate_dialect_column_type(value, "column type", dialect).is_err(),
+                "expected {value:?} to be rejected"
+            );
+        }
+    }
+
+    for value in ["int, DROP COLUMN x", "text; DROP TABLE t"] {
+        assert!(validate_dialect_column_type(value, "column type", &TYPELESS).is_err());
+    }
+    assert!(validate_dialect_column_type("text", "column type", &TYPELESS).is_ok());
 }

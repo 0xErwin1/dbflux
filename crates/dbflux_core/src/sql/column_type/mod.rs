@@ -5,6 +5,7 @@
 //! type has a far narrower shape, so it is parsed instead of pattern-filtered.
 
 use super::code_generation::{DdlRejection, validate_ddl_fragment};
+use super::dialect::SqlDialect;
 
 /// Words that start a new clause or action. A type never contains them, and
 /// accepting one would let a type name carry extra DDL.
@@ -72,12 +73,39 @@ const INTERVAL_FIELDS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SE
 /// `STRUCT(a INT, b VARCHAR)`). At the top level `TO` is accepted after an
 /// interval field, and `CHARACTER SET <name>`, `CHARSET <name>` and
 /// `COLLATE <name>` are accepted as modifiers.
+/// Single-quoted literals read `''` as an escaped apostrophe, signs on
+/// integers may be `+` or `-`, and `UNION(...)` (DuckDB) is accepted as the
+/// first word when an argument list follows.
 /// Rejected: top-level commas, terminators, comments, unbalanced
 /// parentheses and any clause-starting keyword, at any depth.
 pub fn validate_column_type(value: &str, field: &str) -> Result<(), DdlRejection> {
+    validate_column_type_with(value, field, false)
+}
+
+/// [`validate_column_type`] under a dialect's identifier rules: on SQL Server
+/// (`SqlDialect::bracket_quoted_identifiers`) a type name may be written with
+/// `[bracketed]` segments (`[dbo].[Order Code]`), and a dialect that allows
+/// typeless columns (SQLite, Turso) accepts an explicitly empty type.
+pub fn validate_dialect_column_type(
+    value: &str,
+    field: &str,
+    dialect: &dyn SqlDialect,
+) -> Result<(), DdlRejection> {
+    if value.is_empty() && dialect.allows_typeless_columns() {
+        return Ok(());
+    }
+
+    validate_column_type_with(value, field, dialect.bracket_quoted_identifiers())
+}
+
+fn validate_column_type_with(
+    value: &str,
+    field: &str,
+    bracket_identifiers: bool,
+) -> Result<(), DdlRejection> {
     validate_ddl_fragment(value, field)?;
 
-    ColumnTypeParser::new(value)
+    ColumnTypeParser::new(value, bracket_identifiers)
         .parse()
         .map_err(|problem| DdlRejection {
             reason: format!("{field} {value:?} is not a valid column type: {problem}"),
@@ -87,12 +115,14 @@ pub fn validate_column_type(value: &str, field: &str) -> Result<(), DdlRejection
 
 struct ColumnTypeParser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
+    bracket_identifiers: bool,
 }
 
 impl<'a> ColumnTypeParser<'a> {
-    fn new(value: &'a str) -> Self {
+    fn new(value: &'a str, bracket_identifiers: bool) -> Self {
         Self {
             chars: value.chars().peekable(),
+            bracket_identifiers,
         }
     }
 
@@ -106,7 +136,7 @@ impl<'a> ColumnTypeParser<'a> {
 
             match self.chars.peek() {
                 None => break,
-                Some('[') => break,
+                Some('[') if !self.bracket_identifiers || words > 0 => break,
                 Some(_) => {}
             }
 
@@ -164,6 +194,12 @@ impl<'a> ColumnTypeParser<'a> {
             if self.chars.peek() == Some(&'"') {
                 self.parse_quoted_identifier()?;
                 last.clear();
+            } else if self.bracket_identifiers
+                && self.chars.peek() == Some(&'[')
+                && (type_position || segment > 0)
+            {
+                self.parse_bracket_identifier()?;
+                last.clear();
             } else {
                 let word = self.take_while(|c| c.is_ascii_alphanumeric() || c == '_');
 
@@ -181,6 +217,7 @@ impl<'a> ColumnTypeParser<'a> {
                         matches!(prev, "CHARACTER" | "CHAR")
                             || (type_position && segment == 0 && self.argument_list_follows())
                     }
+                    ("UNION", _) => type_position && segment == 0 && self.argument_list_follows(),
                     _ => false,
                 };
                 if !contextual && CLAUSE_KEYWORDS.contains(&upper.as_str()) {
@@ -215,6 +252,33 @@ impl<'a> ColumnTypeParser<'a> {
         }
         if self.chars.peek() == Some(&'"') {
             return Err("embedded quotes in a quoted identifier are not allowed".to_string());
+        }
+
+        Ok(())
+    }
+
+    /// A SQL Server `[identifier]`, where `]]` is an escaped `]` and any other
+    /// character, including `[`, is literal. Only plain name characters are
+    /// accepted, so a name cannot carry quotes, backslashes or comment markers.
+    fn parse_bracket_identifier(&mut self) -> Result<(), String> {
+        self.chars.next();
+        let mut length = 0usize;
+
+        loop {
+            match self.chars.next() {
+                None => return Err("unterminated bracketed identifier".to_string()),
+                Some(']') if self.chars.next_if_eq(&']').is_none() => break,
+                Some(c) if c == ']' || is_bracket_identifier_char(c) => length += 1,
+                Some(other) => {
+                    return Err(format!(
+                        "{other:?} is not allowed in a bracketed identifier"
+                    ));
+                }
+            }
+        }
+
+        if length == 0 {
+            return Err("empty bracketed identifier".to_string());
         }
 
         Ok(())
@@ -259,11 +323,11 @@ impl<'a> ColumnTypeParser<'a> {
                 }
                 Some('[') => self.parse_array_suffixes()?,
                 Some('\'') => self.parse_literal()?,
-                Some(c) if c.is_ascii_digit() || c == '-' => {
+                Some(c) if c.is_ascii_digit() || c == '-' || c == '+' => {
                     self.chars.next();
                     let digits = self.take_while(|c| c.is_ascii_digit());
 
-                    if c == '-' && digits.is_empty() {
+                    if !c.is_ascii_digit() && digits.is_empty() {
                         return Err("a sign must be followed by digits".to_string());
                     }
                 }
@@ -281,21 +345,22 @@ impl<'a> ColumnTypeParser<'a> {
         }
     }
 
+    /// A single-quoted literal; `''` is an escaped apostrophe, as in every
+    /// dialect, and a backslash is never accepted.
     fn parse_literal(&mut self) -> Result<(), String> {
         self.chars.next();
-        let literal = self.take_while(|c| c != '\'');
 
-        if self.chars.next_if_eq(&'\'').is_none() {
-            return Err("unterminated string literal".to_string());
+        loop {
+            match self.chars.next() {
+                None => return Err("unterminated string literal".to_string()),
+                Some('\'') if self.chars.next_if_eq(&'\'').is_none() => return Ok(()),
+                Some('\'') => {}
+                Some(c) if is_simple_literal_char(c) => {}
+                Some(_) => {
+                    return Err("string literals may only hold simple characters".to_string());
+                }
+            }
         }
-        if !literal.chars().all(is_simple_literal_char) {
-            return Err("string literals may only hold simple characters".to_string());
-        }
-        if self.chars.peek() == Some(&'\'') {
-            return Err("embedded quotes in a string literal are not allowed".to_string());
-        }
-
-        Ok(())
     }
 
     fn parse_array_suffixes(&mut self) -> Result<(), String> {
@@ -322,6 +387,10 @@ impl<'a> ColumnTypeParser<'a> {
 
         taken
     }
+}
+
+fn is_bracket_identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '$' | '#' | '@' | '[')
 }
 
 fn is_simple_literal_char(c: char) -> bool {
@@ -371,7 +440,11 @@ fn is_simple_literal_char(c: char) -> bool {
 /// they escape a quote, and `$` outside quoted text is rejected because
 /// PostgreSQL dollar quotes (`$$ ... $$`) open strings this scanner does not
 /// track. Either would let the validator and the server read the same text
-/// differently.
+/// differently. `#` outside quoted text is rejected as well: MySQL reads it
+/// as a comment up to the line break, so the parentheses after it would count
+/// here but not on the server. Brackets must pair like parentheses; a comma
+/// inside a PostgreSQL `ARRAY[...]` constructor is an item separator, but one
+/// outside any parentheses or constructor is still rejected.
 pub fn validate_check_condition(
     value: &str,
     field: &str,
@@ -385,6 +458,17 @@ pub fn validate_check_condition(
     })
 }
 
+/// What an open `(` or `[` in a condition is, so a closer can only close its own
+/// kind and a comma is only read as a separator where one can be.
+#[derive(Clone, Copy, PartialEq)]
+enum Frame {
+    Paren,
+    /// A PostgreSQL `ARRAY[...]` constructor, which holds comma-separated items.
+    Array,
+    /// A subscript such as `a[1]`.
+    Subscript,
+}
+
 fn scan_check_condition(value: &str, bracket_identifiers: bool) -> Result<(), &'static str> {
     if value.trim().is_empty() {
         return Err("a condition is required");
@@ -394,42 +478,86 @@ fn scan_check_condition(value: &str, bracket_identifiers: bool) -> Result<(), &'
         return Err("backslashes are not allowed");
     }
 
-    let mut depth = 0usize;
+    let mut frames: Vec<Frame> = Vec::new();
     let mut chars = value.chars();
+    let mut word = String::new();
+    let mut after_array_keyword = false;
+    let mut previous_symbol: Option<char> = None;
 
     while let Some(c) = chars.next() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+
+        if !word.is_empty() {
+            after_array_keyword = word.eq_ignore_ascii_case("ARRAY");
+            word.clear();
+            previous_symbol = None;
+        }
+
+        if c.is_whitespace() {
+            continue;
+        }
+
+        let array_keyword_before = std::mem::take(&mut after_array_keyword);
+        let symbol_before = previous_symbol.replace(c);
+
         match c {
             '$' => return Err("dollar signs are not allowed outside quoted text"),
-            '\'' | '"' | '`' if !chars.by_ref().any(|inner| inner == c) => {
-                return Err("unterminated quoted text");
+            '#' => return Err("hash signs are not allowed outside quoted text"),
+            '\'' | '"' | '`' => {
+                if !chars.by_ref().any(|inner| inner == c) {
+                    return Err("unterminated quoted text");
+                }
+                previous_symbol = None;
             }
-            '[' if bracket_identifiers => skip_bracket_identifier(&mut chars)?,
-            '(' => depth += 1,
-            ')' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or("a closing parenthesis has no matching opening one")?;
+            '[' if bracket_identifiers => {
+                skip_bracket_identifier(&mut chars)?;
+                previous_symbol = None;
             }
-            ',' if depth == 0 => return Err("a comma outside parentheses is not allowed"),
+            '[' => {
+                let nested_constructor = frames.last() == Some(&Frame::Array)
+                    && matches!(symbol_before, Some('[' | ','));
+
+                frames.push(if array_keyword_before || nested_constructor {
+                    Frame::Array
+                } else {
+                    Frame::Subscript
+                });
+            }
+            ']' if !bracket_identifiers => match frames.pop() {
+                Some(Frame::Array | Frame::Subscript) => {}
+                _ => return Err("a closing bracket has no matching opening one"),
+            },
+            '(' => frames.push(Frame::Paren),
+            ')' if frames.pop() != Some(Frame::Paren) => {
+                return Err("a closing parenthesis has no matching opening one");
+            }
+            ',' if !frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Paren | Frame::Array)) =>
+            {
+                return Err("a comma outside parentheses is not allowed");
+            }
             _ => {}
         }
     }
 
-    if depth != 0 {
-        return Err("unbalanced parentheses");
+    if !frames.is_empty() {
+        return Err("unbalanced parentheses or brackets");
     }
 
     Ok(())
 }
 
-/// Skip the rest of a SQL Server `[identifier]`, where `]]` is an escaped `]`.
-/// A nested `[` is rejected rather than interpreted, so the scanner cannot
-/// disagree with the server about where the identifier ends.
+/// Skip the rest of a SQL Server `[identifier]`: a single `]` ends it, `]]` is
+/// an escaped `]`, and a `[` inside it is an ordinary character, exactly as
+/// the server reads it.
 fn skip_bracket_identifier(chars: &mut std::str::Chars<'_>) -> Result<(), &'static str> {
     loop {
         match chars.next() {
             None => return Err("unterminated bracketed identifier"),
-            Some('[') => return Err("a nested opening bracket is not allowed"),
             Some(']') => {
                 if chars.clone().next() == Some(']') {
                     chars.next();

@@ -28,7 +28,7 @@ use dbflux_core::{
     TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
     field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_column_type, validate_ddl_fragment, when_checked,
+    sanitize_uri, ssh_tab, validate_ddl_fragment, validate_dialect_column_type, when_checked,
     when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
@@ -601,7 +601,7 @@ impl CodeGenerator for MssqlCodeGenerator {
     /// T-SQL's `ALTER TABLE ... ADD` grammar has no `COLUMN` keyword (unlike
     /// `DROP COLUMN` / `ALTER COLUMN`, which both require it).
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_column_type(req.type_name, "column type")?;
+        validate_dialect_column_type(req.type_name, "column type", &MSSQL_DIALECT)?;
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
@@ -652,7 +652,7 @@ impl CodeGenerator for MssqlCodeGenerator {
         }
 
         if let Some(new_type) = req.new_type {
-            validate_column_type(new_type, "column type")?;
+            validate_dialect_column_type(new_type, "column type", &MSSQL_DIALECT)?;
         }
 
         let table = self.qualified(req.schema_name, req.table_name);
@@ -7475,6 +7475,46 @@ mod tests {
             statements,
             vec!["ALTER TABLE [dbo].[users] ADD [age] INT NOT NULL DEFAULT 0;"]
         );
+    }
+
+    #[test]
+    fn mssql_codegen_accepts_bracket_quoted_alias_types() {
+        let generator = MssqlCodeGenerator;
+        let add = |type_name: &str| {
+            generator.generate_add_column(&AddColumnRequest {
+                table_name: "users",
+                schema_name: Some("dbo"),
+                column_name: "code",
+                type_name,
+                nullable: true,
+                default: None,
+            })
+        };
+
+        assert_eq!(
+            add("[dbo].[Order Code]").expect("bracketed alias type"),
+            vec!["ALTER TABLE [dbo].[users] ADD [code] [dbo].[Order Code];"]
+        );
+
+        for smuggled in [
+            "[dbo].[Order Code], DROP COLUMN x",
+            "[dbo].[Order Code] DROP COLUMN x",
+            "[x]; DROP TABLE t",
+            "[a'b]",
+            "int, [x]",
+        ] {
+            assert!(add(smuggled).is_err(), "{smuggled} must be rejected");
+        }
+
+        let alter = generator.generate_alter_column(&AlterColumnRequest {
+            table_name: "users",
+            schema_name: Some("dbo"),
+            column_name: "code",
+            new_type: Some("[dbo].[Order Code]"),
+            nullable: Some(true),
+            default: None,
+        });
+        assert!(alter.is_ok(), "{alter:?}");
     }
 
     #[test]

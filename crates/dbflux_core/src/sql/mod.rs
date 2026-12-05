@@ -14,7 +14,9 @@ pub use code_generation::{
     TableAlterPreview, TableAlterRequest, TableAlterRoute, TypeAttributeDefinition, TypeDefinition,
     validate_ddl_fragment,
 };
-pub use column_type::{validate_check_condition, validate_column_type};
+pub use column_type::{
+    validate_check_condition, validate_column_type, validate_dialect_column_type,
+};
 pub use dialect::{
     DefaultSqlDialect, MutationTargetAlias, PlaceholderStyle, SqlDialect, TypeFamily,
     quote_double_quoted_identifier, type_family,

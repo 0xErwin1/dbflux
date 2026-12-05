@@ -15,6 +15,10 @@ pub struct TursoDialect;
 pub(crate) static TURSO_DIALECT: TursoDialect = TursoDialect;
 
 impl SqlDialect for TursoDialect {
+    fn allows_typeless_columns(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -665,6 +669,25 @@ mod tests {
             ..request
         };
         assert!(TURSO_CODE_GENERATOR.generate_add_column(&smuggled).is_err());
+    }
+
+    #[test]
+    fn turso_declares_typeless_columns_for_the_mcp_type_gate() {
+        assert!(TURSO_DIALECT.allows_typeless_columns());
+        assert!(
+            dbflux_core::validate_dialect_column_type("", "column type", &TURSO_DIALECT).is_ok()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type("  ", "column type", &TURSO_DIALECT).is_err()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type(
+                "int, DROP COLUMN x",
+                "column type",
+                &TURSO_DIALECT
+            )
+            .is_err()
+        );
     }
 
     #[test]

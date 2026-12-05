@@ -212,6 +212,12 @@ pub trait SqlDialect: Send + Sync {
         false
     }
 
+    /// Whether a column may be declared without a type (SQLite, Turso), so an
+    /// explicitly empty type is a valid request rather than a missing one.
+    fn allows_typeless_columns(&self) -> bool {
+        false
+    }
+
     /// Returns the placeholder style for this dialect.
     fn placeholder_style(&self) -> PlaceholderStyle;
 

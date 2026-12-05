@@ -195,6 +195,10 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
 pub struct SqliteDialect;
 
 impl SqlDialect for SqliteDialect {
+    fn allows_typeless_columns(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -3748,6 +3752,25 @@ mod tests {
         assert_eq!(
             statements,
             vec!["ALTER TABLE \"users\" ADD COLUMN \"nickname\" TEXT;"]
+        );
+    }
+
+    #[test]
+    fn sqlite_declares_typeless_columns_for_the_mcp_type_gate() {
+        assert!(SqliteDialect.allows_typeless_columns());
+        assert!(
+            dbflux_core::validate_dialect_column_type("", "column type", &SqliteDialect).is_ok()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type("  ", "column type", &SqliteDialect).is_err()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type(
+                "int, DROP COLUMN x",
+                "column type",
+                &SqliteDialect
+            )
+            .is_err()
         );
     }
 
