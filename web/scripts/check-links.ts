@@ -44,7 +44,16 @@ const files = await htmlFiles(DIST);
  * the page, and reading them as markup reports every rendered template as a
  * broken relative href.
  */
-const markup = (html: string) => html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+const markup = (html: string) => {
+  const script = /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi;
+  let stripped = html;
+  // One pass can join the halves of a nested tag into a new `<script`, so strip until stable.
+  for (let previous = ''; previous !== stripped;) {
+    previous = stripped;
+    stripped = stripped.replace(script, '');
+  }
+  return stripped;
+};
 
 /** An href resolved against the current page rather than the site root. */
 const relativeHref = (href: string) =>
@@ -53,9 +62,7 @@ const relativeHref = (href: string) =>
 /** `relative()` is platform-separator aware; URLs are always forward slashes. */
 const toPosix = (path: string) => relative(DIST, path).split('\\').join('/');
 
-const pages = new Set(
-  files.map((file) => `/${toPosix(file).replace(/index\.html$/, '')}`.replace(/\/$/, '/')),
-);
+const pages = new Set(files.map((file) => `/${toPosix(file).replace(/index\.html$/, '')}`));
 
 /**
  * Every URL an `<img src>` or `<source srcset>` loads.
