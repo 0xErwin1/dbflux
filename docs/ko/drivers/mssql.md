@@ -152,6 +152,7 @@ DBFlux용 Microsoft SQL Server 드라이버로, [`tiberius`](https://crates.io/c
 - **제약 조건.** `CHECK` / `UNIQUE` / `FOREIGN KEY` 제약 조건 추가는 기본적으로 기존의 모든 행을 검증합니다(짧게 Sch-M을 겁니다). 스캔 없이 제약 조건을 추가하려면 `WITH NOCHECK`를 사용하고, 나중에 여유가 될 때 `WITH CHECK CHECK CONSTRAINT`로 검증하세요 — Postgres의 `NOT VALID` + `VALIDATE CONSTRAINT`와 같은 패턴입니다.
 ## 제한 사항
 
+- 읽기 전용 검사(읽기 전용 프로필과 MCP `read_query`)는 파서가 아닌 어휘 기반 T-SQL 분류기입니다. 배치는 주석, 문자열, 따옴표 이름 밖에 다른 문 키워드, `INTO` 절, 부작용이 있는 함수가 없는 단일 `SELECT` 또는 `WITH` 문일 때만 읽기로 취급합니다. 호출되는 프로시저나 함수가 무엇을 하는지는 볼 수 없고, 문 키워드와 같은 이름의 열처럼 무해한 텍스트도 거부합니다. 데이터베이스 역할이 여전히 경계입니다.
 - `required` 모드의 CA 인증서는 시스템 신뢰 저장소를 대체하지 않고 그에 추가로 신뢰되므로, 공개 CA가 같은 호스트 이름으로 발급한 인증서도 검증을 통과합니다. tiberius는 지정한 CA만 신뢰하는 방법을 제공하지 않습니다. 파일은 `.pem`, `.crt` 또는 `.der` 확장자를 사용해야 하며, PEM 파일에는 여러 인증서를 담을 수 있습니다(rustls를 사용하는 tiberius). `sqlserver://` URL에는 CA 인증서 파라미터가 없으며, ADO 및 JDBC 연결 문자열은 대신 tiberius의 `TrustServerCertificateCA=<경로>` 키를 허용합니다. 이 키를 `TrustServerCertificate=true`와 함께 사용하면 오류로 실패합니다.
 - 로그인 핸드셰이크(prelogin, TLS, 로그인)가 15초 안에 끝나지 않으면 연결을 포기합니다(tiberius 기본값). 쿼리에는 시간 제한이 없습니다.
 - SSH 터널을 경유하면 드라이버가 `127.0.0.1`에 연결하므로 `required` 모드에서 검증되는 서버 이름도 그 값입니다: 실제 호스트 이름으로 발급된 사설 CA 인증서는 호스트 이름 검증에 실패합니다.

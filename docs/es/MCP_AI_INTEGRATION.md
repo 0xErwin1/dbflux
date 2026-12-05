@@ -302,6 +302,8 @@ todavía puede modificar, y no detiene las funciones con efectos externos, como 
 MCP de solo lectura, las credenciales de base de datos con privilegios mínimos
 siguen siendo el límite real.
 
+En SQL Server e InfluxDB la clase sale de una lectura léxica del texto que falla de forma cerrada. En SQL Server un lote es `read` solo si es una única sentencia `SELECT` o `WITH` sin otra palabra de sentencia, cláusula `INTO` ni función con efectos fuera de comentarios, cadenas y nombres entrecomillados, porque T-SQL no necesita `;` entre sentencias y ejecuta el resto del lote cuando falla una primera palabra desconocida: `EXPLAIN`, `DESC`, `DESCRIBE` y `SHOW` no son T-SQL y se clasifican por encima de `read`. En InfluxDB, `SELECT ... INTO`, cada sentencia de escritura o destructiva tras un `;` (las lecturas posteriores siguen siendo lecturas; decide la más peligrosa), el `to()` de Flux con cualquier grafía, un argumento `host:` y cualquier import de Flux fuera de una lista corta de paquetes puros se clasifican por encima de `read`. La comprobación no es un analizador: no ve qué hace un procedimiento al que se llama y también rechaza texto inofensivo, como una columna con nombre de palabra de sentencia. El rol de la base de datos sigue siendo el límite.
+
 El auto-refresh del editor usa la misma aplicación. En una conexión cuyo driver
 no puede aplicar solo lectura, el auto-refresh vuelve a Manual.
 

@@ -8,6 +8,7 @@
 //! else is treated as InfluxQL, matching the driver's own default for both
 //! InfluxDB versions.
 
+use crate::classify::{classify_flux, classify_influxql};
 use dbflux_core::{
     DangerousQueryKind, Diagnostic, ExecutionClassification, LanguageService, ValidationResult,
 };
@@ -113,28 +114,6 @@ fn detect_dangerous_influxql(query: &str) -> Option<DangerousQueryKind> {
     None
 }
 
-fn classify_influxql(query: &str) -> ExecutionClassification {
-    let normalized = strip_quoted_literals(query).trim().to_lowercase();
-
-    if normalized.is_empty() {
-        return ExecutionClassification::Metadata;
-    }
-
-    if normalized.starts_with("show") || normalized.starts_with("explain") {
-        return ExecutionClassification::Metadata;
-    }
-
-    if normalized.starts_with("select") {
-        return ExecutionClassification::Read;
-    }
-
-    if normalized.starts_with("delete") || normalized.starts_with("drop") {
-        return ExecutionClassification::Destructive;
-    }
-
-    ExecutionClassification::Write
-}
-
 /// Detect a Flux `delete(...)` call, bare or namespaced (e.g.
 /// `influxdb.delete(...)`). Bucket deletion through the InfluxDB HTTP API is
 /// not query-shaped and is out of scope for query-text analysis.
@@ -177,24 +156,6 @@ fn detect_dangerous_flux(query: &str) -> Option<DangerousQueryKind> {
     }
 
     None
-}
-
-fn classify_flux(query: &str) -> ExecutionClassification {
-    let normalized = strip_quoted_literals(query).to_lowercase();
-
-    if normalized.trim().is_empty() {
-        return ExecutionClassification::Metadata;
-    }
-
-    if contains_flux_delete_call(&normalized) {
-        return ExecutionClassification::Destructive;
-    }
-
-    if normalized.contains("from(") {
-        return ExecutionClassification::Read;
-    }
-
-    ExecutionClassification::Write
 }
 
 /// Check that parentheses/brackets/braces are balanced and every quoted

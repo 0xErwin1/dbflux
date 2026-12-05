@@ -177,6 +177,7 @@ Driver de InfluxDB para DBFlux.
 
 ## Limitaciones
 
+- **La comprobación de solo lectura es léxica**: los perfiles de solo lectura y `read_query` de MCP clasifican InfluxQL y Flux leyendo el texto, no analizándolo. `SELECT ... INTO`, una sentencia de escritura o destructiva tras `;` (las lecturas posteriores siguen siendo lecturas), el `to()` de Flux, un argumento `host:` y cualquier import de Flux fuera de una lista corta de paquetes puros (`array`, `date`, `dict`, `influxdata/influxdb/schema`, `interpolate`, `json`, `math`, `regexp`, `strings`, `timezone`, `types`) se clasifican por encima de lectura. También se rechaza algún texto inofensivo, como una expresión regular que contiene una comilla. El token o rol de la base de datos sigue siendo el límite.
 - `execute()` aplica `QueryRequest::limit` como un único presupuesto sobre el resultado aplanado, pero solo después de leer la respuesta HTTP completa. Rechaza un tiempo máximo de ejecución, y un límite de filas en queries de métricas o inspectores de instancia, con `NotSupported` antes del despacho.
 
 - **Sin cancelación de query** — `cancel()` devuelve `NotSupported`; las queries
