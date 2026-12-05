@@ -5511,6 +5511,21 @@ pub(crate) fn mssql_create_table_ddl(
         ));
     };
 
+    // Types and defaults are interpolated verbatim, so a table declared by a
+    // caller (the table editor) must not smuggle a second statement in them.
+    for column in columns {
+        validate_dialect_column_type(
+            &column.type_name,
+            &format!("type of column '{}'", column.name),
+            &MSSQL_DIALECT,
+        )
+        .map_err(|rejection| DbError::NotSupported(rejection.reason))?;
+        if let Some(default) = column.default_value.as_deref() {
+            validate_ddl_fragment(default, &format!("default of column '{}'", column.name))
+                .map_err(|rejection| DbError::NotSupported(rejection.reason))?;
+        }
+    }
+
     let mut lines: Vec<String> = Vec::with_capacity(columns.len() + 1);
     for column in columns {
         let mut line = format!(
@@ -7897,6 +7912,91 @@ mod tests {
 
         assert!(!ddl.contains("IDENTITY"), "got: {ddl}");
         assert!(!ddl.contains("PRIMARY KEY"), "got: {ddl}");
+    }
+
+    // ── Declared tables (metadata built by the table editor) ─────────────
+
+    fn declared_metadata(identity: Option<IdentitySpec>) -> TableCreationMetadata {
+        TableCreationMetadata {
+            schema: Some("dbo".to_string()),
+            table: "gen_users".to_string(),
+            completeness: MetadataCompleteness::Complete,
+            identity,
+            primary_key: Some(PrimaryKeySpec {
+                columns: vec!["Name".to_string(), "ID".to_string()],
+            }),
+            blockers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mssql_create_table_renders_declared_table_without_identity() {
+        let mut table = creation_table();
+        table.columns.as_mut().expect("columns")[3].default_value = Some("((0))".to_string());
+
+        let ddl = mssql_create_table_ddl(&table, Some(&declared_metadata(None))).expect("render");
+
+        assert_eq!(
+            ddl,
+            "CREATE TABLE [dbo].[gen_users] (\n\
+             \x20   [ID] DECIMAL(38,0) NOT NULL,\n\
+             \x20   [Name] NVARCHAR(50) NOT NULL,\n\
+             \x20   [Bio] NVARCHAR(MAX) NULL,\n\
+             \x20   [Balance] DECIMAL(12,4) NOT NULL DEFAULT ((0)),\n\
+             \x20   [Stamp] DATETIME2(3) NULL,\n\
+             \x20   PRIMARY KEY ([Name], [ID])\n\
+             )"
+        );
+    }
+
+    #[test]
+    fn mssql_create_table_renders_declared_identity_column() {
+        let identity = IdentitySpec {
+            column: "ID".to_string(),
+            seed: "1".to_string(),
+            increment: "1".to_string(),
+        };
+
+        let ddl =
+            mssql_create_table_ddl(&creation_table(), Some(&declared_metadata(Some(identity))))
+                .expect("render");
+
+        assert!(
+            ddl.contains("[ID] DECIMAL(38,0) IDENTITY(1, 1) NOT NULL,"),
+            "got: {ddl}"
+        );
+        assert!(ddl.contains("PRIMARY KEY ([Name], [ID])"), "got: {ddl}");
+    }
+
+    #[test]
+    fn mssql_create_table_refuses_default_with_statement_terminator_naming_the_column() {
+        let mut table = creation_table();
+        table.columns.as_mut().expect("columns")[3].default_value =
+            Some("0; DROP TABLE x".to_string());
+
+        let error = mssql_create_table_ddl(&table, Some(&declared_metadata(None)))
+            .expect_err("must refuse");
+
+        assert!(matches!(error, DbError::NotSupported(_)), "got: {error:?}");
+        assert!(
+            error.to_string().contains("default of column 'Balance'"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn mssql_create_table_refuses_type_with_statement_terminator_naming_the_column() {
+        let mut table = creation_table();
+        table.columns.as_mut().expect("columns")[1].type_name = "INT; DROP TABLE x".to_string();
+
+        let error = mssql_create_table_ddl(&table, Some(&declared_metadata(None)))
+            .expect_err("must refuse");
+
+        assert!(matches!(error, DbError::NotSupported(_)), "got: {error:?}");
+        assert!(
+            error.to_string().contains("type of column 'Name'"),
+            "got: {error}"
+        );
     }
 
     // ── Fail-closed refusals ───────────────────────────────────────────
