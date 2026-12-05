@@ -172,7 +172,7 @@ fn check_condition_accepts_ordinary_conditions() {
         "coalesce(a, 0) > 0",
     ] {
         assert!(
-            validate_check_condition(value, "check condition").is_ok(),
+            validate_check_condition(value, "check condition", false).is_ok(),
             "expected {value:?} to be accepted"
         );
     }
@@ -196,7 +196,7 @@ fn check_condition_rejects_closing_the_constraint_and_stacking_actions() {
         "x <> `a",
     ] {
         assert!(
-            validate_check_condition(value, "check condition").is_err(),
+            validate_check_condition(value, "check condition", false).is_err(),
             "expected {value:?} to be rejected"
         );
     }
@@ -204,10 +204,153 @@ fn check_condition_rejects_closing_the_constraint_and_stacking_actions() {
 
 #[test]
 fn check_condition_rejection_names_the_field() {
-    let rejection = validate_check_condition("x > 0)", "check condition").unwrap_err();
+    let rejection = validate_check_condition("x > 0)", "check condition", false).unwrap_err();
     assert!(
         rejection.reason.starts_with("check condition"),
         "{}",
         rejection.reason
     );
+}
+
+#[test]
+fn check_condition_rejects_dollar_quote_smuggling() {
+    for value in [
+        "$$(((  $$ IS NOT NULL), DROP COLUMN x, ADD CHECK (1=1 OR $$)))$$ IS NULL",
+        "$tag$ ), DROP COLUMN x, ADD CHECK (1=1 OR $tag$ IS NULL",
+        "a = $1",
+        "$$",
+    ] {
+        for brackets in [false, true] {
+            assert!(
+                validate_check_condition(value, "check condition", brackets).is_err(),
+                "expected {value:?} to be rejected (brackets: {brackets})"
+            );
+        }
+    }
+}
+
+#[test]
+fn check_condition_allows_a_dollar_sign_inside_quoted_text() {
+    for value in ["note <> 'cost $5'", "\"price$\" > 0", "`a$b` > 0"] {
+        assert!(
+            validate_check_condition(value, "check condition", false).is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+}
+
+#[test]
+fn check_condition_rejects_a_backslash_anywhere() {
+    for value in [
+        "(x <> 'a\\', DROP COLUMN y, ADD CHECK (c <> 'b'))",
+        "x <> 'a\\'",
+        "x <> \\",
+        "\"a\\\" > 0",
+    ] {
+        let rejection = validate_check_condition(value, "check condition", false).unwrap_err();
+        assert!(
+            rejection.reason.contains("backslash"),
+            "{value:?}: {}",
+            rejection.reason
+        );
+    }
+}
+
+#[test]
+fn check_condition_skips_bracket_identifiers_only_when_the_dialect_quotes_them() {
+    for value in [
+        "[qty)name] > 0",
+        "[a,b] > 0",
+        "[it's] > 0",
+        "[a]]b)] > 0",
+        "[dbo].[a)b] > 0 AND [c] < 1",
+    ] {
+        assert!(
+            validate_check_condition(value, "check condition", true).is_ok(),
+            "expected {value:?} to be accepted with bracket identifiers"
+        );
+    }
+
+    for value in ["[qty)name] > 0", "[it's] > 0"] {
+        assert!(
+            validate_check_condition(value, "check condition", false).is_err(),
+            "expected {value:?} to be rejected without bracket identifiers"
+        );
+    }
+
+    assert!(validate_check_condition("a[1] > 0", "check condition", false).is_ok());
+}
+
+#[test]
+fn check_condition_bracket_identifiers_cannot_hide_a_closing_parenthesis() {
+    for value in [
+        "[a] > 0), DROP COLUMN y, ADD CHECK (true",
+        "[a > 0",
+        "[a] ), DROP COLUMN y, ADD CHECK ([b]",
+        "x > 0), [DROP] COLUMN y, ADD CHECK (true",
+        "[a[b]] > 0",
+    ] {
+        assert!(
+            validate_check_condition(value, "check condition", true).is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn accepts_set_types_in_type_position_only() {
+    for value in ["SET('a','b')", "set('x', 'y')", "SET ('a')"] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+
+    for value in [
+        "int SET('a')",
+        "SET DEFAULT 1",
+        "SET",
+        "SET NULL",
+        "SET('a'), DROP COLUMN x",
+        "SET('a') SET DEFAULT 1",
+        "int SET DEFAULT 0",
+        "a.SET('a')",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn accepts_punctuation_inside_quoted_literals() {
+    for value in [
+        "enum('a,b','c')",
+        "enum('a (b)','c')",
+        "enum('x=y','1 < 2')",
+        "enum('a!','b#')",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+}
+
+#[test]
+fn quoted_literals_still_cannot_break_out() {
+    for value in [
+        "enum('a\\','b')",
+        "enum('a'',b')",
+        "enum('a'), DROP COLUMN x, ADD y int('b')",
+        "enum('a;b')",
+        "enum('a -- b')",
+        "enum('a\"b')",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
 }

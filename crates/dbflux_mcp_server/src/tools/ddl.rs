@@ -1044,8 +1044,12 @@ fn build_alter_op_sql(
             let constraint_clause = match constraint_type.to_uppercase().as_str() {
                 "CHECK" => {
                     let condition = def.get("condition").and_then(|v| v.as_str()).unwrap_or("");
-                    dbflux_core::validate_check_condition(condition, "check condition")
-                        .map_err(|rejection| rejection.reason)?;
+                    dbflux_core::validate_check_condition(
+                        condition,
+                        "check condition",
+                        dialect.bracket_quoted_identifiers(),
+                    )
+                    .map_err(|rejection| rejection.reason)?;
                     format!("CHECK ({})", condition)
                 }
                 "UNIQUE" => {
@@ -3514,6 +3518,8 @@ mod build_alter_op_sql_tests {
             "Enum8('a' = 1)",
             "Map(String, UInt64)",
             "STRUCT(a INT, b VARCHAR)",
+            "SET('a','b')",
+            "enum('a,b','c')",
         ] {
             assert!(
                 validate_column_types(&[column(type_name)]).is_ok(),
@@ -3526,6 +3532,7 @@ mod build_alter_op_sql_tests {
             "int REMOVE PARTITIONING",
             "Array(String), DROP COLUMN x",
             "STRUCT(a INT DEFAULT 1)",
+            "int SET DEFAULT 1",
         ] {
             assert!(
                 validate_column_types(&[column(type_name)]).is_err(),

@@ -292,6 +292,10 @@ pub struct MssqlDialect;
 static MSSQL_DIALECT: MssqlDialect = MssqlDialect;
 
 impl SqlDialect for MssqlDialect {
+    fn bracket_quoted_identifiers(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -5800,6 +5804,22 @@ fn dependents_from_rows(rows: Vec<(String, String, String)>) -> Vec<dbflux_core:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mssql_declares_bracket_quoted_identifiers_for_check_conditions() {
+        use dbflux_core::SqlDialect as _;
+
+        let dialect = &super::MSSQL_DIALECT;
+        assert!(dialect.bracket_quoted_identifiers());
+        assert!(
+            dbflux_core::validate_check_condition(
+                "[qty)name] > 0 AND [it's] <> 'x'",
+                "check condition",
+                dialect.bracket_quoted_identifiers()
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn mssql_type_value_expressions() {
         use dbflux_core::SqlDialect as _;

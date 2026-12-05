@@ -110,7 +110,7 @@ impl<'a> ColumnTypeParser<'a> {
                 Some(_) => {}
             }
 
-            let word = self.parse_word(Some(&previous))?;
+            let word = self.parse_word(Some(&previous), words == 0)?;
             words += 1;
             name_required = matches!(word.as_str(), "COLLATE" | "CHARSET" | "TO")
                 || (word == "SET" && matches!(previous.as_str(), "CHARACTER" | "CHAR"));
@@ -149,9 +149,16 @@ impl<'a> ColumnTypeParser<'a> {
     ///
     /// `previous` is the preceding top-level word, which decides whether `TO`
     /// and `SET` are the dialect words they appear to be; `None` means inside
-    /// an argument list, where neither is allowed.
-    fn parse_word(&mut self, previous: Option<&str>) -> Result<String, String> {
+    /// an argument list, where neither is allowed. `type_position` is true
+    /// for the first word of the type, the only place `SET(...)` (the MySQL
+    /// set type) is a type rather than a clause.
+    fn parse_word(
+        &mut self,
+        previous: Option<&str>,
+        type_position: bool,
+    ) -> Result<String, String> {
         let mut last = String::new();
+        let mut segment = 0usize;
 
         loop {
             if self.chars.peek() == Some(&'"') {
@@ -170,7 +177,10 @@ impl<'a> ColumnTypeParser<'a> {
                 let upper = word.to_ascii_uppercase();
                 let contextual = match (upper.as_str(), previous) {
                     ("TO", Some(prev)) => INTERVAL_FIELDS.contains(&prev),
-                    ("SET", Some(prev)) => matches!(prev, "CHARACTER" | "CHAR"),
+                    ("SET", Some(prev)) => {
+                        matches!(prev, "CHARACTER" | "CHAR")
+                            || (type_position && segment == 0 && self.argument_list_follows())
+                    }
                     _ => false,
                 };
                 if !contextual && CLAUSE_KEYWORDS.contains(&upper.as_str()) {
@@ -181,7 +191,16 @@ impl<'a> ColumnTypeParser<'a> {
             if self.chars.next_if_eq(&'.').is_none() {
                 return Ok(last);
             }
+            segment += 1;
         }
+    }
+
+    /// Whether the next non-blank character opens an argument list.
+    fn argument_list_follows(&self) -> bool {
+        self.chars
+            .clone()
+            .find(|c| !c.is_whitespace())
+            .is_some_and(|c| c == '(')
     }
 
     fn parse_quoted_identifier(&mut self) -> Result<(), String> {
@@ -249,7 +268,7 @@ impl<'a> ColumnTypeParser<'a> {
                     }
                 }
                 Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '"' => {
-                    self.parse_word(None)?;
+                    self.parse_word(None, false)?;
                     self.skip_whitespace();
                     if self.chars.peek() == Some(&'(') {
                         self.parse_arguments(depth + 1)?;
@@ -306,7 +325,37 @@ impl<'a> ColumnTypeParser<'a> {
 }
 
 fn is_simple_literal_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | ':' | '/' | '+')
+    c.is_alphanumeric()
+        || matches!(
+            c,
+            ' ' | '_'
+                | '-'
+                | '.'
+                | ':'
+                | '/'
+                | '+'
+                | ','
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '!'
+                | '@'
+                | '#'
+                | '%'
+                | '&'
+                | '*'
+                | '='
+                | '<'
+                | '>'
+                | '?'
+                | '|'
+                | '~'
+                | '^'
+                | '$'
+        )
 }
 
 /// Validate the `condition` of a `CHECK (...)` constraint that a generator
@@ -316,21 +365,33 @@ fn is_simple_literal_char(c: char) -> bool {
 /// unable to leave the wrapper. Parentheses must balance and never close
 /// below depth 0 (`x > 0), DROP COLUMN y, ADD CHECK (true`), and a comma
 /// outside any parentheses is rejected. Single-quoted strings, double-quoted
-/// and backtick identifiers are skipped while counting. Backslashes are
-/// rejected because dialects disagree on whether they escape a quote, which
-/// would let the validator and the server read the same text differently.
-pub fn validate_check_condition(value: &str, field: &str) -> Result<(), DdlRejection> {
+/// and backtick identifiers are skipped while counting, and so are
+/// `[bracketed]` identifiers when `bracket_identifiers` is set (SQL Server).
+/// Backslashes are rejected everywhere because dialects disagree on whether
+/// they escape a quote, and `$` outside quoted text is rejected because
+/// PostgreSQL dollar quotes (`$$ ... $$`) open strings this scanner does not
+/// track. Either would let the validator and the server read the same text
+/// differently.
+pub fn validate_check_condition(
+    value: &str,
+    field: &str,
+    bracket_identifiers: bool,
+) -> Result<(), DdlRejection> {
     validate_ddl_fragment(value, field)?;
 
-    scan_check_condition(value).map_err(|problem| DdlRejection {
+    scan_check_condition(value, bracket_identifiers).map_err(|problem| DdlRejection {
         reason: format!("{field} {value:?} is not a valid check condition: {problem}"),
         followup: None,
     })
 }
 
-fn scan_check_condition(value: &str) -> Result<(), &'static str> {
+fn scan_check_condition(value: &str, bracket_identifiers: bool) -> Result<(), &'static str> {
     if value.trim().is_empty() {
         return Err("a condition is required");
+    }
+
+    if value.contains('\\') {
+        return Err("backslashes are not allowed");
     }
 
     let mut depth = 0usize;
@@ -338,10 +399,11 @@ fn scan_check_condition(value: &str) -> Result<(), &'static str> {
 
     while let Some(c) = chars.next() {
         match c {
-            '\\' => return Err("backslashes are not allowed"),
+            '$' => return Err("dollar signs are not allowed outside quoted text"),
             '\'' | '"' | '`' if !chars.by_ref().any(|inner| inner == c) => {
                 return Err("unterminated quoted text");
             }
+            '[' if bracket_identifiers => skip_bracket_identifier(&mut chars)?,
             '(' => depth += 1,
             ')' => {
                 depth = depth
@@ -358,6 +420,26 @@ fn scan_check_condition(value: &str) -> Result<(), &'static str> {
     }
 
     Ok(())
+}
+
+/// Skip the rest of a SQL Server `[identifier]`, where `]]` is an escaped `]`.
+/// A nested `[` is rejected rather than interpreted, so the scanner cannot
+/// disagree with the server about where the identifier ends.
+fn skip_bracket_identifier(chars: &mut std::str::Chars<'_>) -> Result<(), &'static str> {
+    loop {
+        match chars.next() {
+            None => return Err("unterminated bracketed identifier"),
+            Some('[') => return Err("a nested opening bracket is not allowed"),
+            Some(']') => {
+                if chars.clone().next() == Some(']') {
+                    chars.next();
+                } else {
+                    return Ok(());
+                }
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]

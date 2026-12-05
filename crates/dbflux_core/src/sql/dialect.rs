@@ -206,6 +206,12 @@ pub trait SqlDialect: Send + Sync {
         false
     }
 
+    /// Whether `[name]` quotes an identifier (SQL Server), so `[`..`]` can
+    /// hold parentheses, commas and quotes that are not SQL syntax.
+    fn bracket_quoted_identifiers(&self) -> bool {
+        false
+    }
+
     /// Returns the placeholder style for this dialect.
     fn placeholder_style(&self) -> PlaceholderStyle;
 
