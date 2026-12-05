@@ -99,7 +99,7 @@ Los eventos `mcp_tool_execute`, `mcp_tool_execute_failed`, `script_execute` y `s
 | `execute_script` | `path` (relativa a la raíz de scripts) y `content_sha256`, el SHA-256 del contenido exacto del script que se ejecutó |
 | `run_root_section_action` | `section_id`, `item_id` y `action_id` |
 
-`content_sha256` se escribe como cuatro grupos de 16 caracteres hexadecimales separados por guiones, porque la redacción de abajo reemplaza cualquier secuencia de 32 o más caracteres hexadecimales; quita los guiones para obtener el hash. El mismo hash forma parte de lo que una persona aprueba para `execute_script`: reescribir el script después de una aprobación convierte la siguiente llamada en una nueva ejecución pendiente.
+`content_sha256` es el hash hexadecimal en minúsculas de 64 caracteres, sin modificar. La redacción de abajo exime exactamente ese valor bajo esa clave, así que sigue siendo legible; cualquier otra cadena hexadecimal larga se sigue redactando. El mismo hash forma parte de lo que una persona aprueba para `execute_script`: reescribir el script después de una aprobación convierte la siguiente llamada en una nueva ejecución pendiente.
 
 ## Privacidad y redacción
 

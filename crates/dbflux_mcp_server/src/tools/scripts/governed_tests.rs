@@ -189,7 +189,7 @@ async fn the_execution_audit_names_the_script_path_and_content_hash() {
 
     assert_eq!(details["path"], serde_json::json!("reports.sql"));
     let recorded = details["content_sha256"].as_str().expect("a digest");
-    assert_eq!(recorded.replace('-', ""), sha256_hex("SELECT 1;"));
+    assert_eq!(recorded, sha256_hex("SELECT 1;"));
 }
 
 #[tokio::test]

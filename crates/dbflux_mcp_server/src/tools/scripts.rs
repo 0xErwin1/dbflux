@@ -446,7 +446,7 @@ fn script_binding(
         .insert("path".to_string(), serde_json::json!(path));
     binding.target.insert(
         "content_sha256".to_string(),
-        serde_json::json!(crate::governance::audit_digest(content_sha256)),
+        serde_json::json!(content_sha256),
     );
 
     binding

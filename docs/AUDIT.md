@@ -93,7 +93,7 @@ The `mcp_tool_execute`, `mcp_tool_execute_failed`, `script_execute` and `script_
 | `execute_script` | `path` (relative to the scripts root) and `content_sha256`, the SHA-256 of the exact script content that ran |
 | `run_root_section_action` | `section_id`, `item_id` and `action_id` |
 
-`content_sha256` is written as four dash-separated groups of 16 hex characters, because the redaction below replaces any run of 32 or more hex characters; remove the dashes to get the digest. The same hash is part of what a person approves for `execute_script`: rewriting the script after an approval makes the next call a new pending execution.
+`content_sha256` is the plain 64-character lowercase hex digest. The redaction below exempts exactly that value under that key, so it stays readable; any other long hex string is still redacted. The same hash is part of what a person approves for `execute_script`: rewriting the script after an approval makes the next call a new pending execution.
 
 ## Privacy and Redaction
 

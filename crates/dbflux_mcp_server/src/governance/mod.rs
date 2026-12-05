@@ -54,21 +54,6 @@ pub(crate) fn content_sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// `digest` split into dash-separated groups of 16 characters.
-///
-/// The audit sink redacts any run of 32 or more hex characters as a possible
-/// secret, which would replace a digest in `details_json` with `[REDACTED]`
-/// and a fragment. Groups of 16 survive it, and the digest reads back by
-/// removing the dashes.
-pub(crate) fn audit_digest(digest: &str) -> String {
-    digest
-        .as_bytes()
-        .chunks(16)
-        .map(String::from_utf8_lossy)
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
 /// `arguments` with the entries of `extension` added. A call whose arguments
 /// are not an object (none were recorded) matches on the extension alone.
 fn merge_payload(
