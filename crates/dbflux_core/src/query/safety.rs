@@ -348,11 +348,17 @@ fn classify_statement(tokens: &[Token]) -> ExecutionClassification {
 /// them follow another statement without a `;`.
 fn contains_dynamic_exec(tokens: &[Token]) -> bool {
     tokens.iter().enumerate().any(|(index, token)| {
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous| tokens.get(previous));
+        let is_lone_bracketed_name = previous.is_some_and(|previous| previous.is_symbol('['))
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| next.is_symbol(']'));
+
         matches!(token.word(), Some("EXEC" | "EXECUTE"))
-            && !index
-                .checked_sub(1)
-                .and_then(|previous| tokens.get(previous))
-                .is_some_and(|previous| previous.is_symbol('.'))
+            && !previous.is_some_and(|previous| previous.is_symbol('.'))
+            && !is_lone_bracketed_name
     })
 }
 
@@ -392,11 +398,16 @@ fn copies_to_or_from_program(tokens: &[Token]) -> bool {
 /// in a statement, quoted names included, or `Metadata` when it calls none.
 fn function_call_class(tokens: &[Token]) -> ExecutionClassification {
     let mut classification = ExecutionClassification::Metadata;
+    let declared_names = cte_declaration_names(tokens);
 
-    for pair in tokens.windows(2) {
+    for (index, pair) in tokens.windows(2).enumerate() {
         let [name, open] = pair else {
             continue;
         };
+
+        if declared_names.contains(&index) {
+            continue;
+        }
 
         let Some(name) = name.name().filter(|_| open.is_symbol('(')) else {
             continue;
@@ -410,6 +421,117 @@ fn function_call_class(tokens: &[Token]) -> ExecutionClassification {
     }
 
     classification
+}
+
+/// Token indexes of the names a leading `WITH` clause declares, such as
+/// `pg_read_file` in `WITH pg_read_file(value) AS (SELECT 1) ...`. A declared
+/// name followed by a column list is a definition, not a function call. Stops
+/// at the first declaration it cannot read, so an odd shape stays classified
+/// as a call.
+fn cte_declaration_names(tokens: &[Token]) -> Vec<usize> {
+    let mut names = Vec::new();
+    let mut index = tokens
+        .iter()
+        .position(|token| !matches!(token.kind, TokenKind::Symbol(_)))
+        .unwrap_or(tokens.len());
+
+    if tokens.get(index).and_then(Token::word) != Some("WITH") {
+        return names;
+    }
+
+    index += 1;
+
+    if tokens.get(index).and_then(Token::word) == Some("RECURSIVE") {
+        index += 1;
+    }
+
+    loop {
+        if tokens.get(index).and_then(Token::name).is_none() {
+            return names;
+        }
+
+        let name_index = index;
+        index += 1;
+
+        if tokens.get(index).is_some_and(|token| token.is_symbol('(')) {
+            let Some(close) = column_list_end(tokens, index) else {
+                return names;
+            };
+
+            index = close + 1;
+        }
+
+        if tokens.get(index).and_then(Token::word) != Some("AS") {
+            return names;
+        }
+
+        names.push(name_index);
+        index += 1;
+
+        if tokens.get(index).and_then(Token::word) == Some("NOT") {
+            index += 1;
+        }
+
+        if tokens.get(index).and_then(Token::word) == Some("MATERIALIZED") {
+            index += 1;
+        }
+
+        let Some(close) = matching_paren(tokens, index) else {
+            return names;
+        };
+
+        index = close + 1;
+
+        if tokens.get(index).is_some_and(|token| token.is_symbol(',')) {
+            index += 1;
+        } else {
+            return names;
+        }
+    }
+}
+
+/// Index of the `)` closing a CTE column list that opens at `open`, when the
+/// list holds only names and commas.
+fn column_list_end(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut index = open + 1;
+
+    loop {
+        let token = tokens.get(index)?;
+
+        if token.is_symbol(')') {
+            return Some(index);
+        }
+
+        if !token.is_symbol(',') && token.name().is_none() {
+            return None;
+        }
+
+        index += 1;
+    }
+}
+
+/// Index of the `)` matching the `(` at `open`, or `None` when `open` is not
+/// an opening parenthesis or it is never closed.
+fn matching_paren(tokens: &[Token], open: usize) -> Option<usize> {
+    if !tokens.get(open)?.is_symbol('(') {
+        return None;
+    }
+
+    let mut depth = 0_usize;
+
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        if token.is_symbol('(') {
+            depth += 1;
+        } else if token.is_symbol(')') {
+            depth -= 1;
+
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+
+    None
 }
 
 /// Drops the symbols, such as opening parentheses, that precede a statement's
@@ -896,591 +1018,4 @@ fn tokenize(sql: &str, rules: &LexRules) -> Vec<Token> {
 }
 
 #[cfg(test)]
-mod tests {
-    use dbflux_policy::ExecutionClassification;
-
-    use crate::QueryLanguage;
-
-    use super::{
-        classify_query_for_governance, classify_sql_execution, contains_compound_block,
-        is_safe_read_query,
-    };
-
-    #[test]
-    fn allows_basic_read_queries() {
-        assert!(is_safe_read_query("SELECT * FROM users"));
-        assert!(is_safe_read_query(
-            "with cte as (select 1) select * from cte"
-        ));
-        assert!(is_safe_read_query("SHOW TABLES"));
-        assert!(is_safe_read_query("DESC users"));
-    }
-
-    #[test]
-    fn rejects_write_queries() {
-        assert!(!is_safe_read_query("INSERT INTO users VALUES (1)"));
-        assert!(!is_safe_read_query("UPDATE users SET name = 'a'"));
-        assert!(!is_safe_read_query("DELETE FROM users"));
-        assert!(!is_safe_read_query("DROP TABLE users"));
-    }
-
-    #[test]
-    fn rejects_multiple_statements() {
-        assert!(!is_safe_read_query("SELECT 1; DROP TABLE users"));
-        assert!(!is_safe_read_query("SELECT 1; SELECT 2"));
-    }
-
-    #[test]
-    fn allows_single_statement_with_trailing_semicolon() {
-        assert!(is_safe_read_query("SELECT 1;"));
-        assert!(is_safe_read_query("-- comment\nSELECT 1;"));
-    }
-
-    #[test]
-    fn strips_comments_before_keyword_detection() {
-        assert!(is_safe_read_query("-- hello\nSELECT * FROM users"));
-        assert!(is_safe_read_query("/* hello */ SELECT * FROM users"));
-        assert!(!is_safe_read_query("/* hello */ DELETE FROM users"));
-    }
-
-    #[test]
-    fn sql_classification_maps_read_write_and_destructive_classes() {
-        assert_eq!(
-            classify_sql_execution("SELECT * FROM users"),
-            ExecutionClassification::Read
-        );
-        assert_eq!(
-            classify_sql_execution("EXPLAIN SELECT * FROM users"),
-            ExecutionClassification::Metadata
-        );
-        assert_eq!(
-            classify_sql_execution("UPDATE users SET active = true"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("DROP TABLE users"),
-            ExecutionClassification::Destructive
-        );
-    }
-
-    #[test]
-    fn ambiguous_query_escalates_conservatively() {
-        assert_eq!(
-            classify_query_for_governance(&QueryLanguage::Sql, "VACUUM users", None),
-            ExecutionClassification::Write
-        );
-    }
-
-    #[test]
-    fn language_service_delegation_overrides_the_conservative_default() {
-        use super::super::language_service::{
-            DangerousQueryKind, LanguageService, ValidationResult,
-        };
-
-        struct FakeService;
-
-        impl LanguageService for FakeService {
-            fn validate(&self, _query: &str) -> ValidationResult {
-                ValidationResult::Valid
-            }
-
-            fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
-                None
-            }
-
-            fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
-                Some(ExecutionClassification::Destructive)
-            }
-        }
-
-        let service = FakeService;
-
-        assert_eq!(
-            classify_query_for_governance(
-                &QueryLanguage::InfluxQuery,
-                "DROP DATABASE x",
-                Some(&service)
-            ),
-            ExecutionClassification::Destructive
-        );
-
-        assert_eq!(
-            classify_query_for_governance(&QueryLanguage::InfluxQuery, "DROP DATABASE x", None),
-            ExecutionClassification::Write
-        );
-    }
-
-    fn assert_classified(queries: &[&str], expected: ExecutionClassification) {
-        for query in queries {
-            assert_eq!(
-                classify_sql_execution(query),
-                expected,
-                "unexpected classification for: {query}"
-            );
-            assert!(
-                !is_safe_read_query(query),
-                "must not be a safe read: {query}"
-            );
-        }
-    }
-
-    fn assert_safe_reads(queries: &[&str]) {
-        for query in queries {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Read,
-                "unexpected classification for: {query}"
-            );
-            assert!(is_safe_read_query(query), "must be a safe read: {query}");
-        }
-    }
-
-    #[test]
-    fn data_modifying_statements_inside_a_cte_are_writes() {
-        assert_classified(
-            &[
-                "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d",
-                "with i as (insert into t (id) values (1) returning id) select id from i",
-                "WITH u AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM u",
-                "WITH m AS (MERGE INTO t USING s ON t.id = s.id \
-                 WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM m",
-                "WITH x AS (SELECT 1) , d AS (DELETE FROM t RETURNING 1) SELECT * FROM x",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn explain_analyze_is_classified_by_the_explained_statement() {
-        assert_classified(
-            &[
-                "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
-                "explain analyse update t set a = 1",
-                "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)",
-                "EXPLAIN (ANALYZE true, BUFFERS) DELETE FROM t",
-                "EXPLAIN (FORMAT JSON, ANALYZE) DELETE FROM t",
-                "EXPLAIN ANALYZE VERBOSE WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
-                "EXPLAIN ANALYZE FORMAT=TREE UPDATE t SET a = 1",
-                "DESCRIBE ANALYZE UPDATE t SET a = 1",
-                "EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1",
-                // PostgreSQL accepts a quoted identifier as an option name.
-                "EXPLAIN (\"analyze\") DELETE FROM t",
-                "EXPLAIN (FORMAT JSON, \"analyze\" true) DELETE FROM t",
-                "EXPLAIN ANALYZE (EXPLAIN ANALYZE (SELECT 1))",
-                "EXPLAIN (ANALYZE) (EXPLAIN (ANALYZE) SELECT 1)",
-            ],
-            ExecutionClassification::Write,
-        );
-
-        assert_eq!(
-            classify_sql_execution("EXPLAIN ANALYZE SELECT * FROM t"),
-            ExecutionClassification::Read
-        );
-        assert!(is_safe_read_query("EXPLAIN ANALYZE SELECT * FROM t"));
-    }
-
-    #[test]
-    fn deeply_nested_explain_analyze_is_refused_without_deep_recursion() {
-        let query = "EXPLAIN ANALYZE (".repeat(50_000);
-
-        assert_eq!(
-            classify_sql_execution(&query),
-            ExecutionClassification::Write
-        );
-    }
-
-    #[test]
-    fn explain_without_analyze_stays_metadata() {
-        for query in [
-            "EXPLAIN DELETE FROM t WHERE id = 1",
-            "EXPLAIN (FORMAT JSON) SELECT * FROM t",
-            "EXPLAIN SELECT analyze FROM t",
-            "EXPLAIN QUERY PLAN SELECT * FROM t",
-            "DESC users",
-        ] {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Metadata,
-                "unexpected classification for: {query}"
-            );
-            assert!(is_safe_read_query(query), "must be a safe read: {query}");
-        }
-    }
-
-    #[test]
-    fn select_into_is_a_write() {
-        assert_classified(
-            &[
-                "SELECT * INTO new_table FROM t",
-                "SELECT * INTO #tmp FROM t",
-                // `1.` is a numeric literal, not a qualifier.
-                "SELECT 1. INTO t2",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn locking_reads_are_writes() {
-        assert_classified(
-            &[
-                "SELECT * FROM t WHERE id = 1 FOR UPDATE",
-                "SELECT * FROM t FOR UPDATE SKIP LOCKED",
-                "SELECT * FROM t FOR SHARE",
-                "SELECT * FROM t FOR NO KEY UPDATE",
-                "SELECT * FROM t FOR KEY SHARE NOWAIT",
-                "SELECT * FROM t LOCK IN SHARE MODE",
-                "SELECT * FROM t WHERE id = 1. FOR SHARE",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn every_statement_of_a_batch_is_classified() {
-        assert_eq!(
-            classify_sql_execution("SELECT 1; DROP TABLE users"),
-            ExecutionClassification::Destructive
-        );
-        assert_eq!(
-            classify_sql_execution("SHOW TABLES; DELETE FROM users"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("EXPLAIN SELECT 1; DELETE FROM users"),
-            ExecutionClassification::Write
-        );
-        assert_eq!(
-            classify_sql_execution("SELECT 1; SELECT 2"),
-            ExecutionClassification::Write
-        );
-    }
-
-    #[test]
-    fn writes_hidden_by_dialect_specific_lexing_are_detected() {
-        assert_classified(
-            &[
-                // PostgreSQL block comments nest.
-                "SELECT 1 /* /* */ ' */ , 2 INTO t2 FROM t -- '",
-            ],
-            ExecutionClassification::Write,
-        );
-
-        assert_classified(
-            &[
-                // MySQL executes the body of a `/*! ... */` comment.
-                "SELECT a FROM t /*!50000 INTO OUTFILE '/tmp/x' */",
-                // MariaDB also executes the body of `/*M! ... */`.
-                "SELECT a FROM t /*M!100000 INTO OUTFILE '/tmp/x' */",
-                "SELECT a FROM t /*M! INTO OUTFILE '/tmp/x' */",
-                // MySQL reads `\'` as an escaped quote, so the string closes early.
-                r"SELECT 'a\'' , b INTO OUTFILE '/tmp/x' FROM t",
-                // MySQL needs whitespace after `--` to start a comment.
-                "SELECT 1--1 INTO OUTFILE '/tmp/x'",
-            ],
-            ExecutionClassification::Admin,
-        );
-    }
-
-    #[test]
-    fn compound_blocks_are_told_apart_from_transactions() {
-        let procedure = "CREATE PROCEDURE purge_logs()\nBEGIN\n  DELETE FROM logs WHERE id < 10;\n  INSERT INTO audit (action) VALUES ('purge');\nEND;";
-        assert!(contains_compound_block(procedure));
-        assert!(contains_compound_block(
-            "BEGIN TRY\n  SELECT 1;\nEND TRY\nBEGIN CATCH\n  SELECT 2;\nEND CATCH;"
-        ));
-        assert!(contains_compound_block("BEGIN NOT ATOMIC SELECT 1; END;"));
-
-        for transaction in [
-            "BEGIN; SELECT 1; COMMIT;",
-            "BEGIN",
-            "BEGIN TRANSACTION; SELECT 1; COMMIT;",
-            "BEGIN TRAN; SELECT 1; COMMIT TRAN;",
-            "BEGIN WORK; SELECT 1; COMMIT;",
-            "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1; COMMIT;",
-            "BEGIN IMMEDIATE; SELECT 1; COMMIT;",
-        ] {
-            assert!(!contains_compound_block(transaction), "{transaction}");
-        }
-
-        assert!(!contains_compound_block(
-            "DO $$ BEGIN PERFORM 1; END $$; SELECT 1;"
-        ));
-        assert!(!contains_compound_block("SELECT 'BEGIN x'; SELECT 1;"));
-        assert!(contains_compound_block(
-            "CREATE PROCEDURE p AS BEGIN SELECT 1; SELECT 2; END;"
-        ));
-        assert!(contains_compound_block(
-            "IF @x = 1 BEGIN SELECT 1; SELECT 2; END"
-        ));
-
-        for identifier in [
-            "SELECT begin FROM t; SELECT 2;",
-            "SELECT t.begin, x FROM t; SELECT 2;",
-            "UPDATE t SET begin = 1 WHERE begin > 0; SELECT 2;",
-            "SELECT * FROM t ORDER BY begin DESC; SELECT 2;",
-            "SELECT begin AS started FROM t; SELECT 2;",
-        ] {
-            assert!(!contains_compound_block(identifier), "{identifier}");
-        }
-        assert!(!contains_compound_block("-- BEGIN x\nSELECT 1; SELECT 2;"));
-    }
-
-    #[test]
-    fn keywords_in_names_literals_and_comments_do_not_reclassify_reads() {
-        assert_safe_reads(&[
-            "SELECT updated_at, deleted, insert_count, created_by FROM t",
-            "SELECT * FROM t WHERE status = 'DELETE'",
-            "SELECT * FROM t WHERE note = 'drop it; insert into x'",
-            "SELECT \"update\", \"delete\" FROM \"insert\"",
-            "SELECT `update`, `into` FROM `delete`",
-            "SELECT [update] FROM [dbo].[delete]",
-            "SELECT t.update, t.into FROM t",
-            "SELECT 1 -- DELETE FROM t",
-            "SELECT /* DROP TABLE t */ 1",
-            "SELECT $$DELETE FROM t$$ AS body",
-            "SELECT $body$DELETE$body$ AS a, $$DROP$$ AS b",
-            "SELECT REPLACE(name, 'a', 'b'), TRUNCATE(price, 2) FROM t",
-            "SELECT * FROM t FOR SYSTEM_TIME AS OF '2020-01-01'",
-            "SELECT * FROM t FOR JSON PATH",
-            r"SELECT 'it''s' AS a, E'don\'t' AS b FROM t",
-            "WITH recent AS (SELECT * FROM t WHERE updated_at > now()) SELECT * FROM recent",
-            "(SELECT 1) UNION (SELECT 2)",
-        ]);
-    }
-
-    #[test]
-    fn database_administration_queries_require_admin_governance() {
-        for query in [
-            "SYSTEM SHUTDOWN",
-            "KILL QUERY WHERE query_id = 'abc'",
-            "OPTIMIZE TABLE events FINAL",
-            "ATTACH TABLE events",
-            "UNDROP TABLE events",
-            "MOVE USER alice TO another_access_storage",
-            "BACKUP DATABASE analytics TO Disk('backups', 'analytics.zip')",
-            "RESTORE DATABASE analytics FROM Disk('backups', 'analytics.zip')",
-        ] {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Admin,
-                "query must require admin governance: {query}"
-            );
-        }
-    }
-
-    #[test]
-    fn disruptive_administration_queries_require_destructive_governance() {
-        for query in [
-            "DETACH TABLE events",
-            "RENAME TABLE old TO new",
-            "EXCHANGE TABLES old AND new",
-        ] {
-            assert_eq!(
-                classify_sql_execution(query),
-                ExecutionClassification::Destructive,
-                "query must require destructive governance: {query}"
-            );
-        }
-    }
-
-    #[test]
-    fn dynamic_sql_requires_admin_governance() {
-        assert_classified(
-            &[
-                "DO $$ BEGIN EXECUTE 'DROP TABLE t'; END $$",
-                "EXEC('DROP TABLE t')",
-                "EXEC xp_cmdshell 'whoami'",
-                "EXECUTE sp_executesql N'DROP TABLE t'",
-            ],
-            ExecutionClassification::Admin,
-        );
-    }
-
-    #[test]
-    fn tsql_batches_without_semicolons_rate_as_their_most_dangerous_statement() {
-        assert_classified(
-            &[
-                "SELECT 1 EXEC xp_cmdshell 'x'",
-                "SELECT 1\nEXEC xp_cmdshell 'x'",
-                "INSERT INTO t VALUES (1) EXEC xp_cmdshell 'x'",
-            ],
-            ExecutionClassification::Admin,
-        );
-        assert_classified(
-            &["SELECT 1\nGO\nDROP TABLE t"],
-            ExecutionClassification::Destructive,
-        );
-    }
-
-    #[test]
-    fn file_writing_statements_require_admin_governance() {
-        assert_classified(
-            &[
-                "COPY t TO '/tmp/out.csv'",
-                "COPY (SELECT * FROM t) TO '/tmp/out.csv' (FORMAT CSV)",
-                "EXPORT DATABASE '/tmp/dump'",
-                "VACUUM INTO '/tmp/copy.db'",
-            ],
-            ExecutionClassification::Admin,
-        );
-    }
-
-    #[test]
-    fn copy_from_and_plain_vacuum_keep_their_class() {
-        assert_classified(
-            &["COPY t FROM '/tmp/in.csv'", "VACUUM"],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn side_effect_functions_escalate_to_admin() {
-        assert_classified(
-            &[
-                "SELECT dblink_exec('host=x', 'DROP TABLE t')",
-                "SELECT * FROM dblink('host=x', 'SELECT 1') AS r(a int)",
-                "SELECT dblink_connect('host=x')",
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity",
-                "SELECT pg_cancel_backend(1)",
-                "SELECT pg_reload_conf()",
-                "SELECT pg_read_file('/etc/passwd')",
-                "SELECT pg_read_binary_file('/etc/passwd')",
-                "SELECT pg_ls_dir('/')",
-                "SELECT lo_import('/etc/passwd')",
-                "SELECT lo_export(1, '/tmp/x')",
-                "SELECT lo_unlink(1)",
-                "SELECT pg_file_write('/tmp/x', 'y', false)",
-                "SELECT pg_catalog.pg_terminate_backend (1)",
-            ],
-            ExecutionClassification::Admin,
-        );
-    }
-
-    #[test]
-    fn sequence_functions_escalate_to_write() {
-        assert_classified(
-            &[
-                "SELECT setval('s', 1)",
-                "SELECT nextval('s')",
-                "SELECT pg_catalog.nextval('s')",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn dynamic_sql_and_function_words_in_ordinary_reads_do_not_reclassify() {
-        assert_safe_reads(&[
-            "SELECT * FROM t",
-            "SELECT 'EXEC' AS x",
-            "SELECT do_flag, exec_count FROM t",
-            "SELECT 1 -- EXEC xp_cmdshell 'x'",
-            "SELECT /* DO $$ x $$ */ 1",
-            "SELECT 'pg_terminate_backend(1)' AS f, 'COPY t TO x' AS g",
-            "SELECT pg_terminate_backend FROM t",
-            "SELECT t.exec FROM t",
-            "SELECT \"nextval\" FROM t",
-            "SELECT \"pg_terminate_backend\" FROM t",
-            "SELECT load_file, openrowset FROM t",
-            "SELECT * FROM t WHERE note = 'OPENROWSET(x) load_extension(y) INTO OUTFILE'",
-        ]);
-    }
-
-    #[test]
-    fn bare_tsql_procedure_calls_require_admin_governance() {
-        assert_classified(
-            &[
-                "xp_cmdshell 'whoami'",
-                "sp_executesql N'DROP TABLE t'",
-                "master..xp_cmdshell 'whoami'",
-                "[xp_cmdshell] 'whoami'",
-            ],
-            ExecutionClassification::Admin,
-        );
-    }
-
-    #[test]
-    fn quoted_side_effect_function_names_still_escalate() {
-        assert_classified(
-            &[
-                "SELECT \"pg_terminate_backend\"(1)",
-                "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')",
-            ],
-            ExecutionClassification::Admin,
-        );
-    }
-
-    #[test]
-    fn cte_upserts_keep_write_class() {
-        assert_classified(
-            &[
-                "WITH s AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM s ON CONFLICT (id) DO NOTHING",
-                "WITH s AS (SELECT 1 AS id) INSERT INTO t (id) SELECT id FROM s ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn side_effect_functions_escalate_in_every_statement_kind() {
-        assert_classified(
-            &[
-                "VALUES (pg_terminate_backend(1))",
-                "INSERT INTO t SELECT pg_read_file('/etc/passwd')",
-                "UPDATE t SET x = pg_reload_conf()",
-            ],
-            ExecutionClassification::Admin,
-        );
-        assert_classified(
-            &["INSERT INTO t VALUES (nextval('s'))"],
-            ExecutionClassification::Write,
-        );
-    }
-
-    #[test]
-    fn explain_without_analyze_does_not_escalate_for_function_calls() {
-        assert_eq!(
-            classify_sql_execution("EXPLAIN SELECT pg_terminate_backend(1)"),
-            ExecutionClassification::Metadata
-        );
-    }
-
-    #[test]
-    fn program_file_and_remote_access_requires_admin_governance() {
-        assert_classified(
-            &[
-                "COPY t FROM PROGRAM 'cmd'",
-                "SELECT * FROM t INTO OUTFILE '/tmp/x'",
-                "SELECT 1 INTO DUMPFILE '/tmp/x'",
-                "SELECT load_file('/etc/passwd')",
-                "SELECT load_extension('x')",
-                "SELECT * FROM OPENROWSET('SQLNCLI', 'srv', 'SELECT 1')",
-                "SELECT * FROM OPENQUERY(srv, 'SELECT 1')",
-                "SELECT * FROM OPENDATASOURCE('SQLNCLI', 'Data Source=x').db.dbo.t",
-                "INSTALL httpfs",
-                "LOAD httpfs",
-            ],
-            ExecutionClassification::Admin,
-        );
-    }
-
-    #[test]
-    fn known_statement_keywords_keep_their_write_class() {
-        assert_classified(
-            &[
-                "BEGIN",
-                "COMMIT",
-                "ROLLBACK",
-                "VALUES (1)",
-                "PRAGMA table_info(t)",
-                "CALL p()",
-                "LOCK TABLE t",
-                "ANALYZE t",
-                "REINDEX TABLE t",
-                "COMMENT ON TABLE t IS 'x'",
-            ],
-            ExecutionClassification::Write,
-        );
-    }
-}
+mod tests;

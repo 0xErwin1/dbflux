@@ -287,14 +287,18 @@ fn fallback_explain_is_safe(connection: &dyn Connection, text: &str) -> bool {
         classify_query_for_governance(language, query, Some(connection.language_service()))
     };
 
-    let starts_with_plan_keyword = text
+    // Text with no statement after its comments has nothing to plan, and an
+    // unterminated comment may hide a statement from this reading only.
+    let Some(head_word) = skip_leading_comments(text)
         .split(|character: char| !character.is_ascii_alphanumeric())
         .find(|word| !word.is_empty())
-        .is_some_and(|word| {
-            ["EXPLAIN", "ANALYZE", "ANALYSE", "DESC", "DESCRIBE"]
-                .iter()
-                .any(|keyword| word.eq_ignore_ascii_case(keyword))
-        });
+    else {
+        return false;
+    };
+
+    let starts_with_plan_keyword = ["EXPLAIN", "ANALYZE", "ANALYSE", "DESC", "DESCRIBE"]
+        .iter()
+        .any(|keyword| head_word.eq_ignore_ascii_case(keyword));
 
     if starts_with_plan_keyword {
         return false;
@@ -311,6 +315,51 @@ fn fallback_explain_is_safe(connection: &dyn Connection, text: &str) -> bool {
         classify(&format!("EXPLAIN {text}")),
         Class::Metadata | Class::Read
     )
+}
+
+/// Returns `text` without the whitespace, `--` line comments and `/* */`
+/// block comments before its first token. Block comments nest, as in
+/// PostgreSQL; an unterminated one swallows the rest of the text.
+fn skip_leading_comments(text: &str) -> &str {
+    let mut rest = text;
+
+    loop {
+        rest = rest.trim_start();
+
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.find('\n').map_or("", |end| &comment[end..]);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = skip_block_comment_body(comment);
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// `text` follows an opening `/*`; returns what follows its matching `*/`.
+fn skip_block_comment_body(text: &str) -> &str {
+    let mut depth = 1_usize;
+    let mut rest = text;
+
+    while depth > 0 {
+        let Some(position) = rest.find(['*', '/']) else {
+            return "";
+        };
+
+        let tail = &rest[position..];
+
+        if let Some(after) = tail.strip_prefix("*/") {
+            depth -= 1;
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("/*") {
+            depth += 1;
+            rest = after;
+        } else {
+            rest = &tail[1..];
+        }
+    }
+
+    rest
 }
 
 #[cfg(test)]
@@ -598,6 +647,59 @@ mod tests {
                     .executed_queries
                     .lock()
                     .expect("executed queries mutex poisoned")
+                    .is_empty(),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_explain_request_ignores_comments_before_the_statement_head() {
+        for query in [
+            "/* ANALYZE */ SELECT * FROM users",
+            "-- ANALYZE\nSELECT * FROM users",
+            "  /* a /* nested */ ANALYZE */ SELECT * FROM users",
+        ] {
+            let connection = Arc::new(TestConnection::new(None, false));
+            let request = ExplainRequest::new(TableRef::new("users")).with_query(query);
+
+            DbFluxServer::run_explain_request(connection.clone(), request, "Preview")
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+
+            assert_eq!(
+                connection
+                    .explain_queries
+                    .lock()
+                    .expect("explain queries mutex poisoned")
+                    .as_slice(),
+                [Some(query.to_string())],
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_explain_request_rejects_plan_statements_behind_comments() {
+        for query in [
+            "/* x */ ANALYZE DELETE FROM users",
+            "-- c\nEXPLAIN ANALYZE DELETE FROM users",
+            "/* a /* b */ c */ ANALYZE DELETE FROM users",
+            "/* x */ /* y */ (ANALYZE) DELETE FROM users",
+            "/* unterminated ANALYZE DELETE FROM users",
+        ] {
+            let connection = Arc::new(TestConnection::new(None, false));
+            let request = ExplainRequest::new(TableRef::new("users")).with_query(query);
+
+            DbFluxServer::run_explain_request(connection.clone(), request, "Preview")
+                .await
+                .expect_err(query);
+
+            assert!(
+                connection
+                    .explain_queries
+                    .lock()
+                    .expect("explain queries mutex poisoned")
                     .is_empty(),
                 "{query}"
             );
