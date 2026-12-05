@@ -1263,6 +1263,49 @@ fn a_late_duplicate_error_does_not_land_on_a_form_the_user_changed(cx: &mut Test
 }
 
 #[gpui::test]
+fn a_duplicate_rejected_after_another_snippet_was_opened_is_reported(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let other = snippet_with_prefix(&before, "cte");
+    let toasts = toast_count(&harness, window);
+
+    submit_new(&harness, window, "Mine", "sel", "SELECT 1");
+    select(&harness, window, &other.id);
+    window.run_until_parked();
+
+    assert_eq!(toast_count(&harness, window), toasts + 1);
+    assert_eq!(
+        last_toast_title(&harness, window),
+        Some("Another SQL snippet already uses the prefix sel".to_string())
+    );
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert!(section.errors.is_empty(), "no inline error on the other");
+        assert_eq!(section.editing_id.as_deref(), Some(other.id.as_str()));
+    });
+    assert_eq!(repository_rows(&harness, window), before);
+}
+
+#[gpui::test]
+fn a_duplicate_whose_field_was_edited_meanwhile_is_reported(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let toasts = toast_count(&harness, window);
+
+    submit_new(&harness, window, "Mine", "sel", "SELECT 1");
+    type_form(&harness, window, "Mine", "mine", "SELECT 1");
+    window.run_until_parked();
+
+    assert_eq!(toast_count(&harness, window), toasts + 1);
+    assert_eq!(
+        last_toast_title(&harness, window),
+        Some("Another SQL snippet already uses the prefix sel".to_string())
+    );
+    window.update(|_, cx| assert!(harness.section.read(cx).errors.is_empty()));
+    assert_eq!(repository_rows(&harness, window), before);
+}
+
+#[gpui::test]
 fn a_confirmed_delete_stores_clears_the_form_and_announces_when_the_executor_runs(
     cx: &mut TestAppContext,
 ) {

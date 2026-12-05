@@ -553,7 +553,8 @@ impl SnippetsSection {
     /// Shows the inline errors of a write that was rejected after it was
     /// submitted. An error stays on the form only while the snippet it was
     /// about is still open and the field still holds the rejected text; a
-    /// form the user already changed is left alone.
+    /// form the user already changed is left alone. A rejection that has no
+    /// form left to land on is reported instead, so it is never silent.
     fn show_late_errors(
         &mut self,
         mut errors: SnippetFormErrors,
@@ -561,7 +562,14 @@ impl SnippetsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let rejection = errors
+            .name
+            .clone()
+            .or_else(|| errors.prefix.clone())
+            .or_else(|| errors.body.clone());
+
         if self.editing_id != submission.editing_id {
+            self.report_rejection(rejection, cx);
             return;
         }
 
@@ -576,6 +584,7 @@ impl SnippetsSection {
             errors.body = None;
         }
         if errors.is_empty() {
+            self.report_rejection(rejection, cx);
             return;
         }
 
@@ -587,6 +596,12 @@ impl SnippetsSection {
         self.errors = errors;
         self.error_values = submission.values.clone();
         cx.notify();
+    }
+
+    fn report_rejection(&self, message: Option<String>, cx: &mut Context<Self>) {
+        if let Some(message) = message {
+            report_error(UserFacingError::new(ErrorKind::Storage, message), cx);
+        }
     }
 
     pub(super) fn request_delete_snippet(&mut self, id: String, cx: &mut Context<Self>) {

@@ -290,6 +290,27 @@ fn a_failed_warm_up_is_retried_by_a_read_and_reported_once_per_attempt(cx: &mut 
 }
 
 #[gpui::test]
+fn a_warm_up_that_fails_after_a_newer_operation_loaded_the_cache_reports_nothing(
+    cx: &mut TestAppContext,
+) {
+    let app_state = app_state(cx);
+    let failed = counter();
+    let loaded = fresh(cx, &app_state);
+    break_table(cx, &app_state);
+
+    cx.update(|cx| warm(&app_state, cx, reporter(&failed)));
+    app_state.update(cx, |state, _| {
+        let newer = state.snippets.next_operation();
+        assert!(state.snippets.apply_rows(newer.sequence, loaded.clone()));
+    });
+    cx.run_until_parked();
+
+    assert_eq!(failed.get(), 0, "the cache is loaded, so nothing failed");
+    assert!(app_state.read_with(cx, |state, _| state.snippets.is_loaded()));
+    assert_eq!(cached(cx, &app_state), loaded);
+}
+
+#[gpui::test]
 fn a_warm_up_that_lands_after_a_newer_write_keeps_it(cx: &mut TestAppContext) {
     let app_state = app_state(cx);
     let failed = counter();

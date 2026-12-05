@@ -108,6 +108,22 @@ impl Fixture<'_> {
             .update(|_, cx| document.read(cx).snippet_picker.is_some())
     }
 
+    fn picker_state(&mut self) -> (String, Vec<String>) {
+        let document = self.document.clone();
+        self.window.update(|_, cx| {
+            let open = document.read(cx).snippet_picker.as_ref().expect("open");
+            let picker = open.picker.read(cx);
+
+            (picker.query().to_string(), picker.listed_prefixes())
+        })
+    }
+
+    fn sql_snippet_count(&mut self) -> usize {
+        self.app_state.read_with(self.window, |state, _| {
+            state.snippets.snippets_for_language("sql").len()
+        })
+    }
+
     fn set_table(&mut self, statement: &str) {
         self.app_state.update(self.window, |state, _| {
             dbflux_storage::test_support::execute_batch(state.storage_runtime(), statement)
@@ -132,11 +148,16 @@ fn the_picker_lists_the_cached_snippets_of_the_editors_language(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn a_picker_opened_on_a_cold_cache_lists_nothing_and_stays_as_opened(cx: &mut TestAppContext) {
+fn a_picker_opened_on_a_cold_cache_lists_nothing_then_fills_in_keeping_the_query(
+    cx: &mut TestAppContext,
+) {
     let mut editor = open(cx, false);
 
     editor.open_picker();
+    editor.window.run_until_parked();
     assert!(editor.picker_is_open(), "the picker opens, empty");
+    editor.window.simulate_input("cnt");
+    assert_eq!(editor.picker_state(), ("cnt".to_string(), vec![]));
 
     let state = editor.app_state.clone();
     editor.window.update(|_, cx| {
@@ -146,16 +167,54 @@ fn a_picker_opened_on_a_cold_cache_lists_nothing_and_stays_as_opened(cx: &mut Te
     });
     editor.window.run_until_parked();
 
+    let (query, listed) = editor.picker_state();
+    assert_eq!(query, "cnt", "what the user typed is kept");
     assert_eq!(
-        editor.choose(),
-        "",
-        "an open picker keeps the list it opened with; the next one has the snippets"
+        listed.first().map(String::as_str),
+        Some("cnt"),
+        "the list is filled with the language's snippets and the query applied: {listed:?}"
     );
+    assert!(
+        listed.len() < editor.sql_snippet_count(),
+        "the query still filters the new list"
+    );
+    assert!(editor.choose().starts_with("SELECT COUNT"));
+}
 
-    editor.close_picker();
+#[gpui::test]
+fn a_picker_opened_on_a_loaded_cache_is_not_refreshed(cx: &mut TestAppContext) {
+    let mut editor = open(cx, true);
+
     editor.open_picker();
     editor.window.run_until_parked();
-    assert!(editor.choose().starts_with("SELECT COUNT"));
+    editor.window.simulate_input("cnt");
+    let before = editor.picker_state();
+    assert!(!before.1.is_empty());
+
+    let state = editor.app_state.clone();
+    editor.window.update(|_, cx| {
+        dbflux_ui_base::snippets::create_snippet(
+            &state,
+            dbflux_storage::SnippetDraft {
+                name: "Count more".to_string(),
+                prefix: "cnt2".to_string(),
+                language: "sql".to_string(),
+                body: "SELECT 1".to_string(),
+            },
+            cx,
+            |result, _| assert!(result.is_ok()),
+        );
+    });
+    editor.window.run_until_parked();
+    let state = editor.app_state.clone();
+    editor.window.update(|_, cx| {
+        state.update(cx, |_, cx| {
+            cx.emit(dbflux_ui_base::snippets::SnippetsWarmed)
+        });
+    });
+    editor.window.run_until_parked();
+
+    assert_eq!(editor.picker_state(), before, "the list is left as opened");
 }
 
 #[gpui::test]

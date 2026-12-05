@@ -39,7 +39,8 @@ struct Written<T> {
 /// manager's cache and emits [`SnippetsWarmed`]. Does nothing while a warm-up
 /// is in flight or once one succeeded. When the attempt fails, `on_failed`
 /// reports the error where the caller reports a listing failure, and a later
-/// request may try again.
+/// request may try again. A failure that leaves the cache loaded by a newer
+/// operation is not reported.
 pub fn warm(
     app_state: &Entity<AppStateEntity>,
     cx: &mut App,
@@ -72,8 +73,12 @@ pub fn warm(
         }
         Err(error) => {
             cx.update(|cx| {
-                app_state.update(cx, |state, _| state.snippets.warm_up_failed());
-                on_failed(&error, cx);
+                let left_unloaded =
+                    app_state.update(cx, |state, _| state.snippets.warm_up_failed());
+
+                if left_unloaded {
+                    on_failed(&error, cx);
+                }
             });
         }
     })

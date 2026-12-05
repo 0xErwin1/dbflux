@@ -104,11 +104,17 @@ impl SnippetManager {
         Some(self.next_operation())
     }
 
-    /// The warm-up failed: the next read request starts a new one.
-    pub fn warm_up_failed(&mut self) {
+    /// The warm-up failed: the next read request starts a new one. Returns
+    /// whether that left the cache not loaded; a newer operation may already
+    /// have loaded it.
+    pub fn warm_up_failed(&mut self) -> bool {
         if self.warm_up == WarmUp::InFlight {
             self.warm_up = WarmUp::Failed;
+
+            return true;
         }
+
+        false
     }
 
     /// Adopts `rows` as the cache unless it already holds a list from a later
