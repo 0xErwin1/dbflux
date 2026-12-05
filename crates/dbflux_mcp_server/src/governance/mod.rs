@@ -33,6 +33,46 @@ pub struct AuditDetails {
     pub query: Option<String>,
 }
 
+/// What a tool knows about its call before it runs, beyond the arguments the
+/// client sent.
+///
+/// `payload` is merged into the arguments the approval queue matches, so an
+/// approval covers exactly the data the tool will act on: a script's content
+/// hash, for example, which the arguments (a path) do not carry. `target` names
+/// what the call acts on and is merged into the `details_json` of the call's
+/// execution audit event, whether it succeeded or failed.
+#[derive(Debug, Default, Clone)]
+pub struct CallBinding {
+    pub payload: serde_json::Map<String, serde_json::Value>,
+    pub target: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub(crate) fn content_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// `arguments` with the entries of `extension` added. A call whose arguments
+/// are not an object (none were recorded) matches on the extension alone.
+fn merge_payload(
+    arguments: serde_json::Value,
+    extension: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    if extension.is_empty() {
+        return arguments;
+    }
+
+    let mut merged = match arguments {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    merged.extend(extension.clone());
+
+    serde_json::Value::Object(merged)
+}
+
 tokio::task_local! {
     /// Arguments of the MCP tool call being served, set by
     /// `DbFluxServer::call_tool` for the duration of the call. A call that a
@@ -153,6 +193,31 @@ impl GovernanceMiddleware {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(CallToolResult, AuditDetails), McpError>>,
     {
+        self.authorize_and_execute_bound(
+            tool_id,
+            connection_id,
+            classification,
+            CallBinding::default(),
+            handler,
+        )
+        .await
+    }
+
+    /// Like [`Self::authorize_and_execute_audited`], for a call whose approval
+    /// and audit record must cover more than the client's arguments: see
+    /// [`CallBinding`].
+    pub async fn authorize_and_execute_bound<F, Fut>(
+        &self,
+        tool_id: &str,
+        connection_id: Option<&str>,
+        classification: ExecutionClassification,
+        binding: CallBinding,
+        handler: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(CallToolResult, AuditDetails), McpError>>,
+    {
         let mcp_enabled_for_connection = if let Some(conn_id) = connection_id {
             self.state.is_mcp_enabled_for_connection(conn_id).await
         } else {
@@ -166,20 +231,7 @@ impl GovernanceMiddleware {
 
         let mut runtime = self.state.runtime.write().await;
 
-        let trusted_clients_dto = runtime.list_trusted_clients().map_err(|e| {
-            McpError::internal_error(format!("Failed to list trusted clients: {}", e), None)
-        })?;
-
-        let clients: Vec<dbflux_policy::TrustedClient> = trusted_clients_dto
-            .into_iter()
-            .map(|dto| dbflux_policy::TrustedClient {
-                id: dto.id,
-                name: dto.name,
-                issuer: dto.issuer,
-                active: dto.active,
-            })
-            .collect();
-        let trusted_clients = dbflux_policy::TrustedClientRegistry::new(clients);
+        let trusted_clients = trusted_client_registry(&runtime)?;
 
         let assignments = runtime.policy_assignments_for_engine();
         let roles = runtime.roles_for_engine();
@@ -206,7 +258,7 @@ impl GovernanceMiddleware {
                 &trusted_clients,
                 &policy_engine,
                 &auth_request,
-                current_tool_call_arguments(),
+                merge_payload(current_tool_call_arguments(), &binding.payload),
                 now_epoch_ms(),
             )
             .map_err(|e| McpError::internal_error(format!("Authorization error: {}", e), None))?;
@@ -222,10 +274,109 @@ impl GovernanceMiddleware {
         }
 
         let (result, audit_result) = self
-            .execute_and_audit(tool_id, connection_id, classification, &outcome, handler)
+            .execute_and_audit(
+                tool_id,
+                connection_id,
+                classification,
+                &outcome,
+                &binding.target,
+                handler,
+            )
             .await;
         audit_result?;
         result
+    }
+
+    /// Refuses a call from a client the server would reject anyway, before the
+    /// tool does anything with side effects (opening a connection runs
+    /// PreConnect hooks and reads the keyring).
+    ///
+    /// It checks, without connecting, that the client is trusted, that MCP is
+    /// enabled for the connection and that the policy does not deny `tool_id`
+    /// at every one of `classifications`: the classes the call may turn out to
+    /// have, as the tool cannot know the exact one yet. A refusal is recorded
+    /// as the same denied `mcp_authorize` event the full authorization records,
+    /// carrying the first of `classifications`. A call that passes records
+    /// nothing: it is authorized again, with its exact classification and the
+    /// approval flow, once the tool has what it needs. A policy that routes the
+    /// call to approval passes here for the same reason; nothing is queued by
+    /// the gate.
+    pub async fn refuse_before_connect(
+        &self,
+        tool_id: &str,
+        connection_id: &str,
+        classifications: &[ExecutionClassification],
+    ) -> Result<(), McpError> {
+        let Some(first) = classifications.first().copied() else {
+            return Ok(());
+        };
+        let mcp_enabled_for_connection = self
+            .state
+            .is_mcp_enabled_for_connection(connection_id)
+            .await;
+
+        let runtime = self.state.runtime.read().await;
+        let trusted_clients = trusted_client_registry(&runtime)?;
+        let policy_engine = dbflux_policy::PolicyEngine::new(
+            runtime.policy_assignments_for_engine(),
+            runtime.roles_for_engine(),
+            runtime.policies_for_engine(),
+        );
+
+        let identity = dbflux_policy::ClientIdentity {
+            client_id: self.state.client_id.clone(),
+            issuer: None,
+        };
+        let trusted = matches!(
+            trusted_clients.evaluate(&identity),
+            dbflux_policy::TrustedClientMatch::Trusted { .. }
+        );
+
+        // The policy is evaluated only for a client and connection that already
+        // pass: a refusal for trust or MCP must be audited even when the policy
+        // cannot be evaluated (a stale binding to a deleted role).
+        if trusted && mcp_enabled_for_connection {
+            let mut every_class_denied = true;
+            for classification in classifications {
+                let decision = policy_engine
+                    .evaluate(&dbflux_policy::PolicyEvaluationRequest {
+                        actor_id: self.state.client_id.clone(),
+                        connection_id: connection_id.to_string(),
+                        tool_id: tool_id.to_string(),
+                        classification: *classification,
+                    })
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Authorization error: {}", e), None)
+                    })?;
+                every_class_denied &= matches!(decision, dbflux_policy::PolicyDecision::Deny(_));
+            }
+
+            if !every_class_denied {
+                return Ok(());
+            }
+        }
+
+        let outcome = dbflux_mcp::server::authorization::authorize_request(
+            &trusted_clients,
+            &policy_engine,
+            runtime.audit_service(),
+            &AuthorizationRequest {
+                identity: RequestIdentity {
+                    client_id: self.state.client_id.clone(),
+                    issuer: None,
+                },
+                connection_id: connection_id.to_string(),
+                tool_id: tool_id.to_string(),
+                classification: first,
+                mcp_enabled_for_connection,
+                read_only_connection: false,
+                correlation_id: None,
+            },
+            now_epoch_ms(),
+        )
+        .map_err(|e| McpError::internal_error(format!("Authorization error: {}", e), None))?;
+
+        Err(authorization_error(&outcome))
     }
 
     /// Runs the authorized handler and audits it. Under the `telemetry`
@@ -238,6 +389,7 @@ impl GovernanceMiddleware {
         connection_id: Option<&str>,
         classification: ExecutionClassification,
         outcome: &AuthorizationOutcome,
+        target: &serde_json::Map<String, serde_json::Value>,
         handler: F,
     ) -> (Result<CallToolResult, McpError>, Result<(), McpError>)
     where
@@ -280,7 +432,14 @@ impl GovernanceMiddleware {
         };
 
         let audit_result = self
-            .audit_execution_with_details(tool_id, connection_id, &result, outcome, &audit_details)
+            .audit_execution_with_details(
+                tool_id,
+                connection_id,
+                &result,
+                outcome,
+                &audit_details,
+                target,
+            )
             .await;
 
         if let Some(tracking) = tracking {
@@ -373,6 +532,7 @@ impl GovernanceMiddleware {
         result: &Result<CallToolResult, McpError>,
         outcome: &AuthorizationOutcome,
         audit_details: &AuditDetails,
+        target: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), McpError> {
         let runtime = self.state.runtime.read().await;
         let audit_service = runtime.audit_service();
@@ -402,7 +562,7 @@ impl GovernanceMiddleware {
                     .with_connection_id(conn_id);
                 ctx.apply_to(&mut event);
 
-                let mut map = serde_json::Map::new();
+                let mut map = target.clone();
                 map.insert(
                     "content_count".to_string(),
                     serde_json::json!(call_result.content.len()),
@@ -433,7 +593,7 @@ impl GovernanceMiddleware {
                     .with_connection_id(conn_id);
                 ctx.apply_to(&mut event);
 
-                event = event.with_error("handler_error", &error_msg);
+                event = with_target_details(event.with_error("handler_error", &error_msg), target);
 
                 audit_service.record(event).map_err(|e| {
                     McpError::internal_error(format!("Execution audit error: {}", e), None)
@@ -455,7 +615,10 @@ impl GovernanceMiddleware {
                     .with_connection_id(conn_id);
                 ctx.apply_to(&mut event);
 
-                event = event.with_error("handler_error", mcp_error.message.to_string());
+                event = with_target_details(
+                    event.with_error("handler_error", mcp_error.message.to_string()),
+                    target,
+                );
 
                 audit_service.record(event).map_err(|e| {
                     McpError::internal_error(format!("Execution audit error: {}", e), None)
@@ -465,6 +628,52 @@ impl GovernanceMiddleware {
 
         Ok(())
     }
+}
+
+/// Every classification, from the least to the most privileged: what a call
+/// may be when its tool cannot tell yet.
+pub(crate) const EVERY_CLASSIFICATION: [ExecutionClassification; 7] = [
+    ExecutionClassification::Metadata,
+    ExecutionClassification::Read,
+    ExecutionClassification::Write,
+    ExecutionClassification::Destructive,
+    ExecutionClassification::AdminSafe,
+    ExecutionClassification::Admin,
+    ExecutionClassification::AdminDestructive,
+];
+
+/// The trusted clients the runtime knows, as the registry the policy engine
+/// checks identities against.
+fn trusted_client_registry(
+    runtime: &dbflux_mcp::McpRuntime,
+) -> Result<dbflux_policy::TrustedClientRegistry, McpError> {
+    let clients = runtime.list_trusted_clients().map_err(|e| {
+        McpError::internal_error(format!("Failed to list trusted clients: {}", e), None)
+    })?;
+
+    Ok(dbflux_policy::TrustedClientRegistry::new(
+        clients
+            .into_iter()
+            .map(|dto| dbflux_policy::TrustedClient {
+                id: dto.id,
+                name: dto.name,
+                issuer: dto.issuer,
+                active: dto.active,
+            })
+            .collect(),
+    ))
+}
+
+/// `event` with the call's target as its `details_json`, when it has one.
+fn with_target_details(
+    event: EventRecord,
+    target: &serde_json::Map<String, serde_json::Value>,
+) -> EventRecord {
+    if target.is_empty() {
+        return event;
+    }
+
+    event.with_details_json(serde_json::Value::Object(target.clone()).to_string())
 }
 
 /// Whether the GUI is told the call failed.

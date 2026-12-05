@@ -1505,7 +1505,7 @@ async fn authorize_on(
 
 /// Asserts that `result` is the successful "queued for approval" result and
 /// returns its pending execution id.
-fn queued_pending_id(result: &CallToolResult) -> String {
+pub(crate) fn queued_pending_id(result: &CallToolResult) -> String {
     assert_eq!(result.is_error, Some(false), "queued is not an error");
     let data = result
         .structured_content
@@ -1691,6 +1691,54 @@ async fn unreadable_profile_store_still_allows_a_read() {
     assert!(handler_ran);
 }
 
+/// An untrusted client whose binding still names a deleted custom role is
+/// refused as untrusted and audited; the stale role must not turn the refusal
+/// into an unaudited policy error.
+#[tokio::test]
+async fn an_untrusted_client_with_a_stale_role_binding_is_refused_and_audited() {
+    let (mut state, connection_id) = state_with_profile(false).await;
+    state.client_id = "stranger".to_string();
+    state
+        .runtime
+        .write()
+        .await
+        .save_connection_policy_assignment_mut(dbflux_mcp::ConnectionPolicyAssignmentDto {
+            connection_id: connection_id.clone(),
+            assignments: vec![dbflux_policy::ConnectionPolicyAssignment {
+                actor_id: "stranger".to_string(),
+                scope: dbflux_policy::PolicyBindingScope {
+                    connection_id: connection_id.clone(),
+                },
+                role_ids: vec!["custom/deleted".to_string()],
+                policy_ids: vec![],
+            }],
+        })
+        .expect("assignment should save");
+
+    let error = GovernanceMiddleware::new(state.clone())
+        .refuse_before_connect(
+            "execute_script",
+            &connection_id,
+            &[ExecutionClassification::Read],
+        )
+        .await
+        .expect_err("an untrusted client is refused");
+
+    assert!(
+        error.message.contains("trusted"),
+        "the refusal names the trust failure: {}",
+        error.message
+    );
+    let events = audit_events(&state).await;
+    assert!(
+        events.iter().any(|event| {
+            event.action.as_deref() == Some("mcp_authorize")
+                && event.error_code.as_deref() == Some("untrusted_client")
+        }),
+        "the refusal is audited: {events:#?}"
+    );
+}
+
 #[test]
 fn watch_command_is_ready_to_run_and_quotes_unsafe_paths() {
     use std::path::Path;
@@ -1742,4 +1790,164 @@ fn an_audit_failure_is_reported_as_a_failed_call() {
         "the client receives the audit error, so the call failed"
     );
     assert!(reported_as_failed(&handler_failed, &audited));
+}
+
+/// A driver that counts how often the server asks it to open a connection, so a
+/// test can prove a call was refused before it reached the connect path (which
+/// is where PreConnect hooks and keyring reads happen).
+#[derive(Clone)]
+pub(crate) struct CountingDriver {
+    inner: dbflux_test_support::FakeDriver,
+    connects: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingDriver {
+    pub(crate) fn new(inner: dbflux_test_support::FakeDriver) -> Self {
+        Self {
+            inner,
+            connects: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn connects(&self) -> usize {
+        self.connects.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_connect(&self) {
+        self.connects
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl dbflux_core::DbDriver for CountingDriver {
+    fn kind(&self) -> dbflux_core::DbKind {
+        self.inner.kind()
+    }
+
+    fn metadata(&self) -> &dbflux_core::DriverMetadata {
+        self.inner.metadata()
+    }
+
+    fn driver_key(&self) -> dbflux_core::DriverKey {
+        self.inner.driver_key()
+    }
+
+    fn form_definition(&self) -> &dbflux_core::DriverFormDef {
+        self.inner.form_definition()
+    }
+
+    fn build_config(
+        &self,
+        values: &dbflux_core::FormValues,
+    ) -> Result<dbflux_core::DbConfig, dbflux_core::DbError> {
+        self.inner.build_config(values)
+    }
+
+    fn extract_values(&self, config: &dbflux_core::DbConfig) -> dbflux_core::FormValues {
+        self.inner.extract_values(config)
+    }
+
+    fn connect_with_secrets(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+        password: Option<&dbflux_core::secrecy::SecretString>,
+        ssh_secret: Option<&dbflux_core::secrecy::SecretString>,
+    ) -> Result<Box<dyn dbflux_core::Connection>, dbflux_core::DbError> {
+        self.record_connect();
+        self.inner
+            .connect_with_secrets(profile, password, ssh_secret)
+    }
+
+    fn connect_with_overrides(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+        overrides: &dbflux_core::ConnectionOverrides,
+    ) -> Result<Box<dyn dbflux_core::Connection>, dbflux_core::DbError> {
+        self.record_connect();
+        self.inner.connect_with_overrides(profile, overrides)
+    }
+
+    fn test_connection(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+    ) -> Result<(), dbflux_core::DbError> {
+        self.inner.test_connection(profile)
+    }
+}
+
+/// A test state whose only connection is `profile`, served by `driver`, with the
+/// built-in admin role assigned to the test client on it: reads run, every
+/// mutating class needs approval.
+pub(crate) async fn state_with_driver(
+    driver: Arc<dyn dbflux_core::DbDriver>,
+    profile: dbflux_core::ConnectionProfile,
+) -> ServerState {
+    let mut state = create_test_state();
+    let connection_id = profile.id.to_string();
+
+    state.driver_registry = Arc::new(std::collections::HashMap::from([(
+        profile.driver_id(),
+        driver,
+    )]));
+    state.profile_manager.write().await.add(profile);
+    state
+        .runtime
+        .write()
+        .await
+        .save_connection_policy_assignment_mut(dbflux_mcp::ConnectionPolicyAssignmentDto {
+            connection_id: connection_id.clone(),
+            assignments: vec![dbflux_policy::ConnectionPolicyAssignment {
+                actor_id: "test-client".to_string(),
+                scope: dbflux_policy::PolicyBindingScope { connection_id },
+                role_ids: vec!["builtin/admin".to_string()],
+                policy_ids: vec![],
+            }],
+        })
+        .expect("assignment should save");
+
+    state
+}
+
+/// Gives `profile` a PreConnect hook that creates a file, and returns the
+/// directory holding it with the file's path. A refused call must leave the
+/// file absent: connecting is what runs PreConnect hooks.
+pub(crate) fn add_pre_connect_sentinel(
+    profile: &mut dbflux_core::ConnectionProfile,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().expect("sentinel directory");
+    let sentinel = directory.path().join("pre-connect-ran");
+    let hook: dbflux_core::ConnectionHook = serde_json::from_value(serde_json::json!({
+        "kind": "command",
+        "command": "touch",
+        "args": [sentinel.to_string_lossy()],
+    }))
+    .expect("sentinel hook");
+
+    profile.hooks = Some(dbflux_core::ConnectionHooks {
+        pre_connect: vec![hook],
+        ..Default::default()
+    });
+
+    (directory, sentinel)
+}
+
+/// Every audit event the state's runtime recorded, oldest first.
+pub(crate) async fn audit_events(state: &ServerState) -> Vec<dbflux_audit::AuditEventDto> {
+    let runtime = state.runtime.read().await;
+    let mut events = runtime
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("query the audit log");
+    events.sort_by_key(|event| event.id);
+    events
+}
+
+/// Approves a pending execution the way the DBFlux UI does.
+pub(crate) async fn approve_as_person(state: &ServerState, pending_id: &str) {
+    state
+        .runtime
+        .write()
+        .await
+        .approve_pending_execution_with_origin_mut(pending_id, "local", EventOrigin::local())
+        .expect("a person should be able to approve the pending execution");
 }

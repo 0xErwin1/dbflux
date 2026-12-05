@@ -132,7 +132,7 @@ Claude: I can see the following MCP tools available: connect, list_connections, 
 |------|-------------|----------------|
 | `select_data` | Query data with WHERE clause, optionally across joined tables | Read |
 | `count_records` | Count records matching filter | Read |
-| `aggregate_data` | Aggregate data (COUNT, SUM, AVG, MIN, MAX) | Read |
+| `aggregate_data` | Aggregate data (COUNT, SUM, AVG, MIN, MAX); `limit` defaults to 100 and is capped at 10000 | Read |
 
 #### Joins in `select_data`
 
@@ -199,12 +199,16 @@ See [DDL Safety Guide](./docs/DDL_SAFETY.md) for detailed classification rules.
 |------|-------------|----------------|
 | `list_scripts` | List saved scripts | Metadata |
 | `get_script` | Get script content | Metadata |
-| `create_script` | Create new script file | Write |
-| `update_script` | Update script content | Write |
+| `create_script` | Create new query-language script file (`sql`, `js`, `mongodb`, `redis`, `red`, `cypher`, `cyp`, `influxql`, `flux`, `cql`, `cwli`, `ppl`; any case) | Write |
+| `update_script` | Update the content of an existing query-language script | Write |
 | `delete_script` | Delete script file | Destructive |
 | `execute_script` | Execute script against connection | Read / Write / Destructive |
 
 `execute_script` classifies the script body. A script classified as `Read` or `Metadata` runs where the database rejects data modification for the session: a read-only transaction on PostgreSQL, Redshift and MySQL/MariaDB, `PRAGMA query_only` on SQLite, and `readonly = 2` on ClickHouse. Where the driver cannot provide that, or the connection is already inside a transaction, the script is governed as a `Write`, so the policy approves or denies it like any other write. This does not stop functions with external effects, such as PostgreSQL `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend` and advisory locks, or MySQL `GET_LOCK` and user-defined functions. Least-privilege database credentials remain the real boundary.
+
+An approval of `execute_script` covers the exact script content: the call is matched on the SHA-256 of the content that runs, so rewriting the file after an approval queues a new pending execution instead of running. The server reads the script once and runs the bytes it hashed. A client that is not trusted, or a connection without MCP enabled, is refused and audited before any connection is opened, so no PreConnect hook runs and no secret is read. Results are capped at 10000 rows, the same cap `select_data` and `aggregate_data` use.
+
+`create_script` and `update_script` only handle query-language files. A Lua, Python or shell script (`lua`, `py`, `sh`, `bash`, `ps1`, ...) is rejected with an error that lists the allowed extensions, because DBFlux runs those with the user's full capabilities when the user opens them.
 
 ### Approval & Audit
 
