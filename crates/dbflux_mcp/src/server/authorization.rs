@@ -34,6 +34,10 @@ pub const APPROVAL_REQUIRED_CODE: &str = "approval_required";
 /// execution.
 pub const SELF_APPROVAL_FORBIDDEN_CODE: &str = "self_approval_forbidden";
 
+/// Deny code returned when the actor already has the maximum number of
+/// pending approvals and the call could not be queued.
+pub const PENDING_APPROVAL_LIMIT_CODE: &str = "pending_approval_limit_reached";
+
 /// Tools that resolve pending executions. They are denied to every MCP
 /// client whatever its policies say: approvals are resolved by a person in
 /// the DBFlux UI, never by the agent whose calls are waiting.
@@ -83,6 +87,9 @@ pub enum ApprovalResolution {
     Granted { pending_id: String },
     /// The call was added to the pending execution queue.
     Queued { pending_id: String },
+    /// The actor already has the most pending approvals allowed, so the call
+    /// was not queued and is denied with `reason`.
+    LimitReached { reason: String },
     /// The call only creates or reads approval-queue entries, so it runs
     /// without being queued itself.
     Exempt,
@@ -419,6 +426,22 @@ fn resolve_approval(
                 correlation_id: Some(correlation_id.to_string()),
                 actor_id: request.identity.client_id.clone(),
                 pending_execution_id: Some(pending_id),
+                approved_execution_id: None,
+            },
+        ),
+        Some(ApprovalResolution::LimitReached { reason }) => (
+            EventOutcome::Failure,
+            serde_json::json!({
+                "classification": classification,
+                "decision": "approval_limit_reached",
+            }),
+            AuthorizationOutcome {
+                allowed: false,
+                deny_code: Some(PENDING_APPROVAL_LIMIT_CODE),
+                deny_reason: Some(reason),
+                correlation_id: Some(correlation_id.to_string()),
+                actor_id: request.identity.client_id.clone(),
+                pending_execution_id: None,
                 approved_execution_id: None,
             },
         ),

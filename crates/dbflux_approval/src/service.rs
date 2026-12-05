@@ -6,10 +6,14 @@ use uuid::Uuid;
 
 use crate::store::{
     ExecutionPlan, PendingExecution, PendingExecutionStore, PendingStatus, PendingStoreError,
+    approval_matches_plan,
 };
 
 /// Default approval TTL: 24 hours in milliseconds.
 pub const DEFAULT_APPROVAL_TTL_MS: i64 = 86_400_000;
+
+/// Most pending, unexpired approvals one actor may have queued at once.
+pub const MAX_PENDING_PER_ACTOR: usize = 20;
 
 /// Longest rejection reason kept, in characters. Longer reasons are truncated.
 pub const MAX_REJECTION_REASON_CHARS: usize = 500;
@@ -56,6 +60,11 @@ pub enum ApprovalError {
     PendingNotFound(Uuid),
     #[error("pending execution is not in pending state: {0}")]
     InvalidTransition(Uuid),
+    #[error(
+        "per-actor limit of {limit} pending approvals reached for '{actor_id}': \
+         resolve or wait for expiry of existing pending approvals before requesting more"
+    )]
+    PendingLimitReached { actor_id: String, limit: usize },
     #[error(transparent)]
     Store(#[from] PendingStoreError),
 }
@@ -96,6 +105,27 @@ impl ApprovalService {
         &mut self,
         plan: &ExecutionPlan,
     ) -> Result<PendingExecution, ApprovalError> {
+        let pending = self.store.list_pending()?;
+
+        if let Some(existing) = pending
+            .iter()
+            .find(|entry| approval_matches_plan(&entry.plan, plan))
+        {
+            return Ok(existing.clone());
+        }
+
+        let queued_for_actor = pending
+            .iter()
+            .filter(|entry| entry.plan.actor_id == plan.actor_id)
+            .count();
+
+        if queued_for_actor >= MAX_PENDING_PER_ACTOR {
+            return Err(ApprovalError::PendingLimitReached {
+                actor_id: plan.actor_id.clone(),
+                limit: MAX_PENDING_PER_ACTOR,
+            });
+        }
+
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -182,6 +212,97 @@ mod tests {
 
     fn service() -> ApprovalService {
         ApprovalService::new(Arc::new(InMemoryPendingExecutionStore::default()))
+    }
+
+    fn plan_for(actor_id: &str, index: usize) -> ExecutionPlan {
+        ExecutionPlan {
+            actor_id: actor_id.to_string(),
+            payload: serde_json::json!({"query": format!("delete from t where id = {index}")}),
+            ..sample_plan()
+        }
+    }
+
+    #[test]
+    fn identical_pending_request_returns_the_existing_entry() {
+        let mut service = service();
+
+        let first = service
+            .request_execution(&sample_plan())
+            .expect("first request should succeed");
+        let second = service
+            .request_execution(&sample_plan())
+            .expect("identical request should succeed");
+
+        assert_eq!(first.id, second.id);
+        assert_eq!(service.list_pending().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn pending_request_is_not_deduplicated_across_actors_or_payloads() {
+        let mut service = service();
+
+        let first = service.request_execution(&sample_plan()).expect("first");
+        let other_actor = service
+            .request_execution(&plan_for("bob", 0))
+            .expect("other actor");
+        let other_payload = service
+            .request_execution(&plan_for("alice", 1))
+            .expect("other payload");
+
+        assert_ne!(first.id, other_actor.id);
+        assert_ne!(first.id, other_payload.id);
+        assert_eq!(service.list_pending().expect("list").len(), 3);
+    }
+
+    #[test]
+    fn request_beyond_the_per_actor_limit_is_rejected_without_affecting_others() {
+        let mut service = service();
+
+        for index in 0..super::MAX_PENDING_PER_ACTOR {
+            service
+                .request_execution(&plan_for("alice", index))
+                .expect("request within the limit should succeed");
+        }
+
+        let result = service.request_execution(&plan_for("alice", super::MAX_PENDING_PER_ACTOR));
+        let error = result.expect_err("the 21st distinct request must be rejected");
+        assert!(matches!(
+            error,
+            super::ApprovalError::PendingLimitReached { limit: 20, .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "per-actor limit of 20 pending approvals reached for 'alice': \
+             resolve or wait for expiry of existing pending approvals before requesting more"
+        );
+        assert_eq!(service.list_pending().expect("list").len(), 20);
+
+        service
+            .request_execution(&plan_for("bob", 0))
+            .expect("another actor is unaffected by alice's limit");
+
+        service
+            .request_execution(&plan_for("alice", 0))
+            .expect("an identical request still returns the existing entry at the limit");
+        assert_eq!(service.list_pending().expect("list").len(), 21);
+    }
+
+    #[test]
+    fn expired_pending_entries_do_not_count_toward_the_limit() {
+        let mut service = service();
+        service.set_ttl_ms(1);
+
+        for index in 0..super::MAX_PENDING_PER_ACTOR {
+            service
+                .request_execution(&plan_for("alice", index))
+                .expect("request should succeed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        service.set_ttl_ms(super::DEFAULT_APPROVAL_TTL_MS);
+
+        service
+            .request_execution(&plan_for("alice", 100))
+            .expect("expired entries must not count");
     }
 
     #[test]
