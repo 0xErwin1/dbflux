@@ -25,8 +25,11 @@ pub(crate) fn to_json_content<T: Serialize>(value: &T) -> Result<ContentBlock, E
         })
 }
 
-#[allow(dead_code)]
-pub(crate) fn json_to_sql_literal(value: &serde_json::Value, _dialect: &dyn SqlDialect) -> String {
+/// Render a JSON value as a SQL literal through the dialect's own literal
+/// rules. Strings go through `value_to_literal`, not a hand-rolled quote
+/// doubling: dialects such as MySQL treat `\` as an escape, so `a\' , x`
+/// would otherwise close the string early.
+pub(crate) fn json_to_sql_literal(value: &serde_json::Value, dialect: &dyn SqlDialect) -> String {
     match value {
         serde_json::Value::Null => "NULL".to_string(),
         serde_json::Value::Bool(b) => {
@@ -37,15 +40,15 @@ pub(crate) fn json_to_sql_literal(value: &serde_json::Value, _dialect: &dyn SqlD
             }
         }
         serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        serde_json::Value::String(s) => dialect.value_to_literal(&Value::Text(s.clone())),
         serde_json::Value::Array(arr) => {
             let items: Vec<String> = arr
                 .iter()
-                .map(|v| json_to_sql_literal(v, _dialect))
+                .map(|v| json_to_sql_literal(v, dialect))
                 .collect();
             format!("({})", items.join(", "))
         }
-        serde_json::Value::Object(_) => "'{}'".to_string(), // Empty object as literal
+        serde_json::Value::Object(_) => dialect.value_to_literal(&Value::Json(value.to_string())),
     }
 }
 
@@ -241,6 +244,85 @@ mod tests {
     use super::*;
     use dbflux_core::{ColumnKind, ColumnMeta, QueryResult, Value};
     use std::time::Duration;
+
+    /// A MySQL-shaped dialect: `escape_string` only doubles quotes (exactly like
+    /// the real one), while `value_to_literal` hex-encodes text that carries a
+    /// quote or backslash so it is correct under every `sql_mode`.
+    struct MysqlLikeDialect;
+
+    impl SqlDialect for MysqlLikeDialect {
+        fn quote_identifier(&self, name: &str) -> String {
+            format!("`{name}`")
+        }
+
+        fn qualified_table(&self, _schema: Option<&str>, table: &str) -> String {
+            self.quote_identifier(table)
+        }
+
+        fn value_to_literal(&self, value: &Value) -> String {
+            match value {
+                Value::Text(text) | Value::Json(text) => {
+                    if text
+                        .chars()
+                        .any(|c| c == '\'' || c == '\\' || c.is_control())
+                    {
+                        let hex: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
+                        format!("X'{hex}'")
+                    } else {
+                        format!("'{text}'")
+                    }
+                }
+                other => format!("{other:?}"),
+            }
+        }
+
+        fn escape_string(&self, text: &str) -> String {
+            text.replace('\'', "''")
+        }
+
+        fn placeholder_style(&self) -> dbflux_core::PlaceholderStyle {
+            dbflux_core::PlaceholderStyle::QuestionMark
+        }
+    }
+
+    #[test]
+    fn json_to_sql_literal_keeps_backslash_quote_inside_one_mysql_string() {
+        let literal = json_to_sql_literal(&serde_json::json!("a\\' , x"), &MysqlLikeDialect);
+
+        assert_eq!(literal, "X'615c27202c2078'");
+    }
+
+    #[test]
+    fn json_to_sql_literal_escapes_nested_strings_through_the_dialect() {
+        let literal = json_to_sql_literal(&serde_json::json!(["a\\'", "ok"]), &MysqlLikeDialect);
+        assert_eq!(literal, "(X'615c27', 'ok')");
+
+        let object = json_to_sql_literal(&serde_json::json!({"k": "v'"}), &MysqlLikeDialect);
+        assert!(object.starts_with("X'"), "object literal: {object}");
+    }
+
+    #[test]
+    fn json_to_sql_literal_keeps_default_dialect_output() {
+        let dialect = dbflux_core::DefaultSqlDialect;
+
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!("it's"), &dialect),
+            "'it''s'"
+        );
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!(null), &dialect),
+            "NULL"
+        );
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!(true), &dialect),
+            "TRUE"
+        );
+        assert_eq!(json_to_sql_literal(&serde_json::json!(42), &dialect), "42");
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!([1, "a"]), &dialect),
+            "(1, 'a')"
+        );
+    }
 
     #[cfg(feature = "telemetry")]
     #[tokio::test]

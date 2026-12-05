@@ -5,7 +5,8 @@
 use dbflux_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnInfo,
     ColumnKind, CreateIndexRequest, DbError, DdlRejection, DropColumnRequest, DropIndexRequest,
-    PlaceholderStyle, ReindexRequest, SqlDialect, TableInfo, Value, validate_ddl_fragment,
+    PlaceholderStyle, ReindexRequest, SqlDialect, TableInfo, Value, validate_column_type,
+    validate_ddl_fragment,
 };
 use turso_serverless::Value as TursoValue;
 
@@ -14,6 +15,10 @@ pub struct TursoDialect;
 pub(crate) static TURSO_DIALECT: TursoDialect = TursoDialect;
 
 impl SqlDialect for TursoDialect {
+    fn allows_typeless_columns(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -387,17 +392,24 @@ impl CodeGenerator for TursoCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        // SQLite allows a column with no declared type and introspection
+        // reports it as an empty type name, so only a non-empty one is parsed.
+        if !req.type_name.is_empty() {
+            validate_column_type(req.type_name, "column type")?;
+        }
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
 
         let table = self.qualified(req.schema_name, req.table_name);
         let mut sql = format!(
-            "ALTER TABLE {table} ADD COLUMN {} {}",
+            "ALTER TABLE {table} ADD COLUMN {}",
             self.quote(req.column_name),
-            req.type_name
         );
+        if !req.type_name.is_empty() {
+            sql.push(' ');
+            sql.push_str(req.type_name);
+        }
         if !req.nullable {
             sql.push_str(" NOT NULL");
         }
@@ -635,6 +647,46 @@ mod tests {
             TURSO_DIALECT
                 .build_upsert_statement(None, "t", &assignments, &[], &[])
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn code_generator_adds_a_typeless_column_but_rejects_bad_types() {
+        let request = AddColumnRequest {
+            schema_name: None,
+            table_name: "t",
+            column_name: "c",
+            type_name: "",
+            nullable: true,
+            default: None,
+        };
+        assert_eq!(
+            TURSO_CODE_GENERATOR.generate_add_column(&request).unwrap(),
+            vec!["ALTER TABLE \"t\" ADD COLUMN \"c\";".to_string()]
+        );
+        let smuggled = AddColumnRequest {
+            type_name: "int, DROP COLUMN x",
+            ..request
+        };
+        assert!(TURSO_CODE_GENERATOR.generate_add_column(&smuggled).is_err());
+    }
+
+    #[test]
+    fn turso_declares_typeless_columns_for_the_mcp_type_gate() {
+        assert!(TURSO_DIALECT.allows_typeless_columns());
+        assert!(
+            dbflux_core::validate_dialect_column_type("", "column type", &TURSO_DIALECT).is_ok()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type("  ", "column type", &TURSO_DIALECT).is_err()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type(
+                "int, DROP COLUMN x",
+                "column type",
+                &TURSO_DIALECT
+            )
+            .is_err()
         );
     }
 
