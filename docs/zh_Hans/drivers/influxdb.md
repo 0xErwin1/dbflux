@@ -83,6 +83,7 @@
 
 ## 限制
 
+- **只读检查是词法层面的** — 只读配置文件和 MCP `read_query` 通过读取文本而不是解析来评定 InfluxQL 和 Flux。`SELECT ... INTO`、`;` 之后的写入或破坏性语句（之后的读取仍是读取）、Flux `to()`、`host:` 参数，以及不在纯包短名单（`array`、`date`、`dict`、`influxdata/influxdb/schema`、`interpolate`、`json`、`math`、`regexp`、`strings`、`timezone`、`types`）内的 Flux import，都会被评为高于读取。无害的文本也会被拒绝，例如包含引号的正则表达式字面量。数据库令牌或角色仍然是边界。
 - `execute()` 将 `QueryRequest::limit` 作为扁平化结果上的单一预算执行，但只在读取完整 HTTP 响应之后。对语句超时以及实例指标或检查器查询上的行数上限，它会在分派前返回 `NotSupported`。
 
 - **不支持查询取消** —— `cancel()` 返回 `NotSupported`；进行中的查询无法从界面中止（未声明 `QUERY_CANCELLATION`）。
