@@ -7,6 +7,7 @@
 
 use crate::{
     DbFluxServer,
+    governance::{AuditDetails, CallBinding},
     helper::{IntoErrorData, to_json_content},
     state::ServerState,
 };
@@ -46,7 +47,9 @@ pub struct CreateScriptParams {
     #[schemars(description = "Script content")]
     pub content: String,
 
-    #[schemars(description = "File extension (e.g., 'sql', 'js', 'lua', 'py', 'sh')")]
+    #[schemars(
+        description = "File extension of a query language: sql, js (MongoDB shell), mongodb, redis, red, cypher, cyp, influxql, flux, cql, cwli or ppl. Lua, Python and shell scripts cannot be created"
+    )]
     pub extension: String,
 
     #[schemars(description = "Optional subfolder path (relative to scripts root)")]
@@ -219,7 +222,9 @@ impl DbFluxServer {
             .await
     }
 
-    #[tool(description = "Update script content")]
+    #[tool(
+        description = "Update the content of an existing query-language script (sql, js, redis, ...); other script types cannot be edited"
+    )]
     async fn update_script(
         &self,
         Parameters(params): Parameters<UpdateScriptParams>,
@@ -290,6 +295,23 @@ impl DbFluxServer {
             .await
             .map_err(|e| e.into_error_data())?;
 
+        // The hash covers the exact buffer that is classified, approved and run:
+        // the file is read once, so a rewrite after this point changes nothing
+        // about this call and a rewrite before the next one changes the hash an
+        // approval was given for.
+        let content_sha256 = crate::governance::content_sha256(content.as_bytes());
+
+        // Refuse a client that cannot run this before a connection is opened,
+        // which runs PreConnect hooks and reads the keyring. The exact
+        // classification needs the connection's language service, so the gate
+        // uses the one the language alone gives.
+        let gate_classes = gate_classifications(Self::detect_execution_classification(
+            &content, &language, None,
+        ));
+        self.governance
+            .refuse_before_connect("execute_script", &params.connection_id, &gate_classes)
+            .await?;
+
         // Non-query script languages (Lua/Python/Bash) are always classified
         // as Admin without needing a connection; only resolve one for
         // languages that actually run a query.
@@ -330,12 +352,14 @@ impl DbFluxServer {
 
         let governance = &self.governance;
         let connection_id = params.connection_id.as_str();
+        let script_path = params.path.as_str();
 
         govern_script_attempts(classification, read_only, |classification, read_only| {
             let state = state.clone();
             let content = content.clone();
             let language = language.clone();
             let connection_id = connection_id.to_string();
+            let binding = script_binding(script_path, &content_sha256, classification);
 
             async move {
                 let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -343,10 +367,11 @@ impl DbFluxServer {
                 let handler_connection_id = connection_id.clone();
 
                 let result = governance
-                    .authorize_and_execute(
+                    .authorize_and_execute_bound(
                         "execute_script",
                         Some(&connection_id),
                         classification,
+                        binding,
                         move || async move {
                             let outcome = Self::execute_script_impl(
                                 state,
@@ -360,9 +385,10 @@ impl DbFluxServer {
                             .map_err(|e| e.into_error_data())?;
 
                             match outcome {
-                                ScriptOutcome::Completed(value) => {
-                                    Ok(CallToolResult::success(vec![to_json_content(&value)?]))
-                                }
+                                ScriptOutcome::Completed(value) => Ok((
+                                    CallToolResult::success(vec![to_json_content(&value)?]),
+                                    AuditDetails::default(),
+                                )),
                                 ScriptOutcome::ReadOnlyRefused(reason) => {
                                     if let Ok(mut slot) = handler_refusal.lock() {
                                         *slot = Some(reason.clone());
@@ -383,6 +409,47 @@ impl DbFluxServer {
         })
         .await
     }
+}
+
+/// The classes a script governed as `classification` may be authorized as: a
+/// read is governed as a write on a driver that cannot enforce read-only
+/// execution (see [`govern_read_only`]).
+fn gate_classifications(classification: ExecutionClassification) -> Vec<ExecutionClassification> {
+    match classification {
+        ExecutionClassification::Read | ExecutionClassification::Metadata => {
+            vec![classification, ExecutionClassification::Write]
+        }
+        other => vec![other],
+    }
+}
+
+/// What an `execute_script` approval and audit record bind to: the script's
+/// path and the hash of the exact content that runs, and the classification it
+/// is governed as. An approval given for one hash does not cover another.
+fn script_binding(
+    path: &str,
+    content_sha256: &str,
+    classification: ExecutionClassification,
+) -> CallBinding {
+    let mut binding = CallBinding::default();
+
+    binding.payload.insert(
+        "content_sha256".to_string(),
+        serde_json::json!(content_sha256),
+    );
+    binding.payload.insert(
+        "classification".to_string(),
+        serde_json::json!(format!("{classification:?}")),
+    );
+    binding
+        .target
+        .insert("path".to_string(), serde_json::json!(path));
+    binding.target.insert(
+        "content_sha256".to_string(),
+        serde_json::json!(crate::governance::audit_digest(content_sha256)),
+    );
+
+    binding
 }
 
 /// What running a script's query produced.
@@ -483,7 +550,7 @@ async fn run_script_query(
     let request = QueryRequest {
         sql: query.to_string(),
         params: Vec::new(),
-        limit: None,
+        limit: Some(crate::tools::read::SelectDataParams::MAX_LIMIT),
         offset: None,
         statement_timeout: None,
         database: None,
@@ -515,6 +582,26 @@ async fn run_script_query(
     }
 
     Ok(ScriptOutcome::Completed(serialize_query_result(&result)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scripts root a test uses instead of the user's data directory. Tests run
+    /// on a current-thread runtime, so the thread that sets it serves the call.
+    static TEST_SCRIPTS_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the managed scripts directory every script tool works in.
+fn open_scripts_directory() -> Result<dbflux_core::ScriptsDirectory, String> {
+    #[cfg(test)]
+    if let Some(root) = TEST_SCRIPTS_ROOT.with(|slot| slot.borrow().clone()) {
+        return dbflux_core::ScriptsDirectory::new_at(root)
+            .map_err(|e| format!("Failed to initialize scripts directory: {}", e));
+    }
+
+    dbflux_core::ScriptsDirectory::new()
+        .map_err(|e| format!("Failed to initialize scripts directory: {}", e))
 }
 
 /// Resolves a client-supplied path against the scripts root.
@@ -568,8 +655,38 @@ fn ensure_resolves_inside_root(root: &Path, path: &Path) -> Result<(), String> {
     Err(OUTSIDE_SCRIPTS_ROOT.to_string())
 }
 
+/// The extensions of the query languages a script may have, the ones
+/// `QueryLanguage::from_path` maps to a language that runs against a database.
+/// The script tools never create or edit anything else (Lua, Python, shell...):
+/// those run with the user's full capabilities when the user opens them.
+const QUERY_SCRIPT_EXTENSIONS: [&str; 12] = [
+    "sql", "js", "mongodb", "redis", "red", "cypher", "cyp", "influxql", "flux", "cql", "cwli",
+    "ppl",
+];
+
+/// Whether `file_name` ends in the extension of a query language, in any case.
+fn has_query_script_extension(file_name: &str) -> bool {
+    !matches!(
+        QueryLanguage::from_path(Path::new(file_name)),
+        None | Some(QueryLanguage::Lua | QueryLanguage::Python | QueryLanguage::Bash)
+    )
+}
+
+/// Rejects a script file whose extension is not a query language's.
+fn validate_script_extension(file_name: &str) -> Result<(), String> {
+    if has_query_script_extension(file_name) {
+        return Ok(());
+    }
+
+    Err(format!(
+        "Scripts must be query-language files; allowed extensions: {}",
+        QUERY_SCRIPT_EXTENSIONS.join(", ")
+    ))
+}
+
 /// Rejects a script name or extension that is not a single plain path segment,
-/// since both are joined into the file name of the created script.
+/// since both are joined into the file name of the created script, and a file
+/// that would not be a query-language script.
 fn validate_script_file_name(name: &str, extension: &str) -> Result<(), String> {
     let is_single_segment = |value: &str| {
         let mut components = Path::new(value).components();
@@ -584,7 +701,13 @@ fn validate_script_file_name(name: &str, extension: &str) -> Result<(), String> 
         return Err("Script name and extension must not contain path separators".to_string());
     }
 
-    Ok(())
+    // The file name `ScriptsDirectory::create_file` builds: a name with a dot is
+    // kept whole, so it, not the extension argument, decides the file type.
+    if name.contains('.') {
+        validate_script_extension(name)
+    } else {
+        validate_script_extension(&format!("{name}.{extension}"))
+    }
 }
 
 // Implementation methods
@@ -596,10 +719,7 @@ impl DbFluxServer {
         _state: ServerState,
         subfolder: Option<&str>,
     ) -> Result<Vec<ScriptEntryDto>, String> {
-        use dbflux_core::ScriptsDirectory;
-
-        let scripts_dir = ScriptsDirectory::new()
-            .map_err(|e| format!("Failed to initialize scripts directory: {}", e))?;
+        let scripts_dir = open_scripts_directory()?;
         let root = scripts_dir.root_path();
 
         // Determine the directory to list
@@ -648,10 +768,7 @@ impl DbFluxServer {
         _state: ServerState,
         script_path: &str,
     ) -> Result<ScriptContentDto, String> {
-        use dbflux_core::ScriptsDirectory;
-
-        let scripts_dir = ScriptsDirectory::new()
-            .map_err(|e| format!("Failed to initialize scripts directory: {}", e))?;
+        let scripts_dir = open_scripts_directory()?;
         let root = scripts_dir.root_path();
         let full_path = resolve_in_scripts_root(root, script_path)?;
 
@@ -695,10 +812,7 @@ impl DbFluxServer {
         extension: &str,
         folder: Option<&str>,
     ) -> Result<ScriptCreatedDto, String> {
-        use dbflux_core::ScriptsDirectory;
-
-        let mut scripts_dir = ScriptsDirectory::new()
-            .map_err(|e| format!("Failed to initialize scripts directory: {}", e))?;
+        let mut scripts_dir = open_scripts_directory()?;
         let root = scripts_dir.root_path().to_path_buf();
 
         // Determine parent directory
@@ -752,10 +866,7 @@ impl DbFluxServer {
         script_path: &str,
         content: &str,
     ) -> Result<ScriptUpdatedDto, String> {
-        use dbflux_core::ScriptsDirectory;
-
-        let scripts_dir = ScriptsDirectory::new()
-            .map_err(|e| format!("Failed to initialize scripts directory: {}", e))?;
+        let scripts_dir = open_scripts_directory()?;
         let root = scripts_dir.root_path();
         let full_path = resolve_in_scripts_root(root, script_path)?;
 
@@ -766,6 +877,8 @@ impl DbFluxServer {
         if !full_path.is_file() {
             return Err("Path is not a file".to_string());
         }
+
+        validate_script_extension(&full_path.to_string_lossy())?;
 
         std::fs::write(&full_path, content)
             .map_err(|e| format!("Failed to write script: {}", e))?;
@@ -778,10 +891,7 @@ impl DbFluxServer {
 
     #[allow(dead_code)]
     async fn delete_script_impl(_state: ServerState, script_path: &str) -> Result<(), String> {
-        use dbflux_core::ScriptsDirectory;
-
-        let mut scripts_dir = ScriptsDirectory::new()
-            .map_err(|e| format!("Failed to initialize scripts directory: {}", e))?;
+        let mut scripts_dir = open_scripts_directory()?;
         let root = scripts_dir.root_path();
         let full_path = resolve_in_scripts_root(root, script_path)?;
 
@@ -801,10 +911,7 @@ impl DbFluxServer {
         _state: &ServerState,
         script_path: &str,
     ) -> Result<(String, QueryLanguage), String> {
-        use dbflux_core::ScriptsDirectory;
-
-        let scripts_dir = ScriptsDirectory::new()
-            .map_err(|e| format!("Failed to initialize scripts directory: {}", e))?;
+        let scripts_dir = open_scripts_directory()?;
         let root = scripts_dir.root_path();
         let full_path = resolve_in_scripts_root(root, script_path)?;
 
@@ -895,6 +1002,9 @@ impl DbFluxServer {
         run_script_query(conn, query, classification, read_only).await
     }
 }
+
+#[cfg(test)]
+mod governed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -995,6 +1105,70 @@ mod tests {
     fn accepts_a_plain_file_name_and_extension() {
         assert!(validate_script_file_name("weekly", "sql").is_ok());
         assert!(validate_script_file_name("weekly.sql", "sql").is_ok());
+    }
+
+    #[test]
+    fn accepts_every_query_language_extension_in_any_case() {
+        for extension in super::QUERY_SCRIPT_EXTENSIONS {
+            assert!(
+                validate_script_file_name("job", extension).is_ok(),
+                "{extension} must be accepted"
+            );
+            assert!(
+                validate_script_file_name("job", &extension.to_uppercase()).is_ok(),
+                "{extension} must be accepted in upper case"
+            );
+        }
+        assert!(validate_script_file_name("job", "Sql").is_ok());
+    }
+
+    #[test]
+    fn rejects_extensions_that_are_not_a_query_language() {
+        for extension in [
+            "lua", "py", "sh", "bash", "zsh", "ps1", "rb", "pl", "LUA", "Sh", "exe", "txt",
+        ] {
+            let error = validate_script_file_name("job", extension)
+                .expect_err(&format!("{extension:?} must be rejected"));
+
+            assert!(
+                error.contains("sql") && error.contains("redis") && error.contains("js"),
+                "the error must name the allowed extensions: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_name_that_carries_its_own_non_query_extension() {
+        // `ScriptsDirectory::create_file` keeps a name that contains a dot as the
+        // whole file name, so the extension argument does not decide the file type.
+        for name in ["job.lua", "job.sql.sh", "job.v2", ".lua"] {
+            assert!(
+                validate_script_file_name(name, "sql").is_err(),
+                "{name:?} must be rejected"
+            );
+        }
+        assert!(validate_script_file_name("job.sql", "lua").is_ok());
+    }
+
+    #[test]
+    fn the_listed_extensions_are_the_query_languages_the_script_mapping_knows() {
+        for extension in super::QUERY_SCRIPT_EXTENSIONS {
+            let language = dbflux_core::QueryLanguage::from_path(std::path::Path::new(&format!(
+                "x.{extension}"
+            )));
+            assert!(
+                matches!(
+                    language,
+                    Some(ref language) if !matches!(
+                        language,
+                        dbflux_core::QueryLanguage::Lua
+                            | dbflux_core::QueryLanguage::Python
+                            | dbflux_core::QueryLanguage::Bash
+                    )
+                ),
+                "{extension} is not a query language: {language:?}"
+            );
+        }
     }
 
     #[test]

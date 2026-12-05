@@ -30,7 +30,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    execution::DriverWork, governance::AuditDetails, helper::to_json_content, server::DbFluxServer,
+    execution::DriverWork,
+    governance::{AuditDetails, CallBinding},
+    helper::to_json_content,
+    server::DbFluxServer,
     state::ServerState,
 };
 
@@ -506,6 +509,17 @@ impl DbFluxServer {
         let item_id = params.item_id.clone();
         let action_id = params.action_id.clone();
 
+        // Opening the connection runs PreConnect hooks and reads the keyring, so a
+        // client that could not run this action at any class is refused first. The
+        // action's exact class needs the connection and is authorized below.
+        self.governance
+            .refuse_before_connect(
+                "run_root_section_action",
+                &connection_id,
+                &crate::governance::EVERY_CLASSIFICATION,
+            )
+            .await?;
+
         let connection = Self::root_section_connection(state, &connection_id).await?;
 
         // The declaration is read before authorization because the policy decision
@@ -534,11 +548,21 @@ impl DbFluxServer {
             Self::require_declared_item(&connection, &section_id, &item_id).await?;
         }
 
+        let mut binding = CallBinding::default();
+        binding
+            .target
+            .insert("section_id".to_string(), json!(section_id));
+        binding.target.insert("item_id".to_string(), json!(item_id));
+        binding
+            .target
+            .insert("action_id".to_string(), json!(action_id));
+
         self.governance
-            .authorize_and_execute_audited(
+            .authorize_and_execute_bound(
                 "run_root_section_action",
                 Some(&params.connection_id),
                 classification,
+                binding,
                 move || async move {
                     if !item_is_checkable_early {
                         Self::require_declared_item(&connection, &section_id, &item_id).await?;

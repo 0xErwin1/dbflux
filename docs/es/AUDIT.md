@@ -90,6 +90,17 @@ La validación la aplica `AuditService::validate_event()` antes de almacenar:
 | `SecretStore`          | `connection_id`, `object_type` (id del almacén), `object_id` (nombre del secreto) |
 | `Governance`, `System` | Sin campos adicionales                                                  |
 
+### Objetivo de la ejecución MCP
+
+Los eventos `mcp_tool_execute`, `mcp_tool_execute_failed`, `script_execute` y `script_execute_failed` de las tools siguientes registran en `details_json`, junto a `content_count`, sobre qué actuó la llamada. Los campos también están presentes en las ejecuciones fallidas.
+
+| Tool | Campos de `details_json` |
+|------|--------------------------|
+| `execute_script` | `path` (relativa a la raíz de scripts) y `content_sha256`, el SHA-256 del contenido exacto del script que se ejecutó |
+| `run_root_section_action` | `section_id`, `item_id` y `action_id` |
+
+`content_sha256` se escribe como cuatro grupos de 16 caracteres hexadecimales separados por guiones, porque la redacción de abajo reemplaza cualquier secuencia de 32 o más caracteres hexadecimales; quita los guiones para obtener el hash. El mismo hash forma parte de lo que una persona aprueba para `execute_script`: reescribir el script después de una aprobación convierte la siguiente llamada en una nueva ejecución pendiente.
+
 ## Privacidad y redacción
 
 Por defecto, `AuditService` se ejecuta con estos ajustes:
