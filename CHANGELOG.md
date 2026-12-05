@@ -103,6 +103,7 @@ All notable changes to DBFlux will be documented in this file.
 
 * **Grid edits no longer place values inside quoted names** — Saving a change from the data grid or the query builder put a cell value wherever a `?`, `$1` or `@p1` appeared, including inside a quoted table or column name such as `"id?"`. A value written into a name could change which rows an `UPDATE` or `DELETE` touched. Placeholders inside quoted names and string literals are now left as they are.
 * **MySQL database and table names with a backtick are escaped** — Switching database and reading a table's indexes put the name between backticks without escaping a backtick inside it, so a database or table whose name contains one could run extra SQL when its schema was expanded. The name is now escaped.
+* **MCP schema changes validate column types and CHECK conditions** — The type of an added, altered or created column must now be a column type (`numeric(10,2)`, `timestamp with time zone`, `text[]`, `Array(Nullable(String))`, `varchar(10) CHARACTER SET utf8mb4`, …), so a value such as `int, DROP COLUMN x` no longer runs a second action under an `admin_safe` change, and a `CHECK` condition can no longer close its parentheses to add actions. String `DEFAULT` values follow the dialect's quoting, so a backslash can no longer end a MySQL string early. `RENAME COLUMN` is classified `admin`, as documented.
 
 ## [0.10.2] - 2026-11-19
 
