@@ -570,8 +570,8 @@ connection_manager:
       hide_passphrase: Hide passphrase
     hint:
       no_native_picker: No native file picker on this system — type or paste the bundle path above.
-      external_refs: External value references travel as-is
-      external_refs_body: SSM, Secrets Manager, and environment references are imported unchanged and resolved against this machine at connect time.
+      external_refs: Listed value references are read on this machine
+      external_refs_body: "When you connect, each reference listed above (environment variable, file, dotenv, SSM or Secrets Manager) is read on this machine, and a reference that fills the password is sent to the host the bundle names. Import only bundles you trust."
       leave_empty_skip: Leave empty to skip.
       select_profile_or_skip: "Select a profile or skip:"
     modal_title: Import
@@ -597,6 +597,11 @@ connection_manager:
         one: "%{count} value may be required after import — secrets omitted from the bundle can be entered or skipped."
         many: "%{count} values may be required after import — secrets omitted from the bundle can be entered or skipped."
       driver_not_installed_banner: One or more connections reference a driver not installed on this machine and will be skipped.
+      hooks_disabled_banner: "Imported hooks are disabled"
+      hooks_disabled_body: "Hooks from a bundle never run until you enable them in the connection's Hooks tab. Read each one below first."
+      hooks_title: "Hooks in “%{name}”"
+      value_refs_title_host: "“%{name}” reads these on this machine and sends them to %{host}"
+      value_refs_title: "“%{name}” reads these on this machine and sends them to the host it names"
     conflict_kind:
       auth_profile: Auth profile
       ssh_tunnel: SSH tunnel

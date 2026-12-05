@@ -456,6 +456,29 @@ rutas, así que escribe la ruta absoluta ya expandida.
 
 ---
 
+## Importar un paquete de conexiones
+
+**Import connections** en el Connection Manager lee un archivo de paquete de
+conexiones. Un paquete puede incluir hooks y referencias de valores, y ambos
+actúan en tu máquina al conectar, así que la vista previa de la importación los
+lista antes de guardar nada:
+
+- Los **hooks** se listan por conexión con su fase y el comando y los argumentos
+  que ejecutan (o el script o el código Lua). Un hook de un paquete siempre se
+  importa **desactivado**, diga lo que diga el paquete. No se ejecuta nada hasta
+  que lo leas y lo actives en la pestaña Hooks de la conexión.
+- Las **referencias de valores** se listan por conexión con el campo que
+  rellenan, su origen (`env`, `file`, `dotenv`, `secret`, `parameter`, `auth` o
+  `literal`) y lo que leen: la variable, la ruta del archivo, la clave de dotenv
+  o el proveedor y el localizador. Al conectar, cada una se lee en esta máquina,
+  y la referencia que rellena la contraseña se envía al host que indica el
+  paquete.
+
+Importa solo paquetes de personas de confianza y lee la vista previa antes de
+continuar.
+
+---
+
 ## Modo formulario vs. URI directa
 
 La mayoría de los drivers relacionales te permiten indicar los detalles de

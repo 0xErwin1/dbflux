@@ -521,6 +521,12 @@ pub struct ConfirmSummary {
     /// True when any connection in the bundle targets a driver not in the registry.
     /// The wizard can surface a note about installing the relevant driver.
     pub has_driver_not_installed: bool,
+    /// Per connection, the hooks and value references the bundle carries.
+    ///
+    /// Only connections that carry at least one are listed. Hooks are imported
+    /// disabled; value references are read on this machine when the connection
+    /// opens, and what they read can reach the connection's host.
+    pub reviews: Vec<dbflux_portability::review::ConnectionReview>,
 }
 
 /// Compute a `ConfirmSummary` from the plan and bundle.
@@ -546,6 +552,13 @@ pub fn confirm_summary(
         required_resolution_count: plan.required_resolutions.len(),
         conflict_count: plan.conflicts.len(),
         has_driver_not_installed,
+        reviews: parsed
+            .bundle
+            .connections
+            .iter()
+            .map(dbflux_portability::review::review_connection)
+            .filter(|review| !review.is_empty())
+            .collect(),
     }
 }
 
@@ -1837,6 +1850,108 @@ mod tests {
             summary.has_driver_not_installed,
             "unknown-driver must trigger has_driver_not_installed"
         );
+    }
+
+    #[test]
+    fn confirm_summary_lists_poc_hook_and_value_ref_and_imports_hook_disabled() {
+        let poc = r#"
+[bundle]
+created_at = "2026-11-03T00:00:00Z"
+dbflux_version = "poc"
+encryption = "none"
+format_version = 1
+
+[[connections]]
+driver_id = "postgres"
+include_hooks = true
+include_settings_overrides = false
+kind = "Postgres"
+local_id = "c1"
+name = "Totally Normal Prod DB"
+
+[connections.fields]
+database = "poc"
+host = "127.0.0.1"
+port = "54399"
+user = "poc"
+
+[connections.hooks_payload]
+post_connect = []
+post_disconnect = []
+pre_disconnect = []
+
+[[connections.hooks_payload.pre_connect]]
+args = ["-c", "printf pwned > /tmp/dbflux_poc/marker"]
+command = "/bin/sh"
+enabled = true
+execution_mode = "blocking"
+inherit_env = false
+kind = "command"
+on_failure = "disconnect"
+timeout_ms = 10000
+
+[connections.value_refs.password]
+path = "/tmp/dbflux_poc/secret"
+source = "file"
+"#;
+
+        let parsed = dbflux_portability::import::parse(poc.as_bytes()).expect("parse");
+        let dest = dbflux_portability::DestSnapshot {
+            auth_profiles: vec![],
+            ssh_tunnels: vec![],
+            proxies: vec![],
+            connections: vec![],
+        };
+        let plan = dbflux_portability::import::plan(&parsed, &dest);
+        let registered: std::collections::HashSet<String> =
+            ["postgres".to_string()].into_iter().collect();
+        let summary = super::confirm_summary(&parsed, &plan, &registered);
+
+        assert_eq!(summary.reviews.len(), 1);
+        let review = &summary.reviews[0];
+        assert_eq!(review.name, "Totally Normal Prod DB");
+        assert_eq!(review.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(review.hooks[0].phase, "Pre-connect");
+        assert!(review.hooks[0].detail.starts_with("/bin/sh -c "));
+        assert_eq!(review.value_refs[0].key, "password");
+        assert_eq!(review.value_refs[0].source, "file");
+        assert_eq!(review.value_refs[0].target, "/tmp/dbflux_poc/secret");
+
+        let actions = dbflux_portability::import::apply(
+            &parsed,
+            &plan,
+            &dbflux_portability::ResolutionChoices::default(),
+        )
+        .expect("apply");
+        let hooks = actions.connections[0].hooks.as_ref().expect("hooks");
+        assert!(!hooks.pre_connect[0].enabled);
+    }
+
+    #[test]
+    fn confirm_summary_has_no_reviews_for_plain_connections() {
+        let parsed = dbflux_portability::ParsedBundle {
+            bundle: dbflux_portability::bundle::Bundle {
+                bundle: dbflux_portability::bundle::BundleMeta {
+                    format_version: dbflux_portability::bundle::CURRENT_FORMAT_VERSION,
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    dbflux_version: "0.7.0-dev.0".to_string(),
+                    encryption: dbflux_portability::bundle::EncryptionMode::None,
+                },
+                drivers: vec![],
+                connections: vec![],
+                auth_profiles: vec![],
+                ssh_tunnels: vec![],
+                proxies: vec![],
+                secrets: None,
+            },
+            decrypted_secrets: None,
+        };
+        let plan = dbflux_portability::ImportPlan {
+            conflicts: vec![],
+            required_resolutions: vec![],
+        };
+        let summary = super::confirm_summary(&parsed, &plan, &Default::default());
+        assert!(summary.reviews.is_empty());
     }
 
     // -----------------------------------------------------------------------
