@@ -188,7 +188,7 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 
 一次批准只执行一次调用。再次重复调用会排入新的请求，修改任何参数也是如此。被驳回的调用永远不会执行。批准在调用排队 24 小时后失效。
 
-审批队列按执行者设有上限。请求一个与已在待处理且未过期的调用完全相同（相同执行者、连接、工具和参数）的调用时，会返回那条待处理记录，而不会再创建一条。每个执行者最多可有 20 条待处理且未过期的批准；第 21 个不同的请求会被拒绝，错误消息说明已达到每个执行者 20 条待处理批准的上限，并提示处理现有项或等待其过期。该拒绝会作为 outcome 为 `failure` 的 `mcp_authorize` 事件写入审计。已过期的条目不计入上限。
+审批队列按执行者设有上限。请求一个与已在待处理且未过期的调用完全相同（相同执行者、连接、工具和参数）的调用时，会返回那条待处理记录，而不会再创建一条。每个执行者最多可有 20 条待处理且未过期的批准；第 21 个不同的请求会被拒绝，错误消息说明已达到每个执行者 20 条待处理批准的上限，并提示处理现有项或等待其过期。在策略 Ask 路径上，该拒绝会作为 outcome 为 `failure` 的 `mcp_authorize` 事件写入审计。达到上限的显式 `request_execution` 调用会作为 outcome 为 `failure` 的 `mcp_tool_execute_failed` 事件写入审计。已过期的条目不计入上限。上限和去重由各个运行时针对共享的 `dbflux.db` 执行，跨运行时并非原子操作：两个运行时同时读取队列时都可能新增条目，因此某个执行者可能短暂超过 20 条待处理批准，或出现重复条目。
 
 `wait_for_approval` 会返回 `next_action`：`approved` 为 `repeat_identical_call`，`rejected` 与 `expired` 为 `do_not_retry`，`still_pending` 为 `call_wait_for_approval_again`。`get_pending_execution` 也会报告同样的真实状态（`approved`、`rejected`、`expired`），而不是未找到，但智能体应优先使用 `wait_for_approval` 而不是轮询。
 
