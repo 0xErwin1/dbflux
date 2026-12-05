@@ -570,8 +570,8 @@ connection_manager:
       hide_passphrase: 隐藏口令
     hint:
       no_native_picker: 此系统没有原生文件选择器 — 请在上方输入或粘贴捆绑包路径。
-      external_refs: 外部值引用将原样保留
-      external_refs_body: SSM、AWS 云密钥管理和环境变量引用将原样导入，并在连接时由本机解析。
+      external_refs: 所列的值引用将在本机读取
+      external_refs_body: "连接时，上面列出的每个引用（环境变量、文件、dotenv、SSM 或 AWS 云密钥管理）都会在本机读取，填充密码的引用所读取的内容会发送到该连接使用的主机。请只导入你信任的捆绑包。"
       leave_empty_skip: 留空以跳过。
       select_profile_or_skip: 选择一个配置文件或跳过：
     modal_title: 导入
@@ -597,6 +597,11 @@ connection_manager:
         one: "导入后可能有 %{count} 个值需要提供 — 捆绑包中省略的密钥可输入或跳过。"
         many: "导入后可能有 %{count} 个值需要提供 — 捆绑包中省略的密钥可输入或跳过。"
       driver_not_installed_banner: 一个或多个连接引用了本机未安装的驱动，将被跳过。
+      hooks_disabled_banner: "导入的钩子已被禁用"
+      hooks_disabled_body: "捆绑包中的钩子在你于该连接的“钩子”标签页中启用之前不会运行。请先逐个阅读。"
+      hooks_title: "“%{name}”的钩子"
+      value_refs_title_host: "“%{name}”会在本机读取以下内容，并连接到 %{host}"
+      value_refs_title: "“%{name}”会在本机读取以下内容"
     conflict_kind:
       auth_profile: 认证配置文件
       ssh_tunnel: SSH 隧道

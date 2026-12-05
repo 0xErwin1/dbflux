@@ -1545,17 +1545,96 @@ impl ImportConnectionsPanel {
             ));
         }
 
-        col = col.child(
-            BannerBlock::new(
-                BannerVariant::Info,
-                dbflux_i18n::t!("connection_manager.import.hint.external_refs"),
-            )
-            .with_body(dbflux_i18n::t!(
-                "connection_manager.import.hint.external_refs_body"
-            )),
-        );
+        col = Self::render_review_banners(col, &summary.reviews);
 
         col.into_any_element()
+    }
+
+    /// Names every hook and value reference the bundle carries, per connection,
+    /// so nothing that runs or reads local data on connect is imported unseen.
+    fn render_review_banners(
+        mut col: gpui::Div,
+        reviews: &[dbflux_portability::review::ConnectionReview],
+    ) -> gpui::Div {
+        if reviews.iter().any(|review| !review.hooks.is_empty()) {
+            col = col.child(
+                BannerBlock::new(
+                    BannerVariant::Warning,
+                    dbflux_i18n::t!("connection_manager.import.preview.hooks_disabled_banner"),
+                )
+                .with_body(dbflux_i18n::t!(
+                    "connection_manager.import.preview.hooks_disabled_body"
+                )),
+            );
+        }
+
+        for review in reviews {
+            if !review.hooks.is_empty() {
+                let lines = review
+                    .hooks
+                    .iter()
+                    .map(|hook| format!("{} · {} · {}", hook.phase, hook.kind, hook.detail))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                col = col.child(
+                    BannerBlock::new(
+                        BannerVariant::Warning,
+                        dbflux_i18n::t!(
+                            "connection_manager.import.preview.hooks_title",
+                            name = review.name.as_str()
+                        ),
+                    )
+                    .with_pre(lines),
+                );
+            }
+
+            if !review.value_refs.is_empty() {
+                let lines = review
+                    .value_refs
+                    .iter()
+                    .map(|value_ref| {
+                        if value_ref.target.is_empty() {
+                            format!("{} ← {}", value_ref.key, value_ref.source)
+                        } else {
+                            format!(
+                                "{} ← {}: {}",
+                                value_ref.key, value_ref.source, value_ref.target
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                let title = match review.host.as_deref() {
+                    Some(host) => dbflux_i18n::t!(
+                        "connection_manager.import.preview.value_refs_title_host",
+                        name = review.name.as_str(),
+                        host = host
+                    ),
+                    None => dbflux_i18n::t!(
+                        "connection_manager.import.preview.value_refs_title",
+                        name = review.name.as_str()
+                    ),
+                };
+
+                col = col.child(BannerBlock::new(BannerVariant::Warning, title).with_pre(lines));
+            }
+        }
+
+        if reviews.iter().any(|review| !review.value_refs.is_empty()) {
+            col = col.child(
+                BannerBlock::new(
+                    BannerVariant::Warning,
+                    dbflux_i18n::t!("connection_manager.import.hint.external_refs"),
+                )
+                .with_body(dbflux_i18n::t!(
+                    "connection_manager.import.hint.external_refs_body"
+                )),
+            );
+        }
+
+        col
     }
 
     fn render_conflicts(&self, cx: &Context<Self>) -> AnyElement {
