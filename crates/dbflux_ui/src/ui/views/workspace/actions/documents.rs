@@ -2718,15 +2718,58 @@ mod tests {
         }
     }
 
+    /// Runs `body` on a test context whose executor starts ready tasks in the
+    /// order they were spawned, instead of the seeded random order
+    /// `#[gpui::test]` uses.
+    ///
+    /// The fresh tab of a referenced row spawns two background browses in one
+    /// call (its first load, then the one under the equality), and the
+    /// connection stub logs them in the order they run. A real pool runs them
+    /// in either order and the grid discards the superseded result, so the
+    /// order of the log is not behavior; the test below reads it as request
+    /// order, which only this executor guarantees.
+    fn run_with_spawn_order(name: &'static str, body: impl FnOnce(&mut TestAppContext)) {
+        let seed = std::env::var("SEED")
+            .ok()
+            .and_then(|seed| seed.parse::<u64>().ok())
+            .unwrap_or(0);
+        let scheduler = std::sync::Arc::new(scheduler::TestScheduler::new(
+            scheduler::TestSchedulerConfig {
+                randomize_order: false,
+                ..scheduler::TestSchedulerConfig::with_seed(seed)
+            },
+        ));
+        let dispatcher = gpui::TestDispatcher::from_scheduler(scheduler.clone());
+        let mut cx = TestAppContext::build(dispatcher.clone(), Some(name));
+
+        body(&mut cx);
+
+        cx.run_until_parked();
+        cx.update(|cx| {
+            cx.background_executor().forbid_parking();
+            cx.quit();
+        });
+        cx.run_until_parked();
+        drop(cx);
+        dispatcher.drain_tasks();
+        drop(dispatcher);
+        scheduler.end_test();
+    }
+
     /// A referenced row opened into a tab whose rows an applied builder query
     /// owns lands in a tab of its own: the builder tab keeps its query (the
     /// equality would land in a filter input the builder hides), and the
     /// fresh tab browses under the dialect-quoted equality from the first
     /// page.
-    #[gpui::test]
-    fn a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query(
-        cx: &mut TestAppContext,
-    ) {
+    #[test]
+    fn a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query() {
+        run_with_spawn_order(
+            "a_referenced_row_opens_a_fresh_tab_when_the_existing_one_runs_a_builder_query",
+            referenced_row_opens_a_fresh_tab_for_a_builder_query,
+        );
+    }
+
+    fn referenced_row_opens_a_fresh_tab_for_a_builder_query(cx: &mut TestAppContext) {
         let (workspace, _app_state, window) = new_workspace(cx);
 
         let connection = std::sync::Arc::new(ReferencedRowConnection::default());

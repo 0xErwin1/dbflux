@@ -55,6 +55,8 @@ vendored-openssl = ["dbflux_ssh/vendored-openssl"]
 [dev-dependencies]
 dbflux_storage = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+# The referenced-row test needs an executor that runs ready tasks in spawn order.
+scheduler = { package = "gpui-pre-scheduler", version = "=0.3.9" }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }
 dbflux_ui_document = { workspace = true, features = ["test-support"] }
 dbflux_test_support.workspace = true
