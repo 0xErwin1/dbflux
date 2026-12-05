@@ -1044,6 +1044,8 @@ fn build_alter_op_sql(
             let constraint_clause = match constraint_type.to_uppercase().as_str() {
                 "CHECK" => {
                     let condition = def.get("condition").and_then(|v| v.as_str()).unwrap_or("");
+                    dbflux_core::validate_check_condition(condition, "check condition")
+                        .map_err(|rejection| rejection.reason)?;
                     format!("CHECK ({})", condition)
                 }
                 "UNIQUE" => {
@@ -3491,6 +3493,119 @@ mod build_alter_op_sql_tests {
 
         assert!(validate_column_types(&[column("int, DROP COLUMN x")]).is_err());
         assert!(validate_column_types(&[column("numeric(10,2)"), column("text[]")]).is_ok());
+    }
+
+    #[test]
+    fn create_table_column_types_accept_dialect_types_and_reject_partition_clauses() {
+        let column = |type_name: &str| crate::tools::ColumnDef {
+            name: "c".to_string(),
+            r#type: type_name.to_string(),
+            nullable: None,
+            primary_key: None,
+            auto_increment: None,
+            default: None,
+            references: None,
+        };
+
+        for type_name in [
+            "interval day to second",
+            "varchar(10) CHARACTER SET utf8mb4",
+            "Array(Nullable(String))",
+            "Enum8('a' = 1)",
+            "Map(String, UInt64)",
+            "STRUCT(a INT, b VARCHAR)",
+        ] {
+            assert!(
+                validate_column_types(&[column(type_name)]).is_ok(),
+                "{type_name} must be accepted"
+            );
+        }
+
+        for type_name in [
+            "int PARTITION BY HASH(c) PARTITIONS 4",
+            "int REMOVE PARTITIONING",
+            "Array(String), DROP COLUMN x",
+            "STRUCT(a INT DEFAULT 1)",
+        ] {
+            assert!(
+                validate_column_types(&[column(type_name)]).is_err(),
+                "{type_name} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_alter_op_sql_accepts_dialect_types_and_rejects_partition_clauses() {
+        for (action, type_name, accepted) in [
+            ("ADD_COLUMN", "interval day to second", true),
+            ("ALTER_COLUMN", "varchar(10) CHARACTER SET utf8mb4", true),
+            ("ADD_COLUMN", "Array(Nullable(String))", true),
+            ("ADD_COLUMN", "STRUCT(a INT, b VARCHAR)", true),
+            ("ADD_COLUMN", "int PARTITION BY HASH(c) PARTITIONS 4", false),
+            ("ALTER_COLUMN", "int REMOVE PARTITIONING", false),
+            ("ADD_COLUMN", "Array(String, DROP COLUMN x)", false),
+        ] {
+            let op = AlterOperation {
+                action: action.to_string(),
+                column: Some("c".to_string()),
+                definition: Some(serde_json::json!({ "type": type_name })),
+            };
+            let result = build_alter_op_sql(&op, &table_quoted(), &DIALECT, &CODEGEN, &table_ref());
+            assert_eq!(result.is_ok(), accepted, "{action} {type_name}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn build_alter_op_sql_check_condition_cannot_close_the_constraint() {
+        let check = |condition: &str| AlterOperation {
+            action: "ADD_CONSTRAINT".to_string(),
+            column: None,
+            definition: Some(serde_json::json!({
+                "name": "c1",
+                "type": "CHECK",
+                "condition": condition,
+            })),
+        };
+
+        for condition in [
+            "x > 0), DROP COLUMN email, ADD CHECK (true",
+            "x > 0)",
+            "a, b",
+        ] {
+            assert!(
+                build_alter_op_sql(
+                    &check(condition),
+                    &table_quoted(),
+                    &DIALECT,
+                    &CODEGEN,
+                    &table_ref()
+                )
+                .is_err(),
+                "{condition} must be rejected"
+            );
+        }
+
+        for condition in [
+            "price > 0 AND qty >= 1",
+            "status IN ('a','b')",
+            "length(name) > 2",
+            "note <> 'a), b'",
+        ] {
+            let statements = build_alter_op_sql(
+                &check(condition),
+                &table_quoted(),
+                &DIALECT,
+                &CODEGEN,
+                &table_ref(),
+            )
+            .unwrap_or_else(|error| panic!("{condition} must be accepted: {error}"));
+            assert!(
+                statements
+                    .iter()
+                    .any(|sql| sql.contains(&format!("CHECK ({condition})"))),
+                "{statements:?}"
+            );
+        }
     }
 
     #[test]

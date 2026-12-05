@@ -49,7 +49,6 @@ fn rejects_stacked_clauses_and_actions() {
         "int PRIMARY KEY",
         "int REFERENCES other(id)",
         "int CHECK (x > 0)",
-        "text COLLATE \"C\"",
         "int USING x::int",
         "int AS (1)",
         "int GENERATED ALWAYS AS IDENTITY",
@@ -93,6 +92,121 @@ fn rejection_names_the_field() {
     let rejection = validate_column_type("int, DROP COLUMN x", "column type").unwrap_err();
     assert!(
         rejection.reason.starts_with("column type"),
+        "{}",
+        rejection.reason
+    );
+}
+
+#[test]
+fn accepts_dialect_types_with_nested_arguments_and_modifiers() {
+    for value in [
+        "interval day to second",
+        "interval year to month",
+        "interval day(2) to second(6)",
+        "varchar(10) CHARACTER SET utf8mb4",
+        "varchar(10) CHARSET utf8mb4",
+        "varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+        "text COLLATE \"C\"",
+        "Array(Nullable(String))",
+        "Enum8('a' = 1, 'b' = 2)",
+        "Map(String, UInt64)",
+        "LowCardinality(Nullable(String))",
+        "DateTime64(3, 'UTC')",
+        "STRUCT(a INT, b VARCHAR)",
+        "STRUCT(\"a\" INT, b STRUCT(c INT[]))",
+        "Tuple(Array(Map(String, Nullable(Int32))))",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+}
+
+#[test]
+fn rejects_actions_inside_nested_arguments_and_misplaced_modifiers() {
+    for value in [
+        "Array(Nullable(String)",
+        "Array(Nullable(String)))",
+        "Array(String), DROP COLUMN x",
+        "Array(String, DROP COLUMN x)",
+        "STRUCT(a INT DEFAULT 1)",
+        "STRUCT(a INT REFERENCES t)",
+        "STRUCT(a INT; b INT)",
+        "Map(String, (SELECT 1))",
+        "Map(String, SELECT)",
+        "Tuple(Array(Map(String, Array(Array(Int)))))",
+        "Enum8('a' = 1, )",
+        "int TO second",
+        "day to",
+        "int SET x",
+        "varchar(10) CHARACTER SET",
+        "varchar(10) CHARACTER SET DROP",
+        "varchar(10) COLLATE",
+        "varchar(10) COLLATE DROP",
+        "varchar(10) COLLATE utf8, DROP COLUMN x",
+        "int PARTITION BY HASH(c) PARTITIONS 4",
+        "int PARTITIONS 4",
+        "int REMOVE PARTITIONING",
+        "int PARTITIONING",
+        "Array(PARTITION)",
+    ] {
+        assert!(
+            validate_column_type(value, "column type").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn check_condition_accepts_ordinary_conditions() {
+    for value in [
+        "price > 0 AND qty >= 1",
+        "status IN ('a','b')",
+        "length(name) > 2",
+        "note <> 'a), b'",
+        "note <> 'it''s ), x'",
+        "(a > 0) OR (b > 0 AND (c < 1))",
+        "\"Weird)Name\" > 0",
+        "a BETWEEN 1 AND 10",
+        "coalesce(a, 0) > 0",
+    ] {
+        assert!(
+            validate_check_condition(value, "check condition").is_ok(),
+            "expected {value:?} to be accepted"
+        );
+    }
+}
+
+#[test]
+fn check_condition_rejects_closing_the_constraint_and_stacking_actions() {
+    for value in [
+        "x > 0), DROP COLUMN email, ADD CHECK (true",
+        "x > 0)",
+        ") (",
+        "x > 0, y > 0",
+        "(x > 0",
+        "x > 0; DROP TABLE t",
+        "x > 0 -- c",
+        "x > 0 /* c */",
+        "x > 'a",
+        "",
+        "   ",
+        "x <> 'a\\' ) , DROP COLUMN y, ADD CHECK (c <> '",
+        "x <> `a",
+    ] {
+        assert!(
+            validate_check_condition(value, "check condition").is_err(),
+            "expected {value:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn check_condition_rejection_names_the_field() {
+    let rejection = validate_check_condition("x > 0)", "check condition").unwrap_err();
+    assert!(
+        rejection.reason.starts_with("check condition"),
         "{}",
         rejection.reason
     );

@@ -14,7 +14,6 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "ALTER",
     "AS",
     "CHECK",
-    "COLLATE",
     "COMMENT",
     "CONSTRAINT",
     "CREATE",
@@ -35,7 +34,11 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "NOT",
     "NULL",
     "ON",
+    "PARTITION",
+    "PARTITIONING",
+    "PARTITIONS",
     "PRIMARY",
+    "REMOVE",
     "REFERENCES",
     "RENAME",
     "REVOKE",
@@ -51,15 +54,26 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "WHERE",
 ];
 
+/// Deepest parenthesis nesting accepted in a type, e.g. `Array(Nullable(String))`.
+const MAX_ARGUMENT_DEPTH: usize = 4;
+
+/// Interval fields; `TO` is only valid right after one (`day to second`).
+const INTERVAL_FIELDS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+
 /// Validate a column type such as `numeric(10,2)`, `enum('a','b')`,
 /// `timestamp with time zone`, `"Schema"."Type"` or `int[]`.
 ///
 /// Accepted: one or more type words (letters, digits, `_`, optionally
 /// schema-qualified or a double-quoted identifier), each optionally followed
-/// by one flat parenthesised list of integers, identifiers or simple
-/// single-quoted literals, then optional `[]` / `[n]` array suffixes.
-/// Rejected: top-level commas, terminators, comments, unbalanced or nested
-/// parentheses and any clause-starting keyword.
+/// by a parenthesised argument list, then optional `[]` / `[n]` array
+/// suffixes. Argument lists nest up to `MAX_ARGUMENT_DEPTH` levels and hold
+/// comma-separated items made of identifiers, integers, simple single-quoted
+/// literals, `=` and nested lists (`Map(String, UInt64)`, `Enum8('a' = 1)`,
+/// `STRUCT(a INT, b VARCHAR)`). At the top level `TO` is accepted after an
+/// interval field, and `CHARACTER SET <name>`, `CHARSET <name>` and
+/// `COLLATE <name>` are accepted as modifiers.
+/// Rejected: top-level commas, terminators, comments, unbalanced
+/// parentheses and any clause-starting keyword, at any depth.
 pub fn validate_column_type(value: &str, field: &str) -> Result<(), DdlRejection> {
     validate_ddl_fragment(value, field)?;
 
@@ -84,6 +98,8 @@ impl<'a> ColumnTypeParser<'a> {
 
     fn parse(mut self) -> Result<(), String> {
         let mut words = 0usize;
+        let mut previous = String::new();
+        let mut name_required = false;
 
         loop {
             self.skip_whitespace();
@@ -94,13 +110,22 @@ impl<'a> ColumnTypeParser<'a> {
                 Some(_) => {}
             }
 
-            self.parse_word()?;
+            let word = self.parse_word(Some(&previous))?;
             words += 1;
+            name_required = matches!(word.as_str(), "COLLATE" | "CHARSET" | "TO")
+                || (word == "SET" && matches!(previous.as_str(), "CHARACTER" | "CHAR"));
+            previous = word;
 
             self.skip_whitespace();
             if self.chars.peek() == Some(&'(') {
-                self.parse_arguments()?;
+                self.parse_arguments(1)?;
             }
+        }
+
+        if name_required {
+            return Err(
+                "a name is required after TO, COLLATE, CHARSET and CHARACTER SET".to_string(),
+            );
         }
 
         if words == 0 {
@@ -119,11 +144,19 @@ impl<'a> ColumnTypeParser<'a> {
         while self.chars.next_if(|c| c.is_whitespace()).is_some() {}
     }
 
-    /// One word, or a dotted chain of them (`schema.type`).
-    fn parse_word(&mut self) -> Result<(), String> {
+    /// One word, or a dotted chain of them (`schema.type`). Returns the last
+    /// segment upper-cased (empty for a quoted identifier).
+    ///
+    /// `previous` is the preceding top-level word, which decides whether `TO`
+    /// and `SET` are the dialect words they appear to be; `None` means inside
+    /// an argument list, where neither is allowed.
+    fn parse_word(&mut self, previous: Option<&str>) -> Result<String, String> {
+        let mut last = String::new();
+
         loop {
             if self.chars.peek() == Some(&'"') {
                 self.parse_quoted_identifier()?;
+                last.clear();
             } else {
                 let word = self.take_while(|c| c.is_ascii_alphanumeric() || c == '_');
 
@@ -135,12 +168,18 @@ impl<'a> ColumnTypeParser<'a> {
                 }
 
                 let upper = word.to_ascii_uppercase();
-                if CLAUSE_KEYWORDS.contains(&upper.as_str()) {
+                let contextual = match (upper.as_str(), previous) {
+                    ("TO", Some(prev)) => INTERVAL_FIELDS.contains(&prev),
+                    ("SET", Some(prev)) => matches!(prev, "CHARACTER" | "CHAR"),
+                    _ => false,
+                };
+                if !contextual && CLAUSE_KEYWORDS.contains(&upper.as_str()) {
                     return Err(format!("keyword {upper} is not allowed in a column type"));
                 }
+                last = upper;
             }
             if self.chars.next_if_eq(&'.').is_none() {
-                return Ok(());
+                return Ok(last);
             }
         }
     }
@@ -162,62 +201,82 @@ impl<'a> ColumnTypeParser<'a> {
         Ok(())
     }
 
-    fn parse_arguments(&mut self) -> Result<(), String> {
+    /// A parenthesised list: comma-separated, non-empty items.
+    fn parse_arguments(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_ARGUMENT_DEPTH {
+            return Err(format!(
+                "parentheses nest deeper than {MAX_ARGUMENT_DEPTH} levels"
+            ));
+        }
+
         self.chars.next();
 
         loop {
-            self.skip_whitespace();
-            self.parse_argument()?;
-            self.skip_whitespace();
+            self.parse_item(depth)?;
 
             match self.chars.next() {
                 Some(',') => continue,
                 Some(')') => return Ok(()),
-                Some('(') => return Err("nested parentheses are not allowed".to_string()),
                 Some(other) => return Err(format!("unexpected {other:?} in argument list")),
                 None => return Err("unbalanced parentheses".to_string()),
             }
         }
     }
 
-    fn parse_argument(&mut self) -> Result<(), String> {
-        match self.chars.peek().copied() {
-            Some('\'') => {
-                self.chars.next();
-                let literal = self.take_while(|c| c != '\'');
+    /// One list item: identifiers, numbers, literals, `=` and nested lists,
+    /// up to the next `,` or `)` (left unconsumed).
+    fn parse_item(&mut self, depth: usize) -> Result<(), String> {
+        let mut tokens = 0usize;
 
-                if self.chars.next_if_eq(&'\'').is_none() {
-                    return Err("unterminated string literal".to_string());
-                }
-                if !literal.chars().all(is_simple_literal_char) {
-                    return Err("string literals may only hold simple characters".to_string());
-                }
-                if self.chars.peek() == Some(&'\'') {
-                    return Err("embedded quotes in a string literal are not allowed".to_string());
-                }
-                Ok(())
-            }
-            Some(c) if c.is_ascii_digit() || c == '-' => {
-                self.chars.next();
-                let digits = self.take_while(|c| c.is_ascii_digit());
+        loop {
+            self.skip_whitespace();
 
-                if c == '-' && digits.is_empty() {
-                    return Err("a sign must be followed by digits".to_string());
+            match self.chars.peek().copied() {
+                Some(',') | Some(')') | None if tokens > 0 => return Ok(()),
+                Some(',') | Some(')') => return Err("empty argument".to_string()),
+                None => return Err("unbalanced parentheses".to_string()),
+                Some('=') => {
+                    self.chars.next();
                 }
-                Ok(())
-            }
-            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-                let word = self.take_while(|c| c.is_ascii_alphanumeric() || c == '_');
-                let upper = word.to_ascii_uppercase();
+                Some('[') => self.parse_array_suffixes()?,
+                Some('\'') => self.parse_literal()?,
+                Some(c) if c.is_ascii_digit() || c == '-' => {
+                    self.chars.next();
+                    let digits = self.take_while(|c| c.is_ascii_digit());
 
-                if CLAUSE_KEYWORDS.contains(&upper.as_str()) {
-                    return Err(format!("keyword {upper} is not allowed in a column type"));
+                    if c == '-' && digits.is_empty() {
+                        return Err("a sign must be followed by digits".to_string());
+                    }
                 }
-                Ok(())
+                Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '"' => {
+                    self.parse_word(None)?;
+                    self.skip_whitespace();
+                    if self.chars.peek() == Some(&'(') {
+                        self.parse_arguments(depth + 1)?;
+                    }
+                }
+                Some(other) => return Err(format!("unexpected {other:?} in argument list")),
             }
-            Some(other) => Err(format!("unexpected {other:?} in argument list")),
-            None => Err("unbalanced parentheses".to_string()),
+
+            tokens += 1;
         }
+    }
+
+    fn parse_literal(&mut self) -> Result<(), String> {
+        self.chars.next();
+        let literal = self.take_while(|c| c != '\'');
+
+        if self.chars.next_if_eq(&'\'').is_none() {
+            return Err("unterminated string literal".to_string());
+        }
+        if !literal.chars().all(is_simple_literal_char) {
+            return Err("string literals may only hold simple characters".to_string());
+        }
+        if self.chars.peek() == Some(&'\'') {
+            return Err("embedded quotes in a string literal are not allowed".to_string());
+        }
+
+        Ok(())
     }
 
     fn parse_array_suffixes(&mut self) -> Result<(), String> {
@@ -248,6 +307,57 @@ impl<'a> ColumnTypeParser<'a> {
 
 fn is_simple_literal_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | ':' | '/' | '+')
+}
+
+/// Validate the `condition` of a `CHECK (...)` constraint that a generator
+/// wraps in its own parentheses.
+///
+/// The condition is free-form SQL, so it is not parsed; it only has to be
+/// unable to leave the wrapper. Parentheses must balance and never close
+/// below depth 0 (`x > 0), DROP COLUMN y, ADD CHECK (true`), and a comma
+/// outside any parentheses is rejected. Single-quoted strings, double-quoted
+/// and backtick identifiers are skipped while counting. Backslashes are
+/// rejected because dialects disagree on whether they escape a quote, which
+/// would let the validator and the server read the same text differently.
+pub fn validate_check_condition(value: &str, field: &str) -> Result<(), DdlRejection> {
+    validate_ddl_fragment(value, field)?;
+
+    scan_check_condition(value).map_err(|problem| DdlRejection {
+        reason: format!("{field} {value:?} is not a valid check condition: {problem}"),
+        followup: None,
+    })
+}
+
+fn scan_check_condition(value: &str) -> Result<(), &'static str> {
+    if value.trim().is_empty() {
+        return Err("a condition is required");
+    }
+
+    let mut depth = 0usize;
+    let mut chars = value.chars();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => return Err("backslashes are not allowed"),
+            '\'' | '"' | '`' if !chars.by_ref().any(|inner| inner == c) => {
+                return Err("unterminated quoted text");
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("a closing parenthesis has no matching opening one")?;
+            }
+            ',' if depth == 0 => return Err("a comma outside parentheses is not allowed"),
+            _ => {}
+        }
+    }
+
+    if depth != 0 {
+        return Err("unbalanced parentheses");
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
