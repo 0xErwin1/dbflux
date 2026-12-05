@@ -193,7 +193,7 @@ async fn the_execution_audit_names_the_script_path_and_content_hash() {
 }
 
 #[tokio::test]
-async fn a_script_runs_with_the_row_limit_every_read_tool_is_capped_at() {
+async fn a_script_runs_without_a_driver_row_limit_so_its_batch_semantics_hold() {
     let fixture = Fixture::new().await;
     fixture.write("reports.sql", "SELECT 1;");
 
@@ -202,10 +202,33 @@ async fn a_script_runs_with_the_row_limit_every_read_tool_is_capped_at() {
         .await
         .expect("read script runs");
 
-    assert_eq!(
-        fixture.fake.stats().executed_requests[0].limit,
-        Some(crate::tools::read::SelectDataParams::MAX_LIMIT)
-    );
+    assert_eq!(fixture.fake.stats().executed_requests[0].limit, None);
+}
+
+#[test]
+fn script_rows_are_capped_per_result_set_at_the_read_tool_limit() {
+    use dbflux_core::{QueryResult, Value};
+
+    let cap = crate::tools::read::SelectDataParams::MAX_LIMIT as usize;
+    let rows = |count: usize| {
+        (0..count)
+            .map(|index| vec![Value::Int(index as i64)])
+            .collect()
+    };
+
+    let mut result = QueryResult::empty();
+    result.rows = rows(cap + 5);
+    let mut additional = QueryResult::empty();
+    additional.rows = rows(cap + 1);
+    let mut small = QueryResult::empty();
+    small.rows = rows(3);
+    result.additional_results = vec![additional, small];
+
+    let capped = super::cap_script_rows(result);
+
+    assert_eq!(capped.rows.len(), cap);
+    assert_eq!(capped.additional_results[0].rows.len(), cap);
+    assert_eq!(capped.additional_results[1].rows.len(), 3);
 }
 
 mod update {

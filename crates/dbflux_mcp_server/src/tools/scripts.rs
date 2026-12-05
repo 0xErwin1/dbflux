@@ -550,7 +550,11 @@ async fn run_script_query(
     let request = QueryRequest {
         sql: query.to_string(),
         params: Vec::new(),
-        limit: Some(crate::tools::read::SelectDataParams::MAX_LIMIT),
+        // No driver row limit: a limit moves a multi-statement script off the
+        // driver's batch path (PostgreSQL would run it statement by statement
+        // instead of as one implicit transaction). The rows returned to the
+        // client are capped after execution instead.
+        limit: None,
         offset: None,
         statement_timeout: None,
         database: None,
@@ -581,7 +585,22 @@ async fn run_script_query(
         return Err(failure);
     }
 
-    Ok(ScriptOutcome::Completed(serialize_query_result(&result)))
+    Ok(ScriptOutcome::Completed(serialize_query_result(
+        &cap_script_rows(result),
+    )))
+}
+
+/// Caps the rows a script returns to the client, per result set, at the
+/// limit every read tool uses.
+pub(crate) fn cap_script_rows(mut result: dbflux_core::QueryResult) -> dbflux_core::QueryResult {
+    let cap = crate::tools::read::SelectDataParams::MAX_LIMIT as usize;
+
+    result.rows.truncate(cap);
+    for additional in &mut result.additional_results {
+        additional.rows.truncate(cap);
+    }
+
+    result
 }
 
 #[cfg(test)]
