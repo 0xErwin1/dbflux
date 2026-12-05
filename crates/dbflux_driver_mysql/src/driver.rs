@@ -2691,29 +2691,10 @@ impl Connection for MysqlConnection {
             type_rows.first().and_then(|row| row.get("ROUTINE_TYPE"));
 
         let Some(routine_type) = routine_type else {
-            return Ok(format!(
-                "-- Routine `{}` not found in schema `{}`.\n",
-                specific_name, schema
-            ));
+            return Ok(routine_not_found_note(schema, specific_name));
         };
 
-        // Build `SHOW CREATE FUNCTION \`schema\`.\`name\`` or `SHOW CREATE PROCEDURE ...`.
-        // We use a format string here because SHOW CREATE does not support ? placeholders for
-        // identifiers; backtick-escaping prevents SQL injection via identifier names.
-        let escaped_schema = schema.replace('`', "``");
-        let escaped_name = specific_name.replace('`', "``");
-
-        let show_sql = if routine_type == "FUNCTION" {
-            format!(
-                "SHOW CREATE FUNCTION `{}`.`{}`",
-                escaped_schema, escaped_name
-            )
-        } else {
-            format!(
-                "SHOW CREATE PROCEDURE `{}`.`{}`",
-                escaped_schema, escaped_name
-            )
-        };
+        let show_sql = show_create_routine_statement(&routine_type, schema, specific_name);
 
         let def_rows: Vec<mysql::Row> = conn
             .query(&show_sql)
@@ -2733,15 +2714,12 @@ impl Connection for MysqlConnection {
             match definition {
                 Some(def) => Ok(def),
                 None => Ok(format!(
-                    "-- Definition for `{}` could not be retrieved (insufficient privileges?).\n",
-                    specific_name
+                    "-- Definition for {} could not be retrieved (insufficient privileges?).\n",
+                    comment_identifier(specific_name)
                 )),
             }
         } else {
-            Ok(format!(
-                "-- Routine `{}` not found in schema `{}`.\n",
-                specific_name, schema
-            ))
+            Ok(routine_not_found_note(schema, specific_name))
         }
     }
 
@@ -4209,6 +4187,35 @@ fn show_index_statement(database: &str, table: &str) -> String {
     format!(
         "SHOW INDEX FROM {}",
         mysql_qualified_name(Some(database), table)
+    )
+}
+
+/// `SHOW CREATE FUNCTION` or `SHOW CREATE PROCEDURE` for a routine, which takes no
+/// `?` placeholders, so both names are quoted as identifiers.
+fn show_create_routine_statement(routine_type: &str, schema: &str, name: &str) -> String {
+    let kind = if routine_type == "FUNCTION" {
+        "FUNCTION"
+    } else {
+        "PROCEDURE"
+    };
+
+    format!(
+        "SHOW CREATE {kind} {}",
+        mysql_qualified_name(Some(schema), name)
+    )
+}
+
+/// A quoted name for a `--` comment line: a line break would end the comment
+/// and start a statement when the text is later run.
+fn comment_identifier(name: &str) -> String {
+    mysql_quote_ident(&name.replace(['\n', '\r'], " "))
+}
+
+fn routine_not_found_note(schema: &str, name: &str) -> String {
+    format!(
+        "-- Routine {} not found in schema {}.\n",
+        comment_identifier(name),
+        comment_identifier(schema)
     )
 }
 
@@ -6884,3 +6891,6 @@ fn is_tls_negotiation_failure(error: &mysql::Error) -> bool {
 
 #[cfg(test)]
 mod preferred_fallback_tests;
+
+#[cfg(test)]
+mod identifier_quoting_tests;
