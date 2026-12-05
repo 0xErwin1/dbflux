@@ -140,6 +140,101 @@ mod tests {
         assert!(!errored);
     }
 
+    /// Opens a chart on a refused `DELETE`, counting the `ExecutionFinished`
+    /// events it emits, and returns the document with the driver.
+    fn open_refused_chart(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Entity<ChartDocument>,
+        std::rc::Rc<std::cell::Cell<usize>>,
+        FakeDriver,
+        &mut gpui::VisualTestContext,
+    ) {
+        init_keyboard_runtime(cx);
+        let driver = FakeDriver::new(DbKind::SQLite).with_default_result(rows());
+        let (app_state, profile_id) = connected_app_state(cx, &driver, "shop");
+        let finished = std::rc::Rc::new(std::cell::Cell::new(0));
+
+        let (host, window) = host_document(
+            cx,
+            {
+                let finished = finished.clone();
+                move |window, cx| {
+                    let chart = cx.new(|cx| {
+                        ChartDocument::new(
+                            Some(profile_id),
+                            "DELETE FROM t WHERE id = 2".to_string(),
+                            app_state,
+                            window,
+                            cx,
+                        )
+                    });
+                    cx.subscribe(&chart, move |_, event: &crate::handle::DocumentEvent, _| {
+                        if matches!(event, crate::handle::DocumentEvent::ExecutionFinished) {
+                            finished.set(finished.get() + 1);
+                        }
+                    })
+                    .detach();
+                    chart
+                }
+            },
+            |chart, _| chart.active_context(),
+            ChartDocument::dispatch_command,
+        );
+        window.run_until_parked();
+
+        let chart = window.update(|_, cx| host.read(cx).document.clone());
+        (chart, finished, driver, window)
+    }
+
+    #[gpui::test]
+    fn a_refused_chart_keeps_the_reason_it_shows(cx: &mut TestAppContext) {
+        let (chart, _, driver, window) = open_refused_chart(cx);
+
+        let reason = window.update(|_, cx| chart.read(cx).refusal_reason.clone());
+        assert_eq!(reason, Some(ChartQueryRefusal::NotARead.message()));
+        assert!(driver.stats().executed_requests.is_empty());
+    }
+
+    #[gpui::test]
+    fn an_accepted_run_clears_the_refusal_reason(cx: &mut TestAppContext) {
+        let (chart, _, driver, window) = open_refused_chart(cx);
+
+        window.update(|window, cx| {
+            chart.update(cx, |chart, cx| {
+                chart.data_source = dbflux_components::chart::resolve_source(
+                    &dbflux_components::saved_chart::SavedChartSource::Query {
+                        query: "SELECT ts, v FROM t".to_string(),
+                    },
+                );
+                chart.request_reexecute(window, cx);
+            });
+        });
+        window.run_until_parked();
+
+        let reason = window.update(|_, cx| chart.read(cx).refusal_reason.clone());
+        assert_eq!(reason, None);
+        assert!(!driver.stats().executed_requests.is_empty());
+    }
+
+    /// A dashboard counts a panel run as in flight until the panel emits
+    /// `ExecutionFinished`, so a refusal must emit it to free the slot.
+    #[gpui::test]
+    fn a_refused_chart_run_announces_it_finished(cx: &mut TestAppContext) {
+        let (chart, finished, _, window) = open_refused_chart(cx);
+        let after_open = finished.get();
+        assert!(after_open >= 1, "the refused open never freed its slot");
+
+        window.update(|window, cx| {
+            chart.update(cx, |chart, cx| chart.request_reexecute(window, cx));
+        });
+        assert_eq!(
+            finished.get(),
+            after_open + 1,
+            "every refused refresh frees its slot"
+        );
+    }
+
     fn check(text: &str) -> Option<ChartQueryRefusal> {
         refusal(&QueryLanguage::Sql, SqlSplitOptions::default(), None, text)
     }

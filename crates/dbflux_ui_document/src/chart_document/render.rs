@@ -281,7 +281,9 @@ impl ChartDocument {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<MetricSource>())
                 .is_some_and(|source| source.series.is_empty());
-            let msg = if metric_unconfigured {
+            let msg = if let Some(reason) = &self.refusal_reason {
+                reason.clone()
+            } else if metric_unconfigured {
                 "This chart has no metric series configured. Edit it to add one.".into()
             } else {
                 match &chart_detection {

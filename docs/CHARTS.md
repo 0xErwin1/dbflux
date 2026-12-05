@@ -191,10 +191,15 @@ document") to open the current query in a chart document.
 
 A chart runs its query again on open, on every refresh (manual or on an interval)
 and when the time range changes, with nobody reading the text. So each run first
-checks that the text is a single statement that only reads data (or reads
-metadata), on every profile, read-only or not. A chart on a write, or on a buffer
-with more than one statement, does not run: its error state says why, and nothing
-reaches the database. Put one `SELECT` in the editor before charting it.
+classifies the query text: it must be a single statement, counted by `;`, that the
+classifier rates as a read (or a metadata read), on every profile, read-only or not.
+A chart on a write, or on a buffer with more than one `;`-separated statement, does
+not run: its error state says why, and the text is not sent. The check reads text
+only. It does not see what a function called from a `SELECT` does, and a dialect
+that separates statements without `;` (SQL Server) or runs a script as one input
+(MongoDB) can pass several statements as one. The database role is the boundary:
+point a chart at a connection whose role cannot write. Put one `SELECT` in the
+editor before charting it.
 
 ### Chart this query
 
