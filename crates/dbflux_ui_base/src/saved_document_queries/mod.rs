@@ -48,8 +48,9 @@ struct Written<T> {
 }
 
 /// Reads every saved query on the background executor, adopts them into the
-/// manager's cache and emits [`SavedDocumentQueriesWarmed`]. Runs once: later
-/// calls do nothing.
+/// manager's cache and emits [`SavedDocumentQueriesWarmed`]. Does nothing
+/// while a warm-up is in flight or once one succeeded; a failed one may be
+/// requested again.
 pub fn warm(app_state: &Entity<AppStateEntity>, cx: &mut App) {
     let Some((repo, operation)) = app_state.update(cx, |state, _| {
         let operation = state.saved_document_queries.next_warm_up()?;
@@ -76,16 +77,86 @@ pub fn warm(app_state: &Entity<AppStateEntity>, cx: &mut App) {
                 });
             });
         }
-        Err(error) => report_error_async(
-            UserFacingError::new(
-                ErrorKind::Storage,
-                dbflux_i18n::t!("document.collection.builder.saved.error.list_failed"),
-            )
-            .with_cause(error.to_string()),
-            cx,
-        ),
+        Err(error) => {
+            cx.update(|cx| {
+                app_state.update(cx, |state, _| state.saved_document_queries.warm_up_failed());
+            });
+            report_error_async(list_failed(&error), cx);
+        }
     })
     .detach();
+}
+
+/// Called when the saved list of `scope` is asked for. Starts at most one
+/// background attempt to make it readable: a warm-up after a failed one when none is
+/// in flight, otherwise a re-read of `scope` when a
+/// committed write left it not loaded and no re-read is in flight. Does
+/// nothing when the list is loaded. When the attempt lands,
+/// [`SavedDocumentQueriesWarmed`] tells the caller to read the list again; when
+/// it fails, the error is reported and the next request tries again.
+///
+/// A warm-up is preferred even when `scope` is unloaded: one read refills
+/// every scope, and a later request re-reads `scope` alone if it is still
+/// not loaded.
+pub fn ensure_loaded(app_state: &Entity<AppStateEntity>, scope: &DocumentQueryScope, cx: &mut App) {
+    if app_state.update(cx, |state, _| state.saved_document_queries.needs_warm_up()) {
+        warm(app_state, cx);
+    } else {
+        reload_scope(app_state, scope, cx);
+    }
+}
+
+fn reload_scope(app_state: &Entity<AppStateEntity>, scope: &DocumentQueryScope, cx: &mut App) {
+    let Some((repo, operation)) = app_state.update(cx, |state, _| {
+        let operation = state.saved_document_queries.next_scope_reload(scope)?;
+
+        Some((state.saved_document_queries.repo(), operation))
+    }) else {
+        return;
+    };
+
+    let Operation { mut turn, sequence } = operation;
+    let background = cx.background_executor().spawn({
+        let scope = scope.clone();
+
+        async move {
+            turn.wait().await;
+
+            repo.list_for_scope(&scope)
+        }
+    });
+    let app_state = app_state.clone();
+    let scope = scope.clone();
+
+    cx.spawn(async move |cx| match background.await {
+        Ok(rows) => {
+            cx.update(|cx| {
+                app_state.update(cx, |state, cx| {
+                    state
+                        .saved_document_queries
+                        .apply_scope(sequence, &scope, rows);
+                    cx.emit(SavedDocumentQueriesWarmed);
+                });
+            });
+        }
+        Err(error) => {
+            cx.update(|cx| {
+                app_state.update(cx, |state, _| {
+                    state.saved_document_queries.scope_reload_failed(&scope)
+                });
+            });
+            report_error_async(list_failed(&error), cx);
+        }
+    })
+    .detach();
+}
+
+fn list_failed(error: &StorageError) -> UserFacingError {
+    UserFacingError::new(
+        ErrorKind::Storage,
+        dbflux_i18n::t!("document.collection.builder.saved.error.list_failed"),
+    )
+    .with_cause(error.to_string())
 }
 
 /// Saves `spec` as `name` in `scope` (upsert by name) off the foreground, then
@@ -194,7 +265,7 @@ fn write_save(
 }
 
 /// The list of `scope` after a committed write. A failure is logged and the
-/// write still succeeds; the cache keeps the list it had.
+/// write still succeeds; the scope is then marked not loaded.
 fn reload(
     repo: &DocumentQueryRepo,
     scope: &DocumentQueryScope,
@@ -227,13 +298,16 @@ fn finish_write<T: 'static>(
 
         cx.update(|cx| {
             let result = result.map(|written| {
-                if let Some(rows) = written.rows {
-                    app_state.update(cx, |state, _| {
+                app_state.update(cx, |state, _| match written.rows {
+                    Some(rows) => {
                         state
                             .saved_document_queries
-                            .apply_scope(sequence, &scope, rows)
-                    });
-                }
+                            .apply_scope(sequence, &scope, rows);
+                    }
+                    None => {
+                        state.saved_document_queries.mark_unloaded(sequence, &scope);
+                    }
+                });
 
                 written.value
             });

@@ -49,6 +49,17 @@ pub fn validated_name(name: &str) -> Result<&str, StorageError> {
     Ok(name)
 }
 
+/// Where the warm-up stands. `Cold` is "never requested" (the startup hook
+/// asks for it); only a `Failed` one is retried when a saved list is asked
+/// for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmUp {
+    Cold,
+    InFlight,
+    Failed,
+    Done,
+}
+
 /// Saved document queries, listed per collection.
 pub struct SavedDocumentQueryManager {
     repo: Arc<DocumentQueryRepo>,
@@ -56,7 +67,10 @@ pub struct SavedDocumentQueryManager {
     applied_sequence: HashMap<DocumentQueryScope, u64>,
     next_sequence: u64,
     write_queue: WriteQueue,
-    warm_requested: bool,
+    warm_up: WarmUp,
+    /// Scopes whose list is unknown because a committed write could not
+    /// re-read it. The flag says a re-read of the scope is in flight.
+    unloaded: HashMap<DocumentQueryScope, bool>,
 }
 
 impl SavedDocumentQueryManager {
@@ -67,7 +81,8 @@ impl SavedDocumentQueryManager {
             applied_sequence: HashMap::new(),
             next_sequence: 0,
             write_queue: WriteQueue::default(),
-            warm_requested: false,
+            warm_up: WarmUp::Cold,
+            unloaded: HashMap::new(),
         }
     }
 
@@ -87,13 +102,61 @@ impl SavedDocumentQueryManager {
         }
     }
 
-    /// The place for the startup warm-up, or `None` once it was requested.
+    /// Whether the last warm-up failed and none is in flight.
+    pub fn needs_warm_up(&self) -> bool {
+        self.warm_up == WarmUp::Failed
+    }
+
+    /// The place for a warm-up, or `None` while one is in flight or the
+    /// cache is already warmed.
     pub fn next_warm_up(&mut self) -> Option<Operation> {
-        if std::mem::replace(&mut self.warm_requested, true) {
+        if matches!(self.warm_up, WarmUp::InFlight | WarmUp::Done) {
+            return None;
+        }
+        self.warm_up = WarmUp::InFlight;
+
+        Some(self.next_operation())
+    }
+
+    /// The warm-up failed: the next request for a saved list starts a new one.
+    pub fn warm_up_failed(&mut self) {
+        if self.warm_up == WarmUp::InFlight {
+            self.warm_up = WarmUp::Failed;
+        }
+    }
+
+    /// Marks `scope` as not loaded after a committed write whose re-read
+    /// failed: it reads as empty until [`Self::next_scope_reload`] fills it.
+    /// Ignored when the scope already holds a list from a later operation.
+    pub fn mark_unloaded(&mut self, sequence: u64, scope: &DocumentQueryScope) -> bool {
+        let applied = self.applied_sequence.get(scope).copied().unwrap_or(0);
+        if applied >= sequence {
+            return false;
+        }
+
+        self.applied_sequence.insert(scope.clone(), sequence);
+        self.cache.remove(scope);
+        self.unloaded.insert(scope.clone(), false);
+
+        true
+    }
+
+    /// The place for a re-read of `scope`, or `None` when the scope is loaded
+    /// or a re-read of it is already in flight.
+    pub fn next_scope_reload(&mut self, scope: &DocumentQueryScope) -> Option<Operation> {
+        let in_flight = self.unloaded.get_mut(scope)?;
+        if std::mem::replace(in_flight, true) {
             return None;
         }
 
         Some(self.next_operation())
+    }
+
+    /// The re-read of `scope` failed: the next request may start another.
+    pub fn scope_reload_failed(&mut self, scope: &DocumentQueryScope) {
+        if let Some(in_flight) = self.unloaded.get_mut(scope) {
+            *in_flight = false;
+        }
     }
 
     /// Saved queries of `scope`, most recently saved first, from the cache
@@ -117,6 +180,7 @@ impl SavedDocumentQueryManager {
 
         self.applied_sequence.insert(scope.clone(), sequence);
         self.cache.insert(scope.clone(), rows);
+        self.unloaded.remove(scope);
 
         true
     }
@@ -132,7 +196,12 @@ impl SavedDocumentQueryManager {
             by_scope.entry(row.scope.clone()).or_default().push(row);
         }
 
-        let known: HashSet<DocumentQueryScope> = self.cache.keys().cloned().collect();
+        let known: HashSet<DocumentQueryScope> = self
+            .cache
+            .keys()
+            .chain(self.unloaded.keys())
+            .cloned()
+            .collect();
         for scope in known {
             by_scope.entry(scope).or_default();
         }
@@ -140,6 +209,7 @@ impl SavedDocumentQueryManager {
         for (scope, rows) in by_scope {
             self.apply_scope(sequence, &scope, rows);
         }
+        self.warm_up = WarmUp::Done;
     }
 
     /// Saved queries of `scope`, most recently saved first. Read from the

@@ -427,8 +427,9 @@ impl DataGridPanel {
     }
 
     /// Sends the saved queries of this collection to the rail, from the
-    /// manager's cache. A cache that is not loaded yet sends an empty list;
-    /// the warm-up's event sends it again once it lands.
+    /// manager's cache. A list that is not loaded sends empty and starts a
+    /// background attempt to load it; the `SavedDocumentQueriesWarmed` event
+    /// sends it again once it lands.
     fn send_saved_document_queries(&mut self, cx: &mut Context<Self>) {
         let Some(scope) = self.document_query_scope() else {
             return;
@@ -436,6 +437,8 @@ impl DataGridPanel {
         let Some(panel) = self.collection.builder.panel.clone() else {
             return;
         };
+
+        saved_document_queries::ensure_loaded(&self.app_state, &scope, cx);
 
         let saved = self
             .app_state

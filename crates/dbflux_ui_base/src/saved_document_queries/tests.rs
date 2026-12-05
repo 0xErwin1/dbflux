@@ -9,7 +9,10 @@ use dbflux_storage::test_support;
 use dbflux_storage::{DocumentQueryScope, SavedDocumentQuerySummary};
 use gpui::{AppContext as _, Entity, TestAppContext};
 
-use super::{SaveOutcome, SavedDocumentQueriesWarmed, delete_query, load_query, save_query, warm};
+use super::{
+    SaveOutcome, SavedDocumentQueriesWarmed, delete_query, ensure_loaded, load_query, save_query,
+    warm,
+};
 use crate::app_state_entity::AppStateEntity;
 
 type Saved = Rc<RefCell<Vec<Result<SaveOutcome, String>>>>;
@@ -78,6 +81,77 @@ fn break_table(cx: &mut TestAppContext, app_state: &Entity<AppStateEntity>) {
             "ALTER TABLE qry_saved_document_queries RENAME TO qry_saved_document_queries_gone",
         )
         .expect("break the table");
+    });
+}
+
+fn repair_table(cx: &mut TestAppContext, app_state: &Entity<AppStateEntity>) {
+    app_state.read_with(cx, |state, _| {
+        test_support::execute_batch(
+            state.storage_runtime(),
+            "ALTER TABLE qry_saved_document_queries_gone RENAME TO qry_saved_document_queries",
+        )
+        .expect("repair the table");
+    });
+}
+
+fn install_error_reporting(cx: &mut TestAppContext, app_state: &Entity<AppStateEntity>) {
+    cx.update(|cx| {
+        let host = cx.new(|_| crate::toast::ToastHost::new());
+        cx.set_global(crate::toast::ToastGlobal { host });
+        cx.set_global(crate::app_state_entity::AppStateGlobal {
+            entity: app_state.clone(),
+        });
+    });
+}
+
+fn error_count(cx: &mut TestAppContext, app_state: &Entity<AppStateEntity>) -> u32 {
+    app_state.read_with(cx, |state, _| state.unread_error_count)
+}
+
+/// Makes every list of `orders()` fail once the row exists: a stored row
+/// whose timestamp cannot be read.
+fn make_lists_fail(cx: &mut TestAppContext, app_state: &Entity<AppStateEntity>) {
+    app_state.read_with(cx, |state, _| {
+        test_support::execute_batch(
+            state.storage_runtime(),
+            "INSERT INTO qry_saved_document_queries
+                 (id, profile_id, database_name, collection_name, name, mode,
+                  format_version, spec_json, created_at, updated_at)
+             VALUES ('unlistable', 'profile-1', 'shop', 'orders', 'unlistable', 'find', 1,
+                     '{}', 1, 'not a timestamp')",
+        )
+        .expect("add the unlistable row");
+    });
+}
+
+fn make_lists_work(cx: &mut TestAppContext, app_state: &Entity<AppStateEntity>) {
+    app_state.read_with(cx, |state, _| {
+        test_support::execute_batch(
+            state.storage_runtime(),
+            "DROP TRIGGER IF EXISTS poison_after_insert;
+             DELETE FROM qry_saved_document_queries WHERE id = 'unlistable'",
+        )
+        .expect("remove the unlistable row");
+    });
+}
+
+/// A save that commits and then cannot be re-read: the insert leaves an
+/// unlistable row behind, after the save's own existence check ran.
+fn poison_after_insert(cx: &mut TestAppContext, app_state: &Entity<AppStateEntity>) {
+    app_state.read_with(cx, |state, _| {
+        test_support::execute_batch(
+            state.storage_runtime(),
+            "CREATE TRIGGER poison_after_insert AFTER INSERT ON qry_saved_document_queries
+             WHEN NEW.id != 'unlistable'
+             BEGIN
+                 INSERT INTO qry_saved_document_queries
+                     (id, profile_id, database_name, collection_name, name, mode,
+                      format_version, spec_json, created_at, updated_at)
+                 VALUES ('unlistable', 'profile-1', 'shop', 'orders', 'unlistable', 'find', 1,
+                         '{}', 1, 'not a timestamp');
+             END",
+        )
+        .expect("install the trigger");
     });
 }
 
@@ -481,4 +555,157 @@ fn an_operation_waits_for_every_operation_requested_before_it(cx: &mut TestAppCo
     drop(first);
     cx.run_until_parked();
     assert!(*went.borrow(), "the second goes once the first is over");
+}
+
+// ---- retries ---------------------------------------------------------------
+
+#[gpui::test]
+fn a_failed_warm_up_is_retried_when_the_list_is_asked_for_again(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    seed(cx, &app_state, &orders(), "adults");
+    break_table(cx, &app_state);
+    install_error_reporting(cx, &app_state);
+    let warmed = count_warmed_events(cx, &app_state);
+    cx.update(|cx| warm(&app_state, cx));
+    cx.run_until_parked();
+    assert_eq!(error_count(cx, &app_state), 1);
+    assert!(cached(cx, &app_state, &orders()).is_empty());
+
+    repair_table(cx, &app_state);
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    assert!(
+        cached(cx, &app_state, &orders()).is_empty(),
+        "the retry runs on the executor"
+    );
+    cx.run_until_parked();
+
+    assert_eq!(names(&cached(cx, &app_state, &orders())), ["adults"]);
+    assert_eq!(
+        cached(cx, &app_state, &orders()),
+        fresh(cx, &app_state, &orders())
+    );
+    assert_eq!(error_count(cx, &app_state), 1, "only the failed attempt");
+    assert_eq!(*warmed.borrow(), 1, "the list is re-sent when it lands");
+}
+
+#[gpui::test]
+fn a_retry_that_fails_again_is_reported_and_one_runs_at_a_time(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    seed(cx, &app_state, &orders(), "adults");
+    break_table(cx, &app_state);
+    install_error_reporting(cx, &app_state);
+    cx.update(|cx| warm(&app_state, cx));
+    cx.run_until_parked();
+    assert_eq!(error_count(cx, &app_state), 1);
+
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.update(|cx| ensure_loaded(&app_state, &customers(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        error_count(cx, &app_state),
+        2,
+        "two requests while one retry is in flight start one warm-up"
+    );
+
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        error_count(cx, &app_state),
+        3,
+        "a failure is reported again"
+    );
+
+    repair_table(cx, &app_state);
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.run_until_parked();
+    assert_eq!(names(&cached(cx, &app_state, &orders())), ["adults"]);
+}
+
+#[gpui::test]
+fn a_warmed_cache_is_not_warmed_again_by_list_requests(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    seed(cx, &app_state, &orders(), "adults");
+    install_error_reporting(cx, &app_state);
+    let warmed = count_warmed_events(cx, &app_state);
+    cx.update(|cx| warm(&app_state, cx));
+    cx.run_until_parked();
+    break_table(cx, &app_state);
+
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.update(|cx| ensure_loaded(&app_state, &customers(), cx));
+    cx.run_until_parked();
+
+    assert_eq!(*warmed.borrow(), 1);
+    assert_eq!(error_count(cx, &app_state), 0, "no repository call");
+    assert_eq!(names(&cached(cx, &app_state, &orders())), ["adults"]);
+}
+
+#[gpui::test]
+fn a_save_whose_reread_fails_reads_empty_until_the_list_is_asked_for(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    seed(cx, &app_state, &orders(), "kept");
+    install_error_reporting(cx, &app_state);
+    cx.update(|cx| warm(&app_state, cx));
+    cx.run_until_parked();
+    let warmed = count_warmed_events(cx, &app_state);
+    poison_after_insert(cx, &app_state);
+
+    let outcomes = start_save(cx, &app_state, &orders(), "fresh");
+    cx.run_until_parked();
+
+    assert!(outcomes.borrow()[0].is_ok(), "the write committed");
+    assert!(
+        cached(cx, &app_state, &orders()).is_empty(),
+        "empty, not the stale list"
+    );
+
+    make_lists_work(cx, &app_state);
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.run_until_parked();
+
+    let mut got: Vec<String> = cached(cx, &app_state, &orders())
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, ["fresh", "kept"]);
+    assert_eq!(error_count(cx, &app_state), 0);
+    assert_eq!(*warmed.borrow(), 1, "the list is re-sent once it lands");
+}
+
+#[gpui::test]
+fn a_delete_whose_reread_fails_does_not_bring_the_row_back(cx: &mut TestAppContext) {
+    let app_state = app_state(cx);
+    let gone = seed(cx, &app_state, &orders(), "gone");
+    seed(cx, &app_state, &orders(), "kept");
+    install_error_reporting(cx, &app_state);
+    cx.update(|cx| warm(&app_state, cx));
+    cx.run_until_parked();
+    assert_eq!(cached(cx, &app_state, &orders()).len(), 2);
+    make_lists_fail(cx, &app_state);
+
+    let outcomes = start_delete(cx, &app_state, &orders(), &gone.id);
+    cx.run_until_parked();
+
+    assert_eq!(outcomes.borrow()[0], Ok(true));
+    assert!(cached(cx, &app_state, &orders()).is_empty());
+
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.run_until_parked();
+    assert!(
+        cached(cx, &app_state, &orders()).is_empty(),
+        "still failing: still empty"
+    );
+    assert_eq!(
+        error_count(cx, &app_state),
+        1,
+        "the failed re-read is reported"
+    );
+
+    make_lists_work(cx, &app_state);
+    cx.update(|cx| ensure_loaded(&app_state, &orders(), cx));
+    cx.run_until_parked();
+    assert_eq!(names(&cached(cx, &app_state, &orders())), ["kept"]);
+    assert_eq!(error_count(cx, &app_state), 1);
 }
