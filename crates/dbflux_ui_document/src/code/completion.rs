@@ -51,7 +51,7 @@ pub(crate) struct QueryCompletionProvider {
     /// Where the snippets of the editor's language are offered and recorded;
     /// `None` for editors that do not expand snippets.
     snippets: Option<SnippetOffers>,
-    snippet_warnings: SnippetWarnings,
+    snippet_warnings: Rc<SnippetWarnings>,
 }
 
 impl QueryCompletionProvider {
@@ -74,7 +74,7 @@ impl QueryCompletionProvider {
             sql_context: SqlContextEngine::new(),
             completion_query_generation,
             snippets: None,
-            snippet_warnings: SnippetWarnings::default(),
+            snippet_warnings: Rc::default(),
         }
     }
 

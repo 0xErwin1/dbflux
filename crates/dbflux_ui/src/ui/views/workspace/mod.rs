@@ -540,6 +540,13 @@ impl Workspace {
         // rail lists it as empty until then. Later windows find it requested.
         dbflux_ui_base::saved_document_queries::warm(&app_state, cx);
 
+        // Same for the snippets: completion and the picker read an empty list
+        // until the cache lands, and a failure is only logged here because
+        // nothing the user did asked for it.
+        dbflux_ui_base::snippets::warm(&app_state, cx, |error, _| {
+            log::warn!("snippets could not be loaded at startup: {error}");
+        });
+
         let sidebar = cx.new(|cx| Sidebar::new(app_state.clone(), window, cx));
         let sidebar_dock = cx.new(|cx| SidebarDock::new(sidebar.clone(), cx));
         let tasks_panel = cx.new(|cx| TasksPanel::new(app_state.clone(), window, cx));

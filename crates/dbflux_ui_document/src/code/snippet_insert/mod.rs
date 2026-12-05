@@ -32,23 +32,21 @@ impl CodeDocument {
 
         let language = self.effective_query_language(cx);
         let language_id = snippet_language_id(&language);
-        let listed = self.app_state.update(cx, |state, _| {
-            state.snippets.snippets_for_language(&language_id)
+        dbflux_ui_base::snippets::ensure_loaded(&self.app_state, cx, |error, cx| {
+            report_error(
+                UserFacingError::new(
+                    ErrorKind::Storage,
+                    dbflux_i18n::t!("document.code.snippets.picker.load_error"),
+                )
+                .with_cause(error.to_string()),
+                cx,
+            );
         });
-        let snippets = match listed {
-            Ok(snippets) => snippets,
-            Err(error) => {
-                report_error(
-                    UserFacingError::new(
-                        ErrorKind::Storage,
-                        dbflux_i18n::t!("document.code.snippets.picker.load_error"),
-                    )
-                    .with_cause(error.to_string()),
-                    cx,
-                );
-                return true;
-            }
-        };
+        let snippets = self
+            .app_state
+            .read(cx)
+            .snippets
+            .snippets_for_language(&language_id);
 
         let language_name = language.display_name().to_string();
         let picker = cx.new(|cx| SnippetPicker::new(language_name, snippets, window, cx));
@@ -175,3 +173,6 @@ impl CodeDocument {
         (state.value().to_string(), state.selected_range())
     }
 }
+
+#[cfg(test)]
+mod tests;

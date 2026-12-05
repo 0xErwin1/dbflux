@@ -1,6 +1,6 @@
 use super::{
     FormValues, PendingSnippetAction, SnippetFocus, SnippetFormErrors, SnippetFormField,
-    SnippetsSection, language_items, language_label,
+    SnippetsSection, Submission, language_items, language_label, report_load_failed,
 };
 use dbflux_components::modals::{ConfirmRequest, ModalVariant};
 use dbflux_core::{SnippetParseError, SnippetParseErrorKind, parse_snippet};
@@ -87,23 +87,34 @@ pub(super) fn upsert_record(snippets: &mut Vec<SnippetRecord>, record: SnippetRe
 }
 
 impl SnippetsSection {
+    /// Shows the manager's cached list. A cache that is not loaded keeps the
+    /// list as it is (empty on a fresh section) and, when the last attempt to
+    /// load it failed, asks for a new one in the background.
     pub(super) fn reload_snippets(&mut self, cx: &mut Context<Self>) {
-        let result = self.app_state.update(cx, |state, _| state.snippets.all());
-
-        match result {
-            Ok(snippets) => self.snippets = snippets,
-            Err(error) => report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("settings.snippets.error.load"),
-                )
-                .with_cause(error.to_string()),
-                cx,
-            ),
+        if self.app_state.read(cx).snippets.is_loaded() {
+            self.snippets = self.app_state.read(cx).snippets.all();
+        } else {
+            dbflux_ui_base::snippets::ensure_loaded(&self.app_state, cx, report_load_failed);
         }
 
         self.sync_list_index();
         cx.notify();
+    }
+
+    /// The cache landed: lists it, and opens the first snippet when the form
+    /// holds nothing yet, as the constructor does.
+    pub(super) fn snippets_warmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let nothing_open = self.editing_id.is_none() && !self.new_form_open;
+        self.reload_snippets(cx);
+
+        if !nothing_open {
+            return;
+        }
+
+        if let Some(first_id) = self.snippets.first().map(|snippet| snippet.id.clone()) {
+            self.select_snippet(&first_id, window, cx);
+            self.focus = SnippetFocus::List;
+        }
     }
 
     fn sync_list_index(&mut self) {
@@ -390,6 +401,12 @@ impl SnippetsSection {
             return;
         }
 
+        // A save is already being written: this one is dropped without a
+        // word, so the same snippet is never written twice.
+        if self.write_in_flight {
+            return;
+        }
+
         let values = self.form_values(cx);
         let errors = validate_form(&values);
 
@@ -404,37 +421,91 @@ impl SnippetsSection {
             language: self.form_language(cx),
             body: values.body.clone(),
         };
-        let editing_id = self.editing_id.clone();
-        let result = self
-            .app_state
-            .update(cx, |state, _| match editing_id.as_deref() {
-                Some(id) => state.snippets.update(id, &draft),
-                None => state.snippets.create(&draft),
-            });
+        let submission = Submission {
+            values,
+            language: draft.language.clone(),
+            editing_id: self.editing_id.clone(),
+        };
+        let editing_id = submission.editing_id.clone();
+        let on_done =
+            Self::write_completion(
+                window,
+                cx,
+                move |section, result, window, cx| match result {
+                    Ok(record) => section.finish_save(record, &submission, window, cx),
+                    Err(error) => section.report_save_error(error, &submission, window, cx),
+                },
+            );
 
-        match result {
-            Ok(record) => self.finish_save(record, window, cx),
-            Err(error) => self.report_save_error(error, values, window, cx),
+        self.write_in_flight = true;
+        match editing_id {
+            Some(id) => {
+                dbflux_ui_base::snippets::update_snippet(&self.app_state, id, draft, cx, on_done)
+            }
+            None => dbflux_ui_base::snippets::create_snippet(&self.app_state, draft, cx, on_done),
         }
     }
 
-    fn finish_save(&mut self, record: SnippetRecord, window: &mut Window, cx: &mut Context<Self>) {
+    /// Builds the callback a background write calls with its result: it
+    /// reaches the section through a weak handle, so a section or window that
+    /// is gone by then only means the write's outcome has nobody to show it.
+    fn write_completion<T: 'static>(
+        window: &Window,
+        cx: &Context<Self>,
+        finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl FnOnce(T, &mut App) + 'static {
+        let section = cx.weak_entity();
+        let window_handle = window.window_handle();
+
+        move |result, cx| {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    section
+                        .update(cx, |section, cx| {
+                            section.write_in_flight = false;
+                            finish(section, result, window, cx);
+                        })
+                        .ok();
+                })
+                .ok();
+        }
+    }
+
+    fn finish_save(
+        &mut self,
+        record: SnippetRecord,
+        submission: &Submission,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The write committed, so the list holds its record even when the
         // refresh below cannot read the store back.
         upsert_record(&mut self.snippets, record.clone());
         self.reload_snippets(cx);
-        self.select_snippet(&record.id, window, cx);
-        self.focus = SnippetFocus::Form;
+
+        // The list and the toast always follow the write. The form and the
+        // selection only move on when the user left the form as it was
+        // submitted; otherwise what they typed or opened since stays.
+        if self.form_is_as_submitted(submission, cx) {
+            self.select_snippet(&record.id, window, cx);
+            self.focus = SnippetFocus::Form;
+        }
 
         Toast::success(dbflux_i18n::t!("settings.snippets.toast.saved"))
             .meta_right(now_hms())
             .push(cx);
     }
 
+    fn form_is_as_submitted(&self, submission: &Submission, cx: &App) -> bool {
+        self.editing_id == submission.editing_id
+            && self.form_values(cx) == submission.values
+            && self.form_language(cx) == submission.language
+    }
+
     fn report_save_error(
         &mut self,
         error: SnippetError,
-        values: FormValues,
+        submission: &Submission,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -476,7 +547,46 @@ impl SnippetsSection {
             }
         }
 
-        self.show_errors(errors, values, window, cx);
+        self.show_late_errors(errors, submission, window, cx);
+    }
+
+    /// Shows the inline errors of a write that was rejected after it was
+    /// submitted. An error stays on the form only while the snippet it was
+    /// about is still open and the field still holds the rejected text; a
+    /// form the user already changed is left alone.
+    fn show_late_errors(
+        &mut self,
+        mut errors: SnippetFormErrors,
+        submission: &Submission,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_id != submission.editing_id {
+            return;
+        }
+
+        let current = self.form_values(cx);
+        if current.name != submission.values.name {
+            errors.name = None;
+        }
+        if current.prefix != submission.values.prefix {
+            errors.prefix = None;
+        }
+        if current.body != submission.values.body {
+            errors.body = None;
+        }
+        if errors.is_empty() {
+            return;
+        }
+
+        if self.form_is_as_submitted(submission, cx) {
+            self.show_errors(errors, submission.values.clone(), window, cx);
+            return;
+        }
+
+        self.errors = errors;
+        self.error_values = submission.values.clone();
+        cx.notify();
     }
 
     pub(super) fn request_delete_snippet(&mut self, id: String, cx: &mut Context<Self>) {
@@ -494,10 +604,30 @@ impl SnippetsSection {
             return;
         };
 
-        let result = self
-            .app_state
-            .update(cx, |state, _| state.snippets.delete(&id));
+        // Another write is being stored: the confirmation is dropped without
+        // a word.
+        if self.write_in_flight {
+            cx.notify();
+            return;
+        }
 
+        let deleted_id = id.clone();
+        let on_done = Self::write_completion(window, cx, move |section, result, window, cx| {
+            section.finish_delete(&deleted_id, result, window, cx)
+        });
+
+        self.write_in_flight = true;
+        dbflux_ui_base::snippets::delete_snippet(&self.app_state, id, cx, on_done);
+        cx.notify();
+    }
+
+    fn finish_delete(
+        &mut self,
+        id: &str,
+        result: Result<bool, SnippetError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(error) = result {
             report_error(
                 UserFacingError::new(
@@ -512,7 +642,7 @@ impl SnippetsSection {
 
         self.reload_snippets(cx);
 
-        if self.editing_id.as_deref() == Some(id.as_str()) {
+        if self.editing_id.as_deref() == Some(id) {
             self.new_form_open = false;
             self.return_to_id = None;
             self.clear_form(window, cx);

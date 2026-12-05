@@ -1,5 +1,6 @@
 // Explicit imports: a parent glob would make `#[test]` resolve to
 // `gpui::test`, whose expansion recurses without bound.
+use super::SettingsSection as _;
 use super::actions::upsert_record;
 use super::{PendingSnippetAction, SnippetFormField, SnippetsSection};
 use dbflux_storage::SnippetRecord;
@@ -15,10 +16,11 @@ use std::rc::Rc;
 struct Harness {
     app_state: Entity<AppStateEntity>,
     section: Entity<SnippetsSection>,
+    host: Entity<ToastHost>,
 }
 
 struct SectionView {
-    section: Entity<SnippetsSection>,
+    section: Option<Entity<SnippetsSection>>,
 }
 
 impl gpui::Render for SectionView {
@@ -27,24 +29,49 @@ impl gpui::Render for SectionView {
         _window: &mut Window,
         _cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        gpui::div().child(self.section.clone())
+        gpui::div().children(self.section.clone())
     }
 }
 
 fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
-    cx.update(gpui_component::init);
-    cx.update(dbflux_components::theme::init);
-    cx.update(|cx| {
-        let host = cx.new(|_| ToastHost::new());
-        cx.set_global(ToastGlobal { host });
-    });
+    let app_state = new_app_state(cx);
 
-    let app_state = cx.update(|cx| {
+    build_over(cx, app_state)
+}
+
+fn new_app_state(cx: &mut TestAppContext) -> Entity<AppStateEntity> {
+    cx.update(|cx| {
         cx.new(|_| {
             let runtime = StorageRuntime::in_memory().expect("in-memory storage");
             AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
         })
-    });
+    })
+}
+
+fn install_globals(
+    cx: &mut TestAppContext,
+    app_state: &Entity<AppStateEntity>,
+) -> Entity<ToastHost> {
+    cx.update(gpui_component::init);
+    cx.update(dbflux_components::theme::init);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host: host.clone() });
+        cx.set_global(dbflux_ui_base::AppStateGlobal {
+            entity: app_state.clone(),
+        });
+        host
+    })
+}
+
+/// The section as the settings window builds it, inside the window's first
+/// view. `add_window_view` runs the executor before it returns, so the cache
+/// the section asked for has landed by the time the test sees it.
+fn build_over(
+    cx: &mut TestAppContext,
+    app_state: Entity<AppStateEntity>,
+) -> (Harness, &mut VisualTestContext) {
+    let host = install_globals(cx, &app_state);
 
     let slot = Rc::new(RefCell::new(None));
     let app_for_view = app_state.clone();
@@ -52,19 +79,54 @@ fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
     let (_view, window) = cx.add_window_view(move |window, cx| {
         let section = cx.new(|cx| SnippetsSection::new(app_for_view.clone(), window, cx));
         slot_for_view.borrow_mut().replace(section.clone());
-        SectionView { section }
+        SectionView {
+            section: Some(section),
+        }
     });
-    window.run_until_parked();
 
     let section = slot.borrow().clone().expect("section built");
-    (Harness { app_state, section }, window)
+    (
+        Harness {
+            app_state,
+            section,
+            host,
+        },
+        window,
+    )
+}
+
+/// The section built after the window exists, with the executor left alone,
+/// so the cache it asked for has not landed yet.
+fn build_cold(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+    let app_state = new_app_state(cx);
+    let host = install_globals(cx, &app_state);
+
+    let (view, window) = cx.add_window_view(|_, _| SectionView { section: None });
+    let app_for_section = app_state.clone();
+    let section = window.update(|window, cx| {
+        let section = cx.new(|cx| SnippetsSection::new(app_for_section, window, cx));
+        view.update(cx, |view, cx| {
+            view.section = Some(section.clone());
+            cx.notify();
+        });
+        section
+    });
+
+    (
+        Harness {
+            app_state,
+            section,
+            host,
+        },
+        window,
+    )
 }
 
 fn stored(harness: &Harness, window: &mut VisualTestContext) -> Vec<SnippetRecord> {
     window.update(|_, cx| {
         harness
             .app_state
-            .update(cx, |state, _| state.snippets.all().expect("list snippets"))
+            .update(cx, |state, _| state.snippets.all())
     })
 }
 
@@ -759,4 +821,501 @@ mod placeholder_chips {
             assert_eq!(snippet_placeholder_spans(&body).len(), 1);
         });
     }
+}
+
+// ---- background storage ------------------------------------------------------
+
+fn repository_rows(harness: &Harness, window: &mut VisualTestContext) -> Vec<SnippetRecord> {
+    window.update(|_, cx| {
+        let repo = harness.app_state.read(cx).snippets.repo();
+
+        repo.list_all().expect("repository list")
+    })
+}
+
+fn toast_count(harness: &Harness, window: &mut VisualTestContext) -> usize {
+    window.update(|_, cx| harness.host.read(cx).toast_count())
+}
+
+fn last_toast_title(harness: &Harness, window: &mut VisualTestContext) -> Option<String> {
+    window.update(|_, cx| harness.host.read(cx).last_toast_title())
+}
+
+fn type_form(
+    harness: &Harness,
+    window: &mut VisualTestContext,
+    name: &str,
+    prefix: &str,
+    body: &str,
+) {
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            section
+                .input_name
+                .update(cx, |input, cx| input.set_value(name, window, cx));
+            section
+                .input_prefix
+                .update(cx, |input, cx| input.set_value(prefix, window, cx));
+            section
+                .input_body
+                .update(cx, |input, cx| input.set_value(body, window, cx));
+        });
+    });
+}
+
+fn press_save(harness: &Harness, window: &mut VisualTestContext) {
+    window.update(|window, cx| {
+        harness
+            .section
+            .update(cx, |section, cx| section.save_snippet(window, cx));
+    });
+}
+
+/// Opens a blank form, types a snippet and presses Save, without letting the
+/// executor run.
+fn submit_new(
+    harness: &Harness,
+    window: &mut VisualTestContext,
+    name: &str,
+    prefix: &str,
+    body: &str,
+) {
+    window.update(|window, cx| {
+        harness
+            .section
+            .update(cx, |section, cx| section.begin_new_snippet(window, cx));
+    });
+    type_form(harness, window, name, prefix, body);
+    press_save(harness, window);
+}
+
+fn select(harness: &Harness, window: &mut VisualTestContext, id: &str) {
+    window.update(|window, cx| {
+        harness
+            .section
+            .update(cx, |section, cx| section.select_snippet(id, window, cx));
+    });
+}
+
+fn confirm_delete_of(harness: &Harness, window: &mut VisualTestContext, id: &str) {
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            section.request_delete_snippet(id.to_string(), cx);
+            section.confirm_delete_snippet(window, cx);
+        });
+    });
+}
+
+fn snippet_with_prefix(rows: &[SnippetRecord], prefix: &str) -> SnippetRecord {
+    rows.iter()
+        .find(|snippet| snippet.prefix == prefix)
+        .unwrap_or_else(|| panic!("no snippet with prefix {prefix}"))
+        .clone()
+}
+
+#[gpui::test]
+fn a_section_built_before_the_cache_lands_shows_no_snippets_then_lists_them(
+    cx: &mut TestAppContext,
+) {
+    let (harness, window) = build_cold(cx);
+
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert!(section.snippets.is_empty(), "the zero-snippets state");
+        assert_eq!(section.editing_id, None);
+        assert_eq!(section.list_idx, None);
+    });
+    assert_eq!(toast_count(&harness, window), 0, "nothing is reported");
+
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.snippets.len(), 6);
+        assert_eq!(
+            section.editing_id.as_deref(),
+            section.snippets.first().map(|snippet| snippet.id.as_str()),
+            "the first snippet opens in the form, as the synchronous constructor did"
+        );
+        assert_eq!(section.list_idx, Some(0));
+    });
+}
+
+#[gpui::test]
+fn a_section_built_over_a_warmed_cache_lists_at_once(cx: &mut TestAppContext) {
+    let app_state = new_app_state(cx);
+    cx.update(|cx| dbflux_ui_base::snippets::warm(&app_state, cx, |_, _| {}));
+    cx.run_until_parked();
+
+    let (harness, window) = build_over(cx, app_state);
+
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.snippets.len(), 6);
+        assert!(section.editing_id.is_some());
+    });
+}
+
+#[gpui::test]
+fn a_cache_landing_late_keeps_a_form_the_user_already_started(cx: &mut TestAppContext) {
+    let (harness, window) = build_cold(cx);
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            section.begin_new_snippet(window, cx);
+            section
+                .input_name
+                .update(cx, |input, cx| input.set_value("Draft", window, cx));
+        });
+    });
+
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.snippets.len(), 6, "the list fills in");
+        assert_eq!(section.editing_id, None, "no snippet takes over the form");
+        assert!(section.new_form_open);
+        assert_eq!(section.form_values(cx).name, "Draft");
+    });
+}
+
+#[gpui::test]
+fn a_failed_load_is_reported_with_the_load_copy_and_retried_by_a_reload(cx: &mut TestAppContext) {
+    let app_state = new_app_state(cx);
+    app_state.read_with(cx, |state, _| {
+        dbflux_storage::test_support::execute_batch(
+            state.storage_runtime(),
+            "ALTER TABLE snp_snippets RENAME TO snp_snippets_gone",
+        )
+        .expect("break the table");
+    });
+    let (harness, window) = build_over(cx, app_state.clone());
+    window.run_until_parked();
+
+    assert_eq!(toast_count(&harness, window), 1);
+    assert_eq!(
+        last_toast_title(&harness, window),
+        Some(dbflux_i18n::t!("settings.snippets.error.load"))
+    );
+    window.update(|_, cx| assert!(harness.section.read(cx).snippets.is_empty()));
+
+    app_state.read_with(window, |state, _| {
+        dbflux_storage::test_support::execute_batch(
+            state.storage_runtime(),
+            "ALTER TABLE snp_snippets_gone RENAME TO snp_snippets",
+        )
+        .expect("repair the table");
+    });
+    window.update(|_, cx| {
+        harness
+            .section
+            .update(cx, |section, cx| section.reload_snippets(cx));
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.snippets.len(), 6);
+        assert!(section.editing_id.is_some());
+    });
+    assert_eq!(toast_count(&harness, window), 1, "the retry succeeded");
+}
+
+#[gpui::test]
+fn a_new_snippet_is_stored_selected_and_announced_when_the_executor_runs(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+
+    submit_new(&harness, window, "Slow queries", "slow", "SELECT $0");
+
+    assert_eq!(
+        repository_rows(&harness, window),
+        before,
+        "nothing stored yet"
+    );
+    assert_eq!(toast_count(&harness, window), 0);
+
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    let created = snippet_with_prefix(&rows, "slow");
+    assert_eq!(rows.len(), before.len() + 1);
+    assert_eq!(
+        stored(&harness, window),
+        rows,
+        "the cache equals a fresh list"
+    );
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.editing_id.as_deref(), Some(created.id.as_str()));
+        assert_eq!(section.snippets, rows);
+        assert_eq!(section.focus, super::SnippetFocus::Form);
+    });
+    assert_eq!(toast_count(&harness, window), 1);
+    assert_eq!(
+        last_toast_title(&harness, window),
+        Some(dbflux_i18n::t!("settings.snippets.toast.saved"))
+    );
+}
+
+#[gpui::test]
+fn an_edited_snippet_is_stored_selected_and_announced_when_the_executor_runs(
+    cx: &mut TestAppContext,
+) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let target = snippet_with_prefix(&before, "sel");
+    select(&harness, window, &target.id);
+    type_form(&harness, window, "Pick rows", "sel", &target.body);
+    press_save(&harness, window);
+
+    assert_eq!(
+        repository_rows(&harness, window),
+        before,
+        "nothing stored yet"
+    );
+    assert_eq!(toast_count(&harness, window), 0);
+
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(rows.len(), before.len());
+    assert_eq!(snippet_with_prefix(&rows, "sel").name, "Pick rows");
+    assert_eq!(stored(&harness, window), rows);
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.editing_id.as_deref(), Some(target.id.as_str()));
+        assert_eq!(section.form_values(cx).name, "Pick rows");
+    });
+    assert_eq!(toast_count(&harness, window), 1);
+}
+
+#[gpui::test]
+fn a_duplicate_prefix_shows_inline_after_the_executor_runs_and_keeps_the_typed_values(
+    cx: &mut TestAppContext,
+) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+
+    submit_new(&harness, window, "Mine", "sel", "SELECT 1");
+
+    window.update(|_, cx| {
+        assert!(
+            harness.section.read(cx).errors.is_empty(),
+            "nothing shows before the executor runs"
+        );
+    });
+
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(
+            section.errors.prefix.as_deref(),
+            Some("Another SQL snippet already uses the prefix sel")
+        );
+        assert_eq!(section.errors.name, None);
+        assert_eq!(section.errors.body, None);
+        let values = section.form_values(cx);
+        assert_eq!(
+            (
+                values.name.as_str(),
+                values.prefix.as_str(),
+                values.body.as_str()
+            ),
+            ("Mine", "sel", "SELECT 1"),
+            "what was typed stays"
+        );
+        assert!(section.new_form_open);
+        assert_eq!(section.form_field, SnippetFormField::Prefix);
+    });
+    assert_eq!(repository_rows(&harness, window), before, "nothing stored");
+    assert_eq!(
+        toast_count(&harness, window),
+        0,
+        "an inline error, no toast"
+    );
+}
+
+#[gpui::test]
+fn a_second_save_while_one_is_being_stored_is_ignored(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let target = snippet_with_prefix(&before, "sel");
+    select(&harness, window, &target.id);
+    type_form(&harness, window, "Pick rows", "sel", &target.body);
+
+    // An update succeeds every time it is written, so a second write would
+    // show as a second toast.
+    press_save(&harness, window);
+    press_save(&harness, window);
+    window.update(|window, cx| {
+        harness
+            .section
+            .update(cx, |section, cx| section.save_from_shortcut(window, cx));
+    });
+    window.run_until_parked();
+
+    assert_eq!(toast_count(&harness, window), 1, "one write, one toast");
+    assert_eq!(
+        snippet_with_prefix(&repository_rows(&harness, window), "sel").name,
+        "Pick rows"
+    );
+    window.update(|_, cx| assert!(harness.section.read(cx).errors.is_empty()));
+
+    type_form(&harness, window, "Pick more rows", "sel", &target.body);
+    press_save(&harness, window);
+    window.run_until_parked();
+    assert_eq!(
+        toast_count(&harness, window),
+        2,
+        "the next save goes through once the first finished"
+    );
+}
+
+#[gpui::test]
+fn a_delete_confirmed_while_a_write_is_being_stored_is_ignored(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let first = snippet_with_prefix(&before, "sel");
+    let second = snippet_with_prefix(&before, "ins");
+
+    confirm_delete_of(&harness, window, &first.id);
+    confirm_delete_of(&harness, window, &second.id);
+    submit_new(&harness, window, "Slow queries", "slow", "SELECT $0");
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(rows.len(), before.len() - 1, "one delete, no save");
+    assert!(rows.iter().all(|snippet| snippet.id != first.id));
+    assert!(rows.iter().any(|snippet| snippet.id == second.id));
+    assert_eq!(toast_count(&harness, window), 1);
+    window.update(|_, cx| assert_eq!(harness.section.read(cx).pending_delete_id, None));
+}
+
+#[gpui::test]
+fn typed_text_and_selection_survive_a_save_that_completes_late(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let other = snippet_with_prefix(&before, "cte");
+
+    submit_new(&harness, window, "Slow queries", "slow", "SELECT $0");
+    type_form(&harness, window, "Slow queries 2", "slow", "SELECT $0");
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(
+        rows.len(),
+        before.len() + 1,
+        "the submitted values were stored"
+    );
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.form_values(cx).name, "Slow queries 2");
+        assert_eq!(section.editing_id, None, "no selection was imposed");
+        assert_eq!(section.snippets, rows, "the list still follows the write");
+    });
+    assert_eq!(toast_count(&harness, window), 1, "the toast always shows");
+
+    submit_new(&harness, window, "Another", "other", "SELECT $0");
+    select(&harness, window, &other.id);
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.editing_id.as_deref(), Some(other.id.as_str()));
+        assert_eq!(section.form_values(cx).prefix, "cte");
+        assert_eq!(
+            section.list_idx,
+            section.snippets.iter().position(|s| s.id == other.id)
+        );
+    });
+    assert_eq!(toast_count(&harness, window), 2);
+}
+
+#[gpui::test]
+fn a_late_duplicate_error_does_not_land_on_a_form_the_user_changed(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let other = snippet_with_prefix(&before, "cte");
+
+    submit_new(&harness, window, "Mine", "sel", "SELECT 1");
+    type_form(&harness, window, "Mine", "mine", "SELECT 1");
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert!(section.errors.is_empty(), "the rejected text is gone");
+        assert_eq!(section.form_values(cx).prefix, "mine");
+    });
+
+    submit_new(&harness, window, "Mine", "sel", "SELECT 1");
+    select(&harness, window, &other.id);
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert!(
+            section.errors.is_empty(),
+            "the error was about another form"
+        );
+        assert_eq!(section.editing_id.as_deref(), Some(other.id.as_str()));
+    });
+    assert_eq!(repository_rows(&harness, window), before);
+}
+
+#[gpui::test]
+fn a_confirmed_delete_stores_clears_the_form_and_announces_when_the_executor_runs(
+    cx: &mut TestAppContext,
+) {
+    let (harness, window) = open(cx);
+    let before = repository_rows(&harness, window);
+    let target = window.update(|_, cx| harness.section.read(cx).editing_id.clone().expect("open"));
+
+    confirm_delete_of(&harness, window, &target);
+
+    assert_eq!(
+        repository_rows(&harness, window),
+        before,
+        "nothing stored yet"
+    );
+    assert_eq!(toast_count(&harness, window), 0);
+
+    window.run_until_parked();
+
+    let rows = repository_rows(&harness, window);
+    assert_eq!(rows.len(), before.len() - 1);
+    assert_eq!(stored(&harness, window), rows);
+    window.update(|_, cx| {
+        let section = harness.section.read(cx);
+        assert_eq!(section.snippets, rows, "the list is reloaded");
+        assert_eq!(section.editing_id, None, "the form is cleared");
+        assert_eq!(section.form_values(cx), super::FormValues::default());
+    });
+    assert_eq!(toast_count(&harness, window), 1);
+    assert_eq!(
+        last_toast_title(&harness, window),
+        Some(dbflux_i18n::t!("settings.snippets.toast.deleted"))
+    );
+}
+
+#[gpui::test]
+fn a_section_closed_with_a_save_in_flight_still_stores_it_and_updates_the_cache(
+    cx: &mut TestAppContext,
+) {
+    let (harness, window) = open(cx);
+    let app_state = harness.app_state.clone();
+    let before = repository_rows(&harness, window);
+
+    submit_new(&harness, window, "Slow queries", "slow", "SELECT $0");
+    window.update(|window, _| window.remove_window());
+    drop(harness);
+    cx.run_until_parked();
+
+    let (rows, cached) = app_state.read_with(cx, |state, _| {
+        (
+            state.snippets.repo().list_all().expect("list"),
+            state.snippets.all(),
+        )
+    });
+    assert_eq!(rows.len(), before.len() + 1);
+    assert_eq!(cached, rows);
 }
