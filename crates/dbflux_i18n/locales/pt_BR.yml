@@ -430,6 +430,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "Falha ao salvar a atribuição de política MCP da conexão: %{error}"
     clear_policy: "Falha ao limpar a atribuição de política MCP da conexão: %{error}"
+  profile_error:
+    save_failed: "Falha ao salvar o perfil de conexão: %{error}"
+    delete_failed: "Falha ao excluir o perfil de conexão: %{error}"
   tab:
     main: Principal
     settings: Configurações
@@ -5459,6 +5462,8 @@ settings:
     inherited_from_named: "Herdado de %{trigger} '%{name}'."
     error:
       secret_store_failed: "O segredo do perfil não pôde ser armazenado (o chaveiro do sistema pode estar bloqueado ou indisponível) e não será mantido após a reinicialização."
+      save_failed: "Falha ao salvar o perfil de autenticação: %{error}"
+      delete_failed: "Falha ao excluir o perfil de autenticação: %{error}"
       write_config_failed: "Falha ao gravar o perfil na configuração: %{error}"
   mcp:
     badge:
@@ -5786,6 +5791,7 @@ settings:
     error:
       host_and_user_required: O host e o usuário são obrigatórios
       save_failed: "Falha ao salvar os perfis de túnel SSH: %{error}"
+      delete_failed: "Falha ao excluir o perfil de túnel SSH: %{error}"
   proxies:
     group:
       authentication: "Autenticação"
@@ -5822,6 +5828,7 @@ settings:
       disabled_caption: "desl."
     error:
       save_failed: "Falha ao salvar os perfis de proxy: %{error}"
+      delete_failed: "Falha ao excluir o perfil de proxy: %{error}"
     action:
       save: Salvar
       import: "Importar"
@@ -6197,6 +6204,7 @@ sidebar:
     script_operation_failed: "A operação no script falhou: %{error}"
     list_secret_paths_failed: "Falha ao listar os caminhos de segredos: %{error}"
   tree:
+    save_failed: "Não foi possível salvar a árvore de conexões: %{error}"
     container:
       relational: Tabelas (%{count})
       document: Coleções (%{count})

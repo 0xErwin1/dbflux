@@ -64,6 +64,8 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Dashboards keep their panels after a rename** — Renaming a dashboard, or changing its shared time range or refresh policy, deleted its stored panels. The dashboard still looked complete until DBFlux was restarted, and then opened empty. The panels are now kept.
+* **Driver settings save for a driver without overrides** — Changing a driver-specific setting in Settings → Drivers failed with a storage error when that driver had no behavior override set. The setting is now saved.
 * **An MCP approval and a rejection of the same request can no longer both succeed** — When the app and the `dbflux mcp` server decided the same pending request at the same moment, the later decision could overwrite the earlier one and both were reported as successful. Only the first decision is stored now, and the other one is told the request is no longer pending. A rejection that loses this way no longer leaves a "rejected" entry in the audit log.
 * **A backslash no longer joins two statements in PostgreSQL** — In the SQL editor and the SQL script import, `SELECT 'C:\'; SELECT 2;` was treated as one statement on PostgreSQL, SQLite and SQL Server because a backslash was always read as escaping the closing quote, so Run Statement, the gutter markers and result captions covered both. The editor now follows the connection's dialect: only MySQL and ClickHouse treat a backslash in a string as an escape, and PostgreSQL `E'...'` strings still do. Running a SQL script from the import wizard splits it the same way.
 * **Disabled dropdowns and text fields read as disabled to screen readers** — They already looked disabled, but their accessibility nodes still reported them as enabled.

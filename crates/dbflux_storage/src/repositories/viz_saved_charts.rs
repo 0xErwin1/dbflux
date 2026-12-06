@@ -1643,4 +1643,45 @@ mod tests {
         );
         assert_eq!(loaded.metric_dimensions[0].dim_key, "Z-key");
     }
+
+    #[test]
+    fn test_chart_reupsert_keeps_dashboard_panels_that_reference_it() {
+        let (conn, repo, profile_id) = setup("reupsert_keeps_panels");
+        let id = Uuid::new_v4();
+        repo.upsert(&make_chart(id, profile_id, "query"))
+            .expect("first upsert");
+
+        let dashboard_id = Uuid::new_v4();
+        {
+            let conn = conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO viz_dashboards
+                 (id, name, profile_id, shared_refresh_policy_kind, grid_columns, created_at, updated_at)
+                 VALUES (?1, 'Dash', ?2, 'off', 12, 0, 0)",
+                rusqlite::params![dashboard_id.to_string(), profile_id.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO viz_dashboard_panels
+                 (dashboard_id, panel_index, panel_kind, saved_chart_id,
+                  grid_row, grid_column, grid_width, grid_height)
+                 VALUES (?1, 0, 'chart', ?2, 0, 0, 12, 2)",
+                rusqlite::params![dashboard_id.to_string(), id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let mut renamed = make_chart(id, profile_id, "query");
+        renamed.name = "Renamed".to_string();
+        repo.upsert(&renamed).expect("second upsert");
+
+        let panels: i64 = conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM viz_dashboard_panels", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(panels, 1, "a chart upsert must not touch the panels");
+    }
 }

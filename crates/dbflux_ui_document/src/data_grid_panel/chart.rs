@@ -103,28 +103,43 @@ impl DataGridPanel {
         };
 
         let chart_id = chart.id;
-        let persist_result = self.app_state.update(cx, |app, _cx| {
-            app.saved_charts.upsert(chart).inspect_err(|e| {
-                app.record_storage_failure(
-                    dbflux_core::observability::actions::CONFIG_CREATE,
-                    "saved_chart",
-                    chart_id.to_string(),
-                    format!("Failed to save chart '{name}'"),
-                    e.to_string(),
-                );
-            })
-        });
+        let panel = cx.weak_entity();
+        let app_state = self.app_state.clone();
 
-        self.pending.toast = Some(match persist_result {
-            Ok(_) => dbflux_ui_base::toast::PendingToast {
-                message: crate::labels::chart_saved_toast(&name),
-                is_error: false,
+        dbflux_ui_base::saved_chart_manager::writes::save_chart(
+            &self.app_state,
+            chart,
+            cx,
+            move |result, cx| match result {
+                Ok(()) => {
+                    panel
+                        .update(cx, |this, cx| {
+                            this.pending.toast = Some(dbflux_ui_base::toast::PendingToast {
+                                message: crate::labels::chart_saved_toast(&name),
+                                is_error: false,
+                            });
+                            cx.notify();
+                        })
+                        .ok();
+                }
+                Err(error) => {
+                    app_state.read(cx).record_storage_failure(
+                        dbflux_core::observability::actions::CONFIG_CREATE,
+                        "saved_chart",
+                        chart_id.to_string(),
+                        format!("Failed to save chart '{name}'"),
+                        error.to_string(),
+                    );
+                    dbflux_ui_base::user_error::report_error(
+                        dbflux_ui_base::user_error::UserFacingError::new(
+                            dbflux_ui_base::user_error::ErrorKind::Storage,
+                            crate::labels::chart_save_failed_error(&name, &error.to_string()),
+                        ),
+                        cx,
+                    );
+                }
             },
-            Err(e) => dbflux_ui_base::toast::PendingToast {
-                message: crate::labels::chart_save_failed_error(&name, &e.to_string()),
-                is_error: true,
-            },
-        });
+        );
 
         cx.notify();
     }

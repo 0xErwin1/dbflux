@@ -646,7 +646,7 @@ impl ConnectionFoldersRepository {
                 }
 
                 let item = ConnectionFolderItemDto {
-                    id: Uuid::new_v4().to_string(),
+                    id: node.id.to_string(),
                     folder_id,
                     profile_id: profile_id_str,
                     position: node.sort_index,
@@ -744,8 +744,10 @@ impl ConnectionFoldersRepository {
                 }
             };
 
+            // Rows written before the item id carried the node id hold a random
+            // id that still parses, so only an unparsable id gets a fresh one.
             let node = ConnectionTreeNode {
-                id: Uuid::new_v4(),
+                id: Uuid::parse_str(&item.id).unwrap_or_else(|_| Uuid::new_v4()),
                 kind: ConnectionTreeNodeKind::ConnectionRef,
                 parent_id,
                 sort_index: item.position,

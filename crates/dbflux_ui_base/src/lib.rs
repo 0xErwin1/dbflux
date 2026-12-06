@@ -6,10 +6,13 @@
 
 #![recursion_limit = "1024"]
 
+pub mod access_writer;
 pub mod app_state_entity;
 pub mod async_ext;
+pub mod auth_profile_writes;
 pub mod child_environment;
 pub mod dashboard_manager;
+pub mod driver_settings_writer;
 pub mod file_dialog;
 pub mod hook_phase_runner;
 pub mod interface_size;
@@ -23,6 +26,7 @@ pub mod open_external;
 #[cfg(feature = "mcp")]
 pub mod pending_approvals;
 pub mod platform;
+pub mod profile_writes;
 pub mod saved_chart_manager;
 pub mod saved_document_queries;
 pub mod saved_document_query_manager;
@@ -35,6 +39,7 @@ pub mod snippets;
 pub mod sql_preview_modal;
 pub mod sso_wizard;
 pub mod toast;
+pub mod tree_writer;
 pub mod ui_automation;
 pub mod updates;
 pub mod user_error;

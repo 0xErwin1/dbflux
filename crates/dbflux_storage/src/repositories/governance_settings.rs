@@ -697,7 +697,7 @@ fn write_policy_classes(
 }
 
 /// DTO for cfg_governance_settings table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceSettingsDto {
     pub id: i64,
     pub mcp_enabled_by_default: i32,
@@ -705,7 +705,7 @@ pub struct GovernanceSettingsDto {
 }
 
 /// DTO for cfg_trusted_clients table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedClientDto {
     pub id: String,
     pub governance_id: i64,
@@ -716,7 +716,7 @@ pub struct TrustedClientDto {
 }
 
 /// DTO for cfg_policy_roles table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRoleDto {
     pub id: String,
     pub governance_id: i64,
@@ -730,7 +730,7 @@ pub struct PolicyRoleDto {
 /// not as JSON columns on this struct. Migration 034 adds approval_classes in
 /// cfg_tool_policy_approval_classes: a class in `allowed_classes` is Allow, a
 /// class in `approval_classes` is Ask, and a class in neither is Deny.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicyDto {
     pub id: String,
     pub governance_id: i64,

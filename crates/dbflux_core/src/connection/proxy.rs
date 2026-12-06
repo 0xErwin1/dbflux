@@ -42,7 +42,7 @@ pub enum ProxyAuth {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyProfile {
     pub id: Uuid,
     pub name: String,

@@ -422,7 +422,7 @@ impl SavedQueriesRepository {
 }
 
 /// DTO for saved query folders.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedQueryFolderDto {
     pub id: String,
     pub parent_id: Option<String>,
@@ -433,7 +433,7 @@ pub struct SavedQueryFolderDto {
 }
 
 /// DTO for saved queries.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedQueryDto {
     pub id: String,
     pub folder_id: Option<String>,

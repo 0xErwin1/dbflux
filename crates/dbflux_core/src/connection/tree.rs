@@ -16,7 +16,7 @@ pub enum ConnectionTreeNodeKind {
 /// Nodes can be either folders (which can contain children) or references
 /// to connection profiles. The tree structure is stored flat with parent
 /// references, allowing flexible nesting while maintaining simple persistence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionTreeNode {
     /// Unique identifier for this node.
     pub id: Uuid,
@@ -85,7 +85,7 @@ impl ConnectionTreeNode {
 /// This tree organizes connection profiles into a hierarchical folder structure.
 /// The structure is persisted separately from the profiles themselves, allowing
 /// the same profile to exist even if the tree data is corrupted or missing.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ConnectionTree {
     /// All nodes in the tree (flat list with parent references).
     pub nodes: Vec<ConnectionTreeNode>,
