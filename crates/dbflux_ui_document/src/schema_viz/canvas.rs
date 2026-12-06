@@ -303,6 +303,8 @@ impl SchemaVizDocument {
         // It is `relative()` so child `absolute()` elements are anchored to it.
         // `overflow_hidden` clips elements outside the visible area.
         let viewport = div()
+            .id("schema-viz-viewport")
+            .debug_selector(|| "schema-viz-viewport".to_string())
             .flex_1()
             .relative()
             .overflow_hidden()

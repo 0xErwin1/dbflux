@@ -7,10 +7,10 @@ use gpui_component::ActiveTheme;
 use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::controls::{Button, Checkbox, Input};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon};
+use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Kbd};
 use dbflux_components::tokens::{ChromeColors, FontSizes, SchemaInspectorMetrics, Spacing, ui};
 use dbflux_schema_viz::designer::PendingMarker;
-use dbflux_ui_base::keymap::shortcut_label;
+use dbflux_ui_base::keymap::{effective_keymap, key_sequence_display_parts, shortcut_label};
 
 use super::super::form::{ConstraintForm, FormField};
 use super::super::gating::ColumnControl;
@@ -30,7 +30,7 @@ const COLUMN_TYPE_WIDTH: Rems = ui(124.0);
 const COLUMN_NULL_WIDTH: Rems = ui(28.0);
 const COLUMN_DEFAULT_WIDTH: Rems = ui(60.0);
 const COLUMN_KEY_WIDTH: Rems = ui(30.0);
-const COLUMN_ACTIONS_WIDTH: Rems = ui(48.0);
+const COLUMN_ACTIONS_WIDTH: Rems = ui(64.0);
 const COLUMN_NAME_MIN_WIDTH: Rems = ui(80.0);
 
 impl EditInspector {
@@ -226,16 +226,16 @@ impl EditInspector {
             })),
             Some(reason) => add_constraint.disabled(true).tooltip(reason.clone()),
         };
-        let locked_banner = constraints_locked.map(|reason| {
+        let locked_banner = document.read(cx).constraints_locked_text(cx).map(|text| {
             div()
                 .id("schema-inspector-constraints-locked")
                 .debug_selector(|| "schema-inspector-constraints-locked".to_string())
                 .child(
-                    BannerBlock::new(
-                        BannerVariant::Info,
-                        dbflux_i18n::t!("document.schema_viz.edit.inspector.constraints_locked"),
-                    )
-                    .with_body(reason),
+                    BannerBlock::new(BannerVariant::Warning, text).with_icon(
+                        div()
+                            .debug_selector(|| "schema-inspector-constraints-lock-icon".to_string())
+                            .child(Icon::new(AppIcon::Lock).size(SchemaInspectorMetrics::ICON)),
+                    ),
                 )
         });
 
@@ -297,12 +297,47 @@ impl EditInspector {
                     .gap(Spacing::XS)
                     .children(constraints),
             )
+    }
+
+    /// 03's footer: what staging means and the key that goes back to the
+    /// canvas, pinned under the scrolling body.
+    pub(super) fn render_footer(&self, theme: &gpui_component::Theme) -> Stateful<Div> {
+        let hint = effective_keymap()
+            .keys_for_command(ContextId::SchemaInspector, Command::FocusLeft)
+            .and_then(|keys| key_sequence_display_parts(keys).into_iter().next());
+        div()
+            .id("schema-inspector-footer")
+            .debug_selector(|| "schema-inspector-footer".to_string())
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(Spacing::SM)
+            .px(SchemaInspectorMetrics::PADDING_X)
+            .py(Spacing::SM)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_size(SchemaInspectorMetrics::LABEL_FONT)
+            .text_color(theme.muted_foreground)
             .child(
                 div()
-                    .text_size(SchemaInspectorMetrics::LABEL_FONT)
-                    .text_color(theme.muted_foreground)
+                    .flex_1()
+                    .min_w_0()
                     .child(dbflux_i18n::t!("document.schema_viz.edit.inspector.footer")),
             )
+            .when_some(hint, |footer, parts| {
+                footer.child(
+                    div()
+                        .debug_selector(|| "schema-inspector-footer-hint".to_string())
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(Spacing::XS)
+                        .child(Kbd::chord(parts))
+                        .child(dbflux_i18n::t!(
+                            "document.schema_viz.edit.inspector.footer_canvas"
+                        )),
+                )
+            })
     }
 
     fn section_header(
@@ -637,11 +672,24 @@ impl EditInspector {
                     .child(key_button)
                     .child(
                         div()
+                            .debug_selector(move || format!("schema-inspector-actions-{index}"))
                             .flex()
                             .w(COLUMN_ACTIONS_WIDTH)
                             .flex_shrink_0()
-                            .children(revert)
-                            .children(drop_button),
+                            .children(revert.map(|button| {
+                                div()
+                                    .debug_selector(move || {
+                                        format!("schema-inspector-revert-box-{index}")
+                                    })
+                                    .child(button)
+                            }))
+                            .children(drop_button.map(|button| {
+                                div()
+                                    .debug_selector(move || {
+                                        format!("schema-inspector-drop-box-{index}")
+                                    })
+                                    .child(button)
+                            })),
                     ),
             )
             .when(!markers.is_empty() || note.is_some(), |row| {

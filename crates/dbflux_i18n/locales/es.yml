@@ -3913,11 +3913,12 @@ document:
         rebuild_shared: "Forma parte de la reconstrucción de tabla indicada en el primer cambio de esta tabla."
         driver_plan:
           summary:
-            one: "Reconstruir la tabla %{table} · %{count} sentencia (ilustrativa)"
-            many: "Reconstruir la tabla %{table} · %{count} sentencias (ilustrativas)"
+            one: "Reconstruir la tabla %{table} · %{count} paso"
+            many: "Reconstruir la tabla %{table} · %{count} pasos"
           note:
             one: "-- %{table}: la reconstruye el controlador, %{count} paso ilustrativo (se lista en la revisión, no se ejecuta desde este script)"
             many: "-- %{table}: la reconstruye el controlador, %{count} pasos ilustrativos (se listan en la revisión, no se ejecutan desde este script)"
+          rebuilt: "El controlador reconstruye esta tabla: crea una copia, mueve las filas y la sustituye."
           show: "Mostrar el plan"
           hide: "Ocultar el plan"
         failure:
@@ -3959,8 +3960,15 @@ document:
         columns: "Columnas"
         constraints: "Restricciones"
         add_constraint: "Agregar restricción"
-        constraints_locked: "Las restricciones están bloqueadas"
+        locked:
+          cannot: "Las restricciones de una tabla existente aún no se pueden cambiar en %{driver}."
+          can: "Las columnas aún se pueden %{actions}."
+          added: "añadir"
+          renamed: "renombrar"
+          dropped: "eliminar"
+          join: "%{list} y %{last}"
         footer: "Los cambios se preparan en el diagrama. Nada se ejecuta hasta Aplicar."
+        footer_canvas: "lienzo"
         none: "ninguno"
         revert: "Revertir"
         drop: "Eliminar"

@@ -19,11 +19,12 @@ const SQL_KEYWORDS: &[&str] = &[
 ];
 
 /// Byte ranges of the SQL keywords in `text`, outside quoted strings and
-/// identifiers.
+/// identifiers and outside `--` line comments.
 fn sql_keyword_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut quote: Option<char> = None;
     let mut word_start: Option<usize> = None;
+    let mut comment = false;
 
     let close_word = |start: Option<usize>, end: usize, ranges: &mut Vec<Range<usize>>| {
         if let Some(start) = start {
@@ -39,10 +40,21 @@ fn sql_keyword_ranges(text: &str) -> Vec<Range<usize>> {
     };
 
     for (index, character) in text.char_indices() {
+        if comment {
+            comment = character != '\n';
+            continue;
+        }
+
         if let Some(open) = quote {
             if character == open {
                 quote = None;
             }
+            continue;
+        }
+
+        if character == '-' && text[index..].starts_with("--") {
+            close_word(word_start.take(), index, &mut ranges);
+            comment = true;
             continue;
         }
 
@@ -60,7 +72,7 @@ fn sql_keyword_ranges(text: &str) -> Vec<Range<usize>> {
         }
     }
 
-    if quote.is_none() {
+    if quote.is_none() && !comment {
         close_word(word_start, text.len(), &mut ranges);
     }
 
@@ -101,6 +113,23 @@ mod tests {
             keywords("UPDATE t SET note = 'delete from' WHERE \"table\" = 1"),
             vec!["UPDATE", "SET", "WHERE"]
         );
+    }
+
+    #[test]
+    fn a_line_comment_has_no_keywords_and_the_next_line_does() {
+        assert_eq!(
+            keywords(
+                "ALTER TABLE a;\n-- orders: rebuilt by the driver, to drop in the table\nDROP TABLE b;"
+            ),
+            vec!["ALTER", "TABLE", "DROP", "TABLE"]
+        );
+        assert_eq!(keywords("DROP TABLE a; -- drop it"), vec!["DROP", "TABLE"]);
+        assert_eq!(
+            keywords("SELECT 'a--b' FROM t"),
+            vec!["SELECT", "FROM"],
+            "two dashes inside a string are not a comment"
+        );
+        assert_eq!(keywords("SELECT 1 - 2 FROM t"), vec!["SELECT", "FROM"]);
     }
 
     #[test]

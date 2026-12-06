@@ -49,7 +49,10 @@ impl Render for Host {
             .size_full()
             .key_context(root_key_context(WORKSPACE_KEY_CONTEXT, context, &[]))
             .child(self.document.clone())
-            .children(self.inspector.clone())
+            .children(self.inspector.clone().map(|inspector| {
+                // The width the rail gives the edit inspector (03: 460 px).
+                div().w(gpui::px(460.0)).h(gpui::px(700.0)).child(inspector)
+            }))
     }
 }
 
@@ -1065,5 +1068,112 @@ fn table_names_drop_the_schema_when_it_is_the_only_one(cx: &mut TestAppContext) 
     assert!(
         !harness.read(|document| document.shows_schema_prefix()),
         "a new table in the same schema keeps the names bare"
+    );
+}
+
+#[gpui::test]
+fn a_renamed_column_shows_its_whole_new_name_and_the_old_one_gives_way(cx: &mut TestAppContext) {
+    use dbflux_core::TableRef;
+    use dbflux_schema_viz::designer::DesignOperation;
+
+    let accounts = table(
+        "accounts",
+        &[
+            ("id", "bigint", true),
+            ("legacy_email_address", "text", false),
+        ],
+    );
+    let mut harness = harness(cx, MutationPolicy::Allowed, FULL, vec![accounts]);
+    harness.enter_edit();
+    harness.with(|document, _, cx| {
+        document.designer_apply(
+            DesignOperation::RenameColumn {
+                table: TableRef {
+                    schema: None,
+                    name: "accounts".to_owned(),
+                },
+                from: "legacy_email_address".to_owned(),
+                to: "email_address".to_owned(),
+            },
+            None,
+            cx,
+        );
+    });
+    harness.window.run_until_parked();
+
+    let row = harness
+        .window
+        .debug_bounds("schema-col-0-email_address")
+        .expect("the renamed column is drawn");
+    let name = harness
+        .window
+        .debug_bounds("schema-col-name-0-email_address")
+        .expect("its name is drawn");
+    let old = harness
+        .window
+        .debug_bounds("schema-col-from-0-email_address")
+        .expect("its old name is drawn");
+
+    // "email_address" is 13 characters of a monospace font of about 6.6 px.
+    assert!(
+        name.size.width >= gpui::px(13.0 * 6.0),
+        "03: the new name is whole: {name:?}"
+    );
+    assert!(
+        old.right() <= row.right() && old.left() >= name.right(),
+        "the old name sits after the new one and inside the row: {old:?} {name:?} {row:?}"
+    );
+}
+
+#[gpui::test]
+fn the_selected_table_in_edit_ends_with_a_dashed_add_column_row(cx: &mut TestAppContext) {
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        FULL,
+        vec![customers(), orders()],
+    );
+    harness.select(1);
+    harness.window.run_until_parked();
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-node-add-column-1")
+            .is_none(),
+        "View mode draws no row to add a column"
+    );
+
+    harness.enter_edit();
+    harness.select(1);
+    harness.window.run_until_parked();
+    let row = harness
+        .window
+        .debug_bounds("schema-node-add-column-1")
+        .expect("03: the selected node ends with an Add column row");
+    let node = harness
+        .window
+        .debug_bounds("schema-node-1")
+        .expect("the node is drawn");
+    assert!(
+        row.left() >= node.left() && row.right() <= node.right() && row.bottom() <= node.bottom(),
+        "the row is inside the node: {row:?} in {node:?}"
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-node-add-column-0")
+            .is_none(),
+        "only the selected table has it"
+    );
+
+    let columns = harness.column_names("orders").len();
+    harness
+        .window
+        .simulate_click(row.center(), gpui::Modifiers::none());
+    harness.window.run_until_parked();
+    assert_eq!(
+        harness.column_names("orders").len(),
+        columns + 1,
+        "a click on the row is the `a` key"
     );
 }

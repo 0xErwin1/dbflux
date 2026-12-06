@@ -336,6 +336,7 @@ impl Render for EditInspector {
             Some(form) => self.render_form_header(form, &theme, cx),
             None => self.render_header(&model, show_schema, editing.as_ref(), &theme, cx),
         };
+        let footer = form.is_none().then(|| self.render_footer(&theme));
         let body = match form {
             Some(form) => self.render_form(&model, &form, &theme, cx),
             None => self.render_grids(
@@ -354,12 +355,14 @@ impl Render for EditInspector {
 
         div()
             .id("schema-edit-inspector")
+            .debug_selector(|| "schema-edit-inspector".to_string())
             .size_full()
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
             .child(header)
             .child(body)
+            .children(footer)
             .into_any_element()
     }
 }

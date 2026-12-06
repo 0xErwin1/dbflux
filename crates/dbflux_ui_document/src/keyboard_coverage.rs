@@ -1629,6 +1629,12 @@ pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
             "schema-edit-add-column",
             KeyboardPath::Command(Command::SchemaAddColumn),
         ),
+        // The dashed row at the end of the selected table's node is the
+        // pointer's `a`.
+        (
+            "schema-node-add-column-*",
+            KeyboardPath::Command(Command::SchemaAddColumn),
+        ),
         (
             "schema-edit-foreign-key",
             KeyboardPath::Command(Command::SchemaForeignKey),

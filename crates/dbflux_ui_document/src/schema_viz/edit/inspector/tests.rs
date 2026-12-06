@@ -1713,7 +1713,7 @@ fn a_foreign_key_that_no_longer_holds_says_why_at_the_key_and_in_the_error_chip(
         .expect("the foreign key row carries the reason");
     assert_eq!(
         reason,
-        "foreign key column customer_id is bigint but referenced column id is text."
+        "Foreign key column customer_id is bigint but referenced column id is text."
     );
     assert_eq!(
         model
@@ -1774,7 +1774,7 @@ fn dropping_a_column_a_check_uses_is_refused_under_its_row_and_not_in_a_toast(
     );
     assert_eq!(
         harness.column("ref").issue.as_deref(),
-        Some("column ref of table orders is used by constraint orders_ref_check."),
+        Some("Column ref of table orders is used by constraint orders_ref_check."),
         "a sentence, naming no schema"
     );
     let row = harness
@@ -1851,5 +1851,266 @@ fn undo_closes_the_open_edit_it_undid(cx: &mut TestAppContext) {
     assert!(
         harness.read(|document| document.edit.inspector.editing.is_none()),
         "and no cell keeps its edit outline"
+    );
+}
+
+/// Debug selectors are `'static`; a test leaks the few it builds.
+fn leaked(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+fn payments() -> TableInfo {
+    super::super::tests::table(
+        "payments",
+        &[("id", "bigint", true), ("customer_id", "bigint", false)],
+    )
+}
+
+/// Two tables whose key to `customers` stops holding once its id is text.
+fn two_broken_keys(cx: &mut TestAppContext) -> Harness<'_> {
+    use dbflux_schema_viz::designer::DesignOperation;
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders(), payments()]);
+    harness.select(1);
+    harness.stage_foreign_key("customer_id", 0);
+    harness.select(2);
+    harness.stage_foreign_key("customer_id", 0);
+    harness.with(|document, _, cx| {
+        document.designer_apply(
+            DesignOperation::ChangeColumnType {
+                table: TableRef {
+                    schema: None,
+                    name: "customers".to_owned(),
+                },
+                column: "id".to_owned(),
+                type_name: "text".to_owned(),
+            },
+            None,
+            cx,
+        );
+    });
+    harness.window.run_until_parked();
+    harness
+}
+
+#[gpui::test]
+fn a_table_and_a_cell_with_a_designer_issue_are_ringed_red(cx: &mut TestAppContext) {
+    let harness = two_broken_keys(cx);
+
+    for node in [1, 2] {
+        assert!(
+            harness
+                .window
+                .debug_bounds(leaked(format!("schema-node-ring-{node}")))
+                .is_some(),
+            "07: the node with the issue is ringed in red (node {node})"
+        );
+        assert!(
+            harness
+                .window
+                .debug_bounds(leaked(format!("schema-cell-ring-{node}-customer_id")))
+                .is_some(),
+            "and so is the cell the reason is about (node {node})"
+        );
+        assert!(
+            harness
+                .window
+                .debug_bounds(leaked(format!("schema-cell-ring-{node}-id")))
+                .is_none(),
+            "a cell without a problem is not"
+        );
+    }
+    assert!(
+        harness.window.debug_bounds("schema-node-ring-0").is_none(),
+        "a table without a problem has no red ring"
+    );
+}
+
+#[gpui::test]
+fn the_error_chip_goes_through_the_tables_with_issues_one_per_click(cx: &mut TestAppContext) {
+    let mut harness = two_broken_keys(cx);
+    harness.select(0);
+
+    let mut visited = Vec::new();
+    for _ in 0..3 {
+        let chip = harness
+            .window
+            .debug_bounds("schema-edit-errors")
+            .expect("the edit bar says there are errors");
+        harness
+            .window
+            .simulate_click(chip.center(), gpui::Modifiers::none());
+        harness.window.run_until_parked();
+        visited.push(harness.read(|document| document.selected_table().map(|table| table.name)));
+    }
+
+    assert_eq!(
+        visited,
+        [
+            Some("orders".to_owned()),
+            Some("payments".to_owned()),
+            Some("orders".to_owned())
+        ],
+        "each activation moves to the next table with an issue and wraps around"
+    );
+}
+
+#[gpui::test]
+fn the_revert_and_drop_buttons_of_a_changed_row_stay_inside_the_inspector(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    assert!(harness.edit_cell("ref", CellField::Name, "reference"));
+    harness.window.run_until_parked();
+
+    let inspector = harness
+        .window
+        .debug_bounds("schema-edit-inspector")
+        .expect("the inspector is drawn");
+    // A renamed row carries both buttons; the unchanged one only the drop.
+    for (row, buttons) in [(2, 2), (1, 1)] {
+        let actions = harness
+            .window
+            .debug_bounds(leaked(format!("schema-inspector-actions-{row}")))
+            .expect("the row's actions are drawn");
+        let drop = harness
+            .window
+            .debug_bounds(leaked(format!("schema-inspector-drop-box-{row}")))
+            .expect("the drop button is drawn");
+        assert!(
+            drop.right() <= inspector.right(),
+            "row {row}: the drop button ({drop:?}) is inside the inspector ({inspector:?})"
+        );
+        assert!(
+            drop.right() <= actions.right() + gpui::px(0.5),
+            "row {row}: the buttons fit their column: {drop:?} in {actions:?}"
+        );
+        if buttons == 2 {
+            let revert = harness
+                .window
+                .debug_bounds(leaked(format!("schema-inspector-revert-box-{row}")))
+                .expect("a changed row has a revert button");
+            assert!(
+                revert.right() <= drop.left() + gpui::px(0.5),
+                "{revert:?} {drop:?}"
+            );
+            assert!(revert.left() >= actions.left(), "{revert:?} {actions:?}");
+        }
+    }
+}
+
+/// The display name the connection's own metadata gives its driver.
+fn driver_name(harness: &mut Harness<'_>) -> String {
+    harness.gates(|document, cx| {
+        document
+            .edit_connection(cx)
+            .expect("the diagram has its connection")
+            .metadata()
+            .display_name
+            .clone()
+    })
+}
+
+#[gpui::test]
+fn the_locked_constraints_card_says_what_the_connection_can_still_do(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, SQLITE_LIKE, vec![customers(), with_check()]);
+    mount_inspector(&mut harness);
+
+    // The driver is named from its metadata and the column actions from the
+    // capability bits, so no driver is special-cased.
+    let driver = driver_name(&mut harness);
+    assert_eq!(
+        harness.gates(|document, cx| document.constraints_locked_text(cx)),
+        Some(format!(
+            "Constraints on an existing table cannot be changed on {driver} yet. Columns can still be added, renamed and dropped."
+        ))
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-inspector-constraints-lock-icon")
+            .is_some(),
+        "07 draws the card with a lock icon"
+    );
+}
+
+#[gpui::test]
+fn the_locked_constraints_card_lists_only_the_column_actions_the_connection_has(
+    cx: &mut TestAppContext,
+) {
+    let add_only = CodeGenCapabilities::CRUD
+        .union(CodeGenCapabilities::CREATE_TABLE)
+        .union(CodeGenCapabilities::ADD_COLUMN);
+    let mut harness = editing(cx, add_only, vec![customers(), with_check()]);
+    let driver = driver_name(&mut harness);
+    assert_eq!(
+        harness.gates(|document, cx| document.constraints_locked_text(cx)),
+        Some(format!(
+            "Constraints on an existing table cannot be changed on {driver} yet. Columns can still be added."
+        ))
+    );
+}
+
+#[gpui::test]
+fn the_locked_constraints_card_says_only_the_lock_when_no_column_action_is_left(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(
+        cx,
+        CodeGenCapabilities::CRUD.union(CodeGenCapabilities::CREATE_TABLE),
+        vec![customers(), with_check()],
+    );
+    let driver = driver_name(&mut harness);
+    assert_eq!(
+        harness.gates(|document, cx| document.constraints_locked_text(cx)),
+        Some(format!(
+            "Constraints on an existing table cannot be changed on {driver} yet."
+        ))
+    );
+}
+
+#[gpui::test]
+fn no_locked_card_text_where_constraints_can_change(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), with_check()]);
+    assert_eq!(
+        harness.gates(|document, cx| document.constraints_locked_text(cx)),
+        None
+    );
+}
+
+#[gpui::test]
+fn the_inspector_footer_is_pinned_and_hints_the_way_back_to_the_canvas(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+
+    let inspector = harness
+        .window
+        .debug_bounds("schema-edit-inspector")
+        .expect("the inspector is drawn");
+    let footer = harness
+        .window
+        .debug_bounds("schema-inspector-footer")
+        .expect("03: the footer is drawn");
+    assert!(
+        (inspector.bottom() - footer.bottom()).abs() < gpui::px(1.5),
+        "03 pins the footer to the bottom of the inspector: {footer:?} in {inspector:?}"
+    );
+    let hint = harness
+        .window
+        .debug_bounds("schema-inspector-footer-hint")
+        .expect("03 shows the key that goes back to the canvas");
+    assert!(
+        hint.left() >= footer.left() && hint.right() <= footer.right(),
+        "{hint:?} in {footer:?}"
+    );
+    assert_eq!(
+        harness.read(|_| {
+            dbflux_ui_base::keymap::shortcut_label(
+                dbflux_app::keymap::ContextId::SchemaInspector,
+                dbflux_app::keymap::Command::FocusLeft,
+            )
+            .map(|label| label.to_string())
+        }),
+        Some("Ctrl H".to_owned()),
+        "the hint is the binding the inspector answers"
     );
 }

@@ -3913,11 +3913,12 @@ document:
         rebuild_shared: "Part of the table rebuild listed on the first change of this table."
         driver_plan:
           summary:
-            one: "Rebuild table %{table} · %{count} statement (illustrative)"
-            many: "Rebuild table %{table} · %{count} statements (illustrative)"
+            one: "Rebuild table %{table} · %{count} step"
+            many: "Rebuild table %{table} · %{count} steps"
           note:
             one: "-- %{table}: rebuilt by the driver, %{count} illustrative step (listed in the Review, not run from this script)"
             many: "-- %{table}: rebuilt by the driver, %{count} illustrative steps (listed in the Review, not run from this script)"
+          rebuilt: "The driver rebuilds this table: it creates a copy, moves the rows and swaps it in."
           show: "Show plan"
           hide: "Hide plan"
         failure:
@@ -3959,8 +3960,15 @@ document:
         columns: "Columns"
         constraints: "Constraints"
         add_constraint: "Add constraint"
-        constraints_locked: "Constraints are locked"
+        locked:
+          cannot: "Constraints on an existing table cannot be changed on %{driver} yet."
+          can: "Columns can still be %{actions}."
+          added: "added"
+          renamed: "renamed"
+          dropped: "dropped"
+          join: "%{list} and %{last}"
         footer: "Edits stage on the diagram. Nothing runs until Apply."
+        footer_canvas: "canvas"
         none: "none"
         revert: "Revert"
         drop: "Drop"

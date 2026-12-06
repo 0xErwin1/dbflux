@@ -141,11 +141,17 @@ impl SchemaVizDocument {
             ))
         });
 
-        let col_rows: Vec<_> = node
+        let mut col_rows: Vec<AnyElement> = node
             .columns
             .iter()
-            .map(|col| self.render_column_row(node_idx, &table_ref, col, theme, cx))
+            .map(|col| {
+                self.render_column_row(node_idx, &table_ref, col, theme, cx)
+                    .into_any_element()
+            })
             .collect();
+        if is_selected && self.is_editing() && self.add_column_row_available(cx) {
+            col_rows.push(self.render_add_column_row(node_idx, theme, cx));
+        }
 
         // Indexes section (only when show_indexes is true and there are indexes)
         let show_indexes = self.show_indexes;
@@ -234,6 +240,9 @@ impl SchemaVizDocument {
             .when_some(ring, |card, color| {
                 card.child(
                     div()
+                        .debug_selector(move || {
+                            format!("schema-node-ring-{}", node_idx_clone.index())
+                        })
                         .absolute()
                         .top_0()
                         .left_0()
@@ -311,6 +320,53 @@ impl SchemaVizDocument {
                 }),
             )
     }
+    /// 03's dashed row at the end of the selected table: the pointer's
+    /// `a`.
+    fn render_add_column_row(
+        &self,
+        node_idx: NodeIndex,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("schema-node-add-column-{}", node_idx.index());
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .gap(SchemaMetrics::ROW_GAP)
+            .h(px(NODE_ROW_PX - 4.0))
+            .mt(Spacing::XS)
+            .px(Spacing::SM)
+            .border_1()
+            .border_dashed()
+            .border_color(ChromeColors::tint(theme))
+            .text_size(SchemaMetrics::ROW_FONT)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .child(
+                Icon::new(AppIcon::Plus)
+                    .size(SchemaMetrics::ROW_ICON)
+                    .color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(dbflux_i18n::t!("document.schema_viz.edit.bar.add_column")),
+            )
+            .when_some(
+                dbflux_ui_base::keymap::shortcut_label(
+                    dbflux_app::keymap::ContextId::SchemaViz,
+                    dbflux_app::keymap::Command::SchemaAddColumn,
+                ),
+                |row, hint| row.child(dbflux_components::primitives::Kbd::new(hint)),
+            )
+            // A press on the row is not the start of dragging the node.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| this.add_column(cx)))
+            .into_any_element()
+    }
+
     /// One column of a table card: its key icon, name and type, the pending
     /// marker of the column and, in Edit mode, the start of a foreign key.
     fn render_column_row(
@@ -361,11 +417,14 @@ impl SchemaVizDocument {
             (None, Some(marker)) => Some(marker_color(marker, theme).opacity(0.09)),
             (None, None) => None,
         };
+        let has_issue = has_session && self.edit.summary.column_issue(table, &col.name).is_some();
         let ring = match role {
             Some(FkRowRole::Target { accepted: false }) => Some(theme.danger),
             Some(_) => Some(tint),
+            None if has_issue => Some(theme.danger),
             None => None,
         };
+        let ring_selector = format!("schema-cell-ring-{}-{}", node_idx.index(), col.name);
 
         let column_name = col.name.clone();
         div()
@@ -390,6 +449,7 @@ impl SchemaVizDocument {
             .when_some(ring, |row, color| {
                 row.child(
                     div()
+                        .debug_selector(move || ring_selector.clone())
                         .absolute()
                         .top_0()
                         .left_0()
@@ -418,19 +478,29 @@ impl SchemaVizDocument {
                     .w(SchemaMetrics::ROW_ICON)
                     .into_any_element(),
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
+            .child({
+                let name_selector = format!("schema-col-name-{}-{}", node_idx.index(), col.name);
+                let name = div()
+                    .debug_selector(move || name_selector.clone())
                     .text_color(if dropped { muted_fg } else { strong })
-                    .when(dropped, |name| name.line_through())
-                    .child(col.name.clone()),
-            )
+                    .when(dropped, |name| name.line_through());
+                // A renamed column keeps its whole new name; the old one, which
+                // follows it, is what gives way when the row is short.
+                if renamed_from.is_some() {
+                    name.flex_shrink_0().whitespace_nowrap()
+                } else {
+                    name.flex_1().min_w_0().truncate()
+                }
+                .child(col.name.clone())
+            })
             .when_some(renamed_from, |row, from| {
+                let from_selector = format!("schema-col-from-{}-{}", node_idx.index(), col.name);
                 row.child(
                     div()
-                        .flex_shrink_0()
+                        .debug_selector(move || from_selector.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_color(muted_fg)
                         .text_size(SchemaMetrics::INDEX_LABEL_FONT)
                         .child(dbflux_i18n::t!(

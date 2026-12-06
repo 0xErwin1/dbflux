@@ -321,7 +321,7 @@ impl SchemaVizDocument {
     }
 
     /// "1 error" in the edit bar: the reasons are its tooltip, one per line,
-    /// and a click selects the table the first one is about.
+    /// and a click selects the next table with a problem.
     fn render_error_chip(
         &self,
         errors: usize,
@@ -337,17 +337,19 @@ impl SchemaVizDocument {
             .tab_stop(false)
             .tooltip(reasons.join("\n"))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.select_first_invalid_table(cx);
+                this.select_next_invalid_table(cx);
             }))
     }
 
-    /// Selects the table the first problem of the designer is about, centers
-    /// it and opens its inspector on the foreign key that no longer holds.
-    pub(in crate::schema_viz) fn select_first_invalid_table(
+    /// Selects the table with a problem after the selected one (the first when
+    /// the selected table has none), centers it and opens its inspector on the
+    /// foreign key that no longer holds. Each activation moves one table on.
+    pub(in crate::schema_viz) fn select_next_invalid_table(
         &mut self,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(table) = self.edit.summary.first_invalid_table() else {
+        let current = self.selected_table_ref();
+        let Some(table) = self.edit.summary.next_invalid_table(current.as_ref()) else {
             return false;
         };
         let Some(node) = self.node_for_table(&table) else {

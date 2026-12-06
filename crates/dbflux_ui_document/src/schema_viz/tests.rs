@@ -2405,3 +2405,75 @@ fn a_focused_diagram_without_a_database_is_not_called_global_in_the_task_row() {
         "global"
     );
 }
+
+mod edge_labels {
+    use super::super::edges::place_edge_label;
+    use super::{NodeBounds, RoutePoint};
+
+    fn route(points: &[(f32, f32)]) -> Vec<RoutePoint> {
+        points.iter().map(|&(x, y)| RoutePoint { x, y }).collect()
+    }
+
+    fn node(x: f32, y: f32, width: f32, height: f32) -> NodeBounds {
+        NodeBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn overlaps(left: f32, top: f32, width: f32, height: f32, node: &NodeBounds) -> bool {
+        left < node.x + node.width
+            && left + width > node.x
+            && top < node.y + node.height
+            && top + height > node.y
+    }
+
+    #[test]
+    fn a_label_in_a_wide_gap_sits_on_the_middle_of_the_edge() {
+        let nodes = [node(0.0, 0.0, 100.0, 80.0), node(400.0, 0.0, 100.0, 80.0)];
+        let (left, top) = place_edge_label(&route(&[(100.0, 40.0), (400.0, 40.0)]), 40.0, &nodes)
+            .expect("there is room");
+        assert_eq!((left + 20.0, top + 7.0), (250.0, 40.0));
+    }
+
+    #[test]
+    fn a_label_never_overlaps_a_node() {
+        // 30 px between the tables: a 60 px label centred on the edge would
+        // cover both.
+        let nodes = [node(0.0, 0.0, 100.0, 80.0), node(130.0, 0.0, 100.0, 80.0)];
+        let route = route(&[(100.0, 40.0), (130.0, 40.0)]);
+        if let Some((left, top)) = place_edge_label(&route, 60.0, &nodes) {
+            for table in &nodes {
+                assert!(
+                    !overlaps(left, top, 60.0, 14.0, table),
+                    "the label at ({left}, {top}) covers {table:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_goes_beside_the_edge_when_only_the_side_is_free() {
+        // The edge runs down a 30 px gap but there is room above the tables.
+        let nodes = [
+            node(0.0, 100.0, 100.0, 80.0),
+            node(130.0, 100.0, 100.0, 80.0),
+        ];
+        let route = route(&[(115.0, 0.0), (115.0, 300.0)]);
+        let (left, top) = place_edge_label(&route, 40.0, &nodes).expect("a free spot exists");
+        for table in &nodes {
+            assert!(!overlaps(left, top, 40.0, 14.0, table), "{left} {top}");
+        }
+    }
+
+    #[test]
+    fn a_label_with_no_free_spot_is_hidden() {
+        let nodes = [node(0.0, 0.0, 400.0, 400.0)];
+        assert_eq!(
+            place_edge_label(&route(&[(100.0, 100.0), (130.0, 100.0)]), 60.0, &nodes),
+            None
+        );
+    }
+}

@@ -3913,11 +3913,12 @@ document:
         rebuild_shared: "이 테이블의 첫 번째 변경에 표시된 테이블 재구성의 일부입니다."
         driver_plan:
           summary:
-            one: "테이블 %{table} 재구성 · 문 %{count}개 (예시)"
-            many: "테이블 %{table} 재구성 · 문 %{count}개 (예시)"
+            one: "테이블 %{table} 재구성 · %{count}단계"
+            many: "테이블 %{table} 재구성 · %{count}단계"
           note:
             one: "-- %{table}: 드라이버가 재구성합니다. 예시 단계 %{count}개는 검토 화면에 있으며 이 스크립트에서 실행되지 않습니다"
             many: "-- %{table}: 드라이버가 재구성합니다. 예시 단계 %{count}개는 검토 화면에 있으며 이 스크립트에서 실행되지 않습니다"
+          rebuilt: "드라이버가 이 테이블을 재구성합니다. 복사본을 만들고 행을 옮긴 다음 교체합니다."
           show: "계획 보기"
           hide: "계획 숨기기"
         failure:
@@ -3959,8 +3960,15 @@ document:
         columns: "열"
         constraints: "제약 조건"
         add_constraint: "제약 조건 추가"
-        constraints_locked: "제약 조건이 잠겨 있습니다"
+        locked:
+          cannot: "%{driver}에서는 기존 테이블의 제약 조건을 아직 변경할 수 없습니다."
+          can: "열은 계속 %{actions} 수 있습니다."
+          added: "추가할"
+          renamed: "이름을 바꿀"
+          dropped: "삭제할"
+          join: "%{list}, %{last}"
         footer: "변경 내용은 다이어그램에 준비됩니다. 적용하기 전에는 아무것도 실행되지 않습니다."
+        footer_canvas: "캔버스"
         none: "없음"
         revert: "되돌리기"
         drop: "삭제"

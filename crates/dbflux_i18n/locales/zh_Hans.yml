@@ -3913,11 +3913,12 @@ document:
         rebuild_shared: "属于此表第一项变更中列出的表重建。"
         driver_plan:
           summary:
-            one: "重建表 %{table} · %{count} 条语句（示意）"
-            many: "重建表 %{table} · %{count} 条语句（示意）"
+            one: "重建表 %{table} · %{count} 个步骤"
+            many: "重建表 %{table} · %{count} 个步骤"
           note:
             one: "-- %{table}：由驱动重建，%{count} 个示意步骤（列在审阅中，不会从此脚本执行）"
             many: "-- %{table}：由驱动重建，%{count} 个示意步骤（列在审阅中，不会从此脚本执行）"
+          rebuilt: "驱动会重建此表：先创建副本，移动行，再替换原表。"
           show: "显示计划"
           hide: "隐藏计划"
         failure:
@@ -3959,8 +3960,15 @@ document:
         columns: "列"
         constraints: "约束"
         add_constraint: "添加约束"
-        constraints_locked: "约束已锁定"
+        locked:
+          cannot: "%{driver} 暂不支持更改现有表的约束。"
+          can: "列仍可以%{actions}。"
+          added: "添加"
+          renamed: "重命名"
+          dropped: "删除"
+          join: "%{list}、%{last}"
         footer: "编辑会暂存在图表上。在应用之前不会执行任何操作。"
+        footer_canvas: "画布"
         none: "无"
         revert: "还原"
         drop: "删除"

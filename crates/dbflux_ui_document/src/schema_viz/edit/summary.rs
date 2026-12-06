@@ -128,9 +128,23 @@ impl EditSummary {
             .map(|issue| issue.reason.as_str())
     }
 
-    /// The table the first problem is about, for the error chip to select.
-    pub(in crate::schema_viz) fn first_invalid_table(&self) -> Option<TableRef> {
-        self.invalid_tables.first().cloned()
+    /// The table with a problem the error chip moves to after `current`: the
+    /// next one in the order the problems were found, wrapping around, or the
+    /// first one when `current` has none.
+    pub(in crate::schema_viz) fn next_invalid_table(
+        &self,
+        current: Option<&TableRef>,
+    ) -> Option<TableRef> {
+        let after = current
+            .and_then(|table| {
+                self.invalid_tables
+                    .iter()
+                    .position(|invalid| invalid == table)
+            })
+            .map_or(0, |position| position + 1);
+        self.invalid_tables
+            .get(after % self.invalid_tables.len().max(1))
+            .cloned()
     }
 
     /// Every problem, one per line, as the error chip's tooltip lists them.

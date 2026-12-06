@@ -11,8 +11,7 @@ use dbflux_components::actions::{Cancel, Execute, SelectNext, SelectPrev};
 use dbflux_components::composites::ListRow;
 use dbflux_components::controls::{GpuiInput as Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::modals::Modal;
-use dbflux_components::primitives::Text;
+use dbflux_components::primitives::{Icon, Text};
 use dbflux_components::tokens::{self, Spacing};
 use dbflux_core::TableRef;
 use fuzzy_matcher::FuzzyMatcher;
@@ -20,6 +19,10 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{ActiveTheme, Sizable};
+
+/// 07 draws the popover about 245 px wide, 12 px inside the canvas corner.
+const POPOVER_WIDTH: f32 = 260.0;
+const POPOVER_INSET: Pixels = Spacing::MD;
 
 /// A table the picker lists: what is shown and what is reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,11 +183,6 @@ impl TablePicker {
 
 impl Render for TablePicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak = cx.entity().downgrade();
-        let close = move |_window: &mut Window, cx: &mut App| {
-            weak.update(cx, |this, cx| this.close(cx)).ok();
-        };
-
         let results = if self.matches.is_empty() {
             div()
                 .id("schema-find-empty")
@@ -220,19 +218,35 @@ impl Render for TablePicker {
                 div()
                     .id("schema-find-search")
                     .debug_selector(|| "schema-find-search".to_owned())
-                    .p(Spacing::MD)
-                    .child(Input::new(&self.input).small().w_full()),
+                    .flex()
+                    .items_center()
+                    .gap(Spacing::SM)
+                    .p(Spacing::SM)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Icon::new(AppIcon::Search)
+                            .size(tokens::SchemaMetrics::ROW_ICON)
+                            .color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.input).small().w_full()),
+                    ),
             )
             .child(results);
 
-        Modal::new(dbflux_i18n::t!("document.schema_viz.find.title"))
-            .id("schema-find-modal")
-            .icon(AppIcon::Search)
-            .width(tokens::ui(480.0))
-            .top_offset(px(80.0))
-            .focus_handle(&self.focus_handle)
-            .on_close(close)
-            .child(body.into_any_element())
+        // 07: a compact popover with the search field on top and the matches
+        // under it; the document places it over the canvas.
+        let theme = cx.theme();
+        body.track_focus(&self.focus_handle)
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_lg()
+            .into_any_element()
     }
 }
 
@@ -300,19 +314,25 @@ impl super::SchemaVizDocument {
 
     /// The picker over the canvas, with the listener for its arrow keys: they
     /// arrive as commands, and the viewport that answers the diagram's own is
-    /// not above the modal.
+    /// not above the popover.
     pub(super) fn render_table_picker(&self, cx: &mut Context<Self>) -> Option<Deferred> {
         use dbflux_ui_base::keymap::{RunCommand, run_command};
 
         let open = self.table_picker.as_ref()?;
-        // The modal's backdrop is absolute and fills its parent, so the
-        // parent must itself cover the canvas: an in-flow wrapper has no
-        // height and would put the backdrop below the window.
+        // 07 puts the popover just inside the top-left corner of the canvas.
+        // The canvas is measured in window coordinates, the overlay is placed
+        // in the document's.
+        let left = self.viewport_origin.x - self.panel_origin.x + POPOVER_INSET;
+        let top = self.viewport_origin.y - self.panel_origin.y + POPOVER_INSET;
         Some(
             deferred(
                 div()
+                    .id("schema-find-popover")
+                    .debug_selector(|| "schema-find-popover".to_owned())
                     .absolute()
-                    .inset_0()
+                    .left(left)
+                    .top(top)
+                    .w(tokens::ui(POPOVER_WIDTH))
                     .on_action(cx.listener(|this, action: &RunCommand, _, cx| {
                         let handled = run_command(action)
                             .is_some_and(|command| this.dispatch_to_table_picker(command, cx));
@@ -357,7 +377,8 @@ impl super::SchemaVizDocument {
     }
 
     /// Selects `table`, zooms in when the diagram is zoomed out to titles,
-    /// centers it and follows it in the inspector when that is open.
+    /// centers it and opens its inspector in Edit (in View, follows it when the
+    /// inspector is open).
     fn focus_found_table(&mut self, table: &TableRef, window: &mut Window, cx: &mut Context<Self>) {
         self.close_table_picker(window, cx);
         let Some(node) = self.entry_node(table) else {
@@ -366,7 +387,13 @@ impl super::SchemaVizDocument {
         self.selected_node = Some(node);
         self.zoom = self.zoom.max(1.0);
         self.center_on_node(node);
-        self.follow_selection_in_inspector(node, cx);
+        // In Edit the found table is there to be changed, so its inspector
+        // opens even when none was open; in View the inspector only follows.
+        if self.is_editing() {
+            self.open_schema_inspector(node, cx);
+        } else {
+            self.follow_selection_in_inspector(node, cx);
+        }
         cx.notify();
     }
 

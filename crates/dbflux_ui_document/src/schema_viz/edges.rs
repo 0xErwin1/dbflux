@@ -129,13 +129,16 @@ impl SchemaVizDocument {
                 None => edge_color_rest,
             };
 
-            if let Some(mark) = &mark {
-                chips.push(edge_chip(
+            if let Some(mark) = &mark
+                && let Some(chip) = edge_chip(
                     &route,
                     mark,
                     edge_weight.on_delete.as_deref(),
                     color,
-                ));
+                    &obstacles,
+                )
+            {
+                chips.push(chip);
             }
 
             edges.push(
@@ -156,19 +159,83 @@ impl SchemaVizDocument {
 const CHIP_CHAR_WIDTH: f32 = 6.5;
 const CHIP_PADDING: f32 = 12.0;
 const CHIP_HEIGHT: f32 = 14.0;
+/// Space kept between a label and a table, and between a label and its edge
+/// when it sits beside it.
+const CHIP_CLEARANCE: f32 = 4.0;
 
 fn segment_length(from: &routing::RoutePoint, to: &routing::RoutePoint) -> f32 {
     (from.x - to.x).abs() + (from.y - to.y).abs()
 }
 
-/// The label of a marked edge, at the middle of its route: the new action and,
-/// for a changed key, the one it replaces.
+/// Where a label of `width` goes for the route `points`: its top-left corner,
+/// or `None` when no spot clears every table. The label tries the middle of
+/// each segment, longest first, then other spots along it, and for each spot
+/// the two sides of the segment; the
+/// edge's own colour still tells the user its state when the label is hidden.
+pub(super) fn place_edge_label(
+    points: &[routing::RoutePoint],
+    width: f32,
+    obstacles: &[routing::NodeBounds],
+) -> Option<(f32, f32)> {
+    let free = |left: f32, top: f32| {
+        obstacles.iter().all(|table| {
+            left + width + CHIP_CLEARANCE <= table.x
+                || left >= table.x + table.width + CHIP_CLEARANCE
+                || top + CHIP_HEIGHT + CHIP_CLEARANCE <= table.y
+                || top >= table.y + table.height + CHIP_CLEARANCE
+        })
+    };
+
+    let mut segments: Vec<(routing::RoutePoint, routing::RoutePoint)> = points
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [from, to] => Some((*from, *to)),
+            _ => None,
+        })
+        .collect();
+    segments.sort_by(|(first_from, first_to), (second_from, second_to)| {
+        segment_length(second_from, second_to)
+            .partial_cmp(&segment_length(first_from, first_to))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    for (from, to) in segments {
+        let vertical = (from.x - to.x).abs() < f32::EPSILON;
+        for fraction in [0.5, 0.25, 0.75, 0.1, 0.9] {
+            let spot_x = from.x + (to.x - from.x) * fraction;
+            let spot_y = from.y + (to.y - from.y) * fraction;
+            let centred = (spot_x - width / 2.0, spot_y - CHIP_HEIGHT / 2.0);
+            let sides = if vertical {
+                [
+                    (spot_x + CHIP_CLEARANCE, centred.1),
+                    (spot_x - CHIP_CLEARANCE - width, centred.1),
+                ]
+            } else {
+                [
+                    (centred.0, spot_y - CHIP_CLEARANCE - CHIP_HEIGHT),
+                    (centred.0, spot_y + CHIP_CLEARANCE),
+                ]
+            };
+            for (left, top) in std::iter::once(centred).chain(sides) {
+                if free(left, top) {
+                    return Some((left, top));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The label of a marked edge, beside the middle of its route: the new action
+/// and, for a changed key, the one it replaces. It is left out when it would
+/// cover a table.
 fn edge_chip(
     route: &routing::OrthogonalRoute,
     mark: &EdgeMark,
     on_delete: Option<&str>,
     color: Hsla,
-) -> AnyElement {
+    obstacles: &[routing::NodeBounds],
+) -> Option<AnyElement> {
     let label = match mark {
         EdgeMark::New => marker_label(PendingMarker::New),
         EdgeMark::Dropped => marker_label(PendingMarker::Dropped),
@@ -181,30 +248,15 @@ fn edge_chip(
             )
         ),
     };
-
-    // The label sits on the longest segment, centred, so it stays clear of the
-    // table borders at the route's ends.
-    let (x, y) = route
-        .points
-        .windows(2)
-        .filter_map(|pair| match pair {
-            [from, to] => Some((*from, *to)),
-            _ => None,
-        })
-        .max_by(|(first_from, first_to), (second_from, second_to)| {
-            segment_length(first_from, first_to)
-                .partial_cmp(&segment_length(second_from, second_to))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map_or((0.0, 0.0), |(from, to)| {
-            ((from.x + to.x) / 2.0, (from.y + to.y) / 2.0)
-        });
     let width = label.chars().count() as f32 * CHIP_CHAR_WIDTH + CHIP_PADDING;
+    let (left, top) = place_edge_label(&route.points, width, obstacles)?;
 
-    div()
-        .absolute()
-        .left(px(x - width / 2.0))
-        .top(px(y - CHIP_HEIGHT / 2.0))
-        .child(marker_chip(label, color))
-        .into_any_element()
+    Some(
+        div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .child(marker_chip(label, color))
+            .into_any_element(),
+    )
 }

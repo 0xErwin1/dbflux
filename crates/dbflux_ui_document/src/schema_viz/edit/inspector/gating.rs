@@ -118,6 +118,58 @@ impl SchemaVizDocument {
         }
     }
 
+    /// What the card under Constraints says when the connection cannot change
+    /// the constraints of an existing table (`None` when it can, or on a new
+    /// table). The driver is named from its metadata and the column actions
+    /// that remain come from the capability bits.
+    pub(in crate::schema_viz) fn constraints_locked_text(&self, cx: &gpui::App) -> Option<String> {
+        self.add_constraint_gate(cx).err()?;
+        let caps = self.edit_access(cx).ok()?;
+        let driver = self
+            .edit_connection(cx)
+            .map(|connection| connection.metadata().display_name.clone())
+            .unwrap_or_default();
+
+        let mut remaining: Vec<String> = Vec::new();
+        if caps.can_add_column_to_existing() {
+            remaining.push(dbflux_i18n::t!(
+                "document.schema_viz.edit.inspector.locked.added"
+            ));
+        }
+        if caps.can_rename_existing() {
+            remaining.push(dbflux_i18n::t!(
+                "document.schema_viz.edit.inspector.locked.renamed"
+            ));
+        }
+        if caps.can_drop_column_existing() {
+            remaining.push(dbflux_i18n::t!(
+                "document.schema_viz.edit.inspector.locked.dropped"
+            ));
+        }
+
+        let lock = dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.locked.cannot",
+            driver = driver.as_str()
+        );
+        let Some((last, rest)) = remaining.split_last() else {
+            return Some(lock);
+        };
+        let actions = if rest.is_empty() {
+            last.clone()
+        } else {
+            dbflux_i18n::t!(
+                "document.schema_viz.edit.inspector.locked.join",
+                list = rest.join(", ").as_str(),
+                last = last.as_str()
+            )
+        };
+        let can = dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.locked.can",
+            actions = actions.as_str()
+        );
+        Some(format!("{lock} {can}"))
+    }
+
     /// `is_new` says the constraint itself, or its whole table, is new in this
     /// changeset.
     pub(in crate::schema_viz) fn constraint_gate(

@@ -149,7 +149,7 @@ fn the_find_table_picker_is_drawn_inside_the_window(cx: &mut TestAppContext) {
     let window_size = harness.window.update(|window, _| window.viewport_size());
     let backdrop = harness
         .window
-        .debug_bounds("schema-find-modal")
+        .debug_bounds("schema-find-popover")
         .expect("the picker is drawn");
     let search = harness
         .window
@@ -163,6 +163,43 @@ fn the_find_table_picker_is_drawn_inside_the_window(cx: &mut TestAppContext) {
     assert!(
         search.bottom() <= window_size.height && search.top() >= gpui::px(0.0),
         "the search field is visible: {search:?} in {window_size:?}"
+    );
+}
+
+#[gpui::test]
+fn the_find_table_picker_is_a_compact_popover_at_the_top_left_of_the_canvas(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        FULL,
+        vec![customers(), orders()],
+    );
+    let _picker = open_picker(&mut harness);
+
+    let popover = harness
+        .window
+        .debug_bounds("schema-find-popover")
+        .expect("the picker is drawn");
+    let canvas = harness
+        .window
+        .debug_bounds("schema-viz-viewport")
+        .expect("the canvas is drawn");
+
+    // 07 draws it ~245 px wide with its top-left corner just inside the canvas.
+    assert!(
+        popover.left() - canvas.left() <= dbflux_components::tokens::Spacing::XL
+            && popover.top() - canvas.top() <= dbflux_components::tokens::Spacing::XL,
+        "07: the popover sits at the top-left of the canvas: {popover:?} in {canvas:?}"
+    );
+    assert!(
+        popover.size.width <= gpui::px(320.0),
+        "07: a compact popover, not a dialog: {popover:?}"
+    );
+    assert!(
+        canvas.contains(&popover.origin) && canvas.contains(&popover.bottom_right()),
+        "and inside the canvas: {popover:?} in {canvas:?}"
     );
 }
 
@@ -220,6 +257,57 @@ fn typing_filters_and_enter_selects_and_centers_the_table(cx: &mut TestAppContex
     assert!(
         (centered.1 - height / 2.0).abs() < 1.0,
         "centered on the header: {centered:?} in {width}x{height}"
+    );
+}
+
+#[gpui::test]
+fn find_table_in_edit_opens_the_inspector_of_the_found_table(cx: &mut TestAppContext) {
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        FULL,
+        vec![customers(), orders()],
+    );
+    harness.enter_edit();
+    harness.with(|document, _, _| document.mark_inspector_closed());
+    assert_eq!(
+        harness.read(|document| document.schema_inspector_title.clone()),
+        None,
+        "no inspector is open"
+    );
+    let picker = open_picker(&mut harness);
+    type_in(&mut harness, &picker, "ord");
+    harness.window.simulate_keystrokes("enter");
+    harness.window.run_until_parked();
+
+    assert_eq!(
+        harness.read(|document| document.schema_inspector_title.clone()),
+        Some("orders".into()),
+        "the inspector of the found table is open"
+    );
+}
+
+#[gpui::test]
+fn find_table_in_view_leaves_a_closed_inspector_closed(cx: &mut TestAppContext) {
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        FULL,
+        vec![customers(), orders()],
+    );
+    let picker = open_picker(&mut harness);
+    type_in(&mut harness, &picker, "ord");
+    harness.window.simulate_keystrokes("enter");
+    harness.window.run_until_parked();
+
+    assert_eq!(
+        harness.read(|document| document.schema_inspector_title.clone()),
+        None,
+        "the View inspector only follows the selection when it is open"
+    );
+    assert_eq!(
+        harness.read(|document| document.selected_table().map(|table| table.name)),
+        Some("orders".to_owned())
     );
 }
 

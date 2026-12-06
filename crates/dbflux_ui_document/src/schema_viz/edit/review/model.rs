@@ -18,6 +18,7 @@ use crate::schema_diff::apply_session::{ManagedPreview, with_driver_plan_notes};
 use crate::schema_diff::changeset::ChangesetAnalysis;
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::edit::inspector::ConstraintClass;
+use crate::schema_viz::edit::review::text::says_table_is_rebuilt;
 
 /// A statement as it is shown: terminated by exactly one `;`, whether or not
 /// the generator already ended it with one.
@@ -115,6 +116,9 @@ pub(in crate::schema_viz) struct ReviewOptions {
     /// the first row of each of those tables.
     /// The driver's notes of each table it rebuilds itself.
     pub(in crate::schema_viz) managed_notes: Vec<(TableRef, Vec<String>)>,
+    /// The driver's own words about the plan of each table it rebuilds, kept
+    /// as it said them for the plan behind the row's toggle.
+    pub(in crate::schema_viz) plan_notes: Vec<(TableRef, Vec<String>)>,
 }
 
 /// A whole-table action, which marks its group.
@@ -152,6 +156,9 @@ pub(in crate::schema_viz) struct ReviewRow {
     /// driver runs through its own planner, never SQL the apply submits, so
     /// they are not in `statements`.
     pub(in crate::schema_viz) driver_plan: Option<Vec<String>>,
+    /// What the driver's planner says about its plan, verbatim; shown only
+    /// inside the opened plan.
+    pub(in crate::schema_viz) driver_plan_notes: Vec<String>,
     /// What the driver says about the table this row opens, as muted notes.
     pub(in crate::schema_viz) notes: Vec<String>,
     /// Where the change is made, in the inspector of its table.
@@ -263,11 +270,16 @@ impl ReviewModel {
 
         builder.add_unplanned(changes, analysis.plan_refusal.is_none());
         builder.apply_table_refusals(analysis);
-        builder.attach_rebuilds(managed_previews, &options.managed_notes);
+        builder.attach_rebuilds(
+            managed_previews,
+            &options.managed_notes,
+            &options.plan_notes,
+        );
         builder.finish_dependent_descriptions();
 
+        let rebuilt: Vec<&TableRef> = managed_previews.iter().map(|each| &each.table).collect();
         let mut model = Self {
-            rows: builder.rows,
+            rows: in_execution_order(builder.rows, &rebuilt),
             changeset_refusal: analysis
                 .plan_refusal
                 .as_ref()
@@ -415,6 +427,24 @@ impl ReviewModel {
     }
 }
 
+/// The rows in the order the apply runs them. The apply runs the statements of
+/// the changeset in plan order as one unit and then, one after another, each
+/// table the driver rebuilds through its own planner, so the rows of a rebuilt
+/// table come after every other row however early the plan reaches them.
+fn in_execution_order(rows: Vec<ReviewRow>, rebuilt: &[&TableRef]) -> Vec<ReviewRow> {
+    let in_rebuild = |row: &ReviewRow| row.kind == RowKind::Staged && rebuilt.contains(&&row.table);
+    let (mut ordered, mut later): (Vec<ReviewRow>, Vec<ReviewRow>) =
+        rows.into_iter().partition(|row| !in_rebuild(row));
+    for table in rebuilt {
+        let (mine, rest): (Vec<ReviewRow>, Vec<ReviewRow>) =
+            later.into_iter().partition(|row| &&row.table == table);
+        ordered.extend(mine);
+        later = rest;
+    }
+    ordered.extend(later);
+    ordered
+}
+
 fn reason(error: &ExecutorError) -> String {
     match error {
         ExecutorError::Generation(message) => message.clone(),
@@ -509,7 +539,12 @@ impl Builder {
 
     /// The plan of a table the driver rebuilds in one unit belongs to the
     /// first of its rows; the others point at it.
-    fn attach_rebuilds(&mut self, previews: &[ManagedPreview], notes: &[(TableRef, Vec<String>)]) {
+    fn attach_rebuilds(
+        &mut self,
+        previews: &[ManagedPreview],
+        notes: &[(TableRef, Vec<String>)],
+        plan_notes: &[(TableRef, Vec<String>)],
+    ) {
         for ManagedPreview {
             table,
             statements,
@@ -532,6 +567,22 @@ impl Builder {
                     .find(|(noted, _)| noted == table)
                     .map(|(_, notes)| notes.clone())
                     .unwrap_or_default();
+                first.driver_plan_notes = plan_notes
+                    .iter()
+                    .find(|(noted, _)| noted == table)
+                    .map(|(_, notes)| notes.clone())
+                    .unwrap_or_default();
+                if *driver_managed
+                    && first
+                        .driver_plan_notes
+                        .iter()
+                        .any(|note| says_table_is_rebuilt(note))
+                {
+                    first.notes.insert(
+                        0,
+                        dbflux_i18n::t!("document.schema_viz.edit.review.driver_plan.rebuilt"),
+                    );
+                }
             }
             for row in rows {
                 row.shares_rebuild = true;
@@ -621,6 +672,7 @@ fn describe(
             refusal: None,
             shares_rebuild: false,
             driver_plan: None,
+            driver_plan_notes: Vec::new(),
             notes: Vec::new(),
             target: ReviewTarget::Table,
             order: None,

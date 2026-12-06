@@ -745,6 +745,12 @@ impl SchemaVizDocument {
         }
     }
 
+    /// Whether the selected table can take a new column right now, which is
+    /// when its canvas node offers the Add column row.
+    pub(super) fn add_column_row_available(&self, cx: &App) -> bool {
+        !self.review.is_applying() && self.add_column_gate(self.edit_access(cx)).is_ok()
+    }
+
     pub(super) fn add_column_gate(
         &self,
         caps: Result<EditCaps, EditUnavailable>,
@@ -866,6 +872,9 @@ impl SchemaVizDocument {
         self.review.focused = false;
         self.edit.inspector.focused = false;
         self.edit.inspector.pending_focus = false;
+        // A click on the canvas dismisses the Find popover, which has no
+        // backdrop of its own.
+        self.table_picker = None;
         self.focus_handle.focus(window, cx);
     }
 

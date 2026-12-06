@@ -186,9 +186,11 @@ pub(super) fn build_review(
         .as_ref()
         .map(PreparedApply::managed_previews)
         .unwrap_or_default();
+    let notes = prepared.as_ref().map(managed_notes).unwrap_or_default();
     let options = ReviewOptions {
         show_schema,
-        managed_notes: prepared.as_ref().map(managed_notes).unwrap_or_default(),
+        managed_notes: notes.0,
+        plan_notes: notes.1,
     };
     let model = ReviewModel::build(
         &changes,
@@ -215,9 +217,21 @@ pub(super) fn build_review(
 /// table. A note several tables share (the planner's generic ones) is said
 /// once, under the first table that carries it. The note that the changeset
 /// is not atomic is not a unit's: the footer says it.
-fn managed_notes(prepared: &PreparedApply) -> Vec<(TableRef, Vec<String>)> {
-    share_notes_once(prepared.managed_warnings())
+fn managed_notes(prepared: &PreparedApply) -> TableNotes {
+    let mut for_user = Vec::new();
+    let mut for_plan = Vec::new();
+    for (table, warnings) in prepared.managed_warnings() {
+        let (plan, user): (Vec<String>, Vec<String>) = warnings
+            .into_iter()
+            .partition(|warning| text::is_planner_wording(warning));
+        for_user.push((table.clone(), user));
+        for_plan.push((table, plan));
+    }
+    (share_notes_once(for_user), for_plan)
 }
+
+/// What the driver says per table it rebuilds: for the user, and for the plan.
+type TableNotes = (Vec<(TableRef, Vec<String>)>, Vec<(TableRef, Vec<String>)>);
 
 /// Keeps each distinct note under the first table that has it.
 pub(super) fn share_notes_once(
@@ -777,6 +791,9 @@ impl SchemaVizDocument {
         if ticket != self.review.ticket || !self.review.is_applying() {
             return;
         }
+        // Whatever ran changed tables the cached details describe, so they go
+        // the way the SQL editor drops them after DDL.
+        self.drop_cached_table_details(cx);
         match result {
             Ok(outcome) => {
                 self.pending_toast = Some(applied_toast(&outcome));
@@ -799,6 +816,16 @@ impl SchemaVizDocument {
             }
         }
         cx.notify();
+    }
+
+    /// Drops the connection's cached table details after statements ran, and
+    /// tells the app so the views that read them draw the current ones.
+    fn drop_cached_table_details(&mut self, cx: &mut Context<Self>) {
+        let profile_id = self.profile_id;
+        self.app_state.update(cx, |state, cx| {
+            state.clear_table_details(profile_id);
+            cx.emit(dbflux_ui_base::AppStateChanged);
+        });
     }
 
     /// The database now holds what the designer described: reads it back,

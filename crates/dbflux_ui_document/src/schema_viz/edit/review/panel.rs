@@ -51,14 +51,14 @@ pub(in crate::schema_viz) fn blocked_text(
     match blocked {
         Blocked::Unsupported { first_reason, .. } => dbflux_i18n::t!(
             "document.schema_viz.edit.review.blocked.unsupported",
-            reason = display(first_reason).as_str()
+            reason = sentence(&display(first_reason)).as_str()
         ),
         Blocked::Changeset(reason) if reason.is_empty() => {
             dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending")
         }
         Blocked::Changeset(reason) => dbflux_i18n::t!(
             "document.schema_viz.edit.review.blocked.changeset",
-            reason = display(split_refusal(reason).0).as_str()
+            reason = sentence(&display(split_refusal(reason).0)).as_str()
         ),
     }
 }
@@ -584,7 +584,9 @@ impl SchemaVizDocument {
             .flex()
             .gap(Spacing::SM)
             .py(Spacing::XS)
-            .px(Spacing::XS)
+            // The cursor bar sits in the left padding, clear of the number.
+            .pl(Spacing::MD)
+            .pr(Spacing::XS)
             .cursor_pointer()
             .hover(move |row| row.bg(hover))
             .when(at_cursor, |row| {
@@ -603,6 +605,7 @@ impl SchemaVizDocument {
             .on_click(cx.listener(move |this, _, _, cx| this.jump_to_review_row(index, cx)))
             .child(
                 div()
+                    .debug_selector(move || format!("schema-review-number-{index}"))
                     .flex_shrink_0()
                     .w(SchemaMetrics::ZOOM_WIDTH / 2.0)
                     .font_family(family.clone())
@@ -669,8 +672,15 @@ impl SchemaVizDocument {
         })
         .tab_stop(false)
         .on_click(cx.listener(move |this, _, _, cx| {
+            // The row jumps to its change on a click; the toggle is not part
+            // of that click.
+            cx.stop_propagation();
             this.toggle_driver_plan(&table, cx);
         }));
+        let toggle = div()
+            .debug_selector(move || format!("schema-review-plan-toggle-{index}"))
+            .flex_shrink_0()
+            .child(toggle);
 
         div()
             .flex()
@@ -697,6 +707,20 @@ impl SchemaVizDocument {
                     )
                     .child(toggle),
             )
+            .when(open && !row.driver_plan_notes.is_empty(), |plan| {
+                plan.child(
+                    div()
+                        .debug_selector(move || format!("schema-review-plan-notes-{index}"))
+                        .flex()
+                        .flex_col()
+                        .text_color(theme.muted_foreground)
+                        .children(
+                            row.driver_plan_notes
+                                .iter()
+                                .map(|note| div().child(note.clone())),
+                        ),
+                )
+            })
             .when(open, |plan| {
                 plan.child(
                     div()
@@ -823,7 +847,7 @@ mod tests {
         );
         assert_eq!(
             body,
-            "orders can't be altered as requested: SQLite cannot rebuild a table with a CHECK on orders. The driver refused part of this changeset. Nothing was run."
+            "Orders can't be altered as requested: SQLite cannot rebuild a table with a CHECK on orders. The driver refused part of this changeset. Nothing was run."
         );
         assert!(!body.contains("main."), "{body}");
         assert!(

@@ -1438,10 +1438,7 @@ fn a_table_the_driver_rebuilds_is_one_line_in_the_review_and_in_the_confirmation
             ready.preview.clone(),
         )
     });
-    assert_eq!(
-        summary,
-        "Rebuild table orders \u{b7} 12 statements (illustrative)"
-    );
+    assert_eq!(summary, "Rebuild table orders \u{b7} 12 steps");
     assert_eq!(plan_steps.len(), REBUILD_STEPS);
 
     assert!(
@@ -1760,5 +1757,241 @@ fn the_rows_of_the_review_are_covered_by_the_keyboard(cx: &mut TestAppContext) {
     assert!(
         checked.iter().any(|id| id == "schema-review-row-0"),
         "{checked:?}"
+    );
+}
+
+#[gpui::test]
+fn the_cursor_bar_does_not_cover_the_apply_order_number(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+
+    let bar = env
+        .bounds("schema-review-cursor")
+        .expect("the panel holds the keyboard, so the cursor is drawn");
+    let number = env
+        .bounds("schema-review-number-0")
+        .expect("the row's number is drawn");
+    assert!(
+        bar.right() <= number.left(),
+        "the bar ({bar:?}) ends before the number ({number:?}) starts"
+    );
+}
+
+const REBUILD_NOTE: &str =
+    "The driver rebuilds this table: it creates a copy, moves the rows and swaps it in.";
+
+#[gpui::test]
+fn the_planner_wording_stays_inside_the_plan_and_the_row_says_it_in_plain_words(
+    cx: &mut TestAppContext,
+) {
+    let mut env = env(
+        cx,
+        Options {
+            planner: true,
+            ..Options::default()
+        },
+    );
+    env.stage_type("orders", "ref", "integer");
+    env.press("ctrl-enter");
+
+    let (summary, notes, plan_notes, steps) = env.h.read(|document| {
+        let ready = document.review.ready.as_ref().expect("the review is ready");
+        let row = ready
+            .model
+            .rows()
+            .iter()
+            .find(|row| row.driver_plan.is_some())
+            .expect("the driver rebuilds orders");
+        (
+            super::super::model::driver_plan_summary("orders", REBUILD_STEPS),
+            row.notes.clone(),
+            row.driver_plan_notes.clone(),
+            row.driver_plan.clone().unwrap_or_default(),
+        )
+    });
+
+    for shown in std::iter::once(&summary).chain(&notes) {
+        for wording in ["NOT EXECUTABLE", "INTENT", "illustrative", "lifecycle"] {
+            assert!(
+                !shown.contains(wording),
+                "{wording:?} is planner wording, not for the row: {shown}"
+            );
+        }
+    }
+    assert!(notes.iter().any(|note| note == REBUILD_NOTE), "{notes:?}");
+    assert!(
+        plan_notes
+            .iter()
+            .any(|note| note.starts_with("NOT EXECUTABLE")),
+        "the driver's own text is kept for the plan: {plan_notes:?}"
+    );
+    assert!(steps.iter().all(|step| step.starts_with("INTENT")));
+}
+
+#[gpui::test]
+fn the_plan_toggle_opens_the_plan_without_jumping_to_the_row(cx: &mut TestAppContext) {
+    let mut env = env(
+        cx,
+        Options {
+            planner: true,
+            ..Options::default()
+        },
+    );
+    env.stage_type("orders", "ref", "integer");
+    env.press("ctrl-enter");
+    env.h.select(0);
+
+    env.click("schema-review-plan-toggle-0");
+
+    assert!(
+        env.bounds("schema-review-plan-steps-0").is_some(),
+        "the click opened the plan"
+    );
+    assert_eq!(
+        env.inspector_target().0,
+        Some(table_named("customers")),
+        "and did not select the table of the row"
+    );
+}
+
+#[gpui::test]
+fn the_plan_shows_the_drivers_own_text_only_when_opened(cx: &mut TestAppContext) {
+    let mut env = env(
+        cx,
+        Options {
+            planner: true,
+            ..Options::default()
+        },
+    );
+    env.stage_type("orders", "ref", "integer");
+    env.press("ctrl-enter");
+    assert!(env.bounds("schema-review-plan-notes-0").is_none());
+
+    env.press("right");
+    assert!(
+        env.bounds("schema-review-plan-notes-0").is_some(),
+        "the planner's text is part of the opened plan"
+    );
+}
+
+#[gpui::test]
+fn the_review_numbers_follow_the_order_the_apply_runs(cx: &mut TestAppContext) {
+    let mut env = env(
+        cx,
+        Options {
+            planner: true,
+            ..Options::default()
+        },
+    );
+    // customers is first in the plan but the driver rebuilds it, which runs
+    // after the ordered statements; orders only needs a statement.
+    env.stage_type("customers", "email", "integer");
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+
+    let rows: Vec<(Option<usize>, String)> = env
+        .rows()
+        .into_iter()
+        .map(|(order, description, _)| (order, description))
+        .collect();
+    let numbered = |needle: &str| {
+        rows.iter()
+            .find(|(_, description)| description.contains(needle))
+            .and_then(|(order, _)| *order)
+            .unwrap_or_else(|| panic!("no numbered row for {needle}: {rows:?}"))
+    };
+    assert_eq!(numbered("note"), 1, "the statement runs first: {rows:?}");
+    assert_eq!(numbered("email"), 2, "the rebuild runs after it: {rows:?}");
+
+    let (preview, in_order) = env.h.read(|document| {
+        let ready = document.review.ready.as_ref().expect("the review is ready");
+        (
+            ready.preview.clone(),
+            ready
+                .model
+                .rows()
+                .iter()
+                .map(|row| row.order)
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(
+        in_order,
+        [Some(1), Some(2)],
+        "the list reads in apply order"
+    );
+    let statement = preview
+        .find("ADD COLUMN")
+        .expect("the statement is previewed");
+    let rebuild = preview
+        .find("-- customers")
+        .expect("the rebuild note is previewed");
+    assert!(statement < rebuild, "the confirmation agrees: {preview}");
+
+    env.h
+        .with(|document, window, cx| document.request_review_apply(window, cx));
+    env.confirm();
+    let ran = env.executed();
+    let added = ran.iter().position(|sql| sql.contains("ADD COLUMN"));
+    let rebuilt = ran.iter().position(|sql| sql == "REBUILD customers");
+    assert!(
+        matches!((added, rebuilt), (Some(added), Some(rebuilt)) if added < rebuilt),
+        "what ran, in order: {ran:?}"
+    );
+}
+
+impl Env<'_> {
+    /// Puts one cached table's details on the connection, as the sidebar and
+    /// the editors leave them, and reports how many the connection holds.
+    fn cache_table_details(&mut self) {
+        let profile_id = self.h.profile_id;
+        let app_state = self.h.read(|document| document.app_state.clone());
+        self.h.window.update(|_, cx| {
+            app_state.update(cx, |state, _| {
+                if let Some(connected) = state.connections_mut().get_mut(&profile_id) {
+                    connected.table_details.insert(
+                        ("main".to_string(), None, "orders".to_string()),
+                        orders_details(),
+                    );
+                }
+            });
+        });
+    }
+
+    fn cached_table_details(&mut self) -> usize {
+        let profile_id = self.h.profile_id;
+        let app_state = self.h.read(|document| document.app_state.clone());
+        self.h.window.update(|_, cx| {
+            app_state
+                .read(cx)
+                .connections()
+                .get(&profile_id)
+                .map_or(0, |connected| connected.table_details.len())
+        })
+    }
+}
+
+fn orders_details() -> TableInfo {
+    orders()
+}
+
+#[gpui::test]
+fn a_successful_apply_drops_the_connections_cached_table_details(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.cache_table_details();
+    assert_eq!(env.cached_table_details(), 1);
+
+    env.press("ctrl-enter");
+    env.h
+        .with(|document, window, cx| document.request_review_apply(window, cx));
+    env.confirm();
+
+    assert!(env.executed().iter().any(|sql| sql.contains("ADD COLUMN")));
+    assert_eq!(
+        env.cached_table_details(),
+        0,
+        "the editors and the sidebar read the table as it is now, like after DDL from the SQL editor"
     );
 }

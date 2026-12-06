@@ -461,6 +461,7 @@ fn a_managed_table_whose_statements_are_not_illustrative_shows_them_as_statement
         &ReviewOptions {
             show_schema: true,
             managed_notes: Vec::new(),
+            plan_notes: Vec::new(),
         },
     );
 
@@ -487,6 +488,7 @@ fn a_table_the_driver_rebuilds_shows_its_statements_once() {
         None,
         &ReviewOptions {
             show_schema: true,
+            plan_notes: Vec::new(),
             managed_notes: vec![(
                 TableRef::with_schema("public", "parent"),
                 vec!["the driver executes the prepared plan".to_string()],
@@ -773,6 +775,7 @@ fn each_rebuilt_table_shows_only_its_own_notes() {
         None,
         &ReviewOptions {
             show_schema: true,
+            plan_notes: Vec::new(),
             managed_notes: vec![
                 (alpha, vec!["alpha note".to_string()]),
                 (beta, vec!["beta note".to_string()]),
@@ -818,17 +821,18 @@ fn a_rebuilt_table_reads_as_one_line_and_the_confirmation_keeps_only_what_runs()
         &ReviewOptions {
             show_schema: false,
             managed_notes: Vec::new(),
+            plan_notes: Vec::new(),
         },
     );
 
     assert_eq!(model.driver_plans(), [(parent, 20)]);
     assert_eq!(
         driver_plan_summary("parent", 20),
-        "Rebuild table parent \u{b7} 20 statements (illustrative)"
+        "Rebuild table parent \u{b7} 20 steps"
     );
     assert_eq!(
         driver_plan_summary("parent", 1),
-        "Rebuild table parent \u{b7} 1 statement (illustrative)"
+        "Rebuild table parent \u{b7} 1 step"
     );
 
     let preview = confirm_preview("ALTER TABLE child DROP COLUMN name;", &model);
