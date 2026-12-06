@@ -375,3 +375,76 @@ fn the_palette_hides_design_schema_on_a_connection_that_cannot_be_edited(cx: &mu
     // and the Edit switch apply refuses it.
     assert!(!palette_action_ids(&opened, window).contains(&"schema_design"));
 }
+
+fn schema_loaded(opened: &Opened, window: &mut VisualTestContext) -> bool {
+    window.update(|_, cx| {
+        opened
+            .workspace
+            .read(cx)
+            .app_state
+            .read(cx)
+            .connections()
+            .get(&opened.profile_id)
+            .is_some_and(|connected| connected.schema.is_some())
+    })
+}
+
+fn announce_schema_change(opened: &Opened, window: &mut VisualTestContext) {
+    emit(opened, window, design_schema(opened));
+    let tab = tab_for(opened, window, &global_key(opened)).expect("the designer tab");
+    window.update(|_, cx| {
+        let document = schema_viz_document(tab, cx).expect("the designer document");
+        document.update(cx, |_, cx| {
+            cx.emit(dbflux_ui_document::DocumentEvent::SchemaChanged {
+                profile_id: opened.profile_id,
+                database: Some(DATABASE.to_owned()),
+            });
+        });
+    });
+    window.run_until_parked();
+}
+
+#[gpui::test]
+fn a_schema_change_announced_by_a_designer_reloads_the_connection_schema(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+    window.update(|_, cx| {
+        let app_state = opened.workspace.read(cx).app_state.clone();
+        app_state.update(cx, |state, _| {
+            if let Some(connected) = state.connections_mut().get_mut(&opened.profile_id) {
+                connected.schema = None;
+            }
+        });
+    });
+    let loaded_before = schema_loaded(&opened, window);
+
+    announce_schema_change(&opened, window);
+
+    assert!(!loaded_before, "the listing starts stale");
+    assert!(
+        schema_loaded(&opened, window),
+        "the sidebar and the palette read the reloaded schema, not a manual refresh"
+    );
+}
+
+#[gpui::test]
+fn a_schema_change_for_a_connection_that_is_gone_is_ignored(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+    emit(&opened, window, design_schema(&opened));
+    let tab = tab_for(&opened, window, &global_key(&opened)).expect("the designer tab");
+    window.update(|_, cx| {
+        let app_state = opened.workspace.read(cx).app_state.clone();
+        app_state.update(cx, |state, _| {
+            state.connections_mut().remove(&opened.profile_id);
+        });
+        let document = schema_viz_document(tab, cx).expect("the designer document");
+        document.update(cx, |_, cx| {
+            cx.emit(dbflux_ui_document::DocumentEvent::SchemaChanged {
+                profile_id: opened.profile_id,
+                database: None,
+            });
+        });
+    });
+    window.run_until_parked();
+
+    assert!(!schema_loaded(&opened, window));
+}

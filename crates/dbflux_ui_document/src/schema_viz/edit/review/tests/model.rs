@@ -183,6 +183,7 @@ fn rebuild(
         table,
         statements,
         driver_managed: true,
+        route: dbflux_core::TableAlterRoute::Rebuild,
     }
 }
 
@@ -510,8 +511,11 @@ fn a_table_the_driver_rebuilds_shows_its_statements_once() {
     assert_eq!(model.statement_count(), 1, "the plan still counts as run");
     assert_eq!(
         model.rows()[0].notes,
-        ["the driver executes the prepared plan"],
-        "the driver's note is under the first row of the table it rebuilds"
+        [
+            dbflux_i18n::t!("document.schema_viz.edit.review.driver_plan.rebuilt"),
+            "the driver executes the prepared plan".to_string(),
+        ],
+        "the rebuild line, then the driver's note, under the first row of the table it rebuilds"
     );
     assert!(model.rows()[1].notes.is_empty());
     assert!(model.rows()[1].shares_rebuild && !model.rows()[0].shares_rebuild);
@@ -791,8 +795,12 @@ fn each_rebuilt_table_shows_only_its_own_notes() {
             .flat_map(|row| row.notes.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(notes_of("alpha"), ["alpha note"]);
-    assert_eq!(notes_of("beta"), ["beta note"]);
+    let rebuilt = dbflux_i18n::t!("document.schema_viz.edit.review.driver_plan.rebuilt");
+    assert_eq!(
+        notes_of("alpha"),
+        [rebuilt.clone(), "alpha note".to_string()]
+    );
+    assert_eq!(notes_of("beta"), [rebuilt, "beta note".to_string()]);
 }
 
 #[test]
@@ -855,5 +863,58 @@ fn a_rebuilt_table_reads_as_one_line_and_the_confirmation_keeps_only_what_runs()
     assert!(
         preview.contains("parent") && preview.contains("20"),
         "{preview}"
+    );
+}
+
+fn first_row_notes(route: dbflux_core::TableAlterRoute, plan_note: &str) -> Vec<String> {
+    let before = vec![table("parent", &["id", "name"], Vec::new())];
+    let mut after = before.clone();
+    after[0].columns.as_mut().unwrap()[1].type_name = "bigint".to_string();
+    let changes = diff_schema(&before, &after);
+    let analysis = analyze_changeset_with(&driver(&Recording, true), &before, &changes, &[]);
+    let parent = TableRef::with_schema("public", "parent");
+    let mut preview = rebuild(parent.clone(), vec!["STEP".to_string()]);
+    preview.route = route;
+
+    let model = ReviewModel::build(
+        &changes,
+        &analysis,
+        &[preview],
+        None,
+        &ReviewOptions {
+            show_schema: false,
+            managed_notes: Vec::new(),
+            plan_notes: vec![(parent, vec![plan_note.to_string()])],
+        },
+    );
+    model
+        .rows()
+        .iter()
+        .find(|row| row.table.name == "parent")
+        .map(|row| row.notes.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_rebuild_note_follows_the_plan_route_not_the_warning_text() {
+    let rebuilt = dbflux_i18n::t!("document.schema_viz.edit.review.driver_plan.rebuilt");
+
+    let rebuild_notes = first_row_notes(
+        dbflux_core::TableAlterRoute::Rebuild,
+        "the driver words this however it likes",
+    );
+    assert_eq!(
+        rebuild_notes.first().map(String::as_str),
+        Some(rebuilt.as_str()),
+        "a rebuild route gets the note whatever its warnings say"
+    );
+
+    let native_notes = first_row_notes(
+        dbflux_core::TableAlterRoute::Native,
+        "NOT EXECUTABLE: driver-managed lifecycle intent",
+    );
+    assert!(
+        !native_notes.contains(&rebuilt),
+        "a native route never gets it, even with that wording: {native_notes:?}"
     );
 }

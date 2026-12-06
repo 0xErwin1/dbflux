@@ -502,6 +502,10 @@ In Edit mode (see [Edit mode](SCHEMA_BROWSER.md#edit-mode-the-schema-designer)) 
 | `Shift+d` | Discard every pending change (asks first) |
 | `Ctrl+Enter` | Open Review changes; with Review open, apply them |
 | `g` | In Review, group by table or by apply order |
+| `j` / `k` (Review open) | Move between the rows of Review |
+| `Enter` (Review row) | Jump to the change: select the table, center it and open the inspector on the column or constraint |
+| `Right` / `Left` (Review row) | Show / hide the driver's plan of a rebuilt table |
+| `Escape` (Review open) | Close Review |
 | Command palette | **Schema:** Design schema…, Switch between View and Edit, Add table, Add column, Create foreign key, Rename table, Find table…, Review changes, Apply changes… and Discard changes. An entry is listed only when it applies: the edit entries only in Edit mode, and the ones that need a selected table or pending changes only then |
 | `Ctrl+l` / `Ctrl+h` | Move from the diagram into the table inspector / back |
 | `a` / `c` / `d` / `u` (inspector) | Add a column / add a constraint / drop the row / revert the row |

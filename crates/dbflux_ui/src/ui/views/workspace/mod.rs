@@ -1799,6 +1799,12 @@ impl Workspace {
                     } => {
                         this.open_chart_from_query(query.clone(), *connection_id, window, cx);
                     }
+                    TabManagerEvent::SchemaChanged {
+                        profile_id,
+                        database,
+                    } => {
+                        this.refresh_schema_after_change(*profile_id, database.clone(), cx);
+                    }
                     TabManagerEvent::OpenReferencedRow { target } => {
                         this.open_table_at_referenced_row(target.clone(), window, cx);
                     }

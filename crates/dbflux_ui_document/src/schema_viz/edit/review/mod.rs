@@ -34,6 +34,7 @@ use dbflux_schema_viz::designer::DesignError;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
 pub(super) use self::model::{Blocked, ReviewModel, ReviewOptions, ReviewTarget};
+use crate::handle::DocumentEvent;
 use crate::schema_diff::apply::DdlApplyDeps;
 use crate::schema_diff::apply_session::{
     ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
@@ -794,6 +795,12 @@ impl SchemaVizDocument {
         // Whatever ran changed tables the cached details describe, so they go
         // the way the SQL editor drops them after DDL.
         self.drop_cached_table_details(cx);
+        // Success or a partial failure, statements may have run: the sidebar
+        // and the palette list tables the connection no longer has otherwise.
+        cx.emit(DocumentEvent::SchemaChanged {
+            profile_id: self.profile_id,
+            database: self.database.clone(),
+        });
         match result {
             Ok(outcome) => {
                 self.pending_toast = Some(applied_toast(&outcome));

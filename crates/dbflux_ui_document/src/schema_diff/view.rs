@@ -1588,6 +1588,12 @@ impl SchemaDiffDocument {
             }
             cx.update(|cx| {
                 this.update(cx, |doc, cx| {
+                    // Statements ran whether or not this document still shows
+                    // the run, so the sidebar and the palette reload.
+                    cx.emit(DocumentEvent::SchemaChanged {
+                        profile_id: doc.profile_id,
+                        database: doc.database.clone(),
+                    });
                     let completion = apply_completion_disposition(
                         doc.in_flight_apply.as_ref(),
                         &binding,

@@ -185,9 +185,11 @@ schema**) stays a read-only view: its Edit switch is disabled with the reason
 "Tables are edited in the schema diagram of the whole database. Use Design
 schema… or Edit structure… to open it." The command palette has the same
 entries under **Schema:** (see the [keyboard reference](KEYBOARD.md#schema-diagram)).
-Press `/` or choose **Find table…** to pick a table by name; it is selected,
-centered and, when the view is zoomed out, zoomed in. Fit centers the diagram in
-the view.
+Press `/` or choose **Find table…** to open the **Find table** popover over the
+canvas: type to filter the tables by name, choose with `Up` / `Down`, pick with
+`Enter` and close with `Escape`. With no match it says "No table matches" and
+the text you typed. The table you pick is selected, centered and, when the view
+is zoomed out, zoomed in. Fit centers the diagram in the view.
 
 Both items follow what the connection reports, never the name of its driver.
 They are not offered on connections that are not relational. On a relational
@@ -229,14 +231,31 @@ the planner adds a row marked **DEPENDENT** that drops it first and creates it
 again afterwards. A change the driver cannot apply is listed as unsupported,
 and **Apply…** stays unavailable until it is reverted or edited.
 
+The numbers follow the order the statements run, in either grouping. A row is
+also a link to its change: click it, or move with `j` / `k` and press `Enter`,
+and the table is selected and centered on the canvas while the inspector opens
+on the column or constraint the change targets (the table's own header for a
+new table). A table the driver rebuilds (SQLite) says so in one plain line on
+its first row; **Show plan** (`Right` on the row) reveals the driver's
+illustrative steps and **Hide plan** (`Left`) closes them. Those steps are not
+SQL the apply submits, and the confirmation lists only what runs. When the
+driver refuses part of the changeset, a callout ("These changes can't be
+applied together") says what was refused and why, with the driver's own wording
+under **Details from the driver**. Nothing has run, and **Apply…** stays
+unavailable until the problem is resolved.
+
 **Apply…** checks the connection's mutation policy again, asks for approval
 when the connection requires it, and asks for a confirmation that names
 destructive changes. The panel says whether the statements run in one
 transaction ("All statements run in one transaction. If one fails, none are
 applied.") or not ("Not atomic: if a statement fails, the ones before it stay
-applied."). After a failure the statements that ran are kept and the changes
-that remain are listed again. After a success the diagram reads the schema
-again from the database.
+applied."). After a failure the statements that ran are kept, the
+changes that remain are listed again, and a callout, **Apply stopped part-way**,
+names the tables that were applied, the one that failed and the ones not
+attempted, with the reason. After a success the diagram reads the schema again
+from the database. After a success or a partial failure, the sidebar's table
+list and the command palette also reflect the tables that were created or
+dropped, without a manual refresh. The schema diff's Apply does the same.
 
 Driver limits to know about:
 
@@ -248,6 +267,12 @@ Driver limits to know about:
   that table's constraints are disabled, and no chooser opens only to fail.
   Column type, nullability and
   default changes on an existing table are applied by rebuilding the table.
+  The rebuild cannot carry some clauses yet, so a table that has CHECK
+  constraints, a DEFAULT expression or generated columns is refused with that
+  reason ("SQLite tables with CHECK constraints cannot be rebuilt yet", "SQLite
+  tables with a DEFAULT expression cannot be rebuilt yet", "SQLite tables with
+  generated columns cannot be rebuilt yet"). Nothing runs; support is tracked in
+  [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL and MariaDB** rename a column with `RENAME COLUMN`, which needs MySQL
   8.0 or MariaDB 10.5.2. Check constraints need MySQL 8.0.16 to add and 8.0.19
   to drop, or MariaDB 10.2.1; an older server returns its own error. DDL is not

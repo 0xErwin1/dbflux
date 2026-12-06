@@ -460,6 +460,14 @@ impl FrozenDdlApply {
         }
     }
 
+    /// The driver-owned path the table takes: a statements-only unit is native.
+    pub fn preview_route(&self) -> dbflux_core::TableAlterRoute {
+        match &self.execution {
+            FrozenTableExecution::Managed(plan) => plan.preview().route,
+            FrozenTableExecution::Legacy(_) => dbflux_core::TableAlterRoute::Native,
+        }
+    }
+
     /// Executes the already-prepared table work exactly once.
     pub fn execute(self) -> Result<DdlApplyOutcome, ExecutorError> {
         match self.deps.policy {

@@ -34,12 +34,6 @@ pub(in crate::schema_viz) fn is_planner_wording(warning: &str) -> bool {
     .any(|marker| lowered.contains(marker))
 }
 
-/// Whether a driver warning says the table is rebuilt (copied, filled and
-/// swapped in), which the row then says in plain words.
-pub(in crate::schema_viz) fn says_table_is_rebuilt(warning: &str) -> bool {
-    warning.to_lowercase().contains("not executable")
-}
-
 /// `text` without the `schema.` prefix of the tables it names. Only a prefix
 /// that starts a word is dropped, so `other_main.orders` and `x.main.y` keep
 /// theirs.
@@ -68,7 +62,7 @@ pub(in crate::schema_viz) fn without_schema_prefix(text: &str, schema: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{is_planner_wording, says_table_is_rebuilt, sentence, without_schema_prefix};
+    use super::{is_planner_wording, sentence, without_schema_prefix};
 
     #[test]
     fn planner_wording_is_told_apart_from_a_note_for_the_user() {
@@ -84,10 +78,6 @@ mod tests {
         assert!(!is_planner_wording(
             "Column additions and renames run after the table change in a separate transaction."
         ));
-        assert!(says_table_is_rebuilt(
-            "NOT EXECUTABLE: driver-managed lifecycle intent"
-        ));
-        assert!(!says_table_is_rebuilt("Statements are illustrative."));
     }
 
     #[test]

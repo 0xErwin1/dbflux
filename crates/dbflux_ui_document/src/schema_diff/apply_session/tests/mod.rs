@@ -1012,6 +1012,7 @@ fn the_executable_preview_leaves_out_what_the_driver_plans_itself() {
         managed[0].driver_managed,
         "the planner's steps are illustrative"
     );
+    assert_eq!(managed[0].route, dbflux_core::TableAlterRoute::Rebuild);
 }
 
 #[test]

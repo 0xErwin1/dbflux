@@ -527,6 +527,10 @@ En el modo de edición (consulta [Modo de edición](SCHEMA_BROWSER.md#modo-de-ed
 | `Shift+d` | Descartar todos los cambios pendientes (pregunta antes) |
 | `Ctrl+Enter` | Abrir Revisar cambios; con la revisión abierta, aplicarlos |
 | `g` | En la revisión, agrupar por tabla o por orden de aplicación |
+| `j` / `k` (revisión abierta) | Moverse entre las filas de la revisión |
+| `Enter` (fila de la revisión) | Ir al cambio: seleccionar la tabla, centrarla y abrir el inspector en la columna o restricción |
+| `Derecha` / `Izquierda` (fila de la revisión) | Mostrar / ocultar el plan del driver de una tabla reconstruida |
+| `Escape` (revisión abierta) | Cerrar la revisión |
 | Paleta de comandos | **Esquema:** Diseñar esquema…, Cambiar entre Ver y Editar, Agregar tabla, Agregar columna, Crear clave foránea, Renombrar tabla, Buscar tabla…, Revisar cambios, Aplicar cambios… y Descartar cambios. Una entrada solo aparece cuando aplica: las de edición solo en modo de edición, y las que necesitan una tabla seleccionada o cambios pendientes solo entonces |
 | `Ctrl+l` / `Ctrl+h` | Pasar del diagrama al inspector de la tabla / volver |
 | `a` / `c` / `d` / `u` (inspector) | Agregar una columna / agregar una restricción / eliminar la fila / revertir la fila |

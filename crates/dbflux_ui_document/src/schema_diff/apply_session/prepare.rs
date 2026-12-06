@@ -67,6 +67,9 @@ pub struct ManagedPreview {
     /// The statements are the driver's illustrative plan, not SQL the apply
     /// submits.
     pub driver_managed: bool,
+    /// How the driver carries the change out. A rebuild copies the table; the
+    /// wording of its warnings is the driver's and says nothing the UI keys on.
+    pub route: dbflux_core::TableAlterRoute,
 }
 
 impl PreparedApply {
@@ -86,6 +89,7 @@ impl PreparedApply {
                 table: unit.table().clone(),
                 statements: unit.preview_statements(),
                 driver_managed: unit.preview_is_driver_managed(),
+                route: unit.preview_route(),
             })
             .collect()
     }

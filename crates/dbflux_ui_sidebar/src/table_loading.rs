@@ -4909,6 +4909,52 @@ pub(crate) mod object_tree_adapter_tests {
     }
 
     #[gpui::test]
+    async fn the_public_database_refresh_reloads_a_lazy_database(cx: &mut TestAppContext) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let fake = AdapterFakeConnection::lazy();
+        fake.set_schema(
+            "app",
+            fake_db_schema("app", vec![fake_table("public", "created_elsewhere")]),
+        );
+        connect_profile(
+            &state,
+            cx,
+            profile_id,
+            fake.clone(),
+            Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                name: "app".into(),
+                is_current: true,
+            }])),
+        );
+        let window = cx.add_window(|window, cx| crate::Sidebar::new(state.clone(), window, cx));
+
+        let refreshed = window
+            .update(cx, |sidebar, _, cx| {
+                sidebar.refresh_database_schema(profile_id, "app", cx)
+            })
+            .expect("sidebar alive");
+        cx.run_until_parked();
+
+        assert!(refreshed, "a lazy database refreshes through the sidebar");
+        assert!(
+            state.read_with(cx, |state, _| {
+                state
+                    .connections()
+                    .get(&profile_id)
+                    .and_then(|connected| connected.database_schemas.get("app"))
+                    .is_some_and(|schema| {
+                        schema
+                            .tables
+                            .iter()
+                            .any(|table| table.name == "created_elsewhere")
+                    })
+            }),
+            "the tables created by the designer show without a manual refresh"
+        );
+    }
+
+    #[gpui::test]
     async fn explicit_database_refresh_fences_shared_schema_and_preserves_active_context(
         cx: &mut TestAppContext,
     ) {

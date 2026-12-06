@@ -91,4 +91,11 @@ pub enum DocumentEvent {
     OpenReferencedRow {
         target: ReferencedRowTarget,
     },
+    /// Statements the document ran may have created, altered or dropped
+    /// tables. The workspace reloads that connection's schema so the sidebar
+    /// and the command palette list what is there now.
+    SchemaChanged {
+        profile_id: uuid::Uuid,
+        database: Option<String>,
+    },
 }

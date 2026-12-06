@@ -1959,6 +1959,31 @@ impl Env<'_> {
         });
     }
 
+    /// Records the schema changes the document announces from now on.
+    fn record_schema_changes(&mut self) -> std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>> {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let profile_id = self.h.profile_id;
+        let document = self.h.document.clone();
+        let sink = std::rc::Rc::clone(&seen);
+        self.h.window.update(|_, cx| {
+            cx.subscribe(
+                &document,
+                move |_, event: &crate::handle::DocumentEvent, _| {
+                    if let crate::handle::DocumentEvent::SchemaChanged {
+                        profile_id: changed,
+                        database,
+                    } = event
+                    {
+                        assert_eq!(*changed, profile_id);
+                        sink.borrow_mut().push(database.clone());
+                    }
+                },
+            )
+            .detach();
+        });
+        seen
+    }
+
     fn cached_table_details(&mut self) -> usize {
         let profile_id = self.h.profile_id;
         let app_state = self.h.read(|document| document.app_state.clone());
@@ -1993,5 +2018,59 @@ fn a_successful_apply_drops_the_connections_cached_table_details(cx: &mut TestAp
         env.cached_table_details(),
         0,
         "the editors and the sidebar read the table as it is now, like after DDL from the SQL editor"
+    );
+}
+
+#[gpui::test]
+fn a_successful_apply_announces_the_schema_change(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    let seen = env.record_schema_changes();
+
+    env.press("ctrl-enter");
+    env.h
+        .with(|document, window, cx| document.request_review_apply(window, cx));
+    env.confirm();
+
+    assert_eq!(seen.borrow().len(), 1, "one announcement per apply");
+}
+
+#[gpui::test]
+fn a_partly_failed_apply_announces_the_schema_change_too(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.stage_column("customers", "tier");
+    env.state().fail_on = Some("orders".to_string());
+    let seen = env.record_schema_changes();
+
+    env.press("ctrl-enter");
+    env.press("ctrl-enter");
+    env.confirm();
+
+    assert_eq!(
+        env.executed(),
+        [
+            "ALTER TABLE customers ADD COLUMN tier",
+            "ALTER TABLE orders ADD COLUMN note"
+        ]
+    );
+    assert_eq!(
+        seen.borrow().len(),
+        1,
+        "customers committed before orders failed"
+    );
+}
+
+#[gpui::test]
+fn nothing_is_announced_before_an_apply_runs(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    let seen = env.record_schema_changes();
+
+    env.press("ctrl-enter");
+
+    assert!(
+        seen.borrow().is_empty(),
+        "opening the Review changes nothing"
     );
 }

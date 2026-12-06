@@ -201,9 +201,12 @@ su interruptor Editar queda desactivado con el motivo «Las tablas se editan en
 el diagrama de esquema de toda la base de datos. Usa Diseñar esquema… o Editar
 estructura… para abrirlo.» La paleta de comandos tiene las mismas entradas bajo
 **Esquema:** (véase la [referencia de teclado](KEYBOARD.md#diagrama-de-esquema)).
-Pulsa `/` o elige **Buscar tabla…** para elegir una tabla por nombre: se
-selecciona, se centra y, si la vista está alejada, se acerca. Ajustar centra el
-diagrama en la vista.
+Pulsa `/` o elige **Buscar tabla…** para abrir el popover **Buscar tabla**
+sobre el lienzo: escribe para filtrar las tablas por nombre, elige con `Arriba` /
+`Abajo`, confirma con `Enter` y cierra con `Escape`. Sin coincidencias indica
+que ninguna tabla coincide con lo escrito. La tabla elegida se selecciona, se
+centra y, si la vista está alejada, se acerca. Ajustar centra el diagrama en la
+vista.
 
 Ambos elementos siguen lo que informa la conexión, nunca el nombre de su
 driver. No se ofrecen en conexiones que no son relacionales. En una conexión
@@ -247,14 +250,33 @@ agrega una fila marcada **DEPENDIENTE** que la elimina antes y la crea de nuevo
 después. Un cambio que el driver no puede aplicar se lista como no compatible, y
 **Aplicar…** sigue sin estar disponible hasta que se revierta o se edite.
 
+Los números siguen el orden en que se ejecutan las sentencias, con cualquiera de
+las dos agrupaciones. Una fila también es un enlace a su cambio: haz clic en
+ella, o muévete con `j` / `k` y pulsa `Enter`, y la tabla se selecciona y se
+centra en el lienzo mientras el inspector se abre en la columna o restricción a
+la que apunta el cambio (en la cabecera de la tabla si es nueva). Una tabla que
+el driver reconstruye (SQLite) lo indica en una línea sencilla en su primera
+fila; **Mostrar el plan** (`Derecha` sobre la fila) muestra los pasos ilustrativos
+del driver y **Ocultar el plan** (`Izquierda`) los cierra. Esos pasos no son SQL que
+la aplicación envíe, y la confirmación lista solo lo que se ejecuta. Cuando el
+driver rechaza parte del conjunto de cambios, un aviso («Estos cambios no se
+pueden aplicar juntos») dice qué se rechazó y por qué, con las palabras del
+propio driver en **Detalle del controlador**. No se ejecutó nada, y **Aplicar…**
+sigue sin estar disponible hasta que se resuelva el problema.
+
 **Aplicar…** vuelve a comprobar la política de mutación de la conexión, pide
 aprobación cuando la conexión la exige y pide una confirmación que nombra los
 cambios destructivos. El panel indica si las sentencias se ejecutan en una
 transacción ("Todas las sentencias se ejecutan en una transacción. Si una
 falla, no se aplica ninguna.") o no ("No es atómico: si una sentencia falla, las
 anteriores quedan aplicadas."). Tras un fallo se conservan las sentencias que se
-ejecutaron y los cambios restantes se listan de nuevo. Tras un éxito, el
-diagrama vuelve a leer el esquema de la base de datos.
+ejecutaron, los cambios restantes se listan de nuevo y un aviso, **La aplicación
+se detuvo a medias**, nombra las tablas aplicadas, la que falló y las que no se
+intentaron, con el motivo. Tras un éxito, el diagrama vuelve a leer el esquema
+de la base de datos. Tras un éxito o un fallo parcial, la lista de tablas del
+sidebar y la paleta de comandos también reflejan las tablas creadas o
+eliminadas, sin refrescar manualmente. Aplicar en el diff de esquema hace lo
+mismo.
 
 Límites de los drivers que conviene conocer:
 
@@ -266,7 +288,13 @@ Límites de los drivers que conviene conocer:
   editar o eliminar las restricciones de esa tabla quedan desactivados, y no se
   abre ningún selector para fallar después. Los cambios de tipo,
   nulabilidad y valor por defecto de una tabla existente se aplican
-  reconstruyendo la tabla.
+  reconstruyendo la tabla. La reconstrucción aún no puede conservar algunas
+  cláusulas, así que una tabla con restricciones CHECK, una expresión DEFAULT o
+  columnas generadas se rechaza con ese motivo («SQLite tables with CHECK
+  constraints cannot be rebuilt yet», «SQLite tables with a DEFAULT expression
+  cannot be rebuilt yet», «SQLite tables with generated columns cannot be
+  rebuilt yet»). No se ejecuta nada; el soporte se sigue en
+  [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita
   MySQL 8.0 o MariaDB 10.5.2. Las restricciones check necesitan MySQL 8.0.16
   para añadirse y 8.0.19 para eliminarse, o MariaDB 10.2.1; un servidor más

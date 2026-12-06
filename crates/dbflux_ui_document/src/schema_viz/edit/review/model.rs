@@ -18,7 +18,6 @@ use crate::schema_diff::apply_session::{ManagedPreview, with_driver_plan_notes};
 use crate::schema_diff::changeset::ChangesetAnalysis;
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::edit::inspector::ConstraintClass;
-use crate::schema_viz::edit::review::text::says_table_is_rebuilt;
 
 /// A statement as it is shown: terminated by exactly one `;`, whether or not
 /// the generator already ended it with one.
@@ -549,6 +548,7 @@ impl Builder {
             table,
             statements,
             driver_managed,
+            route,
         } in previews
         {
             let mut rows = self
@@ -572,12 +572,7 @@ impl Builder {
                     .find(|(noted, _)| noted == table)
                     .map(|(_, notes)| notes.clone())
                     .unwrap_or_default();
-                if *driver_managed
-                    && first
-                        .driver_plan_notes
-                        .iter()
-                        .any(|note| says_table_is_rebuilt(note))
-                {
+                if *driver_managed && *route == dbflux_core::TableAlterRoute::Rebuild {
                     first.notes.insert(
                         0,
                         dbflux_i18n::t!("document.schema_viz.edit.review.driver_plan.rebuilt"),
