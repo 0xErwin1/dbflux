@@ -360,3 +360,176 @@ fn a_rejected_change_names_its_table() {
         "{error:?}"
     );
 }
+
+struct NoForeignKeys;
+
+impl CodeGenerator for NoForeignKeys {
+    fn capabilities(&self) -> CodeGenCapabilities {
+        CodeGenCapabilities::DROP_COLUMN
+    }
+}
+
+struct InlineForeignKeys;
+
+impl CodeGenerator for InlineForeignKeys {
+    fn capabilities(&self) -> CodeGenCapabilities {
+        CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE
+    }
+}
+
+fn unqualified(mut info: TableInfo) -> TableInfo {
+    info.schema = None;
+    if let Some(keys) = info.foreign_keys.as_mut() {
+        for key in keys {
+            key.referenced_schema = None;
+        }
+    }
+    info
+}
+
+#[test]
+fn dropping_a_child_and_its_parent_needs_no_foreign_key_generator() {
+    let child = unqualified(table(
+        "child",
+        &["id", "parent_id"],
+        vec![foreign_key("child_parent_fk", "parent_id", "parent", "id")],
+    ));
+    let parent = unqualified(table("parent", &["id"], Vec::new()));
+    let changes = [
+        TableChange::TableRemoved(TableRef::new("child")),
+        TableChange::TableRemoved(TableRef::new("parent")),
+    ];
+    let sqlite_like = ChangesetDriver {
+        code_generator: &NoForeignKeys,
+        table_action: &table_action,
+        has_table_alter_planner: true,
+    };
+
+    let built = build_changeset_with(&sqlite_like, &[child, parent], &changes, &[]).unwrap();
+
+    assert_eq!(built.statements, ["DROP TABLE child", "DROP TABLE parent"]);
+}
+
+#[test]
+fn dropping_the_parent_first_in_the_diff_still_drops_the_child_first() {
+    let child = unqualified(table(
+        "child",
+        &["id", "parent_id"],
+        vec![foreign_key("child_parent_fk", "parent_id", "parent", "id")],
+    ));
+    let parent = unqualified(table("parent", &["id"], Vec::new()));
+    let changes = [
+        TableChange::TableRemoved(TableRef::new("parent")),
+        TableChange::TableRemoved(TableRef::new("child")),
+    ];
+    let sqlite_like = ChangesetDriver {
+        code_generator: &NoForeignKeys,
+        table_action: &table_action,
+        has_table_alter_planner: true,
+    };
+
+    let built = build_changeset_with(&sqlite_like, &[child, parent], &changes, &[]).unwrap();
+
+    assert_eq!(built.statements, ["DROP TABLE child", "DROP TABLE parent"]);
+}
+
+#[test]
+fn dropping_only_the_parent_without_a_foreign_key_drop_is_refused_naming_the_key() {
+    let child = unqualified(table(
+        "child",
+        &["id", "parent_id"],
+        vec![foreign_key("child_parent_fk", "parent_id", "parent", "id")],
+    ));
+    let parent = unqualified(table("parent", &["id"], Vec::new()));
+    let changes = [TableChange::TableRemoved(TableRef::new("parent"))];
+    let sqlite_like = ChangesetDriver {
+        code_generator: &NoForeignKeys,
+        table_action: &table_action,
+        has_table_alter_planner: true,
+    };
+
+    let error = build_changeset_with(&sqlite_like, &[child, parent], &changes, &[]).unwrap_err();
+
+    assert!(
+        matches!(&error, ExecutorError::Generation(reason)
+            if reason.contains("child") && reason.contains("child_parent_fk") && reason.contains("must be dropped")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_inline_driver_creates_the_new_table_with_its_key_and_adds_none() {
+    let invoices = table("invoices", &["id"], Vec::new());
+    let lines = table(
+        "invoice_lines",
+        &["id", "invoice_id"],
+        vec![foreign_key(
+            "lines_invoice_fk",
+            "invoice_id",
+            "invoices",
+            "id",
+        )],
+    );
+    let changes = diff_schema(&[], &[lines, invoices]);
+    let inline = ChangesetDriver {
+        code_generator: &InlineForeignKeys,
+        table_action: &table_action,
+        has_table_alter_planner: false,
+    };
+
+    let built = build_changeset_with(&inline, &[], &changes, &[]).unwrap();
+
+    assert_eq!(
+        built.statements,
+        ["CREATE TABLE invoices", "CREATE TABLE invoice_lines"]
+    );
+}
+
+#[test]
+fn an_inline_driver_refuses_a_cycle_among_new_tables() {
+    let a = table(
+        "a",
+        &["id", "b_id"],
+        vec![foreign_key("a_b_fk", "b_id", "b", "id")],
+    );
+    let b = table(
+        "b",
+        &["id", "a_id"],
+        vec![foreign_key("b_a_fk", "a_id", "a", "id")],
+    );
+    let changes = diff_schema(&[], &[a, b]);
+    let inline = ChangesetDriver {
+        code_generator: &InlineForeignKeys,
+        table_action: &table_action,
+        has_table_alter_planner: false,
+    };
+
+    let error = build_changeset_with(&inline, &[], &changes, &[]).unwrap_err();
+
+    assert!(
+        matches!(&error, ExecutorError::Generation(reason) if reason.contains("cycle")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_inline_key_to_a_managed_table_is_still_refused() {
+    let customers_before = table("customers", &["id", "name"], Vec::new());
+    let mut customers_after = customers_before.clone();
+    retype(&mut customers_after, "name");
+    let orders = orders_with_key();
+    let before = [customers_before];
+    let changes = diff_schema(&before, &[customers_after, orders]);
+    let inline = ChangesetDriver {
+        code_generator: &InlineForeignKeys,
+        table_action: &table_action,
+        has_table_alter_planner: true,
+    };
+
+    let error = build_changeset_with(&inline, &before, &changes, &[]).unwrap_err();
+
+    assert!(
+        matches!(&error, ExecutorError::Generation(reason) if reason.contains("separate changeset")),
+        "{error:?}"
+    );
+}

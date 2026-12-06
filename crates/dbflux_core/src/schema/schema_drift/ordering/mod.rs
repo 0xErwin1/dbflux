@@ -18,13 +18,19 @@
 //! 7. foreign key adds, including the keys of new tables and the keys dropped
 //!    in phase 1 only to let other work run.
 //!
-//! No driver's `CREATE TABLE` generator inlines foreign keys, so a cycle between
-//! new tables needs no special case: every key of a new table is added in the
-//! last phase.
+//! Table drops run child first: a table is dropped before the tables its
+//! foreign keys reference, so a dropped table's own keys need no drop of their
+//! own. Only a cycle among dropped tables keeps a foreign key drop.
+//!
+//! A driver whose `CREATE TABLE` carries the table's foreign keys
+//! ([`CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE`]) gets no separate add
+//! step for a new table's keys; its new tables are created referenced-first and
+//! a cycle between them is refused. Any other driver adds every key of a new
+//! table in the last phase, so a cycle needs no special case.
 
 use std::collections::BTreeMap;
 
-use crate::{ForeignKeyInfo, TableChange, TableInfo, TableRef};
+use crate::{CodeGenCapabilities, ForeignKeyInfo, TableChange, TableInfo, TableRef};
 
 use super::{ForeignKeySnapshot, SchemaChange};
 
@@ -133,6 +139,9 @@ pub enum ApplyOrderError {
         foreign_key: String,
         referenced: TableRef,
     },
+    /// New tables reference each other in a cycle, and the driver can only
+    /// declare a foreign key in `CREATE TABLE`, so no creation order exists.
+    CyclicNewTables { tables: Vec<TableRef> },
 }
 
 impl std::fmt::Display for ApplyOrderError {
@@ -147,6 +156,11 @@ impl std::fmt::Display for ApplyOrderError {
                 "foreign key {foreign_key} of new table {} references {}, which does not exist and is not created by this changeset",
                 qualified(table),
                 qualified(referenced),
+            ),
+            Self::CyclicNewTables { tables } => write!(
+                f,
+                "new tables {} reference each other in a cycle; this driver can only declare a foreign key when it creates the table, so they cannot be created in any order",
+                tables.iter().map(qualified).collect::<Vec<_>>().join(", "),
             ),
         }
     }
@@ -308,6 +322,7 @@ fn intersects(columns: &[String], invalidated: &[String]) -> bool {
 fn dependent_foreign_key_steps(
     before: &[TableInfo],
     facts: &BTreeMap<TableKey, TableFacts>,
+    drop_order: &BTreeMap<TableKey, usize>,
 ) -> Vec<Draft> {
     let no_facts = TableFacts::default();
     let mut drafts = Vec::new();
@@ -330,10 +345,20 @@ fn dependent_foreign_key_steps(
                 intersects(&fk.referenced_columns, &target_facts.invalidated_columns);
             let owner_breaks = intersects(&fk.columns, &owner_facts.invalidated_columns);
 
-            // An owner that is dropped takes its keys with it, unless the
-            // table it points at is dropped too and could go first.
-            let breaks =
-                target_dropped || (!owner_facts.dropped && (target_breaks || owner_breaks));
+            // An owner that is dropped takes its keys with it. Its key is only
+            // dropped first when the table it points at is dropped too and
+            // could not go after it (a cycle among dropped tables).
+            let breaks = if owner_facts.dropped {
+                let own = key_of(&owner_ref);
+                let target = referenced_key(owner.schema.as_deref(), fk);
+                target != own
+                    && drop_order
+                        .get(&own)
+                        .zip(drop_order.get(&target))
+                        .is_some_and(|(owner_rank, target_rank)| owner_rank > target_rank)
+            } else {
+                target_dropped || target_breaks || owner_breaks
+            };
             if !breaks {
                 continue;
             }
@@ -369,10 +394,63 @@ fn dependent_foreign_key_steps(
     drafts
 }
 
+/// The drop position of each dropped table: a table goes before the dropped
+/// tables its foreign keys reference. Ties and cycles keep diff order.
+fn drop_order(before: &[TableInfo], changes: &[TableChange]) -> BTreeMap<TableKey, usize> {
+    let dropped: Vec<TableKey> = changes
+        .iter()
+        .filter_map(|change| match change {
+            TableChange::TableRemoved(table) => Some(key_of(table)),
+            _ => None,
+        })
+        .collect();
+
+    let referrers = |key: &TableKey| -> Vec<TableKey> {
+        before
+            .iter()
+            .filter(|owner| key_of(&table_ref(owner)) != *key)
+            .filter(|owner| dropped.contains(&key_of(&table_ref(owner))))
+            .filter(|owner| {
+                owner
+                    .foreign_keys
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|fk| referenced_key(owner.schema.as_deref(), fk) == *key)
+            })
+            .map(|owner| key_of(&table_ref(owner)))
+            .collect()
+    };
+
+    let mut placed: Vec<TableKey> = Vec::new();
+    while placed.len() < dropped.len() {
+        let next = dropped
+            .iter()
+            .filter(|key| !placed.contains(key))
+            .find(|key| {
+                referrers(key)
+                    .iter()
+                    .all(|referrer| placed.contains(referrer))
+            })
+            .or_else(|| dropped.iter().find(|key| !placed.contains(key)));
+        match next {
+            Some(key) => placed.push(key.clone()),
+            None => break,
+        }
+    }
+
+    placed
+        .into_iter()
+        .enumerate()
+        .map(|(position, key)| (key, position))
+        .collect()
+}
+
 /// The creation position of each added table, by index in `changes`: a table
 /// comes after the new tables its foreign keys reference; ties and cycles keep
-/// diff order.
-fn creation_order(changes: &[TableChange]) -> BTreeMap<usize, usize> {
+/// diff order. The second value lists the tables still unplaced when a cycle
+/// forced a choice (the cycle and what waits on it).
+fn creation_order(changes: &[TableChange]) -> (BTreeMap<usize, usize>, Vec<usize>) {
     let added: Vec<(usize, &TableInfo)> = changes
         .iter()
         .enumerate()
@@ -401,6 +479,7 @@ fn creation_order(changes: &[TableChange]) -> BTreeMap<usize, usize> {
         .collect();
 
     let mut placed: Vec<usize> = Vec::new();
+    let mut cyclic: Vec<usize> = Vec::new();
     while placed.len() < added.len() {
         let ready = added.iter().enumerate().find(|(position, (index, _))| {
             !placed.contains(index)
@@ -409,10 +488,18 @@ fn creation_order(changes: &[TableChange]) -> BTreeMap<usize, usize> {
                     .is_some_and(|needed| needed.iter().all(|index| placed.contains(index)))
         });
         let next = ready.or_else(|| {
-            added
+            let forced = added
                 .iter()
                 .enumerate()
-                .find(|(_, (index, _))| !placed.contains(index))
+                .find(|(_, (index, _))| !placed.contains(index));
+            if forced.is_some() {
+                for (index, _) in &added {
+                    if !placed.contains(index) && !cyclic.contains(index) {
+                        cyclic.push(*index);
+                    }
+                }
+            }
+            forced
         });
         match next {
             Some((_, (index, _))) => placed.push(*index),
@@ -420,11 +507,12 @@ fn creation_order(changes: &[TableChange]) -> BTreeMap<usize, usize> {
         }
     }
 
-    placed
+    let order = placed
         .into_iter()
         .enumerate()
         .map(|(position, index)| (index, position))
-        .collect()
+        .collect();
+    (order, cyclic)
 }
 
 fn ensure_new_table_references_exist(
@@ -470,10 +558,12 @@ fn table_level_drafts(
     table_change: usize,
     change: &TableChange,
     creation: &BTreeMap<usize, usize>,
+    drops: &BTreeMap<TableKey, usize>,
+    inline_foreign_keys: bool,
 ) -> Vec<Draft> {
     match change {
         TableChange::TableRemoved(table) => vec![Draft {
-            rank: 0,
+            rank: drops.get(&key_of(table)).copied().unwrap_or(0),
             step: ApplyStep {
                 table: table.clone(),
                 phase: ApplyPhase::DropTables,
@@ -483,7 +573,11 @@ fn table_level_drafts(
         }],
         TableChange::TableAdded(info) => {
             let table = table_ref(info);
-            let count = info.foreign_keys.as_deref().map_or(0, <[_]>::len);
+            let count = if inline_foreign_keys {
+                0
+            } else {
+                info.foreign_keys.as_deref().map_or(0, <[_]>::len)
+            };
             let mut drafts = vec![Draft {
                 rank: creation.get(&table_change).copied().unwrap_or(0),
                 step: ApplyStep {
@@ -540,17 +634,35 @@ fn table_level_drafts(
 pub fn plan_apply_order(
     before: &[TableInfo],
     changes: &[TableChange],
+    generator: CodeGenCapabilities,
 ) -> Result<ApplyPlan, ApplyOrderError> {
+    let inline_foreign_keys =
+        generator.contains(CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE);
     let facts = collect_facts(changes);
     ensure_new_table_references_exist(before, changes, &facts)?;
-    let creation = creation_order(changes);
+    let (creation, cyclic) = creation_order(changes);
+    if inline_foreign_keys && !cyclic.is_empty() {
+        let tables = changes
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| cyclic.contains(index))
+            .filter_map(|(_, change)| match change {
+                TableChange::TableAdded(info) => Some(table_ref(info)),
+                _ => None,
+            })
+            .collect();
+        return Err(ApplyOrderError::CyclicNewTables { tables });
+    }
+    let drops = drop_order(before, changes);
 
     let mut drafts: Vec<Draft> = changes
         .iter()
         .enumerate()
-        .flat_map(|(table_change, change)| table_level_drafts(table_change, change, &creation))
+        .flat_map(|(table_change, change)| {
+            table_level_drafts(table_change, change, &creation, &drops, inline_foreign_keys)
+        })
         .collect();
-    drafts.extend(dependent_foreign_key_steps(before, &facts));
+    drafts.extend(dependent_foreign_key_steps(before, &facts, &drops));
     drafts.sort_by_key(|draft| (draft.step.phase, draft.rank));
 
     Ok(ApplyPlan {

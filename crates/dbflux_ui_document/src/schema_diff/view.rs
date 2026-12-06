@@ -19,9 +19,9 @@ use dbflux_components::modals::{
 use dbflux_components::primitives::{Badge, BadgeTone, Icon, Text};
 use dbflux_components::tokens::{ChromeColors, Fields, FontSizes, Heights, Radii, Spacing};
 use dbflux_core::{
-    ConnectedProfile, Connection, EventSink, ExecutionClassification, MutationPolicy,
-    QueryLanguage, RefreshPolicy, ReviewRow, RiskedChange, SchemaChange, TableChange,
-    TableCreationMetadata, TableInfo, TableRef, diff_schema, plan_apply_order,
+    CodeGenCapabilities, ConnectedProfile, Connection, EventSink, ExecutionClassification,
+    MutationPolicy, QueryLanguage, RefreshPolicy, ReviewRow, RiskedChange, SchemaChange,
+    TableChange, TableCreationMetadata, TableInfo, TableRef, diff_schema, plan_apply_order,
 };
 use dbflux_storage::error::StorageError;
 use dbflux_storage::repositories::sch_schema_snapshots::{
@@ -309,7 +309,7 @@ fn release_stale_apply_loading(
 
 struct PreparedApplyBatch {
     binding: PreparationBinding,
-    prepared: PreparedApply,
+    prepared: Box<PreparedApply>,
 }
 
 enum PreparationState {
@@ -366,6 +366,9 @@ pub struct SchemaDiffDocument {
     /// The target-side tables the diff was computed from (`before`), with the
     /// details the changeset ordering needs (foreign keys, constraints).
     target_tables: Vec<TableInfo>,
+    /// What the target driver's code generator can do; the apply order depends
+    /// on it (foreign keys declared in CREATE TABLE).
+    target_generator_capabilities: CodeGenCapabilities,
     /// Selected applicable changes as `(group_index, applicable_index)`.
     selected: HashSet<(usize, usize)>,
     /// Selected whole-table actions, as `group_index`.
@@ -459,6 +462,7 @@ impl SchemaDiffDocument {
             connection_databases: Vec::new(),
             groups: Vec::new(),
             target_tables: Vec::new(),
+            target_generator_capabilities: CodeGenCapabilities::empty(),
             selected: HashSet::new(),
             selected_table_actions: HashSet::new(),
             snapshots: Vec::new(),
@@ -837,6 +841,7 @@ impl SchemaDiffDocument {
         };
 
         let target_connection = Arc::clone(&target.connection);
+        let generator_capabilities = target_connection.code_generator().capabilities();
         let target_shallow: Vec<TableInfo> = target
             .schema
             .as_ref()
@@ -998,6 +1003,7 @@ impl SchemaDiffDocument {
                             doc.active_compute = None;
                             doc.groups = groups;
                             doc.target_tables = before;
+                            doc.target_generator_capabilities = generator_capabilities;
                             doc.selected = doc.default_selection();
                             doc.selected_table_actions = doc.default_table_action_selection();
                             doc.compute_state = if doc.groups.is_empty() {
@@ -1380,7 +1386,7 @@ impl SchemaDiffDocument {
                     ticket,
                     context: task_context,
                 },
-                prepared,
+                prepared: Box::new(prepared),
             })
         });
         cx.spawn(async move |this, cx| {
@@ -1571,7 +1577,7 @@ impl SchemaDiffDocument {
         self.in_flight_apply = Some(binding.clone());
         let task = cx
             .background_executor()
-            .spawn(async move { execute_prepared(batch.prepared) });
+            .spawn(async move { execute_prepared(*batch.prepared) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             if let Err(failure) = &result {
@@ -1660,8 +1666,12 @@ impl SchemaDiffDocument {
     /// table create or drop). Refused when the selection cannot be ordered.
     pub fn review_order(&self) -> Result<Vec<ReviewPosition>, String> {
         let changeset = self.changeset_selection();
-        let plan = plan_apply_order(&self.target_tables, &changeset.selection.changes)
-            .map_err(|error| error.to_string())?;
+        let plan = plan_apply_order(
+            &self.target_tables,
+            &changeset.selection.changes,
+            self.target_generator_capabilities,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(review_positions(&plan.review_rows(), &changeset.origins))
     }
 }

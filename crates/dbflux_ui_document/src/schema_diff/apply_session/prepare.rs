@@ -30,14 +30,29 @@ pub struct PreparedApply {
     /// The units to run, in order: the legacy unit first, then the managed
     /// tables.
     pub(super) units: Vec<FrozenDdlApply>,
-    /// How many tables each unit changes, aligned with `units`.
+    /// How many tables the user selected in each unit, aligned with `units`.
+    /// A table only touched by a dependent foreign key step is not counted.
     pub(super) unit_tables: Vec<usize>,
+    /// What the legacy unit (always `units[0]` when present) runs.
+    pub(super) legacy: Option<LegacyUnit>,
     pub plan: ApplyPlan,
     pub preview: String,
     pub warnings: Vec<String>,
     /// Whether a failure leaves nothing applied: a single unit that is
     /// transactional.
     pub atomic: bool,
+}
+
+/// The statements of the legacy unit and the tables they belong to, so a
+/// failure part-way can be mapped back to a table.
+pub(super) struct LegacyUnit {
+    /// The table of each statement, aligned with the unit's statements.
+    pub(super) statement_tables: Vec<TableRef>,
+    /// The selected tables of the unit.
+    pub(super) selected: Vec<TableRef>,
+    /// Whether the unit runs in one transaction.
+    pub(super) transactional: bool,
+    pub(super) label: TableRef,
 }
 
 impl PreparedApply {
@@ -71,16 +86,35 @@ pub fn prepare_changeset(
     let mut units = Vec::new();
     let mut unit_tables = Vec::new();
     let mut atomic = true;
+    let mut legacy = None;
 
     if !built.statements.is_empty() {
-        let tables = tables_with_statements(&built.plan, &built.step_statements);
-        unit_tables.push(tables.len());
-        atomic &= connection.supports_transactional_ddl();
+        let managed_tables: Vec<&TableRef> =
+            built.managed.iter().map(|alter| &alter.table).collect();
+        let statement_tables: Vec<TableRef> = built
+            .plan
+            .steps
+            .iter()
+            .zip(&built.step_statements)
+            .flat_map(|(step, statements)| statements.iter().map(|_| step.table.clone()))
+            .collect();
+        let selected = selected_tables(&selection.changes, &managed_tables);
+        let touched = tables_with_statements(&built.plan, &built.step_statements);
+        let label = unit_label(&touched);
+        let transactional = connection.supports_transactional_ddl();
+        unit_tables.push(selected.len());
+        atomic &= transactional;
         units.push(FrozenDdlApply::legacy_unit(
-            unit_label(&tables),
+            label.clone(),
             deps.clone(),
             built.statements.clone(),
         ));
+        legacy = Some(LegacyUnit {
+            statement_tables,
+            selected,
+            transactional,
+            label,
+        });
     }
 
     for alter in &built.managed {
@@ -124,11 +158,33 @@ pub fn prepare_changeset(
     Ok(PreparedApply {
         units,
         unit_tables,
+        legacy,
         preview: statements.join(";\n\n") + ";",
         plan: built.plan,
         warnings,
         atomic,
     })
+}
+
+/// The tables the user selected (one per table-level change), without the ones
+/// the driver changes through its own planner.
+fn selected_tables(changes: &[TableChange], managed: &[&TableRef]) -> Vec<TableRef> {
+    let mut tables: Vec<TableRef> = Vec::new();
+    for change in changes {
+        let table = match change {
+            TableChange::TableAdded(info) => TableRef {
+                schema: info.schema.clone(),
+                name: info.name.clone(),
+            },
+            TableChange::TableRemoved(table) | TableChange::TableModified { table, .. } => {
+                table.clone()
+            }
+        };
+        if !managed.contains(&&table) && !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    tables
 }
 
 fn tables_with_statements(

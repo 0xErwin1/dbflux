@@ -1,6 +1,6 @@
 use crate::{
-    ColumnInfo, ForeignKeyInfo, RiskedChange, TableChange, TableInfo, TableRef, diff_schema,
-    diff_schema_with_renames,
+    CodeGenCapabilities, ColumnInfo, ForeignKeyInfo, RiskedChange, TableChange, TableInfo,
+    TableRef, diff_schema, diff_schema_with_renames,
 };
 
 use super::super::{ColumnRenames, SchemaChange, SchemaRenames};
@@ -62,7 +62,12 @@ fn table_ref(name: &str) -> TableRef {
 }
 
 fn plan(before: &[TableInfo], after: &[TableInfo]) -> ApplyPlan {
-    plan_apply_order(before, &diff_schema(before, after)).expect("changeset can be ordered")
+    plan_apply_order(
+        before,
+        &diff_schema(before, after),
+        CodeGenCapabilities::empty(),
+    )
+    .expect("changeset can be ordered")
 }
 
 /// `phase/part table`, plus `*` for a dependent foreign key no change names.
@@ -144,7 +149,12 @@ fn a_cycle_between_new_tables_creates_both_before_adding_either_key() {
 fn a_new_table_whose_key_points_nowhere_is_refused_with_the_reason() {
     let (_, lines) = invoices();
 
-    let error = plan_apply_order(&[], &diff_schema(&[], &[lines])).unwrap_err();
+    let error = plan_apply_order(
+        &[],
+        &diff_schema(&[], &[lines]),
+        CodeGenCapabilities::empty(),
+    )
+    .unwrap_err();
 
     assert_eq!(
         error,
@@ -192,7 +202,7 @@ fn dropping_a_referenced_table_drops_the_key_of_the_other_table_first() {
     let before = [customers, orders];
     let changes = [TableChange::TableRemoved(table_ref("customers"))];
 
-    let plan = plan_apply_order(&before, &changes).unwrap();
+    let plan = plan_apply_order(&before, &changes, CodeGenCapabilities::empty()).unwrap();
 
     assert_eq!(
         labels(&plan),
@@ -201,7 +211,7 @@ fn dropping_a_referenced_table_drops_the_key_of_the_other_table_first() {
 }
 
 #[test]
-fn dropping_both_tables_of_a_key_drops_the_key_before_either_table() {
+fn dropping_both_tables_of_a_key_drops_the_child_first_without_a_key_drop() {
     let customers = table("customers", &["id"], Vec::new());
     let orders = table(
         "orders",
@@ -214,16 +224,12 @@ fn dropping_both_tables_of_a_key_drops_the_key_before_either_table() {
         )],
     );
 
-    // Orders sorts before customers, and customers is dropped first in the diff.
+    // Customers is dropped first in the diff, but orders references it.
     let plan = plan(&[customers, orders], &[]);
 
     assert_eq!(
         labels(&plan),
-        [
-            "DropForeignKeys/Drop orders*",
-            "DropTables/Whole customers",
-            "DropTables/Whole orders",
-        ]
+        ["DropTables/Whole orders", "DropTables/Whole customers"]
     );
 }
 
@@ -313,7 +319,7 @@ fn a_dependent_key_is_re_added_under_the_renamed_column_names() {
         diff_schema_with_renames(&before, &[customers_after, orders_after], &schema_renames)
             .unwrap();
 
-    let plan = plan_apply_order(&before, &changes).unwrap();
+    let plan = plan_apply_order(&before, &changes, CodeGenCapabilities::empty()).unwrap();
 
     let restored: Vec<_> = plan
         .steps
@@ -394,7 +400,7 @@ fn a_single_table_keeps_its_constraint_drops_column_work_constraint_adds_order()
     }];
     let _ = (before, after);
 
-    let plan = plan_apply_order(&[], &changes).unwrap();
+    let plan = plan_apply_order(&[], &changes, CodeGenCapabilities::empty()).unwrap();
 
     let sources: Vec<_> = plan
         .steps
@@ -455,7 +461,7 @@ fn renaming_a_referenced_column_plans_only_the_rename() {
         diff_schema_with_renames(&before, &[customers_after, orders_after], &schema_renames)
             .unwrap();
 
-    let plan = plan_apply_order(&before, &changes).unwrap();
+    let plan = plan_apply_order(&before, &changes, CodeGenCapabilities::empty()).unwrap();
 
     assert_eq!(labels(&plan), ["ColumnWork/Whole customers"]);
 }
@@ -504,7 +510,8 @@ fn dependent_keys_are_not_review_rows() {
     );
     let changes = [TableChange::TableRemoved(table_ref("customers"))];
 
-    let plan = plan_apply_order(&[customers, orders], &changes).unwrap();
+    let plan =
+        plan_apply_order(&[customers, orders], &changes, CodeGenCapabilities::empty()).unwrap();
 
     assert_eq!(
         plan.review_rows(),
@@ -534,4 +541,100 @@ fn change_index(step: &ApplyStep) -> usize {
         StepSource::Change { change, .. } => change,
         _ => usize::MAX,
     }
+}
+
+fn inline() -> CodeGenCapabilities {
+    CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE
+}
+
+#[test]
+fn a_cycle_among_dropped_tables_keeps_one_key_drop() {
+    let a = table(
+        "a",
+        &["id", "b_id"],
+        vec![foreign_key("a_b_fk", "b_id", "b", "id")],
+    );
+    let b = table(
+        "b",
+        &["id", "a_id"],
+        vec![foreign_key("b_a_fk", "a_id", "a", "id")],
+    );
+
+    let plan = plan(&[a, b], &[]);
+
+    let labels = labels(&plan);
+    assert_eq!(labels.len(), 3, "{labels:?}");
+    assert!(labels[0].starts_with("DropForeignKeys/Drop"), "{labels:?}");
+}
+
+#[test]
+fn a_dropped_child_of_a_kept_table_needs_no_key_drop() {
+    let customers = table("customers", &["id"], Vec::new());
+    let orders = table(
+        "orders",
+        &["id", "customer_id"],
+        vec![foreign_key(
+            "orders_customer_fk",
+            "customer_id",
+            "customers",
+            "id",
+        )],
+    );
+
+    let plan = plan(&[customers.clone(), orders], &[customers]);
+
+    assert_eq!(labels(&plan), ["DropTables/Whole orders"]);
+}
+
+#[test]
+fn an_inline_driver_creates_new_tables_with_their_keys_and_no_key_steps() {
+    let (invoices, lines) = invoices();
+    let changes = diff_schema(&[], &[lines, invoices]);
+
+    let plan = plan_apply_order(&[], &changes, inline()).unwrap();
+
+    assert_eq!(
+        labels(&plan),
+        [
+            "CreateTables/Whole invoices",
+            "CreateTables/Whole invoice_lines"
+        ]
+    );
+}
+
+#[test]
+fn an_inline_driver_refuses_a_cycle_among_new_tables() {
+    let a = table(
+        "a",
+        &["id", "b_id"],
+        vec![foreign_key("a_b_fk", "b_id", "b", "id")],
+    );
+    let b = table(
+        "b",
+        &["id", "a_id"],
+        vec![foreign_key("b_a_fk", "a_id", "a", "id")],
+    );
+    let changes = diff_schema(&[], &[a, b]);
+
+    let error = plan_apply_order(&[], &changes, inline()).unwrap_err();
+
+    assert!(
+        matches!(&error, ApplyOrderError::CyclicNewTables { tables } if tables.len() >= 2),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("cycle"));
+}
+
+#[test]
+fn an_inline_driver_accepts_a_self_reference() {
+    let tree = table(
+        "tree",
+        &["id", "parent_id"],
+        vec![foreign_key("tree_parent_fk", "parent_id", "tree", "id")],
+    );
+    let changes = diff_schema(&[], &[tree]);
+
+    let plan = plan_apply_order(&[], &changes, inline()).unwrap();
+
+    assert_eq!(labels(&plan), ["CreateTables/Whole tree"]);
 }

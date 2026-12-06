@@ -46,6 +46,12 @@ bitflags! {
         const ADD_CHECK = 1 << 23;
         const DROP_CHECK = 1 << 24;
 
+        /// The driver's `CREATE TABLE` generator writes the table's foreign
+        /// keys inline, for a driver that cannot `ALTER TABLE ... ADD FOREIGN
+        /// KEY`. A changeset then creates a new table with its keys instead of
+        /// adding them afterwards.
+        const INLINE_FOREIGN_KEYS_ON_CREATE = 1 << 25;
+
         // Common combinations
         const INDEXES = Self::CREATE_INDEX.bits() | Self::DROP_INDEX.bits();
         const FOREIGN_KEYS = Self::ADD_FOREIGN_KEY.bits() | Self::DROP_FOREIGN_KEY.bits();

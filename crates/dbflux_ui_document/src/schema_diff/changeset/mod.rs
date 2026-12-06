@@ -78,7 +78,7 @@ pub fn build_changeset_with(
     changes: &[TableChange],
     creation_metadata: &[TableCreationMetadata],
 ) -> Result<ChangesetStatements, ExecutorError> {
-    let plan = plan_apply_order(before, changes)
+    let plan = plan_apply_order(before, changes, driver.code_generator.capabilities())
         .map_err(|error| ExecutorError::Generation(error.to_string()))?;
     let managed = managed_tables(driver, changes)?;
     refuse_foreign_keys_around_managed_tables(&plan, changes, &managed)?;
@@ -192,6 +192,35 @@ fn refuse_foreign_keys_around_managed_tables(
         return Ok(());
     }
 
+    // A driver that declares a new table's keys in its CREATE has no step for
+    // them, but the key still points at a table the rebuild would replace.
+    for change in changes {
+        let TableChange::TableAdded(info) = change else {
+            continue;
+        };
+        let owner = TableRef {
+            schema: info.schema.clone(),
+            name: info.name.clone(),
+        };
+        for key in info.foreign_keys.as_deref().unwrap_or(&[]) {
+            let referenced = TableRef {
+                schema: key
+                    .referenced_schema
+                    .clone()
+                    .or_else(|| owner.schema.clone()),
+                name: key.referenced_table.clone(),
+            };
+            if let Some(alter) = managed.iter().find(|alter| alter.table == referenced) {
+                return Err(managed_foreign_key_refusal(
+                    &key.name,
+                    &owner,
+                    &referenced,
+                    &alter.table,
+                ));
+            }
+        }
+    }
+
     for step in &plan.steps {
         let Some(change) = change_of_step(step, changes) else {
             continue;
@@ -208,18 +237,31 @@ fn refuse_foreign_keys_around_managed_tables(
                 .iter()
                 .find(|alter| alter.table == step.table || alter.table == referenced);
             if let Some(alter) = involved {
-                return Err(ExecutorError::Generation(format!(
-                    "foreign key {} ({} -> {}) involves {}, which a driver-managed table rebuild changes; a rebuild cannot run between foreign key changes, so apply it in a separate changeset",
-                    key.name,
-                    qualified(&step.table),
-                    qualified(&referenced),
-                    qualified(&alter.table),
-                )));
+                return Err(managed_foreign_key_refusal(
+                    &key.name,
+                    &step.table,
+                    &referenced,
+                    &alter.table,
+                ));
             }
         }
     }
 
     Ok(())
+}
+
+fn managed_foreign_key_refusal(
+    key: &str,
+    owner: &TableRef,
+    referenced: &TableRef,
+    managed: &TableRef,
+) -> ExecutorError {
+    ExecutorError::Generation(format!(
+        "foreign key {key} ({} -> {}) involves {}, which a driver-managed table rebuild changes; a rebuild cannot run between foreign key changes, so apply it in a separate changeset",
+        qualified(owner),
+        qualified(referenced),
+        qualified(managed),
+    ))
 }
 
 fn step_statement_list(
@@ -267,7 +309,18 @@ fn step_statement_list(
                 StepPart::Add => constraint_statements(&step.table, &change, driver.code_generator)
                     .map(|split| split.add),
             }
-            .map_err(|rejection| rejected("change", rejection))
+            .map_err(|rejection| match &step.source {
+                StepSource::DependentForeignKey(key) if step.part == StepPart::Drop => {
+                    ExecutorError::Generation(format!(
+                        "{} foreign key {} (-> {}) must be dropped because this changeset drops or changes the table or column it references, but it cannot be: {}",
+                        qualified(&step.table),
+                        key.name,
+                        key.referenced_table,
+                        rejection.reason
+                    ))
+                }
+                _ => rejected("change", rejection),
+            })
         }
     }
 }

@@ -4,8 +4,10 @@ use dbflux_ui_base::toast::PendingToast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::AsyncApp;
 
-use super::prepare::PreparedApply;
-use crate::schema_diff::apply::FrozenDdlApply;
+use dbflux_core::TableRef;
+
+use super::prepare::{LegacyUnit, PreparedApply};
+use crate::schema_diff::apply::{ExecutorError, FrozenDdlApply};
 use crate::schema_diff::changeset::qualified;
 
 /// Successful apply summary.
@@ -30,7 +32,10 @@ pub struct ApplyRunFailure {
 /// Runs the units in order. Synchronous: call it on a background executor.
 pub fn execute_prepared(prepared: PreparedApply) -> Result<ApplyRunOutcome, ApplyRunFailure> {
     let PreparedApply {
-        units, unit_tables, ..
+        units,
+        unit_tables,
+        legacy,
+        ..
     } = prepared;
     let total_tables: usize = unit_tables.iter().sum();
 
@@ -40,20 +45,70 @@ pub fn execute_prepared(prepared: PreparedApply) -> Result<ApplyRunOutcome, Appl
             tables_applied: total_tables,
         })
         .map_err(|failure| {
-            let tables_applied = unit_tables.iter().take(failure.tables_applied).sum();
-            let failing = unit_tables
-                .get(failure.tables_applied)
-                .copied()
-                .unwrap_or(1);
+            let message = failure.error.to_string();
+            let failed_unit = failure.tables_applied;
+            let legacy_failed = failed_unit == 0 && legacy.is_some();
+
+            // A transactional unit that failed rolled back: nothing of it
+            // committed. A non-transactional one committed every statement
+            // before the failing one, which says how far each table got.
+            let partial = legacy
+                .as_ref()
+                .filter(|unit| legacy_failed && !unit.transactional)
+                .filter(|_| matches!(*failure.error, ExecutorError::Execution(_)));
+            if let Some(unit) = partial {
+                return partial_failure(unit, failure.statements_applied, total_tables, message);
+            }
+
+            let tables_applied = unit_tables.iter().take(failed_unit).sum();
+            let failing = unit_tables.get(failed_unit).copied().unwrap_or(1);
+            let message = match &legacy {
+                Some(unit) if legacy_failed && unit.transactional => {
+                    format!("{message} (nothing of this unit was applied)")
+                }
+                _ => message,
+            };
             ApplyRunFailure {
                 failed_table: qualified(&failure.failed_table),
                 tables_applied,
                 total_tables,
                 tables_remaining: total_tables.saturating_sub(tables_applied + failing),
                 statements_applied: failure.statements_applied,
-                message: failure.error.to_string(),
+                message,
             }
         })
+}
+
+/// A failure of the legacy unit on a driver without transactional DDL: the
+/// first `committed_statements` statements are applied.
+fn partial_failure(
+    unit: &LegacyUnit,
+    committed_statements: usize,
+    total_tables: usize,
+    message: String,
+) -> ApplyRunFailure {
+    let failing_table = unit.statement_tables.get(committed_statements);
+    let finished = |table: &TableRef| {
+        unit.statement_tables
+            .iter()
+            .rposition(|candidate| candidate == table)
+            .is_none_or(|last| last < committed_statements)
+    };
+    let tables_applied = unit
+        .selected
+        .iter()
+        .filter(|table| Some(*table) != failing_table && finished(table))
+        .count();
+    let failing_counts = failing_table.is_some_and(|table| unit.selected.contains(table));
+
+    ApplyRunFailure {
+        failed_table: qualified(failing_table.unwrap_or(&unit.label)),
+        tables_applied,
+        total_tables,
+        tables_remaining: total_tables.saturating_sub(tables_applied + usize::from(failing_counts)),
+        statements_applied: committed_statements,
+        message,
+    }
 }
 
 /// Surfaces a failure to the user. Only the first catch site calls this.

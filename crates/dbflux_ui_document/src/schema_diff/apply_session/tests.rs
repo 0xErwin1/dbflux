@@ -486,16 +486,43 @@ fn a_managed_table_next_to_the_unit_makes_the_apply_non_atomic() {
 }
 
 #[test]
-fn a_failure_reports_the_tables_that_committed_and_the_failing_unit() {
+fn a_non_transactional_failure_counts_the_committed_table_and_names_the_failing_one() {
+    let changes = diff_schema(
+        &[],
+        &[
+            table("alpha", &["id"], Vec::new()),
+            table("beta", &["id"], Vec::new()),
+        ],
+    );
+    let connection = Fake::new(false, false, Some("CREATE TABLE beta"));
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared =
+        prepare_changeset(&connection_dyn, deps(&connection), &[], &selection(changes)).unwrap();
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(failure.statements_applied, 1);
+    assert_eq!(failure.tables_applied, 1, "{failure:?}");
+    assert!(failure.failed_table.contains("beta"), "{failure:?}");
+    assert_eq!(failure.tables_remaining, 0);
+}
+
+#[test]
+fn a_failure_before_a_managed_table_leaves_it_among_the_remaining() {
     let parent = table("parent", &["id", "name"], Vec::new());
     let mut parent_after = parent.clone();
     if let Some(columns) = parent_after.columns.as_mut() {
         columns[1].type_name = "bigint".to_string();
     }
-    let fresh = table("fresh", &["id"], Vec::new());
-    let other = table("other", &["id"], Vec::new());
     let before = vec![parent];
-    let changes = diff_schema(&before, &[parent_after, fresh, other]);
+    let changes = diff_schema(
+        &before,
+        &[
+            parent_after,
+            table("fresh", &["id"], Vec::new()),
+            table("other", &["id"], Vec::new()),
+        ],
+    );
     let connection = Fake::new(false, true, Some("CREATE TABLE other"));
     let connection_dyn: Arc<dyn Connection> = connection.clone();
 
@@ -508,16 +535,84 @@ fn a_failure_reports_the_tables_that_committed_and_the_failing_unit() {
     .unwrap();
     let failure = execute_prepared(prepared).err().unwrap();
 
-    assert_eq!(failure.tables_applied, 0);
     assert_eq!(failure.total_tables, 3);
+    assert_eq!(failure.tables_applied, 1);
     assert_eq!(failure.tables_remaining, 1);
     assert_eq!(failure.statements_applied, 1);
-    assert_eq!(failure.failed_table, "2 tables");
-    assert!(failure.message.contains("simulated failure"), "{failure:?}");
+    assert_eq!(failure.failed_table, "public.other");
     assert!(
         !connection
             .recorded()
             .contains(&"MANAGED EXECUTE".to_string())
+    );
+}
+
+#[test]
+fn a_transactional_failure_reports_that_nothing_was_applied() {
+    let changes = diff_schema(
+        &[],
+        &[
+            table("alpha", &["id"], Vec::new()),
+            table("beta", &["id"], Vec::new()),
+        ],
+    );
+    let connection = Fake::new(true, false, Some("CREATE TABLE beta"));
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared =
+        prepare_changeset(&connection_dyn, deps(&connection), &[], &selection(changes)).unwrap();
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(failure.tables_applied, 0);
+    assert_eq!(failure.statements_applied, 0);
+    assert_eq!(failure.tables_remaining, 0);
+    assert!(failure.message.contains("rolled back"), "{failure:?}");
+    assert!(
+        failure.message.contains("nothing of this unit was applied"),
+        "{failure:?}"
+    );
+    assert_eq!(
+        connection.recorded().last().map(String::as_str),
+        Some("ROLLBACK")
+    );
+}
+
+#[test]
+fn a_table_only_touched_by_a_dependent_key_is_not_counted_as_applied() {
+    let before = vec![
+        table("parent", &["id"], Vec::new()),
+        table(
+            "child",
+            &["id", "parent_id"],
+            vec![foreign_key("child_parent_fk", "parent_id", "parent")],
+        ),
+    ];
+    let drop_parent = vec![TableChange::TableRemoved(TableRef::with_schema(
+        "public", "parent",
+    ))];
+    let connection = Fake::new(true, false, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(drop_parent),
+    )
+    .unwrap();
+    assert_eq!(prepared.table_count(), 1);
+    let outcome = execute_prepared(prepared).unwrap();
+
+    assert_eq!(outcome.statements_applied, 2);
+    assert_eq!(outcome.tables_applied, 1);
+    assert_eq!(
+        connection.recorded(),
+        [
+            "BEGIN",
+            "DROP FK child_parent_fk ON child",
+            "DROP TABLE parent",
+            "COMMIT"
+        ]
     );
 }
 

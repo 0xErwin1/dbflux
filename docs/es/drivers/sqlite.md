@@ -27,6 +27,7 @@ Base de datos embebida basada en archivos.
   empiece la primera sentencia igual termina la query.
 - Incluye generación de SQL/código para CRUD, índices, reindex, create table, y
   drop table.
+- Una tabla nueva creada mediante el schema diff declara sus foreign keys dentro de `CREATE TABLE` (`CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE`), porque SQLite no puede agregarlas después; las tablas se crean primero la referenciada y un ciclo entre tablas nuevas se rechaza. El texto simple de «Generar SQL → CREATE TABLE» no cambia y no incluye foreign keys.
 - Los scripts multi-sentencia (varias sentencias separadas por `;`) se dividen y
   ejecutan sentencia por sentencia, cada una a través del camino preparado
   tipado, devolviendo un result set por sentencia. (`rusqlite::prepare` solo
