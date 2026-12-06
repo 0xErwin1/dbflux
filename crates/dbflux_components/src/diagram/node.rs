@@ -102,7 +102,19 @@ impl NodeCard {
 /// A border-only element is painted as edge strips that are clipped away under
 /// the diagram's pan/zoom transform, so card separators must be filled.
 pub fn node_separator(color: Hsla) -> Div {
-    div().absolute().left_0().right_0().h(px(1.0)).bg(color)
+    node_separator_for_zoom(color, 1.0)
+}
+
+/// [`node_separator`] for a diagram drawn at `zoom`. Below 100% the line is
+/// `1 / zoom` tall in graph space so it still covers one device pixel after the
+/// diagram's scale transform.
+pub fn node_separator_for_zoom(color: Hsla, zoom: f32) -> Div {
+    let height = if zoom > 0.0 && zoom < 1.0 {
+        1.0 / zoom
+    } else {
+        1.0
+    };
+    div().absolute().left_0().right_0().h(px(height)).bg(color)
 }
 
 /// The standard card header: a tint icon and a bold mono title on a fill that
@@ -116,6 +128,20 @@ pub fn node_header(
     title: impl Into<SharedString>,
     selected: bool,
     height: f32,
+    theme: &Theme,
+    cx: &App,
+) -> Div {
+    node_header_at_zoom(icon, title, selected, height, 1.0, theme, cx)
+}
+
+/// [`node_header`] for a diagram drawn at `zoom`, so its bottom rule stays one
+/// device pixel tall.
+pub fn node_header_at_zoom(
+    icon: AppIcon,
+    title: impl Into<SharedString>,
+    selected: bool,
+    height: f32,
+    zoom: f32,
     theme: &Theme,
     cx: &App,
 ) -> Div {
@@ -142,7 +168,7 @@ pub fn node_header(
                 .corners(ChamferCorners::TopLeft)
                 .fill(header_fill),
         )
-        .child(node_separator(theme.border).bottom_0())
+        .child(node_separator_for_zoom(theme.border, zoom).bottom_0())
         .child(Icon::new(icon).size(SchemaMetrics::HEADER_ICON).color(tint))
         .child(
             div()
@@ -188,5 +214,34 @@ mod tests {
             style.border_widths.top.is_none() && style.border_widths.bottom.is_none(),
             "separator must not rely on a border"
         );
+    }
+
+    #[test]
+    fn separator_stays_one_device_pixel_when_zoomed_out() {
+        for zoom in [0.28_f32, 0.35, 0.43, 0.54, 0.61, 0.64] {
+            let mut line = node_separator_for_zoom(hsla(0.5, 0.5, 0.5, 1.0), zoom);
+            let Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(h)))) =
+                line.style().size.height
+            else {
+                panic!("height")
+            };
+            assert!(
+                f32::from(h) * zoom >= 1.0 - 1e-5,
+                "separator below 1 device px at zoom {zoom}"
+            );
+        }
+    }
+
+    #[test]
+    fn separator_is_one_pixel_at_and_above_full_zoom() {
+        for zoom in [1.0_f32, 1.5, 2.0] {
+            let mut line = node_separator_for_zoom(hsla(0.5, 0.5, 0.5, 1.0), zoom);
+            assert_eq!(
+                line.style().size.height,
+                Some(Length::Definite(DefiniteLength::Absolute(
+                    AbsoluteLength::Pixels(px(1.0))
+                )))
+            );
+        }
     }
 }

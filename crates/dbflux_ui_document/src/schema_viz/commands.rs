@@ -67,6 +67,7 @@ impl SchemaVizDocument {
                 }
                 if self.selected_node.is_some() {
                     self.selected_node = None;
+                    self.close_orphaned_inspector(cx);
                     cx.notify();
                     return true;
                 }

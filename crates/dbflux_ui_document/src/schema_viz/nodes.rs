@@ -173,11 +173,12 @@ impl SchemaVizDocument {
             0
         };
 
-        let node_header = diagram::node_header(
+        let node_header = diagram::node_header_at_zoom(
             AppIcon::Table,
             table_name,
             is_selected,
             NODE_HEADER_PX,
+            self.zoom,
             theme,
             cx,
         )
@@ -280,7 +281,13 @@ impl SchemaVizDocument {
                     .relative()
                     .px(SchemaMetrics::CARD_PADDING_X)
                     .pt(px(1.0))
-                    .child(dbflux_components::diagram::node_separator(theme.border).top_0())
+                    .child(
+                        dbflux_components::diagram::node_separator_for_zoom(
+                            theme.border,
+                            self.zoom,
+                        )
+                        .top_0(),
+                    )
                     .child(
                         div()
                             .h(px(NODE_INDEX_HEADER_PX))

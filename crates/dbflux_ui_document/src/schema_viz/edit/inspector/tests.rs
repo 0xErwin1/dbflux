@@ -2350,3 +2350,43 @@ fn a_row_with_several_markers_is_tinted_by_the_strongest() {
         Some(PendingMarker::Dropped)
     );
 }
+
+fn escape_with_the_inspector_open(
+    harness: &mut Harness<'_>,
+) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let closes = count_rail_closes(harness);
+    harness.with(|document, _, cx| {
+        let node = document.selected_node.expect("a table is selected");
+        document.open_schema_inspector(node, cx);
+    });
+    assert!(harness.read(|document| document.schema_inspector_title.is_some()));
+
+    harness.window.simulate_keystrokes("escape");
+    closes
+}
+
+#[gpui::test]
+fn escape_that_clears_the_selection_closes_the_view_inspector(cx: &mut TestAppContext) {
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        EVERYTHING,
+        vec![customers(), orders()],
+    );
+    harness.select(1);
+    let closes = escape_with_the_inspector_open(&mut harness);
+
+    assert_eq!(harness.read(|document| document.selected_node), None);
+    assert_eq!(closes.get(), 1, "nothing selected leaves no inspector rail");
+    assert!(harness.read(|document| document.schema_inspector_title.is_none()));
+}
+
+#[gpui::test]
+fn escape_that_clears_the_selection_closes_the_edit_inspector(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    let closes = escape_with_the_inspector_open(&mut harness);
+
+    assert_eq!(harness.read(|document| document.selected_node), None);
+    assert_eq!(closes.get(), 1, "nothing selected leaves no inspector rail");
+    assert!(harness.read(|document| document.schema_inspector_title.is_none()));
+}
