@@ -1687,11 +1687,24 @@ mod connection_profiles {
     fn the_queued_write_prints_no_secret(cx: &mut TestAppContext) {
         let fixture = fixture(cx);
         let mut sensitive = plain("sensitive");
-        if let DbConfig::Postgres { use_uri, uri, .. } = &mut sensitive.config {
-            *use_uri = true;
-            *uri = Some("postgres://svc:hunter2-not-a-real-secret@db.example/app".to_string());
-        }
-        sensitive.config.strip_uri_password();
+        let mut config = serde_json::to_value(&sensitive.config).expect("serialize the config");
+        let fields = config
+            .as_object_mut()
+            .and_then(|object| object.values_mut().next())
+            .and_then(|variant| variant.as_object_mut())
+            .expect("the config serializes as a tagged object");
+        fields.insert("use_uri".to_string(), serde_json::Value::Bool(true));
+        fields.insert(
+            "uri".to_string(),
+            serde_json::Value::String(
+                "postgres://svc:hunter2-not-a-real-secret@db.example/app".to_string(),
+            ),
+        );
+        sensitive.config = serde_json::from_value(config).expect("deserialize the config");
+        assert!(
+            sensitive.config.strip_uri_password().is_some(),
+            "the fixture carries a password in its URI"
+        );
 
         run(&fixture, cx, |state| {
             state.add_profile_in_folder(sensitive.clone(), None);
@@ -1714,10 +1727,9 @@ mod connection_profiles {
         assert!(rendered.contains("sensitive"), "{rendered}");
         cx.run_until_parked();
         let loaded = stored(&fixture, cx);
-        let stored_uri = match &loaded.profiles[0].config {
-            DbConfig::Postgres { uri, .. } => uri.clone().unwrap_or_default(),
-            _ => String::new(),
-        };
-        assert!(!stored_uri.contains("hunter2-not-a-real-secret"));
+        let stored_config =
+            serde_json::to_string(&loaded.profiles[0].config).expect("serialize the stored config");
+        assert!(stored_config.contains("db.example"), "the URI is stored");
+        assert!(!stored_config.contains("hunter2-not-a-real-secret"));
     }
 }
