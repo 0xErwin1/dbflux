@@ -9,7 +9,7 @@ use crate::schema_diff::changeset::{ChangesetDriver, analyze_changeset_with};
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::edit::review::ReviewGrouping;
 use crate::schema_viz::edit::review::model::{
-    Blocked, ReviewModel, RowKind, WholeTable, terminated,
+    Blocked, ReviewModel, RowKind, WholeTable, single_line, terminated,
 };
 use crate::schema_viz::edit::review::panel::display_order;
 
@@ -533,4 +533,8 @@ fn a_statement_is_terminated_once() {
         "CREATE TABLE t (id int);"
     );
     assert_eq!(terminated("DROP TABLE t;  \n"), "DROP TABLE t;");
+    assert_eq!(
+        single_line("CREATE TABLE \"t\" (\n    \"id\" integer,\n    \"n\" text\n);"),
+        "CREATE TABLE \"t\" ( \"id\" integer, \"n\" text );"
+    );
 }

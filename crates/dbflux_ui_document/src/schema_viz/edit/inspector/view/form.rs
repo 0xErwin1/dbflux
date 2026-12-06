@@ -59,7 +59,12 @@ impl EditInspector {
         self.sync_dropdowns(form, &labels, selected_table, cx);
 
         let focus = form.focus;
-        let field = |id: &'static str, label: String, target: FormField, body: AnyElement| {
+        let mono = dbflux_components::fonts::editor_family(cx);
+        let field = |id: &'static str,
+                     label: String,
+                     hint: Option<String>,
+                     target: FormField,
+                     body: AnyElement| {
             div()
                 .id(id)
                 .flex()
@@ -74,9 +79,16 @@ impl EditInspector {
                 })
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(Spacing::SM)
                         .text_size(SchemaInspectorMetrics::LABEL_FONT)
                         .text_color(theme.muted_foreground)
-                        .child(label),
+                        .child(label)
+                        .when_some(hint, |row, hint| {
+                            row.child(div().font_family(mono.clone()).child(hint))
+                        }),
                 )
                 .child(body)
         };
@@ -107,11 +119,14 @@ impl EditInspector {
                                     _ => name.clone(),
                                 },
                             )
+                            .inline()
                             .tooltip(type_name.clone())
                             .tab_stop(false);
-                            if chosen.is_some() {
-                                chip = chip.primary();
-                            }
+                            chip = if chosen.is_some() {
+                                chip.secondary().trailing_icon(AppIcon::X)
+                            } else {
+                                chip.ghost()
+                            };
                             chip.on_click(cx.listener(move |this, _, _, cx| {
                                 let name = name.clone();
                                 this.update_document(cx, |document, cx| {
@@ -136,6 +151,9 @@ impl EditInspector {
         let mut fields: Vec<Stateful<Div>> = vec![field(
             "schema-inspector-form-name",
             dbflux_i18n::t!("document.schema_viz.edit.inspector.form.name"),
+            Some(dbflux_i18n::t!(
+                "document.schema_viz.edit.inspector.form.hint_constraint"
+            )),
             FormField::Name,
             name_body,
         )];
@@ -147,6 +165,9 @@ impl EditInspector {
             fields.push(field(
                 "schema-inspector-form-columns",
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.form.columns"),
+                Some(dbflux_i18n::t!(
+                    "document.schema_viz.edit.inspector.form.hint_this_table"
+                )),
                 FormField::Columns,
                 chips(
                     "schema-inspector-form-column",
@@ -161,12 +182,16 @@ impl EditInspector {
             fields.push(field(
                 "schema-inspector-form-table-field",
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.form.ref_table"),
+                Some(dbflux_i18n::t!(
+                    "document.schema_viz.edit.inspector.form.hint_schema_table"
+                )),
                 FormField::RefTable,
                 self.ref_table.clone().into_any_element(),
             ));
             fields.push(field(
                 "schema-inspector-form-ref-columns",
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.form.ref_columns"),
+                form.ref_table.as_ref().map(|table| table.name.clone()),
                 FormField::RefColumns,
                 chips(
                     "schema-inspector-form-ref-column",
@@ -179,12 +204,14 @@ impl EditInspector {
             fields.push(field(
                 "schema-inspector-form-on-delete-field",
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.form.on_delete"),
+                None,
                 FormField::OnDelete,
                 self.on_delete.clone().into_any_element(),
             ));
             fields.push(field(
                 "schema-inspector-form-on-update-field",
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.form.on_update"),
+                None,
                 FormField::OnUpdate,
                 self.on_update.clone().into_any_element(),
             ));
@@ -195,6 +222,7 @@ impl EditInspector {
             fields.push(field(
                 "schema-inspector-form-expression",
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.form.expression"),
+                None,
                 FormField::Expression,
                 Input::new(input).small().w_full().into_any_element(),
             ));
@@ -222,16 +250,6 @@ impl EditInspector {
                 )
                 .child(verdict.message)
         });
-
-        let title = match form.class {
-            ConstraintClass::ForeignKey => {
-                dbflux_i18n::t!("document.schema_viz.edit.inspector.form.title_foreign_key")
-            }
-            ConstraintClass::Unique => {
-                dbflux_i18n::t!("document.schema_viz.edit.inspector.form.title_unique")
-            }
-            _ => dbflux_i18n::t!("document.schema_viz.edit.inspector.form.title_check"),
-        };
 
         let stage_label = if form.existing.is_some() {
             dbflux_i18n::t!("document.schema_viz.edit.inspector.form.stage_change")
@@ -279,34 +297,120 @@ impl EditInspector {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(Spacing::SM)
-            .px(SchemaInspectorMetrics::PADDING_X)
-            .py(SchemaInspectorMetrics::PADDING_Y)
-            .overflow_y_scroll()
             .child(
                 div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(ChromeColors::strong(theme))
-                    .child(title),
-            )
-            .children(fields)
-            .child(
-                div()
-                    .font_family(dbflux_components::fonts::editor_family(cx))
-                    .text_size(SchemaInspectorMetrics::ROW_FONT)
-                    .text_color(theme.muted_foreground)
-                    .child(form.preview()),
-            )
-            .children(verdict)
-            .child(
-                div()
+                    .id("schema-inspector-form-body")
+                    .flex_1()
+                    .min_h_0()
                     .flex()
+                    .flex_col()
+                    .gap(Spacing::SM)
+                    .px(SchemaInspectorMetrics::PADDING_X)
+                    .py(SchemaInspectorMetrics::PADDING_Y)
+                    .overflow_y_scroll()
+                    .children(fields)
+                    .child(
+                        div()
+                            .id("schema-inspector-form-preview")
+                            .p(Spacing::SM)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .font_family(dbflux_components::fonts::editor_family(cx))
+                            .text_size(SchemaInspectorMetrics::ROW_FONT)
+                            .text_color(theme.muted_foreground)
+                            .child(form.preview()),
+                    )
+                    .children(verdict),
+            )
+            .child(
+                div()
+                    .id("schema-inspector-form-footer")
+                    .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(Spacing::SM)
+                    .px(SchemaInspectorMetrics::PADDING_X)
+                    .py(Spacing::SM)
+                    .border_t_1()
+                    .border_color(theme.border)
                     .children(drop_existing)
                     .child(div().flex_1())
                     .child(cancel)
                     .child(stage),
+            )
+    }
+
+    /// The header of the island while a constraint form is open: the kind of
+    /// constraint, its name, and the close button.
+    pub(super) fn render_form_header(
+        &self,
+        form: &ConstraintForm,
+        theme: &gpui_component::Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (icon, title) = match form.class {
+            ConstraintClass::ForeignKey => (
+                AppIcon::Link2,
+                dbflux_i18n::t!("document.schema_viz.edit.inspector.form.title_foreign_key"),
+            ),
+            ConstraintClass::Unique => (
+                AppIcon::KeyRound,
+                dbflux_i18n::t!("document.schema_viz.edit.inspector.form.title_unique"),
+            ),
+            _ => (
+                AppIcon::Check,
+                dbflux_i18n::t!("document.schema_viz.edit.inspector.form.title_check"),
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(SchemaInspectorMetrics::HEADER_GAP)
+            .h(SchemaInspectorMetrics::HEADER_HEIGHT)
+            .px(SchemaInspectorMetrics::HEADER_PADDING_X)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                Icon::new(icon)
+                    .size(SchemaInspectorMetrics::HEADER_ICON)
+                    .color(ChromeColors::tint(theme)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(Spacing::SM)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ChromeColors::strong(theme))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(dbflux_components::fonts::editor_family(cx))
+                            .text_size(SchemaInspectorMetrics::SUMMARY_FONT)
+                            .text_color(theme.muted_foreground)
+                            .child(form.name.clone()),
+                    ),
+            )
+            .child(
+                Button::new(
+                    "schema-inspector-close",
+                    dbflux_i18n::t!("document.data.row_inspector.action.close"),
+                )
+                .icon(AppIcon::X)
+                .icon_only()
+                .tab_stop(false)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SchemaInspectorEvent::Close))),
             )
     }
 }

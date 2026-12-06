@@ -331,7 +331,10 @@ impl Render for EditInspector {
                 .into_any_element();
         };
 
-        let header = self.render_header(&model, editing.as_ref(), &theme, cx);
+        let header = match &form {
+            Some(form) => self.render_form_header(form, &theme, cx),
+            None => self.render_header(&model, editing.as_ref(), &theme, cx),
+        };
         let body = match form {
             Some(form) => self.render_form(&model, &form, &theme, cx),
             None => self.render_grids(

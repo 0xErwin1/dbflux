@@ -3971,6 +3971,9 @@ document:
           title_foreign_key: "外键"
           title_unique: "唯一约束"
           title_check: "Check 约束"
+          hint_constraint: "约束"
+          hint_this_table: "本表"
+          hint_schema_table: "模式.表"
           stage_add: "添加约束"
           stage_change: "暂存变更"
     error:

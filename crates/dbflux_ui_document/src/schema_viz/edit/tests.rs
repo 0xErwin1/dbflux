@@ -1015,3 +1015,55 @@ fn the_diagram_chrome_is_covered_in_every_edit_state(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui::test]
+fn the_review_button_carries_the_pending_count(cx: &mut TestAppContext) {
+    use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        FULL,
+        vec![customers(), orders()],
+    );
+    let capture = FrameCapture::observe(harness.window);
+    harness.enter_edit();
+
+    let frame = capture.frame(harness.window);
+    assert!(
+        dbflux_components::accessibility::accessibility_node(&frame, "schema-edit-review-key")
+            .is_none(),
+        "nothing pending, no count in the button"
+    );
+
+    harness.window.simulate_keystrokes("n");
+    assert_eq!(harness.pending(), 1);
+    let frame = capture.frame(harness.window);
+    let (_, count) = frame
+        .nodes()
+        .find(|(_, node)| node.id() == "schema-edit-review-key")
+        .expect("the count sits inside the Review button");
+    assert_eq!(count.content_text(), "1");
+    assert!(
+        dbflux_components::accessibility::accessibility_node(&frame, "schema-edit-review")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn table_names_drop_the_schema_when_it_is_the_only_one(cx: &mut TestAppContext) {
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        FULL,
+        vec![customers(), orders()],
+    );
+    harness.enter_edit();
+    assert!(!harness.read(|document| document.shows_schema_prefix()));
+
+    harness.window.simulate_keystrokes("n");
+    assert!(
+        !harness.read(|document| document.shows_schema_prefix()),
+        "a new table in the same schema keeps the names bare"
+    );
+}

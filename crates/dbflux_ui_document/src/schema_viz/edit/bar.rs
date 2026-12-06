@@ -22,8 +22,16 @@ const MODE_VIEW_ID: &str = "schema-viz-mode-view";
 pub(in crate::schema_viz) const MODE_EDIT_ID: &str = "schema-viz-mode-edit";
 pub(in crate::schema_viz) const REVIEW_ID: &str = "schema-edit-review";
 
+/// The keycap of a command: a single letter is drawn as the capital the
+/// artboards show, a chord keeps its words (`Shift D`, `Ctrl ↵`).
 fn key_hint(command: Command) -> Option<SharedString> {
-    shortcut_label(ContextId::SchemaViz, command)
+    shortcut_label(ContextId::SchemaViz, command).map(|label| {
+        if label.chars().count() == 1 {
+            SharedString::from(label.to_uppercase())
+        } else {
+            label
+        }
+    })
 }
 
 /// The colour a pending marker is drawn in: new is green, dropped red, and
@@ -255,10 +263,11 @@ impl SchemaVizDocument {
             REVIEW_ID,
             dbflux_i18n::t!("document.schema_viz.edit.bar.review"),
         )
+        .icon(AppIcon::ScrollText)
         .primary()
         .tab_stop(false);
-        if let Some(hint) = key_hint(Command::SchemaReviewChanges) {
-            review = review.kbd(hint);
+        if pending > 0 {
+            review = review.kbd(pending.to_string());
         }
         let review = match self.review_button_gate(cx) {
             Ok(()) => review.on_click(cx.listener(|this, _, window, cx| {
@@ -267,14 +276,32 @@ impl SchemaVizDocument {
             Err(reason) => review.disabled(true).tooltip(reason),
         };
 
+        let accent = ChromeColors::tint(&theme);
         let summary = if pending == 0 {
-            dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending")
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(Spacing::XS)
+                .child(Icon::new(AppIcon::Check).size(SchemaMetrics::HEADER_ICON))
+                .child(dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending"))
         } else {
-            dbflux_i18n::t!(
-                "document.schema_viz.edit.bar.pending",
-                changes = crate::labels::schema_edit_pending_changes(pending),
-                tables = crate::labels::schema_edit_tables(self.edit.summary.tables_touched)
-            )
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(Spacing::XS)
+                .child(div().flex_shrink_0().text_color(accent).child("\u{25c6}"))
+                .child(
+                    div()
+                        .text_color(accent)
+                        .font_weight(FontWeight::BOLD)
+                        .child(crate::labels::schema_edit_pending_changes(pending)),
+                )
+                .child(format!(
+                    "\u{b7} {}",
+                    crate::labels::schema_edit_tables(self.edit.summary.tables_touched)
+                ))
         };
         let errors = self.edit.summary.errors;
 
@@ -282,19 +309,27 @@ impl SchemaVizDocument {
             bar.child(add_table)
                 .child(add_column)
                 .child(foreign_key)
-                .child(div().flex_shrink_0().child(summary))
+                .child(summary)
                 .when(errors > 0, |bar| {
-                    bar.child(marker_chip(
-                        crate::labels::schema_edit_errors(errors),
-                        theme.danger,
-                    ))
+                    bar.child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(Spacing::XS)
+                            .text_color(theme.danger)
+                            .font_weight(FontWeight::BOLD)
+                            .child(
+                                Icon::new(AppIcon::CircleAlert)
+                                    .size(SchemaMetrics::HEADER_ICON)
+                                    .color(theme.danger),
+                            )
+                            .child(crate::labels::schema_edit_errors(errors)),
+                    )
                 })
                 .child(div().flex_1())
                 .child(discard)
-                .child(review)
-                .when(pending > 0, |bar| {
-                    bar.child(marker_chip(pending.to_string(), theme.primary))
-                }),
+                .child(review),
         )
     }
 
@@ -374,7 +409,7 @@ impl SchemaVizDocument {
             })
             .when_some(tooltip.verdict.clone(), |card, verdict| {
                 let (icon, color) = if verdict.accepted {
-                    (AppIcon::Info, theme.muted_foreground)
+                    (AppIcon::CircleCheck, theme.success)
                 } else {
                     (AppIcon::CircleAlert, theme.danger)
                 };

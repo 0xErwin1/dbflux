@@ -3971,6 +3971,9 @@ document:
           title_foreign_key: "Foreign key"
           title_unique: "Unique constraint"
           title_check: "Check constraint"
+          hint_constraint: "constraint"
+          hint_this_table: "this table"
+          hint_schema_table: "schema.table"
           stage_add: "Add constraint"
           stage_change: "Stage change"
     error:

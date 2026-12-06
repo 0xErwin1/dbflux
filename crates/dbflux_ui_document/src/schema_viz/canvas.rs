@@ -15,6 +15,39 @@ use dbflux_components::tokens::{
 };
 use dbflux_ui_base::keymap::{RunCommand, effective_keymap, run_command};
 
+/// The dot grid over the whole viewport. It follows the pan and zoom of the
+/// diagram but is painted from the viewport's own bounds, so no part of the
+/// canvas is left bare however far the diagram is panned.
+fn viewport_dot_grid(color: Hsla, pan: Point<Pixels>, zoom: f32) -> AnyElement {
+    canvas(
+        |_bounds, _, _cx| {},
+        move |bounds, _, window, _cx| {
+            let step = diagram::GRID_LATTICE * zoom;
+            if step < 4.0 {
+                return;
+            }
+            let dot = SchemaMetrics::DOT * zoom;
+            let pan_x: f32 = pan.x.into();
+            let pan_y: f32 = pan.y.into();
+            let width: f32 = bounds.size.width.into();
+            let height: f32 = bounds.size.height.into();
+            let mut x = pan_x.rem_euclid(step);
+            while x <= width {
+                let mut y = pan_y.rem_euclid(step);
+                while y <= height {
+                    let center = bounds.origin + point(px(x), px(y));
+                    window.paint_quad(fill(Bounds::centered_at(center, size(dot, dot)), color));
+                    y += step;
+                }
+                x += step;
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
+}
+
 impl SchemaVizDocument {
     pub(super) fn render_diagram(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let zoom = self.zoom;
@@ -27,7 +60,7 @@ impl SchemaVizDocument {
 
         let diagram_canvas = match &self.layout {
             Some(layout) => {
-                let mut canvas_children: Vec<AnyElement> = vec![diagram::dot_grid(border)];
+                let mut canvas_children: Vec<AnyElement> = Vec::new();
 
                 let (edges, edge_chips) = self.render_edges_overlay(layout, &theme);
                 if let Some(edges) = edges {
@@ -38,7 +71,7 @@ impl SchemaVizDocument {
                 }
                 canvas_children.extend(edge_chips);
 
-                diagram::diagram_surface(background, pan, zoom, canvas_children)
+                diagram::diagram_surface(gpui::transparent_black(), pan, zoom, canvas_children)
             }
             None => div()
                 .size_full()
@@ -273,6 +306,7 @@ impl SchemaVizDocument {
             .flex_1()
             .relative()
             .overflow_hidden()
+            .bg(background)
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
@@ -400,6 +434,7 @@ impl SchemaVizDocument {
                     });
                 })
             })
+            .child(viewport_dot_grid(border, pan, zoom))
             .child(diagram_canvas)
             .children(self.render_empty_schema(cx))
             .children(self.render_fk_tooltip(cx));

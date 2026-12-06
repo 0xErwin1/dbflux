@@ -153,6 +153,14 @@ impl SchemaVizDocument {
     }
 }
 
+const CHIP_CHAR_WIDTH: f32 = 6.5;
+const CHIP_PADDING: f32 = 12.0;
+const CHIP_HEIGHT: f32 = 14.0;
+
+fn segment_length(from: &routing::RoutePoint, to: &routing::RoutePoint) -> f32 {
+    (from.x - to.x).abs() + (from.y - to.y).abs()
+}
+
 /// The label of a marked edge, at the middle of its route: the new action and,
 /// for a changed key, the one it replaces.
 fn edge_chip(
@@ -174,20 +182,29 @@ fn edge_chip(
         ),
     };
 
-    let points = &route.points;
-    let middle = points.len() / 2;
-    let (x, y) = match (
-        middle.checked_sub(1).and_then(|index| points.get(index)),
-        points.get(middle),
-    ) {
-        (Some(before), Some(after)) => ((before.x + after.x) / 2.0, (before.y + after.y) / 2.0),
-        _ => (0.0, 0.0),
-    };
+    // The label sits on the longest segment, centred, so it stays clear of the
+    // table borders at the route's ends.
+    let (x, y) = route
+        .points
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [from, to] => Some((*from, *to)),
+            _ => None,
+        })
+        .max_by(|(first_from, first_to), (second_from, second_to)| {
+            segment_length(first_from, first_to)
+                .partial_cmp(&segment_length(second_from, second_to))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map_or((0.0, 0.0), |(from, to)| {
+            ((from.x + to.x) / 2.0, (from.y + to.y) / 2.0)
+        });
+    let width = label.chars().count() as f32 * CHIP_CHAR_WIDTH + CHIP_PADDING;
 
     div()
         .absolute()
-        .left(px(x))
-        .top(px(y))
+        .left(px(x - width / 2.0))
+        .top(px(y - CHIP_HEIGHT / 2.0))
         .child(marker_chip(label, color))
         .into_any_element()
 }

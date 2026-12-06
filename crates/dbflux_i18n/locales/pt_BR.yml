@@ -3968,6 +3968,9 @@ document:
           title_foreign_key: "Chave estrangeira"
           title_unique: "Restrição única"
           title_check: "Restrição check"
+          hint_constraint: "restrição"
+          hint_this_table: "esta tabela"
+          hint_schema_table: "esquema.tabela"
           stage_add: "Adicionar restrição"
           stage_change: "Preparar alteração"
     error:

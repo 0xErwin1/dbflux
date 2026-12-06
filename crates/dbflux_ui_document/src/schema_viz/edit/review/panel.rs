@@ -15,7 +15,9 @@ use dbflux_components::tokens::{
 };
 use dbflux_ui_base::keymap::shortcut_label;
 
-use super::model::{Blocked, ReviewGroup, ReviewModel, ReviewRow, RowKind, WholeTable, terminated};
+use super::model::{
+    Blocked, ReviewGroup, ReviewModel, ReviewRow, RowKind, WholeTable, single_line, terminated,
+};
 use super::{ReviewGrouping, ReviewPhase, ReviewReady};
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::SchemaVizDocument;
@@ -401,7 +403,9 @@ impl SchemaVizDocument {
                 .font_family(dbflux_components::fonts::editor_family(cx))
                 .text_size(SchemaMetrics::ROW_FONT)
                 .text_color(theme.muted_foreground)
-                .child(terminated(statement))
+                .whitespace_nowrap()
+                .truncate()
+                .child(single_line(&terminated(statement)))
         });
 
         let notes = div()

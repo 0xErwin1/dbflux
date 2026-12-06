@@ -28,6 +28,12 @@ pub(in crate::schema_viz) fn terminated(statement: &str) -> String {
     }
 }
 
+/// A statement for display on one line: every run of whitespace, line breaks
+/// included, becomes one space. It is for reading only; what runs is unchanged.
+pub(in crate::schema_viz) fn single_line(statement: &str) -> String {
+    statement.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A whole-table action, which marks its group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::schema_viz) enum WholeTable {

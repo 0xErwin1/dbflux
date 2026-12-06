@@ -3971,6 +3971,9 @@ document:
           title_foreign_key: "외래 키"
           title_unique: "고유 제약 조건"
           title_check: "Check 제약 조건"
+          hint_constraint: "제약 조건"
+          hint_this_table: "현재 테이블"
+          hint_schema_table: "스키마.테이블"
           stage_add: "제약 조건 추가"
           stage_change: "변경 준비"
     error:

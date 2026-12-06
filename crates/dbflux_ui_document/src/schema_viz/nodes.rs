@@ -48,6 +48,19 @@ pub(super) fn truncate_type_name(type_name: &str) -> String {
 }
 
 impl SchemaVizDocument {
+    /// Whether table names carry their schema. A diagram whose tables all live
+    /// in one schema is that schema's own diagram, so the prefix says nothing.
+    pub(super) fn shows_schema_prefix(&self) -> bool {
+        let Some(graph) = &self.graph else {
+            return false;
+        };
+        let mut schemas = graph.nodes().map(|(_, node)| node.id.schema.as_ref());
+        match schemas.next() {
+            Some(first) => schemas.any(|schema| schema != first),
+            None => false,
+        }
+    }
+
     pub(super) fn render_nodes(
         &self,
         layout: &LayoutResult,
@@ -94,9 +107,9 @@ impl SchemaVizDocument {
 
         let node_idx_clone = node_idx;
 
-        let table_name = match &node.id.schema {
-            Some(s) => format!("{}.{}", s, node.id.name),
-            None => node.id.name.clone(),
+        let table_name = match (&node.id.schema, self.shows_schema_prefix()) {
+            (Some(schema), true) => format!("{}.{}", schema, node.id.name),
+            _ => node.id.name.clone(),
         };
 
         let table_ref = TableRef {
@@ -431,8 +444,8 @@ impl SchemaVizDocument {
                 row.child(
                     div()
                         .flex_shrink_0()
-                        .max_w(SchemaMetrics::TYPE_WIDTH)
-                        .truncate()
+                        .whitespace_nowrap()
+                        .pr(Spacing::XXS)
                         .text_color(muted_fg)
                         .when(dropped, |ty| ty.line_through())
                         .child(truncate_type_name(&col.type_name)),
