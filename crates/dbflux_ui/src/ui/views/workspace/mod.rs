@@ -443,6 +443,11 @@ pub struct Workspace {
     ///
     /// Fields: `(provider_name, profile_name, url)`.
     pending_login_modal_open: Option<(String, String, Option<String>)>,
+
+    /// Metric panels whose chart and panel writes have not settled, keyed by
+    /// dashboard and metric identity. A second request for the same metric
+    /// is refused like one the dashboard already shows.
+    pending_metric_panels: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
 
 /// The operation the active-query prompt interrupted.
@@ -1885,6 +1890,7 @@ impl Workspace {
             #[cfg(feature = "telemetry")]
             telemetry_wake: std::rc::Rc::new(TelemetryWake::default()),
             pending_login_modal_open: None,
+            pending_metric_panels: Default::default(),
         };
 
         {

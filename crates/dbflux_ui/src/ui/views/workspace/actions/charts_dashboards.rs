@@ -12,6 +12,7 @@ use crate::ui::labels::{
     charts_persist_metric_chart_for_panel_failed_message, charts_remote_parse_failed_message,
     charts_rename_failed_message, charts_save_dashboard_failed_message,
 };
+use dbflux_ui_base::user_error::record_error;
 
 #[cfg(feature = "telemetry")]
 type DashboardUsageTicket = Option<dbflux_core::observability::usage::UsageTicket>;
@@ -41,6 +42,74 @@ fn finish_chart_write(
             UserFacingError::new(ErrorKind::Storage, failure_message(error)),
             cx,
         ),
+    }
+}
+
+/// Records the failure of the one-shot rescale of a pre-12-column dashboard.
+/// The rescale is not an action the user asked for, so it adds an audit row, a
+/// notification-center entry and the error badge, but no toast. Before it moved
+/// off the foreground it only wrote the audit row.
+fn record_rescale_failure(result: Result<(), dbflux_storage::error::StorageError>, cx: &mut App) {
+    if let Err(error) = result {
+        record_error(
+            UserFacingError::new(
+                ErrorKind::Storage,
+                dbflux_i18n::t!("charts.error.rescale_failed"),
+            )
+            .with_cause(error.to_string()),
+            cx,
+        );
+    }
+}
+
+/// Holds a metric request in the workspace's pending set until it is dropped,
+/// which happens when the chart write or the panel write settles, whether it
+/// succeeded or failed.
+struct PendingMetricPanel {
+    pending: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+    identity: String,
+}
+
+impl Drop for PendingMetricPanel {
+    fn drop(&mut self) {
+        self.pending.borrow_mut().remove(&self.identity);
+    }
+}
+
+/// Appends a panel for `chart_id` to a dashboard once the chart's own write
+/// finished with `chart_result`. The panel is requested after the chart landed,
+/// so it never points at a chart the repository does not have; a failed chart
+/// write reports once and adds no panel.
+fn append_panel_for_saved_chart(
+    app_state: &Entity<AppStateEntity>,
+    dashboard_id: uuid::Uuid,
+    chart_id: uuid::Uuid,
+    chart_result: Result<(), dbflux_storage::error::StorageError>,
+    pending: Option<PendingMetricPanel>,
+    cx: &mut App,
+) {
+    if let Err(error) = chart_result {
+        finish_chart_write(app_state, Err(error), charts_add_panel_failed_message, cx);
+        return;
+    }
+
+    let done_state = app_state.clone();
+    let requested = dbflux_ui_base::dashboard_manager::writes::append_panels(
+        app_state,
+        dashboard_id,
+        vec![dbflux_ui_base::DashboardPanelDraft::Chart {
+            saved_chart_id: chart_id,
+            layout: None,
+        }],
+        cx,
+        move |result, cx| {
+            finish_chart_write(&done_state, result, charts_add_panel_failed_message, cx);
+            drop(pending);
+        },
+    );
+
+    if let Err(error) = requested {
+        finish_chart_write(app_state, Err(error), charts_add_panel_failed_message, cx);
     }
 }
 
@@ -315,7 +384,7 @@ impl Workspace {
             .app_state
             .read(cx)
             .dashboards
-            .dashboard_by_id(dashboard_id)
+            .latest_dashboard(dashboard_id)
             .cloned();
 
         let Some(dashboard) = dashboard_meta else {
@@ -332,12 +401,15 @@ impl Workspace {
         // keeps an already-affected dashboard usable without forcing the
         // user to delete and re-create panels manually.
         let mut panels: Vec<dbflux_ui_base::DashboardPanel> = {
-            let raw = self
-                .app_state
-                .read(cx)
-                .dashboards
-                .panels_for_dashboard(dashboard_id)
-                .to_vec();
+            // What the user last asked for, so a panel whose removal is still
+            // pending is not drawn and indexes match later edits.
+            let raw = {
+                let manager = &self.app_state.read(cx).dashboards;
+
+                manager
+                    .latest_panels(dashboard_id)
+                    .unwrap_or_else(|_| manager.panels_for_dashboard(dashboard_id).to_vec())
+            };
             let mut seen: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
             // Dividers don't dedup against saved_chart_id (they have none); pass
             // them through unconditionally. Chart panels dedup on saved_chart_id
@@ -367,27 +439,17 @@ impl Workspace {
                     let panel_index = panel.panel_index;
                     let new_row = panel.grid_row;
                     let new_h = panel.grid_height;
-                    let result = self.app_state.update(cx, |state, _cx| {
-                        state.dashboards.update_panel_position(
+                    let requested =
+                        dbflux_ui_base::dashboard_manager::writes::update_panel_position(
+                            &self.app_state,
                             dashboard_id_local,
                             panel_index,
-                            new_col,
-                            new_row,
-                            new_w,
-                            new_h,
-                        )
-                    });
-                    if let Err(e) = result {
-                        let message = e.to_string();
-                        self.app_state.update(cx, |state, _cx| {
-                            state.record_storage_failure(
-                                dbflux_core::observability::actions::CONFIG_UPDATE,
-                                "dashboard_panel",
-                                format!("{dashboard_id_local}#{panel_index}"),
-                                dbflux_i18n::t!("charts.error.rescale_failed"),
-                                message,
-                            );
-                        });
+                            (new_col, new_row, new_w, new_h),
+                            cx,
+                            record_rescale_failure,
+                        );
+                    if let Err(e) = requested {
+                        record_rescale_failure(Err(e), cx);
                     }
                     panel.grid_column = new_col;
                     panel.grid_width = new_w;
@@ -759,64 +821,88 @@ impl Workspace {
             charts,
             cx,
             move |charts_result, cx| {
-                let persist_result: Result<(), (String, String)> =
-                    app_state.update(cx, |state, _cx| {
-                        if let Err(failure) = charts_result {
-                            let (chart_id, chart_name) = chart_identities
-                                .get(failure.index)
-                                .cloned()
-                                .unwrap_or_default();
-                            state.record_storage_failure(
-                                dbflux_core::observability::actions::CONFIG_CREATE,
-                                "saved_chart",
-                                chart_id.to_string(),
-                                charts_persist_import_chart_failed_message(&chart_name),
-                                failure.error.to_string(),
-                            );
-                            return Err((chart_name, failure.error.to_string()));
-                        }
-
-                        if let Err(e) = state.dashboards.upsert_dashboard(dashboard.clone()) {
-                            state.record_storage_failure(
-                                dbflux_core::observability::actions::CONFIG_CREATE,
-                                "dashboard",
-                                dashboard.id.to_string(),
-                                charts_persist_import_dashboard_failed_message(&dashboard.name),
-                                e.to_string(),
-                            );
-                            return Err((dashboard.name.clone(), e.to_string()));
-                        }
-
-                        if let Err(e) = state.dashboards.replace_panels(dashboard_id, panels) {
-                            state.record_storage_failure(
-                                dbflux_core::observability::actions::CONFIG_UPDATE,
-                                "dashboard_panels",
-                                dashboard_id.to_string(),
-                                dbflux_i18n::t!("charts.error.persist_import_panels_failed"),
-                                e.to_string(),
-                            );
-                            return Err((dashboard.name.clone(), e.to_string()));
-                        }
-
-                        Ok(())
-                    });
-
-                if let Err((name, message)) = persist_result {
+                if let Err(failure) = charts_result {
+                    let (chart_id, chart_name) = chart_identities
+                        .get(failure.index)
+                        .cloned()
+                        .unwrap_or_default();
+                    app_state.read(cx).record_storage_failure(
+                        dbflux_core::observability::actions::CONFIG_CREATE,
+                        "saved_chart",
+                        chart_id.to_string(),
+                        charts_persist_import_chart_failed_message(&chart_name),
+                        failure.error.to_string(),
+                    );
                     report_error(
                         UserFacingError::new(
                             ErrorKind::Storage,
-                            charts_save_dashboard_failed_message(&name, &message),
+                            charts_save_dashboard_failed_message(
+                                &chart_name,
+                                &failure.error.to_string(),
+                            ),
                         ),
                         cx,
                     );
                     return;
                 }
 
-                Toast::info(charts_import_success_message(chart_count))
-                    .meta_right(now_hms())
-                    .push(cx);
+                // The dashboard and its panels are one unit in one place of the
+                // line, and they are requested only after every chart landed.
+                let dashboard_name = dashboard.name.clone();
+                let report_dashboard_failure = {
+                    let app_state = app_state.clone();
+                    let dashboard_name = dashboard_name.clone();
 
-                Self::open_dashboard_from_callback(workspace, window_handle, dashboard_id, cx);
+                    move |error: dbflux_storage::error::StorageError, cx: &mut App| {
+                        app_state.read(cx).record_storage_failure(
+                            dbflux_core::observability::actions::CONFIG_CREATE,
+                            "dashboard",
+                            dashboard_id.to_string(),
+                            charts_persist_import_dashboard_failed_message(&dashboard_name),
+                            error.to_string(),
+                        );
+                        report_error(
+                            UserFacingError::new(
+                                ErrorKind::Storage,
+                                charts_save_dashboard_failed_message(
+                                    &dashboard_name,
+                                    &error.to_string(),
+                                ),
+                            ),
+                            cx,
+                        );
+                    }
+                };
+
+                let requested = dbflux_ui_base::dashboard_manager::writes::save_dashboard(
+                    &app_state,
+                    dashboard,
+                    panels,
+                    cx,
+                    {
+                        let report_dashboard_failure = report_dashboard_failure.clone();
+
+                        move |result, cx| match result {
+                            Ok(()) => {
+                                Toast::info(charts_import_success_message(chart_count))
+                                    .meta_right(now_hms())
+                                    .push(cx);
+
+                                Self::open_dashboard_from_callback(
+                                    workspace,
+                                    window_handle,
+                                    dashboard_id,
+                                    cx,
+                                );
+                            }
+                            Err(error) => report_dashboard_failure(error, cx),
+                        }
+                    },
+                );
+
+                if let Err(error) = requested {
+                    report_dashboard_failure(error, cx);
+                }
             },
         );
     }
@@ -1141,38 +1227,50 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.create_dashboard(
-                name.clone(),
-                None,
-                profile_id,
-                None,
-                dbflux_components::saved_chart::SavedChartRefreshPolicy::Off,
-            )
-        });
+        // The dashboard opens only once its write landed, so the tab never
+        // refers to a dashboard the cache does not have yet.
+        let app_state = self.app_state.clone();
+        let workspace = cx.weak_entity();
+        let window_handle = window.window_handle();
 
-        match result {
-            Ok(dashboard_id) => {
-                self.app_state.update(cx, |_state, cx| {
-                    cx.emit(AppStateChanged);
-                });
-                self.open_dashboard(
-                    dashboard_id,
-                    #[cfg(feature = "telemetry")]
-                    None,
-                    window,
-                    cx,
-                );
-            }
-            Err(e) => {
-                report_error(
-                    UserFacingError::new(
-                        ErrorKind::Storage,
-                        charts_create_dashboard_failed_message(e),
-                    ),
-                    cx,
-                );
-            }
+        let requested = dbflux_ui_base::dashboard_manager::writes::create_dashboard(
+            &self.app_state,
+            dbflux_ui_base::dashboard_manager::NewDashboard {
+                name,
+                description: None,
+                profile_id,
+                shared_time_range_preset: None,
+                shared_refresh_policy: dbflux_components::saved_chart::SavedChartRefreshPolicy::Off,
+            },
+            Vec::new(),
+            cx,
+            move |result, cx| match result {
+                Ok(dashboard_id) => {
+                    app_state.update(cx, |_state, cx| {
+                        cx.emit(AppStateChanged);
+                    });
+                    Self::open_dashboard_from_callback(workspace, window_handle, dashboard_id, cx);
+                }
+                Err(e) => {
+                    report_error(
+                        UserFacingError::new(
+                            ErrorKind::Storage,
+                            charts_create_dashboard_failed_message(e),
+                        ),
+                        cx,
+                    );
+                }
+            },
+        );
+
+        if let Err(e) = requested {
+            report_error(
+                UserFacingError::new(
+                    ErrorKind::Storage,
+                    charts_create_dashboard_failed_message(e),
+                ),
+                cx,
+            );
         }
     }
 
@@ -1202,7 +1300,7 @@ impl Workspace {
             .app_state
             .read(cx)
             .dashboards
-            .dashboard_by_id(dashboard_id)
+            .latest_dashboard(dashboard_id)
             .map(|d| d.name.clone())
             .unwrap_or_default();
 
@@ -1233,7 +1331,7 @@ impl Workspace {
             .app_state
             .read(cx)
             .dashboards
-            .dashboard_by_id(dashboard_id)
+            .latest_dashboard(dashboard_id)
             .map(|d| d.name.clone())
             .unwrap_or_default();
 
@@ -1268,26 +1366,21 @@ impl Workspace {
             self.close_tab_now(doc_id, window, cx);
         }
 
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.delete_dashboard(dashboard_id)
-        });
+        let app_state = self.app_state.clone();
 
-        match result {
-            Ok(()) => {
-                self.app_state.update(cx, |_state, cx| {
-                    cx.emit(AppStateChanged);
-                });
-            }
-            Err(e) => {
-                report_error(
-                    UserFacingError::new(
-                        ErrorKind::Storage,
-                        charts_delete_dashboard_failed_message(e),
-                    ),
+        dbflux_ui_base::dashboard_manager::writes::delete_dashboard(
+            &self.app_state,
+            dashboard_id,
+            cx,
+            move |result, cx| {
+                finish_chart_write(
+                    &app_state,
+                    result,
+                    charts_delete_dashboard_failed_message,
                     cx,
-                );
-            }
-        }
+                )
+            },
+        );
     }
 
     /// Duplicate a dashboard without a modal (immediate action).
@@ -1296,25 +1389,29 @@ impl Workspace {
         dashboard_id: uuid::Uuid,
         cx: &mut Context<Self>,
     ) {
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.duplicate_dashboard(dashboard_id)
-        });
-
-        match result {
-            Ok(_new_id) => {
-                self.app_state.update(cx, |_state, cx| {
-                    cx.emit(AppStateChanged);
-                });
-            }
-            Err(e) => {
-                report_error(
-                    UserFacingError::new(
-                        ErrorKind::Storage,
-                        charts_duplicate_dashboard_failed_message(e),
-                    ),
+        let app_state = self.app_state.clone();
+        let requested = dbflux_ui_base::dashboard_manager::writes::duplicate_dashboard(
+            &self.app_state,
+            dashboard_id,
+            cx,
+            move |result, cx| {
+                finish_chart_write(
+                    &app_state,
+                    result,
+                    charts_duplicate_dashboard_failed_message,
                     cx,
-                );
-            }
+                )
+            },
+        );
+
+        if let Err(e) = requested {
+            report_error(
+                UserFacingError::new(
+                    ErrorKind::Storage,
+                    charts_duplicate_dashboard_failed_message(e),
+                ),
+                cx,
+            );
         }
     }
 
@@ -1359,12 +1456,23 @@ impl Workspace {
     ) {
         match &target {
             RenameTarget::Dashboard { dashboard_id } => {
-                let id = *dashboard_id;
-                let result = self.app_state.update(cx, |state, _cx| {
-                    state.dashboards.rename_dashboard(id, new_name)
-                });
+                let app_state = self.app_state.clone();
+                let requested = dbflux_ui_base::dashboard_manager::writes::rename_dashboard(
+                    &self.app_state,
+                    *dashboard_id,
+                    new_name,
+                    cx,
+                    move |result, cx| {
+                        finish_chart_write(&app_state, result, charts_rename_failed_message, cx)
+                    },
+                );
 
-                finish_chart_write(&self.app_state, result, charts_rename_failed_message, cx);
+                if let Err(e) = requested {
+                    report_error(
+                        UserFacingError::new(ErrorKind::Storage, charts_rename_failed_message(e)),
+                        cx,
+                    );
+                }
             }
             RenameTarget::SavedChart { chart_id } => {
                 let app_state = self.app_state.clone();
@@ -1713,7 +1821,6 @@ impl Workspace {
     ) {
         use dbflux_components::chart::{AxisKind, AxisSpec, BindingSpec, ChartSpec, YScale};
         use dbflux_components::saved_chart::SavedChart;
-        use dbflux_ui_base::DashboardPanelDraft;
 
         let placeholder_spec = ChartSpec {
             kind: chart_kind,
@@ -1747,29 +1854,20 @@ impl Workspace {
             chart,
             cx,
             move |result, cx| {
-                let append_result = app_state.update(cx, |state, _cx| {
+                append_panel_for_saved_chart(
+                    &app_state,
+                    dashboard_id,
+                    chart_id,
                     result.inspect_err(|e| {
-                        state.record_storage_failure(
+                        app_state.read(cx).record_storage_failure(
                             dbflux_core::observability::actions::CONFIG_CREATE,
                             "saved_chart",
                             chart_id.to_string(),
                             charts_persist_chart_for_panel_failed_message(&name),
                             e.to_string(),
                         );
-                    })?;
-                    state.dashboards.append_panels(
-                        dashboard_id,
-                        vec![DashboardPanelDraft::Chart {
-                            saved_chart_id: chart_id,
-                            layout: None,
-                        }],
-                    )
-                });
-
-                finish_chart_write(
-                    &app_state,
-                    append_result,
-                    charts_add_panel_failed_message,
+                    }),
+                    None,
                     cx,
                 );
             },
@@ -1796,7 +1894,6 @@ impl Workspace {
             AxisKind, AxisSpec, BindingSpec, ChartKind, ChartSpec, YScale,
         };
         use dbflux_components::saved_chart::{SavedChart, SavedChartSource};
-        use dbflux_ui_base::DashboardPanelDraft;
 
         // Reject the request if this dashboard already has a panel pointing
         // to a chart with the same metric identity. Each on_create call mints
@@ -1808,7 +1905,13 @@ impl Workspace {
             let app_state = self.app_state.read(cx);
             let existing_panel_charts: Vec<uuid::Uuid> = app_state
                 .dashboards
-                .panels_for_dashboard(dashboard_id)
+                .latest_panels(dashboard_id)
+                .unwrap_or_else(|_| {
+                    app_state
+                        .dashboards
+                        .panels_for_dashboard(dashboard_id)
+                        .to_vec()
+                })
                 .iter()
                 .filter_map(|p| p.saved_chart_id())
                 .collect();
@@ -1840,6 +1943,17 @@ impl Workspace {
                 }
             })
         };
+
+        // The cache only shows a metric panel once its writes landed, so a
+        // request that is still in flight is looked up in the pending set.
+        let pending_identity = format!(
+            "{dashboard_id}|{namespace}|{metric_name}|{dimensions:?}|{period_seconds}|{statistic}"
+        );
+        let already_present = already_present
+            || self
+                .pending_metric_panels
+                .borrow()
+                .contains(&pending_identity);
 
         if already_present {
             Toast::error(charts_panel_already_exists_message(
@@ -1885,35 +1999,33 @@ impl Workspace {
         let chart_id = chart.id;
 
         let app_state = self.app_state.clone();
+        self.pending_metric_panels
+            .borrow_mut()
+            .insert(pending_identity.clone());
+        let pending = Some(PendingMetricPanel {
+            pending: self.pending_metric_panels.clone(),
+            identity: pending_identity,
+        });
 
         dbflux_ui_base::saved_chart_manager::writes::save_chart(
             &self.app_state,
             chart,
             cx,
             move |result, cx| {
-                let append_result = app_state.update(cx, |state, _cx| {
+                append_panel_for_saved_chart(
+                    &app_state,
+                    dashboard_id,
+                    chart_id,
                     result.inspect_err(|e| {
-                        state.record_storage_failure(
+                        app_state.read(cx).record_storage_failure(
                             dbflux_core::observability::actions::CONFIG_CREATE,
                             "saved_chart",
                             chart_id.to_string(),
                             charts_persist_metric_chart_for_panel_failed_message(&name),
                             e.to_string(),
                         );
-                    })?;
-                    state.dashboards.append_panels(
-                        dashboard_id,
-                        vec![DashboardPanelDraft::Chart {
-                            saved_chart_id: chart_id,
-                            layout: None,
-                        }],
-                    )
-                });
-
-                finish_chart_write(
-                    &app_state,
-                    append_result,
-                    charts_add_panel_failed_message,
+                    }),
+                    pending,
                     cx,
                 );
             },
@@ -1938,22 +2050,22 @@ impl Workspace {
             })
             .collect();
 
-        let result = self.app_state.update(cx, |state, _cx| {
-            state.dashboards.append_panels(dashboard_id, drafts)
-        });
+        let app_state = self.app_state.clone();
+        let requested = dbflux_ui_base::dashboard_manager::writes::append_panels(
+            &self.app_state,
+            dashboard_id,
+            drafts,
+            cx,
+            move |result, cx| {
+                finish_chart_write(&app_state, result, charts_add_panels_failed_message, cx)
+            },
+        );
 
-        match result {
-            Ok(()) => {
-                self.app_state.update(cx, |_state, cx| {
-                    cx.emit(AppStateChanged);
-                });
-            }
-            Err(e) => {
-                report_error(
-                    UserFacingError::new(ErrorKind::Storage, charts_add_panels_failed_message(e)),
-                    cx,
-                );
-            }
+        if let Err(e) = requested {
+            report_error(
+                UserFacingError::new(ErrorKind::Storage, charts_add_panels_failed_message(e)),
+                cx,
+            );
         }
     }
 }
