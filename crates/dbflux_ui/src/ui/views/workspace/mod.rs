@@ -510,6 +510,7 @@ impl Workspace {
         cx.set_global(AppStateGlobal {
             entity: app_state.clone(),
         });
+        dbflux_ui_base::tree_writer::persist_connection_tree_in_background(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_vim_setting(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_font_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_scrollbar_setting(&app_state, cx);

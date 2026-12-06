@@ -1917,6 +1917,17 @@ impl AppState {
         self.facade.tree.save();
     }
 
+    /// Hands every later connection-tree save to `sink` as a snapshot instead
+    /// of writing it on the calling thread. Until this is called, saves are
+    /// synchronous, which is what bootstrap and non-UI callers rely on.
+    pub fn defer_connection_tree_saves(&mut self, sink: Arc<dyn dbflux_core::TreeSnapshotSink>) {
+        self.facade.tree.defer_saves(sink);
+    }
+
+    pub fn connection_tree_saves_are_deferred(&self) -> bool {
+        self.facade.tree.saves_are_deferred()
+    }
+
     pub fn create_folder(&mut self, name: impl Into<String>, parent_id: Option<Uuid>) -> Uuid {
         self.facade.tree.create_folder(name, parent_id)
     }

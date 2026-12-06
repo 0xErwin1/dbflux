@@ -6203,6 +6203,7 @@ sidebar:
     script_operation_failed: "스크립트 작업에 실패했습니다: %{error}"
     list_secret_paths_failed: "시크릿 경로를 나열하지 못했습니다: %{error}"
   tree:
+    save_failed: "연결 트리를 저장할 수 없습니다: %{error}"
     container:
       relational: 테이블 (%{count})
       document: 컬렉션 (%{count})

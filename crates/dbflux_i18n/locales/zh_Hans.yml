@@ -6202,6 +6202,7 @@ sidebar:
     script_operation_failed: "脚本操作失败：%{error}"
     list_secret_paths_failed: "无法列出密钥路径：%{error}"
   tree:
+    save_failed: "无法保存连接树：%{error}"
     container:
       relational: "表（%{count}）"
       document: "集合（%{count}）"

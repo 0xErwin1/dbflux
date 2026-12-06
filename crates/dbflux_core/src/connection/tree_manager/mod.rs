@@ -2,7 +2,18 @@ use crate::connection::TreeLoadResult;
 use crate::connection::TreeStore;
 use crate::{ConnectionTree, ConnectionTreeNode};
 use log::{error, info};
+use std::sync::Arc;
 use uuid::Uuid;
+
+/// Receives the whole connection tree after each change, for a writer that
+/// stores it off the calling thread.
+///
+/// `submit` runs on the thread that changed the tree and must return without
+/// doing storage work. Every submission is a complete snapshot, so a sink may
+/// drop an older one that has not been written when a newer one arrives.
+pub trait TreeSnapshotSink: Send + Sync {
+    fn submit(&self, tree: ConnectionTree);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TreeLoadState {
@@ -15,6 +26,7 @@ pub struct ConnectionTreeManager {
     pub tree: ConnectionTree,
     store: Option<Box<dyn TreeStore>>,
     load_state: TreeLoadState,
+    deferred: Option<Arc<dyn TreeSnapshotSink>>,
 }
 
 impl ConnectionTreeManager {
@@ -24,7 +36,19 @@ impl ConnectionTreeManager {
             tree: ConnectionTree::new(),
             store: None,
             load_state: TreeLoadState::Loaded,
+            deferred: None,
         }
+    }
+
+    /// Routes every later save to `sink` instead of writing to the store on
+    /// the calling thread. The in-memory tree stays the source of truth and is
+    /// changed exactly as before; only the storage write moves.
+    pub fn defer_saves(&mut self, sink: Arc<dyn TreeSnapshotSink>) {
+        self.deferred = Some(sink);
+    }
+
+    pub fn saves_are_deferred(&self) -> bool {
+        self.deferred.is_some()
     }
 
     /// Creates a manager with a caller-supplied store.
@@ -53,6 +77,7 @@ impl ConnectionTreeManager {
             tree,
             store: Some(store),
             load_state,
+            deferred: None,
         }
     }
 
@@ -80,7 +105,14 @@ impl ConnectionTreeManager {
         }
     }
 
+    /// Saves the tree: to the store right away, or as a snapshot for the
+    /// deferred writer once [`Self::defer_saves`] was called.
     pub fn save(&self) {
+        if let Some(sink) = &self.deferred {
+            sink.submit(self.tree.clone());
+            return;
+        }
+
         if let Some(ref store) = self.store {
             if let Err(e) = store.save(&self.tree) {
                 error!("Failed to save connection tree: {:?}", e);
@@ -185,122 +217,4 @@ impl Default for ConnectionTreeManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    use crate::DbError;
-
-    struct RecordingTreeStore {
-        loaded_tree: ConnectionTree,
-        should_fail_load: bool,
-        saved_trees: Arc<Mutex<Vec<ConnectionTree>>>,
-    }
-
-    impl RecordingTreeStore {
-        fn successful(tree: ConnectionTree, saved_trees: Arc<Mutex<Vec<ConnectionTree>>>) -> Self {
-            Self {
-                loaded_tree: tree,
-                should_fail_load: false,
-                saved_trees,
-            }
-        }
-
-        fn failing(saved_trees: Arc<Mutex<Vec<ConnectionTree>>>) -> Self {
-            Self {
-                loaded_tree: ConnectionTree::new(),
-                should_fail_load: true,
-                saved_trees,
-            }
-        }
-    }
-
-    impl TreeStore for RecordingTreeStore {
-        fn load(&self) -> Result<TreeLoadResult, DbError> {
-            if self.should_fail_load {
-                Err(DbError::query_failed("load failed"))
-            } else {
-                Ok(TreeLoadResult {
-                    tree: self.loaded_tree.clone(),
-                    recovered_from_error: false,
-                })
-            }
-        }
-
-        #[expect(
-            clippy::unwrap_in_result,
-            reason = "test fixture: a poisoned saved-trees mutex means an earlier test step already panicked; failing loudly is the poison contract"
-        )]
-        fn save(&self, tree: &ConnectionTree) -> Result<(), DbError> {
-            self.saved_trees
-                .lock()
-                .expect("saved trees lock")
-                .push(tree.clone());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn sync_with_profiles_persists_changes_after_successful_load() {
-        let saved_trees = Arc::new(Mutex::new(Vec::new()));
-        let store = RecordingTreeStore::successful(ConnectionTree::new(), saved_trees.clone());
-        let mut manager = ConnectionTreeManager::with_store(Box::new(store));
-
-        manager.sync_with_profiles(&[Uuid::new_v4()]);
-
-        assert_eq!(saved_trees.lock().expect("saved trees lock").len(), 1);
-    }
-
-    #[test]
-    fn sync_with_profiles_skips_persisting_fallback_tree_after_load_failure() {
-        let saved_trees = Arc::new(Mutex::new(Vec::new()));
-        let store = RecordingTreeStore::failing(saved_trees.clone());
-        let mut manager = ConnectionTreeManager::with_store(Box::new(store));
-
-        manager.sync_with_profiles(&[Uuid::new_v4()]);
-
-        assert!(saved_trees.lock().expect("saved trees lock").is_empty());
-        assert_eq!(manager.tree.nodes.len(), 1);
-    }
-
-    struct RecoveredTreeStore {
-        tree: ConnectionTree,
-        saved_trees: Arc<Mutex<Vec<ConnectionTree>>>,
-    }
-
-    impl TreeStore for RecoveredTreeStore {
-        fn load(&self) -> Result<TreeLoadResult, DbError> {
-            Ok(TreeLoadResult {
-                tree: self.tree.clone(),
-                recovered_from_error: true,
-            })
-        }
-
-        #[expect(
-            clippy::unwrap_in_result,
-            reason = "test fixture: a poisoned saved-trees mutex means an earlier test step already panicked; failing loudly is the poison contract"
-        )]
-        fn save(&self, tree: &ConnectionTree) -> Result<(), DbError> {
-            self.saved_trees
-                .lock()
-                .expect("saved trees lock")
-                .push(tree.clone());
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn sync_with_profiles_skips_persisting_fallback_tree_after_recovered_load() {
-        let saved_trees = Arc::new(Mutex::new(Vec::new()));
-        let store = RecoveredTreeStore {
-            tree: ConnectionTree::new(),
-            saved_trees: saved_trees.clone(),
-        };
-        let mut manager = ConnectionTreeManager::with_store(Box::new(store));
-
-        manager.sync_with_profiles(&[Uuid::new_v4()]);
-
-        assert!(saved_trees.lock().expect("saved trees lock").is_empty());
-        assert_eq!(manager.tree.nodes.len(), 1);
-    }
-}
+mod tests;

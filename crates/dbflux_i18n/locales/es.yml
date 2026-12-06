@@ -6204,6 +6204,7 @@ sidebar:
     script_operation_failed: "La operación sobre el script falló: %{error}"
     list_secret_paths_failed: "No se pudieron listar las rutas de secretos: %{error}"
   tree:
+    save_failed: "No se pudo guardar el árbol de conexiones: %{error}"
     container:
       relational: Tablas (%{count})
       document: Colecciones (%{count})
