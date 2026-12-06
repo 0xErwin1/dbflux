@@ -284,6 +284,19 @@ pub enum TableAlterOperation {
     DropColumn {
         name: String,
     },
+    /// A column that does not exist yet. `default` is a raw SQL expression.
+    AddColumn {
+        name: String,
+        type_name: String,
+        nullable: bool,
+        default: Option<String>,
+    },
+    /// A rename in place. Any `AlterColumn` or `DropColumn` in the same request
+    /// that targets the renamed column uses the new name `to`.
+    RenameColumn {
+        from: String,
+        to: String,
+    },
     /// A selected change that cannot use the bounded table-alter contract.
     ///
     /// Planners must reject a request containing this variant as a whole rather

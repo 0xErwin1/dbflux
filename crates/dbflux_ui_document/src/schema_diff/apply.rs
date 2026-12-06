@@ -1806,7 +1806,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_and_legacy_selection_rejects_before_prepare_or_execute() {
+    fn managed_and_add_selection_prepares_one_managed_request() {
         let conn = FakeConnection::with_managed_planner(DbKind::SQLite, true);
         let conn_ref = Arc::clone(&conn);
         let changes = vec![
@@ -1821,8 +1821,39 @@ mod tests {
         ];
         let executor = DdlApplyExecutor::new(users_table(), changes, deps(conn, None));
 
+        assert!(executor.prepare().is_ok());
+        assert_eq!(
+            conn_ref.recorded_calls(),
+            vec!["PREPARE users"],
+            "the add must travel inside the single managed request"
+        );
+    }
+
+    #[test]
+    fn managed_and_index_selection_rejects_before_prepare_or_execute() {
+        let conn = FakeConnection::with_managed_planner(DbKind::SQLite, true);
+        let conn_ref = Arc::clone(&conn);
+        let changes = vec![
+            risked(
+                SchemaChange::ColumnTypeChanged {
+                    before: column("id", "integer", false, None),
+                    after: column("id", "bigint", false, None),
+                },
+                ExecutionClassification::Admin,
+            ),
+            risked(
+                SchemaChange::IndexAdded(dbflux_core::IndexSnapshot {
+                    name: "idx_email".to_string(),
+                    columns: vec!["email".to_string()],
+                    is_unique: false,
+                }),
+                ExecutionClassification::AdminSafe,
+            ),
+        ];
+        let executor = DdlApplyExecutor::new(users_table(), changes, deps(conn, None));
+
         match executor.prepare() {
-            Err(ExecutorError::Generation(error)) => assert!(error.contains("adding column")),
+            Err(ExecutorError::Generation(error)) => assert!(error.contains("index or constraint")),
             _ => panic!("expected whole-table mixed-selection rejection"),
         }
         assert!(conn_ref.recorded_calls().is_empty());

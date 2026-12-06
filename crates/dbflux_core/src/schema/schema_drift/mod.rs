@@ -119,6 +119,40 @@ impl SchemaChange {
     pub fn is_constraint_change(&self) -> bool {
         constraints::is_constraint_change(self)
     }
+
+    /// The column names this change addresses as they must exist when it runs.
+    ///
+    /// With a rename map, a type, nullability or default change and every
+    /// unique, key or index added or modified by the desired schema use the NEW
+    /// name of a renamed column, so they only apply once its `ColumnRenamed`
+    /// has. Removals and the `before` side of a modification keep the old name
+    /// and are not listed. A check expression is opaque text, so it names no
+    /// column.
+    pub fn columns_after_change(&self) -> Vec<&str> {
+        fn names(columns: &[String]) -> Vec<&str> {
+            columns.iter().map(String::as_str).collect()
+        }
+        match self {
+            SchemaChange::ColumnTypeChanged { after, .. } => vec![after.name.as_str()],
+            SchemaChange::NullabilityChanged { column, .. }
+            | SchemaChange::DefaultChanged { column, .. } => vec![column.as_str()],
+            SchemaChange::PrimaryKeyChanged { after, .. } => names(after),
+            SchemaChange::ForeignKeyAdded(key)
+            | SchemaChange::ForeignKeyModified { after: key, .. } => names(&key.columns),
+            SchemaChange::UniqueAdded(unique)
+            | SchemaChange::UniqueModified { after: unique, .. } => names(&unique.columns),
+            SchemaChange::IndexAdded(index) => names(&index.columns),
+            SchemaChange::ColumnAdded(_)
+            | SchemaChange::ColumnRemoved(_)
+            | SchemaChange::ColumnRenamed { .. }
+            | SchemaChange::ForeignKeyRemoved(_)
+            | SchemaChange::UniqueRemoved(_)
+            | SchemaChange::CheckAdded(_)
+            | SchemaChange::CheckRemoved(_)
+            | SchemaChange::CheckModified { .. }
+            | SchemaChange::IndexRemoved(_) => Vec::new(),
+        }
+    }
 }
 
 /// A schema change annotated with its governance risk level.
@@ -210,18 +244,32 @@ pub fn normalize_selected_table_alter(
     }
 
     let mut columns = Vec::<SelectedColumnAlter>::new();
+    let mut added = Vec::<&ColumnSnapshot>::new();
+    let mut renamed = Vec::<(&String, &String)>::new();
     for change in selected {
         match change {
             SchemaChange::ColumnAdded(column) => {
-                return unsupported_selected_change(format!(
-                    "adding column {} cannot be mixed into a table alteration request",
-                    column.name
-                ));
+                validate_identifier(&column.name, "column")?;
+                if added.iter().any(|existing| existing.name == column.name) {
+                    return Err(TableAlterNormalizationError::new(format!(
+                        "column {} is selected for addition more than once",
+                        column.name
+                    )));
+                }
+                added.push(column);
             }
             SchemaChange::ColumnRenamed { from, to } => {
-                return unsupported_selected_change(format!(
-                    "renaming column {from} to {to} cannot be mixed into a table alteration request"
-                ));
+                validate_identifier(from, "column")?;
+                validate_identifier(to, "column")?;
+                if renamed
+                    .iter()
+                    .any(|(source, target)| *source == from || *target == to)
+                {
+                    return Err(TableAlterNormalizationError::new(format!(
+                        "renaming column {from} to {to} duplicates another selected rename"
+                    )));
+                }
+                renamed.push((from, to));
             }
             SchemaChange::PrimaryKeyChanged { .. }
             | SchemaChange::ForeignKeyAdded(_)
@@ -309,8 +357,12 @@ pub fn normalize_selected_table_alter(
         }
     }
 
-    let mut operations = Vec::with_capacity(columns.len());
+    let mut operations = Vec::with_capacity(columns.len() + added.len() + renamed.len());
     let mut expected_before = Vec::with_capacity(columns.len());
+    let selected_names = columns
+        .iter()
+        .map(|column| (column.name.clone(), column.dropped))
+        .collect::<Vec<_>>();
     for column in columns {
         let name = column.name.clone();
         if column.dropped {
@@ -328,6 +380,40 @@ pub fn normalize_selected_table_alter(
             type_name: column.expected_type,
             nullable: column.expected_nullable,
             default: column.expected_default,
+        });
+    }
+
+    for (from, to) in renamed {
+        if selected_names
+            .iter()
+            .any(|(name, dropped)| *dropped && name == from)
+        {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {from} is selected for removal and renaming"
+            )));
+        }
+        if added.iter().any(|column| &column.name == to) {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {to} is both added and the target of renaming column {from}"
+            )));
+        }
+        operations.push(TableAlterOperation::RenameColumn {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    }
+    for column in added {
+        if selected_names.iter().any(|(name, _)| name == &column.name) {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {} is selected for addition and for alteration or removal",
+                column.name
+            )));
+        }
+        operations.push(TableAlterOperation::AddColumn {
+            name: column.name.clone(),
+            type_name: column.type_name.clone(),
+            nullable: column.nullable,
+            default: column.default_value.clone(),
         });
     }
 
@@ -1103,13 +1189,50 @@ mod tests {
                 vec![type_change, SchemaChange::ColumnRemoved(column.clone())],
             ),
             (
-                "mixed add",
+                "add colliding with a drop of the same name",
                 vec![
                     SchemaChange::ColumnRemoved(column.clone()),
-                    SchemaChange::ColumnAdded(ColumnSnapshot {
-                        name: "new_status".to_string(),
-                        ..column.clone()
-                    }),
+                    SchemaChange::ColumnAdded(column.clone()),
+                ],
+            ),
+            (
+                "duplicate add",
+                vec![
+                    SchemaChange::ColumnAdded(column.clone()),
+                    SchemaChange::ColumnAdded(column.clone()),
+                ],
+            ),
+            (
+                "rename of a dropped column",
+                vec![
+                    SchemaChange::ColumnRemoved(column.clone()),
+                    SchemaChange::ColumnRenamed {
+                        from: "status".to_string(),
+                        to: "state".to_string(),
+                    },
+                ],
+            ),
+            (
+                "rename onto an added column",
+                vec![
+                    SchemaChange::ColumnRenamed {
+                        from: "old".to_string(),
+                        to: "status".to_string(),
+                    },
+                    SchemaChange::ColumnAdded(column.clone()),
+                ],
+            ),
+            (
+                "duplicate rename source",
+                vec![
+                    SchemaChange::ColumnRenamed {
+                        from: "old".to_string(),
+                        to: "a".to_string(),
+                    },
+                    SchemaChange::ColumnRenamed {
+                        from: "old".to_string(),
+                        to: "b".to_string(),
+                    },
                 ],
             ),
             (
@@ -1166,6 +1289,88 @@ mod tests {
             .is_err(),
             "an empty table identifier must reject"
         );
+    }
+
+    #[test]
+    fn selected_delta_normalizer_carries_an_add_next_to_a_managed_change() {
+        let request = normalize_selected_table_alter(
+            TableRef::new("users"),
+            &[
+                SchemaChange::ColumnAdded(ColumnSnapshot {
+                    name: "nickname".to_string(),
+                    type_name: "TEXT".to_string(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: Some("'n/a'".to_string()),
+                }),
+                SchemaChange::NullabilityChanged {
+                    column: "status".to_string(),
+                    before: true,
+                    after: false,
+                },
+            ],
+        )
+        .expect("an add next to an alteration must normalize");
+
+        assert_eq!(
+            request.operations,
+            vec![
+                TableAlterOperation::AlterColumn {
+                    name: "status".to_string(),
+                    new_type: None,
+                    nullable: Some(false),
+                    default: None,
+                },
+                TableAlterOperation::AddColumn {
+                    name: "nickname".to_string(),
+                    type_name: "TEXT".to_string(),
+                    nullable: false,
+                    default: Some("'n/a'".to_string()),
+                },
+            ]
+        );
+        assert_eq!(
+            request.expected_before.len(),
+            1,
+            "an added column has no source values to expect"
+        );
+        assert_eq!(request.expected_before[0].name, "status");
+    }
+
+    #[test]
+    fn selected_delta_normalizer_carries_a_rename_and_keeps_new_name_alterations() {
+        let request = normalize_selected_table_alter(
+            TableRef::new("users"),
+            &[
+                SchemaChange::ColumnRenamed {
+                    from: "name".to_string(),
+                    to: "full_name".to_string(),
+                },
+                SchemaChange::NullabilityChanged {
+                    column: "full_name".to_string(),
+                    before: true,
+                    after: false,
+                },
+            ],
+        )
+        .expect("a rename next to an alteration of the renamed column must normalize");
+
+        assert_eq!(
+            request.operations,
+            vec![
+                TableAlterOperation::AlterColumn {
+                    name: "full_name".to_string(),
+                    new_type: None,
+                    nullable: Some(false),
+                    default: None,
+                },
+                TableAlterOperation::RenameColumn {
+                    from: "name".to_string(),
+                    to: "full_name".to_string(),
+                },
+            ]
+        );
+        assert_eq!(request.expected_before[0].name, "full_name");
     }
 
     #[test]

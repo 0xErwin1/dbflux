@@ -236,6 +236,31 @@ pub fn partition_table_changes_for_route(
     partitioned
 }
 
+/// Refuses a selection that keeps a change addressed to a renamed column's NEW
+/// name while the rename itself stays deselected.
+///
+/// `deselected_renames` lists the table's `ColumnRenamed { from, to }` changes
+/// that are not part of the selection. The check does not depend on the route:
+/// the legacy statements and the managed request would both target a column
+/// that does not exist until the rename has run.
+pub fn refuse_changes_depending_on_deselected_renames(
+    selected: &[RiskedChange],
+    deselected_renames: &[(String, String)],
+) -> Result<(), String> {
+    for risked in selected {
+        let columns = risked.change.columns_after_change();
+        if let Some((from, to)) = deselected_renames
+            .iter()
+            .find(|(_, to)| columns.contains(&to.as_str()))
+        {
+            return Err(format!(
+                "change to column {to} needs the rename of {from} to {to}, which is not selected; select the rename or deselect this change"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_managed_table_alter_candidate(change: &SchemaChange) -> bool {
     matches!(
         change,
@@ -454,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_mixed_into_a_managed_alteration_is_refused_with_a_reason() {
+    fn rename_mixed_into_a_managed_alteration_routes_to_one_managed_request() {
         let selected = vec![
             risked(
                 SchemaChange::ColumnRenamed {
@@ -465,7 +490,7 @@ mod tests {
             ),
             risked(
                 SchemaChange::NullabilityChanged {
-                    column: "status".to_string(),
+                    column: "full_name".to_string(),
                     before: true,
                     after: false,
                 },
@@ -473,12 +498,153 @@ mod tests {
             ),
         ];
 
-        let reason = select_table_alter_route(table(), &selected, true).unwrap_err();
+        let SelectedTableAlterRoute::Managed(request) =
+            select_table_alter_route(table(), &selected, true).unwrap()
+        else {
+            panic!("a rename next to a managed change must stay on the managed route");
+        };
+
+        assert_eq!(
+            request.operations,
+            vec![
+                dbflux_core::TableAlterOperation::AlterColumn {
+                    name: "full_name".to_string(),
+                    new_type: None,
+                    nullable: Some(false),
+                    default: None,
+                },
+                dbflux_core::TableAlterOperation::RenameColumn {
+                    from: "name".to_string(),
+                    to: "full_name".to_string(),
+                },
+            ]
+        );
+    }
+
+    fn renamed(from: &str, to: &str) -> (String, String) {
+        (from.to_string(), to.to_string())
+    }
+
+    #[test]
+    fn dependent_column_changes_are_refused_while_their_rename_is_deselected() {
+        let deselected = [renamed("name", "full_name")];
+        let dependents = [
+            SchemaChange::ColumnTypeChanged {
+                before: column("name"),
+                after: ColumnSnapshot {
+                    type_name: "integer".to_string(),
+                    ..column("full_name")
+                },
+            },
+            SchemaChange::NullabilityChanged {
+                column: "full_name".to_string(),
+                before: true,
+                after: false,
+            },
+            SchemaChange::DefaultChanged {
+                column: "full_name".to_string(),
+                before: None,
+                after: Some("'x'".to_string()),
+            },
+        ];
+
+        for change in dependents {
+            let selected = vec![risked(change, ExecutionClassification::Admin)];
+            let reason = refuse_changes_depending_on_deselected_renames(&selected, &deselected)
+                .expect_err("a dependent change without its rename must be refused");
+            assert!(
+                reason.contains("column full_name")
+                    && reason.contains("rename of name to full_name"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn constraint_changes_over_a_new_name_are_refused_while_their_rename_is_deselected() {
+        use dbflux_core::{ForeignKeySnapshot, UniqueSnapshot};
+
+        let deselected = [renamed("name", "full_name")];
+        let constraints = [
+            SchemaChange::UniqueAdded(UniqueSnapshot {
+                name: "uq_full_name".to_string(),
+                columns: vec!["full_name".to_string()],
+            }),
+            SchemaChange::PrimaryKeyChanged {
+                before: vec!["id".to_string()],
+                after: vec!["id".to_string(), "full_name".to_string()],
+                constraint_name: None,
+            },
+            SchemaChange::ForeignKeyAdded(ForeignKeySnapshot {
+                name: "fk_name".to_string(),
+                columns: vec!["full_name".to_string()],
+                referenced_schema: None,
+                referenced_table: "people".to_string(),
+                referenced_columns: vec!["name".to_string()],
+                on_delete: None,
+                on_update: None,
+            }),
+        ];
+
+        for change in constraints {
+            let selected = vec![risked(change, ExecutionClassification::AdminSafe)];
+            assert!(
+                refuse_changes_depending_on_deselected_renames(&selected, &deselected).is_err(),
+                "{selected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_rename_or_unrelated_changes_are_not_refused() {
+        let dependent = risked(
+            SchemaChange::NullabilityChanged {
+                column: "full_name".to_string(),
+                before: true,
+                after: false,
+            },
+            ExecutionClassification::Admin,
+        );
+        let unrelated = risked(
+            SchemaChange::NullabilityChanged {
+                column: "status".to_string(),
+                before: true,
+                after: false,
+            },
+            ExecutionClassification::Admin,
+        );
 
         assert!(
-            reason.contains("renaming column name to full_name"),
-            "{reason}"
+            refuse_changes_depending_on_deselected_renames(std::slice::from_ref(&dependent), &[])
+                .is_ok(),
+            "with the rename selected nothing is deselected"
         );
+        assert!(
+            refuse_changes_depending_on_deselected_renames(
+                &[unrelated],
+                &[renamed("name", "full_name")]
+            )
+            .is_ok()
+        );
+
+        let rename = risked(
+            SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            },
+            ExecutionClassification::Admin,
+        );
+        for has_planner in [false, true] {
+            assert!(
+                select_table_alter_route(
+                    table(),
+                    &[rename.clone(), dependent.clone()],
+                    has_planner
+                )
+                .is_ok(),
+                "the dependent change applies with its rename (planner: {has_planner})"
+            );
+        }
     }
 
     #[test]
@@ -551,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_candidate_mixed_with_legacy_work_rejects_the_whole_table() {
+    fn managed_candidate_mixed_with_an_add_routes_to_one_managed_request() {
         let selected = vec![
             risked(
                 SchemaChange::ColumnRemoved(column("legacy")),
@@ -563,10 +729,42 @@ mod tests {
             ),
         ];
 
+        let SelectedTableAlterRoute::Managed(request) =
+            select_table_alter_route(table(), &selected, true).unwrap()
+        else {
+            panic!("an add next to a managed change must stay on the managed route");
+        };
+
+        assert!(matches!(
+            request.operations[..],
+            [
+                dbflux_core::TableAlterOperation::DropColumn { .. },
+                dbflux_core::TableAlterOperation::AddColumn { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn managed_candidate_mixed_with_an_index_still_rejects_the_whole_table() {
+        let selected = vec![
+            risked(
+                SchemaChange::ColumnRemoved(column("legacy")),
+                ExecutionClassification::AdminDestructive,
+            ),
+            risked(
+                SchemaChange::IndexAdded(dbflux_core::IndexSnapshot {
+                    name: "idx".to_string(),
+                    columns: vec!["id".to_string()],
+                    is_unique: false,
+                }),
+                ExecutionClassification::AdminSafe,
+            ),
+        ];
+
         let error = select_table_alter_route(table(), &selected, true)
             .expect_err("a managed candidate cannot execute a legacy prefix");
 
-        assert!(error.contains("adding column"));
+        assert!(error.contains("index or constraint"), "{error}");
     }
 
     #[test]

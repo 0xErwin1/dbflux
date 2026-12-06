@@ -61,9 +61,16 @@ Base de datos embebida basada en archivos.
   antes de enviar nada.
 - Renombrado de columna mediante el schema diff: `ALTER TABLE ... RENAME COLUMN
   ... TO ...` nativo (`CodeGenerator::generate_rename_column`), sin reconstruir
-  la tabla, clasificado como `Admin`. Un renombrado no puede combinarse con una
-  alteración o eliminación administrada de otra columna de la misma tabla en una
-  misma selección; la selección se rechaza con un motivo.
+  la tabla, clasificado como `Admin`. Un renombrado o una columna añadida pueden
+  combinarse con una alteración o eliminación administrada en una misma
+  selección: primero se ejecuta la alteración o eliminación (una columna
+  renombrada se direcciona por su nombre anterior) y después los renombrados y
+  las altas en una transacción nativa. Esa solicitud no es atómica por tabla y
+  la vista previa lo indica: si fallan las altas o los renombrados, el cambio
+  previo de la tabla permanece aplicado. Las altas y los renombrados se validan
+  al planificar (nombres existentes, NOT NULL sin valor por defecto, valores por
+  defecto no constantes), de modo que una solicitud que no puede tener éxito se
+  rechaza completa antes de ejecutar nada.
 
 ## Limitaciones
 

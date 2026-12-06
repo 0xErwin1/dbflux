@@ -43,8 +43,8 @@ use super::apply::{
 use super::diff_source::{
     DiffMode, PartitionedChanges, ReferenceTarget, RiskBadge, SourcePicker, TableActionOutcome,
     UnsupportedChange, classify_table_action, live_reference_ready,
-    partition_table_changes_for_route, resolve_same_connection_shallow,
-    same_connection_reference_databases,
+    partition_table_changes_for_route, refuse_changes_depending_on_deselected_renames,
+    resolve_same_connection_shallow, same_connection_reference_databases,
 };
 use crate::handle::DocumentEvent;
 use crate::types::{DocumentIcon, DocumentId, DocumentKind, DocumentMetaSnapshot, DocumentState};
@@ -130,6 +130,9 @@ impl TableDiffGroup {
 struct SelectedTableWork {
     table: TableRef,
     changes: Vec<RiskedChange>,
+    /// The table's `ColumnRenamed` changes left out of the selection, as
+    /// `(from, to)`.
+    deselected_renames: Vec<(String, String)>,
     table_action: Option<(TableLevelAction, ExecutionClassification)>,
 }
 
@@ -1144,9 +1147,12 @@ impl SchemaDiffDocument {
 
         for (group_index, group) in self.groups.iter().enumerate() {
             let mut picked = Vec::new();
+            let mut deselected_renames = Vec::new();
             for (change_index, change) in group.applicable.iter().enumerate() {
                 if self.selected.contains(&(group_index, change_index)) {
                     picked.push(change.clone());
+                } else if let SchemaChange::ColumnRenamed { from, to } = &change.change {
+                    deselected_renames.push((from.clone(), to.clone()));
                 }
             }
 
@@ -1165,6 +1171,7 @@ impl SchemaDiffDocument {
                 out.push(SelectedTableWork {
                     table: group.table.clone(),
                     changes: picked,
+                    deselected_renames,
                     table_action,
                 });
             }
@@ -1322,6 +1329,14 @@ impl SchemaDiffDocument {
         if selected.is_empty() {
             self.pending_toast = Some(PendingToast {
                 message: dbflux_i18n::t!("document.schema_diff.toast.select_at_least_one"),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = selection_refusal(&selected) {
+            self.pending_toast = Some(PendingToast {
+                message: reason,
                 is_error: true,
             });
             cx.notify();
@@ -1953,6 +1968,16 @@ fn build_groups(
 
     groups.retain(|g| !g.is_empty());
     groups
+}
+
+/// The reason the selection cannot be applied, shown before any preparation.
+/// Route-independent: it holds for generated SQL and driver-managed requests.
+fn selection_refusal(selected: &[SelectedTableWork]) -> Option<String> {
+    selected.iter().find_map(|work| {
+        refuse_changes_depending_on_deselected_renames(&work.changes, &work.deselected_renames)
+            .err()
+            .map(|reason| format!("{}: {reason}", qualified(&work.table)))
+    })
 }
 
 /// Builds a `DdlApplyExecutor` for one table's selected work, attaching the
@@ -2804,6 +2829,7 @@ mod tests {
         load_existing_profile_snapshots, read_only_toast_message, release_stale_apply_loading,
         schema_diff_is_busy,
     };
+    use super::{SelectedTableWork, selection_refusal};
     use std::collections::HashMap;
 
     use crate::schema_diff::apply::TableLevelAction;
@@ -2926,6 +2952,37 @@ mod tests {
                 .read_with(cx, |doc, _| assert_eq!(doc.snapshots.len(), 1))
                 .expect("current completion applied");
         }
+    }
+
+    #[test]
+    fn selection_with_a_dependent_change_and_a_deselected_rename_is_refused_with_the_table() {
+        use dbflux_core::{ExecutionClassification, RiskedChange, SchemaChange, TableRef};
+
+        let work = |deselected_renames: Vec<(String, String)>| SelectedTableWork {
+            table: TableRef {
+                schema: Some("main".to_string()),
+                name: "people".to_string(),
+            },
+            changes: vec![RiskedChange {
+                change: SchemaChange::NullabilityChanged {
+                    column: "full_name".to_string(),
+                    before: true,
+                    after: false,
+                },
+                risk: ExecutionClassification::Admin,
+            }],
+            deselected_renames,
+            table_action: None,
+        };
+
+        let reason =
+            selection_refusal(&[work(vec![("name".to_string(), "full_name".to_string())])])
+                .expect("a dependent change without its rename must be refused");
+        assert!(
+            reason.starts_with("main.people: ") && reason.contains("rename of name to full_name"),
+            "{reason}"
+        );
+        assert_eq!(selection_refusal(&[work(Vec::new())]), None);
     }
 
     #[test]
