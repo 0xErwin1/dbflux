@@ -106,11 +106,12 @@ pub fn node_separator(color: Hsla) -> Div {
 }
 
 /// [`node_separator`] for a diagram drawn at `zoom`. Below 100% the line is
-/// `1 / zoom` tall in graph space so it still covers one device pixel after the
-/// diagram's scale transform.
+/// `ceil(1 / zoom)` tall in graph space: layout snaps it to whole pixels before
+/// the diagram's scale transform, so rounding `1 / zoom` instead could leave it
+/// thinner than one device pixel and it would vanish depending on position.
 pub fn node_separator_for_zoom(color: Hsla, zoom: f32) -> Div {
     let height = if zoom > 0.0 && zoom < 1.0 {
-        1.0 / zoom
+        (1.0 / zoom).ceil()
     } else {
         1.0
     };
@@ -218,7 +219,9 @@ mod tests {
 
     #[test]
     fn separator_stays_one_device_pixel_when_zoomed_out() {
-        for zoom in [0.28_f32, 0.35, 0.43, 0.54, 0.61, 0.64] {
+        // Layout snaps the graph-space height to whole pixels before the
+        // diagram is scaled, so the rounded height is what reaches the screen.
+        for zoom in [0.28_f32, 0.35, 0.41, 0.43, 0.54, 0.61, 0.64, 0.68, 0.85] {
             let mut line = node_separator_for_zoom(hsla(0.5, 0.5, 0.5, 1.0), zoom);
             let Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(h)))) =
                 line.style().size.height
@@ -226,7 +229,7 @@ mod tests {
                 panic!("height")
             };
             assert!(
-                f32::from(h) * zoom >= 1.0 - 1e-5,
+                f32::from(h).round() * zoom >= 1.0 - 1e-5,
                 "separator below 1 device px at zoom {zoom}"
             );
         }
