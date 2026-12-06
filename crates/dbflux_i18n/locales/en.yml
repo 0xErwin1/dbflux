@@ -5466,6 +5466,8 @@ settings:
     inherited_from_named: "Inherited from %{trigger} '%{name}'."
     error:
       secret_store_failed: "The profile's secret could not be stored (the OS keyring may be locked or unavailable) and will not persist after restart."
+      save_failed: "Failed to save the auth profile: %{error}"
+      delete_failed: "Failed to delete the auth profile: %{error}"
       write_config_failed: "Failed to write profile to config: %{error}"
   mcp:
     badge:

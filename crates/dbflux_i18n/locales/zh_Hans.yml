@@ -5466,6 +5466,8 @@ settings:
     inherited_from_named: "继承自 %{trigger} %{name} 。"
     error:
       secret_store_failed: 配置文件的密钥无法存储（操作系统密钥环可能已锁定或不可用），重启后不会保留。
+      save_failed: "保存身份验证配置失败：%{error}"
+      delete_failed: "删除身份验证配置失败：%{error}"
       write_config_failed: "将配置文件写入配置失败：%{error}"
   mcp:
     badge:

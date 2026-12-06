@@ -1,5 +1,5 @@
-//! Writes proxy profiles and SSH tunnel profiles to `dbflux.db` off the UI
-//! thread.
+//! Writes proxy profiles, SSH tunnel profiles and auth profiles to
+//! `dbflux.db` off the UI thread.
 //!
 //! The in-memory lists in `AppState` stay the source of truth. A caller
 //! changes them on the foreground exactly as before, and each change hands
@@ -12,7 +12,11 @@
 //! stored, and a delete asked for after a save is not undone by it. Nothing is
 //! applied to the lists when a write finishes, so there is no completion that
 //! could replace a newer in-memory value or bring back a deleted profile; the
-//! completion only records the audit event and reports a failure.
+//! completion records the audit event, reports a failure, and, for an auth
+//! profile, runs the keyring steps that depend on the row write and gives the
+//! caller its answer (see [`crate::auth_profile_writes`]). The secret values
+//! of an auth profile never enter a write: `AppState` keeps them on the
+//! foreground until the completion.
 //!
 //! A failed write is reported to the user once. The list keeps the change, so
 //! the next save of that profile stores it again. A failed delete has no such
@@ -29,7 +33,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use dbflux_app::access_write::{AccessWrite, AccessWriteSink};
+use dbflux_app::access_write::{AccessWrite, AccessWriteSink, AccessWriteSubject};
 use dbflux_storage::error::StorageError;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -157,17 +161,30 @@ impl AccessWriteSink for AccessWriter {
     }
 }
 
-/// Records the outcome of a write in `AppState` and reports a failure.
+/// Records the outcome of a write in `AppState`, reports a failure, and gives
+/// an auth profile save its answer. The answer comes last: it is known only
+/// after the keyring steps that depend on the row write, and a failure has
+/// already been reported by then.
 fn complete(
     app_state: &Entity<AppStateEntity>,
     write: &AccessWrite,
     result: Result<(), StorageError>,
     cx: &mut App,
 ) {
-    app_state.update(cx, |state, _| state.finish_access_write(write, &result));
+    let completion = app_state.update(cx, |state, _| state.finish_access_write(write, &result));
 
-    if let Err(error) = result {
-        report_failed_write(write, &error, cx);
+    if let Err(error) = &result {
+        report_failed_write(write, error, cx);
+    }
+
+    let Some(completion) = completion else {
+        return;
+    };
+    let on_done = app_state.update(cx, |state, _| {
+        state.auth_write_completions.take(completion.ticket)
+    });
+    if let Some(on_done) = on_done {
+        on_done(completion.outcome, cx);
     }
 }
 
@@ -181,18 +198,24 @@ fn report_failed_write(write: &AccessWrite, error: &StorageError, cx: &mut App) 
 /// The text of the toast for a write that failed: the save text for a save,
 /// the delete text for a delete.
 fn failed_write_message(write: &AccessWrite, error: &StorageError) -> String {
-    match (write.is_ssh_tunnel(), write.is_save()) {
-        (true, true) => {
+    match (write.subject(), write.is_save()) {
+        (AccessWriteSubject::SshTunnel, true) => {
             dbflux_i18n::t!("settings.ssh_tunnels.error.save_failed", error = error).to_string()
         }
-        (true, false) => {
+        (AccessWriteSubject::SshTunnel, false) => {
             dbflux_i18n::t!("settings.ssh_tunnels.error.delete_failed", error = error).to_string()
         }
-        (false, true) => {
+        (AccessWriteSubject::Proxy, true) => {
             dbflux_i18n::t!("settings.proxies.error.save_failed", error = error).to_string()
         }
-        (false, false) => {
+        (AccessWriteSubject::Proxy, false) => {
             dbflux_i18n::t!("settings.proxies.error.delete_failed", error = error).to_string()
+        }
+        (AccessWriteSubject::AuthProfile, true) => {
+            dbflux_i18n::t!("settings.auth_profiles.error.save_failed", error = error).to_string()
+        }
+        (AccessWriteSubject::AuthProfile, false) => {
+            dbflux_i18n::t!("settings.auth_profiles.error.delete_failed", error = error).to_string()
         }
     }
 }

@@ -44,8 +44,12 @@ use uuid::Uuid;
 
 mod bootstrap;
 
-use crate::access_write::{AccessWrite, AccessWriteAudit, AccessWriteKind, AccessWriteState};
+use crate::access_write::{
+    AccessWrite, AccessWriteAudit, AccessWriteKind, AccessWriteState, AuthProfileSave,
+    AuthWriteOutcome, AuthWriteTicket, PendingAuthWrite,
+};
 use crate::auth_provider_registry::{AuthProviderRegistry, RegistryAuthProviderWrapper};
+use crate::config_loader::AuthProfileRow;
 use crate::config_loader::EditableGlobalHook;
 use crate::rpc_services::ExternalDriverDiagnostic;
 
@@ -270,17 +274,22 @@ impl AppState {
         self.telemetry.as_mut()
     }
 
-    /// Writes a profile's secret-kind field values to the OS keyring under
-    /// per-field references. The matching SQLite rows store only the reference.
+    /// Writes secret-kind field values of an auth profile to the OS keyring
+    /// under per-field references. The matching SQLite rows store only the
+    /// reference.
     ///
     /// Returns `true` only if every secret was actually persisted (vacuously
-    /// true when the profile has none). A `false` result means at least one
-    /// secret could not be written (e.g. the keyring is unavailable) and the
-    /// caller should warn the user.
-    fn persist_auth_secret_fields(&self, profile: &dbflux_core::AuthProfile) -> bool {
+    /// true when there are none). A `false` result means at least one secret
+    /// could not be written (e.g. the keyring is unavailable) and the caller
+    /// should warn the user.
+    fn write_auth_secrets(
+        &self,
+        profile_id: &Uuid,
+        values: &HashMap<String, SecretString>,
+    ) -> bool {
         let mut all_persisted = true;
-        for (field_id, secret) in &profile.secret_fields {
-            let secret_ref = dbflux_core::auth_field_secret_ref(&profile.id, field_id);
+        for (field_id, secret) in values {
+            let secret_ref = dbflux_core::auth_field_secret_ref(profile_id, field_id);
             if !self.facade.secrets.set_by_ref(&secret_ref, secret) {
                 all_persisted = false;
             }
@@ -288,10 +297,10 @@ impl AppState {
         all_persisted
     }
 
-    /// Deletes a profile's secret-kind field values from the OS keyring.
-    fn delete_auth_secret_fields(&self, profile: &dbflux_core::AuthProfile) {
-        for field_id in profile.secret_fields.keys() {
-            let secret_ref = dbflux_core::auth_field_secret_ref(&profile.id, field_id);
+    /// Deletes secret-kind field values of an auth profile from the OS keyring.
+    fn delete_auth_secrets(&self, profile_id: &Uuid, fields: &[String]) {
+        for field_id in fields {
+            let secret_ref = dbflux_core::auth_field_secret_ref(profile_id, field_id);
             self.facade.secrets.delete_by_ref(&secret_ref);
         }
     }
@@ -1499,18 +1508,28 @@ impl AppState {
     /// installed. Without a sink the outcome is recorded at once.
     fn submit_access_write(&mut self, write: crate::access_write::AccessWrite) {
         if let Some(sink) = self.access_writes.sink.clone() {
-            if write.is_save() {
+            if write.holds_back_profile_saves() {
                 self.access_writes.outstanding_saves += 1;
             }
             sink.submit(write);
             return;
         }
 
+        self.run_access_write(&write);
+    }
+
+    /// Runs `write` on the calling thread and completes it. Returns the
+    /// completion of an auth profile save.
+    fn run_access_write(
+        &mut self,
+        write: &crate::access_write::AccessWrite,
+    ) -> Option<crate::access_write::AuthWriteCompletion> {
         let result = write.apply(&self.storage_runtime);
         if let Err(e) = &result {
             log::error!("Failed to store {}: {}", write.audit().object_type, e);
         }
-        self.record_access_write_event(&write, &result);
+
+        self.finish_access_write(write, &result)
     }
 
     /// Records the outcome of a write handed to the sink. The writer calls this
@@ -1519,14 +1538,26 @@ impl AppState {
     ///
     /// Connection profiles saved while the write was outstanding are saved
     /// here, once no save is left outstanding.
+    ///
+    /// For an auth profile write, the keyring steps that depend on the row
+    /// write run here, and only when the row write succeeded: the secrets of a
+    /// save are written, the entries of a field the save dropped are deleted,
+    /// and the entries of a deleted profile are deleted. When the row write
+    /// failed, the keyring is left as it was, so whatever row is stored keeps
+    /// the secrets it refers to. The secret values kept for the write are
+    /// dropped either way. A save returns its outcome for the caller that
+    /// asked for it.
     pub fn finish_access_write(
         &mut self,
         write: &crate::access_write::AccessWrite,
         result: &Result<(), dbflux_storage::error::StorageError>,
-    ) {
+    ) -> Option<crate::access_write::AuthWriteCompletion> {
         self.record_access_write_event(write, result);
+        let completion = write
+            .auth_ticket()
+            .and_then(|ticket| self.complete_auth_write(ticket, result.is_ok()));
 
-        if write.is_save() {
+        if write.holds_back_profile_saves() {
             self.access_writes.outstanding_saves =
                 self.access_writes.outstanding_saves.saturating_sub(1);
         }
@@ -1539,6 +1570,77 @@ impl AppState {
         {
             self.save_profiles();
         }
+
+        completion
+    }
+
+    /// Takes the keyring steps waiting for `ticket` and runs them if the row
+    /// write succeeded.
+    fn complete_auth_write(
+        &mut self,
+        ticket: AuthWriteTicket,
+        row_stored: bool,
+    ) -> Option<crate::access_write::AuthWriteCompletion> {
+        let pending = self.access_writes.pending_auth.remove(&ticket)?;
+
+        match pending {
+            PendingAuthWrite::Save {
+                values,
+                orphaned_fields,
+                profile_id,
+            } => {
+                let outcome = if row_stored {
+                    // The stored row now references exactly the names in
+                    // `values`: every other tracked name is unreferenced,
+                    // including those a failed earlier write left behind.
+                    let mut stale: std::collections::BTreeSet<String> =
+                        orphaned_fields.into_iter().collect();
+                    if let Some(unconfirmed) =
+                        self.access_writes.unconfirmed_orphans.remove(&profile_id)
+                    {
+                        stale.extend(unconfirmed);
+                    }
+                    stale.retain(|name| !values.contains_key(name));
+                    let stale: Vec<String> = stale.into_iter().collect();
+                    self.delete_auth_secrets(&profile_id, &stale);
+                    AuthWriteOutcome::Stored {
+                        secrets_persisted: self.write_auth_secrets(&profile_id, &values),
+                    }
+                } else {
+                    // The stored row still references these fields.
+                    if !orphaned_fields.is_empty() {
+                        self.access_writes
+                            .unconfirmed_orphans
+                            .entry(profile_id)
+                            .or_default()
+                            .extend(orphaned_fields);
+                    }
+                    AuthWriteOutcome::RowNotStored
+                };
+
+                Some(crate::access_write::AuthWriteCompletion { ticket, outcome })
+            }
+            PendingAuthWrite::Delete { fields, profile_id } => {
+                if row_stored {
+                    let mut all: std::collections::BTreeSet<String> = fields.into_iter().collect();
+                    if let Some(unconfirmed) =
+                        self.access_writes.unconfirmed_orphans.remove(&profile_id)
+                    {
+                        all.extend(unconfirmed);
+                    }
+                    let all: Vec<String> = all.into_iter().collect();
+                    self.delete_auth_secrets(&profile_id, &all);
+                }
+
+                None
+            }
+        }
+    }
+
+    /// How many auth profile writes still hold secret values for their
+    /// completion.
+    pub fn pending_auth_write_count(&self) -> usize {
+        self.access_writes.pending_auth.len()
     }
 
     fn record_access_write_event(
@@ -1703,39 +1805,30 @@ impl AppState {
 
     // --- AuthProfileManager ---
 
-    /// Adds a stored auth profile. Returns `true` if its secret-kind fields (if
-    /// any) were persisted to the keyring; `false` means the secret could not be
-    /// stored and the caller should warn the user.
-    pub fn add_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> bool {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
-        self.facade.auth_profiles.items.push(profile.clone());
-        let save_result = crate::config_loader::save_auth_profiles(
-            &self.storage_runtime,
-            &self.facade.auth_profiles.items,
-        );
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
+    /// Adds a stored auth profile. The list changes at once; the row is
+    /// stored by the access write this hands to the sink (or on the calling
+    /// thread when none is installed), and the secret-kind fields reach the
+    /// keyring once the row is stored. The result says whether they did, or
+    /// names the write whose completion will say so.
+    pub fn add_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> AuthProfileSave {
+        let audit = AccessWriteAudit {
+            action: CONFIG_CREATE,
+            object_type: "auth_profile",
+            object_id: profile.id.to_string(),
+            summary: format!("Created auth profile '{}'", profile.name),
         };
+        let pending = PendingAuthWrite::Save {
+            values: profile.secret_fields.clone(),
+            orphaned_fields: Vec::new(),
+            profile_id: profile.id,
+        };
+        let row = AuthProfileRow::from(&profile);
+        self.facade.auth_profiles.items.push(profile);
 
-        self.record_config_event(
-            outcome,
-            CONFIG_CREATE,
-            "auth_profile",
-            profile_id,
-            format!("Created auth profile '{}'", profile_name),
-            error_msg,
-        );
-
-        match save_result {
-            Ok(()) => self.persist_auth_secret_fields(&profile),
-            Err(e) => {
-                log::error!("Failed to save auth profiles: {}", e);
-                false
-            }
-        }
+        self.submit_auth_write(pending, audit, |ticket| AccessWriteKind::SaveAuthProfile {
+            row,
+            ticket,
+        })
     }
 
     pub fn remove_auth_profile(&mut self, idx: usize) -> Option<dbflux_core::AuthProfile> {
@@ -1743,63 +1836,28 @@ impl AppState {
             return None;
         }
         let removed = self.facade.auth_profiles.items.remove(idx);
-        let profile_name = removed.name.clone();
-        let profile_id = removed.id.to_string();
-
-        let save_result = crate::config_loader::save_auth_profiles(
-            &self.storage_runtime,
-            &self.facade.auth_profiles.items,
-        );
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
+        let audit = AccessWriteAudit {
+            action: CONFIG_DELETE,
+            object_type: "auth_profile",
+            object_id: removed.id.to_string(),
+            summary: format!("Deleted auth profile '{}'", removed.name),
         };
+        let pending = PendingAuthWrite::Delete {
+            fields: removed.secret_fields.keys().cloned().collect(),
+            profile_id: removed.id,
+        };
+        let id = removed.id;
 
-        self.record_config_event(
-            outcome,
-            CONFIG_DELETE,
-            "auth_profile",
-            profile_id,
-            format!("Deleted auth profile '{}'", profile_name),
-            error_msg,
-        );
+        self.submit_auth_write(pending, audit, |ticket| {
+            AccessWriteKind::DeleteAuthProfile { id, ticket }
+        });
 
-        match save_result {
-            Ok(()) => self.delete_auth_secret_fields(&removed),
-            Err(e) => log::error!("Failed to save auth profiles after remove: {}", e),
-        }
         Some(removed)
     }
 
-    /// Updates a stored auth profile. Returns `true` if its secret-kind fields
-    /// (if any) were persisted to the keyring; `false` means the secret could
-    /// not be stored and the caller should warn the user. A profile that is not
-    /// present is a no-op and returns `true`.
-    pub fn update_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> bool {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
-
-        // Delete keyring entries for secret fields that the updated profile no
-        // longer carries, so a removed or replaced secret does not linger in the
-        // OS keyring as orphaned credential material.
-        let old_secret_keys: Vec<String> = self
-            .facade
-            .auth_profiles
-            .items
-            .iter()
-            .find(|i| i.id == profile.id)
-            .map(|existing| existing.secret_fields.keys().cloned().collect())
-            .unwrap_or_default();
-
-        for field_id in old_secret_keys
-            .iter()
-            .filter(|key| !profile.secret_fields.contains_key(*key))
-        {
-            let secret_ref = dbflux_core::auth_field_secret_ref(&profile.id, field_id);
-            self.facade.secrets.delete_by_ref(&secret_ref);
-        }
-
+    /// Updates a stored auth profile, like [`Self::add_auth_profile`]. A
+    /// profile that is not present is a no-op reported as stored.
+    pub fn update_auth_profile(&mut self, profile: dbflux_core::AuthProfile) -> AuthProfileSave {
         let Some(existing) = self
             .facade
             .auth_profiles
@@ -1807,35 +1865,69 @@ impl AppState {
             .iter_mut()
             .find(|i| i.id == profile.id)
         else {
-            return true;
+            return AuthProfileSave::Finished(AuthWriteOutcome::Stored {
+                secrets_persisted: true,
+            });
         };
 
-        *existing = profile.clone();
-        let save_result = crate::config_loader::save_auth_profiles(
-            &self.storage_runtime,
-            &self.facade.auth_profiles.items,
-        );
+        // Keyring entries of secret fields that the updated profile no longer
+        // carries are deleted once the new row is stored, so a removed or
+        // replaced secret does not linger as orphaned credential material,
+        // and a failed row write leaves the stored row's secrets in place.
+        // Fields dropped by an earlier update whose row write failed are
+        // folded in when this write completes (`complete_auth_write`), when
+        // it is known which writes failed.
+        let orphaned_fields: Vec<String> = existing
+            .secret_fields
+            .keys()
+            .filter(|key| !profile.secret_fields.contains_key(*key))
+            .cloned()
+            .collect();
 
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
+        let audit = AccessWriteAudit {
+            action: CONFIG_UPDATE,
+            object_type: "auth_profile",
+            object_id: profile.id.to_string(),
+            summary: format!("Updated auth profile '{}'", profile.name),
         };
+        let pending = PendingAuthWrite::Save {
+            values: profile.secret_fields.clone(),
+            orphaned_fields,
+            profile_id: profile.id,
+        };
+        let row = AuthProfileRow::from(&profile);
+        *existing = profile;
 
-        self.record_config_event(
-            outcome,
-            CONFIG_UPDATE,
-            "auth_profile",
-            profile_id,
-            format!("Updated auth profile '{}'", profile_name),
-            error_msg,
-        );
+        self.submit_auth_write(pending, audit, |ticket| AccessWriteKind::SaveAuthProfile {
+            row,
+            ticket,
+        })
+    }
 
-        match save_result {
-            Ok(()) => self.persist_auth_secret_fields(&profile),
-            Err(e) => {
-                log::error!("Failed to save auth profiles: {}", e);
-                false
-            }
+    /// Hands one auth profile write to the sink, keeping `pending` on the
+    /// foreground until the write completes; or, with no sink, runs it here.
+    fn submit_auth_write(
+        &mut self,
+        pending: PendingAuthWrite,
+        audit: AccessWriteAudit,
+        kind: impl FnOnce(AuthWriteTicket) -> AccessWriteKind,
+    ) -> AuthProfileSave {
+        let ticket = AuthWriteTicket(self.access_writes.next_auth_ticket);
+        self.access_writes.next_auth_ticket += 1;
+        self.access_writes.pending_auth.insert(ticket, pending);
+        let write = AccessWrite::new(kind(ticket), audit);
+
+        if self.access_writes.sink.is_some() {
+            self.submit_access_write(write);
+            return AuthProfileSave::Deferred(ticket);
+        }
+
+        match self.run_access_write(&write) {
+            Some(completion) => AuthProfileSave::Finished(completion.outcome),
+            // A delete has no outcome of its own.
+            None => AuthProfileSave::Finished(AuthWriteOutcome::Stored {
+                secrets_persisted: true,
+            }),
         }
     }
 
@@ -3914,6 +4006,8 @@ mod tests {
     mod pending_approvals;
 
     mod query_cancel;
+
+    mod auth_profile_writes;
 
     #[test]
     fn profile_session_generation_absent_profile_is_none() {

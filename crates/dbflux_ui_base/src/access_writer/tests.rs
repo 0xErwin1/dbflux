@@ -752,3 +752,581 @@ fn the_drain_does_not_complete_a_write_the_flush_took(cx: &mut TestAppContext) {
     assert_eq!(fixture.writer.writes_made(), 1);
     assert_eq!(error_count(&fixture, cx), 0);
 }
+
+// --- Auth profiles: the row off the foreground, the keyring steps at completion ---
+
+mod auth_profiles {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use dbflux_app::access_write::AuthWriteOutcome;
+    use dbflux_core::secrecy::{ExposeSecret, SecretString};
+    use dbflux_core::{AuthProfile, DbError, SecretStore, auth_field_secret_ref};
+
+    use super::*;
+    use crate::auth_profile_writes::{add_auth_profile, update_auth_profile};
+
+    #[derive(Default)]
+    struct KeyringState {
+        values: Mutex<HashMap<String, String>>,
+        refuse_writes: AtomicBool,
+    }
+
+    impl KeyringState {
+        /// The stored values; a poisoned lock still holds usable values.
+        fn guard(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+            self.values
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    struct FakeKeyring(Arc<KeyringState>);
+
+    impl SecretStore for FakeKeyring {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn get(&self, secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+            Ok(self
+                .0
+                .guard()
+                .get(secret_ref)
+                .map(|value| SecretString::from(value.clone())))
+        }
+
+        fn set(&self, secret_ref: &str, value: &SecretString) -> Result<(), DbError> {
+            if self.0.refuse_writes.load(Ordering::SeqCst) {
+                return Err(DbError::IoError(std::io::Error::other("keyring locked")));
+            }
+            self.0
+                .guard()
+                .insert(secret_ref.to_string(), value.expose_secret().to_string());
+            Ok(())
+        }
+
+        fn delete(&self, secret_ref: &str) -> Result<(), DbError> {
+            self.0.guard().remove(secret_ref);
+            Ok(())
+        }
+    }
+
+    type Outcomes = Rc<RefCell<Vec<AuthWriteOutcome>>>;
+
+    struct AuthFixture {
+        base: Fixture,
+        keyring: Arc<KeyringState>,
+        outcomes: Outcomes,
+    }
+
+    fn auth_fixture(cx: &mut TestAppContext) -> AuthFixture {
+        let base = fixture(cx);
+        let keyring = Arc::new(KeyringState::default());
+        cx.update(|cx| {
+            base.app_state.update(cx, |state, _| {
+                *state.secret_store().write().expect("secret store lock") =
+                    Box::new(FakeKeyring(keyring.clone()));
+            });
+        });
+
+        AuthFixture {
+            base,
+            keyring,
+            outcomes: Rc::default(),
+        }
+    }
+
+    impl AuthFixture {
+        fn add(&self, profile: &AuthProfile, cx: &mut TestAppContext) {
+            let outcomes = self.outcomes.clone();
+            cx.update(|cx| {
+                add_auth_profile(
+                    &self.base.app_state,
+                    profile.clone(),
+                    cx,
+                    move |outcome, _| outcomes.borrow_mut().push(outcome),
+                )
+            });
+        }
+
+        fn update(&self, profile: &AuthProfile, cx: &mut TestAppContext) {
+            let outcomes = self.outcomes.clone();
+            cx.update(|cx| {
+                update_auth_profile(
+                    &self.base.app_state,
+                    profile.clone(),
+                    cx,
+                    move |outcome, _| outcomes.borrow_mut().push(outcome),
+                )
+            });
+        }
+
+        fn remove_first(&self, cx: &mut TestAppContext) {
+            run(&self.base, cx, |state| {
+                state.remove_auth_profile(0);
+            });
+        }
+
+        fn stored_profiles(&self, cx: &mut TestAppContext) -> Vec<AuthProfile> {
+            stored(&self.base, cx).auth_profiles
+        }
+
+        fn holds(&self, id: Uuid, field: &str, value: &str) -> bool {
+            self.keyring
+                .values
+                .lock()
+                .expect("keyring values")
+                .get(&auth_field_secret_ref(&id, field))
+                .is_some_and(|stored| stored == value)
+        }
+
+        fn keyring_is_empty(&self) -> bool {
+            self.keyring
+                .values
+                .lock()
+                .expect("keyring values")
+                .is_empty()
+        }
+    }
+
+    fn profile(name: &str, secrets: &[(&str, &str)]) -> AuthProfile {
+        AuthProfile {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            provider_id: "custom".to_string(),
+            fields: HashMap::from([("region".to_string(), "eu-west-1".to_string())]),
+            secret_fields: secrets
+                .iter()
+                .map(|(field, value)| (field.to_string(), SecretString::from(value.to_string())))
+                .collect(),
+            enabled: true,
+            read_only: false,
+            dangling_origin: None,
+        }
+    }
+
+    const STORED: AuthWriteOutcome = AuthWriteOutcome::Stored {
+        secrets_persisted: true,
+    };
+
+    fn auth_audit(
+        fixture: &Fixture,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, String, Option<String>)> {
+        let path = cx.update(|cx| {
+            fixture
+                .app_state
+                .read(cx)
+                .storage_runtime()
+                .dbflux_db_path()
+                .to_path_buf()
+        });
+        let mut events: Vec<(String, String, Option<String>)> = StorageRuntime::for_path(path)
+            .expect("reopen the database")
+            .audit()
+            .expect("audit repository")
+            .query(&AuditQueryFilter::default())
+            .expect("query audit")
+            .into_iter()
+            .filter(|event| event.object_type.as_deref() == Some("auth_profile"))
+            .map(|event| {
+                (
+                    event.action.unwrap_or_default(),
+                    event.outcome.unwrap_or_default(),
+                    event.summary,
+                )
+            })
+            .collect();
+        events.sort();
+        events
+    }
+
+    /// The list has the profile at once; the row and the secret reach storage
+    /// only when the executor runs, the secret after the row.
+    #[gpui::test]
+    fn an_auth_profile_reaches_storage_only_after_the_executor_runs(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let added = profile("corp", &[("token", "fake-one")]);
+
+        fixture.add(&added, cx);
+
+        assert_eq!(
+            run(&fixture.base, cx, |state| state.list_auth_profiles().len()),
+            1
+        );
+        assert!(fixture.stored_profiles(cx).is_empty());
+        assert!(fixture.keyring_is_empty());
+        assert_eq!(fixture.base.writer.writes_made(), 0);
+        assert!(fixture.outcomes.borrow().is_empty(), "no answer yet");
+
+        cx.run_until_parked();
+
+        assert_eq!(fixture.stored_profiles(cx).len(), 1);
+        assert!(fixture.holds(added.id, "token", "fake-one"));
+        assert_eq!(*fixture.outcomes.borrow(), vec![STORED]);
+        assert_eq!(
+            fixture.base.writer.writes_made(),
+            1,
+            "one write per request"
+        );
+        assert_eq!(error_count(&fixture.base, cx), 0);
+    }
+
+    #[gpui::test]
+    fn the_callback_learns_that_the_keyring_refused_the_secret(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        fixture.keyring.refuse_writes.store(true, Ordering::SeqCst);
+
+        fixture.add(&profile("corp", &[("token", "fake-one")]), cx);
+        cx.run_until_parked();
+
+        assert_eq!(
+            *fixture.outcomes.borrow(),
+            vec![AuthWriteOutcome::Stored {
+                secrets_persisted: false
+            }]
+        );
+        assert_eq!(fixture.stored_profiles(cx).len(), 1);
+    }
+
+    /// A failed row write stores no secret, is reported once, and tells the
+    /// callback the row is not stored.
+    #[gpui::test]
+    fn a_failed_row_write_is_reported_once_and_stores_no_secret(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        refuse_writes_to("cfg_auth_profiles", &fixture.base, cx);
+
+        fixture.add(&profile("corp", &[("token", "fake-one")]), cx);
+        cx.run_until_parked();
+
+        assert_eq!(
+            *fixture.outcomes.borrow(),
+            vec![AuthWriteOutcome::RowNotStored]
+        );
+        assert!(fixture.keyring_is_empty());
+        assert!(fixture.stored_profiles(cx).is_empty());
+        assert_eq!(error_count(&fixture.base, cx), 1, "reported once");
+        assert_eq!(
+            run(&fixture.base, cx, |state| state.list_auth_profiles().len()),
+            1,
+            "the list keeps the profile"
+        );
+    }
+
+    #[gpui::test]
+    fn an_update_whose_row_write_fails_keeps_the_previous_secrets(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let original = profile("corp", &[("token", "fake-one"), ("extra", "fake-two")]);
+        fixture.add(&original, cx);
+        cx.run_until_parked();
+        refuse_writes_to("cfg_auth_profile_fields", &fixture.base, cx);
+
+        let mut edited = original.clone();
+        edited.name = "renamed".to_string();
+        edited.secret_fields.remove("extra");
+        edited.secret_fields.insert(
+            "token".to_string(),
+            SecretString::from("fake-three".to_string()),
+        );
+        fixture.update(&edited, cx);
+        cx.run_until_parked();
+
+        assert_eq!(fixture.stored_profiles(cx)[0].name, "corp");
+        assert!(fixture.holds(original.id, "token", "fake-one"));
+        assert!(fixture.holds(original.id, "extra", "fake-two"));
+        assert_eq!(error_count(&fixture.base, cx), 1);
+    }
+
+    #[gpui::test]
+    fn a_remove_deletes_the_row_and_the_keyring_entries(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let original = profile("corp", &[("token", "fake-one")]);
+        fixture.add(&original, cx);
+        cx.run_until_parked();
+
+        fixture.remove_first(cx);
+
+        assert_eq!(
+            fixture.stored_profiles(cx).len(),
+            1,
+            "waits for the executor"
+        );
+        assert!(fixture.holds(original.id, "token", "fake-one"));
+
+        cx.run_until_parked();
+
+        assert!(fixture.stored_profiles(cx).is_empty());
+        assert!(fixture.keyring_is_empty());
+        assert_eq!(error_count(&fixture.base, cx), 0);
+    }
+
+    /// A failed row delete is reported with the delete text, and the stored
+    /// row keeps its secret.
+    #[gpui::test]
+    fn a_failed_row_delete_is_reported_and_keeps_the_secret(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let original = profile("corp", &[("token", "fake-one")]);
+        fixture.add(&original, cx);
+        cx.run_until_parked();
+        let path = cx.update(|cx| {
+            fixture
+                .base
+                .app_state
+                .read(cx)
+                .storage_runtime()
+                .dbflux_db_path()
+                .to_path_buf()
+        });
+        dbflux_storage::test_support::execute_batch_at(
+            &path,
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON cfg_auth_profiles \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("install trigger");
+
+        fixture.remove_first(cx);
+        cx.run_until_parked();
+
+        assert_eq!(error_count(&fixture.base, cx), 1);
+        assert_eq!(fixture.stored_profiles(cx).len(), 1);
+        assert!(fixture.holds(original.id, "token", "fake-one"));
+    }
+
+    #[gpui::test]
+    fn two_updates_end_with_the_last_ones_row_and_secret(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let original = profile("corp", &[("token", "fake-one")]);
+        fixture.add(&original, cx);
+        cx.run_until_parked();
+
+        let mut first = original.clone();
+        first.name = "first".to_string();
+        first.secret_fields.clear();
+        let mut second = original.clone();
+        second.name = "second".to_string();
+        second.secret_fields.insert(
+            "token".to_string(),
+            SecretString::from("fake-two".to_string()),
+        );
+        fixture.update(&first, cx);
+        fixture.update(&second, cx);
+        cx.run_until_parked();
+
+        assert_eq!(fixture.stored_profiles(cx)[0].name, "second");
+        assert!(fixture.holds(original.id, "token", "fake-two"));
+        assert_eq!(fixture.outcomes.borrow().len(), 3, "one answer per request");
+    }
+
+    #[gpui::test]
+    fn an_update_then_a_remove_ends_removed_without_keyring_entries(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let original = profile("corp", &[("token", "fake-one")]);
+        fixture.add(&original, cx);
+        cx.run_until_parked();
+
+        let mut edited = original.clone();
+        edited.name = "edited".to_string();
+        fixture.update(&edited, cx);
+        fixture.remove_first(cx);
+        cx.run_until_parked();
+
+        assert!(fixture.stored_profiles(cx).is_empty());
+        assert!(fixture.keyring_is_empty());
+    }
+
+    /// Quitting with a write in flight stores it, runs its keyring step and
+    /// its callback, and the drain does not complete it a second time.
+    #[gpui::test]
+    fn quitting_with_an_auth_write_in_flight_completes_it(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        cx.update(|cx| {
+            fixture
+                .base
+                .app_state
+                .read(cx)
+                .audit_service()
+                .set_enabled(true)
+        });
+        let added = profile("corp", &[("token", "fake-one")]);
+        fixture.add(&added, cx);
+        let in_flight = fixture
+            .base
+            .writer
+            .begin_next()
+            .expect("the drain owns the write");
+
+        cx.update(|cx| fixture.base.writer.flush(&fixture.base.app_state, cx));
+
+        assert_eq!(fixture.stored_profiles(cx).len(), 1);
+        assert!(fixture.holds(added.id, "token", "fake-one"));
+        assert_eq!(*fixture.outcomes.borrow(), vec![STORED]);
+        assert_eq!(auth_audit(&fixture.base, cx).len(), 1);
+        assert!(
+            !fixture.base.writer.finish(in_flight.seq),
+            "the flush took it"
+        );
+
+        cx.run_until_parked();
+
+        assert_eq!(auth_audit(&fixture.base, cx).len(), 1, "recorded once");
+        assert_eq!(fixture.outcomes.borrow().len(), 1, "answered once");
+        assert_eq!(
+            run(&fixture.base, cx, |state| state.pending_auth_write_count()),
+            0
+        );
+    }
+
+    /// Writes still queued at quit are stored in request order, each with its
+    /// keyring step: the last of two updates wins, and a queued remove ends
+    /// with no row and no entries.
+    #[gpui::test]
+    fn quitting_with_queued_auth_writes_stores_them_in_order(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let original = profile("corp", &[("token", "fake-one")]);
+        fixture.add(&original, cx);
+        cx.run_until_parked();
+
+        let mut edited = original.clone();
+        edited.name = "edited".to_string();
+        edited.secret_fields.insert(
+            "token".to_string(),
+            SecretString::from("fake-two".to_string()),
+        );
+        fixture.update(&edited, cx);
+        let other = profile("other", &[("key", "fake-three")]);
+        fixture.add(&other, cx);
+        fixture.remove_first(cx);
+
+        cx.update(|cx| fixture.base.writer.flush(&fixture.base.app_state, cx));
+
+        let stored_names: Vec<String> = fixture
+            .stored_profiles(cx)
+            .into_iter()
+            .map(|stored| stored.name)
+            .collect();
+        assert_eq!(stored_names, vec!["other"]);
+        assert!(fixture.holds(other.id, "key", "fake-three"));
+        assert!(!fixture.holds(original.id, "token", "fake-two"));
+        assert_eq!(
+            run(&fixture.base, cx, |state| state.pending_auth_write_count()),
+            0,
+            "no secret value is kept after the flush"
+        );
+    }
+
+    /// The failed update is in flight and the removal queued when the app
+    /// quits: the flush leaves no keyring entry of the removed profile.
+    #[gpui::test]
+    fn quitting_with_a_failed_update_in_flight_and_a_remove_queued_leaves_no_entry(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = auth_fixture(cx);
+        let original = profile("corp", &[("token", "fake-one"), ("extra", "fake-two")]);
+        fixture.add(&original, cx);
+        cx.run_until_parked();
+        refuse_writes_to("cfg_auth_profile_fields", &fixture.base, cx);
+
+        let mut edited = original.clone();
+        edited.secret_fields.remove("extra");
+        fixture.update(&edited, cx);
+        let _in_flight = fixture
+            .base
+            .writer
+            .begin_next()
+            .expect("the drain owns the update");
+        fixture.remove_first(cx);
+
+        cx.update(|cx| fixture.base.writer.flush(&fixture.base.app_state, cx));
+
+        assert!(fixture.stored_profiles(cx).is_empty());
+        assert!(fixture.keyring_is_empty());
+    }
+
+    #[gpui::test]
+    fn the_audit_event_of_an_auth_write_carries_its_outcome(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        cx.update(|cx| {
+            fixture
+                .base
+                .app_state
+                .read(cx)
+                .audit_service()
+                .set_enabled(true)
+        });
+        let kept = profile("kept", &[]);
+        fixture.add(&kept, cx);
+        assert!(
+            auth_audit(&fixture.base, cx).is_empty(),
+            "no event before the outcome is known"
+        );
+        cx.run_until_parked();
+        refuse_writes_to("cfg_auth_profiles", &fixture.base, cx);
+        fixture.add(&profile("unlucky", &[]), cx);
+        cx.run_until_parked();
+
+        let events = auth_audit(&fixture.base, cx);
+
+        assert_eq!(
+            events,
+            vec![
+                (
+                    "config_create".to_string(),
+                    "failure".to_string(),
+                    Some("Created auth profile 'unlucky'".to_string())
+                ),
+                (
+                    "config_create".to_string(),
+                    "success".to_string(),
+                    Some("Created auth profile 'kept'".to_string())
+                ),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn an_auth_write_does_not_hold_back_a_connection_profile_save(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        fixture.add(&profile("corp", &[]), cx);
+        let connection = ConnectionProfile::new("pg", DbConfig::default_postgres());
+
+        run(&fixture.base, cx, |state| {
+            state.add_profile_in_folder(connection.clone(), None)
+        });
+
+        assert_eq!(
+            stored(&fixture.base, cx).profiles.len(),
+            1,
+            "the profile is stored before the executor ran"
+        );
+    }
+
+    /// The text of a failed auth write names the auth profile and the action.
+    #[gpui::test]
+    fn failed_auth_writes_report_with_their_own_texts(cx: &mut TestAppContext) {
+        let fixture = auth_fixture(cx);
+        let sink = Arc::new(RecordingSink::default());
+        cx.update(|cx| {
+            fixture.base.app_state.update(cx, |state, _| {
+                state.defer_access_writes(sink.clone());
+                state.add_auth_profile(profile("corp", &[]));
+                state.remove_auth_profile(0);
+            });
+        });
+        let writes = sink.0.lock().expect("recorded writes").clone();
+        let error = dbflux_storage::error::StorageError::Data("boom".to_string());
+
+        let texts: Vec<String> = writes
+            .iter()
+            .map(|write| super::super::failed_write_message(write, &error))
+            .collect();
+
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].starts_with("Failed to save the auth profile"));
+        assert!(texts[1].starts_with("Failed to delete the auth profile"));
+        assert!(texts.iter().all(|text| text.contains("boom")));
+    }
+}

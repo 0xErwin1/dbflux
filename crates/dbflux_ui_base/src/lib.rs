@@ -9,6 +9,7 @@
 pub mod access_writer;
 pub mod app_state_entity;
 pub mod async_ext;
+pub mod auth_profile_writes;
 pub mod child_environment;
 pub mod dashboard_manager;
 pub mod driver_settings_writer;

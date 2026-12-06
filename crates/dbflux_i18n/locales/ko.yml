@@ -5465,6 +5465,8 @@ settings:
     inherited_from_named: "%{trigger} '%{name}'에서 상속되었습니다."
     error:
       secret_store_failed: 프로필의 비밀을 저장하지 못했습니다(OS 키링이 잠겨 있거나 사용할 수 없을 수 있음). 다시 시작하면 유지되지 않습니다.
+      save_failed: "인증 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "인증 프로필을 삭제하지 못했습니다: %{error}"
       write_config_failed: "프로필을 구성에 쓰지 못했습니다: %{error}"
   mcp:
     badge:

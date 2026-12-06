@@ -926,6 +926,51 @@ fn value_ref_to_dto(
     }
 }
 
+/// What the database stores of an auth profile: the row, its plain fields,
+/// and the names of its secret fields. The secret values themselves are never
+/// part of it: they live in the OS keyring, and this value crosses threads and
+/// is printed in audit and debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthProfileRow {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub provider_id: String,
+    pub enabled: bool,
+    pub fields: std::collections::HashMap<String, String>,
+    pub secret_field_names: std::collections::BTreeSet<String>,
+}
+
+impl From<&dbflux_core::AuthProfile> for AuthProfileRow {
+    fn from(profile: &dbflux_core::AuthProfile) -> Self {
+        Self {
+            id: profile.id,
+            name: profile.name.clone(),
+            provider_id: profile.provider_id.clone(),
+            enabled: profile.enabled,
+            fields: profile.fields.clone(),
+            secret_field_names: profile.secret_fields.keys().cloned().collect(),
+        }
+    }
+}
+
+/// Field values may hold legacy plaintext secrets, so only names are printed.
+impl std::fmt::Debug for AuthProfileRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut field_names: Vec<&String> = self.fields.keys().collect();
+        field_names.sort();
+
+        formatter
+            .debug_struct("AuthProfileRow")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("provider_id", &self.provider_id)
+            .field("enabled", &self.enabled)
+            .field("field_names", &field_names)
+            .field("secret_field_names", &self.secret_field_names)
+            .finish()
+    }
+}
+
 pub fn save_auth_profiles(
     runtime: &StorageRuntime,
     profiles: &[dbflux_core::AuthProfile],
@@ -934,45 +979,13 @@ pub fn save_auth_profiles(
 
     // Propagate read errors from the repository.
     let existing_rows = repo.all()?;
-    let existing_ids: std::collections::HashSet<_> =
-        existing_rows.iter().map(|d| d.id.clone()).collect();
 
     // Build the full set of IDs present in the desired state.
     let desired_ids: std::collections::HashSet<_> =
         profiles.iter().map(|p| p.id.to_string()).collect();
 
     for profile in profiles {
-        let dto = dbflux_storage::repositories::auth_profiles::AuthProfileDto {
-            id: profile.id.to_string(),
-            name: profile.name.clone(),
-            provider_id: profile.provider_id.clone(),
-            enabled: profile.enabled,
-            created_at: String::new(),
-            updated_at: String::new(),
-            dangling_origin: None,
-        };
-
-        // Secret-kind fields are persisted as keyring-reference markers only;
-        // the values themselves are written to the keyring by the caller
-        // (AppState), never to SQLite. `fields` already excludes them.
-        let secret_refs: std::collections::HashMap<String, String> = profile
-            .secret_fields
-            .keys()
-            .map(|key| {
-                (
-                    key.clone(),
-                    dbflux_core::auth_field_secret_ref(&profile.id, key),
-                )
-            })
-            .collect();
-
-        if existing_ids.contains(&dto.id) {
-            repo.update(&dto)?;
-        } else {
-            repo.insert(&dto)?;
-        }
-
-        repo.set_fields_and_secrets(&dto.id, &profile.fields, &secret_refs)?;
+        save_auth_profile_to(&repo, &AuthProfileRow::from(profile))?;
     }
 
     // Delete profiles that are in DB but not in the desired state. Rows with an
@@ -988,6 +1001,77 @@ pub fn save_auth_profiles(
     }
 
     Ok(())
+}
+
+/// Upserts one auth profile with its field rows in one transaction. Never
+/// deletes anything.
+pub fn save_auth_profile(
+    runtime: &StorageRuntime,
+    profile: &AuthProfileRow,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    save_auth_profile_to(&runtime.auth_profiles(), profile)
+}
+
+/// [`save_auth_profile`] through a connection of its own to the database at
+/// `db_path`: the repository connection of a [`StorageRuntime`] cannot leave
+/// the thread that owns it, so a write made on a background thread opens its
+/// own.
+pub fn save_auth_profile_at(
+    db_path: &std::path::Path,
+    profile: &AuthProfileRow,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::auth_profiles::AuthProfileRepository::open_at(db_path)?;
+
+    save_auth_profile_to(&repo, profile)
+}
+
+/// Deletes the auth profile row `id` and, by cascade, its field rows.
+pub fn delete_auth_profile(
+    runtime: &StorageRuntime,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    runtime.auth_profiles().delete(&id.to_string())
+}
+
+/// [`delete_auth_profile`] through a connection of its own to `db_path`.
+pub fn delete_auth_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    dbflux_storage::repositories::auth_profiles::AuthProfileRepository::open_at(db_path)?
+        .delete(&id.to_string())
+}
+
+fn save_auth_profile_to(
+    repo: &dbflux_storage::repositories::auth_profiles::AuthProfileRepository,
+    profile: &AuthProfileRow,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let dto = dbflux_storage::repositories::auth_profiles::AuthProfileDto {
+        id: profile.id.to_string(),
+        name: profile.name.clone(),
+        provider_id: profile.provider_id.clone(),
+        enabled: profile.enabled,
+        created_at: String::new(),
+        updated_at: String::new(),
+        dangling_origin: None,
+    };
+
+    // Secret-kind fields are persisted as keyring-reference markers only;
+    // the values themselves are written to the keyring by the caller
+    // (AppState), never to SQLite. `fields` already excludes them.
+    let secret_refs: std::collections::HashMap<String, String> = profile
+        .secret_field_names
+        .iter()
+        .map(|key| {
+            (
+                key.clone(),
+                dbflux_core::auth_field_secret_ref(&profile.id, key),
+            )
+        })
+        .collect();
+
+    repo.save_with_fields(&dto, &profile.fields, &secret_refs)
 }
 
 pub fn save_proxy_profiles(
@@ -4349,10 +4433,12 @@ mod tests {
     mod round_trips {
         use super::command_hook;
         use crate::config_loader::{
-            HookDefinitionSave, delete_proxy_profile_at, delete_ssh_tunnel_at, load_config,
-            save_auth_profiles, save_driver_settings, save_driver_settings_at,
-            save_hook_definitions, save_profiles, save_proxy_profile, save_proxy_profile_at,
-            save_proxy_profiles, save_ssh_tunnel, save_ssh_tunnel_at, save_ssh_tunnels,
+            AuthProfileRow, HookDefinitionSave, delete_auth_profile, delete_auth_profile_at,
+            delete_proxy_profile_at, delete_ssh_tunnel_at, load_config, save_auth_profile,
+            save_auth_profile_at, save_auth_profiles, save_driver_settings,
+            save_driver_settings_at, save_hook_definitions, save_profiles, save_proxy_profile,
+            save_proxy_profile_at, save_proxy_profiles, save_ssh_tunnel, save_ssh_tunnel_at,
+            save_ssh_tunnels,
         };
         use dbflux_core::{
             AccessKind, AuthProfile, ConnectionEnvironment, ConnectionHookBindings,
@@ -4945,6 +5031,190 @@ mod tests {
             save_auth_profiles(runtime, std::slice::from_ref(&auth_profile))
                 .expect("save auth profile");
             auth_profile
+        }
+
+        fn auth_profile(name: &str, secret_keys: &[&str]) -> AuthProfile {
+            AuthProfile {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+                provider_id: "custom".to_string(),
+                fields: HashMap::from([("region".to_string(), "eu-west-1".to_string())]),
+                secret_fields: secret_keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            key.to_string(),
+                            dbflux_core::secrecy::SecretString::from("fake-value"),
+                        )
+                    })
+                    .collect(),
+                enabled: true,
+                read_only: false,
+                dangling_origin: None,
+            }
+        }
+
+        fn stored_auth_ids(runtime: &StorageRuntime) -> Vec<Uuid> {
+            let mut ids: Vec<Uuid> = load_config(&fresh_reader(runtime))
+                .expect("load configuration")
+                .auth_profiles
+                .iter()
+                .map(|candidate| candidate.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        #[test]
+        fn the_path_taking_auth_profile_save_stores_what_the_runtime_taking_one_stores() {
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+            let profile = auth_profile("corp", &["token"]);
+            let row = AuthProfileRow::from(&profile);
+
+            save_auth_profile(&by_runtime, &row).expect("save by runtime");
+            save_auth_profile_at(by_path.dbflux_db_path(), &row).expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.auth_profiles.len(), 1);
+            assert_eq!(from_path.auth_profiles[0].id, profile.id);
+            assert_eq!(from_path.auth_profiles[0].name, "corp");
+            assert_eq!(from_path.auth_profiles[0].fields, profile.fields);
+            assert_eq!(
+                from_path.auth_profiles[0].fields,
+                from_runtime.auth_profiles[0].fields
+            );
+        }
+
+        /// A secret field is stored as the keyring reference only.
+        #[test]
+        fn an_auth_profile_secret_field_is_stored_as_its_reference() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let profile = auth_profile("corp", &["token"]);
+
+            save_auth_profile_at(writer.dbflux_db_path(), &AuthProfileRow::from(&profile))
+                .expect("save");
+
+            let rows = writer
+                .auth_profiles()
+                .fields_repo()
+                .get_for_profile(&profile.id.to_string())
+                .expect("field rows");
+            let token = rows
+                .iter()
+                .find(|row| row.field_key == "token")
+                .expect("secret marker row");
+            assert_eq!(token.value_kind, "secret");
+            assert!(token.value_text.is_none());
+            assert_eq!(
+                token.value_secret_ref.as_deref(),
+                Some(dbflux_core::auth_field_secret_ref(&profile.id, "token").as_str())
+            );
+        }
+
+        /// Saving one profile writes that record only: the others stay, and a
+        /// stored row missing from the request is not deleted.
+        #[test]
+        fn saving_one_auth_profile_leaves_the_others_untouched() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let first = auth_profile("first", &[]);
+            let second = auth_profile("second", &[]);
+            save_auth_profiles(&writer, &[first.clone(), second.clone()]).expect("seed");
+
+            let mut renamed = first.clone();
+            renamed.name = "renamed".to_string();
+            save_auth_profile_at(writer.dbflux_db_path(), &AuthProfileRow::from(&renamed))
+                .expect("save one");
+
+            let loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .auth_profiles;
+            let names: std::collections::BTreeSet<String> = loaded
+                .iter()
+                .map(|candidate| candidate.name.clone())
+                .collect();
+            assert_eq!(
+                names,
+                std::collections::BTreeSet::from(["renamed".to_string(), "second".to_string()])
+            );
+        }
+
+        #[test]
+        fn deleting_an_auth_profile_removes_its_row_and_fields_only() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let doomed = auth_profile("doomed", &["token"]);
+            let kept = auth_profile("kept", &[]);
+            save_auth_profiles(&writer, &[doomed.clone(), kept.clone()]).expect("seed");
+
+            delete_auth_profile_at(writer.dbflux_db_path(), doomed.id).expect("delete by path");
+
+            assert_eq!(stored_auth_ids(&writer), vec![kept.id]);
+            assert!(
+                writer
+                    .auth_profiles()
+                    .fields_repo()
+                    .get_for_profile(&doomed.id.to_string())
+                    .expect("field rows")
+                    .is_empty()
+            );
+
+            delete_auth_profile(&writer, kept.id).expect("delete by runtime");
+            assert!(stored_auth_ids(&writer).is_empty());
+        }
+
+        /// Connection profiles reference auth profiles by id with no foreign
+        /// key (migration 011), so a connection profile saves whether or not
+        /// the auth profile row is stored yet, in either order.
+        #[test]
+        fn a_connection_profile_saves_with_an_auth_profile_row_that_is_not_stored() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let auth_id = Uuid::new_v4();
+            let mut profile = ConnectionProfile::new("pg", DbConfig::default_postgres());
+            profile.auth_profile_id = Some(auth_id);
+
+            save_profiles(&writer, std::slice::from_ref(&profile))
+                .expect("save the profile before its auth profile");
+            save_auth_profile_at(
+                writer.dbflux_db_path(),
+                &AuthProfileRow::from(&AuthProfile {
+                    id: auth_id,
+                    ..auth_profile("late", &[])
+                }),
+            )
+            .expect("save the auth profile afterwards");
+            delete_auth_profile_at(writer.dbflux_db_path(), auth_id).expect("delete it again");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load");
+            assert_eq!(loaded.profiles.len(), 1);
+            assert_eq!(loaded.profiles[0].auth_profile_id, Some(auth_id));
+        }
+
+        /// The whole-collection save keeps deleting the rows missing from the
+        /// given set and keeps skipping rows with an invalid id.
+        #[test]
+        fn the_whole_collection_save_still_deletes_the_missing_rows() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let kept = auth_profile("kept", &[]);
+            let dropped = auth_profile("dropped", &[]);
+            save_auth_profiles(&writer, &[kept.clone(), dropped]).expect("seed");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "INSERT INTO cfg_auth_profiles (id, name, provider_id, enabled) \
+                 VALUES ('not-a-uuid', 'invalid', 'custom', 1)",
+            )
+            .expect("insert a row with an invalid id");
+
+            save_auth_profiles(&writer, std::slice::from_ref(&kept)).expect("save");
+
+            assert_eq!(stored_auth_ids(&writer), vec![kept.id]);
+            let invalid = dbflux_storage::test_support::query_column(
+                &writer,
+                "SELECT id FROM cfg_auth_profiles WHERE id = 'not-a-uuid'",
+                &[],
+            )
+            .expect("read the invalid row");
+            assert_eq!(invalid.len(), 1, "a row with an invalid id is left alone");
         }
 
         #[test]

@@ -5466,6 +5466,8 @@ settings:
     inherited_from_named: "Heredado de %{trigger} '%{name}'."
     error:
       secret_store_failed: "No se pudo almacenar el secreto del perfil (el llavero del sistema operativo puede estar bloqueado o no disponible) y no persistirá tras reiniciar."
+      save_failed: "No se pudo guardar el perfil de autenticación: %{error}"
+      delete_failed: "No se pudo eliminar el perfil de autenticación: %{error}"
       write_config_failed: "No se pudo escribir el perfil en la configuración: %{error}"
   mcp:
     badge:
