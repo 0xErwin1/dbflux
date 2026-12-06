@@ -5480,6 +5480,8 @@ settings:
       schema_add_constraint: "Agregar restricción"
       schema_rename_table: "Renombrar tabla"
       schema_revert_row: "Revertir fila"
+      schema_review_changes: "Revisar cambios del esquema"
+      schema_review_group_by: "Agrupar la revisión por tabla u orden de aplicación"
       extend_select_left: Extender selección a la izquierda
       extend_select_right: Extender selección a la derecha
       move_to_row_start: Ir al inicio de la fila

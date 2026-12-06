@@ -196,11 +196,11 @@ pub fn node_body(rows: impl IntoIterator<Item = impl IntoElement>) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AbsoluteLength, DefiniteLength, Length, hsla};
+    use gpui::{AbsoluteLength, DefiniteLength, Length, black};
 
     #[test]
     fn separator_is_a_filled_one_pixel_quad() {
-        let color = hsla(0.5, 0.5, 0.5, 1.0);
+        let color = black();
         let mut line = node_separator(color);
         let style = line.style();
 
@@ -222,7 +222,7 @@ mod tests {
         // Layout snaps the graph-space height to whole pixels before the
         // diagram is scaled, so the rounded height is what reaches the screen.
         for zoom in [0.28_f32, 0.35, 0.41, 0.43, 0.54, 0.61, 0.64, 0.68, 0.85] {
-            let mut line = node_separator_for_zoom(hsla(0.5, 0.5, 0.5, 1.0), zoom);
+            let mut line = node_separator_for_zoom(black(), zoom);
             let Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(h)))) =
                 line.style().size.height
             else {
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn separator_is_one_pixel_at_and_above_full_zoom() {
         for zoom in [1.0_f32, 1.5, 2.0] {
-            let mut line = node_separator_for_zoom(hsla(0.5, 0.5, 0.5, 1.0), zoom);
+            let mut line = node_separator_for_zoom(black(), zoom);
             assert_eq!(
                 line.style().size.height,
                 Some(Length::Definite(DefiniteLength::Absolute(

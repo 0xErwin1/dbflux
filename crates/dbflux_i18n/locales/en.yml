@@ -5480,6 +5480,8 @@ settings:
       schema_add_constraint: "Add constraint"
       schema_rename_table: "Rename table"
       schema_revert_row: "Revert row"
+      schema_review_changes: "Review schema changes"
+      schema_review_group_by: "Group the review by table or apply order"
       extend_select_left: Extend selection left
       extend_select_right: Extend selection right
       move_to_row_start: Move to row start

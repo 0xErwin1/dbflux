@@ -5480,6 +5480,8 @@ settings:
       schema_add_constraint: "제약 조건 추가"
       schema_rename_table: "테이블 이름 바꾸기"
       schema_revert_row: "행 되돌리기"
+      schema_review_changes: "스키마 변경 사항 검토"
+      schema_review_group_by: "검토를 테이블 또는 적용 순서로 묶기"
       extend_select_left: 왼쪽으로 선택 확장
       extend_select_right: 오른쪽으로 선택 확장
       move_to_row_start: 행 시작으로 이동

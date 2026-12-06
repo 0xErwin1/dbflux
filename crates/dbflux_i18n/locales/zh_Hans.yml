@@ -5480,6 +5480,8 @@ settings:
       schema_add_constraint: "添加约束"
       schema_rename_table: "重命名表"
       schema_revert_row: "还原行"
+      schema_review_changes: "审阅架构更改"
+      schema_review_group_by: "按表或应用顺序分组审阅"
       extend_select_left: 向左扩展选区
       extend_select_right: 向右扩展选区
       move_to_row_start: 移到行首
