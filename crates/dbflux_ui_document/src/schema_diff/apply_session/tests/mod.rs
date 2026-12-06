@@ -12,6 +12,8 @@ use dbflux_core::{
     diff_schema,
 };
 
+mod sqlite;
+
 use super::prepare::managed_rejection;
 use super::{
     ApplyScope, ChangesetSelection, PolicyGate, PreparationBinding, apply_completion_disposition,
@@ -76,6 +78,10 @@ type Calls = Arc<Mutex<Vec<String>>>;
 
 struct Planner {
     calls: Calls,
+    /// Prepares answered so far, so a later one can describe a different plan.
+    prepares: std::sync::atomic::AtomicUsize,
+    /// Whether every prepare after the first describes a changed plan.
+    drifts: bool,
 }
 
 struct Prepared {
@@ -85,11 +91,20 @@ struct Prepared {
 
 impl TableAlterPlanner for Planner {
     fn prepare(&self, request: &TableAlterRequest) -> Result<Box<dyn PreparedTableAlter>, DbError> {
+        record(&self.calls, &format!("PREPARE {}", request.table.name));
+        let earlier = self
+            .prepares
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let changed = if self.drifts && earlier > 0 {
+            " (changed)"
+        } else {
+            ""
+        };
         Ok(Box::new(Prepared {
             calls: Arc::clone(&self.calls),
             preview: TableAlterPreview {
                 route: TableAlterRoute::Rebuild,
-                statements: vec![format!("managed {}", request.table.name)],
+                statements: vec![format!("managed {}{changed}", request.table.name)],
                 warnings: vec![
                     format!("note for {}", request.table.name),
                     "validated when execution begins".to_string(),
@@ -132,6 +147,21 @@ struct Fake {
 
 impl Fake {
     fn new(transactional: bool, with_planner: bool, fail_on: Option<&'static str>) -> Arc<Self> {
+        Self::build(transactional, with_planner, fail_on, false)
+    }
+
+    /// A connection whose planner describes a different plan each time after
+    /// the first, like a database another statement has changed.
+    fn with_drifting_planner() -> Arc<Self> {
+        Self::build(true, true, None, true)
+    }
+
+    fn build(
+        transactional: bool,
+        with_planner: bool,
+        fail_on: Option<&'static str>,
+        drifts: bool,
+    ) -> Arc<Self> {
         let calls: Calls = Arc::default();
         Arc::new(Self {
             meta: DriverMetadataBuilder::new(
@@ -145,6 +175,8 @@ impl Fake {
             transactional,
             planner: with_planner.then(|| Planner {
                 calls: Arc::clone(&calls),
+                prepares: std::sync::atomic::AtomicUsize::new(0),
+                drifts,
             }),
             calls,
             fail_on,
@@ -484,7 +516,15 @@ fn a_managed_table_next_to_the_unit_makes_the_apply_non_atomic() {
 
     assert_eq!(
         connection.recorded(),
-        ["BEGIN", "CREATE TABLE fresh", "COMMIT", "MANAGED EXECUTE"]
+        [
+            "PREPARE parent",
+            "BEGIN",
+            "CREATE TABLE fresh",
+            "COMMIT",
+            "PREPARE parent",
+            "MANAGED EXECUTE"
+        ],
+        "the managed plan is prepared again after the legacy unit ran"
     );
     assert_eq!(outcome.tables_applied, 2);
 }
@@ -865,4 +905,83 @@ fn each_managed_table_keeps_the_warnings_its_own_planner_raised() {
     );
     assert!(prepared.warnings[4].contains("not atomic"));
     assert_eq!(prepared.warnings.len(), 5);
+}
+
+fn parent_retyped_with_a_new_table() -> (Vec<TableInfo>, Vec<TableChange>) {
+    let parent = table("parent", &["id", "name"], Vec::new());
+    let mut parent_after = parent.clone();
+    if let Some(columns) = parent_after.columns.as_mut() {
+        columns[1].type_name = "bigint".to_string();
+    }
+    let before = vec![parent];
+    let changes = diff_schema(
+        &before,
+        &[parent_after, table("fresh", &["id"], Vec::new())],
+    );
+    (before, changes)
+}
+
+#[test]
+fn a_managed_plan_that_changed_since_the_confirmation_is_refused_before_it_runs() {
+    let (before, changes) = parent_retyped_with_a_new_table();
+    let connection = Fake::with_drifting_planner();
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(
+        connection.recorded(),
+        [
+            "PREPARE parent",
+            "BEGIN",
+            "CREATE TABLE fresh",
+            "COMMIT",
+            "PREPARE parent"
+        ],
+        "the changed plan never executes"
+    );
+    assert_eq!(failure.failed_table, "public.parent");
+    assert_eq!(failure.tables_applied, 1, "the legacy unit stays applied");
+    assert_eq!(failure.total_tables, 2);
+    assert_eq!(failure.tables_remaining, 0);
+    assert_eq!(failure.statements_applied, 1);
+    assert!(
+        failure
+            .message
+            .contains("no longer matches what was confirmed")
+            && failure.message.contains("earlier steps of this apply"),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
+fn the_first_unit_is_never_prepared_again() {
+    let parent = table("parent", &["id", "name"], Vec::new());
+    let mut parent_after = parent.clone();
+    if let Some(columns) = parent_after.columns.as_mut() {
+        columns[1].type_name = "bigint".to_string();
+    }
+    let before = vec![parent];
+    let changes = diff_schema(&before, &[parent_after]);
+    let connection = Fake::with_drifting_planner();
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    execute_prepared(prepared).unwrap();
+
+    assert_eq!(connection.recorded(), ["PREPARE parent", "MANAGED EXECUTE"]);
 }

@@ -345,6 +345,9 @@ pub struct FrozenDdlApply {
     table: TableRef,
     deps: DdlApplyDeps,
     execution: FrozenTableExecution,
+    /// What a managed plan was prepared from, so `execute_all` can prepare it
+    /// again right before it runs once earlier units changed the database.
+    request: Option<dbflux_core::TableAlterRequest>,
 }
 
 enum FrozenTableExecution {
@@ -374,20 +377,60 @@ impl FrozenDdlApply {
             table,
             deps,
             execution: FrozenTableExecution::Legacy(statements),
+            request: None,
         }
     }
 
     /// A driver-prepared table alteration, executed by the driver itself.
+    /// `request` is what `plan` was prepared from.
     pub fn managed_unit(
         table: TableRef,
         deps: DdlApplyDeps,
+        request: dbflux_core::TableAlterRequest,
         plan: Box<dyn dbflux_core::PreparedTableAlter>,
     ) -> Self {
         Self {
             table,
             deps,
             execution: FrozenTableExecution::Managed(plan),
+            request: Some(request),
         }
+    }
+
+    /// Prepares a managed unit again from its own request, for use right
+    /// before it runs. A driver's plan describes the database as it was when
+    /// it was prepared, so a unit that ran earlier in the same apply makes the
+    /// plan prepared up front stale. The fresh plan runs only when it shows
+    /// exactly what the user confirmed (route, statements, warnings, atomicity);
+    /// anything else is refused before touching the database. The driver still
+    /// proves the fresh plan against the live catalog when it executes.
+    /// Legacy units, which hold frozen statements, are returned unchanged.
+    fn reprepare_managed(self) -> Result<Self, ExecutorError> {
+        let (Some(request), FrozenTableExecution::Managed(confirmed)) =
+            (&self.request, &self.execution)
+        else {
+            return Ok(self);
+        };
+        let name = self.table.name.clone();
+        let planner = self.deps.connection.table_alter_planner().ok_or_else(|| {
+            ExecutorError::Generation(
+                "managed table alteration planner disappeared before the unit ran".to_string(),
+            )
+        })?;
+        let fresh = planner.prepare(request).map_err(|error| {
+            ExecutorError::Generation(format!(
+                "the plan for {name} could not be prepared again after the earlier steps of this apply ran, so it was not executed: {error}. The earlier steps stay applied; refresh the preview and apply the rest"
+            ))
+        })?;
+        if fresh.preview() != confirmed.preview() {
+            return Err(ExecutorError::Generation(format!(
+                "the plan for {name} changed after the earlier steps of this apply ran, so it was not executed because it no longer matches what was confirmed. The earlier steps stay applied; refresh the preview and apply the rest"
+            )));
+        }
+        Ok(Self {
+            execution: FrozenTableExecution::Managed(fresh),
+            ..self
+        })
     }
 
     pub fn table(&self) -> &TableRef {
@@ -443,6 +486,21 @@ impl FrozenDdlApply {
 
         for table in tables {
             let table_ref = table.table.clone();
+            let table = if tables_applied > 0 {
+                match table.reprepare_managed() {
+                    Ok(table) => table,
+                    Err(error) => {
+                        return Err(FrozenApplyFailure {
+                            failed_table: table_ref,
+                            tables_applied,
+                            statements_applied,
+                            error: Box::new(error),
+                        });
+                    }
+                }
+            } else {
+                table
+            };
             match table.execute() {
                 Ok(DdlApplyOutcome::Success {
                     statements_executed,
@@ -536,6 +594,7 @@ impl DdlApplyExecutor {
         )
         .map_err(ExecutorError::Generation)?;
 
+        let mut managed_request = None;
         let execution = match route {
             SelectedTableAlterRoute::Managed(request) => {
                 if self.table_action.is_some() {
@@ -553,6 +612,7 @@ impl DdlApplyExecutor {
                 let prepared = planner.prepare(&request).map_err(|error| {
                     ExecutorError::Generation(format!("managed table alteration rejected: {error}"))
                 })?;
+                managed_request = Some(request);
                 FrozenTableExecution::Managed(prepared)
             }
             SelectedTableAlterRoute::Legacy => FrozenTableExecution::Legacy(build_all_statements(
@@ -567,6 +627,7 @@ impl DdlApplyExecutor {
             table: self.table.clone(),
             deps: self.deps.clone(),
             execution,
+            request: managed_request,
         })
     }
 
@@ -1984,8 +2045,10 @@ mod tests {
                 "PREPARE users",
                 "PREPARE orders",
                 "MANAGED EXECUTE",
+                "PREPARE orders",
                 "MANAGED EXECUTE",
-            ]
+            ],
+            "a unit after an executed one is prepared again right before it runs"
         );
     }
 

@@ -160,6 +160,7 @@ pub fn prepare_changeset(
         units.push(FrozenDdlApply::managed_unit(
             alter.table.clone(),
             deps.clone(),
+            alter.request.clone(),
             prepared,
         ));
     }
