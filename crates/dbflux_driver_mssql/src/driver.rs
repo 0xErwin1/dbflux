@@ -1130,24 +1130,6 @@ fn build_runtime() -> Result<Runtime, DbError> {
         })
 }
 
-/// Short, non-reversible fingerprint of a password for diagnostic logs.
-///
-/// Uses SHA-256 with a fixed seed string and returns the leading 16 hex chars
-/// of the digest. The point is to let users compare two values for equality
-/// (e.g. "did the password reaching tiberius differ from what I typed?")
-/// without ever exposing the password itself.
-fn password_fingerprint(password: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"dbflux-mssql-password-fingerprint:v1");
-    hasher.update(password.as_bytes());
-    let digest = hasher.finalize();
-    // SHA-256 always produces a 32-byte digest, so `get(..8)` is infallible —
-    // the `unwrap_or_default` is just to keep clippy's indexing_slicing lint
-    // happy without an `expect`.
-    hex::encode(digest.get(..8).unwrap_or_default())
-}
-
 /// Removes tiberius's per-response deadline (30 seconds by default since
 /// 0.13). The driver cannot honor a statement timeout safely, so a slow query
 /// runs until it finishes or the user cancels it, as it did before.
@@ -1265,14 +1247,6 @@ impl MssqlDriver {
     ) -> Result<Box<dyn Connection>, DbError> {
         let uri = inject_password_into_mssql_uri(base_uri, password);
         log::info!("Connecting to SQL Server via URI {}", sanitize_uri(&uri));
-        if let Some(pw) = password {
-            log::debug!(
-                "URI auth payload — password_chars: {}, password_bytes: {}, password_fingerprint: {}",
-                pw.chars().count(),
-                pw.len(),
-                password_fingerprint(pw),
-            );
-        }
 
         // Prefer our own URL parser when the URI looks like one
         // (`sqlserver://` / `mssql://`). Tiberius's ADO parser is too
@@ -1357,13 +1331,6 @@ impl MssqlDriver {
         );
 
         let resolved_password = password.unwrap_or("");
-        log::debug!(
-            "Auth payload — user_len: {}, password_chars: {}, password_bytes: {}, password_fingerprint: {}",
-            config.user.chars().count(),
-            resolved_password.chars().count(),
-            resolved_password.len(),
-            password_fingerprint(resolved_password),
-        );
 
         let tiberius_config = build_tiberius_config(&MssqlConnectParams {
             host: &config.host,
