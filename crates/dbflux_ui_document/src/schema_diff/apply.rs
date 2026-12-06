@@ -419,12 +419,12 @@ impl FrozenDdlApply {
         })?;
         let fresh = planner.prepare(request).map_err(|error| {
             ExecutorError::Generation(format!(
-                "the plan for {name} could not be prepared again after the earlier steps of this apply ran, so it was not executed: {error}. The earlier steps stay applied; refresh the preview and apply the rest"
+                "the plan for {name} could not be prepared again when its turn came, so it was not executed: {error}. The earlier steps stay applied; refresh the preview and apply the rest"
             ))
         })?;
         if fresh.preview() != confirmed.preview() {
             return Err(ExecutorError::Generation(format!(
-                "the plan for {name} changed after the earlier steps of this apply ran, so it was not executed because it no longer matches what was confirmed. The earlier steps stay applied; refresh the preview and apply the rest"
+                "the plan for {name} changed since it was confirmed (by the earlier steps of this apply or by another session), so it was not executed because it no longer matches what was confirmed. The earlier steps stay applied; refresh the preview and apply the rest"
             )));
         }
         Ok(Self {
