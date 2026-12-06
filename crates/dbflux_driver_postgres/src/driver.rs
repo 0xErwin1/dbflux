@@ -49,7 +49,7 @@ use postgres_native_tls::MakeTlsConnector;
 
 mod selected_schema;
 
-use self::selected_schema::{OwedSearchPathRestores, SelectedSchemaScope};
+use self::selected_schema::SelectedSchemaSession;
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
@@ -1280,7 +1280,7 @@ impl PostgresDriver {
                 cancel_token,
                 active_query: Arc::new(RwLock::new(None)),
                 cancel_state: Arc::default(),
-                owed_search_path_restores: OwedSearchPathRestores::default(),
+                selected_schema: SelectedSchemaSession::default(),
             }));
         }
 
@@ -1309,7 +1309,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
-            owed_search_path_restores: OwedSearchPathRestores::default(),
+            selected_schema: SelectedSchemaSession::default(),
         }))
     }
 
@@ -1338,7 +1338,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
-            owed_search_path_restores: OwedSearchPathRestores::default(),
+            selected_schema: SelectedSchemaSession::default(),
         }))
     }
 
@@ -1400,7 +1400,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
-            owed_search_path_restores: OwedSearchPathRestores::default(),
+            selected_schema: SelectedSchemaSession::default(),
         }))
     }
 }
@@ -1513,7 +1513,7 @@ pub struct PostgresConnection {
     cancel_token: PgCancelToken,
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_state: Arc<CancelState>,
-    owed_search_path_restores: OwedSearchPathRestores,
+    selected_schema: SelectedSchemaSession,
 }
 
 struct PostgresCancelHandle {
@@ -2161,10 +2161,7 @@ impl Connection for PostgresConnection {
         // notices, so the drained buffer holds only the user's statements.
         self.notices.clear();
 
-        // Settle earlier requests first, so a path a rolled-back block left
-        // behind is not read back as this request's original.
-        self.owed_search_path_restores.restore(&mut client, None);
-        let selected_schema = SelectedSchemaScope::apply(&mut client, req);
+        self.selected_schema.apply(&mut client, req)?;
 
         let routed = if req.read_only.is_required() {
             Some(execute_read_only_request(
@@ -2202,8 +2199,6 @@ impl Connection for PostgresConnection {
         };
 
         if let Some(outcome) = routed {
-            self.owed_search_path_restores
-                .restore(&mut client, selected_schema);
             let notices = self.notices.take();
             drop(active_query_guard);
             if outcome.is_ok() {
@@ -2215,10 +2210,42 @@ impl Connection for PostgresConnection {
             });
         }
 
-        let fetched = prepare_and_query(&mut client, &req.sql, query_id);
-        self.owed_search_path_restores
-            .restore(&mut client, selected_schema);
-        let (columns, rows) = fetched?;
+        let (columns, rows) = {
+            // Prepare the statement first to get column metadata
+            let stmt = client.prepare(&req.sql).map_err(|e| {
+                if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
+                    log::info!("[QUERY] Query {} was cancelled during prepare", query_id);
+                    DbError::Cancelled
+                } else {
+                    format_pg_statement_error(&e, SentStatement::whole(&req.sql))
+                }
+            })?;
+
+            // Extract column metadata from the prepared statement
+            let columns: Vec<ColumnMeta> = stmt
+                .columns()
+                .iter()
+                .map(|col| ColumnMeta {
+                    name: col.name().to_string(),
+                    type_name: col.type_().name().to_string(),
+                    kind: pg_oid_to_kind(col.type_().oid()),
+                    nullable: true,
+                    is_primary_key: false,
+                })
+                .collect();
+
+            // Execute the prepared statement
+            let rows = client.query(&stmt, &[]).map_err(|e| {
+                if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
+                    log::info!("[QUERY] Query {} was cancelled", query_id);
+                    DbError::Cancelled
+                } else {
+                    format_pg_statement_error(&e, SentStatement::whole(&req.sql))
+                }
+            })?;
+
+            (columns, rows)
+        };
 
         let notices = self.notices.take();
         drop(active_query_guard);
@@ -3141,49 +3168,6 @@ impl ConnectionExt for PostgresConnection {
     fn as_keyvalue(&self) -> Option<&dyn KeyValueConnection> {
         None
     }
-}
-
-/// Runs one statement through the extended protocol and returns its column
-/// metadata with the raw rows.
-fn prepare_and_query(
-    client: &mut Client,
-    sql: &str,
-    query_id: Uuid,
-) -> Result<(Vec<ColumnMeta>, Vec<postgres::Row>), DbError> {
-    // Prepare the statement first to get column metadata
-    let stmt = client.prepare(sql).map_err(|e| {
-        if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
-            log::info!("[QUERY] Query {} was cancelled during prepare", query_id);
-            DbError::Cancelled
-        } else {
-            format_pg_statement_error(&e, SentStatement::whole(sql))
-        }
-    })?;
-
-    // Extract column metadata from the prepared statement
-    let columns: Vec<ColumnMeta> = stmt
-        .columns()
-        .iter()
-        .map(|col| ColumnMeta {
-            name: col.name().to_string(),
-            type_name: col.type_().name().to_string(),
-            kind: pg_oid_to_kind(col.type_().oid()),
-            nullable: true,
-            is_primary_key: false,
-        })
-        .collect();
-
-    // Execute the prepared statement
-    let rows = client.query(&stmt, &[]).map_err(|e| {
-        if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
-            log::info!("[QUERY] Query {} was cancelled", query_id);
-            DbError::Cancelled
-        } else {
-            format_pg_statement_error(&e, SentStatement::whole(sql))
-        }
-    })?;
-
-    Ok((columns, rows))
 }
 
 fn get_databases(client: &mut Client) -> Result<Vec<DatabaseInfo>, DbError> {

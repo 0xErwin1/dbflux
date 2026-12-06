@@ -8,8 +8,9 @@
 
 //! The schema picked in the editor's context bar reaches the driver through
 //! `QueryRequest::execution_context`. These tests pin that PostgreSQL resolves
-//! unqualified names against it on every execution path, and that it never
-//! outlives the request on the shared session.
+//! unqualified names against it on every execution path, and that it behaves
+//! like `USE` on MySQL: the schema is put first on the shared session's
+//! `search_path` before each request that carries one, and is never restored.
 
 use dbflux_core::{
     Connection, ConnectionProfile, DbConfig, DbDriver, DbError, ExecutionContext, QueryRequest,
@@ -70,6 +71,8 @@ fn create_fixture(connection: &dyn Connection) -> Result<(), DbError> {
         "CREATE SCHEMA app;
          CREATE TABLE app.widgets (name text);
          INSERT INTO app.widgets VALUES ('from app');
+         CREATE TABLE public.widgets (name text);
+         INSERT INTO public.widgets VALUES ('from public');
          CREATE SCHEMA \"Odd\"\"Schema\";
          CREATE TABLE \"Odd\"\"Schema\".widgets (name text);
          INSERT INTO \"Odd\"\"Schema\".widgets VALUES ('from odd');",
@@ -83,7 +86,6 @@ fn selected_schema_resolves_unqualified_names_on_every_execution_path() -> Resul
     containers::with_postgres_url(|uri| {
         let connection = connect_postgres(uri)?;
         create_fixture(connection.as_ref())?;
-        let original = session_search_path(connection.as_ref())?;
 
         let prepared = in_schema("SELECT name FROM widgets", "app");
         assert_eq!(single_text(connection.as_ref(), &prepared)?, "from app");
@@ -106,65 +108,107 @@ fn selected_schema_resolves_unqualified_names_on_every_execution_path() -> Resul
 
         let quoted = in_schema("SELECT name FROM widgets", "Odd\"Schema");
         assert_eq!(single_text(connection.as_ref(), &quoted)?, "from odd");
-
-        assert_eq!(
-            session_search_path(connection.as_ref())?,
-            original,
-            "the selected schema must not outlive the request on the shared session",
-        );
-
-        let unscoped = connection.execute(&QueryRequest::new("SELECT name FROM widgets"));
-        assert!(
-            unscoped.is_err(),
-            "a request without a selected schema must keep the server's search_path",
-        );
         Ok(())
     })
 }
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn selected_schema_is_restored_after_a_failing_statement() -> Result<(), DbError> {
+fn repeated_and_switched_selections_do_not_accumulate_on_the_path() -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let connection = connect_postgres(uri)?;
         create_fixture(connection.as_ref())?;
-        let original = session_search_path(connection.as_ref())?;
+        let base = session_search_path(connection.as_ref())?;
 
-        let failing = connection.execute(&in_schema("SELECT missing_column FROM widgets", "app"));
-        assert!(failing.is_err());
+        connection.execute(&in_schema("SELECT 1", "app"))?;
+        connection.execute(&in_schema("SELECT 1", "app"))?;
+        assert_eq!(
+            session_search_path(connection.as_ref())?,
+            format!("app, {base}")
+        );
 
-        assert_eq!(session_search_path(connection.as_ref())?, original);
+        connection.execute(&in_schema("SELECT 1", "Odd\"Schema"))?;
+        assert_eq!(
+            session_search_path(connection.as_ref())?,
+            format!("\"Odd\"\"Schema\", {base}")
+        );
         Ok(())
     })
 }
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn a_transaction_opened_under_a_selected_schema_restores_the_path_when_it_ends()
+fn a_request_without_a_schema_sends_nothing_extra() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let connection = connect_postgres(uri)?;
+        create_fixture(connection.as_ref())?;
+
+        connection.execute(&QueryRequest::new("SET search_path TO public"))?;
+
+        assert_eq!(session_search_path(connection.as_ref())?, "public");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn a_search_path_set_by_the_script_applies_within_its_request() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let connection = connect_postgres(uri)?;
+        create_fixture(connection.as_ref())?;
+
+        let request = in_schema("SET search_path TO public; SELECT name FROM widgets", "app");
+        let result = connection.execute(&request)?;
+        let rows = result
+            .additional_results
+            .last()
+            .map(|result| result.rows.clone())
+            .unwrap_or_else(|| result.rows.clone());
+        assert_eq!(rows, vec![vec![Value::Text("from public".to_string())]]);
+
+        assert_eq!(session_search_path(connection.as_ref())?, "public");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn a_selected_schema_does_not_block_a_later_isolation_level_change() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let connection = connect_postgres(uri)?;
+        create_fixture(connection.as_ref())?;
+
+        connection.execute(&in_schema("BEGIN", "app"))?;
+        connection.execute(&in_schema(
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "app",
+        ))?;
+        connection.execute(&in_schema("COMMIT", "app"))?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn a_selected_schema_replaces_a_transaction_local_path_once_the_block_commits()
 -> Result<(), DbError> {
     containers::with_postgres_url(|uri| {
         let connection = connect_postgres(uri)?;
         create_fixture(connection.as_ref())?;
-        let original = session_search_path(connection.as_ref())?;
+        let base = session_search_path(connection.as_ref())?;
 
-        connection.execute(&in_schema("BEGIN; UPDATE widgets SET name = 'x'", "app"))?;
-        connection.execute(&QueryRequest::new("ROLLBACK"))?;
-
-        assert_eq!(session_search_path(connection.as_ref())?, original);
-        assert!(
-            connection
-                .execute(&QueryRequest::new("SELECT name FROM widgets"))
-                .is_err(),
-            "a rolled-back transaction must not leave the selected schema on the session",
-        );
-
-        connection.execute(&in_schema("BEGIN", "app"))?;
-        connection.execute(&in_schema("ROLLBACK", "app"))?;
-        assert_eq!(session_search_path(connection.as_ref())?, original);
-
-        connection.execute(&in_schema("BEGIN", "app"))?;
+        connection.execute(&QueryRequest::new("CREATE SCHEMA tenant"))?;
+        // The driver captures the session's own path on its first selection.
+        connection.execute(&in_schema("SELECT 1", "app"))?;
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        connection.execute(&QueryRequest::new("SET LOCAL search_path TO tenant"))?;
+        connection.execute(&in_schema("SELECT 1", "app"))?;
         connection.execute(&QueryRequest::new("COMMIT"))?;
-        assert_eq!(session_search_path(connection.as_ref())?, original);
+
+        assert_eq!(
+            session_search_path(connection.as_ref())?,
+            format!("app, {base}")
+        );
         Ok(())
     })
 }
@@ -176,9 +220,8 @@ fn an_aborted_user_transaction_can_still_be_rolled_back_under_a_selected_schema(
     containers::with_postgres_url(|uri| {
         let connection = connect_postgres(uri)?;
         create_fixture(connection.as_ref())?;
-        let original = session_search_path(connection.as_ref())?;
 
-        connection.execute(&QueryRequest::new("BEGIN"))?;
+        connection.execute(&in_schema("BEGIN", "app"))?;
         assert!(
             connection
                 .execute(&in_schema("SELECT missing_column FROM widgets", "app"))
@@ -186,21 +229,13 @@ fn an_aborted_user_transaction_can_still_be_rolled_back_under_a_selected_schema(
         );
         connection.execute(&in_schema("ROLLBACK", "app"))?;
 
-        assert_eq!(session_search_path(connection.as_ref())?, original);
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires Docker daemon"]
-fn a_search_path_set_by_the_user_script_is_kept() -> Result<(), DbError> {
-    containers::with_postgres_url(|uri| {
-        let connection = connect_postgres(uri)?;
-        create_fixture(connection.as_ref())?;
-
-        connection.execute(&in_schema("SET search_path TO app, public", "app"))?;
-
-        assert_eq!(session_search_path(connection.as_ref())?, "app, public");
+        assert_eq!(
+            single_text(
+                connection.as_ref(),
+                &in_schema("SELECT name FROM widgets", "app")
+            )?,
+            "from app"
+        );
         Ok(())
     })
 }

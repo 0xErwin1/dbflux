@@ -44,7 +44,7 @@ Base de datos relacional open-source avanzada.
   función volátil que inserta, salvo en tablas `TEMPORARY`, que una transacción de solo lectura todavía permite (la transacción se revierte después).
 - Incluye generación de SQL/código específica de PostgreSQL para CRUD, índices,
   reindex, foreign keys, y operaciones de tipos.
-- El esquema elegido en la barra de contexto del editor resuelve los nombres sin calificar: durante la consulta se coloca primero en el `search_path` de la sesión, delante de la ruta propia de la sesión, y la ruta anterior se restaura al terminar, así que las demás pestañas de la conexión no se ven afectadas. Un `SET search_path` que ejecute el propio script se conserva.
+- El esquema elegido en la barra de contexto del editor resuelve los nombres sin calificar: antes de cada consulta que lo lleva se coloca primero en el `search_path` de la sesión, delante de la ruta original de la sesión, como `USE` en MySQL. Permanece en la sesión compartida, así que las solicitudes de la misma conexión que no eligen esquema se resuelven contra el último elegido. Un `SET search_path` del propio script se aplica hasta la siguiente consulta con un esquema elegido.
 - Los scripts multi-sentencia (varias sentencias separadas por `;`) se ejecutan
   como un lote vía el simple query protocol, devolviendo un result set por
   sentencia.
