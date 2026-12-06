@@ -21,6 +21,7 @@
 - 구조화된 쿼리 계획(`Connection::query_plan`): 정확히 하나의 문에 `EXPLAIN (FORMAT JSON)`을 실행하며 분석된 계획을 요청하지 않는 한 `ANALYZE` 없이 실행하므로 문은 실행되지 않습니다. 계획 트리(작업, 릴레이션, 인덱스, 예상 비용과 행 수, 기타 속성)를 드라이버에 독립적인 계획 모델로 매핑합니다. 여러 문으로 된 쿼리나 빈 쿼리는 아무것도 전송하기 전에 거부됩니다.
 - 분석된 계획(`QueryPlanRequest::analyzed`, `supports_explain_analyze`): `EXPLAIN (ANALYZE, FORMAT JSON)`을 실행하고 `Actual Startup Time`, `Actual Total Time`, `Actual Rows`, `Actual Loops`, `Planning Time`, `Execution Time`을 매핑하며, `Rows Removed by Filter` 같은 엔진 세부 정보는 노드의 세부 정보에 남습니다. 공유 분류기가 `Read` 또는 `Metadata`로 분류한 문만 허용되고, 쓰기 문은 아무것도 전송하기 전에 거부되며, 문은 `BEGIN READ ONLY`에서 실행된 뒤 롤백되므로 분류기가 놓친 쓰기(예: 삽입하는 volatile 함수)도 서버가 거부합니다. 단, 읽기 전용 트랜잭션이 여전히 허용하는 `TEMPORARY` 테이블에 대한 쓰기는 예외이며, 트랜잭션은 이후 롤백됩니다.
 - CRUD, 인덱스, reindex, 외래 키, 타입 작업을 위한 PostgreSQL 전용 SQL/코드 생성을 포함합니다.
+- 편집기 컨텍스트 바에서 선택한 스키마가 스키마로 한정되지 않은 이름을 해석합니다. 스키마가 지정된 쿼리를 실행하기 전에 이 스키마가 세션 `search_path`의 맨 앞, 세션의 원래 경로보다 앞에 놓이며, MySQL의 `USE`와 같습니다. 스키마는 공유 세션에 그대로 남으므로, 같은 연결에서 스키마를 선택하지 않은 요청은 마지막으로 선택한 스키마를 기준으로 해석됩니다. 스크립트가 직접 실행한 `SET search_path`는 선택된 스키마가 있는 다음 쿼리까지 적용됩니다.
 - 다중 문 스크립트(여러 개의 `;`로 구분된 문)는 단순 쿼리 프로토콜을 통해 배치로 실행되며 문마다 하나의 결과 집합을 반환합니다.
 - 쿼리가 발생시킨 서버 알림과 경고(예: 단독 `COMMIT`의 `WARNING: there is no transaction in progress` 또는 `RAISE NOTICE`)는 그 결과와 함께 반환됩니다. 배치는 모든 알림을 기본 결과에 붙이며, 실패한 쿼리는 알림을 버립니다. 쿼리는 처음 100개의 알림을 유지하고, 나머지 개수를 알려 주는 알림 하나를 덧붙입니다.
 - 데이터 전송 엔진: 네이티브 다중 행 `INSERT` 대량 적재(`BULK_INSERT`), 원본 테이블의 열을 기반으로 한 드라이버 네이티브 `CREATE TABLE` DDL, `TRUNCATE TABLE` 지원, FK 안전 마이그레이션을 위한 참조 무결성 토글(`SET session_replication_role`).

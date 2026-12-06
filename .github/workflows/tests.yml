@@ -363,6 +363,10 @@ jobs:
         if: matrix.group == 'postgres'
         run: cargo test -p dbflux_driver_postgres --locked --test relational_filter_live -- --ignored
 
+      - name: Run PostgreSQL selected schema live integration tests
+        if: matrix.group == 'postgres'
+        run: cargo test -p dbflux_driver_postgres --locked --test selected_schema_live -- --ignored
+
       - name: Run MySQL live integration tests
         if: matrix.group == 'mysql-mongodb-redis'
         run: cargo test -p dbflux_driver_mysql --locked --test live_integration -- --ignored

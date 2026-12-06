@@ -47,6 +47,9 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
+mod selected_schema;
+
+use self::selected_schema::SelectedSchemaSession;
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
@@ -1277,6 +1280,7 @@ impl PostgresDriver {
                 cancel_token,
                 active_query: Arc::new(RwLock::new(None)),
                 cancel_state: Arc::default(),
+                selected_schema: SelectedSchemaSession::default(),
             }));
         }
 
@@ -1305,6 +1309,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema: SelectedSchemaSession::default(),
         }))
     }
 
@@ -1333,6 +1338,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema: SelectedSchemaSession::default(),
         }))
     }
 
@@ -1394,6 +1400,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema: SelectedSchemaSession::default(),
         }))
     }
 }
@@ -1506,6 +1513,7 @@ pub struct PostgresConnection {
     cancel_token: PgCancelToken,
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_state: Arc<CancelState>,
+    selected_schema: SelectedSchemaSession,
 }
 
 struct PostgresCancelHandle {
@@ -2152,6 +2160,8 @@ impl Connection for PostgresConnection {
         // block) raise no notice on success, and an error result drops the
         // notices, so the drained buffer holds only the user's statements.
         self.notices.clear();
+
+        self.selected_schema.apply(&mut client, req)?;
 
         let routed = if req.read_only.is_required() {
             Some(execute_read_only_request(
