@@ -20,7 +20,7 @@ pub mod surface;
 pub mod viewport;
 
 pub use edges::{CanvasEdge, DEFAULT_EDGE_WIDTH, EdgeEnds, EdgeGeometry, edge_overlay};
-pub use node::{NodeCard, node_body, node_header};
+pub use node::{NodeCard, node_body, node_header, node_separator};
 pub use surface::{diagram_surface, dot_grid, measure_bounds};
 pub use viewport::{
     FIT_MARGIN, FIT_MAX_ZOOM, GRID_LATTICE, OPEN_FIT_MAX_ZOOM, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP,

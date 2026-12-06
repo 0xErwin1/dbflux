@@ -277,9 +277,10 @@ impl SchemaVizDocument {
                 div()
                     .flex()
                     .flex_col()
+                    .relative()
                     .px(SchemaMetrics::CARD_PADDING_X)
-                    .border_t_1()
-                    .border_color(theme.border)
+                    .pt(px(1.0))
+                    .child(dbflux_components::diagram::node_separator(theme.border).top_0())
                     .child(
                         div()
                             .h(px(NODE_INDEX_HEADER_PX))

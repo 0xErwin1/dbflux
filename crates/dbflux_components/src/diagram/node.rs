@@ -6,7 +6,7 @@
 //! returns the card as a [`Div`] to chain handlers on.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, CursorStyle, Div, SharedString, div, px};
+use gpui::{AnyElement, App, CursorStyle, Div, Hsla, SharedString, div, px};
 use gpui_component::theme::Theme;
 
 use crate::icons::AppIcon;
@@ -96,6 +96,15 @@ impl NodeCard {
     }
 }
 
+/// A 1 px horizontal rule drawn as a filled quad, absolutely positioned across
+/// its parent; place it with `top_0()` or `bottom_0()`.
+///
+/// A border-only element is painted as edge strips that are clipped away under
+/// the diagram's pan/zoom transform, so card separators must be filled.
+pub fn node_separator(color: Hsla) -> Div {
+    div().absolute().left_0().right_0().h(px(1.0)).bg(color)
+}
+
 /// The standard card header: a tint icon and a bold mono title on a fill that
 /// takes the tint when the card is selected.
 ///
@@ -127,13 +136,13 @@ pub fn node_header(
         .mx(px(1.0))
         .px(SchemaMetrics::CARD_PADDING_X)
         .h(px(height - 1.0))
-        .border_b_1()
-        .border_color(theme.border)
+        .pb(px(1.0))
         .child(
             Chamfer::new(ChamferCut::INPUT)
                 .corners(ChamferCorners::TopLeft)
                 .fill(header_fill),
         )
+        .child(node_separator(theme.border).bottom_0())
         .child(Icon::new(icon).size(SchemaMetrics::HEADER_ICON).color(tint))
         .child(
             div()
@@ -155,4 +164,29 @@ pub fn node_body(rows: impl IntoIterator<Item = impl IntoElement>) -> Div {
         .flex_col()
         .px(SchemaMetrics::CARD_PADDING_X)
         .children(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AbsoluteLength, DefiniteLength, Length, hsla};
+
+    #[test]
+    fn separator_is_a_filled_one_pixel_quad() {
+        let color = hsla(0.5, 0.5, 0.5, 1.0);
+        let mut line = node_separator(color);
+        let style = line.style();
+
+        assert_eq!(
+            style.size.height,
+            Some(Length::Definite(DefiniteLength::Absolute(
+                AbsoluteLength::Pixels(px(1.0))
+            )))
+        );
+        assert!(style.background.is_some(), "separator must have a fill");
+        assert!(
+            style.border_widths.top.is_none() && style.border_widths.bottom.is_none(),
+            "separator must not rely on a border"
+        );
+    }
 }
