@@ -1088,7 +1088,7 @@ pub(crate) mod object_tree_adapter_tests {
         AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window, div,
     };
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use uuid::Uuid;
 
@@ -1130,6 +1130,7 @@ pub(crate) mod object_tree_adapter_tests {
         primary_schema_failures: AtomicUsize,
         primary_snapshot: Mutex<Option<dbflux_core::SchemaSnapshot>>,
         authoritative_primary: AtomicBool,
+        code_gen: AtomicU32,
     }
 
     impl AdapterFakeConnection {
@@ -1149,6 +1150,7 @@ pub(crate) mod object_tree_adapter_tests {
                 primary_schema_failures: AtomicUsize::new(0),
                 primary_snapshot: Mutex::new(None),
                 authoritative_primary: AtomicBool::new(false),
+                code_gen: AtomicU32::new(0),
             })
         }
 
@@ -1167,6 +1169,12 @@ pub(crate) mod object_tree_adapter_tests {
                     is_current: true,
                 }]));
             self.set_schema(database, fake_db_schema(database, Vec::new()));
+        }
+
+        /// Makes the connection advertise `capabilities` as what it can
+        /// generate.
+        pub(crate) fn set_code_gen(&self, capabilities: dbflux_core::CodeGenCapabilities) {
+            self.code_gen.store(capabilities.bits(), Ordering::SeqCst);
         }
 
         /// Makes the next `schema()` fail.
@@ -1469,6 +1477,12 @@ pub(crate) mod object_tree_adapter_tests {
 
         fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
             &dbflux_core::DefaultSqlDialect
+        }
+
+        fn code_gen_capabilities(&self) -> dbflux_core::CodeGenCapabilities {
+            dbflux_core::CodeGenCapabilities::from_bits_truncate(
+                self.code_gen.load(Ordering::SeqCst),
+            )
         }
 
         fn list_databases(&self) -> Result<Vec<dbflux_core::DatabaseInfo>, dbflux_core::DbError> {

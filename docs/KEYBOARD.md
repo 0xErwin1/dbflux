@@ -490,6 +490,20 @@ Apply still asks for the same confirmation as the button.
 | `m` | Open context menu: zoom in / out, reset the view to 100%, fit to view, layout, arrange the tables, copy as DBML or SQL, show column types, show indexes, and for a selected table inspect and focus |
 | `Escape` | Clear the selection |
 
+In Edit mode (see [Edit mode](SCHEMA_BROWSER.md#edit-mode-the-schema-designer)) the diagram also takes these keys. Each one explains why when the connection cannot do it.
+
+| Keys | Action |
+|------|--------|
+| `e` | Switch between View and Edit |
+| `n` / `a` | Add a table / add a column to the selected table |
+| `f` | Create a foreign key: choose the source column, then the target column |
+| `Ctrl+z` | Undo the last change |
+| `Shift+d` | Discard every pending change (asks first) |
+| `Ctrl+Enter` | Open Review changes; with Review open, apply them |
+| `g` | In Review, group by table or by apply order |
+| `Ctrl+l` / `Ctrl+h` | Move from the diagram into the table inspector / back |
+| `a` / `c` / `d` / `u` (inspector) | Add a column / add a constraint / drop the row / revert the row |
+
 ## Charts
 
 These keys apply in a chart tab and in the chart view of a result (Chart, not

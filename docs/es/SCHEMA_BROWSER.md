@@ -176,3 +176,87 @@ como**. El clic derecho sobre una tabla también la selecciona, y mientras haya
 una tabla seleccionada el menú agrega **Inspeccionar esquema**, que abre el
 mismo panel. Los atajos de teclado están en la
 [Referencia de teclado](KEYBOARD.md#diagrama-de-esquema).
+
+### Modo de edición: el diseñador de esquemas
+
+En una conexión que puede cambiar su esquema, la toolbar del diagrama tiene un
+interruptor **Ver** / **Editar** (`e`). El modo de edición convierte el diagrama
+en un diseñador de esquemas: preparas cambios en tablas, columnas y
+restricciones sobre el lienzo, revisas el DDL que producen y lo aplicas. Nada se
+ejecuta hasta que aplicas.
+
+Ábrelo desde el menú contextual del sidebar:
+
+- **Editar estructura…** sobre una tabla, justo después de **Ver esquema**, abre
+  el diagrama enfocado en esa tabla, en modo de edición, con la tabla
+  seleccionada y su inspector abierto.
+- **Diseñar esquema…** sobre una base de datos cargada, después de **Comparar
+  esquema…**, abre el diagrama de la base de datos en modo de edición.
+
+Si ya hay abierta una pestaña de diagrama que muestra lo que nombra el
+elemento, DBFlux cambia esa pestaña al modo de edición y selecciona la tabla en
+lugar de abrir una segunda pestaña. Los cambios pendientes de esa pestaña se
+conservan.
+
+Ambos elementos siguen lo que informa la conexión, nunca el nombre de su
+driver. No se ofrecen en conexiones que no son relacionales. En una conexión
+relacional permanecen en el menú pero deshabilitados, con el motivo bajo la
+etiqueta, cuando la conexión es de solo lectura ("Esta conexión es de solo
+lectura. No se permiten cambios de esquema.") o su driver no genera cambios de
+esquema ("Este driver no puede generar cambios de esquema."). El interruptor
+Editar aplica la misma regla. Dentro del modo de edición cada acción se
+comprueba contra lo que el driver puede generar, de modo que un cambio no
+compatible se rechaza con su motivo en lugar de prepararse y omitirse.
+
+En el modo de edición, una segunda fila de la toolbar tiene **Agregar tabla**
+(`n`), **Agregar columna** (`a`), **Clave foránea…** (`f`), **Descartar**
+(`Shift+d`) y **Revisar cambios** (`Ctrl+Enter`), con el número de cambios
+pendientes. Los cambios preparados se marcan en el lienzo: **NUEVA**,
+**ELIMINAR**, **CAMBIADA** y **RENOMBRADA** en tablas y columnas, y en las
+líneas de las claves foráneas añadidas o quitadas. Arrastra desde una columna
+hasta la columna clave de otra tabla para crear una clave foránea, o pulsa `f`
+para elegir ambas columnas con el teclado.
+
+Selecciona una tabla para editarla en el inspector de la derecha. **Columnas**
+es una cuadrícula con nombre, tipo, nulabilidad, valor por defecto y clave;
+**Restricciones** lista la clave primaria, las claves foráneas, las
+restricciones únicas y las de comprobación (check), y **Agregar restricción**
+abre un formulario para cada tipo. Las filas se pueden revertir o eliminar.
+Cuando renombras una columna que menciona una restricción check, la expresión se
+reescribe con el nuevo nombre y no cuenta como un cambio del check. `Ctrl+l`
+pasa del lienzo al inspector y `Ctrl+h` vuelve.
+
+**Revisar cambios** abre un panel inferior que compara el esquema deseado con el
+actual, agrupado por tabla o, con `g`, por orden de aplicación. Los números son
+el orden de aplicación: primero van las tablas nuevas, luego las claves foráneas
+que las referencian, y una clave foránea se elimina antes que la columna o la
+tabla que referencia. Una clave foránea modificada es una sola fila con un drop
+y un add. Las filas llevan las mismas insignias de riesgo que el diff de
+esquema. Cuando otros cambios romperían una clave foránea, el planificador
+agrega una fila marcada **DEPENDIENTE** que la elimina antes y la crea de nuevo
+después. Un cambio que el driver no puede aplicar se lista como no compatible, y
+**Aplicar…** sigue sin estar disponible hasta que se revierta o se edite.
+
+**Aplicar…** vuelve a comprobar la política de mutación de la conexión, pide
+aprobación cuando la conexión la exige y pide una confirmación que nombra los
+cambios destructivos. El panel indica si las sentencias se ejecutan en una
+transacción ("Todas las sentencias se ejecutan en una transacción. Si una
+falla, no se aplica ninguna.") o no ("No es atómico: si una sentencia falla, las
+anteriores quedan aplicadas."). Tras un fallo se conservan las sentencias que se
+ejecutaron y los cambios restantes se listan de nuevo. Tras un éxito, el
+diagrama vuelve a leer el esquema de la base de datos.
+
+Límites de los drivers que conviene conocer:
+
+- **SQLite** rechaza añadir, cambiar o eliminar restricciones (clave primaria,
+  clave foránea, única, check) en una tabla existente: el cambio se rechaza con
+  el motivo "Este driver no puede cambiar las restricciones de una tabla existente. Las
+  tablas nuevas sí pueden declarar las suyas." Los cambios de tipo,
+  nulabilidad y valor por defecto de una tabla existente se aplican
+  reconstruyendo la tabla.
+- **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita
+  MySQL 8.0 o MariaDB 10.5.2. Las restricciones check necesitan MySQL 8.0.16
+  para añadirse y 8.0.19 para eliminarse, o MariaDB 10.2.1; un servidor más
+  antiguo devuelve su propio error. Allí el DDL no es transaccional, así que
+  Aplicar no es atómico.
+- **PostgreSQL** ejecuta su DDL en una transacción.

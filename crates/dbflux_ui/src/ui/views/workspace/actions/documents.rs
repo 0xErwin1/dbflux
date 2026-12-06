@@ -1261,6 +1261,99 @@ impl Workspace {
         );
     }
 
+    /// Opens the schema diagram in Edit mode: on `table` with its inspector
+    /// open, or the whole database when no table is given. A diagram already
+    /// open for the same table, or one that shows the table, is reused: it
+    /// is activated and switched to Edit.
+    pub(in crate::ui::views::workspace) fn open_schema_designer(
+        &mut self,
+        profile_id: uuid::Uuid,
+        database: Option<String>,
+        schema: Option<String>,
+        table: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::document::DocumentKey;
+        use dbflux_core::TableRef;
+        use dbflux_ui_document::schema_viz::schema_viz_document;
+
+        let table_ref = table.clone().map(|name| TableRef {
+            schema: schema.clone(),
+            name,
+        });
+        let focused_key = table.as_ref().map(|name| DocumentKey::SchemaViz {
+            profile_id,
+            database: database.clone(),
+            schema: schema.clone(),
+            table: Some(name.clone()),
+        });
+        let global_key = database.as_ref().map(|name| DocumentKey::SchemaViz {
+            profile_id,
+            database: Some(name.clone()),
+            schema: None,
+            table: None,
+        });
+
+        let reusable = |key: &DocumentKey, shows_table: bool, this: &Self, cx: &App| {
+            let id = this.tab_manager.read(cx).find_by_key(key, cx)?;
+            let document = schema_viz_document(id, cx)?;
+            let fits = shows_table
+                || table_ref
+                    .as_ref()
+                    .is_none_or(|table| document.read(cx).can_show_table(table));
+            fits.then_some((id, document))
+        };
+
+        let existing = focused_key
+            .iter()
+            .find_map(|key| reusable(key, true, self, cx))
+            .or_else(|| {
+                global_key
+                    .iter()
+                    .find_map(|key| reusable(key, false, self, cx))
+            });
+
+        if let Some((id, document)) = existing {
+            self.tab_manager.update(cx, |mgr, cx| mgr.activate(id, cx));
+            document.update(cx, |document, cx| document.open_in_edit(table_ref, cx));
+            return;
+        }
+
+        let opened_key = match (&table, &focused_key) {
+            (Some(name), Some(key)) => {
+                self.open_schema_viz_document(
+                    profile_id,
+                    database.clone(),
+                    schema.clone(),
+                    name.clone(),
+                    window,
+                    cx,
+                );
+                key.clone()
+            }
+            _ => {
+                let Some(name) = database.clone() else {
+                    return;
+                };
+                self.open_global_schema_viz_document(profile_id, name, window, cx);
+                let Some(key) = global_key else {
+                    return;
+                };
+                key
+            }
+        };
+
+        let opened = self
+            .tab_manager
+            .read(cx)
+            .find_by_key(&opened_key, cx)
+            .and_then(|id| schema_viz_document(id, cx));
+        if let Some(document) = opened {
+            document.update(cx, |document, cx| document.open_in_edit(table_ref, cx));
+        }
+    }
+
     /// Opens a global schema visualization document for a database.
     pub(in crate::ui::views::workspace) fn open_global_schema_viz_document(
         &mut self,

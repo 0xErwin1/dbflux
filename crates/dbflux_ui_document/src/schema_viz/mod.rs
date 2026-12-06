@@ -67,6 +67,19 @@ pub enum SchemaVizMode {
     Global,
 }
 
+/// The open diagrams by document id, so an entry point can reach the one a
+/// tab already shows. Entries are weak; a closed diagram leaves no entry
+/// behind after the next registration.
+#[derive(Default)]
+struct SchemaVizRegistry(std::collections::HashMap<DocumentId, WeakEntity<SchemaVizDocument>>);
+
+impl Global for SchemaVizRegistry {}
+
+/// The diagram document behind tab `id`, while it is open.
+pub fn schema_viz_document(id: DocumentId, cx: &App) -> Option<Entity<SchemaVizDocument>> {
+    cx.try_global::<SchemaVizRegistry>()?.0.get(&id)?.upgrade()
+}
+
 /// Loading status for the schema diagram.
 #[derive(Clone, PartialEq)]
 pub enum LoadStatus {
@@ -268,6 +281,13 @@ impl SchemaVizDocument {
             confirm_modal,
         };
         doc._subscriptions.push(confirm_subscription);
+
+        let this = cx.entity().downgrade();
+        let registry = cx.default_global::<SchemaVizRegistry>();
+        registry
+            .0
+            .retain(|_, document| document.upgrade().is_some());
+        registry.0.insert(id, this);
 
         // Spawn async loading task with the correct per-database connection
         doc.spawn_loading(profile_id, database, mode, connection, cx);

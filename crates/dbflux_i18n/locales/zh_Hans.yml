@@ -6193,6 +6193,8 @@ sidebar:
     browse_event_streams: 浏览事件流
     view_schema: 查看 Schema
     view_schema_diagram: 查看 Schema 关系图
+    edit_structure: "编辑结构…"
+    design_schema: "设计 Schema…"
     view_relationships: 查看关系
     refresh: 刷新
     generate_sql: 生成 SQL

@@ -515,6 +515,20 @@ Aplicar sigue pidiendo la misma confirmación que el botón.
 | `m`                                         | Abrir menú contextual: acercar / alejar, restablecer la vista al 100%, ajustar a la vista, disposición, reorganizar las tablas, copiar como DBML o SQL, mostrar tipos de columna, mostrar índices y, con una tabla seleccionada, inspeccionar y enfocar |
 | `Escape`                                    | Quitar la selección                                         |
 
+En el modo de edición (consulta [Modo de edición](SCHEMA_BROWSER.md#modo-de-edición-el-diseñador-de-esquemas)) el diagrama también acepta estas teclas. Cada una explica el motivo cuando la conexión no puede hacerlo.
+
+| Teclas | Acción |
+|--------|--------|
+| `e` | Cambiar entre Ver y Editar |
+| `n` / `a` | Agregar una tabla / agregar una columna a la tabla seleccionada |
+| `f` | Crear una clave foránea: elige la columna de origen y luego la de destino |
+| `Ctrl+z` | Deshacer el último cambio |
+| `Shift+d` | Descartar todos los cambios pendientes (pregunta antes) |
+| `Ctrl+Enter` | Abrir Revisar cambios; con la revisión abierta, aplicarlos |
+| `g` | En la revisión, agrupar por tabla o por orden de aplicación |
+| `Ctrl+l` / `Ctrl+h` | Pasar del diagrama al inspector de la tabla / volver |
+| `a` / `c` / `d` / `u` (inspector) | Agregar una columna / agregar una restricción / eliminar la fila / revertir la fila |
+
 ## Gráficos
 
 Estas teclas valen en una pestaña de gráfico y en la vista de gráfico de un

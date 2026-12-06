@@ -6195,6 +6195,8 @@ sidebar:
     browse_event_streams: Explorar flujos de eventos
     view_schema: Ver esquema
     view_schema_diagram: Ver diagrama de esquema
+    edit_structure: "Editar estructura…"
+    design_schema: "Diseñar esquema…"
     view_relationships: Ver relaciones
     refresh: Actualizar
     generate_sql: Generar SQL

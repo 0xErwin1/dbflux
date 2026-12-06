@@ -1200,6 +1200,34 @@ impl Workspace {
                 } => {
                     this.open_global_schema_viz_document(*profile_id, database.clone(), window, cx);
                 }
+                SidebarEvent::EditTableStructure {
+                    profile_id,
+                    database,
+                    schema,
+                    table,
+                } => {
+                    this.open_schema_designer(
+                        *profile_id,
+                        database.clone(),
+                        Some(schema.clone()),
+                        Some(table.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                SidebarEvent::DesignSchema {
+                    profile_id,
+                    database,
+                } => {
+                    this.open_schema_designer(
+                        *profile_id,
+                        Some(database.clone()),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
                 SidebarEvent::OpenConsole {
                     profile_id,
                     database,

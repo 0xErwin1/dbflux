@@ -162,3 +162,81 @@ opens a context menu with **Zoom in**, **Zoom out**, **Layout**, and **Copy as**
 Right-clicking a table also selects it, and while a table is selected the menu
 adds **Inspect schema**, which opens the same panel. Keyboard shortcuts are listed in
 the [Keyboard Reference](KEYBOARD.md#schema-diagram).
+
+### Edit mode: the schema designer
+
+On a connection that can change its schema, the diagram toolbar has a **View** /
+**Edit** switch (`e`). Edit mode turns the diagram into a schema designer: you
+stage changes to tables, columns and constraints on the canvas, review the DDL
+they produce, and apply it. Nothing runs until you apply.
+
+Open it from the sidebar context menu:
+
+- **Edit structure…** on a table, right after **View schema**, opens the
+  diagram focused on that table, in Edit mode, with the table selected and its
+  inspector open.
+- **Design schema…** on a loaded database, after **Compare schema…**, opens the
+  database diagram in Edit mode.
+
+If a diagram tab that already shows what the item names is open, DBFlux
+switches that tab to Edit mode and selects the table instead of opening a
+second tab. Pending changes in that tab are kept.
+
+Both items follow what the connection reports, never the name of its driver.
+They are not offered on connections that are not relational. On a relational
+connection they stay in the menu but are disabled, with the reason under the
+label, when the connection is read-only ("This connection is read-only. Schema
+changes are not allowed.") or its driver generates no schema changes ("This
+driver cannot generate schema changes."). The Edit switch applies the same
+rule. Inside Edit mode each action is checked against what the driver can
+generate, so an unsupported change is refused with its reason instead of being
+staged and skipped.
+
+In Edit mode a second toolbar row has **Add table** (`n`), **Add column**
+(`a`), **Foreign key…** (`f`), **Discard** (`Shift+d`) and **Review changes**
+(`Ctrl+Enter`), with a count of pending changes. Staged changes are marked on
+the canvas: **NEW**, **DROP**, **CHANGED** and **RENAMED** on tables and
+columns, and on the lines of added or removed foreign keys. Drag from a column
+to another table's key column to create a foreign key, or press `f` to pick
+both columns with the keyboard.
+
+Select a table to edit it in the inspector on the right. **Columns** is a
+grid of name, type, nullability, default and key; **Constraints** lists the
+primary key, foreign keys, unique constraints and check constraints, and
+**Add constraint** opens a form for each kind. Rows can be reverted or
+dropped. When you rename a column that a check constraint mentions, the
+expression is rewritten with the new name and it does not count as a check
+change. `Ctrl+l` moves from the canvas into the inspector and `Ctrl+h` comes
+back.
+
+**Review changes** opens a bottom panel that compares the desired schema with
+the live one, grouped by table or, with `g`, by apply order. The numbers are
+the apply order: new tables come first, then the foreign keys that reference
+them, and a foreign key is dropped before the column or table it references. A
+changed foreign key is one row with a drop and an add. Rows carry the same
+risk badges as the schema diff. When other changes would break a foreign key,
+the planner adds a row marked **DEPENDENT** that drops it first and creates it
+again afterwards. A change the driver cannot apply is listed as unsupported,
+and **Apply…** stays unavailable until it is reverted or edited.
+
+**Apply…** checks the connection's mutation policy again, asks for approval
+when the connection requires it, and asks for a confirmation that names
+destructive changes. The panel says whether the statements run in one
+transaction ("All statements run in one transaction. If one fails, none are
+applied.") or not ("Not atomic: if a statement fails, the ones before it stay
+applied."). After a failure the statements that ran are kept and the changes
+that remain are listed again. After a success the diagram reads the schema
+again from the database.
+
+Driver limits to know about:
+
+- **SQLite** refuses to add, change or drop constraints (primary key, foreign
+  key, unique, check) on an existing table: the change is refused with the
+  reason "This driver cannot change constraints on an existing table. New
+  tables can still declare their constraints." Column type, nullability and
+  default changes on an existing table are applied by rebuilding the table.
+- **MySQL and MariaDB** rename a column with `RENAME COLUMN`, which needs MySQL
+  8.0 or MariaDB 10.5.2. Check constraints need MySQL 8.0.16 to add and 8.0.19
+  to drop, or MariaDB 10.2.1; an older server returns its own error. DDL is not
+  transactional there, so Apply is not atomic.
+- **PostgreSQL** runs its DDL in a transaction.

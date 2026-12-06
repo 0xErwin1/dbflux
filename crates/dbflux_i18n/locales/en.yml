@@ -6195,6 +6195,8 @@ sidebar:
     browse_event_streams: Browse event streams
     view_schema: View schema
     view_schema_diagram: View schema diagram
+    edit_structure: "Edit structure…"
+    design_schema: "Design schema…"
     view_relationships: View relationships
     refresh: Refresh
     generate_sql: Generate SQL

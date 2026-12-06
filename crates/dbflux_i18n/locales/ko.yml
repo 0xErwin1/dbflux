@@ -6194,6 +6194,8 @@ sidebar:
     browse_event_streams: 이벤트 스트림 탐색
     view_schema: 스키마 보기
     view_schema_diagram: 스키마 다이어그램 보기
+    edit_structure: "구조 편집…"
+    design_schema: "스키마 설계…"
     view_relationships: 관계 보기
     refresh: 새로고침
     generate_sql: SQL 생성

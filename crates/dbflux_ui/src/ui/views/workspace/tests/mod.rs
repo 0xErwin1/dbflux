@@ -19,6 +19,7 @@ mod close_flush;
 mod dashboards;
 mod document_focus;
 mod key_hints;
+mod schema_designer;
 mod secret_edit;
 mod secret_open;
 mod sidebar_seam;

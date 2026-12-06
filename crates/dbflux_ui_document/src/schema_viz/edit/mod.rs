@@ -153,11 +153,102 @@ pub(super) struct EditState {
     pub(super) reload_pending: bool,
     #[cfg(test)]
     pub(super) caps_override: Option<CodeGenCapabilities>,
+    /// The opening of the diagram in Edit mode asked by an entry point that is
+    /// still waiting for the diagram to load.
+    pub(super) entry: Option<EditEntry>,
     #[cfg(test)]
     pub(super) planner_override: Option<bool>,
 }
 
+/// A request to open the diagram in Edit mode, with the table to select.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EditEntry {
+    table: Option<TableRef>,
+    started: bool,
+}
+
 impl SchemaVizDocument {
+    /// Whether the diagram is in Edit mode, ready to take changes.
+    pub fn editing(&self) -> bool {
+        self.is_editing()
+    }
+
+    /// The selected table, when the canvas has one.
+    pub fn selected_table(&self) -> Option<TableRef> {
+        self.selected_table_ref()
+    }
+
+    /// Whether `table` is, or once loaded can be, on this diagram's canvas.
+    pub fn can_show_table(&self, table: &TableRef) -> bool {
+        match &self.graph {
+            Some(_) => self.entry_node(table).is_some(),
+            None => {
+                self.load_status == super::LoadStatus::Loading
+                    && matches!(self.mode, SchemaVizMode::Global)
+            }
+        }
+    }
+
+    /// Switches the diagram to Edit mode and, when `table` is given, selects
+    /// it with its inspector open. A diagram that is still loading does it as
+    /// soon as it is ready; one already editing keeps its pending changes.
+    pub fn open_in_edit(&mut self, table: Option<TableRef>, cx: &mut Context<Self>) {
+        self.edit.entry = Some(EditEntry {
+            table,
+            started: false,
+        });
+        if self.load_status == super::LoadStatus::Ready {
+            self.advance_edit_entry(cx);
+        }
+    }
+
+    /// The node an entry point names: the exact table, else the one table of
+    /// that name when the schema qualifier is spelled differently.
+    fn entry_node(&self, table: &TableRef) -> Option<NodeIndex> {
+        if let Some(node) = self.node_for_table(table) {
+            return Some(node);
+        }
+        let graph = self.graph.as_ref()?;
+        let mut named = graph.nodes().filter(|(_, node)| node.id.name == table.name);
+        let (index, _) = named.next()?;
+        named.next().is_none().then_some(index)
+    }
+
+    pub(super) fn advance_edit_entry(&mut self, cx: &mut Context<Self>) {
+        if self.is_editing() {
+            if let Some(entry) = self.edit.entry.take() {
+                self.select_entry_table(entry.table, cx);
+            }
+            return;
+        }
+        let Some(entry) = self.edit.entry.as_mut() else {
+            return;
+        };
+        if entry.started {
+            return;
+        }
+        entry.started = true;
+        self.set_edit_mode(true, cx);
+        if !self.edit.editing {
+            self.edit.entry = None;
+        }
+    }
+
+    fn select_entry_table(&mut self, table: Option<TableRef>, cx: &mut Context<Self>) {
+        let Some(node) = table.and_then(|table| self.entry_node(&table)) else {
+            return;
+        };
+        let Some(actual) = self.node_table_ref(node) else {
+            return;
+        };
+        self.refresh_edit_view(Some(&actual), cx);
+        if let Some(selected) = self.selected_node {
+            self.center_on_node(selected);
+            self.open_edit_inspector(selected, cx);
+        }
+        cx.notify();
+    }
+
     /// What this diagram's connection allows, or why it cannot be edited.
     pub(super) fn edit_access(&self, cx: &App) -> Result<EditCaps, EditUnavailable> {
         let state = self.app_state.read(cx);
@@ -325,6 +416,7 @@ impl SchemaVizDocument {
                 self.edit.designer = Some(designer);
                 self.refresh_edit_view(None, cx);
                 self.remount_inspector(cx);
+                self.advance_edit_entry(cx);
                 cx.notify();
             }
             Err(message) => self.fail_detail_load(message, cx),
@@ -336,12 +428,15 @@ impl SchemaVizDocument {
     pub(super) fn rebuild_designer_after_reload(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.edit.reload_pending) {
             self.start_detail_load(cx);
+            return;
         }
+        self.advance_edit_entry(cx);
     }
 
     /// The re-read of the diagram failed; the load's own error is what the
     /// user sees, so Edit simply ends.
     pub(super) fn abandon_designer_reload(&mut self) {
+        self.edit.entry = None;
         if std::mem::take(&mut self.edit.reload_pending) {
             self.edit.editing = false;
             self.edit.loading = false;
@@ -349,6 +444,7 @@ impl SchemaVizDocument {
     }
 
     fn fail_detail_load(&mut self, message: String, cx: &mut Context<Self>) {
+        self.edit.entry = None;
         self.edit.editing = false;
         self.edit.loading = false;
         report_error(
@@ -834,4 +930,168 @@ pub(super) fn unique_name(base: &str, existing: &[String]) -> String {
         .map(|suffix| format!("{base}_{suffix}"))
         .find(|candidate| !taken(candidate))
         .unwrap_or_else(|| base.to_string())
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use dbflux_core::{CodeGenCapabilities, MutationPolicy, TableRef};
+    use gpui::TestAppContext;
+
+    use super::tests::{FULL, customers, harness, orders};
+    use crate::schema_viz::LoadStatus;
+
+    fn table_ref(name: &str) -> TableRef {
+        TableRef {
+            schema: None,
+            name: name.to_owned(),
+        }
+    }
+
+    #[gpui::test]
+    fn the_entry_opens_edit_with_the_table_selected_and_its_inspector_open(
+        cx: &mut TestAppContext,
+    ) {
+        let mut harness = harness(
+            cx,
+            MutationPolicy::Allowed,
+            FULL,
+            vec![customers(), orders()],
+        );
+
+        harness.with(|document, _, cx| document.open_in_edit(Some(table_ref("orders")), cx));
+        harness.window.run_until_parked();
+
+        assert!(harness.read(|document| document.editing()));
+        assert_eq!(
+            harness.read(|document| document.selected_table()),
+            Some(table_ref("orders"))
+        );
+        assert_eq!(
+            harness.read(|document| document.schema_inspector_title.clone()),
+            Some("orders".into()),
+            "the inspector of the table is open"
+        );
+        assert_eq!(harness.pending(), 0, "entering stages nothing");
+    }
+
+    #[gpui::test]
+    fn the_schema_entry_opens_edit_without_selecting_a_table(cx: &mut TestAppContext) {
+        let mut harness = harness(
+            cx,
+            MutationPolicy::Allowed,
+            FULL,
+            vec![customers(), orders()],
+        );
+
+        harness.with(|document, _, cx| document.open_in_edit(None, cx));
+        harness.window.run_until_parked();
+
+        assert!(harness.read(|document| document.editing()));
+        assert_eq!(harness.read(|document| document.selected_table()), None);
+    }
+
+    #[gpui::test]
+    fn a_diagram_still_loading_enters_edit_once_it_is_ready(cx: &mut TestAppContext) {
+        let mut harness = harness(
+            cx,
+            MutationPolicy::Allowed,
+            FULL,
+            vec![customers(), orders()],
+        );
+
+        harness.with(|document, _, cx| {
+            document.load_status = LoadStatus::Loading;
+            document.open_in_edit(Some(table_ref("customers")), cx);
+        });
+        harness.window.run_until_parked();
+        assert!(!harness.read(|document| document.editing()));
+        assert!(harness.read(|document| document.edit.entry.is_some()));
+
+        harness.with(|document, _, cx| {
+            document.load_status = LoadStatus::Ready;
+            document.rebuild_designer_after_reload(cx);
+        });
+        harness.window.run_until_parked();
+
+        assert!(harness.read(|document| document.editing()));
+        assert_eq!(
+            harness.read(|document| document.selected_table()),
+            Some(table_ref("customers"))
+        );
+        assert!(harness.read(|document| document.edit.entry.is_none()));
+    }
+
+    #[gpui::test]
+    fn an_edit_session_keeps_its_changes_when_another_table_is_requested(cx: &mut TestAppContext) {
+        let mut harness = harness(
+            cx,
+            MutationPolicy::Allowed,
+            FULL,
+            vec![customers(), orders()],
+        );
+        harness.enter_edit();
+        harness.with(|document, _, cx| document.add_table(cx));
+        assert_eq!(harness.pending(), 1);
+
+        harness.with(|document, _, cx| document.open_in_edit(Some(table_ref("customers")), cx));
+        harness.window.run_until_parked();
+
+        assert_eq!(harness.pending(), 1, "the staged table survives");
+        assert_eq!(
+            harness.read(|document| document.selected_table()),
+            Some(table_ref("customers"))
+        );
+    }
+
+    #[gpui::test]
+    fn the_entry_is_refused_like_the_edit_switch_with_its_reason(cx: &mut TestAppContext) {
+        let mut read_only = harness(
+            cx,
+            MutationPolicy::ReadOnly,
+            FULL,
+            vec![customers(), orders()],
+        );
+        read_only.with(|document, _, cx| document.open_in_edit(Some(table_ref("orders")), cx));
+        read_only.window.run_until_parked();
+        assert!(!read_only.read(|document| document.editing()));
+        assert!(read_only.read(|document| document.edit.entry.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_entry_is_refused_without_ddl(cx: &mut TestAppContext) {
+        let mut harness = harness(
+            cx,
+            MutationPolicy::Allowed,
+            CodeGenCapabilities::empty(),
+            vec![orders()],
+        );
+        harness.with(|document, _, cx| document.open_in_edit(Some(table_ref("orders")), cx));
+        harness.window.run_until_parked();
+        assert!(!harness.read(|document| document.editing()));
+        assert!(harness.read(|document| document.edit.entry.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_table_spelled_with_another_schema_is_found_by_its_unique_name(cx: &mut TestAppContext) {
+        let mut harness = harness(
+            cx,
+            MutationPolicy::Allowed,
+            FULL,
+            vec![customers(), orders()],
+        );
+        let qualified = TableRef {
+            schema: Some("public".to_owned()),
+            name: "orders".to_owned(),
+        };
+
+        assert!(harness.read(|document| document.can_show_table(&qualified)));
+        assert!(!harness.read(|document| document.can_show_table(&table_ref("payments"))));
+
+        harness.with(|document, _, cx| document.open_in_edit(Some(qualified), cx));
+        harness.window.run_until_parked();
+        assert_eq!(
+            harness.read(|document| document.selected_table()),
+            Some(table_ref("orders"))
+        );
+    }
 }
