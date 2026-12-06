@@ -2599,6 +2599,66 @@ fn builder_rail_keys_drive_the_rail_and_leave_its_fields_their_letters() {
     }
 }
 
+/// The schema designer's table inspector: J / K move between rows, Tab
+/// between cells, Enter edits, Space toggles, A / C add a column or a
+/// constraint, D or Delete drops the row and U reverts it. A text field or a
+/// dropdown inside the inspector keeps its letters; Escape still reaches the
+/// inspector from a field to end the edit.
+#[test]
+fn schema_inspector_keys_drive_its_rows_and_leave_its_fields_their_letters() {
+    let keymap = native_keymap();
+    let root = root_key_context(WORKSPACE_KEY_CONTEXT, ContextId::SchemaInspector, &[]);
+    let rail = element_stack(root.clone(), &[]);
+    let field = element_stack(root.clone(), &["Input"]);
+    let dropdown = element_stack(root, &["Dropdown"]);
+
+    for (keys, command) in [
+        ("j", Command::SelectNext),
+        ("down", Command::SelectNext),
+        ("k", Command::SelectPrev),
+        ("up", Command::SelectPrev),
+        ("tab", Command::ColumnRight),
+        ("shift-tab", Command::ColumnLeft),
+        ("enter", Command::Execute),
+        ("space", Command::ExpandCollapse),
+        ("a", Command::SchemaAddColumn),
+        ("c", Command::SchemaAddConstraint),
+        ("d", Command::Delete),
+        ("delete", Command::Delete),
+        ("u", Command::SchemaRevertRow),
+        ("escape", Command::Cancel),
+        ("ctrl-h", Command::FocusLeft),
+    ] {
+        let action = top_action(&keymap, keys, &rail)
+            .unwrap_or_else(|| panic!("`{keys}` bound in the schema inspector"));
+        assert!(
+            runs_command(action.as_ref(), command),
+            "`{keys}` must run {command:?} in the schema inspector"
+        );
+    }
+
+    for keys in ["j", "a", "c", "d", "u", "space"] {
+        let in_field = top_action(&keymap, keys, &field);
+        assert!(
+            in_field
+                .as_ref()
+                .is_none_or(|action| !action.as_any().is::<RunCommand>()),
+            "`{keys}` is typed text in a schema inspector field"
+        );
+        let in_dropdown = top_action(&keymap, keys, &dropdown);
+        assert!(
+            in_dropdown.as_ref().is_none_or(|action| {
+                !runs_command(action.as_ref(), Command::SchemaAddColumn)
+                    && !runs_command(action.as_ref(), Command::SchemaAddConstraint)
+                    && !runs_command(action.as_ref(), Command::SchemaRevertRow)
+                    && !runs_command(action.as_ref(), Command::Delete)
+                    && !runs_command(action.as_ref(), Command::ColumnRight)
+            }),
+            "`{keys}` does not act on the inspector row from a focused dropdown"
+        );
+    }
+}
+
 /// A chart document moves its highlighted point with H and L, the series
 /// with J and K, switches the chart kind with Alt+H / Alt+L and the time
 /// range with [ and ], and lists its toolbar on M. A focused dropdown in the

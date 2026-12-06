@@ -12,6 +12,7 @@
 
 mod bar;
 mod foreign_key;
+mod inspector;
 mod summary;
 
 #[cfg(test)]
@@ -31,6 +32,10 @@ use dbflux_schema_viz::designer::{DesignOperation, NewColumn, SchemaDesigner};
 use dbflux_schema_viz::graph::SchemaGraph;
 use dbflux_ui_base::toast::PendingToast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+
+use self::inspector::{CellField, EditInspector};
+use crate::handle::DocumentEvent;
+use crate::schema_viz::inspector::SchemaInspectorEvent;
 
 use super::{SchemaVizDocument, SchemaVizMode};
 use dbflux_components::diagram::{content_bounds, snap_to_lattice};
@@ -132,6 +137,7 @@ pub(super) struct EditState {
     pub(super) summary: EditSummary,
     pub(super) confirm_discard: bool,
     pub(super) fk: Option<FkInteraction>,
+    pub(super) inspector: inspector::InspectorState,
     #[cfg(test)]
     pub(super) caps_override: Option<CodeGenCapabilities>,
 }
@@ -201,6 +207,8 @@ impl SchemaVizDocument {
             self.edit.generation += 1;
             self.edit.confirm_discard = false;
             self.edit.fk = None;
+            self.reset_inspector();
+            self.remount_inspector(cx);
             cx.notify();
             return;
         }
@@ -212,6 +220,8 @@ impl SchemaVizDocument {
         self.edit.editing = true;
         if self.edit.designer.is_none() {
             self.start_detail_load(cx);
+        } else {
+            self.remount_inspector(cx);
         }
         cx.notify();
     }
@@ -290,6 +300,7 @@ impl SchemaVizDocument {
             Ok(designer) => {
                 self.edit.designer = Some(designer);
                 self.refresh_edit_view(None);
+                self.remount_inspector(cx);
                 cx.notify();
             }
             Err(message) => self.fail_detail_load(message, cx),
@@ -380,6 +391,9 @@ impl SchemaVizDocument {
         };
         if previous_count == 0 {
             self.pending_fit = true;
+        }
+        if self.selected_node.is_none() {
+            self.reset_inspector();
         }
     }
 
@@ -555,7 +569,8 @@ impl SchemaVizDocument {
             default_value: None,
         };
 
-        self.designer_apply(
+        let name = column.name.clone();
+        let added = self.designer_apply(
             DesignOperation::AddColumn {
                 table: table.clone(),
                 column,
@@ -563,9 +578,92 @@ impl SchemaVizDocument {
             Some(table),
             cx,
         );
+        if added {
+            self.focus_new_column(&name, cx);
+        }
     }
 
-    fn undo_edit(&mut self, cx: &mut Context<Self>) {
+    /// A column just added gets its name edited in the inspector, then its
+    /// type, so it never sits there as a `new_column` of type `text` nobody
+    /// asked for.
+    fn focus_new_column(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(node) = self.selected_node else {
+            return;
+        };
+        self.open_schema_inspector(node, cx);
+        self.begin_cell_edit(name, CellField::Name, cx);
+        self.edit.inspector.focused = true;
+        self.edit.inspector.pending_focus = true;
+    }
+
+    /// Forgets the cursor and every open edit of the inspector.
+    fn reset_inspector(&mut self) {
+        let inspector = &mut self.edit.inspector;
+        inspector.focused = false;
+        inspector.table = None;
+        inspector.row = 0;
+        inspector.cell = 0;
+        inspector.editing = None;
+        inspector.confirm_drop = None;
+        inspector.chooser = None;
+        inspector.form = None;
+        inspector.text_serial += 1;
+    }
+
+    /// Mounts the inspector that matches the mode (the editing one while the
+    /// designer is ready) when the rail is open.
+    fn remount_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.schema_inspector_title.is_none() {
+            return;
+        }
+        if let Some(node) = self.selected_node {
+            self.open_schema_inspector(node, cx);
+        }
+    }
+
+    /// Mounts the editing inspector on `node`, resetting the cursor when it is
+    /// another table than before.
+    pub(super) fn open_edit_inspector(&mut self, node: NodeIndex, cx: &mut Context<Self>) {
+        let Some(table) = self.node_table_ref(node) else {
+            return;
+        };
+        if self.edit.inspector.table.as_ref() != Some(&table) {
+            self.reset_inspector();
+            self.edit.inspector.table = Some(table.clone());
+        }
+
+        let content = match self.edit.inspector.content.clone() {
+            Some(content) => content,
+            None => {
+                let document = cx.entity().downgrade();
+                let content = cx.new(|cx| EditInspector::new(document, cx));
+                self.edit.inspector.subscription = Some(cx.subscribe(
+                    &content,
+                    |this, _, event: &SchemaInspectorEvent, cx| match event {
+                        SchemaInspectorEvent::Close => {
+                            this.mark_inspector_closed();
+                            cx.emit(DocumentEvent::CloseInspector);
+                        }
+                    },
+                ));
+                self.edit.inspector.content = Some(content.clone());
+                content
+            }
+        };
+
+        let title = SharedString::from(match &table.schema {
+            Some(schema) => format!("{schema}.{}", table.name),
+            None => table.name.clone(),
+        });
+        self.schema_inspector_title = Some(title.clone());
+        cx.emit(DocumentEvent::OpenInspector {
+            title,
+            content: content.into(),
+            content_has_header: true,
+        });
+    }
+
+    pub(super) fn undo_edit(&mut self, cx: &mut Context<Self>) {
         let undone = self
             .edit
             .designer
@@ -574,6 +672,7 @@ impl SchemaVizDocument {
         if undone {
             let selected = self.selected_table_ref();
             self.refresh_edit_view(selected.as_ref());
+            self.clamp_inspector_cursor();
             cx.notify();
         }
     }
@@ -598,6 +697,7 @@ impl SchemaVizDocument {
         if let Some(designer) = self.edit.designer.as_mut() {
             designer.discard();
         }
+        self.reset_inspector();
         let selected = self.selected_table_ref();
         self.refresh_edit_view(selected.as_ref());
         cx.notify();
@@ -609,10 +709,15 @@ impl SchemaVizDocument {
     pub(super) fn dispatch_edit_command(
         &mut self,
         command: Command,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
         if self.edit.fk.is_some() {
             return self.dispatch_foreign_key_command(command, cx);
+        }
+
+        if let Some(handled) = self.dispatch_inspector_command(command, window, cx) {
+            return Some(handled);
         }
 
         if self.edit.confirm_discard {
@@ -630,6 +735,15 @@ impl SchemaVizDocument {
         }
 
         match command {
+            Command::Execute if self.is_editing() && self.selected_node.is_some() => {
+                self.focus_inspector(cx);
+                Some(true)
+            }
+            Command::SchemaAddConstraint if self.is_editing() => {
+                self.focus_inspector(cx);
+                self.open_chooser(cx);
+                Some(true)
+            }
             Command::SchemaToggleEdit => {
                 let next = !self.edit.editing;
                 self.set_edit_mode(next, cx);

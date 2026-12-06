@@ -139,6 +139,8 @@ impl Workspace {
             | Command::SchemaAddColumn
             | Command::SchemaForeignKey
             | Command::SchemaDiscardChanges
+            | Command::SchemaAddConstraint
+            | Command::SchemaRevertRow
             // Element commands (grids, inputs) normally run as the element's
             // own action; a user binding that sends one here reaches the
             // active document, which decides whether it applies.

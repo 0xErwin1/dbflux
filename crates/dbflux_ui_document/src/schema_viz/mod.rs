@@ -314,6 +314,8 @@ impl SchemaVizDocument {
     pub fn active_context(&self) -> ContextId {
         if self.context_menu.is_some() {
             ContextId::ContextMenu
+        } else if let Some(context) = self.inspector_context() {
+            context
         } else {
             ContextId::SchemaViz
         }

@@ -28,7 +28,7 @@ impl SchemaVizDocument {
             return true;
         }
 
-        if let Some(handled) = self.dispatch_edit_command(cmd, cx) {
+        if let Some(handled) = self.dispatch_edit_command(cmd, window, cx) {
             return handled;
         }
 
@@ -226,6 +226,10 @@ impl SchemaVizDocument {
         node_idx: petgraph::graph::NodeIndex,
         cx: &mut Context<Self>,
     ) {
+        if self.is_editing() {
+            self.open_edit_inspector(node_idx, cx);
+            return;
+        }
         let Some(graph) = self.graph.as_ref() else {
             return;
         };
@@ -274,16 +278,18 @@ impl SchemaVizDocument {
             return;
         }
 
-        let (Some(title), Some(content)) = (
-            self.schema_inspector_title.clone(),
-            self.schema_inspector_content.clone(),
-        ) else {
+        let mounted: Option<AnyView> = if self.is_editing() {
+            self.edit.inspector.content.clone().map(Into::into)
+        } else {
+            self.schema_inspector_content.clone().map(Into::into)
+        };
+        let (Some(title), Some(content)) = (self.schema_inspector_title.clone(), mounted) else {
             return;
         };
 
         cx.emit(DocumentEvent::OpenInspector {
             title,
-            content: content.into(),
+            content,
             content_has_header: true,
         });
     }
@@ -292,5 +298,6 @@ impl SchemaVizDocument {
     /// workspace rail, so the next activation leaves the rail closed.
     pub fn mark_inspector_closed(&mut self) {
         self.schema_inspector_title = None;
+        self.edit.inspector.focused = false;
     }
 }

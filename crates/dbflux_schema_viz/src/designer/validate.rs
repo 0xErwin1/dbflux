@@ -3,7 +3,8 @@ use dbflux_core::{ForeignKeyInfo, TableRef};
 use super::error::{DesignError, DesignIssue};
 use super::state::{DesignState, DesignTable};
 
-const REFERENTIAL_ACTIONS: [&str; 5] = [
+/// The standard referential actions, in the order a picker lists them.
+pub const REFERENTIAL_ACTIONS: [&str; 5] = [
     "NO ACTION",
     "RESTRICT",
     "CASCADE",

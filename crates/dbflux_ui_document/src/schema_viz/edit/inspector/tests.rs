@@ -1,0 +1,917 @@
+//! GPUI tests of the designer's inspector: every edit goes through a designer
+//! operation (so it shows as the marker the schema diff reports), capability
+//! gating keeps controls in place with the reason, the keyboard reaches every
+//! control, and the inspector's elements are covered by the keyboard registry.
+
+use dbflux_core::{
+    CodeGenCapabilities, ConstraintInfo, ConstraintKind, MutationPolicy, SchemaChange, TableChange,
+    TableInfo,
+};
+use dbflux_schema_viz::designer::PendingMarker;
+use gpui::{AppContext as _, TestAppContext};
+
+use super::super::tests::{FULL, Harness, customers, harness, orders};
+use super::{CellField, ConstraintClass, EditInspector, RowTarget};
+use crate::schema_viz::SchemaVizDocument;
+
+/// The caps of the fixtures: everything the editor can change.
+const EVERYTHING: CodeGenCapabilities = FULL
+    .union(CodeGenCapabilities::ALTER_COLUMN)
+    .union(CodeGenCapabilities::DROP_COLUMN);
+
+/// What SQLite offers: columns can be added, renamed and dropped, nothing
+/// else changes on an existing table, and a new table inlines its keys.
+const SQLITE_LIKE: CodeGenCapabilities = CodeGenCapabilities::CRUD
+    .union(CodeGenCapabilities::INDEXES)
+    .union(CodeGenCapabilities::CREATE_TABLE)
+    .union(CodeGenCapabilities::DROP_TABLE)
+    .union(CodeGenCapabilities::ADD_COLUMN)
+    .union(CodeGenCapabilities::DROP_COLUMN)
+    .union(CodeGenCapabilities::RENAME_COLUMN)
+    .union(CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE);
+
+/// Edit mode on `tables` with `orders` selected (the second one).
+fn editing(
+    cx: &mut TestAppContext,
+    caps: CodeGenCapabilities,
+    tables: Vec<TableInfo>,
+) -> Harness<'_> {
+    let mut harness = harness(cx, MutationPolicy::Allowed, caps, tables);
+    harness.enter_edit();
+    harness.select(1);
+    harness
+}
+
+fn with_check() -> TableInfo {
+    let mut orders = orders();
+    orders.constraints = Some(vec![ConstraintInfo {
+        name: "orders_ref_check".to_owned(),
+        kind: ConstraintKind::Check,
+        columns: Vec::new(),
+        check_clause: Some("ref <> ''".to_owned()),
+    }]);
+    orders
+}
+
+impl Harness<'_> {
+    /// Runs `check` with the document and the app, which the gates read the
+    /// connection from.
+    fn gates<R>(&mut self, check: impl FnOnce(&SchemaVizDocument, &gpui::App) -> R) -> R {
+        let document = self.document.clone();
+        self.window.update(|_, cx| check(document.read(cx), cx))
+    }
+
+    fn model(&mut self) -> super::TableModel {
+        self.read(|document| document.inspector_model().expect("a table is selected"))
+    }
+
+    fn column(&mut self, name: &str) -> super::model::ColumnRow {
+        let name = name.to_owned();
+        self.model()
+            .column(&name)
+            .cloned()
+            .expect("the column is listed")
+    }
+
+    fn changes(&mut self) -> Vec<SchemaChange> {
+        self.read(|document| {
+            document
+                .edit
+                .designer
+                .as_ref()
+                .expect("designer")
+                .changes()
+                .expect("the renames are consistent")
+                .into_iter()
+                .flat_map(|change| match change {
+                    TableChange::TableModified { changes, .. } => {
+                        changes.into_iter().map(|risked| risked.change).collect()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect()
+        })
+    }
+
+    /// Opens the cell, types `text` and stages it; `false` when the cell did
+    /// not open (the connection cannot change it) or the designer refused.
+    fn edit_cell(&mut self, column: &str, field: CellField, text: &str) -> bool {
+        let (column, text) = (column.to_owned(), text.to_owned());
+        self.with(move |document, _, cx| {
+            document.begin_cell_edit(&column, field, cx);
+            if document.edit.inspector.editing.is_none() {
+                return false;
+            }
+            document.set_cell_text(&text);
+            document.commit_cell_edit(cx)
+        })
+    }
+
+    fn stage_foreign_key(&mut self, column: &str, target: usize) {
+        let column = column.to_owned();
+        self.with(move |document, _, cx| {
+            document.open_constraint_form(ConstraintClass::ForeignKey, None, cx);
+            document.form_toggle_column(&column, cx);
+            document.form_set_ref_table(target, cx);
+            document.stage_form(cx);
+        });
+    }
+}
+
+#[gpui::test]
+fn renaming_a_column_stages_a_rename_not_a_drop_and_add(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    assert!(harness.edit_cell("ref", CellField::Name, "reference"));
+
+    let row = harness.column("reference");
+    assert_eq!(row.renamed_from.as_deref(), Some("ref"));
+    assert!(row.markers.contains(&PendingMarker::Renamed), "{row:?}");
+    assert_eq!(harness.pending(), 1);
+    assert!(matches!(
+        harness.changes().as_slice(),
+        [SchemaChange::ColumnRenamed { from, to }] if from == "ref" && to == "reference"
+    ));
+}
+
+#[gpui::test]
+fn a_refused_name_keeps_the_editor_open_with_the_designers_reason(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    assert!(!harness.edit_cell("ref", CellField::Name, "id"));
+
+    let error = harness.read(|document| {
+        document
+            .edit
+            .inspector
+            .editing
+            .as_ref()
+            .and_then(|edit| edit.error.clone())
+    });
+    assert_eq!(
+        error.as_deref(),
+        Some("column id already exists in table orders")
+    );
+    assert_eq!(harness.pending(), 0, "a refused edit stages nothing");
+}
+
+#[gpui::test]
+fn type_nullability_and_default_are_each_their_own_change(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    assert!(harness.edit_cell("ref", CellField::Type, "varchar(20)"));
+    assert!(harness.edit_cell("ref", CellField::Default, "'n/a'"));
+    harness.with(|document, _, cx| document.toggle_column_nullable("ref", cx));
+
+    let row = harness.column("ref");
+    assert_eq!(row.type_name, "varchar(20)");
+    assert_eq!(row.default.as_deref(), Some("'n/a'"));
+    assert!(!row.nullable);
+    assert_eq!(harness.pending(), 3);
+    let changes = harness.changes();
+    assert!(
+        changes
+            .iter()
+            .any(|change| matches!(change, SchemaChange::ColumnTypeChanged { .. }))
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|change| matches!(change, SchemaChange::DefaultChanged { .. }))
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|change| matches!(change, SchemaChange::NullabilityChanged { .. }))
+    );
+
+    assert!(harness.edit_cell("ref", CellField::Default, ""));
+    assert_eq!(
+        harness.column("ref").default,
+        None,
+        "empty clears the default"
+    );
+}
+
+#[gpui::test]
+fn an_unchanged_text_stages_nothing(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    assert!(harness.edit_cell("ref", CellField::Type, "text"));
+
+    assert_eq!(harness.pending(), 0);
+}
+
+#[gpui::test]
+fn the_primary_key_follows_the_order_columns_were_picked(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    harness.with(|document, _, cx| document.toggle_column_key("ref", cx));
+    harness.with(|document, _, cx| document.toggle_column_key("customer_id", cx));
+
+    let positions: Vec<(String, Option<usize>)> = harness
+        .model()
+        .columns
+        .iter()
+        .map(|column| (column.name.clone(), column.key_position))
+        .collect();
+    assert_eq!(
+        positions,
+        vec![
+            ("id".to_owned(), Some(1)),
+            ("ref".to_owned(), Some(2)),
+            ("customer_id".to_owned(), Some(3)),
+        ],
+        "the key is id, ref, customer_id: key columns take the key's order"
+    );
+
+    harness.with(|document, _, cx| document.toggle_column_key("id", cx));
+    let key = harness.read(|document| {
+        document
+            .edit
+            .designer
+            .as_ref()
+            .expect("designer")
+            .desired_tables()
+            .into_iter()
+            .find(|table| table.name == "orders")
+            .and_then(|table| table.columns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|column| column.is_primary_key)
+            .map(|column| column.name)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(key, vec!["ref".to_owned(), "customer_id".to_owned()]);
+    let row = harness
+        .model()
+        .constraints
+        .iter()
+        .find(|row| row.class == ConstraintClass::PrimaryKey)
+        .cloned()
+        .expect("the key is listed");
+    assert_eq!(row.marker, Some(PendingMarker::Changed));
+    assert_eq!(row.was.as_deref(), Some("id"));
+}
+
+#[gpui::test]
+fn a_dropped_column_comes_back_with_revert(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    harness.with(|document, _, cx| {
+        document.drop_column("ref", cx);
+    });
+    let row = harness.column("ref");
+    assert!(row.dropped && row.markers.contains(&PendingMarker::Dropped));
+    assert_eq!(harness.pending(), 1);
+
+    harness.with(|document, _, cx| document.revert_column("ref", cx));
+    assert!(!harness.column("ref").dropped);
+    assert_eq!(harness.pending(), 0);
+
+    harness.with(|document, _, cx| document.add_column(cx));
+    assert!(harness.model().column("new_column").is_some());
+    harness.with(|document, _, cx| document.revert_column("new_column", cx));
+    assert!(harness.model().column("new_column").is_none());
+    assert_eq!(harness.pending(), 0);
+}
+
+#[gpui::test]
+fn a_new_column_opens_its_name_then_its_type_for_editing(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    harness.with(|document, _, cx| document.add_column(cx));
+
+    let (editing, focused) = harness.read(|document| {
+        (
+            document.edit.inspector.editing.clone(),
+            document.edit.inspector.focused,
+        )
+    });
+    let editing = editing.expect("the new column's name is open");
+    assert_eq!(
+        (editing.column.as_str(), editing.field),
+        ("new_column", CellField::Name)
+    );
+    assert!(focused, "the inspector takes the keyboard");
+
+    harness.with(|document, _, cx| {
+        document.set_cell_text("total");
+        document.commit_cell_edit(cx);
+    });
+    let editing = harness
+        .read(|document| document.edit.inspector.editing.clone())
+        .expect("the type is next");
+    assert_eq!(
+        (editing.column.as_str(), editing.field),
+        ("total", CellField::Type)
+    );
+
+    harness.with(|document, _, cx| {
+        document.set_cell_text("numeric");
+        document.commit_cell_edit(cx);
+    });
+    let row = harness.column("total");
+    assert_eq!(row.type_name, "numeric");
+    assert!(row.is_new);
+    assert!(harness.read(|document| document.edit.inspector.editing.is_none()));
+    assert_eq!(harness.pending(), 1, "one added column");
+}
+
+#[gpui::test]
+fn the_pending_text_uses_the_right_plural(cx: &mut TestAppContext) {
+    assert_eq!(
+        crate::labels::schema_edit_pending_changes(1),
+        "1 pending change"
+    );
+    assert_eq!(
+        crate::labels::schema_edit_pending_changes(2),
+        "2 pending changes"
+    );
+    assert_eq!(crate::labels::schema_edit_tables(1), "1 table");
+    assert_eq!(crate::labels::schema_edit_tables(3), "3 tables");
+    assert_eq!(
+        crate::labels::schema_edit_discard_confirm(1),
+        "Discard 1 pending change?"
+    );
+    assert_eq!(crate::labels::schema_edit_errors(1), "1 error");
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    harness.with(|document, _, cx| document.toggle_column_nullable("ref", cx));
+    let summary = harness.read(|document| {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.bar.pending",
+            changes = crate::labels::schema_edit_pending_changes(document.edit.summary.pending),
+            tables = crate::labels::schema_edit_tables(document.edit.summary.tables_touched)
+        )
+    });
+    assert_eq!(summary, "1 pending change \u{b7} 1 table");
+}
+
+#[gpui::test]
+fn a_foreign_key_form_stages_a_key_and_edits_it(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    harness.stage_foreign_key("customer_id", 0);
+
+    let row = harness
+        .model()
+        .constraints
+        .iter()
+        .find(|row| row.class == ConstraintClass::ForeignKey)
+        .cloned()
+        .expect("the key is listed");
+    assert_eq!(row.name, "orders_customer_id_fkey");
+    assert_eq!(
+        row.detail,
+        "customer_id \u{2192} customers (id) \u{b7} ON DELETE NO ACTION"
+    );
+    assert_eq!(row.marker, Some(PendingMarker::New));
+    assert!(
+        harness.read(|document| document.edit.inspector.form.is_none()),
+        "staging closes the form"
+    );
+    assert_eq!(harness.pending(), 1);
+    assert_eq!(harness.edge_count(), 1, "the canvas draws the new edge");
+
+    harness.with(|document, _, cx| {
+        document.revert_constraint(ConstraintClass::ForeignKey, "orders_customer_id_fkey", cx);
+    });
+    assert_eq!(harness.pending(), 0, "reverting a new key removes it");
+}
+
+#[gpui::test]
+fn an_existing_foreign_key_is_changed_through_the_form(cx: &mut TestAppContext) {
+    let mut with_key = orders();
+    with_key.foreign_keys = Some(vec![dbflux_core::ForeignKeyInfo {
+        name: "orders_customer_id_fkey".to_owned(),
+        columns: vec!["customer_id".to_owned()],
+        referenced_table: "customers".to_owned(),
+        referenced_schema: None,
+        referenced_columns: vec!["id".to_owned()],
+        on_delete: Some("CASCADE".to_owned()),
+        on_update: None,
+    }]);
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), with_key]);
+
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(
+            ConstraintClass::ForeignKey,
+            Some("orders_customer_id_fkey"),
+            cx,
+        );
+        document.form_set_action(true, 1, cx);
+    });
+    let (preview, accepted) = harness.read(|document| {
+        let form = document.edit.inspector.form.as_ref().expect("form is open");
+        (form.preview(), form.accepted())
+    });
+    assert_eq!(
+        preview,
+        "FOREIGN KEY (customer_id) REFERENCES customers (id) ON DELETE RESTRICT ON UPDATE NO ACTION"
+    );
+    assert!(accepted);
+
+    harness.with(|document, _, cx| document.stage_form(cx));
+
+    let row = harness
+        .model()
+        .constraints
+        .iter()
+        .find(|row| row.class == ConstraintClass::ForeignKey)
+        .cloned()
+        .expect("the key is listed");
+    assert_eq!(row.marker, Some(PendingMarker::Changed));
+    assert_eq!(
+        row.was.as_deref(),
+        Some("customer_id \u{2192} customers (id) \u{b7} ON DELETE CASCADE")
+    );
+    assert_eq!(harness.pending(), 1, "one Review row for a modified key");
+
+    harness.with(|document, _, cx| {
+        document.revert_constraint(ConstraintClass::ForeignKey, "orders_customer_id_fkey", cx);
+    });
+    assert_eq!(harness.pending(), 0);
+}
+
+#[gpui::test]
+fn a_refused_foreign_key_stays_in_the_form_and_stages_nothing(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::ForeignKey, None, cx);
+        document.form_toggle_column("ref", cx);
+        document.form_set_ref_table(0, cx);
+    });
+    let verdict = harness
+        .read(|document| {
+            document
+                .edit
+                .inspector
+                .form
+                .as_ref()
+                .and_then(|form| form.verdict.clone())
+        })
+        .expect("the designer answers");
+    assert!(!verdict.accepted);
+    assert_eq!(
+        verdict.message,
+        "text does not match bigint. Change the column type or pick another column."
+    );
+
+    harness.with(|document, _, cx| document.stage_form(cx));
+
+    assert!(
+        harness.read(|document| document.edit.inspector.form.is_some()),
+        "the form stays open"
+    );
+    assert_eq!(harness.pending(), 0);
+    assert_eq!(harness.edge_count(), 0);
+
+    harness.with(|document, _, cx| document.form_toggle_column("ref", cx));
+    let message = harness
+        .read(|document| {
+            document
+                .edit
+                .inspector
+                .form
+                .as_ref()
+                .and_then(|form| form.verdict.clone())
+        })
+        .map(|verdict| verdict.message);
+    assert_eq!(
+        message.as_deref(),
+        Some("a foreign key needs at least one column")
+    );
+}
+
+#[gpui::test]
+fn the_form_offers_the_five_standard_actions(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::ForeignKey, None, cx);
+        document.form_toggle_column("customer_id", cx);
+        document.form_set_ref_table(0, cx);
+    });
+    for (index, action) in [
+        "NO ACTION",
+        "RESTRICT",
+        "CASCADE",
+        "SET NULL",
+        "SET DEFAULT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        harness.with(move |document, _, cx| document.form_set_action(false, index, cx));
+        let (preview, accepted) = harness.read(|document| {
+            let form = document.edit.inspector.form.as_ref().expect("form");
+            (form.preview(), form.accepted())
+        });
+        assert!(
+            preview.ends_with(&format!("ON UPDATE {action}")),
+            "{preview}"
+        );
+        assert!(accepted, "{action} is accepted");
+    }
+    assert_eq!(dbflux_schema_viz::designer::REFERENTIAL_ACTIONS.len(), 5);
+}
+
+#[gpui::test]
+fn unique_and_check_constraints_are_added_and_dropped(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::Unique, None, cx);
+        document.form_toggle_column("ref", cx);
+        document.stage_form(cx);
+        document.open_constraint_form(ConstraintClass::Check, None, cx);
+        document.form_set_text("ref <> ''", cx);
+        document.stage_form(cx);
+    });
+    let rows = harness.model().constraints;
+    let unique = rows
+        .iter()
+        .find(|row| row.class == ConstraintClass::Unique)
+        .expect("unique listed");
+    assert_eq!(
+        (unique.name.as_str(), unique.detail.as_str()),
+        ("orders_ref_key", "ref")
+    );
+    let check = rows
+        .iter()
+        .find(|row| row.class == ConstraintClass::Check)
+        .expect("check listed");
+    assert_eq!(
+        (check.name.as_str(), check.detail.as_str()),
+        ("orders_check", "ref <> ''")
+    );
+    assert_eq!(harness.pending(), 2);
+
+    harness.with(|document, _, cx| {
+        document.drop_constraint(ConstraintClass::Unique, "orders_ref_key", cx);
+        document.drop_constraint(ConstraintClass::Check, "orders_check", cx);
+    });
+    assert_eq!(
+        harness.pending(),
+        0,
+        "constraints added here vanish when dropped"
+    );
+    assert!(
+        harness
+            .model()
+            .constraints
+            .iter()
+            .all(|row| row.class == ConstraintClass::PrimaryKey),
+        "only the key the table started with is left"
+    );
+}
+
+#[gpui::test]
+fn a_check_expression_is_rewritten_by_a_rename_and_is_not_a_change(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), with_check()]);
+
+    assert!(harness.edit_cell("ref", CellField::Name, "reference"));
+
+    let check = harness
+        .model()
+        .constraints
+        .into_iter()
+        .find(|row| row.class == ConstraintClass::Check)
+        .expect("the check is listed");
+    assert_eq!(
+        check.detail, "reference <> ''",
+        "the expression follows the rename"
+    );
+    assert_eq!(check.marker, None, "the check is not a change");
+    assert_eq!(harness.pending(), 1, "only the rename");
+
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::Check, Some("orders_ref_check"), cx);
+        document.form_set_text("reference <> 'x'", cx);
+        document.stage_form(cx);
+    });
+    let check = harness
+        .model()
+        .constraints
+        .into_iter()
+        .find(|row| row.class == ConstraintClass::Check)
+        .expect("the check is listed");
+    assert_eq!(
+        check.marker,
+        Some(PendingMarker::Changed),
+        "an edit of the text is a change"
+    );
+    assert_eq!(harness.pending(), 2);
+}
+
+#[gpui::test]
+fn what_the_connection_cannot_change_is_gated_with_the_reason(cx: &mut TestAppContext) {
+    let mut harness = editing(
+        cx,
+        CodeGenCapabilities::SQL_FULL,
+        vec![customers(), orders()],
+    );
+
+    let existing = harness.column("ref");
+    let (rename, drop_column, add_unique, new_table_unique) = harness.gates(|document, cx| {
+        (
+            document.column_gate(&existing, super::ColumnControl::Rename, cx),
+            document.column_gate(&existing, super::ColumnControl::Drop, cx),
+            document.constraint_gate(ConstraintClass::Unique, true, false, false, cx),
+            document.constraint_gate(ConstraintClass::Unique, true, false, true, cx),
+        )
+    });
+    assert_eq!(
+        rename.unwrap_err(),
+        "This driver cannot rename a column of an existing table."
+    );
+    assert_eq!(
+        drop_column.unwrap_err(),
+        "This driver cannot drop a column of an existing table."
+    );
+    assert_eq!(
+        add_unique.unwrap_err(),
+        "This driver cannot change constraints on an existing table. New tables can still declare their constraints."
+    );
+    assert!(
+        new_table_unique.is_ok(),
+        "a new table inlines its constraints"
+    );
+
+    assert!(
+        !harness.edit_cell("ref", CellField::Name, "reference"),
+        "the cell stays closed"
+    );
+    assert_eq!(harness.pending(), 0);
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::Unique, None, cx);
+    });
+    assert!(harness.read(|document| document.edit.inspector.form.is_none()));
+}
+
+#[gpui::test]
+fn a_sqlite_like_connection_edits_columns_but_only_new_tables_declare_keys(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, SQLITE_LIKE, vec![customers(), orders()]);
+
+    assert!(
+        harness.edit_cell("ref", CellField::Name, "reference"),
+        "columns can be renamed"
+    );
+    assert!(!harness.edit_cell("reference", CellField::Type, "integer"));
+    let reference = harness.column("reference");
+    let (alter, key) = harness.gates(|document, cx| {
+        (
+            document.column_gate(&reference, super::ColumnControl::Alter, cx),
+            document.key_gate(cx),
+        )
+    });
+    assert_eq!(
+        alter.unwrap_err(),
+        "This driver cannot change the type, nullability or default of a column of an existing table."
+    );
+    assert_eq!(
+        key.unwrap_err(),
+        "This driver cannot change constraints on an existing table. New tables can still declare their constraints."
+    );
+    harness.with(|document, _, cx| document.toggle_column_key("customer_id", cx));
+    assert_eq!(
+        harness.column("customer_id").key_position,
+        None,
+        "the key of an existing table is not changed"
+    );
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::ForeignKey, None, cx);
+    });
+    assert!(harness.read(|document| document.edit.inspector.form.is_none()));
+
+    harness.with(|document, _, cx| document.add_table(cx));
+    harness.with(|document, _, cx| document.add_column(cx));
+    harness.with(|document, _, cx| document.commit_cell_edit(cx));
+    harness.with(|document, _, cx| document.cancel_cell_edit(cx));
+    harness.with(|document, _, cx| document.toggle_column_key("new_column", cx));
+    assert!(
+        harness
+            .model()
+            .column("new_column")
+            .is_some_and(|column| column.key_position == Some(1))
+    );
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::Unique, None, cx);
+    });
+    assert!(harness.read(|document| document.edit.inspector.form.is_some()));
+}
+
+fn context(harness: &mut Harness<'_>) -> dbflux_app::keymap::ContextId {
+    harness.read(|document| document.active_context())
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_every_inspector_control(cx: &mut TestAppContext) {
+    use dbflux_app::keymap::ContextId;
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    assert_eq!(context(&mut harness), ContextId::SchemaViz);
+
+    harness.window.simulate_keystrokes("enter");
+    assert_eq!(
+        context(&mut harness),
+        ContextId::SchemaInspector,
+        "Enter moves in"
+    );
+
+    harness.window.simulate_keystrokes("j j");
+    assert_eq!(harness.read(|document| document.edit.inspector.row), 2);
+    harness.window.simulate_keystrokes("k");
+    assert_eq!(harness.read(|document| document.edit.inspector.row), 1);
+
+    harness.window.simulate_keystrokes("enter");
+    assert_eq!(
+        context(&mut harness),
+        ContextId::TextInput,
+        "Enter edits the name cell"
+    );
+    harness.window.simulate_keystrokes("escape");
+    assert_eq!(
+        context(&mut harness),
+        ContextId::SchemaInspector,
+        "Escape cancels the edit"
+    );
+    assert_eq!(harness.pending(), 0);
+
+    harness.window.simulate_keystrokes("tab tab");
+    assert_eq!(harness.read(|document| document.edit.inspector.cell), 2);
+    harness.window.simulate_keystrokes("space");
+    assert!(
+        !harness.column("customer_id").nullable,
+        "Space toggles Null"
+    );
+    harness.window.simulate_keystrokes("shift-tab tab tab tab");
+    assert_eq!(harness.read(|document| document.edit.inspector.cell), 4);
+    harness.window.simulate_keystrokes("space");
+    assert_eq!(
+        harness.column("customer_id").key_position,
+        Some(2),
+        "Space toggles the key"
+    );
+
+    harness.window.simulate_keystrokes("j d");
+    assert!(harness.read(|document| document.edit.inspector.confirm_drop.is_some()));
+    harness.window.simulate_keystrokes("escape");
+    assert!(
+        harness
+            .model()
+            .column("ref")
+            .is_some_and(|column| !column.dropped)
+    );
+    harness.window.simulate_keystrokes("delete");
+    assert!(
+        harness.read(|document| document.edit.inspector.confirm_drop.is_some()),
+        "Delete asks first"
+    );
+    harness.window.simulate_keystrokes("enter");
+    assert!(harness.column("ref").dropped, "Enter confirms the drop");
+    harness.window.simulate_keystrokes("u");
+    assert!(!harness.column("ref").dropped, "U reverts the row");
+
+    harness.window.simulate_keystrokes("a");
+    assert_eq!(
+        context(&mut harness),
+        ContextId::TextInput,
+        "A adds a column and edits its name"
+    );
+    harness.window.simulate_keystrokes("escape");
+
+    harness.window.simulate_keystrokes("c");
+    assert!(harness.read(|document| document.edit.inspector.chooser.is_some()));
+    harness.window.simulate_keystrokes("j enter");
+    assert!(
+        harness.read(|document| document
+            .edit
+            .inspector
+            .form
+            .as_ref()
+            .is_some_and(|form| form.class == ConstraintClass::Unique)),
+        "C offers the kinds, J moves, Enter opens the form"
+    );
+    assert_eq!(
+        harness.read(|document| document.edit.inspector.form.as_ref().map(|form| form.focus)),
+        Some(super::FormField::Columns),
+        "the form opens on the columns"
+    );
+    harness.window.simulate_keystrokes("space enter");
+    assert!(
+        harness
+            .model()
+            .constraint(ConstraintClass::Unique, "orders_id_key")
+            .is_some(),
+        "Space picks the chip, Enter stages"
+    );
+
+    harness.window.simulate_keystrokes("escape");
+    assert_eq!(
+        context(&mut harness),
+        ContextId::SchemaViz,
+        "Escape leaves the inspector"
+    );
+}
+
+#[gpui::test]
+fn the_inspector_is_covered_in_every_state(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SCHEMA_DESIGNER;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), with_check()]);
+    let document = harness.document.clone();
+    let host = harness.host.clone();
+    harness.window.update(|_, cx| {
+        let inspector = cx.new(|cx| EditInspector::new(document.downgrade(), cx));
+        host.update(cx, |host, cx| {
+            host.inspector = Some(inspector.into());
+            cx.notify();
+        });
+    });
+    harness.with(|document, _, cx| {
+        document.open_schema_inspector(petgraph::graph::NodeIndex::new(1), cx)
+    });
+    harness.window.run_until_parked();
+
+    let menu: Vec<&str> =
+        crate::schema_viz::context_menu::SchemaVizContextMenuState::build_main_actions(
+            true,
+            crate::schema_viz::context_menu::ViewToggles {
+                show_types: true,
+                show_indexes: false,
+            },
+        )
+        .iter()
+        .filter_map(|action| action.coverage_id())
+        .collect();
+    let coverage = || Coverage::new(SCHEMA_DESIGNER).with_menu_entries(menu.iter().copied());
+    let capture = FrameCapture::observe(harness.window);
+
+    let checked = coverage().assert_covered(&capture.frame(harness.window));
+    for id in [
+        "schema-inspector-add-column",
+        "schema-inspector-add-constraint",
+        "schema-inspector-edit-0-name",
+        "schema-inspector-null-1",
+        "schema-inspector-key-0",
+        "schema-inspector-drop-2",
+        "schema-inspector-edit-constraint-1",
+    ] {
+        assert!(
+            checked.iter().any(|checked| checked == id),
+            "{id} in {checked:?}"
+        );
+    }
+
+    harness.with(|document, _, cx| {
+        document.drop_column("customer_id", cx);
+        document.open_chooser(cx);
+    });
+    let checked = coverage().assert_covered(&capture.frame(harness.window));
+    for id in ["schema-inspector-choose-fk", "schema-inspector-revert-2"] {
+        assert!(
+            checked.iter().any(|checked| checked == id),
+            "{id} in {checked:?}"
+        );
+    }
+
+    harness.with(|document, _, cx| {
+        document.edit.inspector.chooser = None;
+        document.request_drop(RowTarget::Column("ref".to_owned()), cx);
+    });
+    let checked = coverage().assert_covered(&capture.frame(harness.window));
+    for id in [
+        "schema-inspector-drop-confirm",
+        "schema-inspector-drop-cancel",
+    ] {
+        assert!(
+            checked.iter().any(|checked| checked == id),
+            "{id} in {checked:?}"
+        );
+    }
+
+    harness.with(|document, _, cx| {
+        document.cancel_drop_row(cx);
+        document.open_constraint_form(ConstraintClass::ForeignKey, None, cx);
+        document.form_toggle_column("id", cx);
+        document.form_set_ref_table(0, cx);
+    });
+    let checked = coverage().assert_covered(&capture.frame(harness.window));
+    for id in [
+        "schema-inspector-form-stage",
+        "schema-inspector-form-cancel",
+        "schema-inspector-form-column-0",
+        "schema-inspector-form-ref-column-0",
+    ] {
+        assert!(
+            checked.iter().any(|checked| checked == id),
+            "{id} in {checked:?}"
+        );
+    }
+}

@@ -28,14 +28,16 @@ use crate::schema_viz::context_menu::{SchemaVizContextMenuState, ViewToggles};
 use crate::schema_viz::edit::{EdgeMark, FkInteraction};
 use crate::schema_viz::{LoadStatus, SchemaVizDocument, SchemaVizMode};
 
-const FULL: CodeGenCapabilities = CodeGenCapabilities::SQL_FULL
+pub(in crate::schema_viz::edit) const FULL: CodeGenCapabilities = CodeGenCapabilities::SQL_FULL
     .union(CodeGenCapabilities::ADD_COLUMN)
     .union(CodeGenCapabilities::RENAME_COLUMN)
     .union(CodeGenCapabilities::CONSTRAINTS);
 
 /// Stands in for the workspace root, which reports the diagram's key context.
-struct Host {
+pub(in crate::schema_viz::edit) struct Host {
     document: Entity<SchemaVizDocument>,
+    /// The inspector the rail would mount, for tests that draw it.
+    pub(in crate::schema_viz::edit) inspector: Option<gpui::AnyView>,
 }
 
 impl Render for Host {
@@ -46,10 +48,11 @@ impl Render for Host {
             .size_full()
             .key_context(root_key_context(WORKSPACE_KEY_CONTEXT, context, &[]))
             .child(self.document.clone())
+            .children(self.inspector.clone())
     }
 }
 
-fn table(name: &str, columns: &[(&str, &str, bool)]) -> TableInfo {
+pub(in crate::schema_viz::edit) fn table(name: &str, columns: &[(&str, &str, bool)]) -> TableInfo {
     TableInfo {
         name: name.to_owned(),
         schema: None,
@@ -77,14 +80,14 @@ fn table(name: &str, columns: &[(&str, &str, bool)]) -> TableInfo {
     }
 }
 
-fn customers() -> TableInfo {
+pub(in crate::schema_viz::edit) fn customers() -> TableInfo {
     table(
         "customers",
         &[("id", "bigint", true), ("email", "text", false)],
     )
 }
 
-fn orders() -> TableInfo {
+pub(in crate::schema_viz::edit) fn orders() -> TableInfo {
     table(
         "orders",
         &[
@@ -95,15 +98,17 @@ fn orders() -> TableInfo {
     )
 }
 
-struct Harness<'a> {
-    document: Entity<SchemaVizDocument>,
-    window: &'a mut VisualTestContext,
-    driver: FakeDriver,
+pub(in crate::schema_viz::edit) struct Harness<'a> {
+    pub(in crate::schema_viz::edit) document: Entity<SchemaVizDocument>,
+    pub(in crate::schema_viz::edit) host: Entity<Host>,
+    pub(in crate::schema_viz::edit) window: &'a mut VisualTestContext,
+    #[allow(dead_code)]
+    pub(in crate::schema_viz::edit) driver: FakeDriver,
 }
 
 /// A diagram of `tables` on a fake relational connection with `policy` and a
 /// code generator that offers `caps`, focused on its viewport.
-fn harness(
+pub(in crate::schema_viz::edit) fn harness(
     cx: &mut TestAppContext,
     policy: MutationPolicy,
     caps: CodeGenCapabilities,
@@ -171,6 +176,7 @@ fn harness(
     });
 
     let (host, window) = cx.add_window_view(|window, cx| Host {
+        inspector: None,
         document: cx.new(|cx| {
             SchemaVizDocument::new(
                 profile_id,
@@ -204,13 +210,14 @@ fn harness(
 
     Harness {
         document,
+        host,
         window,
         driver,
     }
 }
 
 impl Harness<'_> {
-    fn with<R>(
+    pub(in crate::schema_viz::edit) fn with<R>(
         &mut self,
         run: impl FnOnce(&mut SchemaVizDocument, &mut Window, &mut Context<SchemaVizDocument>) -> R,
     ) -> R {
@@ -219,29 +226,32 @@ impl Harness<'_> {
             .update(|window, cx| document.update(cx, |document, cx| run(document, window, cx)))
     }
 
-    fn read<R>(&mut self, run: impl FnOnce(&SchemaVizDocument) -> R) -> R {
+    pub(in crate::schema_viz::edit) fn read<R>(
+        &mut self,
+        run: impl FnOnce(&SchemaVizDocument) -> R,
+    ) -> R {
         let document = self.document.clone();
         self.window.update(|_, cx| run(document.read(cx)))
     }
 
-    fn enter_edit(&mut self) {
+    pub(in crate::schema_viz::edit) fn enter_edit(&mut self) {
         self.with(|document, _, cx| document.set_edit_mode(true, cx));
         self.window.run_until_parked();
     }
 
-    fn pending(&mut self) -> usize {
+    pub(in crate::schema_viz::edit) fn pending(&mut self) -> usize {
         self.read(|document| document.edit.summary.pending)
     }
 
-    fn node_count(&mut self) -> usize {
+    pub(in crate::schema_viz::edit) fn node_count(&mut self) -> usize {
         self.read(|document| document.graph.as_ref().map_or(0, SchemaGraph::node_count))
     }
 
-    fn edge_count(&mut self) -> usize {
+    pub(in crate::schema_viz::edit) fn edge_count(&mut self) -> usize {
         self.read(|document| document.graph.as_ref().map_or(0, SchemaGraph::edge_count))
     }
 
-    fn select(&mut self, node: usize) {
+    pub(in crate::schema_viz::edit) fn select(&mut self, node: usize) {
         self.with(|document, _, cx| {
             document.selected_node = Some(NodeIndex::new(node));
             cx.notify();
@@ -249,7 +259,7 @@ impl Harness<'_> {
     }
 
     /// A point of graph space over a row of a table.
-    fn row_point(&mut self, node: usize, row: usize) -> (f32, f32) {
+    pub(in crate::schema_viz::edit) fn row_point(&mut self, node: usize, row: usize) -> (f32, f32) {
         self.read(|document| {
             let (x, y, _, _) = document
                 .node_rect(NodeIndex::new(node))
@@ -261,7 +271,7 @@ impl Harness<'_> {
         })
     }
 
-    fn column_names(&mut self, table_name: &str) -> Vec<String> {
+    pub(in crate::schema_viz::edit) fn column_names(&mut self, table_name: &str) -> Vec<String> {
         let table_name = table_name.to_owned();
         self.read(move |document| {
             document
@@ -759,6 +769,11 @@ fn keys_switch_mode_add_undo_and_discard(cx: &mut TestAppContext) {
 
     harness.window.simulate_keystrokes("a");
     assert_eq!(harness.column_names("new_table"), ["new_column"]);
+    assert!(
+        harness.read(|document| document.edit.inspector.editing.is_some()),
+        "the new column's name is open for editing"
+    );
+    harness.window.simulate_keystrokes("escape");
 
     harness.window.simulate_keystrokes("ctrl-z");
     assert!(

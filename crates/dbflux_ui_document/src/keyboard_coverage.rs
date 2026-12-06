@@ -1587,7 +1587,7 @@ pub(crate) const IMPORT_WIZARD: SurfaceRegistry = SurfaceRegistry {
 /// keyboard, so column rows carry no click of their own.
 pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
     name: "schema designer",
-    contexts: &[ContextId::SchemaViz],
+    contexts: &[ContextId::SchemaViz, ContextId::SchemaInspector],
     entries: &[
         ("schema-zoom-out", KeyboardPath::Command(Command::ZoomOut)),
         ("schema-zoom-in", KeyboardPath::Command(Command::ZoomIn)),
@@ -1635,6 +1635,88 @@ pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
         (
             "schema-edit-discard-cancel",
             KeyboardPath::Command(Command::Cancel),
+        ),
+        // The inspector of the selected table (Enter on the canvas moves the
+        // keyboard into it): a cell is edited with Enter, a switch toggled
+        // with Space, a row dropped with D or Delete (then confirmed with
+        // Enter) or reverted with U, a column added with A and a constraint
+        // with C, whose chooser and form answer J / K, Tab, Space, Enter and
+        // Escape.
+        (
+            "schema-inspector-close",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "schema-inspector-add-column",
+            KeyboardPath::Command(Command::SchemaAddColumn),
+        ),
+        (
+            "schema-inspector-add-constraint",
+            KeyboardPath::Command(Command::SchemaAddConstraint),
+        ),
+        (
+            "schema-inspector-choose-*",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-edit-*",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-null-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-key-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-revert-*",
+            KeyboardPath::Command(Command::SchemaRevertRow),
+        ),
+        (
+            "schema-inspector-drop-confirm",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-drop-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "schema-inspector-drop-*",
+            KeyboardPath::Command(Command::Delete),
+        ),
+        (
+            "schema-inspector-form-column-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-form-ref-column-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-form-table.*",
+            KeyboardPath::Command(Command::SelectNext),
+        ),
+        (
+            "schema-inspector-form-on-delete.*",
+            KeyboardPath::Command(Command::SelectNext),
+        ),
+        (
+            "schema-inspector-form-on-update.*",
+            KeyboardPath::Command(Command::SelectNext),
+        ),
+        (
+            "schema-inspector-form-stage",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-form-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "schema-inspector-form-drop",
+            KeyboardPath::Command(Command::Delete),
         ),
     ],
 };

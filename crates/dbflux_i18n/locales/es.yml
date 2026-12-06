@@ -3837,17 +3837,30 @@ document:
         columns_existing: "Este driver no puede agregar columnas a una tabla existente."
         create_table: "Este driver no puede crear tablas."
         select_table: "Selecciona una tabla primero."
+        rename_existing: "Este driver no puede renombrar una columna de una tabla existente."
+        alter_existing: "Este driver no puede cambiar el tipo, la nulabilidad ni el valor por defecto de una columna de una tabla existente."
+        drop_column_existing: "Este driver no puede eliminar una columna de una tabla existente."
       bar:
         add_table: "Agregar tabla"
         add_column: "Agregar columna"
         foreign_key: "Clave foránea…"
         discard: "Descartar"
-        pending: "%{changes} cambios pendientes · %{tables} tablas"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} cambio pendiente"
+          many: "%{count} cambios pendientes"
+        tables:
+          one: "%{count} tabla"
+          many: "%{count} tablas"
         no_pending: "Sin cambios pendientes"
-        errors: "%{count} errores"
+        errors:
+          one: "%{count} error"
+          many: "%{count} errores"
         loading: "Cargando detalles de las tablas…"
       discard:
-        confirm: "¿Descartar %{count} cambios pendientes?"
+        confirm:
+          one: "¿Descartar %{count} cambio pendiente?"
+          many: "¿Descartar %{count} cambios pendientes?"
         cancel: "Cancelar"
         confirm_button: "Descartar"
       empty:
@@ -3870,6 +3883,50 @@ document:
         renamed_from: "← %{from}"
       toast:
         details_failed: "No se pudieron cargar los detalles de las tablas: %{error}"
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "Columnas"
+        constraints: "Restricciones"
+        add_constraint: "Agregar restricción"
+        footer: "Los cambios se preparan en el diagrama. Nada se ejecuta hasta Aplicar."
+        none: "ninguno"
+        revert: "Revertir"
+        drop: "Eliminar"
+        drop_note: "los datos de esta columna se eliminan"
+        drop_confirm: "¿Eliminar esta fila?"
+        col:
+          name: "Nombre"
+          type: "Tipo"
+          nullable: "Nulo"
+          default: "Defecto"
+          key: "Clave"
+        kind:
+          primary_key: "CLAVE PRIMARIA"
+          foreign_key: "CLAVE FORÁNEA"
+          unique: "ÚNICA"
+          check: "CHECK"
+        placeholder:
+          value: "Valor"
+        changes:
+          one: "%{count} cambio"
+          many: "%{count} cambios"
+        constraints_count:
+          one: "%{count} restricción"
+          many: "%{count} restricciones"
+        form:
+          name: "Nombre"
+          columns: "Columnas"
+          ref_table: "Tabla referenciada"
+          ref_columns: "Columnas referenciadas"
+          on_delete: "Al eliminar"
+          on_update: "Al actualizar"
+          expression: "Expresión"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "Clave foránea"
+          title_unique: "Restricción única"
+          title_check: "Restricción check"
+          stage_add: "Agregar restricción"
+          stage_change: "Preparar cambio"
     error:
       connection_unavailable: La conexión no existe o no está activa
       fetch_table_details_failed: "Error al obtener los detalles de la tabla: %{error}"
@@ -5305,6 +5362,8 @@ settings:
       schema_add_column: Agregar columna
       schema_foreign_key: Crear clave foránea
       schema_discard_changes: Descartar cambios de esquema
+      schema_add_constraint: "Agregar restricción"
+      schema_revert_row: "Revertir fila"
       extend_select_left: Extender selección a la izquierda
       extend_select_right: Extender selección a la derecha
       move_to_row_start: Ir al inicio de la fila
@@ -5377,6 +5436,7 @@ settings:
       notifications: Notificaciones
       query_builder: "Constructor de consultas"
       document_builder: "Constructor de documentos"
+      schema_inspector: "Inspector de esquema"
       chart: "Gráfico"
       dashboard: "Panel de control"
       add_panel_picker: "Selector de panel"

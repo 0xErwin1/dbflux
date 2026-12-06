@@ -3837,17 +3837,30 @@ document:
         columns_existing: "이 드라이버는 기존 테이블에 열을 추가할 수 없습니다."
         create_table: "이 드라이버는 테이블을 만들 수 없습니다."
         select_table: "먼저 테이블을 선택하세요."
+        rename_existing: "이 드라이버는 기존 테이블의 열 이름을 바꿀 수 없습니다."
+        alter_existing: "이 드라이버는 기존 테이블 열의 형식, NULL 허용 여부, 기본값을 변경할 수 없습니다."
+        drop_column_existing: "이 드라이버는 기존 테이블의 열을 삭제할 수 없습니다."
       bar:
         add_table: "테이블 추가"
         add_column: "열 추가"
         foreign_key: "외래 키…"
         discard: "취소"
-        pending: "대기 중인 변경 %{changes}개 · 테이블 %{tables}개"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "대기 중인 변경 %{count}개"
+          many: "대기 중인 변경 %{count}개"
+        tables:
+          one: "테이블 %{count}개"
+          many: "테이블 %{count}개"
         no_pending: "대기 중인 변경 없음"
-        errors: "오류 %{count}개"
+        errors:
+          one: "오류 %{count}개"
+          many: "오류 %{count}개"
         loading: "테이블 세부 정보 불러오는 중…"
       discard:
-        confirm: "대기 중인 변경 %{count}개를 취소할까요?"
+        confirm:
+          one: "대기 중인 변경 %{count}개를 취소할까요?"
+          many: "대기 중인 변경 %{count}개를 취소할까요?"
         cancel: "닫기"
         confirm_button: "변경 취소"
       empty:
@@ -3870,6 +3883,50 @@ document:
         renamed_from: "← %{from}"
       toast:
         details_failed: "테이블 세부 정보를 불러오지 못했습니다: %{error}"
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "열"
+        constraints: "제약 조건"
+        add_constraint: "제약 조건 추가"
+        footer: "변경 내용은 다이어그램에 준비됩니다. 적용하기 전에는 아무것도 실행되지 않습니다."
+        none: "없음"
+        revert: "되돌리기"
+        drop: "삭제"
+        drop_note: "이 열의 데이터가 삭제됩니다"
+        drop_confirm: "이 행을 삭제할까요?"
+        col:
+          name: "이름"
+          type: "형식"
+          nullable: "Null"
+          default: "기본값"
+          key: "키"
+        kind:
+          primary_key: "기본 키"
+          foreign_key: "외래 키"
+          unique: "고유"
+          check: "CHECK"
+        placeholder:
+          value: "값"
+        changes:
+          one: "변경 %{count}개"
+          many: "변경 %{count}개"
+        constraints_count:
+          one: "제약 조건 %{count}개"
+          many: "제약 조건 %{count}개"
+        form:
+          name: "이름"
+          columns: "열"
+          ref_table: "참조 테이블"
+          ref_columns: "참조 열"
+          on_delete: "삭제 시"
+          on_update: "업데이트 시"
+          expression: "식"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "외래 키"
+          title_unique: "고유 제약 조건"
+          title_check: "Check 제약 조건"
+          stage_add: "제약 조건 추가"
+          stage_change: "변경 준비"
     error:
       connection_unavailable: 연결을 찾을 수 없거나 활성 상태가 아닙니다
       fetch_table_details_failed: "테이블 세부 정보를 가져오지 못했습니다: %{error}"
@@ -5305,6 +5362,8 @@ settings:
       schema_add_column: 열 추가
       schema_foreign_key: 외래 키 만들기
       schema_discard_changes: 스키마 변경 취소
+      schema_add_constraint: "제약 조건 추가"
+      schema_revert_row: "행 되돌리기"
       extend_select_left: 왼쪽으로 선택 확장
       extend_select_right: 오른쪽으로 선택 확장
       move_to_row_start: 행 시작으로 이동
@@ -5376,6 +5435,7 @@ settings:
       notifications: 알림
       query_builder: "쿼리 빌더"
       document_builder: "문서 빌더"
+      schema_inspector: "스키마 인스펙터"
       chart: "차트"
       dashboard: "대시보드"
       add_panel_picker: "패널 추가 선택기"

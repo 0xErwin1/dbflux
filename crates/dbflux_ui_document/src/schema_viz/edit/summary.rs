@@ -5,6 +5,8 @@
 use dbflux_core::{SchemaChange, TableChange, TableInfo, TableRef};
 use dbflux_schema_viz::designer::{PendingMarker, PendingMarkers, SchemaDesigner};
 
+use super::inspector::ConstraintClass;
+
 /// What is pending on a foreign key edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::schema_viz) enum EdgeMark {
@@ -14,6 +16,14 @@ pub(in crate::schema_viz) enum EdgeMark {
         was: Option<String>,
     },
     Dropped,
+}
+
+/// What is pending on a constraint of a table, for the inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::schema_viz) struct ConstraintMark {
+    pub(in crate::schema_viz) marker: PendingMarker,
+    /// Name of the constraint before the change, for a modified one.
+    pub(in crate::schema_viz) before_name: Option<String>,
 }
 
 /// The numbers and markers of one designer state, computed once per edit so
@@ -30,6 +40,7 @@ pub(in crate::schema_viz) struct EditSummary {
     /// Changed columns and keys per modified table.
     changes_per_table: Vec<(TableRef, usize)>,
     edges: Vec<(TableRef, String, EdgeMark)>,
+    constraint_marks: Vec<(TableRef, ConstraintClass, String, ConstraintMark)>,
 }
 
 impl EditSummary {
@@ -63,6 +74,7 @@ impl EditSummary {
             self.pending += changes.len();
             self.changes_per_table.push((table.clone(), changes.len()));
             for risked in changes {
+                self.read_constraint_change(table, &risked.change);
                 match &risked.change {
                     SchemaChange::ColumnRenamed { from, to } => {
                         self.renamed.push((table.clone(), to.clone(), from.clone()));
@@ -86,6 +98,135 @@ impl EditSummary {
                 }
             }
         }
+    }
+
+    fn read_constraint_change(&mut self, table: &TableRef, change: &SchemaChange) {
+        let mut note = |class: ConstraintClass,
+                        name: &str,
+                        marker: PendingMarker,
+                        before_name: Option<&str>| {
+            self.constraint_marks.push((
+                table.clone(),
+                class,
+                name.to_string(),
+                ConstraintMark {
+                    marker,
+                    before_name: before_name.map(str::to_string),
+                },
+            ));
+        };
+        match change {
+            SchemaChange::PrimaryKeyChanged { before, after, .. } => {
+                let marker = match (before.is_empty(), after.is_empty()) {
+                    (true, _) => PendingMarker::New,
+                    (_, true) => PendingMarker::Dropped,
+                    _ => PendingMarker::Changed,
+                };
+                note(ConstraintClass::PrimaryKey, "", marker, None);
+            }
+            SchemaChange::ForeignKeyAdded(key) => {
+                note(
+                    ConstraintClass::ForeignKey,
+                    &key.name,
+                    PendingMarker::New,
+                    None,
+                );
+            }
+            SchemaChange::ForeignKeyRemoved(key) => {
+                note(
+                    ConstraintClass::ForeignKey,
+                    &key.name,
+                    PendingMarker::Dropped,
+                    None,
+                );
+            }
+            SchemaChange::ForeignKeyModified { before, after } => note(
+                ConstraintClass::ForeignKey,
+                &after.name,
+                PendingMarker::Changed,
+                Some(&before.name),
+            ),
+            SchemaChange::UniqueAdded(unique) => {
+                note(
+                    ConstraintClass::Unique,
+                    &unique.name,
+                    PendingMarker::New,
+                    None,
+                );
+            }
+            SchemaChange::UniqueRemoved(unique) => {
+                note(
+                    ConstraintClass::Unique,
+                    &unique.name,
+                    PendingMarker::Dropped,
+                    None,
+                );
+            }
+            SchemaChange::UniqueModified { before, after } => note(
+                ConstraintClass::Unique,
+                &after.name,
+                PendingMarker::Changed,
+                Some(&before.name),
+            ),
+            SchemaChange::CheckAdded(check) => {
+                note(
+                    ConstraintClass::Check,
+                    &check.name,
+                    PendingMarker::New,
+                    None,
+                );
+            }
+            SchemaChange::CheckRemoved(check) => {
+                note(
+                    ConstraintClass::Check,
+                    &check.name,
+                    PendingMarker::Dropped,
+                    None,
+                );
+            }
+            SchemaChange::CheckModified { before, after } => note(
+                ConstraintClass::Check,
+                &after.name,
+                PendingMarker::Changed,
+                Some(&before.name),
+            ),
+            _ => {}
+        }
+    }
+
+    /// The mark of a constraint of `table`. Every constraint of a new table
+    /// is new.
+    pub(in crate::schema_viz) fn constraint_mark(
+        &self,
+        table: &TableRef,
+        class: ConstraintClass,
+        name: &str,
+    ) -> Option<ConstraintMark> {
+        if self.markers.table(table) == Some(PendingMarker::New) {
+            return Some(ConstraintMark {
+                marker: PendingMarker::New,
+                before_name: None,
+            });
+        }
+        self.constraint_marks
+            .iter()
+            .find(|(candidate, kind, key, _)| candidate == table && *kind == class && key == name)
+            .map(|(_, _, _, mark)| mark.clone())
+    }
+
+    /// The constraints of `table` the changes drop, which the desired state
+    /// no longer lists.
+    pub(in crate::schema_viz) fn dropped_constraints(
+        &self,
+        table: &TableRef,
+    ) -> Vec<(ConstraintClass, String)> {
+        self.constraint_marks
+            .iter()
+            .filter(|(candidate, _, _, mark)| {
+                candidate == table && mark.marker == PendingMarker::Dropped
+            })
+            .map(|(_, class, name, _)| (*class, name.clone()))
+            .collect()
     }
 
     pub(in crate::schema_viz) fn table_marker(&self, table: &TableRef) -> Option<PendingMarker> {

@@ -201,10 +201,7 @@ impl SchemaVizDocument {
 
             return Some(
                 bar.text_color(ChromeColors::strong(&theme))
-                    .child(dbflux_i18n::t!(
-                        "document.schema_viz.edit.discard.confirm",
-                        count = pending
-                    ))
+                    .child(crate::labels::schema_edit_discard_confirm(pending))
                     .child(cancel)
                     .child(confirm),
             );
@@ -253,8 +250,8 @@ impl SchemaVizDocument {
         } else {
             dbflux_i18n::t!(
                 "document.schema_viz.edit.bar.pending",
-                changes = pending,
-                tables = self.edit.summary.tables_touched
+                changes = crate::labels::schema_edit_pending_changes(pending),
+                tables = crate::labels::schema_edit_tables(self.edit.summary.tables_touched)
             )
         };
         let errors = self.edit.summary.errors;
@@ -266,7 +263,7 @@ impl SchemaVizDocument {
                 .child(div().flex_shrink_0().child(summary))
                 .when(errors > 0, |bar| {
                     bar.child(marker_chip(
-                        dbflux_i18n::t!("document.schema_viz.edit.bar.errors", count = errors),
+                        crate::labels::schema_edit_errors(errors),
                         theme.danger,
                     ))
                 })

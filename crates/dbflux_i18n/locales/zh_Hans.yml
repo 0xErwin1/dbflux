@@ -3837,17 +3837,30 @@ document:
         columns_existing: "此驱动无法向现有表添加列。"
         create_table: "此驱动无法创建表。"
         select_table: "请先选择一个表。"
+        rename_existing: "此驱动无法重命名现有表的列。"
+        alter_existing: "此驱动无法更改现有表中列的类型、可空性或默认值。"
+        drop_column_existing: "此驱动无法删除现有表的列。"
       bar:
         add_table: "添加表"
         add_column: "添加列"
         foreign_key: "外键…"
         discard: "放弃"
-        pending: "%{changes} 项待处理变更 · %{tables} 个表"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} 项待处理变更"
+          many: "%{count} 项待处理变更"
+        tables:
+          one: "%{count} 个表"
+          many: "%{count} 个表"
         no_pending: "没有待处理的变更"
-        errors: "%{count} 个错误"
+        errors:
+          one: "%{count} 个错误"
+          many: "%{count} 个错误"
         loading: "正在加载表详情…"
       discard:
-        confirm: "放弃 %{count} 项待处理变更？"
+        confirm:
+          one: "放弃 %{count} 项待处理变更？"
+          many: "放弃 %{count} 项待处理变更？"
         cancel: "取消"
         confirm_button: "放弃"
       empty:
@@ -3870,6 +3883,50 @@ document:
         renamed_from: "← %{from}"
       toast:
         details_failed: "无法加载表详情：%{error}"
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "列"
+        constraints: "约束"
+        add_constraint: "添加约束"
+        footer: "编辑会暂存在图表上。在应用之前不会执行任何操作。"
+        none: "无"
+        revert: "还原"
+        drop: "删除"
+        drop_note: "此列中的数据将被删除"
+        drop_confirm: "删除此行？"
+        col:
+          name: "名称"
+          type: "类型"
+          nullable: "可空"
+          default: "默认值"
+          key: "键"
+        kind:
+          primary_key: "主键"
+          foreign_key: "外键"
+          unique: "唯一"
+          check: "CHECK"
+        placeholder:
+          value: "值"
+        changes:
+          one: "%{count} 项变更"
+          many: "%{count} 项变更"
+        constraints_count:
+          one: "%{count} 个约束"
+          many: "%{count} 个约束"
+        form:
+          name: "名称"
+          columns: "列"
+          ref_table: "引用表"
+          ref_columns: "引用列"
+          on_delete: "删除时"
+          on_update: "更新时"
+          expression: "表达式"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "外键"
+          title_unique: "唯一约束"
+          title_check: "Check 约束"
+          stage_add: "添加约束"
+          stage_change: "暂存变更"
     error:
       connection_unavailable: 连接不存在或未激活
       fetch_table_details_failed: "获取表详情失败：%{error}"
@@ -5305,6 +5362,8 @@ settings:
       schema_add_column: 添加列
       schema_foreign_key: 创建外键
       schema_discard_changes: 放弃架构变更
+      schema_add_constraint: "添加约束"
+      schema_revert_row: "还原行"
       extend_select_left: 向左扩展选区
       extend_select_right: 向右扩展选区
       move_to_row_start: 移到行首
@@ -5377,6 +5436,7 @@ settings:
       notifications: 通知
       query_builder: "查询构建器"
       document_builder: "文档构建器"
+      schema_inspector: "架构检查器"
       chart: "图表"
       dashboard: "仪表板"
       add_panel_picker: "添加面板选择器"

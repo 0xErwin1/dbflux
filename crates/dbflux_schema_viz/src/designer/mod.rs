@@ -20,3 +20,4 @@ pub use error::{DesignError, DesignIssue};
 pub use markers::{PendingMarker, PendingMarkers};
 pub use operation::{CheckDefinition, DesignOperation, NewColumn, UniqueDefinition};
 pub use schema_designer::SchemaDesigner;
+pub use validate::REFERENTIAL_ACTIONS;

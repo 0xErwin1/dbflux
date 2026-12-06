@@ -3837,17 +3837,30 @@ document:
         columns_existing: "This driver cannot add columns to an existing table."
         create_table: "This driver cannot create tables."
         select_table: "Select a table first."
+        rename_existing: "This driver cannot rename a column of an existing table."
+        alter_existing: "This driver cannot change the type, nullability or default of a column of an existing table."
+        drop_column_existing: "This driver cannot drop a column of an existing table."
       bar:
         add_table: "Add table"
         add_column: "Add column"
         foreign_key: "Foreign key…"
         discard: "Discard"
-        pending: "%{changes} pending changes · %{tables} tables"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} pending change"
+          many: "%{count} pending changes"
+        tables:
+          one: "%{count} table"
+          many: "%{count} tables"
         no_pending: "No pending changes"
-        errors: "%{count} errors"
+        errors:
+          one: "%{count} error"
+          many: "%{count} errors"
         loading: "Loading table details…"
       discard:
-        confirm: "Discard %{count} pending changes?"
+        confirm:
+          one: "Discard %{count} pending change?"
+          many: "Discard %{count} pending changes?"
         cancel: "Cancel"
         confirm_button: "Discard"
       empty:
@@ -3870,6 +3883,50 @@ document:
         renamed_from: "← %{from}"
       toast:
         details_failed: "Could not load table details: %{error}"
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "Columns"
+        constraints: "Constraints"
+        add_constraint: "Add constraint"
+        footer: "Edits stage on the diagram. Nothing runs until Apply."
+        none: "none"
+        revert: "Revert"
+        drop: "Drop"
+        drop_note: "data in this column is deleted"
+        drop_confirm: "Drop this row?"
+        col:
+          name: "Name"
+          type: "Type"
+          nullable: "Null"
+          default: "Default"
+          key: "Key"
+        kind:
+          primary_key: "PRIMARY KEY"
+          foreign_key: "FOREIGN KEY"
+          unique: "UNIQUE"
+          check: "CHECK"
+        placeholder:
+          value: "Value"
+        changes:
+          one: "%{count} change"
+          many: "%{count} changes"
+        constraints_count:
+          one: "%{count} constraint"
+          many: "%{count} constraints"
+        form:
+          name: "Name"
+          columns: "Columns"
+          ref_table: "Referenced table"
+          ref_columns: "Referenced columns"
+          on_delete: "On delete"
+          on_update: "On update"
+          expression: "Expression"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "Foreign key"
+          title_unique: "Unique constraint"
+          title_check: "Check constraint"
+          stage_add: "Add constraint"
+          stage_change: "Stage change"
     error:
       connection_unavailable: Connection not found or not active
       fetch_table_details_failed: "Failed to fetch table details: %{error}"
@@ -5305,6 +5362,8 @@ settings:
       schema_add_column: Add column
       schema_foreign_key: Create foreign key
       schema_discard_changes: Discard schema changes
+      schema_add_constraint: "Add constraint"
+      schema_revert_row: "Revert row"
       extend_select_left: Extend selection left
       extend_select_right: Extend selection right
       move_to_row_start: Move to row start
@@ -5377,6 +5436,7 @@ settings:
       notifications: Notifications
       query_builder: "Query Builder"
       document_builder: "Document Builder"
+      schema_inspector: "Schema Inspector"
       chart: "Chart"
       dashboard: "Dashboard"
       add_panel_picker: "Add Panel Picker"

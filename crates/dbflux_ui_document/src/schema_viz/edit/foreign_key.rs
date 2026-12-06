@@ -677,7 +677,7 @@ fn join_title(source: Option<String>, target: Option<String>) -> String {
     }
 }
 
-fn refusal_message(error: &DesignError) -> String {
+pub(in crate::schema_viz) fn refusal_message(error: &DesignError) -> String {
     match error {
         DesignError::ForeignKeyTypeMismatch {
             column_type,

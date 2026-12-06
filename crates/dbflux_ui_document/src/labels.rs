@@ -3056,6 +3056,79 @@ pub(crate) fn schema_inspector_foreign_keys(count: usize) -> String {
     }
 }
 
+/// "3 pending changes" / "1 pending change" in the edit bar of the schema
+/// designer.
+pub(crate) fn schema_edit_pending_changes(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.changes.one", count = count)
+    } else {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.changes.many", count = count)
+    }
+}
+
+/// "3 tables" / "1 table" in the edit bar of the schema designer.
+pub(crate) fn schema_edit_tables(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.tables.one", count = count)
+    } else {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.tables.many", count = count)
+    }
+}
+
+/// "2 errors" / "1 error" in the edit bar of the schema designer.
+pub(crate) fn schema_edit_errors(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.errors.one", count = count)
+    } else {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.errors.many", count = count)
+    }
+}
+
+/// "Discard 3 pending changes?" / "Discard 1 pending change?".
+pub(crate) fn schema_edit_discard_confirm(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.discard.confirm.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.discard.confirm.many",
+            count = count
+        )
+    }
+}
+
+/// "4 changes" / "1 change" on the header of the designer's inspector.
+pub(crate) fn schema_edit_changes(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.changes.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.changes.many",
+            count = count
+        )
+    }
+}
+
+/// "5 constraints" / "1 constraint" on the header of the designer's inspector.
+pub(crate) fn schema_inspector_constraints(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.constraints_count.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.constraints_count.many",
+            count = count
+        )
+    }
+}
+
 /// Notice shown in a delimited file tab while its first page is read.
 pub(crate) fn delimited_loading_label(file_name: &str) -> String {
     dbflux_i18n::t!("document.delimited.loading", name = file_name)
