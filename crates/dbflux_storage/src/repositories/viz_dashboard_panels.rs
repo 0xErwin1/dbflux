@@ -167,41 +167,7 @@ impl DashboardPanelsRepository {
                 source,
             })?;
 
-        tx.execute(
-            "DELETE FROM viz_dashboard_panels WHERE dashboard_id = ?1",
-            [dashboard_id.to_string()],
-        )
-        .map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        for panel in panels {
-            tx.execute(
-                "INSERT INTO viz_dashboard_panels
-                     (dashboard_id, panel_index, panel_kind, saved_chart_id,
-                      divider_markdown, inspector_metric_id, title_override,
-                      grid_row, grid_column, grid_width, grid_height)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                rusqlite::params![
-                    panel.dashboard_id,
-                    panel.panel_index,
-                    panel.panel_kind,
-                    panel.saved_chart_id,
-                    panel.divider_markdown,
-                    panel.inspector_metric_id,
-                    panel.title_override,
-                    panel.grid_row,
-                    panel.grid_column,
-                    panel.grid_width,
-                    panel.grid_height,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
-        }
+        replace_panels_in(&tx, dashboard_id, panels)?;
 
         tx.commit().map_err(|source| StorageError::Sqlite {
             path: DB_PATH.into(),
@@ -232,6 +198,51 @@ impl DashboardPanelsRepository {
 
         Ok(count as u64)
     }
+}
+
+/// Deletes the panels of `dashboard_id` and inserts `panels`, on a connection
+/// the caller has already put inside a transaction.
+pub(crate) fn replace_panels_in(
+    conn: &Connection,
+    dashboard_id: Uuid,
+    panels: &[DashboardPanelDto],
+) -> Result<(), StorageError> {
+    let sqlite = |source| StorageError::Sqlite {
+        path: DB_PATH.into(),
+        source,
+    };
+
+    conn.execute(
+        "DELETE FROM viz_dashboard_panels WHERE dashboard_id = ?1",
+        [dashboard_id.to_string()],
+    )
+    .map_err(sqlite)?;
+
+    for panel in panels {
+        conn.execute(
+            "INSERT INTO viz_dashboard_panels
+                 (dashboard_id, panel_index, panel_kind, saved_chart_id,
+                  divider_markdown, inspector_metric_id, title_override,
+                  grid_row, grid_column, grid_width, grid_height)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                panel.dashboard_id,
+                panel.panel_index,
+                panel.panel_kind,
+                panel.saved_chart_id,
+                panel.divider_markdown,
+                panel.inspector_metric_id,
+                panel.title_override,
+                panel.grid_row,
+                panel.grid_column,
+                panel.grid_width,
+                panel.grid_height,
+            ],
+        )
+        .map_err(sqlite)?;
+    }
+
+    Ok(())
 }
 
 fn lock_err<T>(e: std::sync::PoisonError<T>) -> StorageError {

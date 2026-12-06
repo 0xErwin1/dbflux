@@ -26,6 +26,20 @@ impl ProxyProfileRepository {
         Self { conn }
     }
 
+    /// Opens a repository over its own connection to the database at `path`,
+    /// for a caller that has no [`crate::StorageRuntime`] on its thread. The
+    /// auth rows are reached through [`Self::auth_repo`] over the same
+    /// connection, so a profile and its auth row are written together.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok(Self::new(connection))
+    }
+
     /// Borrows the underlying connection.
     fn conn(&self) -> &Connection {
         &self.conn
@@ -397,7 +411,7 @@ impl ProxyProfileRepository {
 
 /// DTO for proxy profile storage.
 /// Uses native auth_kind column instead of auth_json.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyProfileDto {
     pub id: String,
     pub name: String,

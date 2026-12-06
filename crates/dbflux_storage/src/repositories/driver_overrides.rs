@@ -8,6 +8,7 @@ use rusqlite::{Connection, params};
 
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+use crate::repositories::driver_setting_values::DriverSettingValuesRepository;
 
 /// Repository for managing driver overrides.
 pub struct DriverOverridesRepository {
@@ -18,6 +19,60 @@ impl DriverOverridesRepository {
     /// Creates a new repository instance.
     pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
+    }
+
+    /// Opens the overrides and the setting values of the database at `path`
+    /// over one shared connection of their own, so a caller can write both
+    /// inside one [`Self::in_transaction`].
+    pub fn open_with_setting_values_at(
+        path: &std::path::Path,
+    ) -> Result<(Self, DriverSettingValuesRepository), StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok((
+            Self::new(connection.clone()),
+            DriverSettingValuesRepository::new(connection),
+        ))
+    }
+
+    /// Runs `work` as one transaction on this repository's connection:
+    /// committed when it returns `Ok`, rolled back when it returns `Err`.
+    /// Every repository opened over the same connection takes part, so a
+    /// failure part-way leaves none of the statements stored.
+    pub fn in_transaction<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let sqlite_error = |source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        };
+
+        self.conn()
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(sqlite_error)?;
+
+        match work() {
+            Ok(value) => {
+                if let Err(source) = self.conn().execute_batch("COMMIT") {
+                    if let Err(rollback) = self.conn().execute_batch("ROLLBACK") {
+                        log::warn!("Rollback after a failed commit also failed: {rollback}");
+                    }
+                    return Err(sqlite_error(source));
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Err(rollback) = self.conn().execute_batch("ROLLBACK") {
+                    log::warn!("Rollback of a failed driver settings write failed: {rollback}");
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Borrows the underlying connection.

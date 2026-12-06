@@ -443,6 +443,11 @@ pub struct Workspace {
     ///
     /// Fields: `(provider_name, profile_name, url)`.
     pending_login_modal_open: Option<(String, String, Option<String>)>,
+
+    /// Metric panels whose chart and panel writes have not settled, keyed by
+    /// dashboard and metric identity. A second request for the same metric
+    /// is refused like one the dashboard already shows.
+    pending_metric_panels: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
 }
 
 /// The operation the active-query prompt interrupted.
@@ -505,6 +510,11 @@ impl Workspace {
         cx.set_global(AppStateGlobal {
             entity: app_state.clone(),
         });
+        // The access writer starts first so its quit flush runs first: a stored
+        // connection profile hands the tree to the tree writer again, and the
+        // tree writer's own flush then stores it with the new profile in it.
+        dbflux_ui_base::access_writer::persist_access_writes_in_background(&app_state, cx);
+        dbflux_ui_base::tree_writer::persist_connection_tree_in_background(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_vim_setting(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_font_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_scrollbar_setting(&app_state, cx);
@@ -1885,6 +1895,7 @@ impl Workspace {
             #[cfg(feature = "telemetry")]
             telemetry_wake: std::rc::Rc::new(TelemetryWake::default()),
             pending_login_modal_open: None,
+            pending_metric_panels: Default::default(),
         };
 
         {

@@ -10,7 +10,7 @@
 
 use std::sync::Mutex;
 
-use dbflux_core::{DbError, QueryRequest};
+use dbflux_core::{DbError, QueryLanguage, QueryRequest};
 use postgres::{Client, error::SqlState};
 
 const READ_SEARCH_PATH: &str = "SHOW search_path";
@@ -18,12 +18,31 @@ const READ_SEARCH_PATH: &str = "SHOW search_path";
 /// The session's own `search_path`, captured before the driver first sets it
 /// so repeated applies replace the selected schema instead of accumulating.
 /// Only touched under the client lock.
-#[derive(Default)]
 pub(super) struct SelectedSchemaSession {
     base_search_path: Mutex<Option<String>>,
 }
 
 impl SelectedSchemaSession {
+    /// Reads the session's `search_path` right after connecting, before any
+    /// user SQL can change it, even transaction-locally. When the read fails
+    /// the path is read on the first request that selects a schema instead.
+    pub(super) fn capture(client: &mut Client) -> Self {
+        let base_search_path = match read_search_path(client) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                log::warn!(
+                    "[CONNECT] Could not read the session search_path: {}",
+                    error
+                );
+                None
+            }
+        };
+
+        Self {
+            base_search_path: Mutex::new(base_search_path),
+        }
+    }
+
     /// Puts the request's selected schema first on the session `search_path`.
     ///
     /// Does nothing when the request selects no schema. A cancelled setup
@@ -46,6 +65,14 @@ impl SelectedSchemaSession {
                 log::info!("[QUERY] Query was cancelled while selecting the schema");
                 Err(DbError::Cancelled)
             }
+            // A batch would recover with its own `ROLLBACK` and run the rest
+            // of its statements without the selected schema, so only a single
+            // statement, such as that recovering `ROLLBACK`, runs without it.
+            Err(error) if QueryLanguage::Sql.statement_count(&request.sql) > 1 => {
+                Err(DbError::QueryFailed(
+                    format!("Could not select schema \"{schema}\" for this script: {error}").into(),
+                ))
+            }
             Err(error) => {
                 log::warn!(
                     "[QUERY] Could not put the selected schema on the search_path: {}",
@@ -63,7 +90,7 @@ impl SelectedSchemaSession {
         };
 
         if base.is_none() {
-            *base = Some(client.query_one(READ_SEARCH_PATH, &[])?.try_get(0)?);
+            *base = Some(read_search_path(client)?);
         }
 
         let base_path = base.as_deref().unwrap_or_default();
@@ -74,6 +101,10 @@ impl SelectedSchemaSession {
         client.execute(statement.as_str(), &[])?;
         Ok(())
     }
+}
+
+fn read_search_path(client: &mut Client) -> Result<String, postgres::Error> {
+    client.query_one(READ_SEARCH_PATH, &[])?.try_get(0)
 }
 
 /// The `search_path` value that resolves names in `schema` first and then

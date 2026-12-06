@@ -14,11 +14,11 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::Text;
 use dbflux_components::primitives::{Badge, BadgeTone, Icon};
 use dbflux_components::tokens::{ChromeColors, Fields, ui};
-use dbflux_core::{
-    DriverCapabilities, FormFieldKind, FormValues, GlobalOverrides, RefreshPolicySetting,
+use dbflux_core::{DriverCapabilities, FormFieldKind, GlobalOverrides, RefreshPolicySetting};
+use dbflux_ui_base::driver_settings_writer::{
+    DriverSettingsRequest, driver_settings_as_saved, persist_driver_settings,
 };
 use dbflux_ui_base::toast::{Toast, copy_action, now_hms};
-use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -208,12 +208,11 @@ impl DriversSection {
     }
 
     /// Deterministic dirty check: compare the working driver overrides and
-    /// settings (including the currently-open editor) against what is persisted
-    /// in AppState.  This avoids false positives from transient UI events.
+    /// settings (including the currently-open editor) against what was saved,
+    /// which is the save still being written when there is one and AppState
+    /// otherwise.  This avoids false positives from transient UI events.
     pub(super) fn has_unsaved_driver_changes(&self, cx: &App) -> bool {
-        let state = self.app_state.read(cx);
-        let saved_overrides = state.driver_overrides();
-        let saved_settings = state.driver_settings();
+        let saved = driver_settings_as_saved(&self.app_state, cx);
 
         let mut working_overrides = self.drv_overrides.clone();
         let mut working_settings = self.drv_settings.clone();
@@ -267,8 +266,8 @@ impl DriversSection {
         dbflux_core::driver_maps_differ(
             &mut working_overrides,
             &mut working_settings,
-            saved_overrides,
-            saved_settings,
+            &saved.overrides,
+            &saved.settings,
         )
     }
 
@@ -635,53 +634,6 @@ impl DriversSection {
             .retain(|_, overrides| !overrides.is_empty());
         self.drv_settings.retain(|_, values| !values.is_empty());
 
-        let runtime = self.app_state.read(cx).storage_runtime();
-        if let Err(e) = dbflux_app::config_loader::save_driver_settings(
-            runtime,
-            &self.drv_overrides,
-            &self.drv_settings,
-        ) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("settings.drivers.error.save_failed", error = e),
-                ),
-                cx,
-            );
-            return;
-        }
-
-        let overrides_for_state = self.drv_overrides.clone();
-        let settings_for_state = self.drv_settings.clone();
-
-        self.app_state.update(cx, move |state, _cx| {
-            let existing_override_keys: Vec<String> =
-                state.driver_overrides().keys().cloned().collect();
-            for key in existing_override_keys {
-                if !overrides_for_state.contains_key(&key) {
-                    state.update_driver_overrides(key, GlobalOverrides::default());
-                }
-            }
-
-            for (key, overrides) in &overrides_for_state {
-                state.update_driver_overrides(key.clone(), overrides.clone());
-            }
-
-            let existing_setting_keys: Vec<String> =
-                state.driver_settings().keys().cloned().collect();
-            for key in existing_setting_keys {
-                if !settings_for_state.contains_key(&key) {
-                    state.update_driver_settings(key, FormValues::new());
-                }
-            }
-
-            for (key, values) in &settings_for_state {
-                state.update_driver_settings(key.clone(), values.clone());
-            }
-        });
-
-        self.drv_editor_dirty = false;
-
         let mut all_warnings = Vec::new();
         for entry in &self.drv_entries {
             if let Some(schema) = &entry.settings_schema
@@ -694,18 +646,26 @@ impl DriversSection {
             }
         }
 
-        if all_warnings.is_empty() {
-            Toast::success(dbflux_i18n::t!("settings.drivers.toast.saved"))
-                .meta_right(now_hms())
-                .push(cx);
-        } else {
-            let body = all_warnings.join("\n");
-            Toast::warning(dbflux_i18n::t!("settings.drivers.toast.saved_warnings"))
-                .meta_right(now_hms())
-                .body(body)
-                .collapsible()
-                .push(cx);
-        }
+        // The writer applies the maps to `AppState` and reports a failure; the
+        // section's own maps already hold the saved values.
+        let section = cx.weak_entity();
+        persist_driver_settings(
+            &self.app_state,
+            DriverSettingsRequest {
+                overrides: self.drv_overrides.clone(),
+                settings: self.drv_settings.clone(),
+            },
+            move |saved, cx| {
+                if saved {
+                    push_saved_toast(&all_warnings, cx);
+                }
+
+                // The footer's unsaved marker compares against what was
+                // saved, which has just changed either way.
+                section.update(cx, |_, cx| cx.notify()).ok();
+            },
+            cx,
+        );
     }
 
     pub(super) fn render_drivers_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1297,6 +1257,23 @@ const OVERRIDE_CAPTION_WIDTH: Rems = ui(160.0);
 
 /// Width of the value column of the override rows. (160 px)
 const OVERRIDE_CONTROL_WIDTH: Rems = ui(160.0);
+
+/// The toast a stored save shows: plain success, or the warnings the stored
+/// values raise against their schema.
+fn push_saved_toast(all_warnings: &[String], cx: &mut App) {
+    if all_warnings.is_empty() {
+        Toast::success(dbflux_i18n::t!("settings.drivers.toast.saved"))
+            .meta_right(now_hms())
+            .push(cx);
+    } else {
+        let body = all_warnings.join("\n");
+        Toast::warning(dbflux_i18n::t!("settings.drivers.toast.saved_warnings"))
+            .meta_right(now_hms())
+            .body(body)
+            .collapsible()
+            .push(cx);
+    }
+}
 
 #[cfg(test)]
 mod tests {

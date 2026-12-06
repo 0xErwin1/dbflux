@@ -21,7 +21,7 @@
 - 结构化查询计划（`Connection::query_plan`）：对恰好一条语句运行 `EXPLAIN (FORMAT JSON)`，除非请求分析计划，否则不使用 `ANALYZE`，因此该语句不会被执行，并把计划树（操作、关系、索引、预估成本与行数、其他属性）映射到与驱动程序无关的计划模型。包含多条语句的查询或空查询会在发送任何内容之前被拒绝。
 - 分析计划（`QueryPlanRequest::analyzed`、`supports_explain_analyze`）：运行 `EXPLAIN (ANALYZE, FORMAT JSON)`，并映射 `Actual Startup Time`、`Actual Total Time`、`Actual Rows`、`Actual Loops`、`Planning Time` 与 `Execution Time`；`Rows Removed by Filter` 等引擎细节保留在节点的详情中。只接受共享分类器标记为 `Read` 或 `Metadata` 的语句，写入语句会在发送任何内容之前被拒绝，语句在 `BEGIN READ ONLY` 中运行并被回滚，因此即便分类器漏掉了某个写入（例如会插入数据的 volatile 函数），服务器也会拒绝它，但写入 `TEMPORARY` 表除外，只读事务仍然允许这种写入（事务之后会被回滚）。
 - 包含 PostgreSQL 专属的 SQL/代码生成，面向 CRUD、索引、重建索引（reindex）、外键与类型操作。
-- 编辑器上下文栏中选中的模式用于解析未限定的名称：在每次携带该模式的查询之前，它会被放在会话 `search_path` 的最前面，位于会话原有路径之前，与 MySQL 的 `USE` 类似。它会保留在共享会话上，因此同一连接上未选择模式的请求会按最近一次选中的模式解析。脚本自身执行的 `SET search_path` 会一直生效，直到下一次携带所选模式的查询。
+- 编辑器上下文栏中选中的模式用于解析未限定的名称：在每次携带该模式的查询之前，它会被放在会话 `search_path` 的最前面，位于会话原有路径之前，与 MySQL 的 `USE` 类似。它会保留在共享会话上，因此同一连接上未选择模式的请求会按最近一次选中的模式解析，但在被回滚的事务中做出的选择会随该事务一起撤销。会话原有路径在打开连接时读取。如果无法选择该模式（例如在已中止的事务中），多语句脚本会直接失败而不执行，而 `ROLLBACK` 这样的单条语句仍会执行。脚本自身执行的 `SET search_path` 会一直生效，直到下一次携带所选模式的查询。
 - 多语句脚本（若干以 `;` 分隔的语句）通过简单查询协议作为一个批次执行，每个语句返回一个结果集。
 - 查询引发的服务器通知和警告（例如单独的 `COMMIT` 产生的 `WARNING: there is no transaction in progress`，或 `RAISE NOTICE`）会随其结果一并返回；批次会把它们全部附加到主结果上，失败的查询会丢弃它们。每个查询保留前 100 条通知，并附加一条说明其余数量的通知。
 - 数据传输引擎：原生的多行 `INSERT` 批量装载（`BULK_INSERT`）、依据源表列生成的驱动程序原生 `CREATE TABLE` DDL、`TRUNCATE TABLE` 支持，以及用于外键安全迁移的参照完整性开关（`SET session_replication_role`）。

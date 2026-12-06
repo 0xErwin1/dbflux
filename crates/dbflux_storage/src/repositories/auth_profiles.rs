@@ -7,7 +7,7 @@
 //! auth_profile_fields child table with EAV pattern for the transition period.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -28,9 +28,78 @@ impl AuthProfileRepository {
         Self { conn }
     }
 
+    /// Opens a repository over a connection of its own to the database at
+    /// `path`, for a caller that has no [`crate::StorageRuntime`] on its
+    /// thread. The field rows are reached through [`Self::fields_repo`] over
+    /// the same connection, so a profile and its fields are written together.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok(Self::new(connection))
+    }
+
     /// Borrows the underlying connection.
     fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Stores a profile row (insert, or update when the id exists) together
+    /// with its field rows in one transaction, so a failure part-way leaves
+    /// the previously stored row and fields as they were.
+    ///
+    /// Non-secret values in `fields` are written as `text` rows. For each
+    /// entry in `secret_refs` (field_key -> keyring reference) a `secret` row
+    /// is written that stores ONLY the keyring reference. A key present in
+    /// both maps is treated as a secret.
+    pub fn save_with_fields(
+        &self,
+        profile: &AuthProfileDto,
+        fields: &HashMap<String, String>,
+        secret_refs: &HashMap<String, String>,
+    ) -> Result<(), StorageError> {
+        let sqlite_error = |source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        };
+
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
+
+        tx.execute(
+            r#"
+            INSERT INTO cfg_auth_profiles (
+                id, name, provider_id, enabled, dangling_origin, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, datetime('now'), datetime('now')
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                provider_id = excluded.provider_id,
+                enabled = excluded.enabled,
+                dangling_origin = excluded.dangling_origin,
+                updated_at = datetime('now')
+            "#,
+            params![
+                profile.id,
+                profile.name,
+                profile.provider_id,
+                profile.enabled as i32,
+                profile.dangling_origin,
+            ],
+        )
+        .map_err(sqlite_error)?;
+
+        // The field statements run on the connection the transaction owns.
+        self.set_fields_and_secrets(&profile.id, fields, secret_refs)?;
+
+        tx.commit().map_err(sqlite_error)?;
+
+        info!("Saved auth profile: {}", profile.name);
+        Ok(())
     }
 
     /// Returns an AuthProfileFieldsRepository for managing EAV field values.
@@ -621,5 +690,184 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    fn migrated_database(directory: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = directory.path().join("dbflux.db");
+        let conn = open_database(&path).expect("should open");
+        MigrationRegistry::new()
+            .run_all(&conn)
+            .expect("migration should run");
+
+        path
+    }
+
+    fn profile_dto(id: Uuid, name: &str) -> AuthProfileDto {
+        AuthProfileDto::new(id, name.to_string(), "custom".to_string())
+    }
+
+    fn text_fields(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn secret_refs(id: Uuid, keys: &[&str]) -> HashMap<String, String> {
+        keys.iter()
+            .map(|key| (key.to_string(), format!("dbflux:auth:{id}:{key}")))
+            .collect()
+    }
+
+    #[test]
+    fn a_repository_opened_at_a_path_saves_a_profile_with_its_fields() {
+        let directory = tempfile::tempdir().expect("a temp directory");
+        let path = migrated_database(&directory);
+        let id = Uuid::new_v4();
+
+        let repo = AuthProfileRepository::open_at(&path).expect("open at the path");
+        repo.save_with_fields(
+            &profile_dto(id, "Static"),
+            &text_fields(&[("region", "us-east-1")]),
+            &secret_refs(id, &["token"]),
+        )
+        .expect("save the profile");
+
+        let reader = AuthProfileRepository::open_at(&path).expect("open a second connection");
+        let stored = reader.get(&id.to_string()).expect("read").expect("row");
+        assert_eq!(stored.name, "Static");
+
+        let rows = reader
+            .fields_repo()
+            .get_for_profile(&id.to_string())
+            .expect("field rows");
+        let kinds: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.field_key.as_str(), row.value_kind.as_str()))
+            .collect();
+        assert_eq!(kinds, vec![("region", "text"), ("token", "secret")]);
+    }
+
+    #[test]
+    fn saving_a_profile_again_replaces_its_row_and_its_fields() {
+        let directory = tempfile::tempdir().expect("a temp directory");
+        let path = migrated_database(&directory);
+        let id = Uuid::new_v4();
+        let repo = AuthProfileRepository::open_at(&path).expect("open at the path");
+
+        repo.save_with_fields(
+            &profile_dto(id, "First"),
+            &text_fields(&[("region", "us-east-1"), ("account", "1")]),
+            &secret_refs(id, &["token"]),
+        )
+        .expect("first save");
+        repo.save_with_fields(
+            &profile_dto(id, "Second"),
+            &text_fields(&[("region", "eu-west-1")]),
+            &HashMap::new(),
+        )
+        .expect("second save");
+
+        assert_eq!(repo.count().expect("count"), 1);
+        assert_eq!(
+            repo.get(&id.to_string()).expect("read").expect("row").name,
+            "Second"
+        );
+        let rows = repo
+            .fields_repo()
+            .get_for_profile(&id.to_string())
+            .expect("field rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].field_key, "region");
+        assert_eq!(rows[0].value_text.as_deref(), Some("eu-west-1"));
+    }
+
+    #[test]
+    fn a_failed_field_write_leaves_a_new_profile_unstored() {
+        let directory = tempfile::tempdir().expect("a temp directory");
+        let path = migrated_database(&directory);
+        crate::test_support::execute_batch_at(
+            &path,
+            "CREATE TRIGGER refuse_fields BEFORE INSERT ON cfg_auth_profile_fields \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("install trigger");
+        let id = Uuid::new_v4();
+        let repo = AuthProfileRepository::open_at(&path).expect("open at the path");
+
+        let result = repo.save_with_fields(
+            &profile_dto(id, "New"),
+            &text_fields(&[("region", "us-east-1")]),
+            &HashMap::new(),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            repo.count().expect("count"),
+            0,
+            "the row is not stored alone"
+        );
+    }
+
+    #[test]
+    fn a_failed_field_write_leaves_the_stored_profile_as_it_was() {
+        let directory = tempfile::tempdir().expect("a temp directory");
+        let path = migrated_database(&directory);
+        let id = Uuid::new_v4();
+        let repo = AuthProfileRepository::open_at(&path).expect("open at the path");
+        repo.save_with_fields(
+            &profile_dto(id, "Before"),
+            &text_fields(&[("region", "us-east-1")]),
+            &secret_refs(id, &["token"]),
+        )
+        .expect("first save");
+        crate::test_support::execute_batch_at(
+            &path,
+            "CREATE TRIGGER refuse_fields BEFORE INSERT ON cfg_auth_profile_fields \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("install trigger");
+
+        let result = repo.save_with_fields(
+            &profile_dto(id, "After"),
+            &text_fields(&[("region", "eu-west-1")]),
+            &HashMap::new(),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            repo.get(&id.to_string()).expect("read").expect("row").name,
+            "Before"
+        );
+        let rows = repo
+            .fields_repo()
+            .get_for_profile(&id.to_string())
+            .expect("field rows");
+        let keys: Vec<&str> = rows.iter().map(|row| row.field_key.as_str()).collect();
+        assert_eq!(keys, vec!["region", "token"], "the secret marker survives");
+    }
+
+    #[test]
+    fn deleting_a_profile_removes_its_field_rows() {
+        let directory = tempfile::tempdir().expect("a temp directory");
+        let path = migrated_database(&directory);
+        let id = Uuid::new_v4();
+        let repo = AuthProfileRepository::open_at(&path).expect("open at the path");
+        repo.save_with_fields(
+            &profile_dto(id, "Gone"),
+            &text_fields(&[("region", "us-east-1")]),
+            &secret_refs(id, &["token"]),
+        )
+        .expect("save");
+
+        repo.delete(&id.to_string()).expect("delete");
+
+        assert_eq!(repo.count().expect("count"), 0);
+        assert!(
+            repo.fields_repo()
+                .get_for_profile(&id.to_string())
+                .expect("field rows")
+                .is_empty()
+        );
     }
 }

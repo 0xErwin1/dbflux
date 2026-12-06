@@ -198,8 +198,8 @@ fn a_selected_schema_replaces_a_transaction_local_path_once_the_block_commits()
         let base = session_search_path(connection.as_ref())?;
 
         connection.execute(&QueryRequest::new("CREATE SCHEMA tenant"))?;
-        // The driver captures the session's own path on its first selection.
-        connection.execute(&in_schema("SELECT 1", "app"))?;
+        // No request has selected a schema yet: the transaction-local path
+        // must not be taken for the session's own path.
         connection.execute(&QueryRequest::new("BEGIN"))?;
         connection.execute(&QueryRequest::new("SET LOCAL search_path TO tenant"))?;
         connection.execute(&in_schema("SELECT 1", "app"))?;
@@ -233,6 +233,48 @@ fn an_aborted_user_transaction_can_still_be_rolled_back_under_a_selected_schema(
             single_text(
                 connection.as_ref(),
                 &in_schema("SELECT name FROM widgets", "app")
+            )?,
+            "from app"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn a_recovering_batch_does_not_run_without_its_selected_schema() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let connection = connect_postgres(uri)?;
+        create_fixture(connection.as_ref())?;
+
+        connection.execute(&QueryRequest::new("BEGIN"))?;
+        assert!(
+            connection
+                .execute(&QueryRequest::new("SELECT missing_column FROM widgets"))
+                .is_err()
+        );
+
+        let batch = connection.execute(&in_schema(
+            "ROLLBACK; UPDATE widgets SET name = 'changed'",
+            "app",
+        ));
+        assert!(
+            batch.is_err(),
+            "a batch must not run once its schema could not be selected"
+        );
+
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        assert_eq!(
+            single_text(
+                connection.as_ref(),
+                &QueryRequest::new("SELECT name FROM public.widgets")
+            )?,
+            "from public"
+        );
+        assert_eq!(
+            single_text(
+                connection.as_ref(),
+                &QueryRequest::new("SELECT name FROM app.widgets")
             )?,
             "from app"
         );

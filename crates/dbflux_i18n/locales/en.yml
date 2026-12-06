@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "Failed to save MCP connection policy assignment: %{error}"
     clear_policy: "Failed to clear MCP connection policy assignment: %{error}"
+  profile_error:
+    save_failed: "Failed to save the connection profile: %{error}"
+    delete_failed: "Failed to delete the connection profile: %{error}"
   tab:
     main: Main
     settings: Settings
@@ -5466,6 +5469,8 @@ settings:
     inherited_from_named: "Inherited from %{trigger} '%{name}'."
     error:
       secret_store_failed: "The profile's secret could not be stored (the OS keyring may be locked or unavailable) and will not persist after restart."
+      save_failed: "Failed to save the auth profile: %{error}"
+      delete_failed: "Failed to delete the auth profile: %{error}"
       write_config_failed: "Failed to write profile to config: %{error}"
   mcp:
     badge:
@@ -5793,6 +5798,7 @@ settings:
     error:
       host_and_user_required: Host and user are required
       save_failed: "Failed to save SSH tunnel profiles: %{error}"
+      delete_failed: "Failed to delete the SSH tunnel profile: %{error}"
   proxies:
     group:
       authentication: "Authentication"
@@ -5829,6 +5835,7 @@ settings:
       disabled_caption: "off"
     error:
       save_failed: "Failed to save proxy profiles: %{error}"
+      delete_failed: "Failed to delete the proxy profile: %{error}"
     action:
       save: Save
       import: "Import"
@@ -6204,6 +6211,7 @@ sidebar:
     script_operation_failed: "The script operation failed: %{error}"
     list_secret_paths_failed: "Failed to list secret paths: %{error}"
   tree:
+    save_failed: "Could not save the connection tree: %{error}"
     container:
       relational: Tables (%{count})
       document: Collections (%{count})

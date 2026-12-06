@@ -17,9 +17,11 @@ use gpui_component::scroll::ScrollbarMode;
 use gpui_component::theme::Theme;
 use uuid::Uuid;
 
+use crate::auth_profile_writes::AuthWriteCompletions;
 use crate::dashboard_manager::DashboardManager;
 use crate::notifications::NotificationCenter;
 use crate::object_tree::{ObjectTreeCoordinator, ObjectTreeEvent};
+use crate::profile_writes::ProfileWriteCompletions;
 use crate::saved_chart_manager::SavedChartManager;
 use crate::saved_document_query_manager::SavedDocumentQueryManager;
 use crate::saved_query_manager::SavedQueryManager;
@@ -341,6 +343,12 @@ pub struct AppStateEntity {
     /// Inner application state (pure, no GPUI dependencies).
     pub inner: AppState,
 
+    /// Callbacks waiting for an auth profile write to complete.
+    pub auth_write_completions: AuthWriteCompletions,
+
+    /// Callbacks waiting for a connection profile write to complete.
+    pub profile_write_completions: ProfileWriteCompletions,
+
     /// Handle to the settings window, if one is open.
     /// Used to focus/reuse an existing settings window rather than opening multiple.
     pub settings_window: Option<WindowHandle<Root>>,
@@ -437,6 +445,8 @@ impl AppStateEntity {
 
         Ok(Self {
             inner,
+            auth_write_completions: AuthWriteCompletions::default(),
+            profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
             saved_charts,
             dashboards,
@@ -483,6 +493,8 @@ impl AppStateEntity {
 
         Ok(Self {
             inner,
+            auth_write_completions: AuthWriteCompletions::default(),
+            profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
             saved_charts,
             dashboards,
