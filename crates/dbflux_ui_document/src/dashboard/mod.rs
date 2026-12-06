@@ -1299,6 +1299,17 @@ impl DashboardDocument {
     /// on it clears, an earlier one stays.
     fn shift_indexes_after_removal(&mut self, removed_at: u32, cx: &mut Context<Self>) {
         self.focused_panel_index = shifted_index(self.focused_panel_index, removed_at);
+        self.entered_panel = shifted_index(self.entered_panel, removed_at);
+
+        if let Some(configured) = self.pending_configure_panel_index {
+            let shifted = u32::try_from(configured)
+                .ok()
+                .and_then(|index| shifted_index(Some(index), removed_at));
+            match shifted {
+                Some(index) => self.pending_configure_panel_index = Some(index as usize),
+                None => self.close_configure_panel(cx),
+            }
+        }
 
         if let Some(menu) = self.panel_context_menu.as_mut() {
             match shifted_index(Some(menu.panel_index), removed_at) {

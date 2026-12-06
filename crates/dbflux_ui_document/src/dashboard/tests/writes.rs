@@ -1174,3 +1174,46 @@ fn the_other_panel_indexes_follow_their_panel_or_clear_with_the_removed_one(
         );
     });
 }
+
+#[gpui::test]
+fn the_entered_panel_and_the_configure_target_follow_their_panel_after_a_removal(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, window) = abcd(cx);
+
+    window.update(|_, cx| {
+        fixture.document.update(cx, |document, cx| {
+            assert!(document.remove_panel(0, cx));
+            document.entered_panel = Some(2);
+            document.pending_configure_panel_index = Some(3);
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(slot_labels(window, &fixture), ["b", "c", "d"]);
+    window.update(|_, cx| {
+        let document = fixture.document.read(cx);
+        assert_eq!(document.entered_panel, Some(1), "still c");
+        assert_eq!(document.pending_configure_panel_index, Some(2), "still d");
+    });
+}
+
+#[gpui::test]
+fn removing_the_entered_or_configured_panel_clears_that_state(cx: &mut TestAppContext) {
+    let (fixture, window) = abcd(cx);
+
+    window.update(|_, cx| {
+        fixture.document.update(cx, |document, cx| {
+            assert!(document.remove_panel(1, cx));
+            document.entered_panel = Some(1);
+            document.pending_configure_panel_index = Some(1);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let document = fixture.document.read(cx);
+        assert_eq!(document.entered_panel, None);
+        assert_eq!(document.pending_configure_panel_index, None);
+    });
+}

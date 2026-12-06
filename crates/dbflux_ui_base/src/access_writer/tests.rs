@@ -1740,9 +1740,14 @@ mod connection_profiles {
     }
 
     /// Nothing of a profile's secrets is in what the writer queues once the
-    /// password has been taken out of the URI.
+    /// password has been taken out of the URI. Taking it out is the caller's
+    /// job (the connection manager form does it before it requests the save):
+    /// the writer stores a profile as it is given, so this pins what happens
+    /// to a profile sanitized that way, not that the writer sanitizes.
     #[gpui::test]
-    fn the_queued_write_prints_no_secret(cx: &mut TestAppContext) {
+    fn a_profile_sanitized_by_its_caller_is_queued_and_stored_without_the_password(
+        cx: &mut TestAppContext,
+    ) {
         let fixture = fixture(cx);
         let mut sensitive = profile_with_uri_password("sensitive");
         assert!(
