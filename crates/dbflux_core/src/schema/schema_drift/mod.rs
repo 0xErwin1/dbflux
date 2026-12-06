@@ -1,4 +1,10 @@
 mod constraints;
+mod ordering;
+
+pub use ordering::{
+    ApplyOrderError, ApplyPhase, ApplyPlan, ApplyStep, ReviewRow, StepPart, StepSource,
+    plan_apply_order,
+};
 
 pub use constraints::{CheckSnapshot, ForeignKeySnapshot, UniqueSnapshot};
 
@@ -653,6 +659,17 @@ pub fn diff_table_info_with_renames(
     after: &TableInfo,
     renames: &ColumnRenames,
 ) -> Result<Vec<SchemaChange>, ColumnRenameError> {
+    diff_table_info_in_schema(before, after, renames, &SchemaRenames::new())
+}
+
+/// [`diff_table_info_with_renames`] for a table that is part of a schema whose
+/// other tables may rename columns this table's foreign keys reference.
+fn diff_table_info_in_schema(
+    before: &TableInfo,
+    after: &TableInfo,
+    renames: &ColumnRenames,
+    schema_renames: &SchemaRenames,
+) -> Result<Vec<SchemaChange>, ColumnRenameError> {
     let mut changes = Vec::new();
 
     let before_cols = column_snapshots(before);
@@ -740,7 +757,12 @@ pub fn diff_table_info_with_renames(
         });
     }
 
-    changes.extend(constraints::diff_foreign_keys(before, after, renames));
+    changes.extend(constraints::diff_foreign_keys(
+        before,
+        after,
+        renames,
+        schema_renames,
+    ));
     changes.extend(constraints::diff_unique_constraints(before, after, renames));
     changes.extend(constraints::diff_check_constraints(before, after));
 
@@ -869,7 +891,10 @@ pub fn diff_schema(before: &[TableInfo], after: &[TableInfo]) -> Vec<TableChange
 /// Like [`diff_schema`], with explicit per-table column renames.
 ///
 /// Renames given for a table that is not present in both snapshots, or an
-/// invalid map for a matched table, reject the whole diff.
+/// invalid map for a matched table, reject the whole diff. A foreign key of any
+/// table that references a renamed column of another table follows the rename,
+/// so it is not reported as removed and added. Only column renames exist: a
+/// renamed referenced table is still a removal plus an addition.
 pub fn diff_schema_with_renames(
     before: &[TableInfo],
     after: &[TableInfo],
@@ -907,7 +932,7 @@ pub fn diff_schema_with_renames(
                     .for_table(before_table.schema.as_deref(), &before_table.name)
                     .unwrap_or(&no_renames);
                 let raw_changes =
-                    diff_table_info_with_renames(before_table, after_table, table_renames)?;
+                    diff_table_info_in_schema(before_table, after_table, table_renames, renames)?;
                 if raw_changes.is_empty() {
                     continue;
                 }

@@ -4,8 +4,10 @@ use crate::{
 };
 
 use super::super::{
-    ColumnRenames, SchemaChange, diff_schema, diff_table_info, diff_table_info_with_renames,
+    ColumnRenames, SchemaChange, SchemaRenames, diff_schema, diff_schema_with_renames,
+    diff_table_info, diff_table_info_with_renames,
 };
+use crate::TableRef;
 
 fn column(name: &str, is_primary_key: bool) -> ColumnInfo {
     ColumnInfo {
@@ -695,5 +697,177 @@ fn uniques_with_different_names_and_different_columns_are_removed_plus_added() {
     assert!(matches!(
         diff_table_info(&before, &after).as_slice(),
         [SchemaChange::UniqueRemoved(_), SchemaChange::UniqueAdded(_)]
+    ));
+}
+
+// -- cross-table renames -----------------------------------------------------
+
+fn named(mut table: TableInfo, name: &str) -> TableInfo {
+    table.name = name.to_string();
+    table
+}
+
+fn customer_fk(referenced_column: &str, on_delete: Option<&str>) -> ForeignKeyInfo {
+    ForeignKeyInfo {
+        name: "orders_customer_fk".to_string(),
+        columns: vec!["customer_ref".to_string()],
+        referenced_table: "customers".to_string(),
+        referenced_schema: Some("public".to_string()),
+        referenced_columns: vec![referenced_column.to_string()],
+        on_delete: on_delete.map(str::to_string),
+        on_update: None,
+    }
+}
+
+fn customers_and_orders(
+    customer_key: &str,
+    referenced_column: &str,
+    on_delete: Option<&str>,
+) -> Vec<TableInfo> {
+    vec![
+        named(table(&[(customer_key, true)]), "customers"),
+        with_fks(
+            named(table(&[("id", true), ("customer_ref", false)]), "orders"),
+            vec![customer_fk(referenced_column, on_delete)],
+        ),
+    ]
+}
+
+fn customers_rename() -> SchemaRenames {
+    let mut renames = ColumnRenames::new();
+    renames.insert("id", "customer_id");
+    let mut schema_renames = SchemaRenames::new();
+    schema_renames.insert(
+        TableRef {
+            schema: Some("public".to_string()),
+            name: "customers".to_string(),
+        },
+        renames,
+    );
+    schema_renames
+}
+
+fn changes_of(changes: &[TableChange], table_name: &str) -> Vec<SchemaChange> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            TableChange::TableModified { table, changes } if table.name == table_name => {
+                Some(changes.iter().map(|risked| risked.change.clone()))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn renaming_a_referenced_column_keeps_the_foreign_key_of_another_table_stable() {
+    let before = customers_and_orders("id", "id", None);
+    let after = customers_and_orders("customer_id", "customer_id", None);
+
+    let changes = diff_schema_with_renames(&before, &after, &customers_rename()).unwrap();
+
+    assert!(matches!(
+        changes_of(&changes, "customers").as_slice(),
+        [SchemaChange::ColumnRenamed { from, to }] if from == "id" && to == "customer_id"
+    ));
+    assert!(
+        changes_of(&changes, "orders").is_empty(),
+        "orders must not report its foreign key as removed + added"
+    );
+}
+
+#[test]
+fn a_changed_action_on_a_foreign_key_to_a_renamed_column_is_one_modified_change() {
+    let before = customers_and_orders("id", "id", None);
+    let after = customers_and_orders("customer_id", "customer_id", Some("CASCADE"));
+
+    let changes = diff_schema_with_renames(&before, &after, &customers_rename()).unwrap();
+
+    assert!(matches!(
+        changes_of(&changes, "orders").as_slice(),
+        [SchemaChange::ForeignKeyModified { .. }]
+    ));
+}
+
+#[test]
+fn a_foreign_key_to_a_renamed_column_without_a_rename_map_stays_removed_plus_added() {
+    let before = customers_and_orders("id", "id", None);
+    let after = customers_and_orders("customer_id", "customer_id", None);
+
+    let changes = diff_schema(&before, &after);
+
+    assert!(matches!(
+        changes_of(&changes, "orders").as_slice(),
+        [
+            SchemaChange::ForeignKeyRemoved(_),
+            SchemaChange::ForeignKeyAdded(_)
+        ]
+    ));
+}
+
+#[test]
+fn a_rename_only_applies_to_foreign_keys_that_reference_the_renamed_table() {
+    let before = customers_and_orders("id", "id", None);
+    let mut after = customers_and_orders("customer_id", "customer_id", None);
+    // orders now references a column of the same name in a different table.
+    if let Some(keys) = after[1].foreign_keys.as_mut() {
+        keys[0].referenced_table = "suppliers".to_string();
+        keys[0].referenced_columns = vec!["customer_id".to_string()];
+    }
+
+    let changes = diff_schema_with_renames(&before, &after, &customers_rename()).unwrap();
+
+    assert!(matches!(
+        changes_of(&changes, "orders").as_slice(),
+        [
+            SchemaChange::ForeignKeyRemoved(_),
+            SchemaChange::ForeignKeyAdded(_)
+        ]
+    ));
+}
+
+#[test]
+fn a_foreign_key_without_a_referenced_schema_resolves_in_its_own_schema() {
+    let before = {
+        let mut tables = customers_and_orders("id", "id", None);
+        if let Some(keys) = tables[1].foreign_keys.as_mut() {
+            keys[0].referenced_schema = None;
+        }
+        tables
+    };
+    let after = {
+        let mut tables = customers_and_orders("customer_id", "customer_id", None);
+        if let Some(keys) = tables[1].foreign_keys.as_mut() {
+            keys[0].referenced_schema = None;
+        }
+        tables
+    };
+
+    let changes = diff_schema_with_renames(&before, &after, &customers_rename()).unwrap();
+
+    assert!(changes_of(&changes, "orders").is_empty());
+}
+
+#[test]
+fn a_renamed_referenced_table_is_still_a_removal_plus_an_addition() {
+    let before = customers_and_orders("id", "id", None);
+    let mut after = customers_and_orders("id", "id", None);
+    after[0].name = "clients".to_string();
+    if let Some(keys) = after[1].foreign_keys.as_mut() {
+        keys[0].referenced_table = "clients".to_string();
+    }
+
+    let changes = diff_schema_with_renames(&before, &after, &SchemaRenames::new()).unwrap();
+
+    assert!(matches!(
+        changes_of(&changes, "orders").as_slice(),
+        [
+            SchemaChange::ForeignKeyRemoved(_),
+            SchemaChange::ForeignKeyAdded(_)
+        ]
+    ));
+    assert!(changes.iter().any(
+        |change| matches!(change, TableChange::TableRemoved(table) if table.name == "customers")
     ));
 }

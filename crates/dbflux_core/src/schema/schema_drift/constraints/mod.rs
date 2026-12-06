@@ -3,7 +3,7 @@
 
 use crate::{ConstraintInfo, ConstraintKind, ForeignKeyInfo, IndexData, IndexInfo, TableInfo};
 
-use super::{ColumnRenames, SchemaChange};
+use super::{ColumnRenames, SchemaChange, SchemaRenames};
 
 /// Snapshot of a foreign key, carried by the foreign key changes so a change
 /// can be applied without going back to the introspected table.
@@ -123,6 +123,7 @@ type ForeignKeySignature<'a> = (Vec<&'a str>, &'a str, Option<&'a str>, Vec<&'a 
 fn foreign_key_signature<'a>(
     fk: &'a ForeignKeyInfo,
     renames: &'a ColumnRenames,
+    referenced_renames: &'a ColumnRenames,
 ) -> ForeignKeySignature<'a> {
     (
         fk.columns
@@ -131,7 +132,10 @@ fn foreign_key_signature<'a>(
             .collect(),
         fk.referenced_table.as_str(),
         fk.referenced_schema.as_deref(),
-        fk.referenced_columns.iter().map(String::as_str).collect(),
+        fk.referenced_columns
+            .iter()
+            .map(|column| referenced_renames.target_of(column))
+            .collect(),
     )
 }
 
@@ -152,10 +156,14 @@ fn same_actions(before: &ForeignKeyInfo, after: &ForeignKeyInfo) -> bool {
 /// Foreign key changes between two snapshots. A key present on both sides
 /// under the same relationship is unchanged, or modified when its actions
 /// differ; anything left over is removed or added.
+///
+/// A key that references a column renamed in another table (`schema_renames`)
+/// is compared against the new name, so that rename alone is not a change.
 pub(super) fn diff_foreign_keys(
     before: &TableInfo,
     after: &TableInfo,
     renames: &ColumnRenames,
+    schema_renames: &SchemaRenames,
 ) -> Vec<SchemaChange> {
     if !both_loaded(&before.foreign_keys, &after.foreign_keys) {
         return Vec::new();
@@ -171,10 +179,17 @@ pub(super) fn diff_foreign_keys(
     let mut changes = Vec::new();
 
     for before_fk in before.foreign_keys.as_deref().unwrap_or(&[]) {
-        let signature = foreign_key_signature(before_fk, renames);
-        let position = unmatched
-            .iter()
-            .position(|after_fk| foreign_key_signature(after_fk, &no_renames) == signature);
+        let referenced_schema = before_fk
+            .referenced_schema
+            .as_deref()
+            .or(before.schema.as_deref());
+        let referenced_renames = schema_renames
+            .for_table(referenced_schema, &before_fk.referenced_table)
+            .unwrap_or(&no_renames);
+        let signature = foreign_key_signature(before_fk, renames, referenced_renames);
+        let position = unmatched.iter().position(|after_fk| {
+            foreign_key_signature(after_fk, &no_renames, &no_renames) == signature
+        });
 
         match position.map(|index| unmatched.remove(index)) {
             None => changes.push(SchemaChange::ForeignKeyRemoved(before_fk.into())),
