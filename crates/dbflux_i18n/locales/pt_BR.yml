@@ -3854,6 +3854,8 @@ document:
           one: "%{count} erro"
           many: "%{count} erros"
         loading: "Carregando detalhes das tabelas…"
+        review: "Revisar alterações"
+        review_invalid: "Corrija os erros destacados antes de revisar."
       discard:
         confirm:
           one: "Descartar %{count} alteração pendente?"
@@ -3880,6 +3882,48 @@ document:
         renamed_from: "← %{from}"
       toast:
         details_failed: "Não foi possível carregar os detalhes das tabelas: %{error}"
+        no_pending: "Não há alterações pendentes para revisar."
+        refresh_failed: "Não foi possível recarregar o esquema do banco de dados: %{error}"
+      review:
+        title: "Revisão"
+        changes:
+          one: "%{count} alteração"
+          many: "%{count} alterações"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} a aplicar"
+        unsupported: "%{count} sem suporte"
+        group_by: "Agrupar por"
+        group_table: "Tabela"
+        group_order: "Ordem de aplicação"
+        note_live: "Comparado com o esquema atual · nada foi executado ainda"
+        note_order: "Os números são a ordem de aplicação: primeiro as tabelas novas, depois as chaves estrangeiras que as referenciam; uma chave estrangeira é removida antes da coluna ou tabela que ela referencia."
+        new_table: "TABELA NOVA"
+        drop_table: "REMOVER TABELA"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "Esta alteração não faz parte do plano de aplicação."
+        rebuild_shared: "Faz parte da reconstrução da tabela listada na primeira alteração desta tabela."
+        dependent:
+          badge: "DEPENDENTE"
+          recreate: "Recriar a chave estrangeira %{name}"
+          drop: "Remover a chave estrangeira %{name}"
+          add: "Adicionar a chave estrangeira %{name}"
+          why: "Adicionada pelo planejador, não por você: outras alterações deste conjunto quebrariam esta chave estrangeira, então ela é removida primeiro e criada de novo depois."
+        blocked:
+          unsupported: "Aplicar fica indisponível até as alterações sem suporte serem revertidas ou editadas: %{reason}"
+          changeset: "Estas alterações não podem ser aplicadas juntas: %{reason}"
+        atomic: "Todas as instruções rodam em uma transação. Se uma falhar, nenhuma é aplicada."
+        not_atomic: "Não atômico: se uma instrução falhar, as anteriores permanecem aplicadas."
+        destructive:
+          one: "%{count} alteração destrutiva pede confirmação antes de executar."
+          many: "%{count} alterações destrutivas pedem confirmação antes de executar."
+        apply: "Aplicar…"
+        close: "Fechar"
+        preparing: "Preparando as alterações…"
+        applying: "Aplicando %{count} instruções DDL…"
+        refreshing: "Recarregando o esquema do banco de dados…"
+        failed_kept: "As instruções que rodaram foram mantidas. As alterações restantes são listadas de novo abaixo."
+        locked: "O diagrama fica bloqueado enquanto as instruções rodam."
       inspector:
         summary: "%{columns} · %{constraints}"
         columns: "Colunas"

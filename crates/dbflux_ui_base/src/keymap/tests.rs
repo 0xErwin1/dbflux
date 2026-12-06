@@ -773,6 +773,16 @@ fn schema_viz_layer_keeps_the_diagram_keys() {
         ),
         (KeyChord::new("z", Modifiers::ctrl()), Command::Undo),
         (KeyChord::new("enter", Modifiers::none()), Command::Execute),
+        // Opens the Review panel and, with it open, applies; G switches how
+        // the panel groups its rows.
+        (
+            KeyChord::new("enter", Modifiers::ctrl()),
+            Command::SchemaReviewChanges,
+        ),
+        (
+            KeyChord::new("g", Modifiers::none()),
+            Command::SchemaReviewGroupBy,
+        ),
     ];
 
     let directions = [
@@ -2628,6 +2638,7 @@ fn schema_inspector_keys_drive_its_rows_and_leave_its_fields_their_letters() {
         ("u", Command::SchemaRevertRow),
         ("escape", Command::Cancel),
         ("ctrl-h", Command::FocusLeft),
+        ("ctrl-enter", Command::SchemaReviewChanges),
     ] {
         let action = top_action(&keymap, keys, &rail)
             .unwrap_or_else(|| panic!("`{keys}` bound in the schema inspector"));

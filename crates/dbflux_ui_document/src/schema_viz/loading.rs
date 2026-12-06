@@ -248,6 +248,7 @@ impl SchemaVizDocument {
                                 Some(pan) => doc.pan_offset = pan,
                                 None => doc.pending_fit = true,
                             }
+                            doc.rebuild_designer_after_reload(cx);
                         }
                         Err(msg) => {
                             let mode_str = match &doc.mode {
@@ -297,6 +298,7 @@ impl SchemaVizDocument {
                                     cx.emit(dbflux_ui_base::AppStateChanged);
                                 });
                             }
+                            doc.abandon_designer_reload();
                             doc.load_status = LoadStatus::Error(msg);
                         }
                     }

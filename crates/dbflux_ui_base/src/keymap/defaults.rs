@@ -1379,6 +1379,9 @@ fn schema_viz_layer() -> KeymapLayer {
         ("f", Modifiers::none(), Command::SchemaForeignKey),
         ("d", Modifiers::shift(), Command::SchemaDiscardChanges),
         ("z", Modifiers::ctrl(), Command::Undo),
+        // Opens the Review panel; with it open, applies what it lists.
+        ("enter", Modifiers::ctrl(), Command::SchemaReviewChanges),
+        ("g", Modifiers::none(), Command::SchemaReviewGroupBy),
         ("enter", Modifiers::none(), Command::Execute),
         // Into the inspector of the selected table; Ctrl+H comes back.
         ("l", Modifiers::ctrl(), Command::FocusRight),
@@ -1843,6 +1846,7 @@ fn schema_inspector_layer() -> KeymapLayer {
         ("delete", Modifiers::none(), Command::Delete),
         ("u", Modifiers::none(), Command::SchemaRevertRow),
         ("z", Modifiers::ctrl(), Command::Undo),
+        ("enter", Modifiers::ctrl(), Command::SchemaReviewChanges),
     ] {
         layer.bind(KeyChord::new(key, modifiers), command);
     }

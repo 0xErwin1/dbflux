@@ -13,6 +13,7 @@
 mod bar;
 mod foreign_key;
 mod inspector;
+mod review;
 mod summary;
 
 #[cfg(test)]
@@ -40,8 +41,9 @@ use crate::schema_viz::inspector::SchemaInspectorEvent;
 use super::{SchemaVizDocument, SchemaVizMode};
 use dbflux_components::diagram::{content_bounds, snap_to_lattice};
 
-pub(super) use self::bar::{MODE_EDIT_ID, marker_chip, marker_color, marker_label};
+pub(super) use self::bar::{MODE_EDIT_ID, REVIEW_ID, marker_chip, marker_color, marker_label};
 pub(super) use self::foreign_key::{ColumnRef, FkInteraction, FkRowRole, FkVerdict};
+pub(super) use self::review::ReviewState;
 pub(super) use self::summary::{EdgeMark, EditSummary};
 
 const NEW_TABLE_NAME: &str = "new_table";
@@ -138,7 +140,7 @@ pub(super) struct EditState {
     pub(super) editing: bool,
     /// The details of the canvas tables are being loaded.
     pub(super) loading: bool,
-    generation: u64,
+    pub(super) generation: u64,
     /// Built once the details arrive and kept across View / Edit switches, so
     /// switching back to View never loses a pending change.
     pub(super) designer: Option<SchemaDesigner>,
@@ -146,6 +148,9 @@ pub(super) struct EditState {
     pub(super) confirm_discard: bool,
     pub(super) fk: Option<FkInteraction>,
     pub(super) inspector: inspector::InspectorState,
+    /// The diagram is being read again after an apply; when it arrives the
+    /// designer is rebuilt from fresh details.
+    pub(super) reload_pending: bool,
     #[cfg(test)]
     pub(super) caps_override: Option<CodeGenCapabilities>,
     #[cfg(test)]
@@ -250,7 +255,7 @@ impl SchemaVizDocument {
         cx.notify();
     }
 
-    fn start_detail_load(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_detail_load(&mut self, cx: &mut Context<Self>) {
         let (Some(connection), Some(database)) = (self.edit_connection(cx), self.detail_database())
         else {
             self.fail_detail_load(
@@ -318,11 +323,28 @@ impl SchemaVizDocument {
         match designer {
             Ok(designer) => {
                 self.edit.designer = Some(designer);
-                self.refresh_edit_view(None);
+                self.refresh_edit_view(None, cx);
                 self.remount_inspector(cx);
                 cx.notify();
             }
             Err(message) => self.fail_detail_load(message, cx),
+        }
+    }
+
+    /// The diagram was read again after an apply: the designer is rebuilt
+    /// from fresh details of the tables it shows.
+    pub(super) fn rebuild_designer_after_reload(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.edit.reload_pending) {
+            self.start_detail_load(cx);
+        }
+    }
+
+    /// The re-read of the diagram failed; the load's own error is what the
+    /// user sees, so Edit simply ends.
+    pub(super) fn abandon_designer_reload(&mut self) {
+        if std::mem::take(&mut self.edit.reload_pending) {
+            self.edit.editing = false;
+            self.edit.loading = false;
         }
     }
 
@@ -365,7 +387,7 @@ impl SchemaVizDocument {
     /// Rebuilds the drawn graph from the designer's tables. Tables the user
     /// already sees keep their place; a table the designer added is placed
     /// beside the content, so nothing overlaps.
-    pub(super) fn refresh_edit_view(&mut self, select: Option<&TableRef>) {
+    pub(super) fn refresh_edit_view(&mut self, select: Option<&TableRef>, cx: &mut Context<Self>) {
         let Some(designer) = &self.edit.designer else {
             return;
         };
@@ -414,6 +436,7 @@ impl SchemaVizDocument {
         if self.selected_node.is_none() || !self.inspector_target_is_selected() {
             self.reset_inspector();
         }
+        self.invalidate_review(cx);
     }
 
     /// Puts every node from `first_new` on, which the designer added, to the
@@ -474,6 +497,9 @@ impl SchemaVizDocument {
         select: Option<TableRef>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.review.is_applying() {
+            return false;
+        }
         let Some(designer) = self.edit.designer.as_mut() else {
             return false;
         };
@@ -481,7 +507,7 @@ impl SchemaVizDocument {
             self.toast(error.to_string(), true, cx);
             return false;
         }
-        self.refresh_edit_view(select.as_ref());
+        self.refresh_edit_view(select.as_ref(), cx);
         if let Some(selected) = self.selected_node {
             self.center_on_node(selected);
             self.follow_selection_in_inspector(selected, cx);
@@ -690,7 +716,7 @@ impl SchemaVizDocument {
             .is_some_and(SchemaDesigner::undo);
         if undone {
             let selected = self.selected_table_ref();
-            self.refresh_edit_view(selected.as_ref());
+            self.refresh_edit_view(selected.as_ref(), cx);
             self.clamp_inspector_cursor();
             cx.notify();
         }
@@ -718,7 +744,7 @@ impl SchemaVizDocument {
         }
         self.reset_inspector();
         let selected = self.selected_table_ref();
-        self.refresh_edit_view(selected.as_ref());
+        self.refresh_edit_view(selected.as_ref(), cx);
         cx.notify();
     }
 
@@ -734,6 +760,10 @@ impl SchemaVizDocument {
         self.sync_inspector_target(cx);
         if self.edit.fk.is_some() {
             return self.dispatch_foreign_key_command(command, cx);
+        }
+
+        if let Some(handled) = self.dispatch_review_command(command, window, cx) {
+            return Some(handled);
         }
 
         if let Some(handled) = self.dispatch_inspector_command(command, window, cx) {

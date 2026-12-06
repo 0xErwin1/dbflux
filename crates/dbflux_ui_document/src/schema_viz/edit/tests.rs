@@ -3,11 +3,12 @@
 //! pointer and by keyboard, Discard, and the keyboard coverage registry.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use dbflux_components::theme;
 use dbflux_core::{
-    CodeGenCapabilities, ColumnInfo, ConnectedProfile, ConnectionProfile, DatabaseCategory,
-    DbConfig, DbKind, IndexData, MutationPolicy, TableInfo,
+    CodeGenCapabilities, ColumnInfo, ConnectedProfile, Connection, ConnectionProfile,
+    DatabaseCategory, DbConfig, DbKind, IndexData, MutationPolicy, TableInfo,
 };
 use dbflux_schema_viz::graph::SchemaGraph;
 use dbflux_schema_viz::layout::{NODE_HEADER_PX, NODE_ROW_PX};
@@ -104,6 +105,7 @@ pub(in crate::schema_viz::edit) struct Harness<'a> {
     pub(in crate::schema_viz::edit) window: &'a mut VisualTestContext,
     #[allow(dead_code)]
     pub(in crate::schema_viz::edit) driver: FakeDriver,
+    pub(in crate::schema_viz::edit) profile_id: Uuid,
 }
 
 /// A diagram of `tables` on a fake relational connection with `policy` and a
@@ -114,14 +116,6 @@ pub(in crate::schema_viz::edit) fn harness(
     caps: CodeGenCapabilities,
     tables: Vec<TableInfo>,
 ) -> Harness<'_> {
-    cx.update(gpui_component::init);
-    cx.update(theme::init);
-    cx.update(init_keymap);
-    cx.update(|cx| {
-        let host = cx.new(|_| ToastHost::new());
-        cx.set_global(ToastGlobal { host });
-    });
-
     let mut driver = FakeDriver::new(DbKind::SQLite);
     for details in &tables {
         driver = driver.with_table_details(
@@ -129,6 +123,29 @@ pub(in crate::schema_viz::edit) fn harness(
             FakeTableDetails::Info(Box::new(details.clone())),
         );
     }
+    let connecting = driver.clone();
+    harness_on(cx, policy, caps, tables, driver, move |profile| {
+        connecting.connect_arc(profile).expect("fake connection")
+    })
+}
+
+/// [`harness`] on a connection of the caller's: `connect` receives the profile
+/// the diagram is registered under and returns the connection to use.
+pub(in crate::schema_viz::edit) fn harness_on(
+    cx: &mut TestAppContext,
+    policy: MutationPolicy,
+    caps: CodeGenCapabilities,
+    tables: Vec<TableInfo>,
+    driver: FakeDriver,
+    connect: impl FnOnce(&ConnectionProfile) -> Arc<dyn Connection>,
+) -> Harness<'_> {
+    cx.update(gpui_component::init);
+    cx.update(theme::init);
+    cx.update(init_keymap);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
 
     let app_state = cx.update(|cx| {
         cx.new(|_| {
@@ -148,7 +165,7 @@ pub(in crate::schema_viz::edit) fn harness(
                 },
             );
             profile.id = profile_id;
-            let connection = driver.connect_arc(&profile).expect("fake connection");
+            let connection = connect(&profile);
             state.connections_mut().insert(
                 profile_id,
                 ConnectedProfile {
@@ -213,6 +230,7 @@ pub(in crate::schema_viz::edit) fn harness(
         host,
         window,
         driver,
+        profile_id,
     }
 }
 

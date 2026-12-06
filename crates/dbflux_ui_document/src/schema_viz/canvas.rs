@@ -423,6 +423,7 @@ impl SchemaVizDocument {
         let edit_notice = self.render_edit_notice(cx);
 
         // Context menu overlay (rendered via app's standard component)
+        let review_panel = self.render_review_panel(cx);
         let context_menu = self.render_context_menu(cx);
 
         // Track panel origin for context menu positioning (same pattern as
@@ -447,6 +448,8 @@ impl SchemaVizDocument {
             .children(edit_notice)
             .children(cap_warning)
             .child(viewport)
+            .children(review_panel)
+            .child(self.confirm_modal.clone())
             .when_some(context_menu, |d, menu| d.child(menu))
     }
 }

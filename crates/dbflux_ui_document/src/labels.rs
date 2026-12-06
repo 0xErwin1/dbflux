@@ -3114,6 +3114,35 @@ pub(crate) fn schema_edit_changes(count: usize) -> String {
     }
 }
 
+/// "8 changes" / "1 change" on the header of the designer's Review panel and
+/// its table groups.
+pub(crate) fn schema_review_changes(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.review.changes.one", count = count)
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.changes.many",
+            count = count
+        )
+    }
+}
+
+/// "2 destructive changes ask for confirmation before they run." in the
+/// footer of the designer's Review panel.
+pub(crate) fn schema_review_destructive(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.destructive.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.destructive.many",
+            count = count
+        )
+    }
+}
+
 /// "5 constraints" / "1 constraint" on the header of the designer's inspector.
 pub(crate) fn schema_inspector_constraints(count: usize) -> String {
     if count == 1 {

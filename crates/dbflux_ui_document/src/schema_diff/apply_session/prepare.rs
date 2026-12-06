@@ -61,6 +61,17 @@ impl PreparedApply {
         self.plan.review_rows()
     }
 
+    /// The statements of each table the driver rebuilds through its own
+    /// planner, which no plan step carries.
+    pub fn managed_previews(&self) -> Vec<(TableRef, Vec<String>)> {
+        let skip = usize::from(self.legacy.is_some());
+        self.units
+            .iter()
+            .skip(skip)
+            .map(|unit| (unit.table().clone(), unit.preview_statements()))
+            .collect()
+    }
+
     pub fn unit_count(&self) -> usize {
         self.units.len()
     }

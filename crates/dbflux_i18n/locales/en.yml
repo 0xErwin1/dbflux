@@ -3857,6 +3857,8 @@ document:
           one: "%{count} error"
           many: "%{count} errors"
         loading: "Loading table details…"
+        review: "Review changes"
+        review_invalid: "Fix the highlighted errors before reviewing."
       discard:
         confirm:
           one: "Discard %{count} pending change?"
@@ -3883,6 +3885,48 @@ document:
         renamed_from: "← %{from}"
       toast:
         details_failed: "Could not load table details: %{error}"
+        no_pending: "There are no pending changes to review."
+        refresh_failed: "Could not reload the schema from the database: %{error}"
+      review:
+        title: "Review"
+        changes:
+          one: "%{count} change"
+          many: "%{count} changes"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} to apply"
+        unsupported: "%{count} unsupported"
+        group_by: "Group by"
+        group_table: "Table"
+        group_order: "Apply order"
+        note_live: "Compared with the live schema · nothing has run yet"
+        note_order: "Numbers are the apply order: new tables first, then the foreign keys that reference them; a foreign key is dropped before the column or table it references."
+        new_table: "NEW TABLE"
+        drop_table: "DROP TABLE"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "This change is not part of the apply plan."
+        rebuild_shared: "Part of the table rebuild listed on the first change of this table."
+        dependent:
+          badge: "DEPENDENT"
+          recreate: "Re-create foreign key %{name}"
+          drop: "Drop foreign key %{name}"
+          add: "Add foreign key %{name}"
+          why: "Added by the planner, not by you: other changes in this set would break this foreign key, so it is dropped first and created again afterwards."
+        blocked:
+          unsupported: "Apply is unavailable until the unsupported changes are reverted or edited: %{reason}"
+          changeset: "These changes cannot be applied together: %{reason}"
+        atomic: "All statements run in one transaction. If one fails, none are applied."
+        not_atomic: "Not atomic: if a statement fails, the ones before it stay applied."
+        destructive:
+          one: "%{count} destructive change asks for confirmation before it runs."
+          many: "%{count} destructive changes ask for confirmation before they run."
+        apply: "Apply…"
+        close: "Close"
+        preparing: "Preparing the changes…"
+        applying: "Applying %{count} DDL statements…"
+        refreshing: "Reloading the schema from the database…"
+        failed_kept: "The statements that ran were kept. The changes that remain are listed again below."
+        locked: "The diagram is locked while statements run."
       inspector:
         summary: "%{columns} · %{constraints}"
         columns: "Columns"

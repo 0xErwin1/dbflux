@@ -72,6 +72,68 @@ impl SchemaDesigner {
         }
     }
 
+    /// Re-anchors the session on the database as it is now, keeping the
+    /// desired state, after a partly applied changeset changed it.
+    ///
+    /// A table the database now has stops being new, a column it now has under
+    /// its desired name stops being a rename, and a table nobody asked to drop
+    /// but that appeared meanwhile joins the session unchanged; what remains
+    /// different is what is still pending. The undo history is dropped, since
+    /// it refers to the old anchor, and Discard returns to the fresh snapshot.
+    ///
+    /// `fresh` needs every table with its details loaded, like
+    /// [`new`](Self::new); a refused snapshot leaves the session untouched.
+    pub fn rebase(&mut self, fresh: Vec<TableInfo>) -> Result<(), DesignError> {
+        let initial = DesignState::from_snapshot(&fresh)?;
+        let known_before = |info: &TableInfo| {
+            self.before
+                .iter()
+                .any(|table| table.schema == info.schema && table.name == info.name)
+        };
+
+        let mut next = self.state.clone();
+        for table in &mut next.tables {
+            let wanted = table.table_ref();
+            let live = fresh
+                .iter()
+                .find(|info| info.schema == wanted.schema && info.name == wanted.name);
+            let Some(live) = live else {
+                continue;
+            };
+            if table.origin.is_none() {
+                table.template = live.clone();
+                table.identity = None;
+            }
+            table.origin = Some(wanted);
+            table.indexes = live.indexes.clone();
+
+            let live_columns = live.columns.as_deref().unwrap_or_default();
+            let has_live = |name: &str| live_columns.iter().any(|column| column.name == name);
+            for column in &mut table.columns {
+                column.original = if has_live(&column.info.name) {
+                    Some(column.info.name.clone())
+                } else {
+                    column.original.take().filter(|original| has_live(original))
+                };
+            }
+        }
+
+        for info in &fresh {
+            let present = next.tables.iter().any(|table| {
+                table.template.schema == info.schema && table.template.name == info.name
+            });
+            if !present && !known_before(info) {
+                next.tables.push(DesignTable::from_snapshot(info)?);
+            }
+        }
+
+        self.before = fresh;
+        self.initial = initial;
+        self.state = next;
+        self.undo_stack.clear();
+        Ok(())
+    }
+
     /// Resets the desired state to the `before` snapshot.
     pub fn discard(&mut self) {
         self.state = self.initial.clone();

@@ -272,6 +272,8 @@ pub enum Command {
     SchemaDiscardChanges,
     SchemaAddConstraint,
     SchemaRevertRow,
+    SchemaReviewChanges,
+    SchemaReviewGroupBy,
 
     // === Grids, inputs and windows ===
     ExtendSelectLeft,
@@ -567,6 +569,8 @@ impl Command {
             Command::SchemaDiscardChanges => "Discard schema changes",
             Command::SchemaAddConstraint => "Add constraint",
             Command::SchemaRevertRow => "Revert row",
+            Command::SchemaReviewChanges => "Review schema changes",
+            Command::SchemaReviewGroupBy => "Group the review by table or apply order",
             Command::ExtendSelectLeft => "Extend selection left",
             Command::ExtendSelectRight => "Extend selection right",
             Command::MoveToRowStart => "Move to row start",
@@ -788,6 +792,8 @@ impl Command {
             Command::SchemaDiscardChanges => "schema_discard_changes",
             Command::SchemaAddConstraint => "schema_add_constraint",
             Command::SchemaRevertRow => "schema_revert_row",
+            Command::SchemaReviewChanges => "schema_review_changes",
+            Command::SchemaReviewGroupBy => "schema_review_group_by",
             Command::ExtendSelectLeft => "extend_select_left",
             Command::ExtendSelectRight => "extend_select_right",
             Command::MoveToRowStart => "move_to_row_start",
@@ -1013,6 +1019,8 @@ impl Command {
             Command::SchemaDiscardChanges,
             Command::SchemaAddConstraint,
             Command::SchemaRevertRow,
+            Command::SchemaReviewChanges,
+            Command::SchemaReviewGroupBy,
             Command::ExtendSelectLeft,
             Command::ExtendSelectRight,
             Command::MoveToRowStart,
@@ -1225,7 +1233,9 @@ impl Command {
             | Command::SchemaForeignKey
             | Command::SchemaDiscardChanges
             | Command::SchemaAddConstraint
-            | Command::SchemaRevertRow => "Actions",
+            | Command::SchemaRevertRow
+            | Command::SchemaReviewChanges
+            | Command::SchemaReviewGroupBy => "Actions",
 
             Command::PanLeft
             | Command::PanRight

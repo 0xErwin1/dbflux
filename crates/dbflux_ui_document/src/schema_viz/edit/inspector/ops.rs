@@ -51,12 +51,15 @@ impl SchemaVizDocument {
         select: Option<TableRef>,
         cx: &mut gpui::Context<Self>,
     ) -> Result<(), String> {
+        if self.review.is_applying() {
+            return Err(dbflux_i18n::t!("document.schema_viz.edit.review.locked"));
+        }
         let select = select.or_else(|| self.selected_table_ref());
         let designer = self.edit.designer.as_mut().ok_or_else(String::new)?;
         designer
             .apply(operation)
             .map_err(|error| error.to_string())?;
-        self.refresh_edit_view(select.as_ref());
+        self.refresh_edit_view(select.as_ref(), cx);
         self.clamp_inspector_cursor();
         cx.notify();
         Ok(())

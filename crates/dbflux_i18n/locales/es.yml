@@ -3857,6 +3857,8 @@ document:
           one: "%{count} error"
           many: "%{count} errores"
         loading: "Cargando detalles de las tablas…"
+        review: "Revisar cambios"
+        review_invalid: "Corrige los errores marcados antes de revisar."
       discard:
         confirm:
           one: "¿Descartar %{count} cambio pendiente?"
@@ -3883,6 +3885,48 @@ document:
         renamed_from: "← %{from}"
       toast:
         details_failed: "No se pudieron cargar los detalles de las tablas: %{error}"
+        no_pending: "No hay cambios pendientes para revisar."
+        refresh_failed: "No se pudo recargar el esquema desde la base de datos: %{error}"
+      review:
+        title: "Revisión"
+        changes:
+          one: "%{count} cambio"
+          many: "%{count} cambios"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} por aplicar"
+        unsupported: "%{count} no compatible"
+        group_by: "Agrupar por"
+        group_table: "Tabla"
+        group_order: "Orden de aplicación"
+        note_live: "Comparado con el esquema actual · todavía no se ejecutó nada"
+        note_order: "Los números son el orden de aplicación: primero las tablas nuevas, luego las claves foráneas que las referencian; una clave foránea se elimina antes que la columna o tabla a la que apunta."
+        new_table: "TABLA NUEVA"
+        drop_table: "ELIMINAR TABLA"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "Este cambio no forma parte del plan de aplicación."
+        rebuild_shared: "Forma parte de la reconstrucción de tabla indicada en el primer cambio de esta tabla."
+        dependent:
+          badge: "DEPENDIENTE"
+          recreate: "Recrear la clave foránea %{name}"
+          drop: "Eliminar la clave foránea %{name}"
+          add: "Agregar la clave foránea %{name}"
+          why: "La agregó el planificador, no tú: otros cambios de este conjunto romperían esta clave foránea, así que se elimina primero y se crea de nuevo después."
+        blocked:
+          unsupported: "Aplicar no está disponible hasta revertir o editar los cambios no compatibles: %{reason}"
+          changeset: "Estos cambios no se pueden aplicar juntos: %{reason}"
+        atomic: "Todas las sentencias se ejecutan en una transacción. Si una falla, no se aplica ninguna."
+        not_atomic: "No es atómico: si una sentencia falla, las anteriores quedan aplicadas."
+        destructive:
+          one: "%{count} cambio destructivo pide confirmación antes de ejecutarse."
+          many: "%{count} cambios destructivos piden confirmación antes de ejecutarse."
+        apply: "Aplicar…"
+        close: "Cerrar"
+        preparing: "Preparando los cambios…"
+        applying: "Aplicando %{count} sentencias DDL…"
+        refreshing: "Recargando el esquema desde la base de datos…"
+        failed_kept: "Las sentencias que se ejecutaron se conservaron. Los cambios que quedan se listan de nuevo abajo."
+        locked: "El diagrama está bloqueado mientras se ejecutan las sentencias."
       inspector:
         summary: "%{columns} · %{constraints}"
         columns: "Columnas"

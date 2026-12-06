@@ -8,6 +8,7 @@
 mod columns;
 mod constraints;
 mod outputs;
+mod rebase;
 mod renames;
 mod validation;
 

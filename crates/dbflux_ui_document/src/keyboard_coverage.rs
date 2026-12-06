@@ -1636,6 +1636,25 @@ pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
             "schema-edit-discard-cancel",
             KeyboardPath::Command(Command::Cancel),
         ),
+        // Review changes opens the panel under the canvas (Ctrl+Enter); with
+        // it open Ctrl+Enter is Apply…, G switches the grouping, J / K move
+        // between rows and Escape closes it.
+        (
+            "schema-edit-review",
+            KeyboardPath::Command(Command::SchemaReviewChanges),
+        ),
+        (
+            "schema-review-apply",
+            KeyboardPath::Command(Command::SchemaReviewChanges),
+        ),
+        (
+            "schema-review-group-*",
+            KeyboardPath::Command(Command::SchemaReviewGroupBy),
+        ),
+        (
+            "schema-review-close",
+            KeyboardPath::Command(Command::Cancel),
+        ),
         // The inspector of the selected table (Enter on the canvas moves the
         // keyboard into it): a cell is edited with Enter, a switch toggled
         // with Space, a row dropped with D or Delete (then confirmed with

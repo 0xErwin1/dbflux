@@ -1,0 +1,529 @@
+//! The rows of the Review panel, from a changeset analysis.
+//!
+//! Pure: no GPUI and no connection. Each row is one change the user staged
+//! (a modified foreign key is one row carrying its drop and its add), a table
+//! create or drop, a foreign key of a new table, or a foreign key the planner
+//! adds around other work. Rows are numbered in the order the planner applies
+//! them, and a row the driver refuses carries its reason instead of a number.
+
+use std::collections::HashMap;
+
+use dbflux_core::{
+    ExecutionClassification, ForeignKeySnapshot, SchemaChange, StepPart, StepSource, TableChange,
+    TableRef, classify_table_added, classify_table_removed,
+};
+
+use crate::schema_diff::apply::{ExecutorError, TableLevelAction};
+use crate::schema_diff::changeset::{ChangesetAnalysis, qualified};
+use crate::schema_diff::diff_source::RiskBadge;
+
+/// A whole-table action, which marks its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::schema_viz) enum WholeTable {
+    Create,
+    Drop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::schema_viz) enum RowKind {
+    /// Something the user staged.
+    Staged,
+    /// A foreign key the planner drops and adds again because other work in
+    /// the changeset would break it. The user never staged it.
+    Dependent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::schema_viz) struct ReviewRow {
+    pub(in crate::schema_viz) table: TableRef,
+    pub(in crate::schema_viz) kind: RowKind,
+    pub(in crate::schema_viz) whole_table: Option<WholeTable>,
+    pub(in crate::schema_viz) description: String,
+    pub(in crate::schema_viz) risk: ExecutionClassification,
+    /// The DDL of the row, in the order it runs.
+    pub(in crate::schema_viz) statements: Vec<String>,
+    /// Why the driver refuses the row; such a row has no number.
+    pub(in crate::schema_viz) refusal: Option<String>,
+    /// The row is part of a table rebuild the driver runs as one unit; its DDL
+    /// is on the first row of that table.
+    pub(in crate::schema_viz) shares_rebuild: bool,
+    /// Position in the apply order, from 1.
+    pub(in crate::schema_viz) order: Option<usize>,
+    table_change: usize,
+}
+
+impl ReviewRow {
+    pub(in crate::schema_viz) fn badge(&self) -> RiskBadge {
+        RiskBadge::from_classification(self.risk)
+    }
+}
+
+/// The rows of one table, in apply order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::schema_viz) struct ReviewGroup {
+    pub(in crate::schema_viz) table: TableRef,
+    pub(in crate::schema_viz) whole_table: Option<WholeTable>,
+    /// Indexes into [`ReviewModel::rows`].
+    pub(in crate::schema_viz) rows: Vec<usize>,
+}
+
+/// Why Apply is not available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::schema_viz) enum Blocked {
+    /// A change is refused; the rest of the changeset is coherent only
+    /// without it, so it has to be reverted first.
+    Unsupported { count: usize, first_reason: String },
+    /// The changes cannot be ordered or prepared together.
+    Changeset(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(in crate::schema_viz) struct ReviewModel {
+    rows: Vec<ReviewRow>,
+    /// A refusal that belongs to the changeset, not to one row.
+    changeset_refusal: Option<String>,
+}
+
+/// The risk of adding a foreign key, and of dropping one and adding it back,
+/// as the shared diff classifies them. The core classifier is private; a test
+/// pins these two to what the diff reports for the same key changes.
+const FOREIGN_KEY_ADD_RISK: ExecutionClassification = ExecutionClassification::Admin;
+const FOREIGN_KEY_REPLACEMENT_RISK: ExecutionClassification =
+    ExecutionClassification::AdminDestructive;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RowKey {
+    Table(usize),
+    Change(usize, usize),
+    NewForeignKey(usize, usize),
+    Dependent {
+        schema: Option<String>,
+        table: String,
+        name: String,
+    },
+}
+
+impl ReviewModel {
+    /// `managed_previews` are the statements of each table the driver
+    /// rebuilds itself; `prepare_error` is a refusal found while preparing the
+    /// units, after every row was individually fine.
+    pub(in crate::schema_viz) fn build(
+        changes: &[TableChange],
+        analysis: &ChangesetAnalysis,
+        managed_previews: &[(TableRef, Vec<String>)],
+        prepare_error: Option<&ExecutorError>,
+    ) -> Self {
+        let mut builder = Builder::default();
+
+        for (step, outcome) in analysis.plan.steps.iter().zip(&analysis.steps) {
+            let key = match &step.source {
+                StepSource::CreateTable { table_change }
+                | StepSource::DropTable { table_change } => RowKey::Table(*table_change),
+                StepSource::Change {
+                    table_change,
+                    change,
+                } => RowKey::Change(*table_change, *change),
+                StepSource::NewTableForeignKey {
+                    table_change,
+                    foreign_key,
+                } => RowKey::NewForeignKey(*table_change, *foreign_key),
+                StepSource::DependentForeignKey(snapshot) => RowKey::Dependent {
+                    schema: step.table.schema.clone(),
+                    table: step.table.name.clone(),
+                    name: snapshot.name.clone(),
+                },
+            };
+            let index = builder.row_for(key, &step.table, &step.source, changes);
+            if let StepSource::DependentForeignKey(_) = &step.source {
+                builder.note_dependent_part(index, step.part);
+            }
+            if let Some(row) = builder.rows.get_mut(index) {
+                match outcome {
+                    Ok(statements) => row.statements.extend(statements.clone()),
+                    Err(error) => {
+                        row.refusal.get_or_insert_with(|| reason(error));
+                    }
+                }
+            }
+        }
+
+        builder.add_unplanned(changes, analysis.plan_refusal.is_none());
+        builder.apply_table_refusals(analysis);
+        builder.attach_rebuilds(managed_previews);
+        builder.finish_dependent_descriptions();
+
+        let mut model = Self {
+            rows: builder.rows,
+            changeset_refusal: analysis
+                .plan_refusal
+                .as_ref()
+                .or(analysis.managed_foreign_key_refusal.as_ref())
+                .or(prepare_error)
+                .map(reason),
+        };
+        model.number_rows();
+        model
+    }
+
+    fn number_rows(&mut self) {
+        let mut next = 1;
+        for row in &mut self.rows {
+            row.order = if row.refusal.is_none() {
+                let order = next;
+                next += 1;
+                Some(order)
+            } else {
+                None
+            };
+        }
+        if self.changeset_refusal.is_some() && self.rows.iter().all(|row| row.statements.is_empty())
+        {
+            for row in &mut self.rows {
+                row.order = None;
+            }
+        }
+    }
+
+    pub(in crate::schema_viz) fn rows(&self) -> &[ReviewRow] {
+        &self.rows
+    }
+
+    pub(in crate::schema_viz) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The rows grouped by table, groups ordered by their first row.
+    pub(in crate::schema_viz) fn groups(&self) -> Vec<ReviewGroup> {
+        let mut groups: Vec<ReviewGroup> = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            match groups.iter_mut().find(|group| group.table == row.table) {
+                Some(group) => {
+                    group.whole_table = group.whole_table.or(row.whole_table);
+                    group.rows.push(index);
+                }
+                None => groups.push(ReviewGroup {
+                    table: row.table.clone(),
+                    whole_table: row.whole_table,
+                    rows: vec![index],
+                }),
+            }
+        }
+        groups
+    }
+
+    /// What the user staged, as the apply counts it: dependent foreign keys
+    /// are the planner's, not changes.
+    pub(in crate::schema_viz) fn staged_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Staged)
+            .count()
+    }
+
+    pub(in crate::schema_viz) fn to_apply_count(&self) -> usize {
+        self.rows.iter().filter(|row| row.refusal.is_none()).count()
+    }
+
+    pub(in crate::schema_viz) fn unsupported_count(&self) -> usize {
+        self.rows.iter().filter(|row| row.refusal.is_some()).count()
+    }
+
+    pub(in crate::schema_viz) fn statement_count(&self) -> usize {
+        self.rows.iter().map(|row| row.statements.len()).sum()
+    }
+
+    pub(in crate::schema_viz) fn table_count(&self) -> usize {
+        self.groups().len()
+    }
+
+    pub(in crate::schema_viz) fn destructive_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.refusal.is_none() && row.badge() == RiskBadge::Destructive)
+            .count()
+    }
+
+    pub(in crate::schema_viz) fn highest_risk(
+        &self,
+    ) -> impl Iterator<Item = ExecutionClassification> {
+        self.rows.iter().map(|row| row.risk)
+    }
+
+    /// Why Apply is unavailable, or `None` when the whole set is coherent.
+    /// Apply needs every row applicable: a refused change stays pending in the
+    /// designer, so applying the rest would run a changeset nobody reviewed
+    /// as a whole. The user reverts the refused change in the inspector.
+    pub(in crate::schema_viz) fn blocked(&self) -> Option<Blocked> {
+        let refused: Vec<&ReviewRow> = self
+            .rows
+            .iter()
+            .filter(|row| row.refusal.is_some())
+            .collect();
+        if let Some(first) = refused.first() {
+            return Some(Blocked::Unsupported {
+                count: refused.len(),
+                first_reason: first.refusal.clone().unwrap_or_default(),
+            });
+        }
+        if let Some(refusal) = &self.changeset_refusal {
+            return Some(Blocked::Changeset(refusal.clone()));
+        }
+        if self.rows.is_empty() {
+            return Some(Blocked::Changeset(String::new()));
+        }
+        None
+    }
+}
+
+fn reason(error: &ExecutorError) -> String {
+    match error {
+        ExecutorError::Generation(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Default)]
+struct Builder {
+    rows: Vec<ReviewRow>,
+    index: HashMap<RowKey, usize>,
+    dependent_parts: HashMap<usize, (bool, bool)>,
+}
+
+impl Builder {
+    fn row_for(
+        &mut self,
+        key: RowKey,
+        table: &TableRef,
+        source: &StepSource,
+        changes: &[TableChange],
+    ) -> usize {
+        if let Some(index) = self.index.get(&key) {
+            return *index;
+        }
+        let row = describe(&key, table, source, changes);
+        self.rows.push(row);
+        self.index.insert(key, self.rows.len() - 1);
+        self.rows.len() - 1
+    }
+
+    fn note_dependent_part(&mut self, row: usize, part: StepPart) {
+        let parts = self.dependent_parts.entry(row).or_default();
+        match part {
+            StepPart::Drop => parts.0 = true,
+            StepPart::Add => parts.1 = true,
+            StepPart::Whole => {}
+        }
+    }
+
+    /// A change the plan has no step for still appears, refused, instead of
+    /// disappearing from the Review. When the changes cannot be ordered at all
+    /// the changeset's own refusal explains it, so the rows are not refused.
+    fn add_unplanned(&mut self, changes: &[TableChange], plan_exists: bool) {
+        for (table_change, change) in changes.iter().enumerate() {
+            match change {
+                TableChange::TableAdded(_) | TableChange::TableRemoved(_) => {
+                    let key = RowKey::Table(table_change);
+                    if !self.index.contains_key(&key) {
+                        let table = table_of(change);
+                        let source = StepSource::CreateTable { table_change };
+                        let index = self.row_for(key, &table, &source, changes);
+                        if let Some(row) = self.rows.get_mut(index).filter(|_| plan_exists) {
+                            row.refusal = Some(not_planned());
+                        }
+                    }
+                }
+                TableChange::TableModified {
+                    table,
+                    changes: list,
+                } => {
+                    for position in 0..list.len() {
+                        let key = RowKey::Change(table_change, position);
+                        if !self.index.contains_key(&key) {
+                            let source = StepSource::Change {
+                                table_change,
+                                change: position,
+                            };
+                            let index = self.row_for(key, table, &source, changes);
+                            if let Some(row) = self.rows.get_mut(index).filter(|_| plan_exists) {
+                                row.refusal = Some(not_planned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_table_refusals(&mut self, analysis: &ChangesetAnalysis) {
+        for (table_change, error) in &analysis.table_refusals {
+            for row in self
+                .rows
+                .iter_mut()
+                .filter(|row| row.table_change == *table_change)
+            {
+                row.refusal.get_or_insert_with(|| reason(error));
+            }
+        }
+    }
+
+    /// The DDL of a table the driver rebuilds in one unit belongs to the
+    /// first of its rows; the others point at it.
+    fn attach_rebuilds(&mut self, previews: &[(TableRef, Vec<String>)]) {
+        for (table, statements) in previews {
+            let mut rows = self
+                .rows
+                .iter_mut()
+                .filter(|row| row.kind == RowKind::Staged && &row.table == table);
+            if let Some(first) = rows.next() {
+                first.statements = statements.clone();
+            }
+            for row in rows {
+                row.shares_rebuild = true;
+            }
+        }
+    }
+
+    fn finish_dependent_descriptions(&mut self) {
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            if row.kind != RowKind::Dependent {
+                continue;
+            }
+            let (dropped, added) = self
+                .dependent_parts
+                .get(&index)
+                .copied()
+                .unwrap_or_default();
+            let name = row.description.clone();
+            let (description, risk) = match (dropped, added) {
+                (true, true) => (
+                    dbflux_i18n::t!(
+                        "document.schema_viz.edit.review.dependent.recreate",
+                        name = name.as_str()
+                    ),
+                    FOREIGN_KEY_REPLACEMENT_RISK,
+                ),
+                (true, false) => (
+                    dbflux_i18n::t!(
+                        "document.schema_viz.edit.review.dependent.drop",
+                        name = name.as_str()
+                    ),
+                    FOREIGN_KEY_REPLACEMENT_RISK,
+                ),
+                _ => (
+                    dbflux_i18n::t!(
+                        "document.schema_viz.edit.review.dependent.add",
+                        name = name.as_str()
+                    ),
+                    FOREIGN_KEY_ADD_RISK,
+                ),
+            };
+            row.description = description;
+            row.risk = risk;
+        }
+    }
+}
+
+fn not_planned() -> String {
+    dbflux_i18n::t!("document.schema_viz.edit.review.not_planned")
+}
+
+fn table_of(change: &TableChange) -> TableRef {
+    match change {
+        TableChange::TableAdded(info) => TableRef {
+            schema: info.schema.clone(),
+            name: info.name.clone(),
+        },
+        TableChange::TableRemoved(table) | TableChange::TableModified { table, .. } => {
+            table.clone()
+        }
+    }
+}
+
+fn describe(
+    key: &RowKey,
+    table: &TableRef,
+    source: &StepSource,
+    changes: &[TableChange],
+) -> ReviewRow {
+    let base =
+        |description: String, risk: ExecutionClassification, table_change: usize| ReviewRow {
+            table: table.clone(),
+            kind: RowKind::Staged,
+            whole_table: None,
+            description,
+            risk,
+            statements: Vec::new(),
+            refusal: None,
+            shares_rebuild: false,
+            order: None,
+            table_change,
+        };
+
+    match (key, source) {
+        (RowKey::Table(table_change), _) => match changes.get(*table_change) {
+            Some(TableChange::TableAdded(info)) => ReviewRow {
+                whole_table: Some(WholeTable::Create),
+                ..base(
+                    crate::labels::table_action_description(&TableLevelAction::Create(
+                        Box::new(info.clone()),
+                        None,
+                    )),
+                    classify_table_added(),
+                    *table_change,
+                )
+            },
+            Some(TableChange::TableRemoved(dropped)) => ReviewRow {
+                whole_table: Some(WholeTable::Drop),
+                ..base(
+                    crate::labels::table_action_description(&TableLevelAction::Drop(
+                        dropped.clone(),
+                    )),
+                    classify_table_removed(),
+                    *table_change,
+                )
+            },
+            _ => base(
+                qualified(table),
+                ExecutionClassification::Metadata,
+                *table_change,
+            ),
+        },
+        (RowKey::Change(table_change, position), _) => {
+            let risked = match changes.get(*table_change) {
+                Some(TableChange::TableModified { changes, .. }) => changes.get(*position),
+                _ => None,
+            };
+            match risked {
+                Some(risked) => base(
+                    crate::labels::schema_change_description(&risked.change),
+                    risked.risk,
+                    *table_change,
+                ),
+                None => base(
+                    qualified(table),
+                    ExecutionClassification::Metadata,
+                    *table_change,
+                ),
+            }
+        }
+        (RowKey::NewForeignKey(table_change, position), _) => {
+            let key = match changes.get(*table_change) {
+                Some(TableChange::TableAdded(info)) => info
+                    .foreign_keys
+                    .as_deref()
+                    .and_then(|keys| keys.get(*position))
+                    .map(ForeignKeySnapshot::from),
+                _ => None,
+            };
+            let description = key.map_or_else(
+                || qualified(table),
+                |key| crate::labels::schema_change_description(&SchemaChange::ForeignKeyAdded(key)),
+            );
+            base(description, FOREIGN_KEY_ADD_RISK, *table_change)
+        }
+        (RowKey::Dependent { name, .. }, _) => ReviewRow {
+            kind: RowKind::Dependent,
+            ..base(name.clone(), FOREIGN_KEY_REPLACEMENT_RISK, usize::MAX)
+        },
+    }
+}

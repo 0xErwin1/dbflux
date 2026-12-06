@@ -20,6 +20,7 @@ use crate::types::{DocumentId, DocumentState};
 use dbflux_app::keymap::ContextId;
 #[cfg(test)]
 use dbflux_components::diagram::GRID_LATTICE;
+use dbflux_components::modals::{ModalMutationConfirmHard, MutationConfirmOutcome};
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::toast::{PendingToast, flush_pending_toast};
 
@@ -143,6 +144,9 @@ pub struct SchemaVizDocument {
     _schema_inspector_subscription: Option<Subscription>,
     // Edit mode of the diagram: the designer session and what it draws.
     edit: edit::EditState,
+    // Review and Apply of the pending changes.
+    review: edit::ReviewState,
+    confirm_modal: Entity<dbflux_components::modals::ModalMutationConfirmHard>,
 }
 
 impl SchemaVizDocument {
@@ -189,7 +193,7 @@ impl SchemaVizDocument {
         #[cfg(feature = "telemetry")] usage_ticket: Option<
             dbflux_core::observability::usage::UsageTicket,
         >,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -209,6 +213,14 @@ impl SchemaVizDocument {
             .facade
             .connections
             .connection_for_task_target(&task_target);
+
+        let confirm_modal = cx.new(|cx| ModalMutationConfirmHard::new(window, cx));
+        let confirm_subscription = cx.subscribe(
+            &confirm_modal,
+            |this, _modal, outcome: &MutationConfirmOutcome, cx| {
+                this.on_review_confirm_outcome(outcome.clone(), cx);
+            },
+        );
 
         let mut doc = Self {
             id,
@@ -252,7 +264,10 @@ impl SchemaVizDocument {
             schema_inspector_title: None,
             _schema_inspector_subscription: None,
             edit: edit::EditState::default(),
+            review: edit::ReviewState::default(),
+            confirm_modal,
         };
+        doc._subscriptions.push(confirm_subscription);
 
         // Spawn async loading task with the correct per-database connection
         doc.spawn_loading(profile_id, database, mode, connection, cx);

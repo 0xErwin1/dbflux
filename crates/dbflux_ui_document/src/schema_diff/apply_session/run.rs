@@ -111,21 +111,23 @@ fn partial_failure(
     }
 }
 
+/// The sentence that says how far a failed apply got and where it stopped.
+pub fn apply_failure_message(failure: &ApplyRunFailure) -> String {
+    dbflux_i18n::t!(
+        "document.schema_diff.toast.apply_partial_failure",
+        applied = failure.tables_applied,
+        total = failure.total_tables,
+        statements = failure.statements_applied,
+        table = failure.failed_table.as_str(),
+        error = failure.message.as_str(),
+        remaining = failure.tables_remaining
+    )
+}
+
 /// Surfaces a failure to the user. Only the first catch site calls this.
 pub fn report_apply_failure(failure: &ApplyRunFailure, cx: &AsyncApp) {
     report_error_async(
-        UserFacingError::new(
-            ErrorKind::Driver,
-            dbflux_i18n::t!(
-                "document.schema_diff.toast.apply_partial_failure",
-                applied = failure.tables_applied,
-                total = failure.total_tables,
-                statements = failure.statements_applied,
-                table = failure.failed_table.as_str(),
-                error = failure.message.as_str(),
-                remaining = failure.tables_remaining
-            ),
-        ),
+        UserFacingError::new(ErrorKind::Driver, apply_failure_message(failure)),
         cx,
     );
 }

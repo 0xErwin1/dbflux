@@ -1,0 +1,545 @@
+//! The Review panel under the canvas: header with the grouping switch, the
+//! numbered rows with their DDL, and the footer with the transaction note and
+//! the Apply… button.
+
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::ActiveTheme;
+
+use dbflux_app::keymap::{Command, ContextId};
+use dbflux_components::controls::Button;
+use dbflux_components::icons::AppIcon;
+use dbflux_components::primitives::{Badge, BadgeTone, Icon, Text};
+use dbflux_components::tokens::{
+    ChromeColors, DocumentMetrics, FontSizes, SchemaMetrics, Spacing, ui,
+};
+use dbflux_ui_base::keymap::shortcut_label;
+
+use super::model::{Blocked, ReviewGroup, ReviewModel, ReviewRow, RowKind, WholeTable};
+use super::{ReviewGrouping, ReviewPhase, ReviewReady};
+use crate::schema_diff::diff_source::RiskBadge;
+use crate::schema_viz::SchemaVizDocument;
+use crate::schema_viz::edit::marker_chip;
+use crate::schema_viz::toolbar::{ToggleItem, segmented_toggle};
+
+pub(in crate::schema_viz) const GROUP_TABLE_ID: &str = "schema-review-group-table";
+pub(in crate::schema_viz) const GROUP_ORDER_ID: &str = "schema-review-group-order";
+/// Height of the panel; the canvas above it keeps the rest.
+const PANEL_HEIGHT: Rems = ui(364.0);
+
+fn badge_tone(badge: RiskBadge) -> BadgeTone {
+    match badge {
+        RiskBadge::Safe => BadgeTone::Success,
+        RiskBadge::Warning => BadgeTone::Warning,
+        RiskBadge::Destructive => BadgeTone::Danger,
+    }
+}
+
+/// Why Apply is unavailable, as the panel and the toast say it.
+pub(in crate::schema_viz) fn blocked_text(blocked: &Blocked) -> String {
+    match blocked {
+        Blocked::Unsupported { first_reason, .. } => dbflux_i18n::t!(
+            "document.schema_viz.edit.review.blocked.unsupported",
+            reason = first_reason.as_str()
+        ),
+        Blocked::Changeset(reason) if reason.is_empty() => {
+            dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending")
+        }
+        Blocked::Changeset(reason) => dbflux_i18n::t!(
+            "document.schema_viz.edit.review.blocked.changeset",
+            reason = reason.as_str()
+        ),
+    }
+}
+
+/// The rows in the order the panel draws them, as indexes into the model.
+pub(in crate::schema_viz) fn display_order(
+    model: &ReviewModel,
+    grouping: ReviewGrouping,
+) -> Vec<usize> {
+    match grouping {
+        ReviewGrouping::ApplyOrder => (0..model.rows().len()).collect(),
+        ReviewGrouping::Table => model
+            .groups()
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .collect(),
+    }
+}
+
+impl SchemaVizDocument {
+    pub(in crate::schema_viz) fn render_review_panel(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.review.open {
+            return None;
+        }
+        let theme = cx.theme().clone();
+
+        let panel = div()
+            .id("schema-review-panel")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .h(PANEL_HEIGHT)
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_size(FontSizes::XS)
+            .text_color(theme.muted_foreground)
+            .child(self.render_review_header(cx));
+
+        let Some(ready) = self.review.ready.as_ref() else {
+            let message = match self.review.phase {
+                ReviewPhase::Applying => dbflux_i18n::t!("document.schema_viz.edit.review.locked"),
+                _ => dbflux_i18n::t!("document.schema_viz.edit.review.preparing"),
+            };
+            return Some(panel.child(self.review_message(message, true, cx)));
+        };
+
+        Some(
+            panel
+                .child(self.render_review_body(ready, cx))
+                .child(self.render_review_footer(ready, cx)),
+        )
+    }
+
+    fn review_message(&self, message: String, loading: bool, cx: &App) -> Div {
+        let theme = cx.theme();
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(Spacing::SM)
+            .when(loading, |row| {
+                row.child(Icon::new(AppIcon::Loader).size(SchemaMetrics::HEADER_ICON))
+            })
+            .text_color(theme.muted_foreground)
+            .child(message)
+    }
+
+    fn render_review_header(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let ready = self.review.ready.as_ref();
+
+        let summary = ready.map(|ready| {
+            let model = &ready.model;
+            let tables = crate::labels::schema_edit_tables(model.table_count());
+            let apply = dbflux_i18n::t!(
+                "document.schema_viz.edit.review.to_apply",
+                count = model.to_apply_count()
+            );
+            if model.unsupported_count() == 0 {
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.summary",
+                    tables = tables,
+                    apply = apply
+                )
+            } else {
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.summary_unsupported",
+                    tables = tables,
+                    apply = apply,
+                    unsupported = dbflux_i18n::t!(
+                        "document.schema_viz.edit.review.unsupported",
+                        count = model.unsupported_count()
+                    )
+                )
+            }
+        });
+
+        let grouping = self.review.grouping;
+        let switch = segmented_toggle(
+            [
+                ToggleItem {
+                    id: GROUP_TABLE_ID,
+                    label: dbflux_i18n::t!("document.schema_viz.edit.review.group_table"),
+                    active: grouping == ReviewGrouping::Table,
+                    icon: None,
+                    unavailable: None,
+                },
+                ToggleItem {
+                    id: GROUP_ORDER_ID,
+                    label: dbflux_i18n::t!("document.schema_viz.edit.review.group_order"),
+                    active: grouping == ReviewGrouping::ApplyOrder,
+                    icon: None,
+                    unavailable: None,
+                },
+            ],
+            cx.listener(|this, id: &SharedString, _, cx| {
+                let wanted = if id.as_ref() == GROUP_ORDER_ID {
+                    ReviewGrouping::ApplyOrder
+                } else {
+                    ReviewGrouping::Table
+                };
+                if this.review.grouping != wanted {
+                    this.toggle_review_grouping(cx);
+                }
+            }),
+            &theme,
+        );
+
+        let mut close = Button::new(
+            "schema-review-close",
+            dbflux_i18n::t!("document.schema_viz.edit.review.close"),
+        )
+        .icon(AppIcon::X)
+        .icon_only()
+        .tab_stop(false)
+        .disabled(self.review.is_applying())
+        .on_click(cx.listener(|this, _, _, cx| this.close_review(cx)));
+        if let Some(hint) = shortcut_label(ContextId::SchemaViz, Command::Cancel) {
+            close = close.kbd(hint);
+        }
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(DocumentMetrics::GAP)
+            .w_full()
+            .h(SchemaMetrics::TOOLBAR_HEIGHT)
+            .px(DocumentMetrics::PADDING_X)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(FontSizes::SM)
+                    .text_color(ChromeColors::strong(&theme))
+                    .child(dbflux_i18n::t!("document.schema_viz.edit.review.title")),
+            )
+            .when_some(ready, |header, ready| {
+                header.child(marker_chip(
+                    crate::labels::schema_review_changes(ready.model.rows().len()),
+                    ChromeColors::tint(&theme),
+                ))
+            })
+            .children(summary)
+            .child(div().flex_1())
+            .child(dbflux_i18n::t!("document.schema_viz.edit.review.group_by"))
+            .child(switch)
+            .child(close)
+    }
+
+    fn render_review_body(&self, ready: &ReviewReady, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme().clone();
+        let model = &ready.model;
+        let grouping = self.review.grouping;
+        let order = display_order(model, grouping);
+        let cursor_row = order.get(self.review.cursor).copied();
+
+        let mut children: Vec<AnyElement> = Vec::new();
+        let mut cursor_child = 0;
+
+        children.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(Spacing::XS)
+                .pb(Spacing::XS)
+                .child(dbflux_i18n::t!("document.schema_viz.edit.review.note_live"))
+                .child(dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.note_order"
+                ))
+                .into_any_element(),
+        );
+
+        if model.is_empty() {
+            children.push(
+                div()
+                    .child(dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending"))
+                    .into_any_element(),
+            );
+        }
+
+        let mut push_row = |children: &mut Vec<AnyElement>, index: usize| {
+            if Some(index) == cursor_row {
+                cursor_child = children.len();
+            }
+            children.push(
+                self.render_review_row(index, model, Some(index) == cursor_row, cx)
+                    .into_any_element(),
+            );
+        };
+        match grouping {
+            ReviewGrouping::ApplyOrder => {
+                for index in 0..model.rows().len() {
+                    push_row(&mut children, index);
+                }
+            }
+            ReviewGrouping::Table => {
+                for group in model.groups() {
+                    children.push(self.render_review_group_header(&group, model, cx));
+                    for index in group.rows {
+                        push_row(&mut children, index);
+                    }
+                }
+            }
+        }
+        self.review.scroll.scroll_to_item(cursor_child);
+
+        div()
+            .id("schema-review-rows")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(Spacing::XS)
+            .px(DocumentMetrics::PADDING_X)
+            .py(Spacing::SM)
+            .overflow_y_scroll()
+            .track_scroll(&self.review.scroll)
+            .bg(theme.background)
+            .children(children)
+    }
+
+    fn render_review_group_header(
+        &self,
+        group: &ReviewGroup,
+        model: &ReviewModel,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let refused = group
+            .rows
+            .iter()
+            .filter(|index| {
+                model
+                    .rows()
+                    .get(**index)
+                    .is_some_and(|row| row.refusal.is_some())
+            })
+            .count();
+        let changes = crate::labels::schema_review_changes(group.rows.len());
+        let count = if refused == 0 {
+            changes
+        } else {
+            dbflux_i18n::t!(
+                "document.schema_viz.edit.review.group_unsupported",
+                changes = changes,
+                unsupported = dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.unsupported",
+                    count = refused
+                )
+            )
+        };
+        let name = match &group.table.schema {
+            Some(schema) => format!("{schema}.{}", group.table.name),
+            None => group.table.name.clone(),
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap(Spacing::SM)
+            .pt(Spacing::SM)
+            .text_color(ChromeColors::strong(theme))
+            .child(
+                Icon::new(AppIcon::Table)
+                    .size(SchemaMetrics::HEADER_ICON)
+                    .color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .font_family(dbflux_components::fonts::editor_family(cx))
+                    .font_weight(FontWeight::BOLD)
+                    .child(name),
+            )
+            .when_some(group.whole_table, |header, whole| {
+                let (label, color) = match whole {
+                    WholeTable::Create => (
+                        dbflux_i18n::t!("document.schema_viz.edit.review.new_table"),
+                        theme.success,
+                    ),
+                    WholeTable::Drop => (
+                        dbflux_i18n::t!("document.schema_viz.edit.review.drop_table"),
+                        theme.danger,
+                    ),
+                };
+                header.child(marker_chip(label, color))
+            })
+            .child(div().text_color(theme.muted_foreground).child(count))
+            .into_any_element()
+    }
+
+    fn render_review_row(
+        &self,
+        index: usize,
+        model: &ReviewModel,
+        at_cursor: bool,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let theme = cx.theme();
+        let Some(row) = model.rows().get(index) else {
+            return div().id(SharedString::from(format!("schema-review-row-{index}")));
+        };
+        let ReviewRow {
+            description,
+            statements,
+            refusal,
+            ..
+        } = row;
+
+        let number = row
+            .order
+            .map_or_else(|| "—".to_string(), |order| order.to_string());
+        let badge = if refusal.is_some() {
+            Badge::new(
+                dbflux_i18n::t!("document.schema_diff.status.unsupported"),
+                BadgeTone::Neutral,
+            )
+        } else {
+            Badge::new(row.badge().label(), badge_tone(row.badge()))
+        };
+
+        let ddl = statements.iter().map(|statement| {
+            div()
+                .font_family(dbflux_components::fonts::editor_family(cx))
+                .text_size(SchemaMetrics::ROW_FONT)
+                .text_color(theme.muted_foreground)
+                .child(format!("{statement};"))
+        });
+
+        let notes = div()
+            .flex()
+            .flex_col()
+            .gap(Spacing::XS)
+            .when(row.kind == RowKind::Dependent, |notes| {
+                notes.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(dbflux_i18n::t!(
+                            "document.schema_viz.edit.review.dependent.why"
+                        )),
+                )
+            })
+            .when(row.shares_rebuild, |notes| {
+                notes.child(dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.rebuild_shared"
+                ))
+            })
+            .when_some(refusal.clone(), |notes, reason| {
+                notes.child(div().text_color(theme.danger).child(reason))
+            });
+
+        div()
+            .id(SharedString::from(format!("schema-review-row-{index}")))
+            .flex()
+            .gap(Spacing::SM)
+            .py(Spacing::XS)
+            .px(Spacing::XS)
+            .when(at_cursor, |row| row.bg(theme.accent))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(SchemaMetrics::ZOOM_WIDTH / 2.0)
+                    .font_family(dbflux_components::fonts::editor_family(cx))
+                    .text_color(theme.muted_foreground)
+                    .child(number),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(Spacing::XS)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(Spacing::SM)
+                            .child(badge)
+                            .child(Text::body(description.clone()))
+                            .when(row.kind == RowKind::Dependent, |line| {
+                                line.child(marker_chip(
+                                    dbflux_i18n::t!(
+                                        "document.schema_viz.edit.review.dependent.badge"
+                                    ),
+                                    theme.muted_foreground,
+                                ))
+                            }),
+                    )
+                    .children(ddl)
+                    .child(notes),
+            )
+    }
+
+    fn render_review_footer(&self, ready: &ReviewReady, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let model = &ready.model;
+        let blocked = ready.blocked();
+        let applying = self.review.is_applying();
+        let destructive = model.destructive_count();
+
+        let mut notes: Vec<Div> = Vec::new();
+        if let Some(failure) = &self.review.failure {
+            notes.push(div().text_color(theme.danger).child(failure.clone()));
+            notes.push(div().child(dbflux_i18n::t!(
+                "document.schema_viz.edit.review.failed_kept"
+            )));
+        }
+        if let Some(blocked) = &blocked {
+            notes.push(div().text_color(theme.danger).child(blocked_text(blocked)));
+        } else {
+            notes.push(div().child(if ready.atomic {
+                dbflux_i18n::t!("document.schema_viz.edit.review.atomic")
+            } else {
+                dbflux_i18n::t!("document.schema_viz.edit.review.not_atomic")
+            }));
+            for warning in &ready.warnings {
+                notes.push(div().child(warning.clone()));
+            }
+            if destructive > 0 {
+                notes.push(div().child(crate::labels::schema_review_destructive(destructive)));
+            }
+        }
+        if applying {
+            notes.push(div().child(dbflux_i18n::t!(
+                "document.schema_viz.edit.review.applying",
+                count = ready.statement_count
+            )));
+        }
+
+        let mut apply = Button::new(
+            "schema-review-apply",
+            dbflux_i18n::t!("document.schema_viz.edit.review.apply"),
+        )
+        .primary()
+        .tab_stop(false);
+        if let Some(hint) = shortcut_label(ContextId::SchemaViz, Command::SchemaReviewChanges) {
+            apply = apply.kbd(hint);
+        }
+        let apply = match (&blocked, applying) {
+            (_, true) => apply.disabled(true),
+            (Some(blocked), false) => apply.disabled(true).tooltip(blocked_text(blocked)),
+            (None, false) => apply.on_click(cx.listener(|this, _, window, cx| {
+                this.request_review_apply(window, cx);
+            })),
+        };
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(DocumentMetrics::GAP)
+            .w_full()
+            .px(DocumentMetrics::PADDING_X)
+            .py(Spacing::SM)
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(Spacing::XS)
+                    .children(notes),
+            )
+            .child(apply)
+    }
+}

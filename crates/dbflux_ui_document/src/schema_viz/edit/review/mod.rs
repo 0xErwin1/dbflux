@@ -1,0 +1,760 @@
+//! Review and Apply of the schema designer.
+//!
+//! Ctrl+Enter or the edit bar's Review changes opens a panel under the
+//! canvas. It lists every pending change of the designer as one changeset:
+//! the planner's apply order, the DDL of each change, the foreign keys the
+//! planner adds around other work, and what the driver refuses. Apply runs
+//! that changeset through the apply session the schema diff uses, behind the
+//! same policy re-check and hard confirmation.
+//!
+//! The changeset is built from the designer's own `before` snapshot, never
+//! from the baseline the diff compares (whose check text is rewritten for
+//! renamed columns). A refused change blocks Apply: the rest of the set is only
+//! coherent without it, so the user reverts or edits it first.
+
+pub(in crate::schema_viz) mod model;
+pub(in crate::schema_viz) mod panel;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use gpui::*;
+
+use dbflux_app::keymap::Command;
+use dbflux_components::modals::MutationConfirmOutcome;
+use dbflux_core::{
+    Connection, DbError, MutationPolicy, ReadOnlyReason, TableChange, TableCreationMetadata,
+    TableInfo, TableRef,
+};
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+
+pub(super) use self::model::{Blocked, ReviewModel};
+use crate::schema_diff::apply::DdlApplyDeps;
+use crate::schema_diff::apply_session::{
+    ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
+    apply_failure_message, error_toast, execute_prepared, highest_classification, policy_gate,
+    prepare_changeset, report_apply_failure, route_to_approval,
+};
+use crate::schema_diff::changeset::analyze_changeset;
+use crate::schema_viz::SchemaVizDocument;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ReviewGrouping {
+    #[default]
+    Table,
+    ApplyOrder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ReviewPhase {
+    #[default]
+    Idle,
+    /// The changeset is being built, or the schema is being reloaded first.
+    Preparing,
+    Ready,
+    /// Statements are running; the diagram is locked.
+    Applying,
+}
+
+/// A prepared changeset as the panel shows it.
+pub(super) struct ReviewReady {
+    pub(super) model: ReviewModel,
+    /// A failure leaves nothing applied.
+    pub(super) atomic: bool,
+    pub(super) warnings: Vec<String>,
+    pub(super) statement_count: usize,
+    pub(super) preview: String,
+    /// The changeset cannot be built at all (a rename conflict).
+    error: Option<String>,
+}
+
+impl ReviewReady {
+    fn refused(message: String) -> Self {
+        Self {
+            model: ReviewModel::default(),
+            atomic: true,
+            warnings: Vec::new(),
+            statement_count: 0,
+            preview: String::new(),
+            error: Some(message),
+        }
+    }
+
+    pub(super) fn blocked(&self) -> Option<Blocked> {
+        match &self.error {
+            Some(message) => Some(Blocked::Changeset(message.clone())),
+            None => self.model.blocked(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::schema_viz) struct ReviewState {
+    pub(super) open: bool,
+    pub(super) grouping: ReviewGrouping,
+    /// Position in the displayed rows.
+    pub(super) cursor: usize,
+    pub(super) phase: ReviewPhase,
+    pub(super) ready: Option<ReviewReady>,
+    prepared: Option<PreparedApply>,
+    ticket: u64,
+    /// What a failed apply reported, kept until the next apply.
+    pub(super) failure: Option<String>,
+    /// A partly applied changeset changed the database since the designer's
+    /// `before` was read, so it has to be read again before the next Review.
+    pub(super) before_stale: bool,
+    confirming: bool,
+    pub(super) scroll: ScrollHandle,
+    #[cfg(test)]
+    pub(super) prepare_count: usize,
+}
+
+impl ReviewState {
+    pub(super) fn is_applying(&self) -> bool {
+        self.phase == ReviewPhase::Applying
+    }
+
+    /// Drops what was built for a changeset that no longer exists.
+    fn forget_prepared(&mut self) {
+        self.ticket += 1;
+        self.ready = None;
+        self.prepared = None;
+        self.confirming = false;
+    }
+
+    fn reset(&mut self) {
+        self.forget_prepared();
+        self.open = false;
+        self.phase = ReviewPhase::Idle;
+        self.cursor = 0;
+        self.failure = None;
+    }
+}
+
+/// Builds the review of `changes` against `before`, and the units an apply
+/// would run. Nothing is prepared while anything is refused.
+pub(super) fn build_review(
+    connection: &Arc<dyn Connection>,
+    deps: DdlApplyDeps,
+    before: &[TableInfo],
+    changes: Vec<TableChange>,
+    creation_metadata: Vec<TableCreationMetadata>,
+) -> (ReviewReady, Option<PreparedApply>) {
+    let analysis = analyze_changeset(connection.as_ref(), before, &changes, &creation_metadata);
+
+    let mut prepared = None;
+    let mut prepare_error = None;
+    if !analysis.is_refused() {
+        let selection = ChangesetSelection {
+            changes: changes.clone(),
+            creation_metadata,
+        };
+        match prepare_changeset(connection, deps, before, &selection) {
+            Ok(units) => prepared = Some(units),
+            Err(error) => prepare_error = Some(error),
+        }
+    }
+
+    let managed = prepared
+        .as_ref()
+        .map(PreparedApply::managed_previews)
+        .unwrap_or_default();
+    let model = ReviewModel::build(&changes, &analysis, &managed, prepare_error.as_ref());
+    let ready = ReviewReady {
+        statement_count: model.statement_count(),
+        atomic: prepared.as_ref().is_none_or(|units| units.atomic),
+        warnings: prepared
+            .as_ref()
+            .map(|units| units.warnings.clone())
+            .unwrap_or_default(),
+        preview: prepared
+            .as_ref()
+            .map(|units| units.preview.clone())
+            .unwrap_or_default(),
+        model,
+        error: None,
+    };
+    (ready, prepared)
+}
+
+impl SchemaVizDocument {
+    /// Why the changes cannot be reviewed right now.
+    fn review_gate(&self, cx: &App) -> Result<(), String> {
+        self.edit_access(cx)
+            .map_err(|unavailable| unavailable.reason())?;
+        if !self.is_editing() {
+            return Err(dbflux_i18n::t!("document.schema_viz.edit.toast.no_pending"));
+        }
+        if self.edit.summary.errors > 0 {
+            return Err(dbflux_i18n::t!(
+                "document.schema_viz.edit.bar.review_invalid"
+            ));
+        }
+        if self.edit.summary.pending == 0 {
+            return Err(dbflux_i18n::t!("document.schema_viz.edit.toast.no_pending"));
+        }
+        if self.edit.fk.is_some() {
+            return Err(dbflux_i18n::t!(
+                "document.schema_viz.edit.bar.review_invalid"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The edit bar's Review changes, with the reason it is unavailable.
+    pub(super) fn review_button_gate(&self, cx: &App) -> Result<(), String> {
+        if self.review.is_applying() {
+            return Err(dbflux_i18n::t!("document.schema_viz.edit.review.locked"));
+        }
+        self.review_gate(cx)
+    }
+
+    pub(super) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review.open {
+            return;
+        }
+        if let Err(reason) = self.review_button_gate(cx) {
+            self.toast(reason, true, cx);
+            return;
+        }
+        self.review.open = true;
+        self.review.cursor = 0;
+        self.review.failure = None;
+        self.edit.inspector.focused = false;
+        self.focus_handle.focus(window, cx);
+        self.start_review(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_review(&mut self, cx: &mut Context<Self>) {
+        if !self.review.open || self.review.is_applying() {
+            return;
+        }
+        self.review.reset();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_review_grouping(&mut self, cx: &mut Context<Self>) {
+        if !self.review.open {
+            return;
+        }
+        self.review.grouping = match self.review.grouping {
+            ReviewGrouping::Table => ReviewGrouping::ApplyOrder,
+            ReviewGrouping::ApplyOrder => ReviewGrouping::Table,
+        };
+        self.review.cursor = 0;
+        cx.notify();
+    }
+
+    /// The change set changed (or the panel just opened): build it again.
+    pub(super) fn invalidate_review(&mut self, cx: &mut Context<Self>) {
+        if self.review.is_applying() {
+            return;
+        }
+        self.review.forget_prepared();
+        if self.review.open {
+            self.review.phase = ReviewPhase::Preparing;
+            self.start_review(cx);
+        } else {
+            self.review.phase = ReviewPhase::Idle;
+        }
+    }
+
+    fn start_review(&mut self, cx: &mut Context<Self>) {
+        if self.review.before_stale {
+            self.refresh_before(cx);
+        } else {
+            self.prepare_review(cx);
+        }
+    }
+
+    fn review_deps(&self, connection: &Arc<dyn Connection>, cx: &App) -> DdlApplyDeps {
+        DdlApplyDeps {
+            connection: Arc::clone(connection),
+            event_sink: Some(Arc::new(self.app_state.read(cx).audit_service().clone())),
+            connection_id: self.profile_id.to_string(),
+            driver_id: connection.metadata().id.clone(),
+            policy: MutationPolicy::Allowed,
+            read_only_reason: None,
+        }
+    }
+
+    fn prepare_review(&mut self, cx: &mut Context<Self>) {
+        let Some(designer) = &self.edit.designer else {
+            return;
+        };
+        let Some(connection) = self.edit_connection(cx) else {
+            self.review.reset();
+            self.toast(
+                dbflux_i18n::t!("document.schema_viz.error.connection_unavailable"),
+                true,
+                cx,
+            );
+            return;
+        };
+
+        let before = designer.before().to_vec();
+        let creation_metadata = designer.creation_metadata();
+        let changes = designer.changes();
+        let deps = self.review_deps(&connection, cx);
+
+        self.review.forget_prepared();
+        self.review.phase = ReviewPhase::Preparing;
+        #[cfg(test)]
+        {
+            self.review.prepare_count += 1;
+        }
+        let ticket = self.review.ticket;
+
+        let changes = match changes {
+            Ok(changes) => changes,
+            Err(error) => {
+                self.review.ready = Some(ReviewReady::refused(error.to_string()));
+                self.review.phase = ReviewPhase::Ready;
+                cx.notify();
+                return;
+            }
+        };
+
+        let task = cx.background_executor().spawn(async move {
+            build_review(&connection, deps, &before, changes, creation_metadata)
+        });
+        cx.spawn(async move |entity, cx| {
+            let (ready, prepared) = task.await;
+            cx.update(|cx| {
+                let Some(entity) = entity.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |document, cx| {
+                    document.finish_review_prepare(ticket, ready, prepared, cx);
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_review_prepare(
+        &mut self,
+        ticket: u64,
+        ready: ReviewReady,
+        prepared: Option<PreparedApply>,
+        cx: &mut Context<Self>,
+    ) {
+        if ticket != self.review.ticket || !self.review.open {
+            return;
+        }
+        self.review.ready = Some(ready);
+        self.review.prepared = prepared;
+        self.review.phase = ReviewPhase::Ready;
+        cx.notify();
+    }
+
+    // ── Reading the database again after a partly applied changeset ─────────
+
+    /// Reads the tables the designer knows again, and re-anchors the designer
+    /// on them. A failed read leaves `before_stale` set, so the next Review
+    /// tries again before it builds anything.
+    pub(super) fn refresh_before(&mut self, cx: &mut Context<Self>) {
+        let Some(designer) = &self.edit.designer else {
+            return;
+        };
+        let (Some(connection), Some(database)) = (self.edit_connection(cx), self.detail_database())
+        else {
+            self.finish_refresh_failed(
+                dbflux_i18n::t!("document.schema_viz.error.connection_unavailable"),
+                cx,
+            );
+            return;
+        };
+
+        let mut wanted: Vec<TableRef> = Vec::new();
+        let mut tolerated: Vec<TableRef> = Vec::new();
+        for info in designer.before() {
+            wanted.push(TableRef {
+                schema: info.schema.clone(),
+                name: info.name.clone(),
+            });
+        }
+        let desired = designer.desired_tables();
+        for info in &desired {
+            let table = TableRef {
+                schema: info.schema.clone(),
+                name: info.name.clone(),
+            };
+            if designer.is_new_table(&table) {
+                tolerated.push(table.clone());
+            }
+            if !wanted.contains(&table) {
+                wanted.push(table);
+            }
+        }
+        // A table the user dropped, or one that is new, may well be gone or
+        // not there yet; a driver is free to say so with any error.
+        for table in &wanted {
+            let still_desired = desired
+                .iter()
+                .any(|info| info.schema == table.schema && info.name == table.name);
+            if !still_desired && !tolerated.contains(table) {
+                tolerated.push(table.clone());
+            }
+        }
+
+        self.review.forget_prepared();
+        self.review.phase = ReviewPhase::Preparing;
+        let ticket = self.review.ticket;
+
+        let task = cx.background_executor().spawn(async move {
+            let mut fresh = Vec::new();
+            for table in &wanted {
+                match connection.table_details(&database, table.schema.as_deref(), &table.name) {
+                    Ok(info) => fresh.push(info),
+                    Err(error)
+                        if tolerated.contains(table)
+                            || matches!(error, DbError::ObjectNotFound(_)) => {}
+                    Err(error) => return Err(format!("{}: {error}", table.name)),
+                }
+            }
+            Ok(fresh)
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            cx.update(|cx| {
+                let Some(entity) = entity.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |document, cx| {
+                    document.finish_refresh(ticket, result, cx);
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_refresh(
+        &mut self,
+        ticket: u64,
+        result: Result<Vec<TableInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if ticket != self.review.ticket {
+            return;
+        }
+        let rebased = result.and_then(|fresh| {
+            let designer = self.edit.designer.as_mut().ok_or_else(String::new)?;
+            designer.rebase(fresh).map_err(|error| error.to_string())
+        });
+        match rebased {
+            Ok(()) => {
+                self.review.before_stale = false;
+                self.review.phase = ReviewPhase::Idle;
+                let selected = self.selected_table_ref();
+                self.refresh_edit_view(selected.as_ref(), cx);
+                self.clamp_inspector_cursor();
+                cx.notify();
+            }
+            Err(message) => self.finish_refresh_failed(message, cx),
+        }
+    }
+
+    fn finish_refresh_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.review.before_stale = true;
+        self.review.forget_prepared();
+        self.review.phase = ReviewPhase::Ready;
+        report_error(
+            UserFacingError::new(
+                ErrorKind::Driver,
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.toast.refresh_failed",
+                    error = message
+                ),
+            ),
+            cx,
+        );
+        self.review.ready = Some(ReviewReady::refused(dbflux_i18n::t!(
+            "document.schema_viz.edit.toast.refresh_failed",
+            error = message
+        )));
+        cx.notify();
+    }
+
+    // ── Apply ───────────────────────────────────────────────────────────────
+
+    fn review_policy(&self, cx: &App) -> Option<(MutationPolicy, Option<ReadOnlyReason>)> {
+        self.app_state
+            .read(cx)
+            .connections()
+            .get(&self.profile_id)
+            .map(|connected| (connected.mutation_policy, connected.read_only_reason))
+    }
+
+    /// The Apply… button: re-checks the policy, then asks for confirmation or
+    /// queues the changeset for approval.
+    pub(super) fn request_review_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.review.open || self.review.phase != ReviewPhase::Ready {
+            return;
+        }
+        let Some(ready) = &self.review.ready else {
+            return;
+        };
+        if let Some(blocked) = ready.blocked() {
+            let message = panel::blocked_text(&blocked);
+            self.toast(message, true, cx);
+            return;
+        }
+
+        let Some((policy, reason)) = self.review_policy(cx) else {
+            self.toast(
+                dbflux_i18n::t!("document.schema_viz.error.connection_unavailable"),
+                true,
+                cx,
+            );
+            return;
+        };
+        let staged = ready.model.staged_count();
+        match policy_gate(policy, reason) {
+            PolicyGate::ReadOnly(message) => {
+                self.pending_toast = Some(error_toast(message));
+                cx.notify();
+            }
+            PolicyGate::ApprovalRequired => self.queue_review_for_approval(cx),
+            PolicyGate::Proceed => {
+                let scope = ApplyScope::new(
+                    staged,
+                    self.database.as_deref(),
+                    ready.model.destructive_count() > 0,
+                );
+                let request = scope.confirm_request(ready.preview.clone());
+                self.review.confirming = true;
+                self.confirm_modal
+                    .update(cx, |modal, cx| modal.open(request, window, cx));
+                cx.notify();
+            }
+        }
+    }
+
+    fn queue_review_for_approval(&mut self, cx: &mut Context<Self>) {
+        let Some(ready) = &self.review.ready else {
+            return;
+        };
+        let request = ApprovalRequest {
+            profile_id: self.profile_id,
+            database: self.database.as_deref(),
+            change_count: ready.model.staged_count(),
+            classification: highest_classification(ready.model.highest_risk()),
+        };
+        let toast = route_to_approval(&self.app_state, &request, cx);
+        self.pending_toast = Some(toast);
+        cx.notify();
+    }
+
+    pub(in crate::schema_viz) fn on_review_confirm_outcome(
+        &mut self,
+        outcome: MutationConfirmOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        if !std::mem::take(&mut self.review.confirming) {
+            return;
+        }
+        if matches!(outcome, MutationConfirmOutcome::Confirmed) {
+            self.run_review_apply(cx);
+        }
+    }
+
+    /// Runs the confirmed changeset on the background executor. The policy is
+    /// checked again, since the connection may have changed since the panel
+    /// was prepared, and nothing runs unless the prepared changeset is still
+    /// the one that was confirmed.
+    fn run_review_apply(&mut self, cx: &mut Context<Self>) {
+        if !self.review.open || self.review.phase != ReviewPhase::Ready {
+            return;
+        }
+        match self.review_policy(cx) {
+            None => {
+                self.toast(
+                    dbflux_i18n::t!("document.schema_viz.error.connection_unavailable"),
+                    true,
+                    cx,
+                );
+                return;
+            }
+            Some((policy, reason)) => match policy_gate(policy, reason) {
+                PolicyGate::Proceed => {}
+                PolicyGate::ReadOnly(message) => {
+                    self.pending_toast = Some(error_toast(message));
+                    cx.notify();
+                    return;
+                }
+                PolicyGate::ApprovalRequired => {
+                    self.queue_review_for_approval(cx);
+                    return;
+                }
+            },
+        }
+        let Some(prepared) = self.review.prepared.take() else {
+            self.toast(
+                dbflux_i18n::t!(
+                    "document.schema_diff.toast.ddl_build_failed",
+                    error = "the confirmed preview is no longer available"
+                ),
+                true,
+                cx,
+            );
+            return;
+        };
+
+        self.review.phase = ReviewPhase::Applying;
+        self.review.failure = None;
+        self.review.ticket += 1;
+        let ticket = self.review.ticket;
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { execute_prepared(prepared) });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            if let Err(failure) = &result {
+                report_apply_failure(failure, cx);
+            }
+            cx.update(|cx| {
+                let Some(entity) = entity.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |document, cx| {
+                    document.finish_review_apply(ticket, result, cx);
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_review_apply(
+        &mut self,
+        ticket: u64,
+        result: Result<
+            crate::schema_diff::apply_session::ApplyRunOutcome,
+            crate::schema_diff::apply_session::ApplyRunFailure,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        if ticket != self.review.ticket || !self.review.is_applying() {
+            return;
+        }
+        match result {
+            Ok(outcome) => {
+                self.pending_toast = Some(applied_toast(&outcome));
+                self.reload_after_apply(cx);
+            }
+            Err(failure) => {
+                // The toast was raised where the failure was caught.
+                self.review.failure = Some(apply_failure_message(&failure));
+                self.review.before_stale = true;
+                self.review.phase = ReviewPhase::Preparing;
+                self.review.forget_prepared();
+                self.refresh_before(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The database now holds what the designer described: reads it back,
+    /// rebuilds the designer from fresh details, and stays in Edit with
+    /// nothing pending.
+    fn reload_after_apply(&mut self, cx: &mut Context<Self>) {
+        self.edit.designer = None;
+        self.edit.summary = Default::default();
+        self.edit.fk = None;
+        self.edit.confirm_discard = false;
+        self.edit.generation += 1;
+        self.edit.loading = true;
+        self.edit.reload_pending = true;
+        self.review.reset();
+        self.review.before_stale = false;
+        self.reset_inspector();
+        self.node_position_overrides.clear();
+        self.selected_node = None;
+
+        let connection = self.edit_connection(cx);
+        self.spawn_loading(
+            self.profile_id,
+            self.database.clone(),
+            self.mode.clone(),
+            connection,
+            cx,
+        );
+        cx.notify();
+    }
+
+    // ── Keyboard ────────────────────────────────────────────────────────────
+
+    /// The commands of the Review panel: Ctrl+Enter opens it and, with it
+    /// open, applies; J / K move between rows, G switches the grouping and
+    /// Escape closes it. While statements run, edits and Escape do nothing.
+    pub(super) fn dispatch_review_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        if self.review.is_applying() {
+            return matches!(
+                command,
+                Command::SchemaAddTable
+                    | Command::SchemaAddColumn
+                    | Command::SchemaForeignKey
+                    | Command::SchemaDiscardChanges
+                    | Command::SchemaAddConstraint
+                    | Command::SchemaToggleEdit
+                    | Command::SchemaReviewChanges
+                    | Command::SchemaReviewGroupBy
+                    | Command::Undo
+                    | Command::Cancel
+                    | Command::Execute
+            )
+            .then_some(true);
+        }
+
+        match command {
+            Command::SchemaReviewChanges => {
+                if self.review.open {
+                    self.request_review_apply(window, cx);
+                } else if self.is_editing() {
+                    self.open_review(window, cx);
+                }
+                Some(true)
+            }
+            Command::SchemaReviewGroupBy if self.is_editing() => {
+                self.toggle_review_grouping(cx);
+                Some(true)
+            }
+            Command::PanDown | Command::PanUp if self.review.open => {
+                let delta = if command == Command::PanDown { 1 } else { -1 };
+                self.move_review_cursor(delta, cx);
+                Some(true)
+            }
+            Command::Cancel if self.review.open => {
+                self.close_review(cx);
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    fn move_review_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let rows = self
+            .review
+            .ready
+            .as_ref()
+            .map_or(0, |ready| ready.model.rows().len());
+        if rows == 0 {
+            return;
+        }
+        let next = (self.review.cursor as isize + delta).clamp(0, rows as isize - 1) as usize;
+        self.review.cursor = next;
+        cx.notify();
+    }
+}

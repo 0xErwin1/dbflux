@@ -78,37 +78,123 @@ pub fn build_changeset_with(
     changes: &[TableChange],
     creation_metadata: &[TableCreationMetadata],
 ) -> Result<ChangesetStatements, ExecutorError> {
-    let plan = plan_apply_order(before, changes, driver.code_generator.capabilities())
-        .map_err(|error| ExecutorError::Generation(error.to_string()))?;
-    let managed = managed_tables(driver, changes)?;
-    refuse_foreign_keys_around_managed_tables(&plan, changes, &managed)?;
+    analyze_changeset_with(driver, before, changes, creation_metadata).into_statements()
+}
 
-    let managed_changes: BTreeSet<usize> = managed.iter().map(|alter| alter.table_change).collect();
-    let mut step_statements = Vec::with_capacity(plan.steps.len());
-    for step in &plan.steps {
-        let own_change_of_managed_table = matches!(
-            step.source,
-            StepSource::Change { table_change, .. } if managed_changes.contains(&table_change)
-        );
-        if own_change_of_managed_table {
-            step_statements.push(Vec::new());
-            continue;
-        }
-        step_statements.push(step_statement_list(
-            driver,
-            step,
-            changes,
-            creation_metadata,
-        )?);
+/// What each part of a changeset generates or is refused with, kept apart so a
+/// Review can show a refused change next to the ones that apply. The first
+/// refusal, in the order below, is what [`build_changeset_with`] returns.
+#[derive(Debug, Clone)]
+pub struct ChangesetAnalysis {
+    /// Empty when the changes cannot be ordered (`plan_refusal`).
+    pub plan: ApplyPlan,
+    /// The statements of each plan step, or why the driver refuses it, aligned
+    /// with `plan.steps`. A step of a managed table has no statements.
+    pub steps: Vec<Result<Vec<String>, ExecutorError>>,
+    pub managed: Vec<ManagedTableAlter>,
+    /// `TableModified` changes (by index) whose table cannot be altered as a
+    /// whole, with the reason.
+    pub table_refusals: Vec<(usize, ExecutorError)>,
+    /// The changes cannot be ordered.
+    pub plan_refusal: Option<ExecutorError>,
+    /// A foreign key crosses a driver-managed table rebuild.
+    pub managed_foreign_key_refusal: Option<ExecutorError>,
+}
+
+impl ChangesetAnalysis {
+    /// Whether anything in the changeset is refused.
+    pub fn is_refused(&self) -> bool {
+        self.plan_refusal.is_some()
+            || !self.table_refusals.is_empty()
+            || self.managed_foreign_key_refusal.is_some()
+            || self.steps.iter().any(Result::is_err)
     }
 
-    let statements = step_statements.iter().flatten().cloned().collect();
-    Ok(ChangesetStatements {
+    pub fn into_statements(self) -> Result<ChangesetStatements, ExecutorError> {
+        if let Some(refusal) = self.plan_refusal {
+            return Err(refusal);
+        }
+        if let Some((_, refusal)) = self.table_refusals.into_iter().next() {
+            return Err(refusal);
+        }
+        if let Some(refusal) = self.managed_foreign_key_refusal {
+            return Err(refusal);
+        }
+
+        let step_statements = self.steps.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let statements = step_statements.iter().flatten().cloned().collect();
+        Ok(ChangesetStatements {
+            plan: self.plan,
+            step_statements,
+            statements,
+            managed: self.managed,
+        })
+    }
+}
+
+pub fn analyze_changeset(
+    connection: &dyn Connection,
+    before: &[TableInfo],
+    changes: &[TableChange],
+    creation_metadata: &[TableCreationMetadata],
+) -> ChangesetAnalysis {
+    let table_action =
+        |action: &TableLevelAction| build_statements_for_table_action(connection, action);
+    let driver = ChangesetDriver {
+        code_generator: connection.code_generator(),
+        table_action: &table_action,
+        has_table_alter_planner: connection.table_alter_planner().is_some(),
+    };
+    analyze_changeset_with(&driver, before, changes, creation_metadata)
+}
+
+pub fn analyze_changeset_with(
+    driver: &ChangesetDriver<'_>,
+    before: &[TableInfo],
+    changes: &[TableChange],
+    creation_metadata: &[TableCreationMetadata],
+) -> ChangesetAnalysis {
+    let plan = match plan_apply_order(before, changes, driver.code_generator.capabilities()) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return ChangesetAnalysis {
+                plan: ApplyPlan::default(),
+                steps: Vec::new(),
+                managed: Vec::new(),
+                table_refusals: Vec::new(),
+                plan_refusal: Some(ExecutorError::Generation(error.to_string())),
+                managed_foreign_key_refusal: None,
+            };
+        }
+    };
+    let (managed, table_refusals) = managed_tables(driver, changes);
+    let managed_foreign_key_refusal =
+        refuse_foreign_keys_around_managed_tables(&plan, changes, &managed).err();
+
+    let managed_changes: BTreeSet<usize> = managed.iter().map(|alter| alter.table_change).collect();
+    let steps = plan
+        .steps
+        .iter()
+        .map(|step| {
+            let own_change_of_managed_table = matches!(
+                step.source,
+                StepSource::Change { table_change, .. } if managed_changes.contains(&table_change)
+            );
+            if own_change_of_managed_table {
+                return Ok(Vec::new());
+            }
+            step_statement_list(driver, step, changes, creation_metadata)
+        })
+        .collect();
+
+    ChangesetAnalysis {
         plan,
-        step_statements,
-        statements,
+        steps,
         managed,
-    })
+        table_refusals,
+        plan_refusal: None,
+        managed_foreign_key_refusal,
+    }
 }
 
 pub(crate) fn qualified(table: &TableRef) -> String {
@@ -121,26 +207,29 @@ pub(crate) fn qualified(table: &TableRef) -> String {
 fn managed_tables(
     driver: &ChangesetDriver<'_>,
     changes: &[TableChange],
-) -> Result<Vec<ManagedTableAlter>, ExecutorError> {
+) -> (Vec<ManagedTableAlter>, Vec<(usize, ExecutorError)>) {
     let mut managed = Vec::new();
+    let mut refusals = Vec::new();
     for (table_change, change) in changes.iter().enumerate() {
         let TableChange::TableModified { table, changes } = change else {
             continue;
         };
         let route =
-            select_table_alter_route(table.clone(), changes, driver.has_table_alter_planner)
-                .map_err(|reason| {
-                    ExecutorError::Generation(format!("{}: {reason}", qualified(table)))
-                })?;
-        if let SelectedTableAlterRoute::Managed(request) = route {
-            managed.push(ManagedTableAlter {
+            select_table_alter_route(table.clone(), changes, driver.has_table_alter_planner);
+        match route {
+            Ok(SelectedTableAlterRoute::Managed(request)) => managed.push(ManagedTableAlter {
                 table_change,
                 table: table.clone(),
                 request,
-            });
+            }),
+            Ok(_) => {}
+            Err(reason) => refusals.push((
+                table_change,
+                ExecutorError::Generation(format!("{}: {reason}", qualified(table))),
+            )),
         }
     }
-    Ok(managed)
+    (managed, refusals)
 }
 
 /// The change a step carries, with the foreign keys no change names (new

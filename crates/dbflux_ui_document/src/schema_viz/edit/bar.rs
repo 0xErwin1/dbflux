@@ -20,6 +20,7 @@ use crate::schema_viz::toolbar::ToggleItem;
 
 const MODE_VIEW_ID: &str = "schema-viz-mode-view";
 pub(in crate::schema_viz) const MODE_EDIT_ID: &str = "schema-viz-mode-edit";
+pub(in crate::schema_viz) const REVIEW_ID: &str = "schema-edit-review";
 
 fn key_hint(command: Command) -> Option<SharedString> {
     shortcut_label(ContextId::SchemaViz, command)
@@ -131,6 +132,11 @@ impl SchemaVizDocument {
         gate: Result<(), String>,
         cx: &mut Context<Self>,
     ) -> Button {
+        let gate = if self.review.is_applying() {
+            Err(dbflux_i18n::t!("document.schema_viz.edit.review.locked"))
+        } else {
+            gate
+        };
         let mut button = Button::new(id, label).icon(icon).tab_stop(false);
         if let Some(hint) = key_hint(command) {
             button = button.kbd(hint);
@@ -245,6 +251,22 @@ impl SchemaVizDocument {
             cx,
         );
 
+        let mut review = Button::new(
+            REVIEW_ID,
+            dbflux_i18n::t!("document.schema_viz.edit.bar.review"),
+        )
+        .primary()
+        .tab_stop(false);
+        if let Some(hint) = key_hint(Command::SchemaReviewChanges) {
+            review = review.kbd(hint);
+        }
+        let review = match self.review_button_gate(cx) {
+            Ok(()) => review.on_click(cx.listener(|this, _, window, cx| {
+                this.dispatch_command(Command::SchemaReviewChanges, window, cx);
+            })),
+            Err(reason) => review.disabled(true).tooltip(reason),
+        };
+
         let summary = if pending == 0 {
             dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending")
         } else {
@@ -268,7 +290,11 @@ impl SchemaVizDocument {
                     ))
                 })
                 .child(div().flex_1())
-                .child(discard),
+                .child(discard)
+                .child(review)
+                .when(pending > 0, |bar| {
+                    bar.child(marker_chip(pending.to_string(), theme.primary))
+                }),
         )
     }
 
