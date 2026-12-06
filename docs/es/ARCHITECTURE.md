@@ -38,7 +38,8 @@ Driver/UI](#driver-system)).
 ```mermaid
 flowchart TB
     subgraph Shell["Shell del binario"]
-        bin["dbflux<br/>(main, CLI, IPC de instancia única,<br/>subcomando mcp)"]
+        bin["dbflux<br/>(main, arranque de la GUI)"]
+        cli["dbflux_cli<br/>(parser clap, subcomando mcp,<br/>cliente IPC de instancia única)"]
     end
 
     subgraph UI["Presentación — 6 crates de UI"]
@@ -71,6 +72,7 @@ flowchart TB
         policy["ExecutionClassification,<br/>clasificación de alteraciones de esquema"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -155,7 +157,10 @@ crates/
   dbflux/                   # Binary shell: main entry point, CLI, single-instance IPC
     src/
       main.rs               # Application entry point, logging, window bootstrap, IPC socket
-      cli.rs                # CLI arg parsing, single-instance IPC client
+  dbflux_cli/               # CLI (clap): argument parsing, headless commands, single-instance IPC client
+    src/lib.rs              # `Cli` parser and dispatch to the GUI or a command
+    src/commands/           # Subcommands (`mcp`, `mcp approvals`), gated by the `mcp` feature
+    src/launcher/           # Focus or open scripts in the running instance, spawn the GUI
   dbflux_components/        # Domain-free leaf: theme, tokens, icons, primitives, composites,
     src/                    # controls, typography, data_table, document_tree, tree_nav,
       theme.rs              # Theme definitions
@@ -392,7 +397,7 @@ crates/
       config_loader.rs       # SQLite-backed configuration persistence
       rpc_services/          # RPC service discovery/adaptation seam for runtime bootstrap (external_audit, ...)
       history_manager_sqlite.rs # SQLite-backed query history
-      mcp_command.rs         # MCP subcommand integration and arg parsing
+      mcp_command.rs         # Runs the MCP server and `mcp approvals` (args parsed by dbflux_cli)
       keymap/                # Keyboard system (pure domain types)
         mod.rs               # Re-exports Command/ContextId from dbflux_core::keymap_types
         focus.rs             # FocusTarget enum (pure domain)
@@ -609,7 +614,7 @@ crates/
 - Estado global de la app: `crates/dbflux_app/src/app_state.rs` (struct plano,
   sin dependencia de GPUI) contiene drivers, profiles, conexiones activas,
   history, task manager y acceso al secret store.
-- CLI e instancia única: `crates/dbflux/src/cli.rs` parsea argumentos;
+- CLI e instancia única: `crates/dbflux_cli/` parsea argumentos;
   `crates/dbflux_ui/src/ipc_server.rs` ejecuta el servidor IPC de control de la
   app para los comandos `Focus` y `OpenScript`.
 - Assets: `crates/dbflux_ui/src/assets.rs` implementa `AssetSource` de GPUI para
@@ -1379,7 +1384,7 @@ stateDiagram-v2
   (`auth.rs`).
 - `crates/dbflux_ui/src/ipc_server.rs` (permanece en `dbflux_ui`) ejecuta el
   servidor IPC de app-control para el comportamiento de instancia única
-  (`Focus`, `OpenScript`). `crates/dbflux/src/cli.rs` actúa como cliente IPC
+  (`Focus`, `OpenScript`). `crates/dbflux_cli/` actúa como cliente IPC
   cuando se lanza una segunda instancia.
 - `crates/dbflux_core/src/config/app.rs` maneja solo el import legacy de
   config.json (deprecated).

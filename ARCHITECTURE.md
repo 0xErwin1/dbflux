@@ -20,7 +20,8 @@ Dependencies point downward. `dbflux_core` is the shared contract layer the rest
 ```mermaid
 flowchart TB
     subgraph Shell["Binary shell"]
-        bin["dbflux<br/>(main, CLI, single-instance IPC,<br/>mcp subcommand)"]
+        bin["dbflux<br/>(main, GUI bootstrap)"]
+        cli["dbflux_cli<br/>(clap parser, mcp subcommand,<br/>single-instance IPC client)"]
     end
 
     subgraph UI["Presentation — 6 UI crates"]
@@ -53,6 +54,7 @@ flowchart TB
         policy["ExecutionClassification,<br/>schema-alter classification"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -128,7 +130,10 @@ crates/
   dbflux/                   # Binary shell: main entry point, CLI, single-instance IPC
     src/
       main.rs               # Application entry point, logging, window bootstrap, IPC socket
-      cli.rs                # CLI arg parsing, single-instance IPC client
+  dbflux_cli/               # CLI (clap): argument parsing, headless commands, single-instance IPC client
+    src/lib.rs              # `Cli` parser and dispatch to the GUI or a command
+    src/commands/           # Subcommands (`mcp`, `mcp approvals`), gated by the `mcp` feature
+    src/launcher/           # Focus or open scripts in the running instance, spawn the GUI
   dbflux_components/        # Domain-free leaf: theme, tokens, icons, primitives, composites,
     src/                    # controls, typography, data_table, document_tree, tree_nav,
       theme.rs              # Theme definitions
@@ -365,7 +370,7 @@ crates/
       config_loader.rs       # SQLite-backed configuration persistence
       rpc_services/          # RPC service discovery/adaptation seam for runtime bootstrap (external_audit, ...)
       history_manager_sqlite.rs # SQLite-backed query history
-      mcp_command.rs         # MCP subcommand integration and arg parsing
+      mcp_command.rs         # Runs the MCP server and `mcp approvals` (args parsed by dbflux_cli)
       keymap/                # Keyboard system (pure domain types)
         mod.rs               # Re-exports Command/ContextId from dbflux_core::keymap_types
         focus.rs             # FocusTarget enum (pure domain)
@@ -579,7 +584,7 @@ crates/
 
 - App entry point: `crates/dbflux/src/main.rs` initializes logging, theme, and main GPUI window.
 - Global app state: `crates/dbflux_app/src/app_state.rs` (plain struct, no GPUI dependency) holds drivers, profiles, active connections, history, task manager, and secret store access.
-- CLI and single-instance: `crates/dbflux/src/cli.rs` parses arguments; `crates/dbflux_ui/src/ipc_server.rs` runs the app-control IPC server for `Focus` and `OpenScript` commands.
+- CLI and single-instance: `crates/dbflux_cli/` parses arguments; `crates/dbflux_ui/src/ipc_server.rs` runs the app-control IPC server for `Focus` and `OpenScript` commands.
 - Assets: `crates/dbflux_ui/src/assets.rs` implements GPUI's `AssetSource` to serve embedded SVG icons.
 - Workspace UI shell: `crates/dbflux_ui/src/ui/views/workspace/` wires panes (sidebar/dock, document area, bottom dock), command palette, and focus routing. Split across `mod.rs`, `actions.rs`, `dispatch.rs`, and `render.rs`. This module stays in `dbflux_ui`.
 
@@ -820,7 +825,7 @@ stateDiagram-v2
 ### IPC/RPC Integration
 
 - `crates/dbflux_ipc/` defines versioned app-control and driver RPC contracts, transport framing, cross-platform socket naming, and IPC auth tokens (`auth.rs`).
-- `crates/dbflux_ui/src/ipc_server.rs` (stays in `dbflux_ui`) runs the app-control IPC server for single-instance behavior (`Focus`, `OpenScript`). `crates/dbflux/src/cli.rs` acts as the IPC client when a second instance is launched.
+- `crates/dbflux_ui/src/ipc_server.rs` (stays in `dbflux_ui`) runs the app-control IPC server for single-instance behavior (`Focus`, `OpenScript`). `crates/dbflux_cli/` acts as the IPC client when a second instance is launched.
 - `crates/dbflux_core/src/config/app.rs` handles legacy config.json import only (deprecated).
 - `crates/dbflux_app/src/app_state.rs` probes each configured RPC service at startup (`Hello`) and registers it as an in-memory driver key `rpc:<socket_id>`.
 - `crates/dbflux_driver_ipc/src/driver.rs` implements `DbDriver` as an RPC proxy and only shuts down managed hosts that DBFlux spawned itself.

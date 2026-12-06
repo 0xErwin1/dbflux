@@ -9,12 +9,14 @@ mod interface;
 mod launcher;
 
 pub use commands::Command;
+#[cfg(feature = "mcp")]
+pub use commands::{McpArgs, McpCommand};
 pub use interface::{Dispatch, Runnable};
 
 pub use clap::Parser;
 use std::path::PathBuf;
 
-/// Top-level arguments. With no subcommand, `PATH` opens a script in the
+/// Top-level arguments. With no subcommand, each `PATH` opens a script in the
 /// running instance, and no arguments at all focus it (or start the GUI).
 #[derive(Debug, Parser)]
 #[command(
@@ -28,16 +30,16 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub gui: bool,
 
-    /// Script to open in the running instance.
+    /// Scripts to open in the running instance.
     #[arg(value_name = "PATH")]
-    pub path: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
 
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
 impl Cli {
-    /// Runs the selected action. Precedence: subcommand, `--gui`, `PATH`,
+    /// Runs the selected action. Precedence: subcommand, `--gui`, `PATH`s,
     /// then focus-or-start.
     pub fn run(self) -> Dispatch {
         if let Some(command) = self.command {
@@ -48,8 +50,8 @@ impl Cli {
             return Dispatch::RunGui;
         }
 
-        if self.path.is_some() {
-            return Dispatch::Exit(launcher::open_or_spawn(self.path));
+        if !self.paths.is_empty() {
+            return Dispatch::Exit(launcher::open_or_spawn(&self.paths));
         }
 
         if launcher::focus_running_instance() {

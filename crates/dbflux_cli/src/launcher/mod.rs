@@ -13,44 +13,74 @@ pub(crate) fn focus_running_instance() -> bool {
     send_focus_request().is_ok()
 }
 
-/// Opens `path` (or just focuses) in the running instance, spawning a detached
-/// GUI first if none is running. Returns the process exit code.
-pub(crate) fn open_or_spawn(path: Option<PathBuf>) -> i32 {
-    let Ok(msg) = build_message(path.as_deref()).map_err(|e| eprintln!("{e}")) else {
-        return 1;
-    };
+/// Opens every path in the running instance, spawning a detached GUI first if
+/// none is running. A path that cannot be resolved or opened is reported and
+/// does not stop the others. Returns the process exit code.
+pub(crate) fn open_or_spawn(paths: &[PathBuf]) -> i32 {
+    open_all(paths, send_app_control_request, spawn_gui)
+}
 
-    if send_app_control_request(msg.clone()).is_ok() {
-        return 0;
-    }
-    if let Err(e) = spawn_gui() {
-        eprintln!("Failed to spawn GUI: {}", e);
-        return 1;
-    }
+fn open_all(
+    paths: &[PathBuf],
+    mut send: impl FnMut(IpcMessage) -> io::Result<()>,
+    spawn: impl FnOnce() -> io::Result<()>,
+) -> i32 {
+    let mut exit_code = 0;
+    let mut messages = Vec::with_capacity(paths.len());
 
-    match retry_send(&msg) {
-        Ok(_) => 0,
-        Err(e) => {
-            eprintln!("Failed to connect after spawn: {}", e);
-            1
+    for path in paths {
+        match open_script_message(path) {
+            Ok(message) => messages.push(message),
+            Err(error) => {
+                eprintln!("{error}");
+                exit_code = 1;
+            }
         }
     }
-}
 
-fn build_message(path: Option<&Path>) -> Result<IpcMessage, String> {
-    let Some(path) = path else {
-        return Ok(IpcMessage::Focus);
+    let mut messages = messages.into_iter();
+    let Some(first) = messages.next() else {
+        return exit_code;
     };
 
-    path.canonicalize()
-        .map(|absolute| IpcMessage::OpenScript { path: absolute })
-        .map_err(|_| format!("Invalid path: {}", path.display()))
+    if send(first.clone()).is_err() {
+        if let Err(error) = spawn() {
+            eprintln!("Failed to spawn GUI: {error}");
+            return 1;
+        }
+        if let Err(error) = retry_send(&first, &mut send) {
+            eprintln!("Failed to connect after spawn: {error}");
+            return 1;
+        }
+    }
+
+    for message in messages {
+        if let Err(error) = send(message) {
+            eprintln!("Failed to open script: {error}");
+            exit_code = 1;
+        }
+    }
+
+    exit_code
 }
 
-fn retry_send(msg: &IpcMessage) -> io::Result<()> {
+/// Builds the request that opens `path`. A relative path is resolved against
+/// this process's working directory, since the running instance has its own.
+/// `std::path::absolute` keeps paths free of Windows `\\?\` prefixes and
+/// accepts files that do not exist yet.
+fn open_script_message(path: &Path) -> Result<IpcMessage, String> {
+    std::path::absolute(path)
+        .map(|absolute| IpcMessage::OpenScript { path: absolute })
+        .map_err(|error| format!("Invalid path {}: {error}", path.display()))
+}
+
+fn retry_send(
+    message: &IpcMessage,
+    send: &mut impl FnMut(IpcMessage) -> io::Result<()>,
+) -> io::Result<()> {
     for _ in 0..CONNECT_RETRIES {
         std::thread::sleep(Duration::from_millis(RETRY_DELAY_MS));
-        if send_app_control_request(msg.clone()).is_ok() {
+        if send(message.clone()).is_ok() {
             return Ok(());
         }
     }
@@ -88,3 +118,6 @@ fn spawn_gui() -> io::Result<()> {
     cmd.spawn()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
