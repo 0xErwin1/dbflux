@@ -756,7 +756,7 @@ impl ContextMenuAction {
             Self::ViewRelationships => Some(AppIcon::Link2),
             Self::ViewSchemaDiagram => Some(AppIcon::Link2),
             Self::EditTableStructure => Some(AppIcon::Table),
-            Self::DesignSchema => Some(AppIcon::Layers),
+            Self::DesignSchema => Some(AppIcon::Workflow),
             Self::GenerateCode(_) => Some(AppIcon::Code),
             Self::Connect => Some(AppIcon::Plug),
             Self::DismissConnectError => Some(AppIcon::X),
@@ -2331,7 +2331,7 @@ mod tests {
         // pencil, and Design schema opens the diagram, as artboard 01 shows.
         assert_eq!(
             ContextMenuAction::DesignSchema.icon(),
-            Some(AppIcon::Layers)
+            Some(AppIcon::Workflow)
         );
         assert_ne!(
             ContextMenuAction::DesignSchema.icon(),
