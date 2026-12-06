@@ -430,6 +430,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "Falha ao salvar a atribuição de política MCP da conexão: %{error}"
     clear_policy: "Falha ao limpar a atribuição de política MCP da conexão: %{error}"
+  profile_error:
+    save_failed: "Falha ao salvar o perfil de conexão: %{error}"
+    delete_failed: "Falha ao excluir o perfil de conexão: %{error}"
   tab:
     main: Principal
     settings: Configurações

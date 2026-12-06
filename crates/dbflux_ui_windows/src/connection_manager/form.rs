@@ -1,4 +1,5 @@
 use crate::ssh_shared;
+use dbflux_app::access_write::{ProfileSave, ProfileWriteOutcome, ProfileWriteTicket};
 use dbflux_components::components::form_renderer;
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::values::ValueRef;
@@ -59,14 +60,16 @@ fn delete_ssh_password_unless_unseen(
     }
 }
 
+/// Runs `commit_profile` only when the primary password reached the keyring,
+/// and hands back what it returns. A failed password save aborts the save
+/// before anything about the profile changes.
 #[allow(clippy::result_large_err)]
-fn finish_profile_save_after_primary_password(
+fn finish_profile_save_after_primary_password<T>(
     password_save_result: Result<(), dbflux_core::DbError>,
-    commit_profile: impl FnOnce(),
-) -> Result<(), dbflux_core::DbError> {
+    commit_profile: impl FnOnce() -> T,
+) -> Result<T, dbflux_core::DbError> {
     password_save_result?;
-    commit_profile();
-    Ok(())
+    Ok(commit_profile())
 }
 
 impl ConnectionManagerWindow {
@@ -454,13 +457,14 @@ impl ConnectionManagerWindow {
         let driver_id = self.selected_driver_id()?;
         let config = self.build_config(cx)?;
 
-        let mut profile = if let Some(existing_id) = self.editing_profile_id {
-            let mut p = ConnectionProfile::new_with_driver(name, kind, driver_id, config);
-            p.id = existing_id;
-            p
-        } else {
-            ConnectionProfile::new_with_driver(name, kind, driver_id, config)
-        };
+        let mut profile =
+            if let Some(existing_id) = self.editing_profile_id.or(self.saved_new_profile_id) {
+                let mut p = ConnectionProfile::new_with_driver(name, kind, driver_id, config);
+                p.id = existing_id;
+                p
+            } else {
+                ConnectionProfile::new_with_driver(name, kind, driver_id, config)
+            };
 
         profile.save_password = self.form.form_save_password;
         profile.environment = self.form.environment;
@@ -523,6 +527,12 @@ impl ConnectionManagerWindow {
     }
 
     pub(super) fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The window closes when the row write lands. A second save asked for
+        // while it is in flight would write the same profile twice.
+        if self.profile_save_in_flight {
+            return;
+        }
+
         if self.defer_until_secrets_read(DeferredAction::Save) {
             return;
         }
@@ -551,7 +561,9 @@ impl ConnectionManagerWindow {
         }
 
         let ssh_secret = self.get_ssh_secret(cx);
-        let is_edit = self.editing_profile_id.is_some();
+        // A new profile whose row write failed is already in the list: saving
+        // again updates it instead of adding a second one.
+        let is_edit = self.editing_profile_id.is_some() || self.saved_new_profile_id.is_some();
         let password_source_is_literal = self
             .form
             .password_value_source_selector
@@ -598,7 +610,7 @@ impl ConnectionManagerWindow {
         let stored_ssh_secret = self.form.stored_ssh_secret;
 
         #[allow(clippy::result_large_err)]
-        let save_result: Result<(), dbflux_core::DbError> =
+        let save_result: Result<ProfileSave, dbflux_core::DbError> =
             self.app_state.update(cx, |state, cx| {
                 let wants_password_deleted = !password_source_is_literal || !profile.save_password;
                 let password_save_result = if password_source_is_literal
@@ -624,20 +636,22 @@ impl ConnectionManagerWindow {
                         delete_ssh_password_unless_unseen(state, &profile, stored_ssh_secret);
                     }
 
-                    if is_edit {
-                        state.update_profile(profile);
+                    let profile_save = if is_edit {
+                        let profile_save = state.update_profile(profile);
 
                         // If the edited profile is currently connected, surface a
                         // reconnect prompt — the sidebar consumes this flag on the
                         // next AppStateChanged and shows a toast with the choice.
-                        // The profile change itself is already persisted; only the
-                        // live session needs the explicit reconnect to pick it up.
+                        // The profile change itself is already in the list; only
+                        // the live session needs the explicit reconnect to pick it
+                        // up.
                         if state.connections().contains_key(&saved_profile_id) {
                             state.pending_edit_reconnect_prompt = Some(saved_profile_id);
                         }
+                        profile_save
                     } else {
-                        state.add_profile_in_folder(profile, self.target_folder_id);
-                    }
+                        state.add_profile_in_folder(profile, self.target_folder_id)
+                    };
 
                     #[cfg(feature = "mcp")]
                     {
@@ -703,14 +717,81 @@ impl ConnectionManagerWindow {
                     }
 
                     cx.emit(dbflux_ui_base::AppStateChanged);
+
+                    profile_save
                 })
             });
 
-        if save_result.is_err() {
-            report_error(
-                UserFacingError::new(ErrorKind::Storage, PRIMARY_PASSWORD_SAVE_ERROR),
-                cx,
+        let profile_save = match save_result {
+            Ok(profile_save) => profile_save,
+            Err(_) => {
+                report_error(
+                    UserFacingError::new(ErrorKind::Storage, PRIMARY_PASSWORD_SAVE_ERROR),
+                    cx,
+                );
+                return;
+            }
+        };
+
+        if !is_edit {
+            self.saved_new_profile_id = Some(saved_profile_id);
+        }
+
+        match profile_save {
+            ProfileSave::Finished(outcome) => self.finish_profile_save(outcome, window, cx),
+            ProfileSave::Deferred(ticket) => {
+                self.finish_profile_save_when_written(ticket, window, cx)
+            }
+        }
+    }
+
+    /// Waits for the row write of the profile just saved. The window stays as
+    /// the user left it until the write lands.
+    fn finish_profile_save_when_written(
+        &mut self,
+        ticket: ProfileWriteTicket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile_save_in_flight = true;
+
+        let this = cx.entity().downgrade();
+        let window_handle = window.window_handle();
+        self.app_state.update(cx, |state, _| {
+            state.profile_write_completions.register(
+                ticket,
+                Box::new(move |outcome, cx| {
+                    // The user may have closed the window while the write was
+                    // in flight. The write is stored and audited either way,
+                    // so a missing window is an expected outcome.
+                    let window_open = cx
+                        .update_window(window_handle, |_, window, cx| {
+                            this.update(cx, |manager, cx| {
+                                manager.finish_profile_save(outcome, window, cx);
+                            })
+                            .is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !window_open {
+                        log::debug!("The connection manager closed before its profile was stored");
+                    }
+                }),
             );
+        });
+    }
+
+    /// Closes the window once the profile's row is stored. A failed write has
+    /// been reported by whoever ran it, so the window only stays open.
+    fn finish_profile_save(
+        &mut self,
+        outcome: ProfileWriteOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile_save_in_flight = false;
+
+        if outcome == ProfileWriteOutcome::NotStored {
+            cx.notify();
             return;
         }
 
@@ -1445,6 +1526,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    mod profile_writes;
     mod settlement;
 
     const FORM_KEYS: &[&str] = &[

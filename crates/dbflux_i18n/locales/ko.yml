@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "MCP 연결 정책 할당을 저장하지 못했습니다: %{error}"
     clear_policy: "MCP 연결 정책 할당을 지우지 못했습니다: %{error}"
+  profile_error:
+    save_failed: "연결 프로필을 저장하지 못했습니다: %{error}"
+    delete_failed: "연결 프로필을 삭제하지 못했습니다: %{error}"
   tab:
     main: 기본
     settings: 설정

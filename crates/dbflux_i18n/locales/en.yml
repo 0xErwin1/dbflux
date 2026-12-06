@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "Failed to save MCP connection policy assignment: %{error}"
     clear_policy: "Failed to clear MCP connection policy assignment: %{error}"
+  profile_error:
+    save_failed: "Failed to save the connection profile: %{error}"
+    delete_failed: "Failed to delete the connection profile: %{error}"
   tab:
     main: Main
     settings: Settings

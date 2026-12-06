@@ -1,5 +1,5 @@
-//! Writes proxy profiles, SSH tunnel profiles and auth profiles to
-//! `dbflux.db` off the UI thread.
+//! Writes proxy profiles, SSH tunnel profiles, auth profiles and connection
+//! profiles to `dbflux.db` off the UI thread.
 //!
 //! The in-memory lists in `AppState` stay the source of truth. A caller
 //! changes them on the foreground exactly as before, and each change hands
@@ -18,6 +18,15 @@
 //! of an auth profile never enter a write: `AppState` keeps them on the
 //! foreground until the completion.
 //!
+//! A connection profile is one write of its own: the profile that changed with
+//! all its child rows in one transaction, or the delete of its row. Because
+//! every kind of write shares this queue, a profile is stored after the proxy
+//! or tunnel row that was requested before it, which its foreign keys need,
+//! and no write has to wait for another. A stored profile hands the connection
+//! tree to the tree writer again, since the tree stores a folder item only once
+//! the profile row exists, and a caller that waits for the outcome gets it
+//! from [`crate::profile_writes`].
+//!
 //! A failed write is reported to the user once. The list keeps the change, so
 //! the next save of that profile stores it again. A failed delete has no such
 //! retry: the profile is gone from the list and its row stays until it is
@@ -33,7 +42,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use dbflux_app::access_write::{AccessWrite, AccessWriteSink, AccessWriteSubject};
+use dbflux_app::access_write::{
+    AccessWrite, AccessWriteSink, AccessWriteSubject, ProfileWriteOutcome,
+};
 use dbflux_storage::error::StorageError;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -177,6 +188,18 @@ fn complete(
         report_failed_write(write, error, cx);
     }
 
+    if let Some(ticket) = write.profile_ticket() {
+        let on_done = app_state.update(cx, |state, _| state.profile_write_completions.take(ticket));
+        if let Some(on_done) = on_done {
+            let outcome = if result.is_ok() {
+                ProfileWriteOutcome::Stored
+            } else {
+                ProfileWriteOutcome::NotStored
+            };
+            on_done(outcome, cx);
+        }
+    }
+
     let Some(completion) = completion else {
         return;
     };
@@ -217,6 +240,16 @@ fn failed_write_message(write: &AccessWrite, error: &StorageError) -> String {
         (AccessWriteSubject::AuthProfile, false) => {
             dbflux_i18n::t!("settings.auth_profiles.error.delete_failed", error = error).to_string()
         }
+        (AccessWriteSubject::ConnectionProfile, true) => dbflux_i18n::t!(
+            "connection_manager.profile_error.save_failed",
+            error = error
+        )
+        .to_string(),
+        (AccessWriteSubject::ConnectionProfile, false) => dbflux_i18n::t!(
+            "connection_manager.profile_error.delete_failed",
+            error = error
+        )
+        .to_string(),
     }
 }
 

@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "保存 MCP 连接策略分配失败：%{error}"
     clear_policy: "清除 MCP 连接策略分配失败：%{error}"
+  profile_error:
+    save_failed: "保存连接配置失败：%{error}"
+    delete_failed: "删除连接配置失败：%{error}"
   tab:
     main: 基础
     settings: 设置

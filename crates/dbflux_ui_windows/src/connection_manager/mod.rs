@@ -576,6 +576,13 @@ pub struct ConnectionManagerWindow {
     /// grid navigation steps by it.
     driver_grid_columns: usize,
     editing_profile_id: Option<uuid::Uuid>,
+    /// The id of a new profile this form already added to the list. Its row
+    /// write failed, so the window stayed open; saving again must update that
+    /// profile, not add another one. Not shown anywhere.
+    saved_new_profile_id: Option<uuid::Uuid>,
+    /// A save is waiting for its row write to land. A second save is ignored
+    /// meanwhile.
+    profile_save_in_flight: bool,
     /// The pending keyring read of the edited profile's secrets; dropping it
     /// with the window cancels the apply step.
     secrets_read_task: Option<Task<()>>,
@@ -1096,6 +1103,8 @@ impl ConnectionManagerWindow {
             available_drivers,
             driver_grid_columns: render_driver_select::DEFAULT_GRID_COLUMNS,
             editing_profile_id: None,
+            saved_new_profile_id: None,
+            profile_save_in_flight: false,
             secrets_read_task: None,
             deferred_after_secrets_read: None,
             inputs_edited_during_read: HashSet::new(),

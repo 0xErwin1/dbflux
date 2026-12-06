@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "No se pudo guardar la asignación de política MCP de la conexión: %{error}"
     clear_policy: "No se pudo borrar la asignación de política MCP de la conexión: %{error}"
+  profile_error:
+    save_failed: "No se pudo guardar el perfil de conexión: %{error}"
+    delete_failed: "No se pudo eliminar el perfil de conexión: %{error}"
   tab:
     main: Principal
     settings: Ajustes

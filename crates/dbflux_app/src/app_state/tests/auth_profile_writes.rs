@@ -556,18 +556,30 @@ fn pending_secret_values_are_dropped_when_the_write_completes_or_fails() {
     assert_eq!(fixture.state.pending_auth_write_count(), 0);
 }
 
+/// Connection profiles hold no foreign key to auth profile rows, and the
+/// writes are stored in the order they were requested: the profile write is
+/// queued behind the auth write at once, with nothing to wait for.
 #[test]
-fn an_auth_write_does_not_hold_back_a_connection_profile_save() {
+fn a_connection_profile_write_is_queued_behind_the_auth_write_ahead_of_it() {
     let mut fixture = Fixture::deferred();
     let _saved = fixture.state.add_auth_profile(profile("corp", &[]));
     let connection =
         dbflux_core::ConnectionProfile::new("pg", dbflux_core::DbConfig::default_postgres());
     fixture.state.add_profile_in_folder(connection, None);
 
-    let loaded = load_config(&fixture.reader()).expect("load configuration");
+    assert_eq!(fixture.queued(), 2, "both writes were requested");
+    assert!(
+        load_config(&fixture.reader())
+            .expect("load configuration")
+            .profiles
+            .is_empty()
+    );
 
-    assert_eq!(loaded.profiles.len(), 1, "the profile save did not wait");
-    assert!(loaded.auth_profiles.is_empty());
+    fixture.run_all();
+
+    let loaded = load_config(&fixture.reader()).expect("load configuration");
+    assert_eq!(loaded.profiles.len(), 1);
+    assert_eq!(loaded.auth_profiles.len(), 1);
 }
 
 impl Fixture {

@@ -384,3 +384,136 @@ fn a_profile_added_into_a_folder_is_stored_in_that_folder(cx: &mut TestAppContex
         .expect("the profile node is stored");
     assert!(node.parent_id.is_some(), "the node stays in its folder");
 }
+
+/// The counterpart of the test above with the profile row written in the
+/// background too: a tree snapshot can be stored before the row, which skips
+/// the node, and the tree is stored again once the row is.
+fn app_with_both_writers(
+    cx: &mut TestAppContext,
+) -> (Entity<AppStateEntity>, Arc<ConnectionTreeWriter>) {
+    let app_state = cx.update(|cx| {
+        cx.new(|_| {
+            AppStateEntity::new_with_storage_runtime(
+                StorageRuntime::in_memory().expect("isolated storage runtime"),
+            )
+            .expect("test storage setup")
+        })
+    });
+    let writer = cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+        cx.set_global(AppStateGlobal {
+            entity: app_state.clone(),
+        });
+        // The order the workspace starts them in: the access writer first, so
+        // its quit flush runs before the tree writer's.
+        crate::access_writer::persist_access_writes_in_background(&app_state, cx);
+        let db_path = app_state
+            .read(cx)
+            .storage_runtime()
+            .dbflux_db_path()
+            .to_path_buf();
+        start_with_store(
+            &app_state,
+            Arc::new(dbflux_storage::sqlite_tree_store::SqliteTreeStore::new(
+                db_path,
+            )),
+            cx,
+        )
+    });
+
+    (app_state, writer)
+}
+
+fn stored_tree(app_state: &Entity<AppStateEntity>, cx: &mut TestAppContext) -> ConnectionTree {
+    let db_path = cx.update(|cx| {
+        app_state
+            .read(cx)
+            .storage_runtime()
+            .dbflux_db_path()
+            .to_path_buf()
+    });
+
+    dbflux_storage::sqlite_tree_store::SqliteTreeStore::new(db_path)
+        .load()
+        .expect("load the stored tree")
+        .tree
+}
+
+fn add_profile_in_new_folder(
+    app_state: &Entity<AppStateEntity>,
+    cx: &mut TestAppContext,
+) -> (Uuid, Uuid) {
+    let profile =
+        dbflux_core::ConnectionProfile::new("db", dbflux_core::DbConfig::default_postgres());
+    let profile_id = profile.id;
+    let folder = cx.update(|cx| {
+        app_state.update(cx, |state, _| {
+            let folder = state.create_folder("Work", None);
+            state.add_profile_in_folder(profile, Some(folder));
+            folder
+        })
+    });
+
+    (profile_id, folder)
+}
+
+/// The snapshot goes to the store while the row write is still waiting, so
+/// the node is skipped; the completion of the row write hands the tree over
+/// again and the node is stored in its folder.
+#[gpui::test]
+fn a_tree_stored_before_the_profile_row_is_stored_again_once_the_row_lands(
+    cx: &mut TestAppContext,
+) {
+    let (app_state, tree_writer) = app_with_both_writers(cx);
+    let (profile_id, folder) = add_profile_in_new_folder(&app_state, cx);
+
+    cx.update(|cx| tree_writer.flush(cx));
+    assert!(
+        stored_tree(&app_state, cx)
+            .find_by_profile(profile_id)
+            .is_none(),
+        "the row does not exist yet, so the node is skipped"
+    );
+
+    cx.run_until_parked();
+
+    let tree = stored_tree(&app_state, cx);
+    let node = tree
+        .find_by_profile(profile_id)
+        .expect("the profile node is stored once the row is");
+    assert_eq!(node.parent_id, Some(folder), "the node stays in its folder");
+}
+
+#[gpui::test]
+fn a_profile_added_into_a_folder_is_stored_in_that_folder_when_its_row_is_written_later(
+    cx: &mut TestAppContext,
+) {
+    let (app_state, _tree_writer) = app_with_both_writers(cx);
+
+    let (profile_id, folder) = add_profile_in_new_folder(&app_state, cx);
+    cx.run_until_parked();
+
+    let tree = stored_tree(&app_state, cx);
+    let node = tree
+        .find_by_profile(profile_id)
+        .expect("the profile node is stored");
+    assert_eq!(node.parent_id, Some(folder), "the node stays in its folder");
+}
+
+/// Quitting before either background write ran: the quit flush of the access
+/// writer stores the row first, then the tree writer's stores the tree with
+/// the node in it.
+#[gpui::test]
+fn quitting_stores_the_new_profile_and_its_folder_placement(cx: &mut TestAppContext) {
+    let (app_state, _tree_writer) = app_with_both_writers(cx);
+    let (profile_id, folder) = add_profile_in_new_folder(&app_state, cx);
+
+    cx.quit();
+
+    let tree = stored_tree(&app_state, cx);
+    let node = tree
+        .find_by_profile(profile_id)
+        .expect("the profile node is stored at quit");
+    assert_eq!(node.parent_id, Some(folder));
+}

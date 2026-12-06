@@ -4,7 +4,7 @@
 //! create to connect to various databases.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -51,6 +51,28 @@ impl ConnectionProfileRepository {
     /// Borrows the underlying connection.
     fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Runs `write` in one immediate transaction on the connection every
+    /// repository returned by this one shares: the statements of the child
+    /// repositories made inside `write` all commit together, or none does when
+    /// `write` fails. `write` must not start a transaction of its own.
+    pub fn in_transaction<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let sqlite_error = |source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        };
+
+        let transaction = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
+
+        let value = write()?;
+
+        transaction.commit().map_err(sqlite_error)?;
+        Ok(value)
     }
 
     /// Returns a configs repository for this profile.

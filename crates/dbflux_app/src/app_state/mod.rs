@@ -46,7 +46,8 @@ mod bootstrap;
 
 use crate::access_write::{
     AccessWrite, AccessWriteAudit, AccessWriteKind, AccessWriteState, AuthProfileSave,
-    AuthWriteOutcome, AuthWriteTicket, PendingAuthWrite,
+    AuthWriteOutcome, AuthWriteTicket, PendingAuthWrite, ProfileAudit, ProfileRow, ProfileSave,
+    ProfileWriteOutcome, ProfileWriteTicket,
 };
 use crate::auth_provider_registry::{AuthProviderRegistry, RegistryAuthProviderWrapper};
 use crate::config_loader::AuthProfileRow;
@@ -1385,57 +1386,51 @@ impl AppState {
 
     // --- ProfileManager ---
 
-    pub fn add_profile_in_folder(&mut self, profile: ConnectionProfile, folder_id: Option<Uuid>) {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
+    /// Adds `profile` to the list and the connection tree, and requests the
+    /// write of its row. The list and the tree have it when this returns; the
+    /// row is stored when the write completes, which is before this returns
+    /// unless a writer is installed (see [`ProfileSave`]).
+    pub fn add_profile_in_folder(
+        &mut self,
+        profile: ConnectionProfile,
+        folder_id: Option<Uuid>,
+    ) -> ProfileSave {
+        let profile_id = profile.id;
         self.facade.add_profile_in_folder(profile, folder_id);
 
-        self.record_config_event(
-            EventOutcome::Success,
-            CONFIG_CREATE,
-            "connection_profile",
-            profile_id,
-            format!("Created connection profile '{}'", profile_name),
-            None,
-        );
-
-        // Persist the new profile to disk. The in-memory ProfileManager does
-        // not persist on its own; the app drives persistence through
-        // `save_profiles()` (SQLite).
-        self.save_profiles();
+        self.access_writes
+            .dirty_profiles
+            .mark(profile_id, Some(ProfileAudit::Created));
+        self.flush_dirty_profiles(Some(profile_id))
     }
 
+    /// Removes the profile at `idx` from the list and the tree and requests
+    /// the delete of its row. The keyring entries go first, as they always
+    /// did. The delete is reported by the writer when it fails: nothing
+    /// retries it, so the row stays until the profile is deleted again.
     pub fn remove_profile(&mut self, idx: usize) -> Option<ConnectionProfile> {
         let removed = self.facade.remove_profile(idx)?;
         self.facade.connections.clear_connect_failure(removed.id);
 
-        self.record_config_event(
-            EventOutcome::Success,
-            CONFIG_DELETE,
-            "connection_profile",
-            removed.id.to_string(),
-            format!("Deleted connection profile '{}'", removed.name),
-            None,
-        );
-
-        // Delete the row from SQLite. `save_profiles()` is upsert-only over
-        // the *remaining* in-memory profiles — it will not remove a row
-        // whose profile is no longer in memory, so without this explicit
-        // delete the deleted profile reappears on next launch.
-        if let Err(e) = self
-            .storage_runtime
-            .connection_profiles()
-            .delete(&removed.id.to_string())
-        {
-            log::error!("Failed to delete profile from storage: {}", e);
-        }
+        // `save_profiles` only upserts, so the row has to be deleted
+        // explicitly or the profile comes back on the next launch.
+        self.submit_access_write(AccessWrite::new(
+            AccessWriteKind::DeleteConnectionProfile(removed.id),
+            AccessWriteAudit {
+                action: CONFIG_DELETE,
+                object_type: "connection_profile",
+                object_id: removed.id.to_string(),
+                summary: format!("Deleted connection profile '{}'", removed.name),
+            },
+        ));
 
         Some(removed)
     }
 
-    pub fn update_profile(&mut self, profile: ConnectionProfile) {
-        let profile_name = profile.name.clone();
-        let profile_id = profile.id.to_string();
+    /// Replaces the profile with the id of `profile` and requests the write of
+    /// its row. See [`Self::add_profile_in_folder`].
+    pub fn update_profile(&mut self, profile: ConnectionProfile) -> ProfileSave {
+        let profile_id = profile.id;
         self.facade.connections.clear_connect_failure(profile.id);
         self.remembered_connection_passwords.remove(&profile.id);
 
@@ -1453,40 +1448,114 @@ impl AppState {
 
         self.facade.profiles.update(profile);
 
-        self.record_config_event(
-            EventOutcome::Success,
-            CONFIG_UPDATE,
-            "connection_profile",
-            profile_id,
-            format!("Updated connection profile '{}'", profile_name),
-            None,
-        );
-
-        // Persist the edit to disk. Previously this only worked as a side
-        // effect of `persist_mcp_governance()` after the form save; if MCP
-        // was disabled or the call path skipped that step, the edit would
-        // not survive a restart.
-        self.save_profiles();
+        self.access_writes
+            .dirty_profiles
+            .mark(profile_id, Some(ProfileAudit::Updated));
+        self.flush_dirty_profiles(Some(profile_id))
     }
 
-    pub fn save_profiles(&self) {
-        // A connection profile holds foreign keys to proxy and tunnel rows. A
-        // save asked for while one of those rows is still being written waits
-        // for it, or the profile row would be rejected for pointing at a row
-        // that is not stored yet.
-        if self.access_writes.outstanding_saves > 0 {
-            self.access_writes
-                .profiles_save_waiting
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            return;
+    /// Changes one profile in place. The profile is marked changed, so the
+    /// next [`Self::save_profiles`] writes it. Returns `None` when there is no
+    /// profile with `id`.
+    pub fn edit_profile<R>(
+        &mut self,
+        id: Uuid,
+        edit: impl FnOnce(&mut ConnectionProfile) -> R,
+    ) -> Option<R> {
+        let profile = self
+            .facade
+            .profiles
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == id)?;
+        let result = edit(profile);
+        self.access_writes.dirty_profiles.mark(id, None);
+
+        Some(result)
+    }
+
+    /// Requests the write of every profile changed in memory since the last
+    /// call, one write per profile. A profile is marked by the method that
+    /// changed it ([`Self::add_profile_in_folder`], [`Self::update_profile`],
+    /// [`Self::edit_profile`], governance and reference changes), or the whole
+    /// list is, when it was reached through [`Self::profiles_mut`]. Without
+    /// marked profiles nothing is written.
+    pub fn save_profiles(&mut self) {
+        self.flush_dirty_profiles(None);
+    }
+
+    /// Requests the writes of the marked profiles, in list order. Returns what
+    /// became of the write of `requested`: a profile no longer in the list has
+    /// nothing to store.
+    fn flush_dirty_profiles(&mut self, requested: Option<Uuid>) -> ProfileSave {
+        let (marked, everything) = self.access_writes.dirty_profiles.take();
+        let profiles: Vec<ConnectionProfile> = self
+            .facade
+            .profiles
+            .profiles
+            .iter()
+            .filter(|profile| everything || marked.contains_key(&profile.id))
+            .cloned()
+            .collect();
+
+        let mut outcome = ProfileSave::Finished(ProfileWriteOutcome::Stored);
+        for profile in profiles {
+            let audit = marked.get(&profile.id).copied().flatten();
+            let is_requested = requested == Some(profile.id);
+            if let Some(save) = self.submit_profile_write(profile, audit, is_requested) {
+                outcome = save;
+            }
         }
 
-        if let Err(e) = crate::config_loader::save_profiles(
-            &self.storage_runtime,
-            &self.facade.profiles.profiles,
-        ) {
-            log::error!("Failed to save connection profiles: {}", e);
+        outcome
+    }
+
+    /// Hands one profile write to the sink, or runs it here when none is
+    /// installed. Returns what the caller of the profile asked for, when
+    /// `wanted`.
+    fn submit_profile_write(
+        &mut self,
+        profile: ConnectionProfile,
+        audit: Option<ProfileAudit>,
+        wanted: bool,
+    ) -> Option<ProfileSave> {
+        let ticket = wanted.then(|| {
+            let ticket = ProfileWriteTicket(self.access_writes.next_profile_ticket);
+            self.access_writes.next_profile_ticket += 1;
+            ticket
+        });
+        let audit = audit.map(|audit| AccessWriteAudit {
+            action: match audit {
+                ProfileAudit::Created => CONFIG_CREATE,
+                ProfileAudit::Updated => CONFIG_UPDATE,
+            },
+            object_type: "connection_profile",
+            object_id: profile.id.to_string(),
+            summary: match audit {
+                ProfileAudit::Created => format!("Created connection profile '{}'", profile.name),
+                ProfileAudit::Updated => format!("Updated connection profile '{}'", profile.name),
+            },
+        });
+        let kind = AccessWriteKind::SaveConnectionProfile {
+            row: ProfileRow::new(profile),
+            ticket,
+        };
+        let write = match audit {
+            Some(audit) => AccessWrite::new(kind, audit),
+            None => AccessWrite::unaudited(kind),
+        };
+
+        if self.access_writes.sink.is_some() {
+            self.submit_access_write(write);
+            return ticket.map(ProfileSave::Deferred);
         }
+
+        let stored = self.run_access_write_result(&write);
+        wanted.then_some(ProfileSave::Finished(if stored {
+            ProfileWriteOutcome::Stored
+        } else {
+            ProfileWriteOutcome::NotStored
+        }))
     }
 
     // --- Proxy and SSH tunnel storage writes ---
@@ -1508,9 +1577,6 @@ impl AppState {
     /// installed. Without a sink the outcome is recorded at once.
     fn submit_access_write(&mut self, write: crate::access_write::AccessWrite) {
         if let Some(sink) = self.access_writes.sink.clone() {
-            if write.holds_back_profile_saves() {
-                self.access_writes.outstanding_saves += 1;
-            }
             sink.submit(write);
             return;
         }
@@ -1524,20 +1590,35 @@ impl AppState {
         &mut self,
         write: &crate::access_write::AccessWrite,
     ) -> Option<crate::access_write::AuthWriteCompletion> {
+        self.apply_access_write(write).1
+    }
+
+    /// Runs `write` on the calling thread and completes it. Returns whether
+    /// the row write succeeded.
+    fn run_access_write_result(&mut self, write: &crate::access_write::AccessWrite) -> bool {
+        self.apply_access_write(write).0
+    }
+
+    fn apply_access_write(
+        &mut self,
+        write: &crate::access_write::AccessWrite,
+    ) -> (bool, Option<crate::access_write::AuthWriteCompletion>) {
         let result = write.apply(&self.storage_runtime);
         if let Err(e) = &result {
-            log::error!("Failed to store {}: {}", write.audit().object_type, e);
+            log::error!("Failed to store {:?}: {}", write.subject(), e);
         }
 
-        self.finish_access_write(write, &result)
+        (result.is_ok(), self.finish_access_write(write, &result))
     }
 
     /// Records the outcome of a write handed to the sink. The writer calls this
     /// on the foreground once the write has finished, whether it stored the
     /// profile or failed; the audit event carries that result.
     ///
-    /// Connection profiles saved while the write was outstanding are saved
-    /// here, once no save is left outstanding.
+    /// When a connection profile was stored, the connection tree is handed to
+    /// its writer again: the tree stores a folder item only once the profile
+    /// row exists, and a snapshot taken when the profile was added may have
+    /// been written before the row was.
     ///
     /// For an auth profile write, the keyring steps that depend on the row
     /// write run here, and only when the row write succeeded: the secrets of a
@@ -1557,21 +1638,40 @@ impl AppState {
             .auth_ticket()
             .and_then(|ticket| self.complete_auth_write(ticket, result.is_ok()));
 
-        if write.holds_back_profile_saves() {
-            self.access_writes.outstanding_saves =
-                self.access_writes.outstanding_saves.saturating_sub(1);
-        }
-
-        if self.access_writes.outstanding_saves == 0
-            && self
-                .access_writes
-                .profiles_save_waiting
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        if write.is_save()
+            && let Some(profile_id) = write.connection_profile_id()
         {
-            self.save_profiles();
+            if result.is_ok() {
+                self.facade.tree.save();
+            } else {
+                self.mark_failed_profile_save(write, profile_id);
+            }
         }
 
         completion
+    }
+
+    /// Marks a profile whose save failed as changed again, so the next
+    /// [`Self::save_profiles`] requests it. Nothing is requested here: a failed
+    /// write must not trigger writes of its own. A profile removed meanwhile is
+    /// not marked. A failed creation stays a creation until a write stores it.
+    fn mark_failed_profile_save(&mut self, write: &AccessWrite, profile_id: Uuid) {
+        if !self
+            .facade
+            .profiles
+            .profiles
+            .iter()
+            .any(|profile| profile.id == profile_id)
+        {
+            return;
+        }
+
+        let was_creation = write
+            .audit()
+            .is_some_and(|audit| audit.action == CONFIG_CREATE);
+        self.access_writes
+            .dirty_profiles
+            .mark(profile_id, was_creation.then_some(ProfileAudit::Created));
     }
 
     /// Takes the keyring steps waiting for `ticket` and runs them if the row
@@ -1652,7 +1752,9 @@ impl AppState {
             Ok(()) => (EventOutcome::Success, None),
             Err(e) => (EventOutcome::Failure, Some(e.to_string())),
         };
-        let audit = write.audit();
+        let Some(audit) = write.audit() else {
+            return;
+        };
 
         self.record_config_event(
             outcome,
@@ -1672,23 +1774,26 @@ impl AppState {
     }
 
     /// Clears a removed proxy or SSH tunnel from every connection profile
-    /// that uses it, then saves the profiles. Without this, the next profile
-    /// save writes the removed id back and its foreign key rejects the row.
-    /// `clear` returns whether it changed the profile.
+    /// that uses it, then saves the profiles that changed, and only those.
+    /// Without this, the next save of such a profile writes the removed id
+    /// back and its foreign key rejects the row. `clear` returns whether it
+    /// changed the profile.
     ///
     /// The row delete may still be waiting for its turn when the profiles are
-    /// saved. Both orders end the same: the profiles saved here no longer
-    /// reference the id, and the foreign keys are ON DELETE SET NULL, so a
-    /// delete that comes first nulls the stored reference the save then
-    /// writes as null again.
+    /// saved: writes are stored in the order they were requested, so the
+    /// delete comes first and the profiles saved after it no longer reference
+    /// the id.
     fn clear_access_references(&mut self, mut clear: impl FnMut(&mut ConnectionProfile) -> bool) {
-        let mut changed = false;
-        for profile in self.profiles_mut() {
-            changed |= clear(profile);
+        let mut changed = Vec::new();
+        for profile in &mut self.facade.profiles.profiles {
+            if clear(profile) {
+                changed.push(profile.id);
+            }
         }
-        if changed {
-            self.save_profiles();
+        for id in changed {
+            self.access_writes.dirty_profiles.mark(id, None);
         }
+        self.save_profiles();
     }
 
     #[allow(dead_code)]
@@ -2551,7 +2656,12 @@ impl AppState {
         &self.facade.profiles.profiles
     }
 
+    /// The profile list for a caller that changes it without naming the
+    /// profiles it changes. Every profile counts as changed, so the next
+    /// [`Self::save_profiles`] writes them all. Code that edits one profile
+    /// uses [`Self::edit_profile`] instead.
     pub fn profiles_mut(&mut self) -> &mut Vec<ConnectionProfile> {
+        self.access_writes.dirty_profiles.mark_everything();
         &mut self.facade.profiles.profiles
     }
 
@@ -3426,11 +3536,18 @@ impl AppState {
         };
 
         profile.mcp_governance = governance;
+        self.access_writes.dirty_profiles.mark(profile_id, None);
         self.save_profiles();
 
         Ok(())
     }
 
+    /// Writes the governance settings (trusted clients, roles, policies) on the
+    /// calling thread and returns the outcome of that write. The governance
+    /// bindings of connection profiles live in profile rows: profiles changed
+    /// in memory and not yet written are requested here, and the writer
+    /// reports a failure of those writes when they complete, so the returned
+    /// result covers only the settings.
     #[allow(clippy::result_large_err)]
     pub fn persist_mcp_governance(&mut self) -> Result<(), String> {
         let repo = self.storage_runtime.governance_settings();
@@ -4008,6 +4125,8 @@ mod tests {
     mod query_cancel;
 
     mod auth_profile_writes;
+
+    mod connection_profile_writes;
 
     #[test]
     fn profile_session_generation_absent_profile_is_none() {

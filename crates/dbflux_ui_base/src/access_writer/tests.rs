@@ -372,9 +372,9 @@ fn a_profile_saved_with_its_new_tunnel_waits_for_the_tunnel_row(cx: &mut TestApp
     assert_eq!(error_count(&fixture, cx), 0);
 }
 
-/// Deleting a proxy that a connection profile uses: the profile is saved
-/// without the proxy at once, the row delete lands later, and neither order
-/// fails or leaves a reference.
+/// Deleting a proxy that a connection profile uses: the proxy delete and the
+/// save of the profile without it are requested in that order and stored in
+/// it, so nothing fails and no reference is left.
 #[gpui::test]
 fn deleting_a_referenced_proxy_clears_the_profile_and_removes_the_row(cx: &mut TestAppContext) {
     let fixture = fixture(cx);
@@ -394,7 +394,11 @@ fn deleting_a_referenced_proxy_clears_the_profile_and_removes_the_row(cx: &mut T
 
     let before_the_executor_runs = stored(&fixture, cx);
     assert_eq!(before_the_executor_runs.profiles.len(), 1);
-    assert_eq!(before_the_executor_runs.profiles[0].proxy_profile_id, None);
+    assert_eq!(
+        before_the_executor_runs.profiles[0].proxy_profile_id,
+        Some(proxy_profile.id),
+        "neither write has run yet"
+    );
     assert_eq!(before_the_executor_runs.proxy_profiles.len(), 1);
 
     cx.run_until_parked();
@@ -637,11 +641,13 @@ fn a_write_the_flush_completed_is_not_completed_again(cx: &mut TestAppContext) {
     assert_eq!(fixture.writer.writes_made(), 1);
 }
 
-/// A failed access write still releases the profile save that waited for it.
-/// The profile save then fails on its foreign key, which only logs today; the
-/// user sees the access failure once, and later profile saves run.
+/// A failed tunnel save makes the save of the profile that points at it fail
+/// on its foreign key. Each failed write is reported once, and saving both
+/// again stores them.
 #[gpui::test]
-fn a_failed_tunnel_save_still_releases_the_waiting_profile_save(cx: &mut TestAppContext) {
+fn a_failed_tunnel_save_fails_the_profile_save_behind_it_and_both_are_reported(
+    cx: &mut TestAppContext,
+) {
     let fixture = fixture(cx);
     refuse_writes_to("cfg_ssh_tunnel_profiles", &fixture, cx);
     let (tunnel_profile, profile) = tunnel_with_dependent_profile();
@@ -651,24 +657,28 @@ fn a_failed_tunnel_save_still_releases_the_waiting_profile_save(cx: &mut TestApp
     });
     cx.run_until_parked();
 
-    assert_eq!(error_count(&fixture, cx), 1, "the access failure, once");
+    assert_eq!(
+        error_count(&fixture, cx),
+        2,
+        "the tunnel failure and the profile failure, once each"
+    );
     assert!(stored(&fixture, cx).profiles.is_empty());
 
     accept_writes_to("cfg_ssh_tunnel_profiles", &fixture, cx);
     run(&fixture, cx, |state| {
         state.update_ssh_tunnel(tunnel_profile.clone())
     });
+    run(&fixture, cx, |state| state.update_profile(profile.clone()));
     cx.run_until_parked();
-    run(&fixture, cx, |state| state.save_profiles());
 
     let loaded = stored(&fixture, cx);
     assert_eq!(loaded.ssh_tunnels, vec![tunnel_profile]);
     assert_eq!(
         loaded.profiles.len(),
         1,
-        "a later profile save runs normally"
+        "the next save of the profile stores it"
     );
-    assert_eq!(error_count(&fixture, cx), 1);
+    assert_eq!(error_count(&fixture, cx), 2);
 }
 
 /// The quit hook registered with the app, not only a direct flush, stores
@@ -1288,7 +1298,7 @@ mod auth_profiles {
     }
 
     #[gpui::test]
-    fn an_auth_write_does_not_hold_back_a_connection_profile_save(cx: &mut TestAppContext) {
+    fn a_connection_profile_is_stored_behind_the_auth_write_ahead_of_it(cx: &mut TestAppContext) {
         let fixture = auth_fixture(cx);
         fixture.add(&profile("corp", &[]), cx);
         let connection = ConnectionProfile::new("pg", DbConfig::default_postgres());
@@ -1297,11 +1307,12 @@ mod auth_profiles {
             state.add_profile_in_folder(connection.clone(), None)
         });
 
-        assert_eq!(
-            stored(&fixture.base, cx).profiles.len(),
-            1,
-            "the profile is stored before the executor ran"
-        );
+        assert!(stored(&fixture.base, cx).profiles.is_empty());
+
+        cx.run_until_parked();
+
+        assert_eq!(stored(&fixture.base, cx).profiles.len(), 1);
+        assert_eq!(error_count(&fixture.base, cx), 0);
     }
 
     /// The text of a failed auth write names the auth profile and the action.
@@ -1328,5 +1339,385 @@ mod auth_profiles {
         assert!(texts[0].starts_with("Failed to save the auth profile"));
         assert!(texts[1].starts_with("Failed to delete the auth profile"));
         assert!(texts.iter().all(|text| text.contains("boom")));
+    }
+}
+
+mod connection_profiles {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use dbflux_app::access_write::ProfileWriteOutcome;
+
+    use super::*;
+
+    /// Adds `profile` and registers `on_done` for its write, the way the
+    /// connection manager does.
+    fn add_watched(
+        app_state: &Entity<AppStateEntity>,
+        profile: ConnectionProfile,
+        cx: &mut gpui::App,
+        on_done: impl FnOnce(ProfileWriteOutcome, &mut gpui::App) + 'static,
+    ) {
+        let save = app_state.update(cx, |state, _| state.add_profile_in_folder(profile, None));
+        let dbflux_app::access_write::ProfileSave::Deferred(ticket) = save else {
+            panic!("a writer is installed, so the save is deferred");
+        };
+        app_state.update(cx, |state, _| {
+            state
+                .profile_write_completions
+                .register(ticket, Box::new(on_done));
+        });
+    }
+
+    fn plain(name: &str) -> ConnectionProfile {
+        ConnectionProfile::new(name, DbConfig::default_postgres())
+    }
+
+    fn stored_names(fixture: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+        let mut names: Vec<String> = stored(fixture, cx)
+            .profiles
+            .into_iter()
+            .map(|profile| profile.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn audit_rows(fixture: &Fixture, cx: &mut TestAppContext) -> Vec<(String, String)> {
+        let path = cx.update(|cx| {
+            fixture
+                .app_state
+                .read(cx)
+                .storage_runtime()
+                .dbflux_db_path()
+                .to_path_buf()
+        });
+        let mut rows: Vec<(String, String)> = StorageRuntime::for_path(path)
+            .expect("reopen the database")
+            .audit()
+            .expect("audit repository")
+            .query(&AuditQueryFilter::default())
+            .expect("query audit")
+            .into_iter()
+            .filter(|event| event.object_type.as_deref() == Some("connection_profile"))
+            .map(|event| {
+                (
+                    event.action.unwrap_or_default(),
+                    event.outcome.unwrap_or_default(),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// The row is not written on the foreground: the list has the profile at
+    /// once, and the database has it only after the executor ran, in one
+    /// write.
+    #[gpui::test]
+    fn a_profile_reaches_the_database_only_after_the_executor_runs(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let profile = plain("analytics");
+
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+
+        assert_eq!(
+            run(&fixture, cx, |state| state.profiles().to_vec()),
+            std::slice::from_ref(&profile)
+        );
+        assert!(stored(&fixture, cx).profiles.is_empty());
+        assert_eq!(fixture.writer.writes_made(), 0);
+
+        cx.run_until_parked();
+
+        assert_eq!(stored(&fixture, cx).profiles, vec![profile]);
+        assert_eq!(fixture.writer.writes_made(), 1);
+        assert_eq!(error_count(&fixture, cx), 0);
+    }
+
+    /// Editing one profile writes that profile, not the list.
+    #[gpui::test]
+    fn editing_one_profile_does_not_rewrite_the_others(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        run(&fixture, cx, |state| {
+            for name in ["first", "second", "third"] {
+                state.add_profile_in_folder(plain(name), None);
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(fixture.writer.writes_made(), 3);
+
+        run(&fixture, cx, |state| {
+            let mut edited = state.profiles()[1].clone();
+            edited.name = "second, edited".to_string();
+            state.update_profile(edited)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(fixture.writer.writes_made(), 4, "one write for one edit");
+        assert_eq!(
+            stored_names(&fixture, cx),
+            ["first", "second, edited", "third"]
+        );
+    }
+
+    /// A failed write is reported once, the profiles after it are still
+    /// stored, and the next save of the failed profile stores it.
+    #[gpui::test]
+    fn a_failed_profile_write_is_reported_once_and_stops_nothing(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        refuse_writes_to("cfg_connection_profiles", &fixture, cx);
+        let unlucky = plain("unlucky");
+
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(unlucky.clone(), None);
+        });
+        cx.run_until_parked();
+        assert_eq!(error_count(&fixture, cx), 1, "reported once");
+        assert!(stored(&fixture, cx).profiles.is_empty());
+        assert_eq!(
+            run(&fixture, cx, |state| state.profiles().len()),
+            1,
+            "the list keeps the change"
+        );
+
+        accept_writes_to("cfg_connection_profiles", &fixture, cx);
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(plain("lucky"), None);
+            state.update_profile(unlucky.clone());
+        });
+        cx.run_until_parked();
+
+        assert_eq!(stored_names(&fixture, cx), ["lucky", "unlucky"]);
+        assert_eq!(error_count(&fixture, cx), 1, "nothing else was reported");
+    }
+
+    /// The failure of a delete is reported with the delete text, once, and
+    /// the profile is gone from the list.
+    #[gpui::test]
+    fn a_failed_profile_delete_is_reported_once(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(plain("stubborn"), None);
+        });
+        cx.run_until_parked();
+        let path = cx.update(|cx| {
+            fixture
+                .app_state
+                .read(cx)
+                .storage_runtime()
+                .dbflux_db_path()
+                .to_path_buf()
+        });
+        dbflux_storage::test_support::execute_batch_at(
+            &path,
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON cfg_connection_profiles \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("install trigger");
+
+        run(&fixture, cx, |state| state.remove_profile(0));
+        cx.run_until_parked();
+
+        assert_eq!(error_count(&fixture, cx), 1);
+        assert!(run(&fixture, cx, |state| state.profiles().is_empty()));
+        assert_eq!(stored_names(&fixture, cx), ["stubborn"]);
+    }
+
+    #[gpui::test]
+    fn the_texts_of_a_failed_profile_write_name_the_action(cx: &mut TestAppContext) {
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup")
+            })
+        });
+        let sink = Arc::new(super::RecordingSink::default());
+        cx.update(|cx| {
+            app_state.update(cx, |state, _| {
+                state.defer_access_writes(sink.clone());
+                state.add_profile_in_folder(plain("corp"), None);
+                state.remove_profile(0);
+            });
+        });
+        let writes = sink.0.lock().expect("recorded writes").clone();
+        let error = dbflux_storage::error::StorageError::Data("boom".to_string());
+
+        let texts: Vec<String> = writes
+            .iter()
+            .map(|write| super::super::failed_write_message(write, &error))
+            .collect();
+
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].starts_with("Failed to save the connection profile"));
+        assert!(texts[1].starts_with("Failed to delete the connection profile"));
+        assert!(texts.iter().all(|text| text.contains("boom")));
+    }
+
+    #[gpui::test]
+    fn the_audit_event_is_recorded_at_completion_with_the_real_outcome(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        cx.update(|cx| fixture.app_state.read(cx).audit_service().set_enabled(true));
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(plain("kept"), None);
+        });
+        assert!(audit_rows(&fixture, cx).is_empty(), "not before the write");
+        cx.run_until_parked();
+
+        refuse_writes_to("cfg_connection_profiles", &fixture, cx);
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(plain("refused"), None);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            audit_rows(&fixture, cx),
+            vec![
+                ("config_create".to_string(), "failure".to_string()),
+                ("config_create".to_string(), "success".to_string()),
+            ]
+        );
+    }
+
+    /// The caller of a save hears the outcome once the write has landed, and
+    /// only then.
+    #[gpui::test]
+    fn the_callback_runs_when_the_write_lands(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+
+        cx.update(|cx| {
+            let outcomes = outcomes.clone();
+            add_watched(
+                &fixture.app_state,
+                plain("watched"),
+                cx,
+                move |outcome, _| outcomes.borrow_mut().push(outcome),
+            );
+        });
+        assert!(outcomes.borrow().is_empty(), "the write has not run");
+
+        cx.run_until_parked();
+
+        assert_eq!(*outcomes.borrow(), [ProfileWriteOutcome::Stored]);
+    }
+
+    #[gpui::test]
+    fn the_callback_hears_a_failed_write_that_was_reported_once(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        refuse_writes_to("cfg_connection_profiles", &fixture, cx);
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+
+        cx.update(|cx| {
+            let outcomes = outcomes.clone();
+            add_watched(
+                &fixture.app_state,
+                plain("refused"),
+                cx,
+                move |outcome, _| outcomes.borrow_mut().push(outcome),
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(*outcomes.borrow(), [ProfileWriteOutcome::NotStored]);
+        assert_eq!(error_count(&fixture, cx), 1);
+    }
+
+    /// A callback registered for a write that the quit flush completes runs
+    /// there, once.
+    #[gpui::test]
+    fn the_quit_flush_completes_the_callback_once(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let outcomes = outcomes.clone();
+            add_watched(
+                &fixture.app_state,
+                plain("last minute"),
+                cx,
+                move |outcome, _| outcomes.borrow_mut().push(outcome),
+            );
+        });
+
+        cx.update(|cx| fixture.writer.flush(&fixture.app_state, cx));
+        cx.run_until_parked();
+
+        assert_eq!(*outcomes.borrow(), [ProfileWriteOutcome::Stored]);
+        assert_eq!(fixture.writer.writes_made(), 1);
+    }
+
+    /// The drain owns the tunnel write when the app quits, the profile writes
+    /// are queued behind it: the flush stores all of them, in
+    /// order, and completes each once.
+    #[gpui::test]
+    fn quitting_with_profile_writes_in_flight_and_queued_stores_them_all(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        cx.update(|cx| fixture.app_state.read(cx).audit_service().set_enabled(true));
+        let (tunnel_profile, through_tunnel) = tunnel_with_dependent_profile();
+        run(&fixture, cx, |state| {
+            state.add_ssh_tunnel(tunnel_profile.clone());
+            state.add_profile_in_folder(through_tunnel.clone(), None);
+            state.add_profile_in_folder(plain("queued"), None);
+        });
+        let _in_flight = fixture.writer.begin_next().expect("the drain owns a write");
+
+        cx.update(|cx| fixture.writer.flush(&fixture.app_state, cx));
+        cx.run_until_parked();
+
+        let loaded = stored(&fixture, cx);
+        assert_eq!(loaded.ssh_tunnels, vec![tunnel_profile]);
+        assert_eq!(stored_names(&fixture, cx), ["queued", "via tunnel"]);
+        assert_eq!(
+            audit_rows(&fixture, cx),
+            vec![
+                ("config_create".to_string(), "success".to_string()),
+                ("config_create".to_string(), "success".to_string()),
+            ],
+            "each write is completed once"
+        );
+        assert_eq!(error_count(&fixture, cx), 0);
+    }
+
+    /// Nothing of a profile's secrets is in what the writer queues.
+    #[gpui::test]
+    fn the_queued_write_prints_no_secret(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let mut sensitive = plain("sensitive");
+        if let DbConfig::Postgres { use_uri, uri, .. } = &mut sensitive.config {
+            *use_uri = true;
+            *uri = Some("postgres://svc:hunter2-not-a-real-secret@db.example/app".to_string());
+        }
+        sensitive.config.strip_uri_password();
+
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(sensitive.clone(), None);
+        });
+
+        let rendered = format!(
+            "{:?}",
+            fixture
+                .writer
+                .slots()
+                .pending
+                .iter()
+                .map(|entry| entry.write.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !rendered.contains("hunter2-not-a-real-secret"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("sensitive"), "{rendered}");
+        cx.run_until_parked();
+        let loaded = stored(&fixture, cx);
+        let stored_uri = match &loaded.profiles[0].config {
+            DbConfig::Postgres { uri, .. } => uri.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        assert!(!stored_uri.contains("hunter2-not-a-real-secret"));
     }
 }

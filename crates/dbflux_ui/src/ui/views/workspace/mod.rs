@@ -510,8 +510,11 @@ impl Workspace {
         cx.set_global(AppStateGlobal {
             entity: app_state.clone(),
         });
-        dbflux_ui_base::tree_writer::persist_connection_tree_in_background(&app_state, cx);
+        // The access writer starts first so its quit flush runs first: a stored
+        // connection profile hands the tree to the tree writer again, and the
+        // tree writer's own flush then stores it with the new profile in it.
         dbflux_ui_base::access_writer::persist_access_writes_in_background(&app_state, cx);
+        dbflux_ui_base::tree_writer::persist_connection_tree_in_background(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_vim_setting(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_font_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_scrollbar_setting(&app_state, cx);
