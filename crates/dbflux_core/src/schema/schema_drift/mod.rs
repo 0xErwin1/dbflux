@@ -133,8 +133,10 @@ impl SchemaChange {
     /// name of a renamed column, so they only apply once its `ColumnRenamed`
     /// has. Removals and the `before` side of a modification keep the old name
     /// and are not listed. A check expression is opaque text, so it names no
-    /// column.
-    pub fn columns_after_change(&self) -> Vec<&str> {
+    /// column. A foreign key into `owner` itself also lists its referenced
+    /// columns, which are columns of the same table; a key into another table
+    /// does not.
+    pub fn columns_after_change(&self, owner: &TableRef) -> Vec<&str> {
         fn names(columns: &[String]) -> Vec<&str> {
             columns.iter().map(String::as_str).collect()
         }
@@ -144,7 +146,18 @@ impl SchemaChange {
             | SchemaChange::DefaultChanged { column, .. } => vec![column.as_str()],
             SchemaChange::PrimaryKeyChanged { after, .. } => names(after),
             SchemaChange::ForeignKeyAdded(key)
-            | SchemaChange::ForeignKeyModified { after: key, .. } => names(&key.columns),
+            | SchemaChange::ForeignKeyModified { after: key, .. } => {
+                let mut columns = names(&key.columns);
+                let self_referencing = key.referenced_table == owner.name
+                    && key
+                        .referenced_schema
+                        .as_ref()
+                        .is_none_or(|schema| owner.schema.as_ref() == Some(schema));
+                if self_referencing {
+                    columns.extend(names(&key.referenced_columns));
+                }
+                columns
+            }
             SchemaChange::UniqueAdded(unique)
             | SchemaChange::UniqueModified { after: unique, .. } => names(&unique.columns),
             SchemaChange::IndexAdded(index) => names(&index.columns),
@@ -396,6 +409,14 @@ pub fn normalize_selected_table_alter(
         {
             return Err(TableAlterNormalizationError::new(format!(
                 "column {from} is selected for removal and renaming"
+            )));
+        }
+        if selected_names
+            .iter()
+            .any(|(name, dropped)| *dropped && name == to)
+        {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {to} is selected for removal and is the target of renaming column {from}"
             )));
         }
         if added.iter().any(|column| &column.name == to) {
@@ -1248,6 +1269,19 @@ mod tests {
                 ],
             ),
             (
+                "drop of a rename target",
+                vec![
+                    SchemaChange::ColumnRemoved(ColumnSnapshot {
+                        name: "full_name".to_string(),
+                        ..column.clone()
+                    }),
+                    SchemaChange::ColumnRenamed {
+                        from: "name".to_string(),
+                        to: "full_name".to_string(),
+                    },
+                ],
+            ),
+            (
                 "duplicate rename source",
                 vec![
                     SchemaChange::ColumnRenamed {
@@ -1314,6 +1348,28 @@ mod tests {
             .is_err(),
             "an empty table identifier must reject"
         );
+    }
+
+    #[test]
+    fn columns_after_change_include_the_referenced_columns_of_a_self_referencing_key_only() {
+        let key = |referenced_table: &str| {
+            SchemaChange::ForeignKeyAdded(ForeignKeySnapshot {
+                name: "fk_parent".to_string(),
+                columns: vec!["parent_id".to_string()],
+                referenced_schema: None,
+                referenced_table: referenced_table.to_string(),
+                referenced_columns: vec!["node_id".to_string()],
+                on_delete: None,
+                on_update: None,
+            })
+        };
+        let owner = TableRef::new("nodes");
+
+        assert_eq!(
+            key("nodes").columns_after_change(&owner),
+            vec!["parent_id", "node_id"]
+        );
+        assert_eq!(key("other").columns_after_change(&owner), vec!["parent_id"]);
     }
 
     #[test]

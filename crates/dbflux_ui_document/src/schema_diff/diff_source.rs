@@ -244,11 +244,12 @@ pub fn partition_table_changes_for_route(
 /// the legacy statements and the managed request would both target a column
 /// that does not exist until the rename has run.
 pub fn refuse_changes_depending_on_deselected_renames(
+    table: &TableRef,
     selected: &[RiskedChange],
     deselected_renames: &[(String, String)],
 ) -> Result<(), String> {
     for risked in selected {
-        let columns = risked.change.columns_after_change();
+        let columns = risked.change.columns_after_change(table);
         if let Some((from, to)) = deselected_renames
             .iter()
             .find(|(_, to)| columns.contains(&to.as_str()))
@@ -550,8 +551,9 @@ mod tests {
 
         for change in dependents {
             let selected = vec![risked(change, ExecutionClassification::Admin)];
-            let reason = refuse_changes_depending_on_deselected_renames(&selected, &deselected)
-                .expect_err("a dependent change without its rename must be refused");
+            let reason =
+                refuse_changes_depending_on_deselected_renames(&table(), &selected, &deselected)
+                    .expect_err("a dependent change without its rename must be refused");
             assert!(
                 reason.contains("column full_name")
                     && reason.contains("rename of name to full_name"),
@@ -589,10 +591,38 @@ mod tests {
         for change in constraints {
             let selected = vec![risked(change, ExecutionClassification::AdminSafe)];
             assert!(
-                refuse_changes_depending_on_deselected_renames(&selected, &deselected).is_err(),
+                refuse_changes_depending_on_deselected_renames(&table(), &selected, &deselected)
+                    .is_err(),
                 "{selected:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_self_referencing_key_over_a_renamed_column_is_refused_while_the_rename_is_deselected() {
+        use dbflux_core::ForeignKeySnapshot;
+
+        let selected = vec![risked(
+            SchemaChange::ForeignKeyAdded(ForeignKeySnapshot {
+                name: "fk_parent".to_string(),
+                columns: vec!["parent_id".to_string()],
+                referenced_schema: Some("public".to_string()),
+                referenced_table: "users".to_string(),
+                referenced_columns: vec!["full_name".to_string()],
+                on_delete: None,
+                on_update: None,
+            }),
+            ExecutionClassification::AdminSafe,
+        )];
+
+        assert!(
+            refuse_changes_depending_on_deselected_renames(
+                &table(),
+                &selected,
+                &[renamed("name", "full_name")]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -615,12 +645,17 @@ mod tests {
         );
 
         assert!(
-            refuse_changes_depending_on_deselected_renames(std::slice::from_ref(&dependent), &[])
-                .is_ok(),
+            refuse_changes_depending_on_deselected_renames(
+                &table(),
+                std::slice::from_ref(&dependent),
+                &[]
+            )
+            .is_ok(),
             "with the rename selected nothing is deselected"
         );
         assert!(
             refuse_changes_depending_on_deselected_renames(
+                &table(),
                 &[unrelated],
                 &[renamed("name", "full_name")]
             )

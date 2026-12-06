@@ -18,7 +18,7 @@ use dbflux_core::{
 };
 use rusqlite::Connection as RusqliteConnection;
 
-use super::{native_error, table_columns};
+use super::{native_error, quote_identifier, table_columns, table_source_sql};
 use crate::driver::{SqliteCodeGenerator, SqliteConnectionState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +87,15 @@ pub(super) fn split_request(request: &TableAlterRequest) -> Result<Option<SplitR
                 default: default.clone(),
             }),
             TableAlterOperation::DropColumn { name } => {
+                if steps
+                    .renames
+                    .iter()
+                    .any(|(_, to)| to.eq_ignore_ascii_case(name))
+                {
+                    return Err(DbError::NotSupported(format!(
+                        "SQLite cannot drop column {name}: it is the target of a rename in the same request"
+                    )));
+                }
                 operations.push(TableAlterOperation::DropColumn {
                     name: steps.column_before_rename(name)?,
                 });
@@ -161,7 +170,9 @@ impl ColumnSteps {
                     "SQLite cannot rename column {from}: main.{table} has no such column"
                 )));
             }
-            if has(to) || introduced.contains(&to.to_ascii_lowercase()) {
+            if (has(to) && !to.eq_ignore_ascii_case(from))
+                || introduced.contains(&to.to_ascii_lowercase())
+            {
                 return Err(DbError::NotSupported(format!(
                     "SQLite cannot rename column {from} to {to}: that name is already in use on main.{table}"
                 )));
@@ -176,7 +187,41 @@ impl ColumnSteps {
                 )));
             }
             introduced.push(added.name.to_ascii_lowercase());
-            added.probe()?;
+        }
+        self.probe(connection, table)
+    }
+
+    /// Replays the steps on a scratch copy of the real table so SQLite's own
+    /// rules (STRICT types, constant defaults, NOT NULL on populated tables,
+    /// generated columns, WITHOUT ROWID) refuse the request during planning,
+    /// before the managed part has been applied.
+    ///
+    /// The scratch table is created from the table's own `sqlite_master`
+    /// definition and holds one real row when the table has rows. A definition
+    /// that cannot be replayed faithfully refuses the whole request.
+    fn probe(&self, connection: &RusqliteConnection, table: &str) -> Result<(), DbError> {
+        let refused = |detail: String| {
+            DbError::NotSupported(format!(
+                "SQLite cannot validate the column additions and renames on main.{table}: {detail}"
+            ))
+        };
+        let source = table_source_sql(connection, table)?
+            .ok_or_else(|| refused("the table definition is not available".to_string()))?;
+        if source.trim_start()[..source.trim_start().len().min(14)]
+            .eq_ignore_ascii_case("CREATE VIRTUAL")
+        {
+            return Err(refused("virtual tables cannot be copied".to_string()));
+        }
+        let scratch = RusqliteConnection::open_in_memory()
+            .map_err(|error| refused(format!("the scratch database did not open: {error}")))?;
+        scratch
+            .execute_batch(&source)
+            .map_err(|error| refused(format!("the definition could not be replayed: {error}")))?;
+        copy_one_row(connection, &scratch, table).map_err(refused)?;
+        for statement in self.statements(table)? {
+            scratch
+                .execute_batch(&statement)
+                .map_err(|error| refused(format!("{statement}: {error}")))?;
         }
         Ok(())
     }
@@ -218,32 +263,51 @@ impl AddedColumn {
             default: self.default.as_deref(),
         }
     }
+}
 
-    /// Runs the ADD COLUMN against a throwaway in-memory table holding one row,
-    /// so SQLite's own rules (constant defaults, NOT NULL needing a default
-    /// whenever rows exist) reject it during planning instead of after the managed part has already been applied.
-    fn probe(&self) -> Result<(), DbError> {
-        const PROBE_TABLE: &str = "dbflux_add_column_probe";
-        let rejected = |detail: String| {
-            DbError::NotSupported(format!("SQLite cannot add column {}: {detail}", self.name))
-        };
-        let scratch = RusqliteConnection::open_in_memory()
-            .map_err(|error| rejected(format!("the validation database did not open: {error}")))?;
-        scratch
-            .execute_batch(&format!(
-                "CREATE TABLE {PROBE_TABLE} (dbflux_probe_anchor INTEGER);\n                 INSERT INTO {PROBE_TABLE} VALUES (1)"
-            ))
-            .map_err(|error| rejected(format!("the validation table was not created: {error}")))?;
-        let statements = SqliteCodeGenerator
-            .generate_add_column(&self.request(PROBE_TABLE, None))
-            .map_err(|rejection| rejected(rejection.reason))?;
-        for statement in statements {
-            scratch
-                .execute_batch(&statement)
-                .map_err(|error| rejected(error.to_string()))?;
-        }
-        Ok(())
-    }
+/// Copies the first row of `table` into the same-named scratch table, when the
+/// real table has one.
+fn copy_one_row(
+    source: &RusqliteConnection,
+    scratch: &RusqliteConnection,
+    table: &str,
+) -> Result<(), String> {
+    let columns = table_columns(source, table)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|column| column.hidden == 0)
+        .map(|column| column.name)
+        .collect::<Vec<_>>();
+    let list = columns
+        .iter()
+        .map(|column| quote_identifier(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut select = source
+        .prepare(&format!(
+            "SELECT {list} FROM main.{} LIMIT 1",
+            quote_identifier(table)
+        ))
+        .map_err(|error| error.to_string())?;
+    let mut rows = select.query([]).map_err(|error| error.to_string())?;
+    let Some(row) = rows.next().map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let values = (0..columns.len())
+        .map(|index| row.get::<_, rusqlite::types::Value>(index))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let placeholders = vec!["?"; columns.len()].join(", ");
+    scratch
+        .execute(
+            &format!(
+                "INSERT INTO {} ({list}) VALUES ({placeholders})",
+                quote_identifier(table)
+            ),
+            rusqlite::params_from_iter(values),
+        )
+        .map_err(|error| format!("a sample row could not be copied: {error}"))?;
+    Ok(())
 }
 
 /// A managed plan (or nothing) followed by native column steps.
@@ -786,5 +850,120 @@ mod tests {
             fixture.rows("name"),
             vec![vec![Some("ada".into())], vec![None]]
         );
+    }
+
+    fn strict_fixture() -> Fixture {
+        let state = Arc::new(Mutex::new(SqliteConnectionState::new(
+            RusqliteConnection::open_in_memory().expect("in-memory SQLite should open"),
+        )));
+        state
+            .lock()
+            .expect("state mutex should not be poisoned")
+            .execute_batch(
+                "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, obsolete TEXT) STRICT;
+                 INSERT INTO people VALUES (1, 'ada', 'x');",
+            )
+            .expect("strict fixture should be created");
+        let connection = SqliteConnection::for_test(state.clone());
+        Fixture { state, connection }
+    }
+
+    #[test]
+    fn an_add_a_strict_table_rejects_is_refused_before_the_managed_part_runs() {
+        let fixture = strict_fixture();
+        let before = fixture.columns();
+        let outcome = fixture
+            .prepare(
+                vec![
+                    TableAlterOperation::DropColumn {
+                        name: "obsolete".to_string(),
+                    },
+                    TableAlterOperation::AddColumn {
+                        name: "nick".to_string(),
+                        type_name: "VARCHAR(10)".to_string(),
+                        nullable: true,
+                        default: None,
+                    },
+                ],
+                Vec::new(),
+            )
+            .map(|plan| plan.execute());
+        assert!(
+            matches!(outcome, Err(DbError::NotSupported(_))),
+            "{:?}",
+            outcome.map(|_| ())
+        );
+        assert_eq!(fixture.columns(), before);
+    }
+
+    #[test]
+    fn a_not_null_add_without_default_is_allowed_on_an_empty_table_only() {
+        let not_null_add = || {
+            vec![TableAlterOperation::AddColumn {
+                name: "nick".to_string(),
+                type_name: "TEXT".to_string(),
+                nullable: false,
+                default: None,
+            }]
+        };
+        let fixture = Fixture::new();
+        fixture
+            .state
+            .lock()
+            .expect("state mutex should not be poisoned")
+            .execute_batch("DELETE FROM people")
+            .expect("rows should be deleted");
+        fixture
+            .prepare(not_null_add(), Vec::new())
+            .expect("an empty table accepts a NOT NULL add")
+            .execute()
+            .expect("the add should apply");
+        assert!(fixture.names().contains(&"nick".to_string()));
+
+        let populated = Fixture::new();
+        assert!(populated.prepare(not_null_add(), Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_drop_of_a_rename_target_is_refused_and_changes_nothing() {
+        let fixture = Fixture::new();
+        let before = fixture.columns();
+        let outcome = fixture
+            .prepare(
+                vec![
+                    TableAlterOperation::DropColumn {
+                        name: "full_name".to_string(),
+                    },
+                    TableAlterOperation::RenameColumn {
+                        from: "name".to_string(),
+                        to: "full_name".to_string(),
+                    },
+                ],
+                Vec::new(),
+            )
+            .map(|plan| plan.execute());
+        assert!(
+            matches!(outcome, Err(DbError::NotSupported(_))),
+            "{:?}",
+            outcome.map(|_| ())
+        );
+        assert_eq!(fixture.columns(), before);
+    }
+
+    #[test]
+    fn a_case_only_rename_is_accepted() {
+        let fixture = Fixture::new();
+        fixture
+            .prepare(
+                vec![TableAlterOperation::RenameColumn {
+                    from: "name".to_string(),
+                    to: "Name".to_string(),
+                }],
+                Vec::new(),
+            )
+            .expect("a case-only rename must prepare")
+            .execute()
+            .expect("a case-only rename must apply");
+        assert_eq!(fixture.names(), ["id", "Name", "obsolete"]);
     }
 }

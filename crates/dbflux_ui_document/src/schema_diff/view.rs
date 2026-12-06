@@ -1155,6 +1155,9 @@ impl SchemaDiffDocument {
                     deselected_renames.push((from.clone(), to.clone()));
                 }
             }
+            // A rename the driver cannot generate is never applied, so a change
+            // addressed to its new name must be refused as well.
+            deselected_renames.extend(renames_of_unsupported(&group.unsupported));
 
             let table_action = if self.selected_table_actions.contains(&group_index) {
                 match &group.table_action {
@@ -1970,13 +1973,27 @@ fn build_groups(
     groups
 }
 
+fn renames_of_unsupported(unsupported: &[UnsupportedChange]) -> Vec<(String, String)> {
+    unsupported
+        .iter()
+        .filter_map(|entry| match &entry.change {
+            SchemaChange::ColumnRenamed { from, to } => Some((from.clone(), to.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The reason the selection cannot be applied, shown before any preparation.
 /// Route-independent: it holds for generated SQL and driver-managed requests.
 fn selection_refusal(selected: &[SelectedTableWork]) -> Option<String> {
     selected.iter().find_map(|work| {
-        refuse_changes_depending_on_deselected_renames(&work.changes, &work.deselected_renames)
-            .err()
-            .map(|reason| format!("{}: {reason}", qualified(&work.table)))
+        refuse_changes_depending_on_deselected_renames(
+            &work.table,
+            &work.changes,
+            &work.deselected_renames,
+        )
+        .err()
+        .map(|reason| format!("{}: {reason}", qualified(&work.table)))
     })
 }
 
@@ -2952,6 +2969,40 @@ mod tests {
                 .read_with(cx, |doc, _| assert_eq!(doc.snapshots.len(), 1))
                 .expect("current completion applied");
         }
+    }
+
+    #[test]
+    fn an_unsupported_rename_counts_as_a_deselected_rename() {
+        use super::{SelectedTableWork, renames_of_unsupported, selection_refusal};
+        use crate::schema_diff::diff_source::UnsupportedChange;
+        use dbflux_core::{ExecutionClassification, RiskedChange, SchemaChange, TableRef};
+
+        let unsupported = vec![UnsupportedChange {
+            change: SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            },
+            risk: ExecutionClassification::Admin,
+            reason: "driver cannot rename".to_string(),
+            followup: None,
+        }];
+        let renames = renames_of_unsupported(&unsupported);
+        assert_eq!(renames, vec![("name".to_string(), "full_name".to_string())]);
+
+        let work = SelectedTableWork {
+            table: TableRef::new("people"),
+            changes: vec![RiskedChange {
+                change: SchemaChange::NullabilityChanged {
+                    column: "full_name".to_string(),
+                    before: true,
+                    after: false,
+                },
+                risk: ExecutionClassification::Admin,
+            }],
+            deselected_renames: renames,
+            table_action: None,
+        };
+        assert!(selection_refusal(&[work]).is_some());
     }
 
     #[test]
