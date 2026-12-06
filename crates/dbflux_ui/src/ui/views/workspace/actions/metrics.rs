@@ -359,7 +359,7 @@ impl Workspace {
                 .and_then(|cat| cat.default_dashboard())
         };
 
-        let result = self.app_state.update(cx, |state, _cx| {
+        let prepared = self.app_state.update(cx, |state, _cx| {
             let new_id = state.dashboards.create_dashboard(
                 new_name,
                 None,
@@ -368,82 +368,65 @@ impl Workspace {
                 SavedChartRefreshPolicy::Off,
             )?;
 
-            if let Some(descriptor) = descriptor {
-                let mut drafts: Vec<DashboardPanelDraft> = Vec::new();
+            let mut charts: Vec<SavedChart> = Vec::new();
+            let mut drafts: Vec<DashboardPanelDraft> = Vec::new();
 
-                for panel_def in &descriptor.panels {
-                    let panel_layout = Some(dbflux_ui_base::DraftGridLayout {
-                        grid_row: panel_def.grid_row,
-                        grid_column: panel_def.grid_column,
-                        grid_width: panel_def.grid_width,
-                        grid_height: panel_def.grid_height,
+            for panel_def in descriptor.iter().flat_map(|descriptor| &descriptor.panels) {
+                let panel_layout = Some(dbflux_ui_base::DraftGridLayout {
+                    grid_row: panel_def.grid_row,
+                    grid_column: panel_def.grid_column,
+                    grid_width: panel_def.grid_width,
+                    grid_height: panel_def.grid_height,
+                });
+
+                if panel_def.is_inspector {
+                    drafts.push(DashboardPanelDraft::Inspector {
+                        metric_id: panel_def.metric_id.clone(),
+                        layout: panel_layout,
                     });
-
-                    if panel_def.is_inspector {
-                        drafts.push(DashboardPanelDraft::Inspector {
+                } else {
+                    let now = Utc::now();
+                    let chart = SavedChart {
+                        id: uuid::Uuid::new_v4(),
+                        name: panel_def.metric_id.clone(),
+                        profile_id,
+                        source: SavedChartSource::InstanceMetric {
                             metric_id: panel_def.metric_id.clone(),
-                            layout: panel_layout,
-                        });
-                    } else {
-                        let now = Utc::now();
-                        let chart = SavedChart {
-                            id: uuid::Uuid::new_v4(),
-                            name: panel_def.metric_id.clone(),
-                            profile_id,
-                            source: SavedChartSource::InstanceMetric {
-                                metric_id: panel_def.metric_id.clone(),
+                        },
+                        chart_spec: ChartSpec {
+                            kind: ChartKind::Line,
+                            x_axis: AxisSpec {
+                                column_index: 0,
+                                label: String::new(),
+                                kind: AxisKind::Time,
+                                unit: None,
                             },
-                            chart_spec: ChartSpec {
-                                kind: ChartKind::Line,
-                                x_axis: AxisSpec {
-                                    column_index: 0,
-                                    label: String::new(),
-                                    kind: AxisKind::Time,
-                                    unit: None,
-                                },
-                                series: Vec::new(),
-                                legend_visible: false,
-                                decimation_threshold: 500,
-                                binding: BindingSpec::default(),
-                                track_source_indices: false,
-                                y_scale: YScale::Linear,
-                            },
-                            bindings: BindingSpec::default(),
-                            time_range_preset: Some(TimeRangePreset::Last15min),
-                            refresh_policy: SavedChartRefreshPolicy::Off,
-                            created_at: now,
-                            updated_at: now,
-                        };
-                        let chart_id = chart.id;
-                        state.saved_charts.upsert(chart)?;
-                        drafts.push(DashboardPanelDraft::Chart {
-                            saved_chart_id: chart_id,
-                            layout: panel_layout,
-                        });
-                    }
-                }
-
-                if !drafts.is_empty() {
-                    state.dashboards.append_panels(new_id, drafts)?;
+                            series: Vec::new(),
+                            legend_visible: false,
+                            decimation_threshold: 500,
+                            binding: BindingSpec::default(),
+                            track_source_indices: false,
+                            y_scale: YScale::Linear,
+                        },
+                        bindings: BindingSpec::default(),
+                        time_range_preset: Some(TimeRangePreset::Last15min),
+                        refresh_policy: SavedChartRefreshPolicy::Off,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    drafts.push(DashboardPanelDraft::Chart {
+                        saved_chart_id: chart.id,
+                        layout: panel_layout,
+                    });
+                    charts.push(chart);
                 }
             }
 
-            Ok::<uuid::Uuid, dbflux_storage::error::StorageError>(new_id)
+            Ok::<_, dbflux_storage::error::StorageError>((new_id, charts, drafts))
         });
 
-        match result {
-            Ok(new_id) => {
-                Toast::info(charts_instance_overview_created_editable_message())
-                    .meta_right(now_hms())
-                    .push(cx);
-                self.open_dashboard(
-                    new_id,
-                    #[cfg(feature = "telemetry")]
-                    None,
-                    window,
-                    cx,
-                );
-            }
+        let (new_id, charts, drafts) = match prepared {
+            Ok(prepared) => prepared,
             Err(e) => {
                 report_error(
                     UserFacingError::new(
@@ -452,7 +435,51 @@ impl Workspace {
                     ),
                     cx,
                 );
+                return;
             }
-        }
+        };
+
+        // The charts are stored off the foreground before the panels that
+        // point at them are appended.
+        let app_state = self.app_state.clone();
+        let workspace = cx.weak_entity();
+        let window_handle = window.window_handle();
+
+        dbflux_ui_base::saved_chart_manager::writes::save_charts(
+            &self.app_state,
+            charts,
+            cx,
+            move |charts_result, cx| {
+                let result = charts_result
+                    .map_err(|failure| failure.error)
+                    .and_then(|()| {
+                        if drafts.is_empty() {
+                            return Ok(());
+                        }
+
+                        app_state.update(cx, |state, _cx| {
+                            state.dashboards.append_panels(new_id, drafts)
+                        })
+                    });
+
+                match result {
+                    Ok(()) => {
+                        Toast::info(charts_instance_overview_created_editable_message())
+                            .meta_right(now_hms())
+                            .push(cx);
+                        Self::open_dashboard_from_callback(workspace, window_handle, new_id, cx);
+                    }
+                    Err(e) => {
+                        report_error(
+                            UserFacingError::new(
+                                ErrorKind::Config,
+                                charts_instance_overview_create_editable_failed_message(e),
+                            ),
+                            cx,
+                        );
+                    }
+                }
+            },
+        );
     }
 }
