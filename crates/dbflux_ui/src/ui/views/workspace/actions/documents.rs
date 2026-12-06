@@ -1261,10 +1261,12 @@ impl Workspace {
         );
     }
 
-    /// Opens the schema diagram in Edit mode: on `table` with its inspector
-    /// open, or the whole database when no table is given. A diagram already
-    /// open for the same table, or one that shows the table, is reused: it
-    /// is activated and switched to Edit.
+    /// Opens the schema diagram in Edit mode with `table`, when given,
+    /// selected, centered and its inspector open. A schema has one designer
+    /// and one changeset: this always goes to the diagram of the whole
+    /// database that Design schema… opens, reusing its tab, never to a
+    /// focused diagram of the table. A table without a database name (a
+    /// single-database connection) uses its schema as the database.
     pub(in crate::ui::views::workspace) fn open_schema_designer(
         &mut self,
         profile_id: uuid::Uuid,
@@ -1278,80 +1280,92 @@ impl Workspace {
         use dbflux_core::TableRef;
         use dbflux_ui_document::schema_viz::schema_viz_document;
 
-        let table_ref = table.clone().map(|name| TableRef {
-            schema: schema.clone(),
-            name,
-        });
-        let focused_key = table.as_ref().map(|name| DocumentKey::SchemaViz {
+        let Some(database) = database
+            .or_else(|| schema.clone())
+            .filter(|database| !database.is_empty())
+        else {
+            return;
+        };
+        let table_ref = table.map(|name| TableRef { schema, name });
+
+        self.open_global_schema_viz_document(profile_id, database.clone(), window, cx);
+
+        let key = DocumentKey::SchemaViz {
             profile_id,
-            database: database.clone(),
-            schema: schema.clone(),
-            table: Some(name.clone()),
-        });
-        let global_key = database.as_ref().map(|name| DocumentKey::SchemaViz {
-            profile_id,
-            database: Some(name.clone()),
+            database: Some(database),
             schema: None,
             table: None,
-        });
-
-        let reusable = |key: &DocumentKey, shows_table: bool, this: &Self, cx: &App| {
-            let id = this.tab_manager.read(cx).find_by_key(key, cx)?;
-            let document = schema_viz_document(id, cx)?;
-            let fits = shows_table
-                || table_ref
-                    .as_ref()
-                    .is_none_or(|table| document.read(cx).can_show_table(table));
-            fits.then_some((id, document))
         };
-
-        let existing = focused_key
-            .iter()
-            .find_map(|key| reusable(key, true, self, cx))
-            .or_else(|| {
-                global_key
-                    .iter()
-                    .find_map(|key| reusable(key, false, self, cx))
-            });
-
-        if let Some((id, document)) = existing {
-            self.tab_manager.update(cx, |mgr, cx| mgr.activate(id, cx));
-            document.update(cx, |document, cx| document.open_in_edit(table_ref, cx));
-            return;
-        }
-
-        let opened_key = match (&table, &focused_key) {
-            (Some(name), Some(key)) => {
-                self.open_schema_viz_document(
-                    profile_id,
-                    database.clone(),
-                    schema.clone(),
-                    name.clone(),
-                    window,
-                    cx,
-                );
-                key.clone()
-            }
-            _ => {
-                let Some(name) = database.clone() else {
-                    return;
-                };
-                self.open_global_schema_viz_document(profile_id, name, window, cx);
-                let Some(key) = global_key else {
-                    return;
-                };
-                key
-            }
-        };
-
         let opened = self
             .tab_manager
             .read(cx)
-            .find_by_key(&opened_key, cx)
+            .find_by_key(&key, cx)
             .and_then(|id| schema_viz_document(id, cx));
         if let Some(document) = opened {
             document.update(cx, |document, cx| document.open_in_edit(table_ref, cx));
         }
+    }
+
+    /// The connection and database "Design schema…" acts on from the palette:
+    /// the one the active schema diagram shows, else the active connection's
+    /// current database. `None` when there is none, or when the connection
+    /// cannot be edited (the same rule as the sidebar entry).
+    pub(in crate::ui::views::workspace) fn schema_design_target(
+        &self,
+        cx: &App,
+    ) -> Option<(uuid::Uuid, String)> {
+        let (profile_id, database) = self.schema_design_candidate(cx)?;
+        let connected = self.app_state.read(cx).connections().get(&profile_id)?;
+        dbflux_core::schema_edit_access(
+            connected.mutation_policy,
+            connected.connection.metadata().category,
+            connected.connection.code_gen_capabilities(),
+        )
+        .ok()?;
+        Some((profile_id, database))
+    }
+
+    /// The connection and database "Design schema…" would act on, before
+    /// asking whether the connection can be edited.
+    pub(in crate::ui::views::workspace) fn schema_design_candidate(
+        &self,
+        cx: &App,
+    ) -> Option<(uuid::Uuid, String)> {
+        use dbflux_ui_document::schema_viz::schema_viz_document;
+
+        let from_diagram = self
+            .tab_manager
+            .read(cx)
+            .active_id()
+            .and_then(|id| schema_viz_document(id, cx))
+            .and_then(|document| {
+                let document = document.read(cx);
+                Some((document.profile_id, document.database.clone()?))
+            });
+
+        let state = self.app_state.read(cx);
+        let profile_id = match &from_diagram {
+            Some((profile_id, _)) => *profile_id,
+            None => state.active_connection_id()?,
+        };
+        let connected = state.connections().get(&profile_id)?;
+
+        let database = match from_diagram {
+            Some((_, database)) => database,
+            None => {
+                let schema = connected.schema.as_ref()?;
+                connected
+                    .active_database
+                    .clone()
+                    .or_else(|| schema.current_database().map(str::to_owned))
+                    .or_else(|| {
+                        (schema.is_relational() && schema.databases().is_empty())
+                            .then(|| schema.schemas().first().map(|schema| schema.name.clone()))
+                            .flatten()
+                    })?
+            }
+        };
+        Some((profile_id, database))
     }
 
     /// Opens a global schema visualization document for a database.

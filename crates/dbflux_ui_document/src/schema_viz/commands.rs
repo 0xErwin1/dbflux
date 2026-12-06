@@ -28,6 +28,14 @@ impl SchemaVizDocument {
             return true;
         }
 
+        if self.table_picker.is_some() && self.dispatch_to_table_picker(cmd, cx) {
+            return true;
+        }
+
+        if cmd == Command::SchemaFindTable {
+            return self.open_table_picker(window, cx);
+        }
+
         if let Some(handled) = self.dispatch_edit_command(cmd, window, cx) {
             return handled;
         }

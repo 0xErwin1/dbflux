@@ -188,15 +188,22 @@ ejecuta hasta que aplicas.
 Ábrelo desde el menú contextual del sidebar:
 
 - **Editar estructura…** sobre una tabla, justo después de **Ver esquema**, abre
-  el diagrama enfocado en esa tabla, en modo de edición, con la tabla
-  seleccionada y su inspector abierto.
+  el diagrama de toda la base de datos en modo de edición, con la tabla
+  seleccionada, centrada y su inspector abierto.
 - **Diseñar esquema…** sobre una base de datos cargada, después de **Comparar
-  esquema…**, abre el diagrama de la base de datos en modo de edición.
+  esquema…**, abre ese mismo diagrama en modo de edición.
 
-Si ya hay abierta una pestaña de diagrama que muestra lo que nombra el
-elemento, DBFlux cambia esa pestaña al modo de edición y selecciona la tabla en
-lugar de abrir una segunda pestaña. Los cambios pendientes de esa pestaña se
-conservan.
+Un esquema tiene un diseñador y un conjunto de cambios: ambos elementos abren o
+reutilizan la única pestaña del diagrama de la base de datos («shop · schema»),
+nunca una pestaña por tabla, y los cambios pendientes se conservan. Un diagrama
+enfocado en una tabla (**Ver esquema**) sigue siendo una vista de solo lectura:
+su interruptor Editar queda desactivado con el motivo «Las tablas se editan en
+el diagrama de esquema de toda la base de datos. Usa Diseñar esquema… o Editar
+estructura… para abrirlo.» La paleta de comandos tiene las mismas entradas bajo
+**Esquema:** (véase la [referencia de teclado](KEYBOARD.md#diagrama-de-esquema)).
+Pulsa `/` o elige **Buscar tabla…** para elegir una tabla por nombre: se
+selecciona, se centra y, si la vista está alejada, se acerca. Ajustar centra el
+diagrama en la vista.
 
 Ambos elementos siguen lo que informa la conexión, nunca el nombre de su
 driver. No se ofrecen en conexiones que no son relacionales. En una conexión
@@ -228,9 +235,12 @@ pasa del lienzo al inspector y `Ctrl+h` vuelve.
 
 **Revisar cambios** abre un panel inferior que compara el esquema deseado con el
 actual, agrupado por tabla o, con `g`, por orden de aplicación. Los números son
-el orden de aplicación: primero van las tablas nuevas, luego las claves foráneas
-que las referencian, y una clave foránea se elimina antes que la columna o la
-tabla que referencia. Una clave foránea modificada es una sola fila con un drop
+el orden de aplicación: primero se eliminan las claves foráneas, luego las
+restricciones de clave primaria, únicas y check, luego las tablas (una tabla
+antes que las tablas que referencia), luego los cambios de columnas e índices,
+luego las tablas nuevas (primero las referenciadas), luego se agregan las
+restricciones y las claves foráneas se crean al final, también las de las tablas
+nuevas salvo que el driver las declare dentro de `CREATE TABLE`. Una clave foránea modificada es una sola fila con un drop
 y un add. Las filas llevan las mismas insignias de riesgo que el diff de
 esquema. Cuando otros cambios romperían una clave foránea, el planificador
 agrega una fila marcada **DEPENDIENTE** que la elimina antes y la crea de nuevo
@@ -249,9 +259,12 @@ diagrama vuelve a leer el esquema de la base de datos.
 Límites de los drivers que conviene conocer:
 
 - **SQLite** rechaza añadir, cambiar o eliminar restricciones (clave primaria,
-  clave foránea, única, check) en una tabla existente: el cambio se rechaza con
-  el motivo "Este driver no puede cambiar las restricciones de una tabla existente. Las
-  tablas nuevas sí pueden declarar las suyas." Los cambios de tipo,
+  clave foránea, única, check) en una tabla existente. El inspector lo dice de
+  antemano: un aviso en la sección de restricciones da el motivo ("Este driver
+  no puede cambiar las restricciones de una tabla existente. Las tablas nuevas
+  sí pueden declarar las suyas."), **Agregar restricción** y los controles para
+  editar o eliminar las restricciones de esa tabla quedan desactivados, y no se
+  abre ningún selector para fallar después. Los cambios de tipo,
   nulabilidad y valor por defecto de una tabla existente se aplican
   reconstruyendo la tabla.
 - **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita

@@ -3836,6 +3836,7 @@ document:
         not_relational: "Schema editing is available for relational databases only."
         no_ddl: "This driver cannot generate schema changes."
         constraints_existing: "This driver cannot change constraints on an existing table. New tables can still declare their constraints."
+        focused: "Tables are edited in the schema diagram of the whole database. Use Design schema… or Edit structure… to open it."
         columns_existing: "This driver cannot add columns to an existing table."
         create_table: "This driver cannot create tables."
         select_table: "Select a table first."
@@ -3941,6 +3942,7 @@ document:
         columns: "Columns"
         constraints: "Constraints"
         add_constraint: "Add constraint"
+        constraints_locked: "Constraints are locked"
         footer: "Edits stage on the diagram. Nothing runs until Apply."
         none: "none"
         revert: "Revert"
@@ -4009,6 +4011,10 @@ document:
       compact: Compact
       left_right: Left to right
       snowflake: Snowflake
+    find:
+      title: "Find table"
+      placeholder: "Find a table by name…"
+      no_match: "No table matches \"%{query}\""
     menu:
       copy_as: Copy as
       copy_as_dbml: Copy as DBML
@@ -4722,8 +4728,8 @@ modals:
   mutation_confirm:
     title: Confirm mutation
     sample_unavailable: Sample preview unavailable
-    type_to_confirm_label: "Type the table name to confirm:"
-    type_to_confirm_placeholder: Type table name to confirm
+    type_to_confirm_label: "Type %{text} to confirm:"
+    type_to_confirm_placeholder: "Type to confirm"
     opt_in_label: I understand this operation will modify data
     cancel: Cancel
     confirm: Confirm
@@ -4960,6 +4966,12 @@ palette:
       name: "Schema: Review changes"
     schema_discard_changes:
       name: "Schema: Discard changes"
+    schema_design:
+      name: "Schema: Design schema…"
+    schema_find_table:
+      name: "Schema: Find table…"
+    schema_apply_changes:
+      name: "Schema: Apply changes…"
   category:
     editor: Editor
     schema: Schema
@@ -5433,6 +5445,9 @@ settings:
       schema_add_column: Add column
       schema_foreign_key: Create foreign key
       schema_discard_changes: Discard schema changes
+      schema_design: "Design schema"
+      schema_find_table: "Find table"
+      schema_apply_changes: "Apply schema changes"
       schema_add_constraint: "Add constraint"
       schema_rename_table: "Rename table"
       schema_revert_row: "Revert row"

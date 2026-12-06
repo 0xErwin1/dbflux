@@ -770,6 +770,78 @@ fn a_successful_apply_reloads_the_schema_and_leaves_edit_with_nothing_pending(
 }
 
 #[gpui::test]
+fn a_table_created_by_apply_is_still_on_the_diagram_after_the_reload(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.h.with(|document, window, cx| {
+        document.add_table(cx);
+        document.commit_cell_edit(cx);
+        document.leave_inspector(window, cx);
+    });
+    env.h.window.run_until_parked();
+    assert_eq!(env.h.read(pending), 1, "the new table is staged");
+
+    env.press("ctrl-enter");
+    env.press("ctrl-enter");
+    env.confirm();
+
+    assert_eq!(env.executed(), ["CREATE TABLE new_table"]);
+    assert_eq!(env.h.read(pending), 0);
+    let tables = env.h.read(|document| document.canvas_tables());
+    assert!(
+        tables.iter().any(|(_, name)| name == "new_table"),
+        "the created table stays on the diagram: {tables:?}"
+    );
+    assert!(
+        env.h
+            .read(|d| d.edit.designer.as_ref().is_some_and(|designer| {
+                designer
+                    .before()
+                    .iter()
+                    .any(|table| table.name == "new_table")
+            })),
+        "the rebuilt designer knows it as an existing table"
+    );
+}
+
+#[gpui::test]
+fn apply_changes_from_the_palette_opens_the_review_and_then_asks_for_the_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    let run = |env: &mut Env<'_>| {
+        env.h.with(|document, window, cx| {
+            assert!(document.dispatch_command(Command::SchemaApplyChanges, window, cx));
+        });
+        env.h.window.run_until_parked();
+    };
+
+    run(&mut env);
+    assert!(env.is_open(), "the first Apply changes… opens the Review");
+    assert!(!env.modal_open());
+    assert!(env.executed().is_empty(), "nothing ran");
+
+    run(&mut env);
+    assert!(env.modal_open(), "the second asks for the confirmation");
+    assert!(env.executed().is_empty(), "nothing runs before the answer");
+}
+
+#[gpui::test]
+fn apply_changes_does_nothing_in_view_mode(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.h
+        .with(|document, _, cx| document.set_edit_mode(false, cx));
+    env.h.window.run_until_parked();
+
+    let handled = env.h.with(|document, window, cx| {
+        document.dispatch_command(Command::SchemaApplyChanges, window, cx)
+    });
+    assert!(!handled, "the command is not the diagram's in View mode");
+    assert!(!env.is_open());
+}
+
+#[gpui::test]
 fn a_partly_failed_apply_keeps_the_designer_refreshes_before_and_names_the_failing_table(
     cx: &mut TestAppContext,
 ) {

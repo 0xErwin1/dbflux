@@ -90,7 +90,10 @@ impl TableAlterPlanner for Planner {
             preview: TableAlterPreview {
                 route: TableAlterRoute::Rebuild,
                 statements: vec![format!("managed {}", request.table.name)],
-                warnings: Vec::new(),
+                warnings: vec![
+                    format!("note for {}", request.table.name),
+                    "validated when execution begins".to_string(),
+                ],
                 table_atomic: true,
                 driver_managed: true,
             },
@@ -800,4 +803,66 @@ fn a_refusal_without_a_driver_chain_is_only_a_sentence() {
         ("cycle between a and b", None)
     );
     assert_eq!(split_refusal("sentence\n  "), ("sentence", None));
+}
+
+#[test]
+fn each_managed_table_keeps_the_warnings_its_own_planner_raised() {
+    let alpha = table("alpha", &["id", "name"], Vec::new());
+    let beta = table("beta", &["id", "name"], Vec::new());
+    let mut alpha_after = alpha.clone();
+    let mut beta_after = beta.clone();
+    for after in [&mut alpha_after, &mut beta_after] {
+        if let Some(columns) = after.columns.as_mut() {
+            columns[1].type_name = "bigint".to_string();
+        }
+    }
+    let before = vec![alpha, beta];
+    let changes = diff_schema(&before, &[alpha_after, beta_after]);
+    let connection = Fake::new(true, true, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let per_table: Vec<(String, Vec<String>)> = prepared
+        .managed_warnings()
+        .into_iter()
+        .map(|(table, warnings)| (table.name, warnings))
+        .collect();
+    assert_eq!(
+        per_table,
+        [
+            (
+                "alpha".to_string(),
+                vec![
+                    "note for alpha".to_string(),
+                    "validated when execution begins".to_string()
+                ]
+            ),
+            (
+                "beta".to_string(),
+                vec![
+                    "note for beta".to_string(),
+                    "validated when execution begins".to_string()
+                ]
+            ),
+        ]
+    );
+    assert_eq!(
+        prepared.warnings[..4],
+        [
+            "note for alpha",
+            "validated when execution begins",
+            "note for beta",
+            "validated when execution begins"
+        ],
+        "the flat list the schema diff shows keeps its order and content"
+    );
+    assert!(prepared.warnings[4].contains("not atomic"));
+    assert_eq!(prepared.warnings.len(), 5);
 }

@@ -98,7 +98,7 @@ impl ReviewReady {
 
 #[derive(Default)]
 pub(in crate::schema_viz) struct ReviewState {
-    pub(super) open: bool,
+    pub(in crate::schema_viz) open: bool,
     pub(super) grouping: ReviewGrouping,
     /// Position in the displayed rows.
     pub(super) cursor: usize,
@@ -125,7 +125,7 @@ pub(in crate::schema_viz) struct ReviewState {
 }
 
 impl ReviewState {
-    pub(super) fn is_applying(&self) -> bool {
+    pub(in crate::schema_viz) fn is_applying(&self) -> bool {
         self.phase == ReviewPhase::Applying
     }
 
@@ -201,21 +201,32 @@ pub(super) fn build_review(
     (ready, prepared)
 }
 
-/// What the driver says about the tables it rebuilds itself, once each. The
-/// preparation also appends a note that the changeset is not atomic when it
-/// runs as several units; the footer says that, so it is not repeated here.
-fn managed_notes(prepared: &PreparedApply) -> Vec<String> {
-    let mut warnings = prepared.warnings.clone();
-    if prepared.unit_count() > 1 {
-        warnings.pop();
-    }
-    let mut notes: Vec<String> = Vec::new();
-    for warning in warnings {
-        if !notes.contains(&warning) {
-            notes.push(warning);
-        }
-    }
-    notes
+/// What the driver says about each table it rebuilds itself, under that
+/// table. A note several tables share (the planner's generic ones) is said
+/// once, under the first table that carries it. The note that the changeset
+/// is not atomic is not a unit's: the footer says it.
+fn managed_notes(prepared: &PreparedApply) -> Vec<(TableRef, Vec<String>)> {
+    share_notes_once(prepared.managed_warnings())
+}
+
+/// Keeps each distinct note under the first table that has it.
+pub(super) fn share_notes_once(
+    per_table: Vec<(TableRef, Vec<String>)>,
+) -> Vec<(TableRef, Vec<String>)> {
+    let mut said: Vec<String> = Vec::new();
+    per_table
+        .into_iter()
+        .map(|(table, warnings)| {
+            let mut notes = Vec::new();
+            for warning in warnings {
+                if !said.contains(&warning) {
+                    said.push(warning.clone());
+                    notes.push(warning);
+                }
+            }
+            (table, notes)
+        })
+        .collect()
 }
 
 impl SchemaVizDocument {
@@ -802,6 +813,7 @@ impl SchemaVizDocument {
                     | Command::SchemaAddConstraint
                     | Command::SchemaToggleEdit
                     | Command::SchemaReviewChanges
+                    | Command::SchemaApplyChanges
                     | Command::SchemaReviewGroupBy
                     | Command::Undo
                     | Command::Cancel
@@ -816,6 +828,14 @@ impl SchemaVizDocument {
 
         match command {
             Command::SchemaReviewChanges => {
+                if self.review.open {
+                    self.request_review_apply(window, cx);
+                } else {
+                    self.open_review(window, cx);
+                }
+                Some(true)
+            }
+            Command::SchemaApplyChanges => {
                 if self.review.open {
                     self.request_review_apply(window, cx);
                 } else {

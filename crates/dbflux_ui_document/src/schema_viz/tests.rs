@@ -2252,20 +2252,61 @@ fn fit_shrinks_a_wide_diagram_to_the_viewport() {
 }
 
 #[test]
+fn fit_centers_a_diagram_smaller_than_the_view() {
+    let viewport = Size::new(px(1200.0), px(800.0));
+    let (zoom, pan) = super::view::centered_fit((100.0, 50.0, 1000.0, 450.0), viewport, 1.0)
+        .expect("a measured viewport fits");
+
+    assert_eq!(zoom, 1.0);
+    let left = f32::from(pan.x) + 100.0 * zoom;
+    let right = 1200.0 - (f32::from(pan.x) + 1000.0 * zoom);
+    let top = f32::from(pan.y) + 50.0 * zoom;
+    let bottom = 800.0 - (f32::from(pan.y) + 450.0 * zoom);
+    assert!((left - right).abs() < 0.01, "left {left} right {right}");
+    assert!((top - bottom).abs() < 0.01, "top {top} bottom {bottom}");
+    assert!(top > 48.0, "not pinned to the top: {top}");
+}
+
+#[test]
+fn fit_keeps_the_margin_when_the_diagram_is_larger_than_the_view() {
+    let viewport = Size::new(px(1000.0), px(800.0));
+    let (zoom, pan) =
+        super::view::centered_fit((-200.0, 0.0, 1800.0, 400.0), viewport, 1.0).expect("fits");
+
+    let left = f32::from(pan.x) - 200.0 * zoom;
+    let right = 1000.0 - (f32::from(pan.x) + 1800.0 * zoom);
+    assert!(left >= 47.9 && right >= 47.9, "margins {left} / {right}");
+}
+
+#[test]
 fn fit_waits_for_a_measured_viewport() {
     let unmeasured = Size::new(px(0.0), px(0.0));
     assert!(fit_diagram((0.0, 0.0, 100.0, 100.0), unmeasured, 1.0).is_none());
 }
 
 #[test]
-fn tab_title_names_the_database_then_schema() {
+fn tab_title_names_the_connection_then_schema() {
     assert_eq!(
-        SchemaVizDocument::tab_title(None, Some("shop")),
+        SchemaVizDocument::tab_title(None, Some("shop"), Some("shop")),
+        "shop \u{b7} schema",
+        "a database named like its connection is said once"
+    );
+    assert_eq!(
+        SchemaVizDocument::tab_title(None, Some("shop"), None),
         "shop \u{b7} schema"
     );
     assert_eq!(
-        SchemaVizDocument::tab_title(Some("orders"), Some("shop")),
-        "orders \u{b7} schema"
+        SchemaVizDocument::tab_title(None, Some("shop-db"), Some("analytics")),
+        "shop-db \u{b7} analytics \u{b7} schema",
+        "diagrams of two databases of one connection keep distinct titles"
+    );
+    assert_eq!(
+        SchemaVizDocument::tab_title(Some("orders"), Some("shop"), Some("main")),
+        "orders \u{b7} shop \u{b7} main \u{b7} schema"
+    );
+    assert_eq!(
+        SchemaVizDocument::tab_title(None, None, None),
+        "database \u{b7} schema"
     );
 }
 
@@ -2336,4 +2377,24 @@ fn a_foreign_key_anchors_on_its_column_row_or_the_body_top() {
         body_top
     );
     assert_eq!(row_anchor_y(&columns, None), body_top);
+}
+
+#[test]
+fn a_focused_diagram_without_a_database_is_not_called_global_in_the_task_row() {
+    let focused = SchemaVizMode::Focused {
+        table: "orders".to_owned(),
+        schema: None,
+    };
+    assert_eq!(
+        SchemaVizDocument::task_scope_label(&None, &focused),
+        "orders"
+    );
+    assert_eq!(
+        SchemaVizDocument::task_scope_label(&Some("shop".to_owned()), &focused),
+        "shop"
+    );
+    assert_eq!(
+        SchemaVizDocument::task_scope_label(&None, &SchemaVizMode::Global),
+        "global"
+    );
 }

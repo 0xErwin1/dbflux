@@ -94,6 +94,30 @@ impl SchemaVizDocument {
         Err(refusal)
     }
 
+    /// Whether the Add constraint control works on the selected table: it
+    /// does on a table created in this changeset (the constraints are part of
+    /// its `CREATE TABLE`) and on an existing table when the connection can
+    /// add at least one of the kinds the chooser lists.
+    pub(in crate::schema_viz) fn add_constraint_gate(&self, cx: &gpui::App) -> Result<(), String> {
+        let caps = self
+            .edit_access(cx)
+            .map_err(super::super::EditUnavailable::reason)?;
+        let is_new = self
+            .selected_table_ref()
+            .is_some_and(|table| self.is_new_table(&table));
+        if is_new
+            || super::keyboard::CHOOSER_KINDS
+                .iter()
+                .any(|class| caps.can_change_constraint(*class, true, false))
+        {
+            Ok(())
+        } else {
+            Err(dbflux_i18n::t!(
+                "document.schema_viz.edit.unavailable.constraints_existing"
+            ))
+        }
+    }
+
     /// `is_new` says the constraint itself, or its whole table, is new in this
     /// changeset.
     pub(in crate::schema_viz) fn constraint_gate(

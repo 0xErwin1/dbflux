@@ -445,7 +445,10 @@ fn a_table_the_driver_rebuilds_shows_its_statements_once() {
         None,
         &ReviewOptions {
             show_schema: true,
-            managed_notes: vec!["the driver executes the prepared plan".to_string()],
+            managed_notes: vec![(
+                TableRef::with_schema("public", "parent"),
+                vec!["the driver executes the prepared plan".to_string()],
+            )],
         },
     );
 
@@ -669,4 +672,71 @@ fn each_row_points_at_the_column_or_constraint_it_changes() {
         target_of(&model, "Drop foreign key fk_a"),
         ReviewTarget::Constraint(ConstraintClass::ForeignKey, Some("fk_a".to_string()))
     );
+}
+
+#[test]
+fn a_note_that_several_tables_share_is_said_once_under_the_first() {
+    let alpha = TableRef::with_schema("public", "alpha");
+    let beta = TableRef::with_schema("public", "beta");
+    let shared = "validated when execution begins".to_string();
+
+    let notes = super::super::share_notes_once(vec![
+        (
+            alpha.clone(),
+            vec!["alpha only".to_string(), shared.clone()],
+        ),
+        (beta.clone(), vec!["beta only".to_string(), shared.clone()]),
+    ]);
+
+    assert_eq!(
+        notes,
+        [
+            (alpha, vec!["alpha only".to_string(), shared]),
+            (beta, vec!["beta only".to_string()]),
+        ]
+    );
+}
+
+#[test]
+fn each_rebuilt_table_shows_only_its_own_notes() {
+    let before = vec![
+        table("alpha", &["id", "name"], Vec::new()),
+        table("beta", &["id", "name"], Vec::new()),
+    ];
+    let mut after = before.clone();
+    for table in &mut after {
+        table.columns.as_mut().unwrap()[1].type_name = "bigint".to_string();
+    }
+    let changes = diff_schema(&before, &after);
+    let analysis = analyze_changeset_with(&driver(&Recording, true), &before, &changes, &[]);
+    let alpha = TableRef::with_schema("public", "alpha");
+    let beta = TableRef::with_schema("public", "beta");
+
+    let model = ReviewModel::build(
+        &changes,
+        &analysis,
+        &[
+            (alpha.clone(), vec!["REBUILD alpha".to_string()]),
+            (beta.clone(), vec!["REBUILD beta".to_string()]),
+        ],
+        None,
+        &ReviewOptions {
+            show_schema: true,
+            managed_notes: vec![
+                (alpha, vec!["alpha note".to_string()]),
+                (beta, vec!["beta note".to_string()]),
+            ],
+        },
+    );
+
+    let notes_of = |name: &str| {
+        model
+            .rows()
+            .iter()
+            .filter(|row| row.table.name == name)
+            .flat_map(|row| row.notes.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(notes_of("alpha"), ["alpha note"]);
+    assert_eq!(notes_of("beta"), ["beta note"]);
 }

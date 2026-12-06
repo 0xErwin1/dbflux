@@ -51,14 +51,7 @@ impl SchemaVizDocument {
     /// Whether table names carry their schema. A diagram whose tables all live
     /// in one schema is that schema's own diagram, so the prefix says nothing.
     pub(super) fn shows_schema_prefix(&self) -> bool {
-        let Some(graph) = &self.graph else {
-            return false;
-        };
-        let mut schemas = graph.nodes().map(|(_, node)| node.id.schema.as_ref());
-        match schemas.next() {
-            Some(first) => schemas.any(|schema| schema != first),
-            None => false,
-        }
+        self.graph.as_ref().is_some_and(graph_spans_schemas)
     }
 
     pub(super) fn render_nodes(
@@ -252,7 +245,7 @@ impl SchemaVizDocument {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.review.focused = false;
+                    this.take_keyboard_for_canvas(window, cx);
                     if event.click_count >= 2 {
                         this.selected_node = Some(node_idx_clone);
                         this.open_schema_inspector(node_idx_clone, cx);
@@ -474,5 +467,14 @@ impl SchemaVizDocument {
                     }),
                 )
             })
+    }
+}
+
+/// Whether the tables of `graph` live in more than one schema.
+pub(super) fn graph_spans_schemas(graph: &dbflux_schema_viz::graph::SchemaGraph) -> bool {
+    let mut schemas = graph.nodes().map(|(_, node)| node.id.schema.as_ref());
+    match schemas.next() {
+        Some(first) => schemas.any(|schema| schema != first),
+        None => false,
     }
 }

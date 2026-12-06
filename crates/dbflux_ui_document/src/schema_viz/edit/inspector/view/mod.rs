@@ -310,7 +310,7 @@ impl Render for EditInspector {
                 .into_any_element();
         };
 
-        let (model, form, row_cursor, cell_cursor, focused, editing, confirm, chooser) = {
+        let (model, form, row_cursor, cell_cursor, focused, editing, confirm, chooser, show_schema) = {
             let doc = document.read(cx);
             let state = &doc.edit.inspector;
             (
@@ -322,6 +322,7 @@ impl Render for EditInspector {
                 state.editing.clone(),
                 state.confirm_drop.clone(),
                 state.chooser,
+                doc.shows_schema_prefix(),
             )
         };
         let Some(model) = model else {
@@ -333,7 +334,7 @@ impl Render for EditInspector {
 
         let header = match &form {
             Some(form) => self.render_form_header(form, &theme, cx),
-            None => self.render_header(&model, editing.as_ref(), &theme, cx),
+            None => self.render_header(&model, show_schema, editing.as_ref(), &theme, cx),
         };
         let body = match form {
             Some(form) => self.render_form(&model, &form, &theme, cx),

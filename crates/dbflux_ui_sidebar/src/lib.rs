@@ -2237,6 +2237,9 @@ impl Sidebar {
         else {
             return;
         };
+        // A connection with one database lists no database node, so its
+        // tables carry none: the designer is opened on the connection's own.
+        let database = database.or_else(|| self.single_database_name(item_id, cx));
         cx.emit(SidebarEvent::EditTableStructure {
             profile_id,
             database,

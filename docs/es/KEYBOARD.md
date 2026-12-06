@@ -513,6 +513,7 @@ Aplicar sigue pidiendo la misma confirmación que el botón.
 | `Alt` + `h` / `j` / `k` / `l` (o flechas)   | Mover la tabla seleccionada                                 |
 | `r` / `s` / `c`                             | Diseño De izquierda a derecha / Copo de nieve / Compacto    |
 | `m`                                         | Abrir menú contextual: acercar / alejar, restablecer la vista al 100%, ajustar a la vista, disposición, reorganizar las tablas, copiar como DBML o SQL, mostrar tipos de columna, mostrar índices y, con una tabla seleccionada, inspeccionar y enfocar |
+| `/`                                         | Buscar una tabla por nombre: escribe para filtrar, `Up` / `Down` para elegir, `Enter` la selecciona, la centra y acerca la vista si está alejada, `Escape` cancela |
 | `Escape`                                    | Quitar la selección                                         |
 
 En el modo de edición (consulta [Modo de edición](SCHEMA_BROWSER.md#modo-de-edición-el-diseñador-de-esquemas)) el diagrama también acepta estas teclas. Cada una explica el motivo cuando la conexión no puede hacerlo.
@@ -526,6 +527,7 @@ En el modo de edición (consulta [Modo de edición](SCHEMA_BROWSER.md#modo-de-ed
 | `Shift+d` | Descartar todos los cambios pendientes (pregunta antes) |
 | `Ctrl+Enter` | Abrir Revisar cambios; con la revisión abierta, aplicarlos |
 | `g` | En la revisión, agrupar por tabla o por orden de aplicación |
+| Paleta de comandos | **Esquema:** Diseñar esquema…, Cambiar entre Ver y Editar, Agregar tabla, Agregar columna, Crear clave foránea, Renombrar tabla, Buscar tabla…, Revisar cambios, Aplicar cambios… y Descartar cambios. Una entrada solo aparece cuando aplica: las de edición solo en modo de edición, y las que necesitan una tabla seleccionada o cambios pendientes solo entonces |
 | `Ctrl+l` / `Ctrl+h` | Pasar del diagrama al inspector de la tabla / volver |
 | `a` / `c` / `d` / `u` (inspector) | Agregar una columna / agregar una restricción / eliminar la fila / revertir la fila |
 

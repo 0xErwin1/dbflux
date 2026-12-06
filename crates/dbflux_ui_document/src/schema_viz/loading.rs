@@ -48,6 +48,18 @@ impl SchemaVizDocument {
         }
     }
 
+    /// What the task row names: the database, else the focal table; "global"
+    /// only for a whole-database diagram that has no database to name.
+    pub(super) fn task_scope_label(database: &Option<String>, mode: &SchemaVizMode) -> String {
+        database
+            .clone()
+            .or_else(|| match mode {
+                SchemaVizMode::Focused { table, .. } => Some(table.clone()),
+                SchemaVizMode::Global => None,
+            })
+            .unwrap_or_else(|| dbflux_i18n::t!("document.schema_viz.task.global_scope"))
+    }
+
     /// Spawns the background loading task for schema data.
     pub(super) fn spawn_loading(
         &mut self,
@@ -59,9 +71,7 @@ impl SchemaVizDocument {
     ) {
         // Register the task with the TasksPanel before spawning
         let (task_id, cancel_token) = {
-            let database_label = database
-                .clone()
-                .unwrap_or_else(|| dbflux_i18n::t!("document.schema_viz.task.global_scope"));
+            let database_label = Self::task_scope_label(&database, &mode);
             let description =
                 dbflux_i18n::t!("document.schema_viz.task.load", database = database_label);
             let target = TaskTarget {

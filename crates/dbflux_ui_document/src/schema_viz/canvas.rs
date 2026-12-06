@@ -310,8 +310,8 @@ impl SchemaVizDocument {
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _cx| {
-                    this.review.focused = false;
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.take_keyboard_for_canvas(window, cx);
                     if event.click_count == 1 && this.dragging_node.is_none() {
                         this.is_panning = true;
                         this.pan_start = event.position;
@@ -460,6 +460,7 @@ impl SchemaVizDocument {
 
         // Context menu overlay (rendered via app's standard component)
         let review_panel = self.render_review_panel(cx);
+        let table_picker = self.render_table_picker(cx);
         let context_menu = self.render_context_menu(cx);
 
         // Track panel origin for context menu positioning (same pattern as
@@ -486,6 +487,7 @@ impl SchemaVizDocument {
             .child(viewport)
             .children(review_panel)
             .child(self.confirm_modal.clone())
+            .children(table_picker)
             .when_some(context_menu, |d, menu| d.child(menu))
     }
 }

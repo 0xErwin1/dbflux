@@ -783,6 +783,10 @@ fn schema_viz_layer_keeps_the_diagram_keys() {
             KeyChord::new("g", Modifiers::none()),
             Command::SchemaReviewGroupBy,
         ),
+        (
+            KeyChord::new("/", Modifiers::none()),
+            Command::SchemaFindTable,
+        ),
     ];
 
     let directions = [

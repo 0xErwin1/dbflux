@@ -3836,6 +3836,7 @@ document:
         not_relational: "架构编辑仅适用于关系型数据库。"
         no_ddl: "此驱动无法生成架构变更。"
         constraints_existing: "此驱动无法更改现有表的约束。新表仍可声明其约束。"
+        focused: "表在整个数据库的架构图中编辑。请使用“设计 Schema…”或“编辑结构…”打开它。"
         columns_existing: "此驱动无法向现有表添加列。"
         create_table: "此驱动无法创建表。"
         select_table: "请先选择一个表。"
@@ -3941,6 +3942,7 @@ document:
         columns: "列"
         constraints: "约束"
         add_constraint: "添加约束"
+        constraints_locked: "约束已锁定"
         footer: "编辑会暂存在图表上。在应用之前不会执行任何操作。"
         none: "无"
         revert: "还原"
@@ -4009,6 +4011,10 @@ document:
       compact: 紧凑
       left_right: 从左到右
       snowflake: 雪花
+    find:
+      title: "查找表"
+      placeholder: "按名称查找表…"
+      no_match: "没有与“%{query}”匹配的表"
     menu:
       copy_as: 复制为
       copy_as_dbml: 复制为 DBML
@@ -4722,8 +4728,8 @@ modals:
   mutation_confirm:
     title: 确认变更
     sample_unavailable: 示例预览不可用
-    type_to_confirm_label: 输入表名以确认：
-    type_to_confirm_placeholder: 输入表名以确认
+    type_to_confirm_label: "输入 %{text} 以确认："
+    type_to_confirm_placeholder: "输入以确认"
     opt_in_label: 我了解此操作将修改数据
     cancel: 取消
     confirm: 确认
@@ -4960,6 +4966,12 @@ palette:
       name: "架构: 查看更改"
     schema_discard_changes:
       name: "架构: 放弃更改"
+    schema_design:
+      name: "架构: 设计 Schema…"
+    schema_find_table:
+      name: "架构: 查找表…"
+    schema_apply_changes:
+      name: "架构: 应用更改…"
   category:
     editor: 编辑器
     schema: 架构
@@ -5433,6 +5445,9 @@ settings:
       schema_add_column: 添加列
       schema_foreign_key: 创建外键
       schema_discard_changes: 放弃架构变更
+      schema_design: "设计 Schema"
+      schema_find_table: "查找表"
+      schema_apply_changes: "应用架构更改"
       schema_add_constraint: "添加约束"
       schema_rename_table: "重命名表"
       schema_revert_row: "还原行"

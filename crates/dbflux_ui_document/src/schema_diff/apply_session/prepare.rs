@@ -38,7 +38,12 @@ pub struct PreparedApply {
     pub(super) legacy: Option<LegacyUnit>,
     pub plan: ApplyPlan,
     pub preview: String,
+    /// Every warning of the apply, the units' own first and then what the
+    /// apply as a whole adds. The schema diff shows this list.
     pub warnings: Vec<String>,
+    /// What each unit's own driver or planner says, aligned with `units`, so
+    /// a consumer can attribute a note to the table that raised it.
+    pub(super) unit_warnings: Vec<Vec<String>>,
     /// Whether a failure leaves nothing applied: a single unit that is
     /// transactional.
     pub atomic: bool,
@@ -70,6 +75,18 @@ impl PreparedApply {
             .iter()
             .skip(skip)
             .map(|unit| (unit.table().clone(), unit.preview_statements()))
+            .collect()
+    }
+
+    /// What the driver's planner says about each table it rebuilds itself,
+    /// beside the table, in the order of `managed_previews`.
+    pub fn managed_warnings(&self) -> Vec<(TableRef, Vec<String>)> {
+        let skip = usize::from(self.legacy.is_some());
+        self.units
+            .iter()
+            .zip(&self.unit_warnings)
+            .skip(skip)
+            .map(|(unit, warnings)| (unit.table().clone(), warnings.clone()))
             .collect()
     }
 
@@ -153,10 +170,9 @@ pub fn prepare_changeset(
         .iter()
         .flat_map(FrozenDdlApply::preview_statements)
         .collect();
-    let mut warnings: Vec<String> = units
-        .iter()
-        .flat_map(FrozenDdlApply::preview_warnings)
-        .collect();
+    let unit_warnings: Vec<Vec<String>> =
+        units.iter().map(FrozenDdlApply::preview_warnings).collect();
+    let mut warnings: Vec<String> = unit_warnings.iter().flatten().cloned().collect();
     if units.len() > 1 {
         warnings.push(format!(
             "the changeset is not atomic: it runs as {} separate units (the ordered statements, then each driver-managed table rebuild), and a failure does not roll back a unit that already committed",
@@ -171,6 +187,7 @@ pub fn prepare_changeset(
         preview: preview_text(&statements),
         plan: built.plan,
         warnings,
+        unit_warnings,
         atomic,
     })
 }

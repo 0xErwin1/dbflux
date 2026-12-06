@@ -89,7 +89,8 @@ pub(in crate::schema_viz) struct ReviewOptions {
     pub(in crate::schema_viz) show_schema: bool,
     /// What the driver says about the tables it rebuilds itself; shown under
     /// the first row of each of those tables.
-    pub(in crate::schema_viz) managed_notes: Vec<String>,
+    /// The driver's notes of each table it rebuilds itself.
+    pub(in crate::schema_viz) managed_notes: Vec<(TableRef, Vec<String>)>,
 }
 
 /// A whole-table action, which marks its group.
@@ -460,7 +461,11 @@ impl Builder {
 
     /// The DDL of a table the driver rebuilds in one unit belongs to the
     /// first of its rows; the others point at it.
-    fn attach_rebuilds(&mut self, previews: &[(TableRef, Vec<String>)], notes: &[String]) {
+    fn attach_rebuilds(
+        &mut self,
+        previews: &[(TableRef, Vec<String>)],
+        notes: &[(TableRef, Vec<String>)],
+    ) {
         for (table, statements) in previews {
             let mut rows = self
                 .rows
@@ -468,7 +473,11 @@ impl Builder {
                 .filter(|row| row.kind == RowKind::Staged && &row.table == table);
             if let Some(first) = rows.next() {
                 first.statements = statements.clone();
-                first.notes = notes.to_vec();
+                first.notes = notes
+                    .iter()
+                    .find(|(noted, _)| noted == table)
+                    .map(|(_, notes)| notes.clone())
+                    .unwrap_or_default();
             }
             for row in rows {
                 row.shares_rebuild = true;

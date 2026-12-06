@@ -1,4 +1,5 @@
 pub mod inspector;
+pub mod palette;
 pub mod pane;
 mod routing;
 
@@ -30,6 +31,7 @@ mod context_menu;
 mod edges;
 mod edit;
 mod export;
+mod find;
 mod loading;
 mod nodes;
 mod relations;
@@ -74,6 +76,12 @@ pub enum SchemaVizMode {
 struct SchemaVizRegistry(std::collections::HashMap<DocumentId, WeakEntity<SchemaVizDocument>>);
 
 impl Global for SchemaVizRegistry {}
+
+/// The width the workspace rail needs for `content` when it is the schema
+/// designer's inspector (artboard 03: 460 px); `None` for any other content.
+pub fn inspector_min_width(content: &AnyView) -> Option<Pixels> {
+    edit::inspector_min_width(content)
+}
 
 /// The diagram document behind tab `id`, while it is open.
 pub fn schema_viz_document(id: DocumentId, cx: &App) -> Option<Entity<SchemaVizDocument>> {
@@ -157,6 +165,8 @@ pub struct SchemaVizDocument {
     _schema_inspector_subscription: Option<Subscription>,
     // Edit mode of the diagram: the designer session and what it draws.
     edit: edit::EditState,
+    // The Find table picker, while it is open.
+    table_picker: Option<find::OpenTablePicker>,
     // Review and Apply of the pending changes.
     review: edit::ReviewState,
     confirm_modal: Entity<dbflux_components::modals::ModalMutationConfirmHard>,
@@ -171,16 +181,40 @@ impl SchemaVizDocument {
         }
     }
 
-    /// Tab title: the focal table in focused mode, otherwise the database.
-    pub(crate) fn title(&self) -> String {
-        Self::tab_title(self.table_name(), self.database.as_deref())
+    /// Tab title: the focal table in focused mode, the connection and, when
+    /// it is not the connection's own name, the database, then "schema".
+    pub(crate) fn title(&self, cx: &App) -> String {
+        let connection = self
+            .app_state
+            .read(cx)
+            .connections()
+            .get(&self.profile_id)
+            .map(|connected| connected.profile.name.clone());
+        Self::tab_title(
+            self.table_name(),
+            connection.as_deref(),
+            self.database.as_deref(),
+        )
     }
 
-    /// "shop · schema": the focal table, else the database, then "schema".
-    pub(crate) fn tab_title(table: Option<&str>, database: Option<&str>) -> String {
-        let name = match table.or(database) {
-            Some(name) => name.to_string(),
-            None => dbflux_i18n::t!("document.schema_viz.view.title_default_database"),
+    /// "orders · shop · schema": the focal table, the connection, the
+    /// database when it adds something, then "schema". Two diagrams of the
+    /// same connection stay apart by their database.
+    pub(crate) fn tab_title(
+        table: Option<&str>,
+        connection: Option<&str>,
+        database: Option<&str>,
+    ) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in [table, connection, database].into_iter().flatten() {
+            if !parts.iter().any(|seen| seen.eq_ignore_ascii_case(part)) {
+                parts.push(part);
+            }
+        }
+        let name = if parts.is_empty() {
+            dbflux_i18n::t!("document.schema_viz.view.title_default_database")
+        } else {
+            parts.join(" \u{b7} ")
         };
 
         dbflux_i18n::t!("document.schema_viz.view.title", name = name)
@@ -277,6 +311,7 @@ impl SchemaVizDocument {
             schema_inspector_title: None,
             _schema_inspector_subscription: None,
             edit: edit::EditState::default(),
+            table_picker: None,
             review: edit::ReviewState::default(),
             confirm_modal,
         };
@@ -349,6 +384,10 @@ impl SchemaVizDocument {
     pub fn active_context(&self) -> ContextId {
         if self.context_menu.is_some() {
             ContextId::ContextMenu
+        } else if self.table_picker.is_some() {
+            // The picker's search field takes the typed letters, so the
+            // diagram's single-key commands stay out of the way.
+            ContextId::TextInput
         } else if let Some(context) = self.inspector_context() {
             context
         } else {

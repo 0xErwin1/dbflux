@@ -359,6 +359,15 @@ impl ModalMutationConfirmHard {
     }
 }
 
+/// The label above the confirmation field. It names the text the field
+/// expects: a table name for a data change, a fixed word for a schema apply.
+fn type_to_confirm_label(expected: &str) -> String {
+    dbflux_i18n::t!(
+        "modals.mutation_confirm.type_to_confirm_label",
+        text = expected
+    )
+}
+
 impl EventEmitter<MutationConfirmOutcome> for ModalMutationConfirmHard {}
 
 impl Render for ModalMutationConfirmHard {
@@ -377,6 +386,7 @@ impl Render for ModalMutationConfirmHard {
         let sample_rows = request.sample_rows.clone();
         let sample_columns = request.sample_columns.clone();
         let require_opt_in = request.require_opt_in;
+        let expected_text = request.type_to_confirm.clone();
         let confirm_enabled = self.confirm_enabled();
         let opt_in_checked = self.opt_in_checked;
 
@@ -443,7 +453,7 @@ impl Render for ModalMutationConfirmHard {
 
         // TypeToConfirm input
         body = body.child(modal_field(
-            dbflux_i18n::t!("modals.mutation_confirm.type_to_confirm_label"),
+            type_to_confirm_label(&expected_text),
             div()
                 .font_family(crate::fonts::editor_family(cx))
                 .child(crate::controls::Input::new(&self.confirm_input).w_full()),
@@ -544,6 +554,31 @@ mod tests {
                 "es missing for {key}, got {es:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_confirmation_label_names_the_text_the_field_expects() {
+        for expected in ["APPLY", "orders"] {
+            for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
+                let label = dbflux_i18n::t!(
+                    "modals.mutation_confirm.type_to_confirm_label",
+                    locale = locale,
+                    text = expected
+                );
+                assert!(
+                    label.contains(expected),
+                    "{locale} label {label:?} must name {expected:?}"
+                );
+            }
+        }
+        assert_eq!(
+            super::type_to_confirm_label("APPLY"),
+            "Type APPLY to confirm:"
+        );
+        assert!(
+            !super::type_to_confirm_label("APPLY").contains("table name"),
+            "a schema apply does not ask for a table name"
+        );
     }
 
     #[test]

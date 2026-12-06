@@ -3833,6 +3833,7 @@ document:
         not_relational: "A edição de esquema só está disponível para bancos relacionais."
         no_ddl: "Este driver não consegue gerar alterações de esquema."
         constraints_existing: "Este driver não consegue alterar restrições de uma tabela existente. Tabelas novas ainda podem declarar as suas."
+        focused: "As tabelas são editadas no diagrama de esquema de todo o banco de dados. Use Projetar schema… ou Editar estrutura… para abri-lo."
         columns_existing: "Este driver não consegue adicionar colunas a uma tabela existente."
         create_table: "Este driver não consegue criar tabelas."
         select_table: "Selecione uma tabela primeiro."
@@ -3938,6 +3939,7 @@ document:
         columns: "Colunas"
         constraints: "Restrições"
         add_constraint: "Adicionar restrição"
+        constraints_locked: "As restrições estão bloqueadas"
         footer: "As edições ficam preparadas no diagrama. Nada é executado até Aplicar."
         none: "nenhum"
         revert: "Reverter"
@@ -4006,6 +4008,10 @@ document:
       compact: Compacto
       left_right: Da esquerda para a direita
       snowflake: Floco de neve
+    find:
+      title: "Localizar tabela"
+      placeholder: "Localize uma tabela pelo nome…"
+      no_match: "Nenhuma tabela corresponde a \"%{query}\""
     menu:
       copy_as: Copiar como
       copy_as_dbml: Copiar como DBML
@@ -4716,8 +4722,8 @@ modals:
   mutation_confirm:
     title: Confirmar alteração
     sample_unavailable: Pré-visualização de amostra indisponível
-    type_to_confirm_label: "Digite o nome da tabela para confirmar:"
-    type_to_confirm_placeholder: Digite o nome da tabela para confirmar
+    type_to_confirm_label: "Digite %{text} para confirmar:"
+    type_to_confirm_placeholder: "Digite para confirmar"
     opt_in_label: Entendo que esta operação modificará dados
     cancel: Cancelar
     confirm: Confirmar
@@ -4954,6 +4960,12 @@ palette:
       name: "Esquema: Revisar alterações"
     schema_discard_changes:
       name: "Esquema: Descartar alterações"
+    schema_design:
+      name: "Esquema: Projetar schema…"
+    schema_find_table:
+      name: "Esquema: Localizar tabela…"
+    schema_apply_changes:
+      name: "Esquema: Aplicar alterações…"
   category:
     editor: Editor
     schema: Esquema
@@ -5426,6 +5438,9 @@ settings:
       schema_add_column: Adicionar coluna
       schema_foreign_key: Criar chave estrangeira
       schema_discard_changes: Descartar alterações de esquema
+      schema_design: "Projetar schema"
+      schema_find_table: "Localizar tabela"
+      schema_apply_changes: "Aplicar alterações do esquema"
       schema_add_constraint: "Adicionar restrição"
       schema_rename_table: "Renomear tabela"
       schema_revert_row: "Reverter linha"

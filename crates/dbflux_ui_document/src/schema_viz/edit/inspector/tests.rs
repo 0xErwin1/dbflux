@@ -1507,3 +1507,153 @@ fn a_dropped_last_row_does_not_touch_the_bottom_of_its_table(cx: &mut TestAppCon
         "the tinted row leaves room above the border: row {row:?} in node {node:?}"
     );
 }
+
+#[gpui::test]
+fn a_connection_that_cannot_change_constraints_says_so_up_front(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, SQLITE_LIKE, vec![customers(), with_check()]);
+    mount_inspector(&mut harness);
+
+    let reason = "This driver cannot change constraints on an existing table. New tables can still declare their constraints.";
+    assert_eq!(
+        harness.gates(|document, cx| document.add_constraint_gate(cx)),
+        Err(reason.to_owned()),
+        "the gate says why"
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-inspector-constraints-locked")
+            .is_some(),
+        "the constraints section carries the inline banner"
+    );
+
+    harness.with(|document, _, cx| document.open_chooser(cx));
+    harness.window.run_until_parked();
+    assert_eq!(
+        harness.read(|document| document.edit.inspector.chooser),
+        None,
+        "no chooser opens just to fail afterwards"
+    );
+    assert!(
+        harness.read(|document| document.pending_toast.is_none()),
+        "and no toast: the banner already says why"
+    );
+}
+
+#[gpui::test]
+fn the_constraint_rows_of_an_existing_table_cannot_be_edited_when_the_connection_cannot_change_them(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, SQLITE_LIKE, vec![customers(), with_check()]);
+    mount_inspector(&mut harness);
+    let check_row = harness
+        .model()
+        .constraints
+        .iter()
+        .position(|row| row.class == ConstraintClass::Check)
+        .expect("the check is listed")
+        + harness.model().columns.len();
+
+    harness.with(move |document, _, cx| {
+        document.edit.inspector.row = check_row;
+        document.activate_cursor(cx);
+    });
+    harness.window.run_until_parked();
+
+    assert!(
+        harness.read(|document| document.edit.inspector.form.is_none()),
+        "Enter on a locked row opens no form"
+    );
+    assert!(harness.read(|document| document.pending_toast.is_none()));
+    assert_eq!(harness.pending(), 0);
+}
+
+#[gpui::test]
+fn add_constraint_stays_available_where_the_connection_can_change_constraints(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), with_check()]);
+    mount_inspector(&mut harness);
+
+    assert_eq!(
+        harness.gates(|document, cx| document.add_constraint_gate(cx)),
+        Ok(())
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-inspector-constraints-locked")
+            .is_none(),
+        "no banner when constraints can be changed"
+    );
+    harness.with(|document, _, cx| document.open_chooser(cx));
+    assert_eq!(
+        harness.read(|document| document.edit.inspector.chooser),
+        Some(0)
+    );
+}
+
+#[gpui::test]
+fn a_new_table_keeps_add_constraint_on_a_connection_that_locks_existing_ones(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, SQLITE_LIKE, vec![customers(), orders()]);
+    harness.with(|document, _, cx| document.add_table(cx));
+    harness.with(|document, _, cx| document.commit_cell_edit(cx));
+    mount_inspector_on_selection(&mut harness);
+
+    assert_eq!(
+        harness.gates(|document, cx| document.add_constraint_gate(cx)),
+        Ok(()),
+        "a new table declares its constraints in CREATE TABLE"
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-inspector-constraints-locked")
+            .is_none()
+    );
+}
+
+fn mount_inspector_on_selection(harness: &mut Harness<'_>) {
+    let document = harness.document.clone();
+    let host = harness.host.clone();
+    harness.window.update(|_, cx| {
+        let inspector = cx.new(|cx| EditInspector::new(document.downgrade(), cx));
+        host.update(cx, |host, cx| {
+            host.inspector = Some(inspector.into());
+            cx.notify();
+        });
+    });
+    harness.with(|document, _, cx| {
+        if let Some(node) = document.selected_node {
+            document.open_schema_inspector(node, cx);
+        }
+    });
+    harness.window.run_until_parked();
+}
+
+#[gpui::test]
+fn the_edit_inspector_asks_the_rail_for_the_artboard_width(cx: &mut TestAppContext) {
+    let harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    let document = harness.document.clone();
+    let inspector: gpui::AnyView = harness.window.update(|_, cx| {
+        cx.new(|cx| EditInspector::new(document.downgrade(), cx))
+            .into()
+    });
+
+    assert_eq!(
+        crate::schema_viz::inspector_min_width(&inspector),
+        Some(gpui::px(460.0)),
+        "03 draws the edit inspector 460 px wide"
+    );
+
+    let other: gpui::AnyView = harness
+        .window
+        .update(|_, cx| cx.new(|_| gpui::Empty).into());
+    assert_eq!(
+        crate::schema_viz::inspector_min_width(&other),
+        None,
+        "the rails of other documents keep their width"
+    );
+}

@@ -1382,6 +1382,8 @@ fn schema_viz_layer() -> KeymapLayer {
         // Opens the Review panel; with it open, applies what it lists.
         ("enter", Modifiers::ctrl(), Command::SchemaReviewChanges),
         ("g", Modifiers::none(), Command::SchemaReviewGroupBy),
+        // Find a table by name and focus it, in View and Edit.
+        ("/", Modifiers::none(), Command::SchemaFindTable),
         ("enter", Modifiers::none(), Command::Execute),
         // Into the inspector of the selected table; Ctrl+H comes back.
         ("l", Modifiers::ctrl(), Command::FocusRight),

@@ -3836,6 +3836,7 @@ document:
         not_relational: "스키마 편집은 관계형 데이터베이스에서만 사용할 수 있습니다."
         no_ddl: "이 드라이버는 스키마 변경을 생성할 수 없습니다."
         constraints_existing: "이 드라이버는 기존 테이블의 제약 조건을 변경할 수 없습니다. 새 테이블은 제약 조건을 선언할 수 있습니다."
+        focused: "테이블은 전체 데이터베이스의 스키마 다이어그램에서 편집합니다. 스키마 설계… 또는 구조 편집…으로 여세요."
         columns_existing: "이 드라이버는 기존 테이블에 열을 추가할 수 없습니다."
         create_table: "이 드라이버는 테이블을 만들 수 없습니다."
         select_table: "먼저 테이블을 선택하세요."
@@ -3941,6 +3942,7 @@ document:
         columns: "열"
         constraints: "제약 조건"
         add_constraint: "제약 조건 추가"
+        constraints_locked: "제약 조건이 잠겨 있습니다"
         footer: "변경 내용은 다이어그램에 준비됩니다. 적용하기 전에는 아무것도 실행되지 않습니다."
         none: "없음"
         revert: "되돌리기"
@@ -4009,6 +4011,10 @@ document:
       compact: 컴팩트
       left_right: 왼쪽에서 오른쪽
       snowflake: 스노우플레이크
+    find:
+      title: "테이블 찾기"
+      placeholder: "이름으로 테이블 찾기…"
+      no_match: "\"%{query}\"와(과) 일치하는 테이블이 없습니다"
     menu:
       copy_as: 다른 형식으로 복사
       copy_as_dbml: DBML로 복사
@@ -4722,8 +4728,8 @@ modals:
   mutation_confirm:
     title: 변경 확인
     sample_unavailable: 샘플 미리보기를 사용할 수 없습니다
-    type_to_confirm_label: "확인하려면 테이블 이름을 입력하세요:"
-    type_to_confirm_placeholder: 확인하려면 테이블 이름을 입력하세요
+    type_to_confirm_label: "확인하려면 %{text}을(를) 입력하세요:"
+    type_to_confirm_placeholder: "확인하려면 입력하세요"
     opt_in_label: 이 작업이 데이터를 변경한다는 것을 이해했습니다
     cancel: 취소
     confirm: 확인
@@ -4960,6 +4966,12 @@ palette:
       name: "스키마: 변경 사항 검토"
     schema_discard_changes:
       name: "스키마: 변경 사항 버리기"
+    schema_design:
+      name: "스키마: 스키마 설계…"
+    schema_find_table:
+      name: "스키마: 테이블 찾기…"
+    schema_apply_changes:
+      name: "스키마: 변경 사항 적용…"
   category:
     editor: 편집기
     schema: 스키마
@@ -5433,6 +5445,9 @@ settings:
       schema_add_column: 열 추가
       schema_foreign_key: 외래 키 만들기
       schema_discard_changes: 스키마 변경 취소
+      schema_design: "스키마 설계"
+      schema_find_table: "테이블 찾기"
+      schema_apply_changes: "스키마 변경 사항 적용"
       schema_add_constraint: "제약 조건 추가"
       schema_rename_table: "테이블 이름 바꾸기"
       schema_revert_row: "행 되돌리기"

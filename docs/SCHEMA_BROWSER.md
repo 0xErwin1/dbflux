@@ -173,14 +173,21 @@ they produce, and apply it. Nothing runs until you apply.
 Open it from the sidebar context menu:
 
 - **Edit structure…** on a table, right after **View schema**, opens the
-  diagram focused on that table, in Edit mode, with the table selected and its
-  inspector open.
+  diagram of the whole database in Edit mode, with the table selected, centered
+  and its inspector open.
 - **Design schema…** on a loaded database, after **Compare schema…**, opens the
-  database diagram in Edit mode.
+  same diagram in Edit mode.
 
-If a diagram tab that already shows what the item names is open, DBFlux
-switches that tab to Edit mode and selects the table instead of opening a
-second tab. Pending changes in that tab are kept.
+A schema has one designer and one changeset: both items open or reuse the one
+database diagram tab ("shop · schema"), never a separate tab per table, and
+pending changes in it are kept. A diagram focused on one table (**View
+schema**) stays a read-only view: its Edit switch is disabled with the reason
+"Tables are edited in the schema diagram of the whole database. Use Design
+schema… or Edit structure… to open it." The command palette has the same
+entries under **Schema:** (see the [keyboard reference](KEYBOARD.md#schema-diagram)).
+Press `/` or choose **Find table…** to pick a table by name; it is selected,
+centered and, when the view is zoomed out, zoomed in. Fit centers the diagram in
+the view.
 
 Both items follow what the connection reports, never the name of its driver.
 They are not offered on connections that are not relational. On a relational
@@ -211,8 +218,11 @@ back.
 
 **Review changes** opens a bottom panel that compares the desired schema with
 the live one, grouped by table or, with `g`, by apply order. The numbers are
-the apply order: new tables come first, then the foreign keys that reference
-them, and a foreign key is dropped before the column or table it references. A
+the apply order: foreign keys are dropped first, then primary key, unique and
+check constraints, then tables (a table before the tables it references), then
+column and index changes, then new tables (referenced tables first), then
+constraints are added, and foreign keys are created last, including those of
+new tables unless the driver declares them inside `CREATE TABLE`. A
 changed foreign key is one row with a drop and an add. Rows carry the same
 risk badges as the schema diff. When other changes would break a foreign key,
 the planner adds a row marked **DEPENDENT** that drops it first and creates it
@@ -231,9 +241,12 @@ again from the database.
 Driver limits to know about:
 
 - **SQLite** refuses to add, change or drop constraints (primary key, foreign
-  key, unique, check) on an existing table: the change is refused with the
-  reason "This driver cannot change constraints on an existing table. New
-  tables can still declare their constraints." Column type, nullability and
+  key, unique, check) on an existing table. The inspector says so up front: an
+  inline banner in the constraints section gives the reason ("This driver
+  cannot change constraints on an existing table. New tables can still declare
+  their constraints."), **Add constraint** and the edit and drop controls of
+  that table's constraints are disabled, and no chooser opens only to fail.
+  Column type, nullability and
   default changes on an existing table are applied by rebuilding the table.
 - **MySQL and MariaDB** rename a column with `RENAME COLUMN`, which needs MySQL
   8.0 or MariaDB 10.5.2. Check constraints need MySQL 8.0.16 to add and 8.0.19

@@ -68,6 +68,29 @@ use gpui_component::Root;
 use gpui_component::resizable::{resizable_panel, v_resizable};
 use std::path::PathBuf;
 
+/// Whether a default palette command is listed now. The Schema entries
+/// follow the active diagram (06: the edit commands are hidden in View mode);
+/// Design schema… needs a connection whose database can be designed.
+fn palette_command_applies(
+    id: &str,
+    diagram: Option<&dbflux_ui_document::schema_viz::palette::SchemaPaletteContext>,
+    can_design: bool,
+) -> bool {
+    match id {
+        "schema_design" => can_design,
+        "schema_toggle_edit"
+        | "schema_find_table"
+        | "schema_add_table"
+        | "schema_add_column"
+        | "schema_foreign_key"
+        | "schema_rename_table"
+        | "schema_review_changes"
+        | "schema_apply_changes"
+        | "schema_discard_changes" => diagram.is_some_and(|diagram| diagram.shows(id)),
+        _ => true,
+    }
+}
+
 /// Extract resource items from a schema snapshot into a palette item list.
 ///
 /// Separated from `Workspace` for testability — this is pure data transformation
@@ -1713,7 +1736,9 @@ impl Workspace {
                         this.workspace_inspector.update(cx, |insp, cx| {
                             insp.open_with(content.clone(), title.clone(), *content_has_header, cx);
                             insp.set_content_min_width(
-                                dbflux_ui_document::inspector_min_width(content),
+                                dbflux_ui_document::inspector_min_width(content).or_else(|| {
+                                    dbflux_ui_document::schema_viz::inspector_min_width(content)
+                                }),
                                 cx,
                             );
                         });
@@ -2111,6 +2136,11 @@ impl Workspace {
                 dbflux_i18n::t!("palette.category.editor"),
             ),
             PaletteCommand::new(
+                "schema_design",
+                dbflux_i18n::t!("palette.command.schema_design.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
                 "schema_toggle_edit",
                 dbflux_i18n::t!("palette.command.schema_toggle_edit.name"),
                 dbflux_i18n::t!("palette.category.schema"),
@@ -2136,8 +2166,18 @@ impl Workspace {
                 dbflux_i18n::t!("palette.category.schema"),
             ),
             PaletteCommand::new(
+                "schema_find_table",
+                dbflux_i18n::t!("palette.command.schema_find_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
                 "schema_review_changes",
                 dbflux_i18n::t!("palette.command.schema_review_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_apply_changes",
+                dbflux_i18n::t!("palette.command.schema_apply_changes.name"),
                 dbflux_i18n::t!("palette.category.schema"),
             ),
             PaletteCommand::new(
@@ -2598,10 +2638,23 @@ impl Workspace {
         }
     }
 
+    /// What the palette reads from the active tab when it is a schema diagram.
+    fn active_schema_palette_context(
+        &self,
+        cx: &App,
+    ) -> Option<dbflux_ui_document::schema_viz::palette::SchemaPaletteContext> {
+        let id = self.tab_manager.read(cx).active_id()?;
+        let document = dbflux_ui_document::schema_viz::schema_viz_document(id, cx)?;
+        Some(document.read(cx).palette_context())
+    }
+
     /// Build the palette item list from current app state.
     fn build_palette_items(&self, cx: &Context<Self>) -> Vec<PaletteItem> {
+        let schema_context = self.active_schema_palette_context(cx);
+        let can_design = self.schema_design_target(cx).is_some();
         let mut items: Vec<PaletteItem> = Self::default_commands()
             .into_iter()
+            .filter(|cmd| palette_command_applies(cmd.id, schema_context.as_ref(), can_design))
             .map(|cmd| cmd.into())
             .collect();
 

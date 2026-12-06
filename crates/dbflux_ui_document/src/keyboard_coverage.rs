@@ -130,6 +130,15 @@ pub(crate) const SNIPPET_PICKER: SurfaceRegistry = SurfaceRegistry {
     )],
 };
 
+/// The Find table picker of the schema diagram. It answers the history
+/// modal's keys: Up and Down move through the rows and Enter selects the
+/// highlighted table, as a click on a row does.
+pub(crate) const SCHEMA_TABLE_FINDER: SurfaceRegistry = SurfaceRegistry {
+    name: "schema table finder",
+    contexts: &[ContextId::HistoryModal],
+    entries: &[("schema-find-row-*", KeyboardPath::Command(Command::Execute))],
+};
+
 /// The data grid: the table, its toolbar and footer, its menus and its side
 /// islands. The table menu (`m`) ends with a Toolbar submenu that lists the
 /// toolbar buttons shown (`DataGridPanel::toolbar_actions`).

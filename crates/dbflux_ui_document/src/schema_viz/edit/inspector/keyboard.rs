@@ -115,7 +115,10 @@ impl SchemaVizDocument {
                 if row.dropped() {
                     self.revert_constraint(class, &name, cx);
                 } else if class != ConstraintClass::PrimaryKey {
-                    self.open_constraint_form(class, Some(&name), cx);
+                    let is_new = model.is_new_table || row.marker.is_some();
+                    if self.constraint_gate(class, true, true, is_new, cx).is_ok() {
+                        self.open_constraint_form(class, Some(&name), cx);
+                    }
                 }
             }
             None => {}
@@ -166,7 +169,7 @@ impl SchemaVizDocument {
     }
 
     pub(in crate::schema_viz) fn open_chooser(&mut self, cx: &mut Context<Self>) {
-        if self.inspector_model().is_none() {
+        if self.inspector_model().is_none() || self.add_constraint_gate(cx).is_err() {
             return;
         }
         self.edit.inspector.focused = true;

@@ -275,6 +275,9 @@ pub enum Command {
     SchemaRevertRow,
     SchemaReviewChanges,
     SchemaReviewGroupBy,
+    SchemaDesign,
+    SchemaFindTable,
+    SchemaApplyChanges,
 
     // === Grids, inputs and windows ===
     ExtendSelectLeft,
@@ -339,6 +342,9 @@ impl Command {
             "schema_rename_table" => Some(Command::SchemaRenameTable),
             "schema_review_changes" => Some(Command::SchemaReviewChanges),
             "schema_discard_changes" => Some(Command::SchemaDiscardChanges),
+            "schema_design" => Some(Command::SchemaDesign),
+            "schema_find_table" => Some(Command::SchemaFindTable),
+            "schema_apply_changes" => Some(Command::SchemaApplyChanges),
             "insert_snippet" => Some(Command::InsertSnippet),
             "go_to_query_error" => Some(Command::GoToQueryError),
             "open_history" => Some(Command::ToggleHistoryDropdown),
@@ -580,6 +586,9 @@ impl Command {
             Command::SchemaRevertRow => "Revert row",
             Command::SchemaReviewChanges => "Review schema changes",
             Command::SchemaReviewGroupBy => "Group the review by table or apply order",
+            Command::SchemaDesign => "Design schema",
+            Command::SchemaFindTable => "Find table",
+            Command::SchemaApplyChanges => "Apply schema changes",
             Command::ExtendSelectLeft => "Extend selection left",
             Command::ExtendSelectRight => "Extend selection right",
             Command::MoveToRowStart => "Move to row start",
@@ -804,6 +813,9 @@ impl Command {
             Command::SchemaRevertRow => "schema_revert_row",
             Command::SchemaReviewChanges => "schema_review_changes",
             Command::SchemaReviewGroupBy => "schema_review_group_by",
+            Command::SchemaDesign => "schema_design",
+            Command::SchemaFindTable => "schema_find_table",
+            Command::SchemaApplyChanges => "schema_apply_changes",
             Command::ExtendSelectLeft => "extend_select_left",
             Command::ExtendSelectRight => "extend_select_right",
             Command::MoveToRowStart => "move_to_row_start",
@@ -1032,6 +1044,9 @@ impl Command {
             Command::SchemaRevertRow,
             Command::SchemaReviewChanges,
             Command::SchemaReviewGroupBy,
+            Command::SchemaDesign,
+            Command::SchemaFindTable,
+            Command::SchemaApplyChanges,
             Command::ExtendSelectLeft,
             Command::ExtendSelectRight,
             Command::MoveToRowStart,
@@ -1247,7 +1262,10 @@ impl Command {
             | Command::SchemaRenameTable
             | Command::SchemaRevertRow
             | Command::SchemaReviewChanges
-            | Command::SchemaReviewGroupBy => "Actions",
+            | Command::SchemaReviewGroupBy
+            | Command::SchemaDesign
+            | Command::SchemaFindTable
+            | Command::SchemaApplyChanges => "Actions",
 
             Command::PanLeft
             | Command::PanRight
@@ -1918,6 +1936,9 @@ mod tests {
             "schema_rename_table",
             "schema_review_changes",
             "schema_discard_changes",
+            "schema_design",
+            "schema_find_table",
+            "schema_apply_changes",
             "go_to_query_error",
             "open_history",
             "cancel_query",

@@ -7,7 +7,7 @@ use gpui_component::ActiveTheme;
 use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::controls::{Button, Checkbox, Input};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::Icon;
+use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon};
 use dbflux_components::tokens::{ChromeColors, FontSizes, SchemaInspectorMetrics, Spacing, ui};
 use dbflux_schema_viz::designer::PendingMarker;
 use dbflux_ui_base::keymap::shortcut_label;
@@ -22,7 +22,7 @@ use crate::schema_viz::SchemaVizDocument;
 use crate::schema_viz::edit::{marker_chip, marker_color, marker_label};
 use crate::schema_viz::inspector::SchemaInspectorEvent;
 
-/// The fixed columns of the columns grid, as the inspector pane (380 px) can
+/// The fixed columns of the columns grid, as the inspector pane (460 px) can
 /// hold them; the name takes what is left and ellipsizes only below its
 /// minimum, with the whole name in the tooltip.
 const COLUMN_TYPE_WIDTH: Rems = ui(72.0);
@@ -36,13 +36,14 @@ impl EditInspector {
     pub(super) fn render_header(
         &self,
         model: &TableModel,
+        show_schema: bool,
         editing: Option<&super::super::state::CellEdit>,
         theme: &gpui_component::Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let name = match &model.table.schema {
-            Some(schema) => format!("{schema}.{}", model.table.name),
-            None => model.table.name.clone(),
+        let name = match (&model.table.schema, show_schema) {
+            (Some(schema), true) => format!("{schema}.{}", model.table.name),
+            _ => model.table.name.clone(),
         };
         let live_columns = model
             .columns
@@ -221,9 +222,25 @@ impl EditInspector {
         if let Some(hint) = key_hint(Command::SchemaAddConstraint) {
             add_constraint = add_constraint.kbd(hint);
         }
-        let add_constraint = add_constraint.on_click(cx.listener(|this, _, _, cx| {
-            this.update_document(cx, |document, cx| document.open_chooser(cx));
-        }));
+        let constraints_locked = document.read(cx).add_constraint_gate(cx).err();
+        let add_constraint = match &constraints_locked {
+            None => add_constraint.on_click(cx.listener(|this, _, _, cx| {
+                this.update_document(cx, |document, cx| document.open_chooser(cx));
+            })),
+            Some(reason) => add_constraint.disabled(true).tooltip(reason.clone()),
+        };
+        let locked_banner = constraints_locked.map(|reason| {
+            div()
+                .id("schema-inspector-constraints-locked")
+                .debug_selector(|| "schema-inspector-constraints-locked".to_string())
+                .child(
+                    BannerBlock::new(
+                        BannerVariant::Info,
+                        dbflux_i18n::t!("document.schema_viz.edit.inspector.constraints_locked"),
+                    )
+                    .with_body(reason),
+                )
+        });
 
         let chooser_row = chooser.map(|selected| {
             div()
@@ -274,6 +291,7 @@ impl EditInspector {
                 add_constraint,
                 theme,
             ))
+            .children(locked_banner)
             .children(chooser_row)
             .child(
                 div()
@@ -402,13 +420,15 @@ impl EditInspector {
                 cell.border_1().border_color(ChromeColors::tint(theme))
             })
             .child(shown.clone());
-        // The cell ellipsizes only when it must; the tooltip has the whole text.
-        let cell = cell.tooltip(move |window, cx| {
+        // The cell ellipsizes only when it must; the tooltip has the whole
+        // text. A gated cell says why instead: an element takes one tooltip.
+        let whole_text = move |window: &mut Window, cx: &mut App| {
             gpui_component::tooltip::Tooltip::new(shown.clone()).build(window, cx)
-        });
+        };
 
         match gate {
             Ok(()) if !column.dropped => cell
+                .tooltip(whole_text)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -426,7 +446,7 @@ impl EditInspector {
             Err(reason) => cell.tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(reason.clone()).build(window, cx)
             }),
-            Ok(()) => cell,
+            Ok(()) => cell.tooltip(whole_text),
         }
     }
 
@@ -713,13 +733,17 @@ impl EditInspector {
         let class = row.class;
         let name = row.name.clone();
         let dropped = row.dropped();
-        let gate = {
+        let (gate, edit_gate) = {
             let is_new = row.marker == Some(PendingMarker::New);
             let doc = document.read(cx);
             let table_new = doc
                 .inspector_model()
                 .is_some_and(|model| model.is_new_table);
-            doc.constraint_gate(class, false, true, is_new || table_new, cx)
+            let is_new = is_new || table_new;
+            (
+                doc.constraint_gate(class, false, true, is_new, cx),
+                doc.constraint_gate(class, true, true, is_new, cx),
+            )
         };
         let markers: Vec<AnyElement> = row
             .marker
@@ -729,7 +753,7 @@ impl EditInspector {
             })
             .collect();
 
-        let editable = !dropped && class != ConstraintClass::PrimaryKey;
+        let editable = !dropped && class != ConstraintClass::PrimaryKey && edit_gate.is_ok();
         let detail = div()
             .id(SharedString::from(format!(
                 "schema-inspector-edit-constraint-{index}"

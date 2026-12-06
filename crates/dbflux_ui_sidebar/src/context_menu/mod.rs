@@ -3518,6 +3518,66 @@ mod menu_availability_tests {
     }
 
     #[gpui::test]
+    async fn edit_structure_on_a_table_without_a_database_node_names_the_connections_database(
+        cx: &mut TestAppContext,
+    ) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let connection = AdapterFakeConnection::lazy();
+        connection.set_code_gen(CodeGenCapabilities::CREATE_TABLE);
+        connect_profile(&state, cx, profile_id, connection, None);
+        state.update(cx, |state, _| {
+            state
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connected")
+                .schema = Some(dbflux_core::SchemaSnapshot::relational(
+                dbflux_core::RelationalSchema {
+                    databases: Vec::new(),
+                    current_database: Some("main".into()),
+                    schemas: Vec::new(),
+                    tables: Vec::new(),
+                    views: Vec::new(),
+                },
+            ));
+        });
+        let sidebar = cx.add_window(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let sidebar_entity = sidebar.root(cx).expect("sidebar root");
+        let events = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let _recorder = cx.update(|cx| {
+            cx.new(|cx| {
+                let events = events.clone();
+                cx.subscribe(&sidebar_entity, move |_, _, event: &SidebarEvent, _| {
+                    if let SidebarEvent::EditTableStructure { database, .. } = event {
+                        events.lock().expect("events").push(database.clone());
+                    }
+                })
+                .detach();
+                RecorderView
+            })
+        });
+        let table_item = SchemaNodeId::Table {
+            profile_id,
+            database: None,
+            schema: "main".into(),
+            name: "orders".into(),
+        }
+        .to_string();
+
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                sidebar.run_menu_action(ContextMenuAction::EditTableStructure, table_item, cx);
+            })
+            .expect("sidebar alive");
+        cx.run_until_parked();
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec![Some("main".to_string())]
+        );
+    }
+
+    #[gpui::test]
     async fn a_connection_without_database_nodes_offers_design_schema_on_its_own_node(
         cx: &mut TestAppContext,
     ) {

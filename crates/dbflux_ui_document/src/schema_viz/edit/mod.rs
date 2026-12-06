@@ -19,6 +19,12 @@ mod summary;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod chrome_tests;
+
+#[cfg(test)]
+mod focus_tests;
+
 use std::sync::Arc;
 
 use gpui::*;
@@ -34,6 +40,7 @@ use dbflux_schema_viz::graph::SchemaGraph;
 use dbflux_ui_base::toast::PendingToast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
+pub(super) use self::inspector::min_width as inspector_min_width;
 use self::inspector::{CellField, EditInspector};
 use crate::handle::DocumentEvent;
 use crate::schema_viz::inspector::SchemaInspectorEvent;
@@ -62,6 +69,10 @@ pub(super) enum EditUnavailable {
     ReadOnly,
     NotRelational,
     NoDdl,
+    /// A diagram of one table and its neighbors. A schema has one designer
+    /// and one changeset, in the diagram of the whole database, so a focused
+    /// diagram refuses Edit and points there.
+    FocusedDiagram,
 }
 
 impl From<SchemaEditUnavailable> for EditUnavailable {
@@ -85,6 +96,9 @@ impl EditUnavailable {
                 dbflux_i18n::t!("document.schema_viz.edit.unavailable.not_relational")
             }
             Self::NoDdl => dbflux_i18n::t!("document.schema_viz.edit.unavailable.no_ddl"),
+            Self::FocusedDiagram => {
+                dbflux_i18n::t!("document.schema_viz.edit.unavailable.focused")
+            }
         }
     }
 
@@ -203,7 +217,7 @@ impl SchemaVizDocument {
 
     /// The node an entry point names: the exact table, else the one table of
     /// that name when the schema qualifier is spelled differently.
-    fn entry_node(&self, table: &TableRef) -> Option<NodeIndex> {
+    pub(in crate::schema_viz) fn entry_node(&self, table: &TableRef) -> Option<NodeIndex> {
         if let Some(node) = self.node_for_table(table) {
             return Some(node);
         }
@@ -250,6 +264,9 @@ impl SchemaVizDocument {
 
     /// What this diagram's connection allows, or why it cannot be edited.
     pub(super) fn edit_access(&self, cx: &App) -> Result<EditCaps, EditUnavailable> {
+        if matches!(self.mode, SchemaVizMode::Focused { .. }) {
+            return Err(EditUnavailable::FocusedDiagram);
+        }
         let state = self.app_state.read(cx);
         let connection = self
             .edit_connection(cx)
@@ -753,6 +770,17 @@ impl SchemaVizDocument {
         self.edit.inspector.pending_focus = true;
     }
 
+    /// A click on the canvas gives it the keyboard: the Review cursor and the
+    /// inspector stop claiming it, so the canvas commands (`f`, `n`, `a`)
+    /// work on what was just clicked. Only a click on a different table
+    /// resets the inspector, so this cannot rely on that.
+    pub(super) fn take_keyboard_for_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.review.focused = false;
+        self.edit.inspector.focused = false;
+        self.edit.inspector.pending_focus = false;
+        self.focus_handle.focus(window, cx);
+    }
+
     /// Forgets the cursor and every open edit of the inspector.
     fn reset_inspector(&mut self) {
         let inspector = &mut self.edit.inspector;
@@ -828,9 +856,9 @@ impl SchemaVizDocument {
             }
         };
 
-        let title = SharedString::from(match &table.schema {
-            Some(schema) => format!("{schema}.{}", table.name),
-            None => table.name.clone(),
+        let title = SharedString::from(match (&table.schema, self.shows_schema_prefix()) {
+            (Some(schema), true) => format!("{schema}.{}", table.name),
+            _ => table.name.clone(),
         });
         self.schema_inspector_title = Some(title.clone());
         cx.emit(DocumentEvent::OpenInspector {

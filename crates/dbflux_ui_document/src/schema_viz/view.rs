@@ -12,6 +12,25 @@ use dbflux_components::diagram::{
 };
 use dbflux_diagram::{Direction, NodeBounds, next_in_direction, spatial_order};
 
+/// The zoom of [`fit_diagram`] with the content centered in the viewport on
+/// both axes: a diagram smaller than the view sits in the middle instead of
+/// being pinned to the top-left corner.
+pub(super) fn centered_fit(
+    bounds: (f32, f32, f32, f32),
+    viewport: Size<Pixels>,
+    max_zoom: f32,
+) -> Option<(f32, Point<Pixels>)> {
+    let (zoom, _) = fit_diagram(bounds, viewport, max_zoom)?;
+    let (min_x, min_y, max_x, max_y) = bounds;
+    let viewport_width: f32 = viewport.width.into();
+    let viewport_height: f32 = viewport.height.into();
+    let pan = Point::new(
+        px((viewport_width - (max_x - min_x) * zoom) / 2.0 - min_x * zoom),
+        px((viewport_height - (max_y - min_y) * zoom) / 2.0 - min_y * zoom),
+    );
+    Some((zoom, pan))
+}
+
 impl SchemaVizDocument {
     /// Fit the whole diagram into the viewport: pick the zoom that makes every
     /// node visible with a margin around it, never above `max_zoom`.
@@ -32,7 +51,7 @@ impl SchemaVizDocument {
         let Some(bounds) = diagram::content_bounds(rects) else {
             return;
         };
-        let Some((zoom, pan)) = fit_diagram(bounds, self.viewport_size, max_zoom) else {
+        let Some((zoom, pan)) = centered_fit(bounds, self.viewport_size, max_zoom) else {
             return;
         };
 

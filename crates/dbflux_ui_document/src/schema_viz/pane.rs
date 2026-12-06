@@ -43,7 +43,7 @@ impl SchemaVizDocument {
                 let e = entity.clone();
                 Box::new(move |cx| {
                     let d = e.read(cx);
-                    let title = d.title();
+                    let title = d.title(cx);
                     DocumentMetaSnapshot {
                         id,
                         kind: DocumentKind::SchemaViz,
@@ -58,7 +58,7 @@ impl SchemaVizDocument {
             // tab_title
             {
                 let e = entity.clone();
-                Box::new(move |cx| e.read(cx).title())
+                Box::new(move |cx| e.read(cx).title(cx))
             },
             // can_close — SchemaViz is always closable (no unsaved state)
             Box::new(|_cx| true),

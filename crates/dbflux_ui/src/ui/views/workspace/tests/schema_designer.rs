@@ -188,18 +188,85 @@ fn active_tab(opened: &Opened, window: &mut VisualTestContext) -> Option<Documen
 }
 
 #[gpui::test]
-fn edit_structure_opens_the_focused_diagram_once(cx: &mut TestAppContext) {
+fn edit_structure_opens_the_global_diagram_of_the_schema_once(cx: &mut TestAppContext) {
     let (opened, window) = open_workspace(cx);
 
     emit(&opened, window, edit_structure(&opened));
     assert_eq!(tab_count(&opened, window), 1);
-    let tab = tab_for(&opened, window, &focused_key(&opened)).expect("the focused diagram tab");
+    let tab = tab_for(&opened, window, &global_key(&opened)).expect("the global diagram tab");
+    assert_eq!(
+        tab_for(&opened, window, &focused_key(&opened)),
+        None,
+        "a table never gets a designer of its own"
+    );
     assert_eq!(active_tab(&opened, window), Some(tab));
     assert!(window.update(|_, cx| schema_viz_document(tab, cx).is_some()));
 
     emit(&opened, window, edit_structure(&opened));
     assert_eq!(tab_count(&opened, window), 1, "the same tab is reused");
     assert_eq!(active_tab(&opened, window), Some(tab));
+}
+
+#[gpui::test]
+fn edit_structure_and_design_schema_share_one_designer_tab(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+
+    emit(&opened, window, design_schema(&opened));
+    let tab = tab_for(&opened, window, &global_key(&opened)).expect("the global diagram tab");
+    emit(&opened, window, edit_structure(&opened));
+
+    assert_eq!(tab_count(&opened, window), 1, "one changeset per schema");
+    assert_eq!(active_tab(&opened, window), Some(tab));
+}
+
+#[gpui::test]
+fn edit_structure_without_a_database_uses_the_schema_as_the_database(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+
+    emit(
+        &opened,
+        window,
+        SidebarEvent::EditTableStructure {
+            profile_id: opened.profile_id,
+            database: None,
+            schema: DATABASE.to_owned(),
+            table: "orders".to_owned(),
+        },
+    );
+
+    assert_eq!(tab_count(&opened, window), 1);
+    assert!(tab_for(&opened, window, &global_key(&opened)).is_some());
+}
+
+#[gpui::test]
+fn an_open_focused_diagram_stays_view_only_and_refuses_edit(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+
+    emit(
+        &opened,
+        window,
+        SidebarEvent::OpenSchemaViz {
+            profile_id: opened.profile_id,
+            database: Some(DATABASE.to_owned()),
+            schema: Some("public".to_owned()),
+            table: "orders".to_owned(),
+        },
+    );
+    let focused = tab_for(&opened, window, &focused_key(&opened)).expect("the focused tab");
+
+    emit(&opened, window, edit_structure(&opened));
+
+    assert_eq!(tab_count(&opened, window), 2, "the focused tab stays");
+    let global = tab_for(&opened, window, &global_key(&opened)).expect("the global tab");
+    assert_eq!(active_tab(&opened, window), Some(global));
+    window.update(|_, cx| {
+        let document = schema_viz_document(focused, cx).expect("the focused diagram");
+        document.update(cx, |document, cx| document.open_in_edit(None, cx));
+        assert!(
+            !document.read(cx).editing(),
+            "a focused diagram does not keep a changeset of its own"
+        );
+    });
 }
 
 #[gpui::test]
@@ -233,7 +300,7 @@ fn edit_structure_reuses_a_global_diagram_that_is_still_loading(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn edit_structure_opens_its_own_diagram_when_the_open_one_failed_to_load(cx: &mut TestAppContext) {
+fn edit_structure_stays_on_the_global_diagram_even_when_it_failed_to_load(cx: &mut TestAppContext) {
     let (opened, window) = open_workspace(cx);
 
     // The fake driver lists no schema for the database, so the global diagram
@@ -241,6 +308,70 @@ fn edit_structure_opens_its_own_diagram_when_the_open_one_failed_to_load(cx: &mu
     emit(&opened, window, design_schema(&opened));
     emit(&opened, window, edit_structure(&opened));
 
-    assert_eq!(tab_count(&opened, window), 2);
-    assert!(tab_for(&opened, window, &focused_key(&opened)).is_some());
+    assert_eq!(tab_count(&opened, window), 1, "no second designer");
+    assert_eq!(tab_for(&opened, window, &focused_key(&opened)), None);
+}
+
+fn palette_action_ids(opened: &Opened, window: &mut VisualTestContext) -> Vec<&'static str> {
+    use crate::ui::overlays::command_palette::PaletteItem;
+
+    window.update(|_, cx| {
+        opened.workspace.update(cx, |workspace, cx| {
+            workspace
+                .build_palette_items(cx)
+                .into_iter()
+                .filter_map(|item| match item {
+                    PaletteItem::Action { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect()
+        })
+    })
+}
+
+#[gpui::test]
+fn the_palette_hides_the_diagram_entries_without_a_diagram(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+
+    let ids = palette_action_ids(&opened, window);
+    for id in [
+        "schema_toggle_edit",
+        "schema_find_table",
+        "schema_add_table",
+        "schema_add_column",
+        "schema_foreign_key",
+        "schema_rename_table",
+        "schema_review_changes",
+        "schema_apply_changes",
+        "schema_discard_changes",
+    ] {
+        assert!(!ids.contains(&id), "{id} needs an active diagram");
+    }
+    assert!(ids.contains(&"new_query_tab"), "other commands stay");
+}
+
+#[gpui::test]
+fn design_schema_targets_the_connection_of_the_open_diagram(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+    assert_eq!(
+        window.update(|_, cx| opened.workspace.read(cx).schema_design_candidate(cx)),
+        None,
+        "no diagram and no connected schema to design"
+    );
+
+    emit(&opened, window, design_schema(&opened));
+    assert_eq!(
+        window.update(|_, cx| opened.workspace.read(cx).schema_design_candidate(cx)),
+        Some((opened.profile_id, DATABASE.to_owned()))
+    );
+}
+
+#[gpui::test]
+fn the_palette_hides_design_schema_on_a_connection_that_cannot_be_edited(cx: &mut TestAppContext) {
+    let (opened, window) = open_workspace(cx);
+    emit(&opened, window, design_schema(&opened));
+
+    // The fake connection generates no DDL, so the same rule the sidebar
+    // and the Edit switch apply refuses it.
+    assert!(!palette_action_ids(&opened, window).contains(&"schema_design"));
 }
