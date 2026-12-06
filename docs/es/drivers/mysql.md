@@ -61,6 +61,20 @@ Base de datos relacional open-source popular.
   ajustando la política de mutación resuelta a solo lectura cuando el servidor
   igual rechazaría escrituras (sin efectos secundarios; en MariaDB, que no
   tiene `@@super_read_only`, recae solo en `@@read_only`).
+- Renombrado de columna mediante el schema diff: `ALTER TABLE ... RENAME COLUMN
+  ... TO ...` (`CodeGenerator::generate_rename_column`), clasificado como
+  `Admin`. Requiere MySQL 8.0+ o MariaDB 10.5.2+.
+- Cambios de constraints mediante el schema diff: agregar o eliminar una clave
+  primaria, una constraint unique o una constraint check
+  (`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`,
+  `generate_add_unique`, `generate_drop_unique`, `generate_add_check`,
+  `generate_drop_check`), junto con el alta y la baja de claves foráneas. Una
+  clave foránea o constraint modificada se aplica como un drop seguido de un
+  add. `DROP PRIMARY KEY` no recibe nombre; una constraint unique se elimina con
+  `DROP INDEX`. Las constraints check requieren MySQL 8.0.16+ para agregarse y
+  8.0.19+ para eliminarse (`DROP CONSTRAINT`), o MariaDB 10.2.1+; un servidor
+  más antiguo devuelve su propio error. El índice de respaldo de una constraint
+  unique se reporta una sola vez, como la constraint.
 
 ### Instance Metrics
 

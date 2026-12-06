@@ -50,6 +50,8 @@ Microsoft SQL Server driver for DBFlux, built on the
   Instance field, the SSMS-style `host\instance` form in URI mode, and
   the `?instance=` URI query parameter all set the same `instance_name`
   on the tiberius config.
+- Column rename through the schema diff: `EXEC sp_rename N'[schema].[table].[column]', N'new_name', N'COLUMN'` (`CodeGenerator::generate_rename_column`), classified as `Admin`. Each part of the object name is bracket-quoted and the literals are escaped.
+- Constraint changes through the schema diff: add or drop a primary key, unique constraint, check constraint and foreign key (`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`, `generate_add_unique`, `generate_drop_unique`, `generate_add_check`, `generate_drop_check`, `generate_add_foreign_key`, `generate_drop_foreign_key`). A modified foreign key or constraint is applied as a drop followed by an add. Dropping a primary key uses the name of the introspected primary index; without one the change is refused with a reason. A new primary key is created unnamed, so SQL Server names it.
 - SSH tunnel support for connecting through bastion hosts (named instance
   lookup is not available through a TCP-only tunnel).
 - Per-tab database switching via `USE [database]`; session state (SET options,

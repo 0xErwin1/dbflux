@@ -35,6 +35,10 @@ use dbflux_core::{
     when_unchecked, with_default, with_help,
 };
 use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, validate_check_condition, validate_constraint_columns,
+};
+use dbflux_core::{
     StatementLocator, char_position_to_byte_offset, decode_uri_component, split_uri_host_port,
     uri_host,
 };
@@ -378,6 +382,14 @@ impl PostgresCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         POSTGRES_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl CodeGenerator for PostgresCodeGenerator {
@@ -387,6 +399,7 @@ impl CodeGenerator for PostgresCodeGenerator {
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
             | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::CONSTRAINTS
     }
 
     fn generate_create_index(&self, req: &CreateIndexRequest) -> Option<String> {
@@ -572,6 +585,81 @@ impl CodeGenerator for PostgresCodeGenerator {
             table,
             self.quote(req.from_column),
             self.quote(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let name = req.constraint_name.ok_or_else(|| DdlRejection {
+            reason: "cannot drop the primary key: its constraint name was not introspected, and this driver must name the constraint to drop it".to_string(),
+            followup: None,
+        })?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(name)
+        )])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", false)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
         )])
     }
 
@@ -10057,3 +10145,6 @@ mod notice_buffer_tests {
 
 #[cfg(test)]
 mod prefer_fallback_tests;
+
+#[cfg(test)]
+mod constraint_codegen_tests;

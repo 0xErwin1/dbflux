@@ -3760,7 +3760,15 @@ document:
       column_renamed: "将列 %{from} 重命名为 %{to}"
       default_dropped: "删除 %{column} 上的默认值"
       default_set: "将 %{column} 的默认值设为 %{value}"
-      foreign_key_changed: 更改外键
+      check_added: "添加 CHECK 约束 %{name}"
+      check_modified: "更改 CHECK 约束 %{name}"
+      check_removed: "删除 CHECK 约束 %{name}"
+      foreign_key_added: "添加外键 %{name}"
+      foreign_key_modified: "更改外键 %{name}"
+      foreign_key_removed: "删除外键 %{name}"
+      unique_added: "添加 UNIQUE 约束 %{name}"
+      unique_modified: "更改 UNIQUE 约束 %{name}"
+      unique_removed: "删除 UNIQUE 约束 %{name}"
       index_added: "添加索引 %{name}"
       index_removed: "删除索引 %{name}"
       not_null: "将 %{column} 设为 NOT NULL"
@@ -4582,7 +4590,15 @@ modals:
       type_changed: 类型已更改
       nullability_changed: 可空性已更改
       pk_changed: 主键已更改
-      fk_changed: 外键已更改
+      fk_added: "外键已添加"
+      fk_modified: "外键已更改"
+      fk_removed: "外键已移除"
+      unique_added: "UNIQUE 已添加"
+      unique_modified: "UNIQUE 已更改"
+      unique_removed: "UNIQUE 已移除"
+      check_added: "CHECK 已添加"
+      check_modified: "CHECK 已更改"
+      check_removed: "CHECK 已移除"
       default_changed: 默认值已更改
       index_added: 已添加索引
       index_removed: 已移除索引

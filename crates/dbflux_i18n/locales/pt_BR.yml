@@ -3757,7 +3757,15 @@ document:
       column_renamed: "Renomear coluna %{from} para %{to}"
       default_dropped: "Remover o valor padrão de %{column}"
       default_set: "Definir o valor padrão de %{column} como %{value}"
-      foreign_key_changed: Alterar chaves estrangeiras
+      check_added: "Adicionar restrição check %{name}"
+      check_modified: "Alterar restrição check %{name}"
+      check_removed: "Remover restrição check %{name}"
+      foreign_key_added: "Adicionar chave estrangeira %{name}"
+      foreign_key_modified: "Alterar chave estrangeira %{name}"
+      foreign_key_removed: "Remover chave estrangeira %{name}"
+      unique_added: "Adicionar restrição unique %{name}"
+      unique_modified: "Alterar restrição unique %{name}"
+      unique_removed: "Remover restrição unique %{name}"
       index_added: "Adicionar índice %{name}"
       index_removed: "Remover índice %{name}"
       not_null: "Tornar %{column} NOT NULL"
@@ -4576,7 +4584,15 @@ modals:
       type_changed: tipo alterado
       nullability_changed: anulabilidade alterada
       pk_changed: PK alterada
-      fk_changed: FK alterada
+      fk_added: "FK adicionada"
+      fk_modified: "FK alterada"
+      fk_removed: "FK removida"
+      unique_added: "unique adicionada"
+      unique_modified: "unique alterada"
+      unique_removed: "unique removida"
+      check_added: "check adicionada"
+      check_modified: "check alterada"
+      check_removed: "check removida"
       default_changed: valor padrão alterado
       index_added: índice adicionado
       index_removed: índice removido

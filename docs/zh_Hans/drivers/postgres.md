@@ -35,6 +35,8 @@
 - 把客户端身份以 `application_name=dbflux/<version>` 上报给服务器，除非连接串本身已设置 `application_name` —— 此时保留用户提供的值。
 - 连接后探测写入权限：副本或只读事务模式无论授权如何都判定为只读；否则由已认证角色在可见基表上的 `INSERT`/`UPDATE`/`DELETE` 权限决定；空数据库或探测失败属于无结论，配置自身的变更策略保持不变。
 - 表视图（`TableViewFeatures`）：表的“列”视图显示来自 `pg_stats` 的规划器统计信息（空值比例、去重值估算、作为范围的直方图边界、最常见值及其占比），以及表的访问方法、分区表的分区键、统计信息的最后更新时间（最近一次 `ANALYZE` 或 autoanalyze，或 "never"）、估算行数和 `pg_table_size`。读取这些信息不会读取表中的行。“数据”视图增加列选择器，查询中只列出所选的列，在可编辑的表上会保留主键。参见[列与分区](../TABLE_VIEWS.md)。
+- 通过 schema diff 重命名列：`ALTER TABLE ... RENAME COLUMN ... TO ...`（`CodeGenerator::generate_rename_column`），归类为 `Admin`。
+- 通过 schema diff 变更约束：添加或删除主键、唯一约束和检查约束（`CodeGenerator::generate_add_primary_key`、`generate_drop_primary_key`、`generate_add_unique`、`generate_drop_unique`、`generate_add_check`、`generate_drop_check`），并与外键的添加和删除并列。被修改的外键或约束会以先 drop 再 add 的方式应用。删除主键使用内省得到的主索引名称；没有该名称时，变更会被拒绝并给出原因。检查表达式在进入语句之前会经过校验，唯一约束的底层索引只会作为约束上报一次。
 
 ### 实例指标
 

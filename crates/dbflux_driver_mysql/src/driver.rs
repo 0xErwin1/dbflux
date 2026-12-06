@@ -7,6 +7,10 @@ use std::time::Instant;
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, validate_check_condition, validate_constraint_columns,
+};
+use dbflux_core::{
     AddColumnRequest, AddForeignKeyRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenScope,
     CodeGenerator, CodeGeneratorInfo, ColumnInfo, ColumnKind, ColumnMeta, Connection,
     ConnectionErrorFormatter, ConnectionExt, ConnectionProfile, ConstraintInfo, ConstraintKind,
@@ -495,6 +499,14 @@ impl MysqlCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         MYSQL_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl CodeGenerator for MysqlCodeGenerator {
@@ -509,6 +521,7 @@ impl CodeGenerator for MysqlCodeGenerator {
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
             | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::CONSTRAINTS
     }
 
     fn generate_create_index(&self, req: &CreateIndexRequest) -> Option<String> {
@@ -632,6 +645,78 @@ impl CodeGenerator for MysqlCodeGenerator {
             table,
             self.quote(req.from_column),
             self.quote(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    /// MySQL has one primary key per table and drops it without a name, so the
+    /// introspected name (`PRIMARY`) is not needed.
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!("ALTER TABLE {} DROP PRIMARY KEY;", table)])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP INDEX {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    /// Needs MySQL 8.0.16+ or MariaDB 10.2.1+; older servers parse and ignore
+    /// the clause or fail, and the apply surfaces the server's own error.
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", false)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    /// `DROP CONSTRAINT` needs MySQL 8.0.19+ or MariaDB 10.2.1+.
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
         )])
     }
 
@@ -4720,8 +4805,10 @@ fn fetch_foreign_keys(
             row.get_opt("REFERENCED_TABLE_SCHEMA").and_then(|r| r.ok());
         let ref_table: String = row.get("REFERENCED_TABLE_NAME").unwrap_or_default();
         let ref_column: String = row.get("REFERENCED_COLUMN_NAME").unwrap_or_default();
-        let on_delete: Option<String> = row.get_opt("DELETE_RULE").and_then(|r| r.ok());
-        let on_update: Option<String> = row.get_opt("UPDATE_RULE").and_then(|r| r.ok());
+        let on_delete: Option<String> =
+            default_referential_action_as_none(row.get_opt("DELETE_RULE").and_then(|r| r.ok()));
+        let on_update: Option<String> =
+            default_referential_action_as_none(row.get_opt("UPDATE_RULE").and_then(|r| r.ok()));
 
         builder.add_column(
             constraint_name,
@@ -4779,6 +4866,16 @@ const CONSTRAINTS_WITHOUT_CHECK_CLAUSE_QUERY: &str = r"
     GROUP BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE
     ORDER BY tc.CONSTRAINT_NAME
 ";
+
+/// InnoDB treats `RESTRICT` and `NO ACTION` identically, but MySQL 8 reports
+/// `NO ACTION` while MariaDB and 5.7 report `RESTRICT`; both become `None`, the
+/// default other drivers report, so a diff across servers sees no change.
+fn default_referential_action_as_none(action: Option<String>) -> Option<String> {
+    action.filter(|value| {
+        let value = value.trim();
+        !value.eq_ignore_ascii_case("RESTRICT") && !value.eq_ignore_ascii_case("NO ACTION")
+    })
+}
 
 fn fetch_constraints(
     conn: &mut Conn,
@@ -4904,8 +5001,10 @@ fn fetch_schema_foreign_keys(
             row.get_opt("REFERENCED_TABLE_SCHEMA").and_then(|r| r.ok());
         let ref_table: String = row.get("REFERENCED_TABLE_NAME").unwrap_or_default();
         let ref_column: String = row.get("REFERENCED_COLUMN_NAME").unwrap_or_default();
-        let on_delete: Option<String> = row.get_opt("DELETE_RULE").and_then(|r| r.ok());
-        let on_update: Option<String> = row.get_opt("UPDATE_RULE").and_then(|r| r.ok());
+        let on_delete: Option<String> =
+            default_referential_action_as_none(row.get_opt("DELETE_RULE").and_then(|r| r.ok()));
+        let on_update: Option<String> =
+            default_referential_action_as_none(row.get_opt("UPDATE_RULE").and_then(|r| r.ok()));
 
         builder.add_column(
             table_name,
@@ -6957,3 +7056,6 @@ mod preferred_fallback_tests;
 
 #[cfg(test)]
 mod identifier_quoting_tests;
+
+#[cfg(test)]
+mod constraint_codegen_tests;

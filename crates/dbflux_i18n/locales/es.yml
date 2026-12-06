@@ -3760,7 +3760,15 @@ document:
       column_renamed: "Renombrar columna %{from} a %{to}"
       default_dropped: "Eliminar el valor predeterminado de %{column}"
       default_set: "Establecer el valor predeterminado de %{column} en %{value}"
-      foreign_key_changed: Cambiar claves foráneas
+      check_added: "Agregar restricción check %{name}"
+      check_modified: "Cambiar restricción check %{name}"
+      check_removed: "Eliminar restricción check %{name}"
+      foreign_key_added: "Agregar clave foránea %{name}"
+      foreign_key_modified: "Cambiar clave foránea %{name}"
+      foreign_key_removed: "Eliminar clave foránea %{name}"
+      unique_added: "Agregar restricción única %{name}"
+      unique_modified: "Cambiar restricción única %{name}"
+      unique_removed: "Eliminar restricción única %{name}"
       index_added: "Agregar índice %{name}"
       index_removed: "Eliminar índice %{name}"
       not_null: "Hacer que %{column} sea NOT NULL"
@@ -4582,7 +4590,15 @@ modals:
       type_changed: tipo modificado
       nullability_changed: nulabilidad modificada
       pk_changed: PK modificada
-      fk_changed: FK modificada
+      fk_added: "FK agregada"
+      fk_modified: "FK modificada"
+      fk_removed: "FK eliminada"
+      unique_added: "única agregada"
+      unique_modified: "única modificada"
+      unique_removed: "única eliminada"
+      check_added: "check agregada"
+      check_modified: "check modificada"
+      check_removed: "check eliminada"
       default_changed: valor por defecto modificado
       index_added: índice agregado
       index_removed: índice eliminado

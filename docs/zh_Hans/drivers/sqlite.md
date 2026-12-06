@@ -22,6 +22,7 @@
 - 数据传输引擎：原生的多行 `INSERT` 批量装载（`BULK_INSERT`）、依据源表列生成的驱动程序原生 `CREATE TABLE` DDL，以及用于外键安全迁移的按连接参照完整性开关（`PRAGMA foreign_keys`）。
 - 在 SQLite 提供位置时，报告其拒绝语句的位置：语法错误会带有出错标记的字节偏移量（`rusqlite::Error::SqlInputError`），当语句是脚本中的多条语句之一时，会按该语句的起始位置平移，编辑器会标出该标记。 只有发送的文本仍与编辑器中的文本一致时，编辑器才会标出该标记：错误返回前有编辑，或发送前文本发生变化，则不会有标记。 没有出错标记的错误（例如不完整的 `SELECT * FROM`）没有位置，也不会标记。
 - 结构化查询计划（`Connection::query_plan`）：对恰好一条语句运行 `EXPLAIN QUERY PLAN`，因此该语句不会被执行，并根据 `id`/`parent` 行构建计划树（操作、关系、索引、访问条件）。SQLite 不报告成本或行数预估。包含多条语句的查询或空查询会在发送任何内容之前被拒绝。
+- 通过 schema diff 重命名列：原生 `ALTER TABLE ... RENAME COLUMN ... TO ...`（`CodeGenerator::generate_rename_column`），无需重建表，归类为 `Admin`。在一次选择中，重命名不能与同一张表中另一列的托管修改或删除组合；该选择会被拒绝并给出原因。
 
 ## 限制
 
@@ -31,6 +32,7 @@
 - 不带行数上限时，`WITH ... SELECT`、`VALUES` 以及带 `RETURNING` 的 DML 保留原有行为：语句已经执行之后才报告不支持的执行错误。
 - 指向驱动程序实例指标或检查器的带行数上限请求会在连接锁或任何 dispatch 之前被拒绝 —— 尽管驱动程序未声明实例目录，公开的请求类型仍可能携带这些上下文 —— 而不带上限的请求保持现有行为。
 - 请求的语句超时（`QueryRequest::statement_timeout`）不受支持，会在执行前被拒绝。不带上限的普通查询仍可通过现有的中断路径取消。
+- 无法通过 schema diff 添加、删除或修改主键、外键、唯一约束和检查约束：SQLite 没有针对它们的 `ALTER TABLE` 形式，需要重建表。每一个此类变更都会被拒绝，并给出提及 SQLite 的原因；托管的表变更从不包含它们。
 - 仅支持 SQL 的驱动程序；不提供文档型或键值 API。
 - SQLite 的 Schema 模型没有服务端的多 schema 命名空间与之对应。
 - 没有 `TRUNCATE TABLE` 语句；数据传输引擎的 Truncate 装载选项对 SQLite 目标不可用（未设置 `DriverCapabilities::TRUNCATE_TABLE`）。

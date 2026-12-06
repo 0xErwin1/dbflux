@@ -1340,9 +1340,42 @@ pub(crate) fn schema_change_description(change: &dbflux_core::SchemaChange) -> S
         SchemaChange::PrimaryKeyChanged { .. } => {
             dbflux_i18n::t!("document.schema_diff.change.primary_key_changed")
         }
-        SchemaChange::ForeignKeyChanged => {
-            dbflux_i18n::t!("document.schema_diff.change.foreign_key_changed")
-        }
+        SchemaChange::ForeignKeyAdded(fk) => dbflux_i18n::t!(
+            "document.schema_diff.change.foreign_key_added",
+            name = fk.name.as_str()
+        ),
+        SchemaChange::ForeignKeyRemoved(fk) => dbflux_i18n::t!(
+            "document.schema_diff.change.foreign_key_removed",
+            name = fk.name.as_str()
+        ),
+        SchemaChange::ForeignKeyModified { after, .. } => dbflux_i18n::t!(
+            "document.schema_diff.change.foreign_key_modified",
+            name = after.name.as_str()
+        ),
+        SchemaChange::UniqueAdded(unique) => dbflux_i18n::t!(
+            "document.schema_diff.change.unique_added",
+            name = unique.name.as_str()
+        ),
+        SchemaChange::UniqueRemoved(unique) => dbflux_i18n::t!(
+            "document.schema_diff.change.unique_removed",
+            name = unique.name.as_str()
+        ),
+        SchemaChange::UniqueModified { after, .. } => dbflux_i18n::t!(
+            "document.schema_diff.change.unique_modified",
+            name = after.name.as_str()
+        ),
+        SchemaChange::CheckAdded(check) => dbflux_i18n::t!(
+            "document.schema_diff.change.check_added",
+            name = check.name.as_str()
+        ),
+        SchemaChange::CheckRemoved(check) => dbflux_i18n::t!(
+            "document.schema_diff.change.check_removed",
+            name = check.name.as_str()
+        ),
+        SchemaChange::CheckModified { after, .. } => dbflux_i18n::t!(
+            "document.schema_diff.change.check_modified",
+            name = after.name.as_str()
+        ),
         SchemaChange::IndexAdded(index) => dbflux_i18n::t!(
             "document.schema_diff.change.index_added",
             name = index.name.as_str()
@@ -5423,6 +5456,32 @@ mod tests {
         }
     }
 
+    fn foreign_key(name: &str) -> dbflux_core::ForeignKeySnapshot {
+        dbflux_core::ForeignKeySnapshot {
+            name: name.to_string(),
+            columns: vec!["org_id".to_string()],
+            referenced_schema: None,
+            referenced_table: "orgs".to_string(),
+            referenced_columns: vec!["id".to_string()],
+            on_delete: None,
+            on_update: None,
+        }
+    }
+
+    fn unique(name: &str) -> dbflux_core::UniqueSnapshot {
+        dbflux_core::UniqueSnapshot {
+            name: name.to_string(),
+            columns: vec!["email".to_string()],
+        }
+    }
+
+    fn check(name: &str) -> dbflux_core::CheckSnapshot {
+        dbflux_core::CheckSnapshot {
+            name: name.to_string(),
+            expression: Some("qty > 0".to_string()),
+        }
+    }
+
     fn index(name: &str) -> IndexSnapshot {
         IndexSnapshot {
             name: name.to_string(),
@@ -5468,8 +5527,26 @@ mod tests {
             SchemaChange::PrimaryKeyChanged {
                 before: vec!["id".to_string()],
                 after: vec!["uuid".to_string()],
+                constraint_name: None,
             },
-            SchemaChange::ForeignKeyChanged,
+            SchemaChange::ForeignKeyAdded(foreign_key("fk_org")),
+            SchemaChange::ForeignKeyRemoved(foreign_key("fk_org")),
+            SchemaChange::ForeignKeyModified {
+                before: foreign_key("fk_org"),
+                after: foreign_key("fk_org"),
+            },
+            SchemaChange::UniqueAdded(unique("uq_email")),
+            SchemaChange::UniqueRemoved(unique("uq_email")),
+            SchemaChange::UniqueModified {
+                before: unique("uq_email"),
+                after: unique("uq_email"),
+            },
+            SchemaChange::CheckAdded(check("ck_qty")),
+            SchemaChange::CheckRemoved(check("ck_qty")),
+            SchemaChange::CheckModified {
+                before: check("ck_qty"),
+                after: check("ck_qty"),
+            },
             SchemaChange::IndexAdded(index("idx_email")),
             SchemaChange::IndexRemoved(index("idx_email")),
         ]
@@ -5487,7 +5564,15 @@ mod tests {
             "Set default on status to 'active'",
             "Drop default on status",
             "Change primary key",
-            "Change foreign keys",
+            "Add foreign key fk_org",
+            "Drop foreign key fk_org",
+            "Change foreign key fk_org",
+            "Add unique constraint uq_email",
+            "Drop unique constraint uq_email",
+            "Change unique constraint uq_email",
+            "Add check constraint ck_qty",
+            "Drop check constraint ck_qty",
+            "Change check constraint ck_qty",
             "Add index idx_email",
             "Drop index idx_email",
         ];
@@ -5509,7 +5594,15 @@ mod tests {
             "document.schema_diff.change.column_renamed",
             "document.schema_diff.change.default_dropped",
             "document.schema_diff.change.default_set",
-            "document.schema_diff.change.foreign_key_changed",
+            "document.schema_diff.change.foreign_key_added",
+            "document.schema_diff.change.foreign_key_modified",
+            "document.schema_diff.change.foreign_key_removed",
+            "document.schema_diff.change.unique_added",
+            "document.schema_diff.change.unique_modified",
+            "document.schema_diff.change.unique_removed",
+            "document.schema_diff.change.check_added",
+            "document.schema_diff.change.check_modified",
+            "document.schema_diff.change.check_removed",
             "document.schema_diff.change.index_added",
             "document.schema_diff.change.index_removed",
             "document.schema_diff.change.not_null",

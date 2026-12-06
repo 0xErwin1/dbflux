@@ -3760,7 +3760,15 @@ document:
       column_renamed: "Rename column %{from} to %{to}"
       default_dropped: "Drop default on %{column}"
       default_set: "Set default on %{column} to %{value}"
-      foreign_key_changed: Change foreign keys
+      check_added: "Add check constraint %{name}"
+      check_modified: "Change check constraint %{name}"
+      check_removed: "Drop check constraint %{name}"
+      foreign_key_added: "Add foreign key %{name}"
+      foreign_key_modified: "Change foreign key %{name}"
+      foreign_key_removed: "Drop foreign key %{name}"
+      unique_added: "Add unique constraint %{name}"
+      unique_modified: "Change unique constraint %{name}"
+      unique_removed: "Drop unique constraint %{name}"
       index_added: "Add index %{name}"
       index_removed: "Drop index %{name}"
       not_null: "Make %{column} NOT NULL"
@@ -4582,7 +4590,15 @@ modals:
       type_changed: type changed
       nullability_changed: nullability changed
       pk_changed: PK changed
-      fk_changed: FK changed
+      fk_added: "FK added"
+      fk_modified: "FK modified"
+      fk_removed: "FK removed"
+      unique_added: "unique added"
+      unique_modified: "unique modified"
+      unique_removed: "unique removed"
+      check_added: "check added"
+      check_modified: "check modified"
+      check_removed: "check removed"
       default_changed: default changed
       index_added: index added
       index_removed: index removed

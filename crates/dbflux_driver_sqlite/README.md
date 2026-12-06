@@ -34,6 +34,7 @@ Embedded file-based database.
 - Without a row limit, `WITH ... SELECT`, `VALUES`, and DML with `RETURNING` keep the legacy behavior: they report an unsupported-execution error after the statement has already run.
 - A row-limited request aimed at the driver's instance metrics or inspectors is refused before the connection lock or any dispatch — the public request type can carry those contexts although the driver advertises no instance catalog — while uncapped requests keep the existing behavior.
 - A requested statement timeout (`QueryRequest::statement_timeout`) is unsupported and rejected before execution. Ordinary uncapped queries remain cancellable through the existing interrupt path.
+- Primary key, foreign key, unique and check constraints cannot be added, dropped or modified through the schema diff: SQLite has no `ALTER TABLE` form for them and they would need a table rebuild. Every such change is refused with a reason naming SQLite; managed table alterations never include them.
 - SQL-only driver; it does not expose document or key-value APIs.
 - SQLite schema model has no server-side multi-schema namespace equivalent.
 - No `TRUNCATE TABLE` statement; the data-transfer engine's Truncate load option is unavailable for SQLite targets (`DriverCapabilities::TRUNCATE_TABLE` is not set).

@@ -8,28 +8,31 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use dbflux_core::QueryGenerator;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
-    AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnAssignment,
+    AddCheckRequest, AddColumnRequest, AddForeignKeyRequest, AddPrimaryKeyRequest,
+    AddUniqueRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator, ColumnAssignment,
     ColumnInfo, ColumnMeta, Connection, ConnectionErrorFormatter, ConnectionExt, ConnectionProfile,
     ConstraintInfo, ConstraintKind, CreationBlocker, CrudResult, CustomTypeInfo, CustomTypeKind,
     DatabaseCategory, DatabaseInfo, DbConfig, DbDriver, DbError, DbKind, DbSchemaInfo,
     DdlCapabilities, DdlRejection, DeploymentClass, DescribeRequest, DocumentConnection,
     DriverCapabilities, DriverFormDef, DriverLimits, DriverMetadata, DropColumnRequest,
+    DropForeignKeyRequest, DropNamedConstraintRequest, DropPrimaryKeyRequest,
     ExecutionSourceContext, ExplainRequest, ForeignKeyBuilder, ForeignKeyInfo, FormFieldKind,
     FormSection, FormTab, FormValues, FormattedError, Icon, IdentitySpec, IndexData, IndexInfo,
     InstanceCatalog, IsolationLevel, KeyValueConnection, MetadataCompleteness,
     MissingCreationMetadata, MutationCapabilities, PaginationStyle, PlaceholderStyle,
     PrimaryKeySpec, QueryCancelHandle, QueryCapabilities, QueryErrorFormatter, QueryHandle,
     QueryLanguage, QueryRequest, QueryResult, RecordIdentity, RelationalConnection,
-    RelationalSchema, RoutineInfo, RoutineKind, Row, RowDelete, RowInsert, RowPatch,
-    SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexBuilder,
+    RelationalSchema, RenameColumnRequest, RoutineInfo, RoutineKind, Row, RowDelete, RowInsert,
+    RowPatch, SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexBuilder,
     SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SortDirection, SqlDialect,
     SqlMutationGenerator, SshTunnelConfig, SyntaxInfo, TableBrowseRequest, TableCountRequest,
     TableCreationMetadata, TableInfo, TransactionCapabilities, TransactionStateNote,
     TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
     field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
     generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_ddl_fragment, validate_dialect_column_type, when_checked,
-    when_unchecked, with_default,
+    sanitize_uri, ssh_tab, validate_check_condition, validate_constraint_columns,
+    validate_ddl_fragment, validate_dialect_column_type, validated_referential_action,
+    when_checked, when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -227,7 +230,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         transactional_ddl: true,
         supports_add_column: true,
         supports_drop_column: true,
-        supports_rename_column: false,
+        supports_rename_column: true,
         supports_alter_column: true,
         supports_add_constraint: true,
         supports_drop_constraint: true,
@@ -589,6 +592,20 @@ impl MssqlCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         MSSQL_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// T-SQL string literal for a procedure argument: `N'...'` with every
+    /// single quote doubled.
+    fn unicode_literal(value: &str) -> String {
+        format!("N'{}'", value.replace('\'', "''"))
+    }
 }
 
 impl CodeGenerator for MssqlCodeGenerator {
@@ -596,6 +613,41 @@ impl CodeGenerator for MssqlCodeGenerator {
         CodeGenCapabilities::ADD_COLUMN
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
+            | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::FOREIGN_KEYS
+            | CodeGenCapabilities::CONSTRAINTS
+    }
+
+    fn generate_add_foreign_key(&self, req: &AddForeignKeyRequest) -> Option<String> {
+        let on_delete = validated_referential_action(req.on_delete, "ON DELETE").ok()?;
+        let on_update = validated_referential_action(req.on_update, "ON UPDATE").ok()?;
+
+        let mut sql = format!(
+            "ALTER TABLE {}\n    ADD CONSTRAINT {}\n    FOREIGN KEY ({})\n    REFERENCES {} ({})",
+            self.qualified(req.schema_name, req.table_name),
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns),
+            self.qualified(req.ref_schema, req.ref_table),
+            self.quote_list(req.ref_columns)
+        );
+
+        if let Some(action) = on_delete {
+            sql.push_str(&format!("\n    ON DELETE {action}"));
+        }
+        if let Some(action) = on_update {
+            sql.push_str(&format!("\n    ON UPDATE {action}"));
+        }
+        sql.push(';');
+
+        Some(sql)
+    }
+
+    fn generate_drop_foreign_key(&self, req: &DropForeignKeyRequest) -> Option<String> {
+        Some(format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            self.qualified(req.schema_name, req.table_name),
+            self.quote(req.constraint_name)
+        ))
     }
 
     /// T-SQL's `ALTER TABLE ... ADD` grammar has no `COLUMN` keyword (unlike
@@ -631,6 +683,100 @@ impl CodeGenerator for MssqlCodeGenerator {
             "ALTER TABLE {} DROP COLUMN {};",
             table,
             self.quote(req.column_name)
+        )])
+    }
+
+    /// `sp_rename` takes the object as a single multipart string literal, so
+    /// each part is bracket-quoted (doubling `]`) before the whole name is
+    /// escaped as an `N'...'` literal. The new name is a bare literal.
+    fn generate_rename_column(
+        &self,
+        req: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let object = format!(
+            "{}.{}",
+            self.qualified(req.schema_name, req.table_name),
+            self.quote(req.from_column)
+        );
+        Ok(vec![format!(
+            "EXEC sp_rename {}, {}, N'COLUMN';",
+            Self::unicode_literal(&object),
+            Self::unicode_literal(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let name = req.constraint_name.ok_or_else(|| DdlRejection {
+            reason: "cannot drop the primary key: its constraint name was not introspected, and this driver must name the constraint to drop it".to_string(),
+            followup: None,
+        })?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(name)
+        )])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", true)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
         )])
     }
 
@@ -8555,3 +8701,6 @@ mod query_safety_tests {
         })
     }
 }
+
+#[cfg(test)]
+mod constraint_codegen_tests;

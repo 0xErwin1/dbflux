@@ -25,6 +25,8 @@
 - 행 삽입과 갱신은 셀에 SQL 표현식(`NOW()`, `UUID()`, `DEFAULT`)을 받으며, 따옴표가 붙은 리터럴 대신 그대로 씁니다.
 - `program_name` 연결 속성을 `dbflux/<version>`으로 전송하며, `performance_schema.session_connect_attrs`에서 확인할 수 있습니다.
 - 쓰기 권한 프로브: 연결 후 현재 사용자에 대해 `@@read_only`/`@@super_read_only`와 `SHOW GRANTS`를 확인하여 읽기 전용 복제본 또는 `INSERT`/`UPDATE`/`DELETE` 권한이 없는 역할을 감지하고, 서버가 어차피 쓰기를 거부할 상황이라면 확인된 변경 정책을 읽기 전용으로 강화합니다(부작용 없음. `@@super_read_only`가 없는 MariaDB에서는 `@@read_only`만 확인합니다).
+- 스키마 diff를 통한 컬럼 이름 변경: `ALTER TABLE ... RENAME COLUMN ... TO ...`(`CodeGenerator::generate_rename_column`), `Admin`으로 분류됩니다. MySQL 8.0 이상 또는 MariaDB 10.5.2 이상이 필요합니다.
+- 스키마 diff를 통한 제약 조건 변경: 기본 키, 고유 제약 조건, 체크 제약 조건의 추가 또는 삭제(`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`, `generate_add_unique`, `generate_drop_unique`, `generate_add_check`, `generate_drop_check`)를 지원하며, 외래 키 추가 및 삭제와 함께 동작합니다. 수정된 외래 키나 제약 조건은 drop 후 add로 적용됩니다. `DROP PRIMARY KEY`는 이름을 받지 않으며, 고유 제약 조건은 `DROP INDEX`로 삭제합니다. 체크 제약 조건은 추가에 MySQL 8.0.16 이상, 삭제(`DROP CONSTRAINT`)에 8.0.19 이상 또는 MariaDB 10.2.1 이상이 필요하며, 더 오래된 서버는 자체 오류를 반환합니다. 고유 제약 조건의 지원 인덱스는 제약 조건으로서 한 번만 보고됩니다.
 
 ### 인스턴스 지표
 

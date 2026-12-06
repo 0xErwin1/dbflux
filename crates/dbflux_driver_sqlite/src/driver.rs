@@ -8,6 +8,10 @@ use std::time::Instant;
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest,
+};
+use dbflux_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenScope, CodeGenerator,
     CodeGeneratorInfo, ColumnInfo, ColumnKind, ColumnMeta, Connection, ConnectionExt,
     ConnectionProfile, ConstraintInfo, ConstraintKind, CreateIndexRequest, CrudResult,
@@ -321,6 +325,16 @@ fn sqlite_drop_column_supported(version_number: i32) -> bool {
     version_number >= 3_035_000
 }
 
+/// SQLite has no `ALTER TABLE` form for adding or dropping a constraint; it
+/// needs the create-copy-drop-rename table rebuild, which constraint changes
+/// do not use yet.
+fn sqlite_constraint_rejection() -> DdlRejection {
+    DdlRejection {
+        reason: "SQLite cannot add or drop a constraint with ALTER TABLE; changing primary key, foreign key, unique or check constraints needs a table rebuild, which is not supported yet".to_string(),
+        followup: None,
+    }
+}
+
 impl CodeGenerator for SqliteCodeGenerator {
     fn capabilities(&self) -> CodeGenCapabilities {
         CodeGenCapabilities::CRUD
@@ -421,6 +435,46 @@ impl CodeGenerator for SqliteCodeGenerator {
             self.quote(req.from_column),
             self.quote(req.to_column)
         )])
+    }
+
+    fn constraint_changes_rejection(&self) -> Option<DdlRejection> {
+        Some(sqlite_constraint_rejection())
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        _req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        _req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_add_unique(&self, _req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_drop_unique(
+        &self,
+        _req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_add_check(&self, _req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
+    }
+
+    fn generate_drop_check(
+        &self,
+        _req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(sqlite_constraint_rejection())
     }
 
     /// SQLite has no `ALTER COLUMN` statement: changing a column's type,
@@ -4296,3 +4350,6 @@ mod read_only_tests {
         assert_eq!(&sql[position..=position], "=");
     }
 }
+
+#[cfg(test)]
+mod constraint_codegen_tests;

@@ -24,8 +24,9 @@ pub use listing::{DatabaseLayout, ObjectFolder};
 pub use node_id::{ParseSchemaNodeIdError, SchemaNodeId, SchemaNodeKind};
 pub use query_parser::{QueryTableRef, extract_referenced_tables};
 pub use schema_drift::{
-    ColumnDiff, ColumnRenameError, ColumnRenames, ColumnSnapshot, IndexSnapshot, RiskedChange,
-    SchemaChange, SchemaRenames, TableAlterNormalizationError, TableChange, classify_table_added,
+    CheckSnapshot, ColumnDiff, ColumnRenameError, ColumnRenames, ColumnSnapshot,
+    ForeignKeySnapshot, IndexSnapshot, RiskedChange, SchemaChange, SchemaRenames,
+    TableAlterNormalizationError, TableChange, UniqueSnapshot, classify_table_added,
     classify_table_removed, diff_schema, diff_schema_with_renames, diff_table_info,
     diff_table_info_with_renames, normalize_selected_table_alter,
 };

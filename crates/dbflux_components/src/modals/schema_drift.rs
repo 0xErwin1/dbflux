@@ -5,7 +5,8 @@ use crate::modals::parts::{modal_frame, modal_lead};
 use crate::primitives::{Badge, BadgeTone};
 use crate::tokens::{ChromeColors, ModalMetrics};
 use dbflux_core::{
-    ColumnSnapshot, IndexSnapshot, LogErr, PrimaryKeyCheck, QueryTableRef, SchemaChange,
+    CheckSnapshot, ColumnSnapshot, ForeignKeySnapshot, IndexSnapshot, LogErr, PrimaryKeyCheck,
+    QueryTableRef, SchemaChange, UniqueSnapshot,
 };
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -160,6 +161,7 @@ impl ModalSchemaDrift {
                     &[SchemaChange::PrimaryKeyChanged {
                         before: before.clone(),
                         after: after.clone(),
+                        constraint_name: None,
                     }],
                     cx,
                 )),
@@ -241,13 +243,23 @@ fn format_table_ref(table_ref: &QueryTableRef) -> String {
 /// every other change as a warning.
 fn change_tone(change: &SchemaChange) -> BadgeTone {
     match change {
-        SchemaChange::ColumnAdded(_) | SchemaChange::IndexAdded(_) => BadgeTone::Success,
-        SchemaChange::ColumnRemoved(_) | SchemaChange::IndexRemoved(_) => BadgeTone::Danger,
+        SchemaChange::ColumnAdded(_)
+        | SchemaChange::IndexAdded(_)
+        | SchemaChange::ForeignKeyAdded(_)
+        | SchemaChange::UniqueAdded(_)
+        | SchemaChange::CheckAdded(_) => BadgeTone::Success,
+        SchemaChange::ColumnRemoved(_)
+        | SchemaChange::IndexRemoved(_)
+        | SchemaChange::ForeignKeyRemoved(_)
+        | SchemaChange::UniqueRemoved(_)
+        | SchemaChange::CheckRemoved(_) => BadgeTone::Danger,
         SchemaChange::ColumnRenamed { .. }
         | SchemaChange::ColumnTypeChanged { .. }
         | SchemaChange::NullabilityChanged { .. }
         | SchemaChange::PrimaryKeyChanged { .. }
-        | SchemaChange::ForeignKeyChanged
+        | SchemaChange::ForeignKeyModified { .. }
+        | SchemaChange::UniqueModified { .. }
+        | SchemaChange::CheckModified { .. }
         | SchemaChange::DefaultChanged { .. } => BadgeTone::Warning,
     }
 }
@@ -301,17 +313,65 @@ fn change_cells(change: &SchemaChange) -> (String, String, String, String) {
                 dbflux_i18n::t!("modals.schema_drift.change.nullability_changed"),
             )
         }
-        SchemaChange::PrimaryKeyChanged { before, after } => (
+        SchemaChange::PrimaryKeyChanged { before, after, .. } => (
             dbflux_i18n::t!("modals.schema_drift.change.primary_key"),
             before.join(", "),
             after.join(", "),
             dbflux_i18n::t!("modals.schema_drift.change.pk_changed"),
         ),
-        SchemaChange::ForeignKeyChanged => (
-            dbflux_i18n::t!("modals.schema_drift.change.foreign_keys"),
-            dbflux_i18n::t!("modals.schema_drift.change.cached"),
-            dbflux_i18n::t!("modals.schema_drift.change.changed"),
-            dbflux_i18n::t!("modals.schema_drift.change.fk_changed"),
+        SchemaChange::ForeignKeyAdded(fk) => (
+            fk.name.clone(),
+            dash,
+            foreign_key_label(fk),
+            dbflux_i18n::t!("modals.schema_drift.change.fk_added"),
+        ),
+        SchemaChange::ForeignKeyRemoved(fk) => (
+            fk.name.clone(),
+            foreign_key_label(fk),
+            dash,
+            dbflux_i18n::t!("modals.schema_drift.change.fk_removed"),
+        ),
+        SchemaChange::ForeignKeyModified { before, after } => (
+            after.name.clone(),
+            foreign_key_label(before),
+            foreign_key_label(after),
+            dbflux_i18n::t!("modals.schema_drift.change.fk_modified"),
+        ),
+        SchemaChange::UniqueAdded(unique) => (
+            unique.name.clone(),
+            dash,
+            unique_label(unique),
+            dbflux_i18n::t!("modals.schema_drift.change.unique_added"),
+        ),
+        SchemaChange::UniqueRemoved(unique) => (
+            unique.name.clone(),
+            unique_label(unique),
+            dash,
+            dbflux_i18n::t!("modals.schema_drift.change.unique_removed"),
+        ),
+        SchemaChange::UniqueModified { before, after } => (
+            after.name.clone(),
+            unique_label(before),
+            unique_label(after),
+            dbflux_i18n::t!("modals.schema_drift.change.unique_modified"),
+        ),
+        SchemaChange::CheckAdded(check) => (
+            check.name.clone(),
+            dash,
+            check_label(check),
+            dbflux_i18n::t!("modals.schema_drift.change.check_added"),
+        ),
+        SchemaChange::CheckRemoved(check) => (
+            check.name.clone(),
+            check_label(check),
+            dash,
+            dbflux_i18n::t!("modals.schema_drift.change.check_removed"),
+        ),
+        SchemaChange::CheckModified { before, after } => (
+            after.name.clone(),
+            check_label(before),
+            check_label(after),
+            dbflux_i18n::t!("modals.schema_drift.change.check_modified"),
         ),
         SchemaChange::DefaultChanged {
             column,
@@ -395,6 +455,30 @@ fn snap_label(snap: &ColumnSnapshot) -> String {
     format!("{}{}{}", snap.type_name, pk, null_mark)
 }
 
+fn foreign_key_label(fk: &ForeignKeySnapshot) -> String {
+    let mut label = format!(
+        "({}) \u{2192} {}({})",
+        fk.columns.join(", "),
+        fk.referenced_table,
+        fk.referenced_columns.join(", ")
+    );
+    if let Some(action) = &fk.on_delete {
+        label.push_str(&format!(" ON DELETE {action}"));
+    }
+    if let Some(action) = &fk.on_update {
+        label.push_str(&format!(" ON UPDATE {action}"));
+    }
+    label
+}
+
+fn unique_label(unique: &UniqueSnapshot) -> String {
+    format!("({})", unique.columns.join(", "))
+}
+
+fn check_label(check: &CheckSnapshot) -> String {
+    check.expression.clone().unwrap_or_default()
+}
+
 fn index_label(snap: &IndexSnapshot) -> String {
     let unique = if snap.is_unique { " UNIQUE" } else { "" };
     format!("({}){}", snap.columns.join(", "), unique)
@@ -417,7 +501,15 @@ mod tests {
             "modals.schema_drift.change.type_changed",
             "modals.schema_drift.change.nullability_changed",
             "modals.schema_drift.change.pk_changed",
-            "modals.schema_drift.change.fk_changed",
+            "modals.schema_drift.change.fk_added",
+            "modals.schema_drift.change.fk_modified",
+            "modals.schema_drift.change.fk_removed",
+            "modals.schema_drift.change.unique_added",
+            "modals.schema_drift.change.unique_modified",
+            "modals.schema_drift.change.unique_removed",
+            "modals.schema_drift.change.check_added",
+            "modals.schema_drift.change.check_modified",
+            "modals.schema_drift.change.check_removed",
             "modals.schema_drift.change.default_changed",
             "modals.schema_drift.change.index_added",
             "modals.schema_drift.change.index_removed",

@@ -59,6 +59,11 @@ Base de datos embebida basada en archivos.
   relación, índice, condición de acceso). SQLite no reporta costos ni
   estimaciones de filas. Un query con varios statements, o uno vacío, se rechaza
   antes de enviar nada.
+- Renombrado de columna mediante el schema diff: `ALTER TABLE ... RENAME COLUMN
+  ... TO ...` nativo (`CodeGenerator::generate_rename_column`), sin reconstruir
+  la tabla, clasificado como `Admin`. Un renombrado no puede combinarse con una
+  alteración o eliminación administrada de otra columna de la misma tabla en una
+  misma selección; la selección se rechaza con un motivo.
 
 ## Limitaciones
 
@@ -86,6 +91,11 @@ Base de datos embebida basada en archivos.
 - Un statement timeout solicitado (`QueryRequest::statement_timeout`) no está
   soportado y se rechaza antes de la ejecución. Los queries normales sin tope
   siguen siendo cancelables por la vía de interrupción existente.
+- Las constraints de clave primaria, clave foránea, unique y check no pueden
+  agregarse, eliminarse ni modificarse mediante el schema diff: SQLite no tiene
+  una forma de `ALTER TABLE` para ellas y requerirían reconstruir la tabla. Todo
+  cambio de ese tipo se rechaza con un motivo que nombra a SQLite; las
+  alteraciones administradas de tablas nunca las incluyen.
 - Driver solo SQL; no expone APIs de documentos ni de key-value.
 - El modelo de schema de SQLite no tiene un equivalente de namespace
   multi-schema del lado del servidor.

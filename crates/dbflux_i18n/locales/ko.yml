@@ -3760,7 +3760,15 @@ document:
       column_renamed: "열 이름 변경: %{from} → %{to}"
       default_dropped: "%{column}의 기본값 삭제"
       default_set: "%{column}의 기본값을 %{value}(으)로 설정"
-      foreign_key_changed: 외래 키 변경
+      check_added: "CHECK 제약 조건 %{name} 추가"
+      check_modified: "CHECK 제약 조건 %{name} 변경"
+      check_removed: "CHECK 제약 조건 %{name} 삭제"
+      foreign_key_added: "외래 키 %{name} 추가"
+      foreign_key_modified: "외래 키 %{name} 변경"
+      foreign_key_removed: "외래 키 %{name} 삭제"
+      unique_added: "UNIQUE 제약 조건 %{name} 추가"
+      unique_modified: "UNIQUE 제약 조건 %{name} 변경"
+      unique_removed: "UNIQUE 제약 조건 %{name} 삭제"
       index_added: "인덱스 추가: %{name}"
       index_removed: "인덱스 삭제: %{name}"
       not_null: "%{column}을(를) NOT NULL로 설정"
@@ -4582,7 +4590,15 @@ modals:
       type_changed: 타입 변경
       nullability_changed: NULL 허용 여부 변경
       pk_changed: PK 변경
-      fk_changed: FK 변경
+      fk_added: "FK 추가됨"
+      fk_modified: "FK 변경"
+      fk_removed: "FK 삭제됨"
+      unique_added: "UNIQUE 추가됨"
+      unique_modified: "UNIQUE 변경"
+      unique_removed: "UNIQUE 삭제됨"
+      check_added: "CHECK 추가됨"
+      check_modified: "CHECK 변경"
+      check_removed: "CHECK 삭제됨"
       default_changed: 기본값 변경
       index_added: 인덱스 추가
       index_removed: 인덱스 삭제

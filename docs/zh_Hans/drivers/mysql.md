@@ -26,6 +26,8 @@
 - 行插入和更新接受单元格中的 SQL 表达式（`NOW()`、`UUID()`、`DEFAULT`），按原样写入，而不是作为带引号的字面量。
 - 以 `dbflux/<version>` 发送 `program_name` 连接属性，可在 `performance_schema.session_connect_attrs` 中看到。
 - 写入权限探测：连接后，会检查 `@@read_only`/`@@super_read_only` 以及 `SHOW GRANTS` 中当前用户，以识别只读副本，或缺少 `INSERT`/`UPDATE`/`DELETE` 授权的角色；当服务器本来就会拒绝写入时，会把解析出的变更策略收紧为只读（无副作用；MariaDB 没有 `@@super_read_only`，此时回退为只检查 `@@read_only`）。
+- 通过 schema diff 重命名列：`ALTER TABLE ... RENAME COLUMN ... TO ...`（`CodeGenerator::generate_rename_column`），归类为 `Admin`。需要 MySQL 8.0+ 或 MariaDB 10.5.2+。
+- 通过 schema diff 变更约束：添加或删除主键、唯一约束和检查约束（`CodeGenerator::generate_add_primary_key`、`generate_drop_primary_key`、`generate_add_unique`、`generate_drop_unique`、`generate_add_check`、`generate_drop_check`），并与外键的添加和删除并列。被修改的外键或约束会以先 drop 再 add 的方式应用。`DROP PRIMARY KEY` 不带名称；唯一约束使用 `DROP INDEX` 删除。检查约束在添加时需要 MySQL 8.0.16+，删除时（`DROP CONSTRAINT`）需要 8.0.19+，或使用 MariaDB 10.2.1+；更旧的服务器会返回其自身的错误。唯一约束的底层索引只会作为约束上报一次。
 
 ### 实例指标
 

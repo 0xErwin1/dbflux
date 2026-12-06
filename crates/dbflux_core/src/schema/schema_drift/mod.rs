@@ -1,6 +1,10 @@
+mod constraints;
+
+pub use constraints::{CheckSnapshot, ForeignKeySnapshot, UniqueSnapshot};
+
 use crate::{
-    ForeignKeyInfo, IndexData, IndexInfo, OwnedDefaultSpec, TableAlterExpectedColumn,
-    TableAlterOperation, TableAlterRequest, TableInfo, TableRef,
+    IndexData, IndexInfo, OwnedDefaultSpec, TableAlterExpectedColumn, TableAlterOperation,
+    TableAlterRequest, TableInfo, TableRef,
 };
 
 /// Snapshot of a column's schema-relevant properties.
@@ -66,17 +70,55 @@ pub enum SchemaChange {
         before: Option<String>,
         after: Option<String>,
     },
+    /// The primary key columns changed. `constraint_name` is the name of the
+    /// key before the change, taken from the primary index the driver
+    /// introspected; `None` when the driver did not report one, in which case
+    /// a generator that must name the key to drop it refuses.
     PrimaryKeyChanged {
         before: Vec<String>,
         after: Vec<String>,
+        constraint_name: Option<String>,
     },
-    /// Simplified FK change — reports any FK set mutation without per-key detail.
-    ForeignKeyChanged,
+    /// A foreign key present only after the change. Foreign keys are matched
+    /// by relationship (columns and referenced table/columns), never by name.
+    ForeignKeyAdded(ForeignKeySnapshot),
+    /// A foreign key present only before the change.
+    ForeignKeyRemoved(ForeignKeySnapshot),
+    /// The same relationship with a different `ON DELETE` / `ON UPDATE`
+    /// action. Applied as one change: drop the old key, then add the new one.
+    ForeignKeyModified {
+        before: ForeignKeySnapshot,
+        after: ForeignKeySnapshot,
+    },
+    /// A unique constraint present only after the change, identified by name.
+    UniqueAdded(UniqueSnapshot),
+    UniqueRemoved(UniqueSnapshot),
+    /// A unique constraint of the same name over different columns.
+    UniqueModified {
+        before: UniqueSnapshot,
+        after: UniqueSnapshot,
+    },
+    /// A check constraint present only after the change, identified by name.
+    CheckAdded(CheckSnapshot),
+    CheckRemoved(CheckSnapshot),
+    /// A check constraint of the same name whose expression text differs. The
+    /// expression is compared as opaque text.
+    CheckModified {
+        before: CheckSnapshot,
+        after: CheckSnapshot,
+    },
     /// Non-primary-key index added. Primary key indexes are tracked separately
     /// via `PrimaryKeyChanged`.
     IndexAdded(IndexSnapshot),
     /// Non-primary-key index removed. See `IndexAdded`.
     IndexRemoved(IndexSnapshot),
+}
+
+impl SchemaChange {
+    /// Whether this is a primary key, foreign key, unique or check change.
+    pub fn is_constraint_change(&self) -> bool {
+        constraints::is_constraint_change(self)
+    }
 }
 
 /// A schema change annotated with its governance risk level.
@@ -182,7 +224,15 @@ pub fn normalize_selected_table_alter(
                 ));
             }
             SchemaChange::PrimaryKeyChanged { .. }
-            | SchemaChange::ForeignKeyChanged
+            | SchemaChange::ForeignKeyAdded(_)
+            | SchemaChange::ForeignKeyRemoved(_)
+            | SchemaChange::ForeignKeyModified { .. }
+            | SchemaChange::UniqueAdded(_)
+            | SchemaChange::UniqueRemoved(_)
+            | SchemaChange::UniqueModified { .. }
+            | SchemaChange::CheckAdded(_)
+            | SchemaChange::CheckRemoved(_)
+            | SchemaChange::CheckModified { .. }
             | SchemaChange::IndexAdded(_)
             | SchemaChange::IndexRemoved(_) => {
                 return unsupported_selected_change(
@@ -490,9 +540,11 @@ fn validate_renames(
 
 /// Compute the list of schema changes between `before` and `after` for one table.
 ///
-/// Both arguments are expected to have their `columns` and `foreign_keys` fields
-/// populated (`Some`). If either is `None`, that aspect is treated as an empty
-/// set and any difference relative to the other snapshot is reported accordingly.
+/// Both arguments are expected to have their `columns`, `foreign_keys` and
+/// `constraints` fields populated (`Some`). A `None` `columns` is treated as an
+/// empty set. A `None` `foreign_keys` or `constraints` on exactly one side means
+/// "not loaded": that aspect is not compared, so it is never reported as added
+/// or removed.
 ///
 /// Columns are matched by name, so a renamed column is reported as a removal
 /// plus an addition. Use [`diff_table_info_with_renames`] to state a rename.
@@ -598,30 +650,21 @@ pub fn diff_table_info_with_renames(
         changes.push(SchemaChange::PrimaryKeyChanged {
             before: before_pks,
             after: after_pks,
+            constraint_name: constraints::primary_key_name(before),
         });
     }
 
-    // Detect foreign key set changes (simplified: any difference triggers the
-    // variant). Compared as a SET rather than positionally: drivers are not
-    // guaranteed to return foreign keys in a stable order, so a positional
-    // zip would report a false change whenever the same FK set comes back in
-    // a different order.
-    let before_fks = before.foreign_keys.as_deref().unwrap_or(&[]);
-    let after_fks = after.foreign_keys.as_deref().unwrap_or(&[]);
-
-    let mut before_fk_signatures: Vec<_> = before_fks.iter().map(foreign_key_signature).collect();
-    let mut after_fk_signatures: Vec<_> = after_fks.iter().map(foreign_key_signature).collect();
-    before_fk_signatures.sort();
-    after_fk_signatures.sort();
-
-    if before_fk_signatures != after_fk_signatures {
-        changes.push(SchemaChange::ForeignKeyChanged);
-    }
+    changes.extend(constraints::diff_foreign_keys(before, after, renames));
+    changes.extend(constraints::diff_unique_constraints(before, after, renames));
+    changes.extend(constraints::diff_check_constraints(before, after));
 
     // Detect non-primary-key index add/remove by name identity. Primary key
-    // indexes are excluded since `PrimaryKeyChanged` already covers them.
-    let before_indexes = relational_indexes(before);
-    let after_indexes = relational_indexes(after);
+    // indexes are excluded since `PrimaryKeyChanged` already covers them, and
+    // so are indexes that merely back a unique constraint, which
+    // `UniqueAdded` / `UniqueRemoved` already cover.
+    let backing = constraints::unique_constraint_names(before, after);
+    let before_indexes = relational_indexes(before, &backing);
+    let after_indexes = relational_indexes(after, &backing);
 
     for bi in &before_indexes {
         if !after_indexes.iter().any(|ai| ai.name == bi.name) {
@@ -638,37 +681,24 @@ pub fn diff_table_info_with_renames(
     Ok(changes)
 }
 
-/// Comparable, order-independent identity for a foreign key: the fields that
-/// determine whether two FKs describe the same relationship. `name`,
-/// `on_delete`, and `on_update` are intentionally excluded, matching the
-/// fields the previous positional comparison inspected.
-fn foreign_key_signature(
-    fk: &ForeignKeyInfo,
-) -> (Vec<String>, String, Option<String>, Vec<String>) {
-    (
-        fk.columns.clone(),
-        fk.referenced_table.clone(),
-        fk.referenced_schema.clone(),
-        fk.referenced_columns.clone(),
-    )
-}
-
-/// Non-primary-key indexes declared on `table`, treating a missing/lazy or
+/// Indexes declared on `table` that are neither its primary key nor the index
+/// backing one of its unique constraints, treating a missing/lazy or
 /// document-shaped `indexes` field as an empty set (mirrors the columns and
 /// foreign-key handling above).
-fn relational_indexes(table: &TableInfo) -> Vec<&IndexInfo> {
+fn relational_indexes<'a>(table: &'a TableInfo, backing: &[String]) -> Vec<&'a IndexInfo> {
     match table.indexes.as_ref() {
-        Some(IndexData::Relational(indexes)) => {
-            indexes.iter().filter(|idx| !idx.is_primary).collect()
-        }
+        Some(IndexData::Relational(indexes)) => indexes
+            .iter()
+            .filter(|idx| !idx.is_primary && !constraints::backs_unique_constraint(backing, idx))
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 /// Map a single detected `SchemaChange` onto the shared governance ladder in
-/// `dbflux_policy`. `PrimaryKeyChanged` and `ForeignKeyChanged` are constraint
-/// mutations under the hood (DROP/ADD CONSTRAINT), so both classify as
-/// `AddConstraint`.
+/// `dbflux_policy`. A constraint is added with `AddConstraint` and removed with
+/// `DropConstraint`; a change that does both (a modified constraint, or a
+/// primary key replaced by another) classifies as the higher of the two.
 fn classify_schema_change(change: &SchemaChange) -> dbflux_policy::ExecutionClassification {
     use dbflux_policy::{SchemaAlterKind, classify_schema_alter};
 
@@ -681,13 +711,35 @@ fn classify_schema_change(change: &SchemaChange) -> dbflux_policy::ExecutionClas
         SchemaChange::ColumnTypeChanged { .. } => SchemaAlterKind::AlterColumn,
         SchemaChange::NullabilityChanged { .. } => SchemaAlterKind::AlterColumn,
         SchemaChange::DefaultChanged { .. } => SchemaAlterKind::AlterColumn,
-        SchemaChange::PrimaryKeyChanged { .. } => SchemaAlterKind::AddConstraint,
-        SchemaChange::ForeignKeyChanged => SchemaAlterKind::AddConstraint,
+        SchemaChange::PrimaryKeyChanged { before, after, .. } => {
+            return match (before.is_empty(), after.is_empty()) {
+                (true, _) => classify_schema_alter(SchemaAlterKind::AddConstraint),
+                (false, true) => classify_schema_alter(SchemaAlterKind::DropConstraint),
+                (false, false) => replacement_risk(),
+            };
+        }
+        SchemaChange::ForeignKeyAdded(_)
+        | SchemaChange::UniqueAdded(_)
+        | SchemaChange::CheckAdded(_) => SchemaAlterKind::AddConstraint,
+        SchemaChange::ForeignKeyRemoved(_)
+        | SchemaChange::UniqueRemoved(_)
+        | SchemaChange::CheckRemoved(_) => SchemaAlterKind::DropConstraint,
+        SchemaChange::ForeignKeyModified { .. }
+        | SchemaChange::UniqueModified { .. }
+        | SchemaChange::CheckModified { .. } => return replacement_risk(),
         SchemaChange::IndexAdded(_) => SchemaAlterKind::AddIndex,
         SchemaChange::IndexRemoved(_) => SchemaAlterKind::DropIndex,
     };
 
     classify_schema_alter(kind)
+}
+
+/// Risk of dropping a constraint and adding its replacement: the higher of the two.
+fn replacement_risk() -> dbflux_policy::ExecutionClassification {
+    use dbflux_policy::{SchemaAlterKind, classify_schema_alter};
+
+    classify_schema_alter(SchemaAlterKind::DropConstraint)
+        .max(classify_schema_alter(SchemaAlterKind::AddConstraint))
 }
 
 /// Risk classification for a whole-table `CREATE`, using the same
@@ -1074,6 +1126,7 @@ mod tests {
                     SchemaChange::PrimaryKeyChanged {
                         before: vec!["id".to_string()],
                         after: vec!["status".to_string()],
+                        constraint_name: None,
                     },
                 ],
             ),
@@ -1081,7 +1134,15 @@ mod tests {
                 "mixed foreign key constraint",
                 vec![
                     SchemaChange::ColumnRemoved(column.clone()),
-                    SchemaChange::ForeignKeyChanged,
+                    SchemaChange::ForeignKeyAdded(ForeignKeySnapshot {
+                        name: "fk_org".to_string(),
+                        columns: vec!["org_id".to_string()],
+                        referenced_schema: None,
+                        referenced_table: "orgs".to_string(),
+                        referenced_columns: vec!["id".to_string()],
+                        on_delete: None,
+                        on_update: None,
+                    }),
                 ],
             ),
             ("missing column identifier", vec![missing_identifier]),
@@ -1312,8 +1373,9 @@ mod tests {
     }
 
     #[test]
-    fn foreign_key_changed_detected() {
-        let before = make_table(vec![col("id", "integer", false, true)]);
+    fn foreign_key_added_detected() {
+        let mut before = make_table(vec![col("id", "integer", false, true)]);
+        before.foreign_keys = Some(Vec::new());
         let mut after = before.clone();
         after.foreign_keys = Some(vec![ForeignKeyInfo {
             name: "fk_org".to_string(),
@@ -1328,7 +1390,7 @@ mod tests {
         assert!(
             changes
                 .iter()
-                .any(|c| matches!(c, SchemaChange::ForeignKeyChanged))
+                .any(|c| matches!(c, SchemaChange::ForeignKeyAdded(_)))
         );
     }
 
@@ -1361,10 +1423,13 @@ mod tests {
 
         let changes = diff_table_info(&before, &after);
         assert!(
-            !changes
-                .iter()
-                .any(|c| matches!(c, SchemaChange::ForeignKeyChanged)),
-            "same FK set in a different order must not report ForeignKeyChanged, got {changes:?}"
+            !changes.iter().any(|c| matches!(
+                c,
+                SchemaChange::ForeignKeyAdded(_)
+                    | SchemaChange::ForeignKeyRemoved(_)
+                    | SchemaChange::ForeignKeyModified { .. }
+            )),
+            "same FK set in a different order must not report a foreign key change, got {changes:?}"
         );
     }
 
@@ -1665,7 +1730,7 @@ mod tests {
 
         assert!(changes.iter().any(|c| matches!(
             c,
-            SchemaChange::PrimaryKeyChanged { before, after }
+            SchemaChange::PrimaryKeyChanged { before, after, .. }
                 if before == &["id".to_string()] && after == &["a".to_string()]
         )));
     }

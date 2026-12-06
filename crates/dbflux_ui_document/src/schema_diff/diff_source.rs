@@ -661,16 +661,40 @@ mod tests {
     }
 
     #[test]
-    fn constraint_changes_are_always_unsupported() {
-        let changes = vec![risked(
-            SchemaChange::ForeignKeyChanged,
-            ExecutionClassification::Admin,
-        )];
+    fn constraint_changes_a_driver_cannot_express_stay_unsupported_on_every_route() {
+        let changes = vec![
+            risked(
+                SchemaChange::ForeignKeyAdded(dbflux_core::ForeignKeySnapshot {
+                    name: "fk_org".to_string(),
+                    columns: vec!["org_id".to_string()],
+                    referenced_schema: None,
+                    referenced_table: "orgs".to_string(),
+                    referenced_columns: vec!["id".to_string()],
+                    on_delete: None,
+                    on_update: None,
+                }),
+                ExecutionClassification::Admin,
+            ),
+            risked(
+                SchemaChange::UniqueAdded(dbflux_core::UniqueSnapshot {
+                    name: "u".to_string(),
+                    columns: vec!["a".to_string()],
+                }),
+                ExecutionClassification::Admin,
+            ),
+        ];
 
-        let partitioned = partition_table_changes(&table(), &changes, &RebuildRejectingGenerator);
+        for has_planner in [false, true] {
+            let partitioned = partition_table_changes_for_route(
+                &table(),
+                &changes,
+                &RebuildRejectingGenerator,
+                has_planner,
+            );
 
-        assert!(partitioned.applicable.is_empty());
-        assert_eq!(partitioned.unsupported.len(), 1);
+            assert!(partitioned.applicable.is_empty());
+            assert_eq!(partitioned.unsupported.len(), 2);
+        }
     }
 
     // -- Table-level action classification --------------------------------
