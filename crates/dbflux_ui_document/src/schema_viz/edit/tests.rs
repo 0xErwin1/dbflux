@@ -17,6 +17,7 @@ use dbflux_test_support::fake_driver::{FakeDriver, FakeTableDetails};
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::keymap::{WORKSPACE_KEY_CONTEXT, init_keymap, root_key_context};
 use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Point, Render, Styled as _, TestAppContext, VisualTestContext, Window, div,
@@ -39,6 +40,10 @@ pub(in crate::schema_viz::edit) struct Host {
     document: Entity<SchemaVizDocument>,
     /// The inspector the rail would mount, for tests that draw it.
     pub(in crate::schema_viz::edit) inspector: Option<gpui::AnyView>,
+    /// The inspector sits to the right of the diagram, inside the window, as in
+    /// the rail, so a test can click it. Otherwise it is laid out below the
+    /// diagram, where bounds can be read but nothing can be clicked.
+    pub(in crate::schema_viz::edit) beside: bool,
 }
 
 impl Render for Host {
@@ -47,8 +52,18 @@ impl Render for Host {
 
         div()
             .size_full()
+            .when(self.beside, |host| host.flex())
             .key_context(root_key_context(WORKSPACE_KEY_CONTEXT, context, &[]))
-            .child(self.document.clone())
+            .child(if self.beside {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.document.clone())
+                    .into_any_element()
+            } else {
+                self.document.clone().into_any_element()
+            })
             .children(self.inspector.clone().map(|inspector| {
                 // The width the rail gives the edit inspector (03: 460 px).
                 div().w(gpui::px(460.0)).h(gpui::px(700.0)).child(inspector)
@@ -198,6 +213,7 @@ pub(in crate::schema_viz::edit) fn harness_on(
 
     let (host, window) = cx.add_window_view(|window, cx| Host {
         inspector: None,
+        beside: false,
         document: cx.new(|cx| {
             SchemaVizDocument::new(
                 profile_id,

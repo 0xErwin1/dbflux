@@ -7,11 +7,13 @@ use dbflux_schema_viz::layout::{
 };
 
 use super::SchemaVizDocument;
-use super::edit::{FkRowRole, marker_chip, marker_color, marker_label};
+use super::edit::{
+    FkRowRole, leading_marker, marker_chip, marker_color, marker_label, marker_wash,
+};
 use dbflux_components::diagram::{self, NodeCard};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::Icon;
-use dbflux_components::tokens::{ChromeColors, SchemaMetrics, Spacing, SyntaxColors};
+use dbflux_components::primitives::{Chamfer, ChamferRing, Icon};
+use dbflux_components::tokens::{ChamferCut, ChromeColors, SchemaMetrics, Spacing, SyntaxColors};
 use dbflux_core::TableRef;
 use dbflux_schema_viz::designer::PendingMarker;
 use petgraph::graph::NodeIndex;
@@ -22,6 +24,57 @@ use petgraph::graph::NodeIndex;
 /// loud ones — `timestamp with time zone`, `character varying(255)` — whose first
 /// characters already identify them.
 pub(super) const TYPE_NAME_CHARS: usize = dbflux_schema_viz::layout::NODE_TYPE_MAX_CHARS;
+
+/// An outline stroked along the edge of the element it is placed in, which it
+/// fills.
+///
+/// A div border does not show on the diagram: gpui's `paint_quad` splits a
+/// border-only quad into edge strips and intersects the content mask, already
+/// in transformed space, with strips still in local space, so under the
+/// diagram's pan transform every strip is clipped away. A stroked path is not
+/// split, and it is what the other controls' focus ring uses.
+fn outline_ring(color: Hsla, cut: Pixels) -> Chamfer {
+    Chamfer::new(cut).ring(ChamferRing::outline(color))
+}
+
+/// A dashed 1 px outline along the edge of the element it is placed in, drawn
+/// as short filled quads: a dashed div border is a border-only quad, which does
+/// not show on the diagram (see [`outline_ring`]).
+fn dashed_outline(color: Hsla) -> impl IntoElement {
+    const DASH: f32 = 3.0;
+    const GAP: f32 = 3.0;
+
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let width: f32 = bounds.size.width.into();
+            let height: f32 = bounds.size.height.into();
+            let mut dash = |x: f32, y: f32, w: f32, h: f32| {
+                window.paint_quad(fill(
+                    Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h))),
+                    color,
+                ));
+            };
+
+            let mut x = 0.0;
+            while x < width {
+                let length = DASH.min(width - x);
+                dash(x, 0.0, length, 1.0);
+                dash(x, height - 1.0, length, 1.0);
+                x += DASH + GAP;
+            }
+            let mut y = 0.0;
+            while y < height {
+                let length = DASH.min(height - y);
+                dash(0.0, y, 1.0, length);
+                dash(width - 1.0, y, 1.0, length);
+                y += DASH + GAP;
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
 
 /// Height of a foreign key's anchor inside its table card: the centre of the
 /// column's row, or the top of the body when the column is not listed.
@@ -127,6 +180,38 @@ impl SchemaVizDocument {
             NODE_HEADER_PX,
             theme,
             cx,
+        )
+        .when(
+            table_marker == Some(PendingMarker::New) || changed_columns > 0,
+            |header| {
+                let (color, selector) = (
+                    marker_color(
+                        if table_marker == Some(PendingMarker::New) {
+                            PendingMarker::New
+                        } else {
+                            PendingMarker::Changed
+                        },
+                        theme,
+                    ),
+                    format!("schema-node-diamond-{}", node_idx.index()),
+                );
+                // 02 puts a diamond before the title of every table the changeset
+                // touches, in the marker's color. It sits in the header's side
+                // padding, clear of the icon.
+                header.child(
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .absolute()
+                        .left(px(1.0))
+                        .top_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .text_color(color)
+                        .text_size(SchemaMetrics::INDEX_LABEL_FONT)
+                        .child("\u{25c6}"),
+                )
+            },
         )
         .when(table_marker == Some(PendingMarker::New), |header| {
             header.child(marker_chip(
@@ -244,11 +329,8 @@ impl SchemaVizDocument {
                             format!("schema-node-ring-{}", node_idx_clone.index())
                         })
                         .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .border_1()
-                        .border_color(color),
+                        .inset_0()
+                        .child(outline_ring(color, ChamferCut::INPUT)),
                 )
             })
             .on_mouse_down(
@@ -332,15 +414,14 @@ impl SchemaVizDocument {
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
+            .relative()
             .flex()
             .items_center()
             .gap(SchemaMetrics::ROW_GAP)
             .h(px(NODE_ROW_PX - 4.0))
             .mt(Spacing::XS)
             .px(Spacing::SM)
-            .border_1()
-            .border_dashed()
-            .border_color(ChromeColors::tint(theme))
+            .child(dashed_outline(theme.input))
             .text_size(SchemaMetrics::ROW_FONT)
             .text_color(theme.muted_foreground)
             .cursor_pointer()
@@ -396,14 +477,7 @@ impl SchemaVizDocument {
         } else {
             Vec::new()
         };
-        let marker = [
-            PendingMarker::Dropped,
-            PendingMarker::New,
-            PendingMarker::Renamed,
-            PendingMarker::Changed,
-        ]
-        .into_iter()
-        .find(|candidate| markers.contains(candidate));
+        let marker = leading_marker(&markers);
         let dropped = marker == Some(PendingMarker::Dropped);
         let renamed_from = has_session
             .then(|| self.edit.summary.renamed_from(table, &col.name))
@@ -414,7 +488,7 @@ impl SchemaVizDocument {
         let wash = match (role, marker) {
             (Some(FkRowRole::Target { accepted: false }), _) => Some(theme.danger.opacity(0.12)),
             (Some(_), _) => Some(tint.opacity(0.12)),
-            (None, Some(marker)) => Some(marker_color(marker, theme).opacity(0.09)),
+            (None, Some(marker)) => Some(marker_wash(marker, theme)),
             (None, None) => None,
         };
         let has_issue = has_session && self.edit.summary.column_issue(table, &col.name).is_some();
@@ -451,11 +525,8 @@ impl SchemaVizDocument {
                     div()
                         .debug_selector(move || ring_selector.clone())
                         .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .border_1()
-                        .border_color(color),
+                        .inset_0()
+                        .child(outline_ring(color, px(0.0))),
                 )
             })
             .when_some(marker, |row, marker| {

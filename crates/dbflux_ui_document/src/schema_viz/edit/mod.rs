@@ -49,7 +49,9 @@ use super::relations::normalize_table_identity;
 use super::{SchemaVizDocument, SchemaVizMode};
 use dbflux_components::diagram::{content_bounds, snap_to_lattice};
 
-pub(super) use self::bar::{MODE_EDIT_ID, REVIEW_ID, marker_chip, marker_color, marker_label};
+pub(super) use self::bar::{
+    MODE_EDIT_ID, REVIEW_ID, leading_marker, marker_chip, marker_color, marker_label, marker_wash,
+};
 pub(super) use self::foreign_key::{ColumnRef, FkInteraction, FkRowRole, FkVerdict};
 pub(super) use self::review::ReviewState;
 pub(super) use self::summary::{EdgeMark, EditSummary};

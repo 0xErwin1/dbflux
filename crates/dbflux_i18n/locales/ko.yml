@@ -3880,6 +3880,10 @@ document:
         ok_unique: "%{from} = %{to} · %{column}은(는) 고유합니다"
         err_type: "%{from}은(는) %{to}와(과) 일치하지 않습니다. 열 형식을 바꾸거나 다른 열을 선택하세요."
         err_not_unique: "%{table}.%{column}은(는) 고유하지 않습니다. 외래 키는 기본 키 또는 고유 열을 참조해야 합니다."
+        err_no_columns: "열을 하나 이상 선택하세요."
+        err_count_mismatch: "외래 키는 %{local}이지만 %{referenced}을 참조합니다."
+        count_columns_one: "열 1개"
+        count_columns_many: "열 %{count}개"
       marker:
         new: "신규"
         dropped: "삭제"

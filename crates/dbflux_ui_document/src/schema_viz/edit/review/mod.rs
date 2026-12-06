@@ -20,6 +20,7 @@ pub(in crate::schema_viz) mod text;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use gpui::*;
@@ -99,6 +100,15 @@ impl ReviewReady {
     }
 }
 
+/// What the review list brings into view when it next renders.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ReviewScroll {
+    /// The row under the cursor.
+    Cursor,
+    /// The row of the table whose driver plan was toggled.
+    PlanOf(TableRef),
+}
+
 #[derive(Default)]
 pub(in crate::schema_viz) struct ReviewState {
     pub(in crate::schema_viz) open: bool,
@@ -123,6 +133,10 @@ pub(in crate::schema_viz) struct ReviewState {
     pub(super) before_stale: bool,
     confirming: bool,
     pub(super) scroll: ScrollHandle,
+    /// Where the list scrolls on its next render, once. The render reads it
+    /// through `&self`, hence the cell. Without it the list would snap back to
+    /// the cursor on every frame and the mouse wheel could not move it.
+    pending_scroll: RefCell<Option<ReviewScroll>>,
     /// Tables whose driver plan is expanded in the list.
     plans_open: Vec<TableRef>,
     #[cfg(test)]
@@ -141,6 +155,16 @@ impl ReviewState {
         self.prepared = None;
         self.prepared_connection = None;
         self.confirming = false;
+    }
+
+    /// Asks for `target` to be scrolled into view by the next render, once.
+    pub(super) fn scroll_to(&self, target: ReviewScroll) {
+        *self.pending_scroll.borrow_mut() = Some(target);
+    }
+
+    /// The scroll the next render owes, cleared by reading it.
+    pub(super) fn take_scroll(&self) -> Option<ReviewScroll> {
+        self.pending_scroll.borrow_mut().take()
     }
 
     pub(in crate::schema_viz) fn plan_is_open(&self, table: &TableRef) -> bool {
@@ -296,6 +320,7 @@ impl SchemaVizDocument {
         }
         self.review.open = true;
         self.review.cursor = 0;
+        self.review.scroll_to(ReviewScroll::Cursor);
         self.review.focused = true;
         self.review.failure = None;
         self.edit.inspector.focused = false;
@@ -331,6 +356,7 @@ impl SchemaVizDocument {
             }
             None => plans.push(table.clone()),
         }
+        self.review.scroll_to(ReviewScroll::PlanOf(table.clone()));
         cx.notify();
     }
 
@@ -351,6 +377,7 @@ impl SchemaVizDocument {
             ReviewGrouping::ApplyOrder => ReviewGrouping::Table,
         };
         self.review.cursor = 0;
+        self.review.scroll_to(ReviewScroll::Cursor);
         cx.notify();
     }
 
@@ -967,6 +994,7 @@ impl SchemaVizDocument {
         }
         let next = (self.review.cursor as isize + delta).clamp(0, rows as isize - 1) as usize;
         self.review.cursor = next;
+        self.review.scroll_to(ReviewScroll::Cursor);
         self.review.focused = true;
         cx.notify();
     }
@@ -1003,6 +1031,7 @@ impl SchemaVizDocument {
             .position(|shown| *shown == index)
         {
             self.review.cursor = position;
+            self.review.scroll_to(ReviewScroll::Cursor);
         }
         let Some(node) = self.node_for_table(&table) else {
             return;

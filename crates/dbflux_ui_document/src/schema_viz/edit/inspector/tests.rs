@@ -319,6 +319,18 @@ fn a_new_column_opens_its_name_then_its_type_for_editing(cx: &mut TestAppContext
 }
 
 /// The inspector as the rail mounts it, so the cell editors are real inputs.
+/// Lays the mounted inspector out inside the window, so it can be clicked.
+fn seat_inspector_beside_the_diagram(harness: &mut Harness<'_>) {
+    let host = harness.host.clone();
+    harness.window.update(|_, cx| {
+        host.update(cx, |host, cx| {
+            host.beside = true;
+            cx.notify();
+        });
+    });
+    harness.window.run_until_parked();
+}
+
 fn mount_inspector(harness: &mut Harness<'_>) {
     let document = harness.document.clone();
     let host = harness.host.clone();
@@ -682,10 +694,7 @@ fn a_refused_foreign_key_stays_in_the_form_and_stages_nothing(cx: &mut TestAppCo
                 .and_then(|form| form.verdict.clone())
         })
         .map(|verdict| verdict.message);
-    assert_eq!(
-        message.as_deref(),
-        Some("a foreign key needs at least one column")
-    );
+    assert_eq!(message.as_deref(), Some("Pick at least one column."));
 }
 
 #[gpui::test]
@@ -1927,6 +1936,26 @@ fn a_table_and_a_cell_with_a_designer_issue_are_ringed_red(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn the_node_ring_covers_the_whole_table_and_is_not_zero_sized(cx: &mut TestAppContext) {
+    let harness = two_broken_keys(cx);
+
+    for node in [1, 2] {
+        let card = harness
+            .window
+            .debug_bounds(leaked(format!("schema-node-{node}")))
+            .expect("the table is drawn");
+        let ring = harness
+            .window
+            .debug_bounds(leaked(format!("schema-node-ring-{node}")))
+            .expect("the ring is drawn");
+        assert_eq!(
+            ring, card,
+            "the ring is the card's own outline, so it must match its bounds (node {node})"
+        );
+    }
+}
+
+#[gpui::test]
 fn the_error_chip_goes_through_the_tables_with_issues_one_per_click(cx: &mut TestAppContext) {
     let mut harness = two_broken_keys(cx);
     harness.select(0);
@@ -2112,5 +2141,212 @@ fn the_inspector_footer_is_pinned_and_hints_the_way_back_to_the_canvas(cx: &mut 
         }),
         Some("Ctrl H".to_owned()),
         "the hint is the binding the inspector answers"
+    );
+}
+
+#[gpui::test]
+fn the_foreign_key_form_words_its_verdicts_as_sentences(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+
+    let verdict = |harness: &mut Harness<'_>| {
+        harness.read(|document| {
+            document
+                .edit
+                .inspector
+                .form
+                .as_ref()
+                .and_then(|form| form.verdict.as_ref())
+                .map(|verdict| (verdict.accepted, verdict.message.clone()))
+        })
+    };
+
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::ForeignKey, None, cx);
+    });
+    assert_eq!(
+        verdict(&mut harness),
+        Some((false, "Pick at least one column.".to_owned())),
+        "no column picked"
+    );
+
+    harness.with(|document, _, cx| {
+        document.form_toggle_column("customer_id", cx);
+        document.form_set_ref_table(0, cx);
+        document.form_toggle_ref_column("id", cx);
+    });
+    assert_eq!(
+        verdict(&mut harness),
+        Some((
+            false,
+            "The foreign key has 1 column but references 0.".to_owned()
+        )),
+        "one column against none"
+    );
+}
+
+#[gpui::test]
+fn add_constraint_works_on_the_first_click_while_a_cell_input_is_focused(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    seat_inspector_beside_the_diagram(&mut harness);
+    harness.with(|document, _, cx| document.begin_cell_edit("ref", CellField::Type, cx));
+    harness.window.run_until_parked();
+    assert!(
+        harness.read(|document| document.edit.inspector.editing.is_some()),
+        "the type input is open"
+    );
+
+    let button = harness
+        .window
+        .debug_bounds("schema-inspector-add-constraint-box")
+        .expect("Add constraint is drawn");
+    harness
+        .window
+        .simulate_click(button.center(), gpui::Modifiers::none());
+    harness.window.run_until_parked();
+
+    assert!(
+        harness.read(|document| document.edit.inspector.chooser.is_some()),
+        "the first click opens the constraint chooser"
+    );
+}
+
+#[gpui::test]
+fn add_column_works_on_the_first_click_while_a_cell_input_is_focused(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    seat_inspector_beside_the_diagram(&mut harness);
+    let before = harness.column_names("orders").len();
+    harness.with(|document, _, cx| document.begin_cell_edit("ref", CellField::Type, cx));
+    harness.window.run_until_parked();
+
+    let button = harness
+        .window
+        .debug_bounds("schema-inspector-add-column-box")
+        .expect("Add column is drawn");
+    harness
+        .window
+        .simulate_click(button.center(), gpui::Modifiers::none());
+    harness.window.run_until_parked();
+
+    assert_eq!(
+        harness.column_names("orders").len(),
+        before + 1,
+        "the first click adds the column"
+    );
+}
+
+#[gpui::test]
+fn add_column_button_adds_a_column_when_no_input_is_open(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    seat_inspector_beside_the_diagram(&mut harness);
+    let before = harness.column_names("orders").len();
+
+    let button = harness
+        .window
+        .debug_bounds("schema-inspector-add-column-box")
+        .expect("Add column is drawn");
+    harness
+        .window
+        .simulate_click(button.center(), gpui::Modifiers::none());
+    harness.window.run_until_parked();
+
+    assert_eq!(harness.column_names("orders").len(), before + 1);
+}
+
+#[gpui::test]
+fn escape_in_the_type_input_cancels_the_edit_and_leaves_the_input(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    seat_inspector_beside_the_diagram(&mut harness);
+    harness.with(|document, _, cx| document.begin_cell_edit("ref", CellField::Type, cx));
+    harness.window.run_until_parked();
+    harness.window.simulate_input("integer");
+    harness.window.run_until_parked();
+    assert!(harness.read(|document| document.edit.inspector.editing.is_some()));
+
+    harness.window.simulate_keystrokes("escape");
+    harness.window.run_until_parked();
+
+    assert!(
+        harness.read(|document| document.edit.inspector.editing.is_none()),
+        "Escape ends the edit"
+    );
+    assert_eq!(
+        harness.column("ref").type_name,
+        "text",
+        "and what was typed is not staged"
+    );
+    assert_eq!(harness.pending(), 0, "nothing was staged");
+}
+
+#[gpui::test]
+fn a_modified_table_gets_a_diamond_before_its_title_and_an_untouched_one_does_not(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    assert!(harness.edit_cell("ref", CellField::Name, "reference"));
+    harness.window.run_until_parked();
+
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-node-diamond-1")
+            .is_some(),
+        "02: the table with changes carries the diamond"
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-node-diamond-0")
+            .is_none(),
+        "a table without changes does not"
+    );
+}
+
+#[gpui::test]
+fn the_changes_chip_sits_next_to_the_table_name_in_the_inspector_header(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    assert!(harness.edit_cell("ref", CellField::Name, "reference"));
+    harness.window.run_until_parked();
+
+    let name = harness
+        .window
+        .debug_bounds("schema-inspector-table-name")
+        .expect("the table name is drawn");
+    let chip = harness
+        .window
+        .debug_bounds("schema-inspector-changes-chip")
+        .expect("the changes chip is drawn");
+    assert!(
+        chip.left() >= name.right()
+            && chip.left() - name.right()
+                <= dbflux_components::tokens::SchemaInspectorMetrics::HEADER_GAP * 2.0,
+        "03: the chip follows the name instead of sitting at the far edge: name {name:?}, chip {chip:?}"
+    );
+    assert!(
+        name.size.width < gpui::px(100.0),
+        "the name takes the room its text needs, not the rest of the row: {name:?}"
+    );
+}
+
+#[test]
+fn a_row_with_several_markers_is_tinted_by_the_strongest() {
+    use crate::schema_viz::edit::leading_marker;
+
+    assert_eq!(leading_marker(&[]), None);
+    assert_eq!(
+        leading_marker(&[PendingMarker::Changed, PendingMarker::Renamed]),
+        Some(PendingMarker::Renamed)
+    );
+    assert_eq!(
+        leading_marker(&[PendingMarker::New, PendingMarker::Changed]),
+        Some(PendingMarker::New)
+    );
+    assert_eq!(
+        leading_marker(&[PendingMarker::Dropped, PendingMarker::Changed]),
+        Some(PendingMarker::Dropped)
     );
 }

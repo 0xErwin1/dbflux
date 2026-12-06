@@ -3880,6 +3880,10 @@ document:
         ok_unique: "%{from} = %{to} · %{column} 是唯一列"
         err_type: "%{from} 与 %{to} 不匹配。请更改列类型或选择其他列。"
         err_not_unique: "%{table}.%{column} 不唯一。外键必须引用主键或唯一列。"
+        err_no_columns: "请至少选择一列。"
+        err_count_mismatch: "外键有 %{local},但引用了 %{referenced}。"
+        count_columns_one: "1 列"
+        count_columns_many: "%{count} 列"
       marker:
         new: "新建"
         dropped: "删除"

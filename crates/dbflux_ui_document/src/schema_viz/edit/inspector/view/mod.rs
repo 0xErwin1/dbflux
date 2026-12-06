@@ -360,6 +360,21 @@ impl Render for EditInspector {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
+            // The text widget keeps Escape for itself once it holds the
+            // keyboard, so the cell it edits has to be cancelled from here.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let editing = this
+                    .document
+                    .upgrade()
+                    .is_some_and(|document| document.read(cx).edit.inspector.editing.is_some());
+                if editing {
+                    this.update_document(cx, |document, cx| document.cancel_cell_edit(cx));
+                    cx.stop_propagation();
+                }
+            }))
             .child(header)
             .child(body)
             .children(footer)

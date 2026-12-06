@@ -17,6 +17,7 @@ use dbflux_diagram::routing::{NodeBounds, OrthogonalRoute, RoutePoint};
 use dbflux_schema_viz::designer::{DesignError, DesignOperation};
 use dbflux_schema_viz::layout::NODE_HEADER_PX;
 
+use super::review::text::sentence;
 use super::{EditCaps, EditUnavailable};
 use crate::schema_viz::SchemaVizDocument;
 use crate::schema_viz::nodes::row_anchor_y;
@@ -693,6 +694,25 @@ pub(in crate::schema_viz) fn refusal_message(error: &DesignError) -> String {
             table = table,
             column = columns.join(", ")
         ),
-        other => other.to_string(),
+        DesignError::NoColumns { .. } => {
+            dbflux_i18n::t!("document.schema_viz.edit.fk.err_no_columns")
+        }
+        DesignError::ForeignKeyColumnCountMismatch { local, referenced } => dbflux_i18n::t!(
+            "document.schema_viz.edit.fk.err_count_mismatch",
+            local = column_count(*local),
+            referenced = referenced
+        ),
+        other => sentence(&other.to_string()),
+    }
+}
+
+fn column_count(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.fk.count_columns_one")
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.fk.count_columns_many",
+            count = count
+        )
     }
 }

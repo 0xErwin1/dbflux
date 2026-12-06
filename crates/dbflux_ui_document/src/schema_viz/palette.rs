@@ -160,4 +160,26 @@ mod tests {
         assert!(SchemaPaletteContext::default().shows("new_query_tab"));
         assert!(SchemaPaletteContext::default().shows("schema_design"));
     }
+
+    #[test]
+    fn every_designer_palette_entry_is_titled_with_the_schema_prefix() {
+        let titles = [
+            dbflux_i18n::t!("palette.command.schema_toggle_edit.name"),
+            dbflux_i18n::t!("palette.command.schema_add_table.name"),
+            dbflux_i18n::t!("palette.command.schema_add_column.name"),
+            dbflux_i18n::t!("palette.command.schema_foreign_key.name"),
+            dbflux_i18n::t!("palette.command.schema_rename_table.name"),
+            dbflux_i18n::t!("palette.command.schema_review_changes.name"),
+            dbflux_i18n::t!("palette.command.schema_discard_changes.name"),
+            dbflux_i18n::t!("palette.command.schema_design.name"),
+            dbflux_i18n::t!("palette.command.schema_find_table.name"),
+            dbflux_i18n::t!("palette.command.schema_apply_changes.name"),
+        ];
+        for title in titles {
+            assert!(
+                title.starts_with("Schema: "),
+                "typing Schema in the palette must find {title:?}"
+            );
+        }
+    }
 }

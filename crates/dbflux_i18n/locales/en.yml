@@ -3880,6 +3880,10 @@ document:
         ok_unique: "%{from} = %{to} · %{column} is unique"
         err_type: "%{from} does not match %{to}. Change the column type or pick another column."
         err_not_unique: "%{table}.%{column} is not unique. A foreign key must reference the primary key or a unique column."
+        err_no_columns: "Pick at least one column."
+        err_count_mismatch: "The foreign key has %{local} but references %{referenced}."
+        count_columns_one: "1 column"
+        count_columns_many: "%{count} columns"
       marker:
         new: "NEW"
         dropped: "DROP"

@@ -2074,3 +2074,124 @@ fn nothing_is_announced_before_an_apply_runs(cx: &mut TestAppContext) {
         "opening the Review changes nothing"
     );
 }
+
+impl Env<'_> {
+    fn wheel_over_rows(&mut self, delta_y: f32) {
+        let rows = self
+            .bounds("schema-review-rows")
+            .expect("the body is drawn");
+        self.h.window.simulate_event(gpui::ScrollWheelEvent {
+            position: rows.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(delta_y))),
+            ..Default::default()
+        });
+        self.h.window.run_until_parked();
+    }
+
+    fn review_offset(&mut self) -> gpui::Pixels {
+        self.h.read(|document| document.review.scroll.offset().y)
+    }
+
+    /// The review list is taller than its panel.
+    fn overflowing_review(cx: &mut TestAppContext, options: Options) -> Env<'_> {
+        let mut env = env(cx, options);
+        for index in 0..24 {
+            env.stage_column("orders", &format!("note_{index}"));
+        }
+        env.press("ctrl-enter");
+        assert!(
+            env.h.read(|document| document.review.scroll.max_offset().y) > gpui::px(0.0),
+            "the fixture must overflow the panel for scrolling to mean anything"
+        );
+        env
+    }
+}
+
+#[gpui::test]
+fn the_mouse_wheel_scrolls_the_review_list_and_the_offset_survives_renders(
+    cx: &mut TestAppContext,
+) {
+    let mut env = Env::overflowing_review(cx, Options::default());
+    assert_eq!(env.review_offset(), gpui::px(0.0));
+
+    env.wheel_over_rows(-300.0);
+    let scrolled = env.review_offset();
+    assert!(
+        scrolled <= gpui::px(-250.0),
+        "the wheel moved the list well past the cursor row and nothing pulled it back: {scrolled:?}"
+    );
+
+    for _ in 0..3 {
+        env.h.with(|_, _, cx| cx.notify());
+        env.h.window.run_until_parked();
+    }
+    assert_eq!(
+        env.review_offset(),
+        scrolled,
+        "a render must not pull the list back to the cursor"
+    );
+}
+
+#[gpui::test]
+fn moving_the_cursor_with_j_brings_it_into_view_after_a_wheel_scroll(cx: &mut TestAppContext) {
+    let mut env = Env::overflowing_review(cx, Options::default());
+    env.wheel_over_rows(-300.0);
+
+    for _ in 0..12 {
+        env.press("j");
+    }
+
+    let rows = env.bounds("schema-review-rows").expect("the body is drawn");
+    let cursor = env
+        .bounds("schema-review-cursor")
+        .expect("the cursor row is drawn");
+    assert!(
+        cursor.top() >= rows.top() && cursor.bottom() <= rows.bottom(),
+        "the cursor row {cursor:?} is inside the list {rows:?}"
+    );
+}
+
+#[gpui::test]
+fn toggling_a_plan_keeps_its_toggle_reachable(cx: &mut TestAppContext) {
+    let mut env = Env::overflowing_review(
+        cx,
+        Options {
+            planner: true,
+            ..Options::default()
+        },
+    );
+    env.stage_type("orders", "ref", "integer");
+    env.press("ctrl-enter");
+    env.wheel_over_rows(-4000.0);
+
+    let table = TableRef {
+        schema: None,
+        name: "orders".to_string(),
+    };
+    env.h
+        .with(move |document, _, cx| document.toggle_driver_plan(&table, cx));
+    env.h.window.run_until_parked();
+
+    let rows = env.bounds("schema-review-rows").expect("the body is drawn");
+    let plan_row = env.h.read(|document| {
+        document
+            .review
+            .ready
+            .as_ref()
+            .and_then(|ready| {
+                ready
+                    .model
+                    .rows()
+                    .iter()
+                    .position(|row| row.driver_plan.is_some())
+            })
+            .expect("the driver rebuilds orders")
+    });
+    let selector: &'static str =
+        Box::leak(format!("schema-review-plan-toggle-{plan_row}").into_boxed_str());
+    let toggle = env.bounds(selector).expect("the plan toggle is drawn");
+    assert!(
+        toggle.top() >= rows.top() && toggle.bottom() <= rows.bottom(),
+        "the toggle {toggle:?} stays inside the list {rows:?}"
+    );
+}

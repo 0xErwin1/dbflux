@@ -48,6 +48,28 @@ pub(in crate::schema_viz) fn marker_color(
     }
 }
 
+/// The marker a row is tinted by when it carries several: a drop outranks a
+/// new row, which outranks a rename, which outranks any other change.
+pub(in crate::schema_viz) fn leading_marker(markers: &[PendingMarker]) -> Option<PendingMarker> {
+    [
+        PendingMarker::Dropped,
+        PendingMarker::New,
+        PendingMarker::Renamed,
+        PendingMarker::Changed,
+    ]
+    .into_iter()
+    .find(|candidate| markers.contains(candidate))
+}
+
+/// The wash behind a row of a changed table, in the leading marker's color:
+/// the same tint on the diagram's rows and the inspector's.
+pub(in crate::schema_viz) fn marker_wash(
+    marker: PendingMarker,
+    theme: &gpui_component::Theme,
+) -> Hsla {
+    marker_color(marker, theme).opacity(0.09)
+}
+
 pub(in crate::schema_viz) fn marker_label(marker: PendingMarker) -> String {
     match marker {
         PendingMarker::New => dbflux_i18n::t!("document.schema_viz.edit.marker.new"),

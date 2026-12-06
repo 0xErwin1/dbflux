@@ -19,7 +19,9 @@ use super::super::model::{ColumnRow, ConstraintClass, ConstraintRow, TableModel}
 use super::super::state::{CellField, RowTarget};
 use super::{EditInspector, key_hint, section_label};
 use crate::schema_viz::SchemaVizDocument;
-use crate::schema_viz::edit::{marker_chip, marker_color, marker_label};
+use crate::schema_viz::edit::{
+    leading_marker, marker_chip, marker_color, marker_label, marker_wash,
+};
 use crate::schema_viz::inspector::SchemaInspectorEvent;
 
 /// The fixed columns of the columns grid, as the inspector pane (460 px) can
@@ -46,6 +48,8 @@ impl EditInspector {
             (Some(schema), true) => format!("{schema}.{}", model.table.name),
             _ => model.table.name.clone(),
         };
+        let renaming_table = editing.is_some_and(|edit| edit.field == CellField::TableName)
+            && self.cell_input.is_some();
         div()
             .flex()
             .flex_shrink_0()
@@ -66,11 +70,16 @@ impl EditInspector {
                     )
                     .child(self.render_table_name(model, name, editing, theme, cx))
                     .when(model.changes > 0, |row| {
-                        row.child(marker_chip(
-                            crate::labels::schema_edit_changes(model.changes),
-                            ChromeColors::tint(theme),
-                        ))
+                        row.child(
+                            marker_chip(
+                                crate::labels::schema_edit_changes(model.changes),
+                                ChromeColors::tint(theme),
+                            )
+                            .id("schema-inspector-changes-chip")
+                            .debug_selector(|| "schema-inspector-changes-chip".to_string()),
+                        )
                     })
+                    .when(!renaming_table, |row| row.child(div().flex_1()))
                     .child(
                         Button::new(
                             "schema-inspector-close",
@@ -126,13 +135,17 @@ impl EditInspector {
         theme: &gpui_component::Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let cell = div().id("schema-inspector-table-name").flex_1().min_w_0();
+        let cell = div()
+            .id("schema-inspector-table-name")
+            .debug_selector(|| "schema-inspector-table-name".to_string())
+            .min_w_0();
         let open = editing.filter(|edit| edit.field == CellField::TableName);
         if let (Some(_), Some(input)) = (open, self.cell_input.as_ref()) {
-            return cell.child(Input::new(input).small().w_full());
+            return cell.flex_1().child(Input::new(input).small().w_full());
         }
 
         let cell = cell
+            .flex_initial()
             .truncate()
             .font_family(dbflux_components::fonts::editor_family(cx))
             .font_weight(FontWeight::BOLD)
@@ -209,6 +222,17 @@ impl EditInspector {
             })),
             Err(reason) => add_column.disabled(true).tooltip(reason),
         };
+        let add_column = div()
+            .debug_selector(|| "schema-inspector-add-column-box".to_string())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.update_document(cx, |document, cx| {
+                        document.commit_cell_edit(cx);
+                    });
+                }),
+            )
+            .child(add_column);
 
         let mut add_constraint = Button::new(
             "schema-inspector-add-constraint",
@@ -226,6 +250,17 @@ impl EditInspector {
             })),
             Some(reason) => add_constraint.disabled(true).tooltip(reason.clone()),
         };
+        let add_constraint = div()
+            .debug_selector(|| "schema-inspector-add-constraint-box".to_string())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.update_document(cx, |document, cx| {
+                        document.commit_cell_edit(cx);
+                    });
+                }),
+            )
+            .child(add_constraint);
         let locked_banner = document.read(cx).constraints_locked_text(cx).map(|text| {
             div()
                 .id("schema-inspector-constraints-locked")
@@ -655,11 +690,14 @@ impl EditInspector {
         };
         let confirming = confirm == Some(&RowTarget::Column(column.name.clone()));
 
+        let wash = leading_marker(&column.markers).map(|marker| marker_wash(marker, theme));
+
         div()
             .id(SharedString::from(format!("schema-inspector-row-{index}")))
             .flex()
             .flex_col()
             .py(Spacing::XS)
+            .when_some(wash, |row, color| row.bg(color))
             .child(
                 div()
                     .flex()
@@ -882,6 +920,10 @@ impl EditInspector {
             .flex_col()
             .gap(Spacing::XS)
             .p(Spacing::XS)
+            .when_some(
+                row.marker.map(|marker| marker_wash(marker, theme)),
+                |card, color| card.bg(color),
+            )
             .border_1()
             .border_color(if selected {
                 ChromeColors::tint(theme)

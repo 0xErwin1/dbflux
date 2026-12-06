@@ -3877,6 +3877,10 @@ document:
         ok_unique: "%{from} = %{to} · %{column} é única"
         err_type: "%{from} não corresponde a %{to}. Altere o tipo da coluna ou escolha outra."
         err_not_unique: "%{table}.%{column} não é única. Uma chave estrangeira deve referenciar a chave primária ou uma coluna única."
+        err_no_columns: "Escolha pelo menos uma coluna."
+        err_count_mismatch: "A chave estrangeira tem %{local}, mas referencia %{referenced}."
+        count_columns_one: "1 coluna"
+        count_columns_many: "%{count} colunas"
       marker:
         new: "NOVA"
         dropped: "REMOVER"

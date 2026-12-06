@@ -21,7 +21,7 @@ use super::model::{
     single_line, terminated,
 };
 use super::text::sentence;
-use super::{ReviewGrouping, ReviewPhase, ReviewReady};
+use super::{ReviewGrouping, ReviewPhase, ReviewReady, ReviewScroll};
 use crate::schema_diff::apply_session::split_refusal;
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::SchemaVizDocument;
@@ -351,7 +351,8 @@ impl SchemaVizDocument {
             .filter(|_| self.review.focused);
 
         let mut children: Vec<AnyElement> = Vec::new();
-        let mut cursor_child = 0;
+        let pending_scroll = self.review.take_scroll();
+        let mut scroll_child = None;
 
         if let Some(Blocked::Changeset(refusal)) = ready.blocked()
             && !refusal.is_empty()
@@ -392,8 +393,16 @@ impl SchemaVizDocument {
 
         let mut push_row =
             |children: &mut Vec<AnyElement>, index: usize, cx: &mut Context<Self>| {
-                if Some(index) == cursor_row {
-                    cursor_child = children.len();
+                let row = model.rows().get(index);
+                let wanted = match &pending_scroll {
+                    Some(ReviewScroll::Cursor) => Some(index) == cursor_row,
+                    Some(ReviewScroll::PlanOf(table)) => {
+                        row.is_some_and(|row| row.driver_plan.is_some() && &row.table == table)
+                    }
+                    None => false,
+                };
+                if wanted && scroll_child.is_none() {
+                    scroll_child = Some(children.len());
                 }
                 children.push(
                     self.render_review_row(index, model, Some(index) == cursor_row, cx)
@@ -415,7 +424,9 @@ impl SchemaVizDocument {
                 }
             }
         }
-        self.review.scroll.scroll_to_item(cursor_child);
+        if let Some(child) = scroll_child {
+            self.review.scroll.scroll_to_item(child);
+        }
 
         div()
             .id("schema-review-rows")
