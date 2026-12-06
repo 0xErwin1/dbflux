@@ -367,8 +367,9 @@ impl DashboardDocument {
             return false;
         };
 
+        // The selection clears when the removal lands (see `finish_removal`);
+        // a press while one is pending is consumed and does nothing.
         self.remove_panel(index, cx);
-        self.focused_panel_index = None;
         true
     }
 

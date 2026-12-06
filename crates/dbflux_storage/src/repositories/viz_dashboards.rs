@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::error::StorageError;
 use crate::repositories::readable_row;
+use crate::repositories::viz_dashboard_panels::{DashboardPanelDto, replace_panels_in};
 
 const DB_PATH: &str = "dbflux.db";
 
@@ -112,37 +113,38 @@ impl DashboardsRepository {
         Ok(rows.pop())
     }
 
-    /// Inserts or replaces a dashboard row, bumping `updated_at` to now.
+    /// Inserts a dashboard row or updates it in place, bumping `updated_at`
+    /// to now.
+    ///
+    /// The row is updated, never deleted and reinserted: the panels reference
+    /// it with `ON DELETE CASCADE`, so a replace would delete them.
     pub fn upsert(&self, dashboard: &DashboardDto) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(lock_err)?;
 
-        let now_ms = now_millis();
+        upsert_row(&conn, dashboard)
+    }
 
-        conn.execute(
-            "INSERT OR REPLACE INTO viz_dashboards
-                 (id, name, description, profile_id,
-                  shared_time_range_preset,
-                  shared_refresh_policy_kind,
-                  shared_refresh_policy_interval_secs,
-                  grid_columns, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            rusqlite::params![
-                dashboard.id,
-                dashboard.name,
-                dashboard.description,
-                dashboard.profile_id,
-                dashboard.shared_time_range_preset,
-                dashboard.shared_refresh_policy_kind,
-                dashboard.shared_refresh_policy_interval_secs,
-                dashboard.grid_columns,
-                dashboard.created_at,
-                now_ms,
-            ],
-        )
-        .map_err(|source| StorageError::Sqlite {
+    /// Writes the dashboard row and its whole panel set in one transaction:
+    /// either both are stored or neither is.
+    pub fn upsert_with_panels(
+        &self,
+        dashboard: &DashboardDto,
+        panels: &[DashboardPanelDto],
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(lock_err)?;
+        let sqlite = |source| StorageError::Sqlite {
             path: DB_PATH.into(),
             source,
-        })?;
+        };
+
+        let tx = conn.unchecked_transaction().map_err(sqlite)?;
+
+        upsert_row(&tx, dashboard)?;
+        let dashboard_id = Uuid::parse_str(&dashboard.id)
+            .map_err(|e| lock_err_message(format!("invalid dashboard id: {e}")))?;
+        replace_panels_in(&tx, dashboard_id, panels)?;
+
+        tx.commit().map_err(sqlite)?;
 
         Ok(())
     }
@@ -263,6 +265,53 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DashboardDto> {
     })
 }
 
+fn upsert_row(conn: &Connection, dashboard: &DashboardDto) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO viz_dashboards
+             (id, name, description, profile_id,
+              shared_time_range_preset,
+              shared_refresh_policy_kind,
+              shared_refresh_policy_interval_secs,
+              grid_columns, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name,
+             description = excluded.description,
+             profile_id = excluded.profile_id,
+             shared_time_range_preset = excluded.shared_time_range_preset,
+             shared_refresh_policy_kind = excluded.shared_refresh_policy_kind,
+             shared_refresh_policy_interval_secs = excluded.shared_refresh_policy_interval_secs,
+             grid_columns = excluded.grid_columns,
+             created_at = excluded.created_at,
+             updated_at = excluded.updated_at",
+        rusqlite::params![
+            dashboard.id,
+            dashboard.name,
+            dashboard.description,
+            dashboard.profile_id,
+            dashboard.shared_time_range_preset,
+            dashboard.shared_refresh_policy_kind,
+            dashboard.shared_refresh_policy_interval_secs,
+            dashboard.grid_columns,
+            dashboard.created_at,
+            now_millis(),
+        ],
+    )
+    .map_err(|source| StorageError::Sqlite {
+        path: DB_PATH.into(),
+        source,
+    })?;
+
+    Ok(())
+}
+
+fn lock_err_message(message: String) -> StorageError {
+    StorageError::Sqlite {
+        path: DB_PATH.into(),
+        source: rusqlite::Error::InvalidParameterName(message),
+    }
+}
+
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -281,7 +330,7 @@ fn lock_err<T>(e: std::sync::PoisonError<T>) -> StorageError {
 mod tests {
     use super::*;
     use crate::migrations::MigrationRegistry;
-    use crate::repositories::viz_dashboard_panels::{DashboardPanelDto, DashboardPanelsRepository};
+    use crate::repositories::viz_dashboard_panels::DashboardPanelsRepository;
     use crate::sqlite::open_database;
     use std::sync::Arc;
 
@@ -323,6 +372,22 @@ mod tests {
         )
         .unwrap();
         id
+    }
+
+    fn test_panel(dashboard_id: Uuid, panel_index: i64, chart_id: Uuid) -> DashboardPanelDto {
+        DashboardPanelDto {
+            dashboard_id: dashboard_id.to_string(),
+            panel_index,
+            panel_kind: "chart".to_string(),
+            divider_markdown: None,
+            inspector_metric_id: None,
+            saved_chart_id: chart_id.to_string(),
+            title_override: None,
+            grid_row: 0,
+            grid_column: 0,
+            grid_width: 1,
+            grid_height: 1,
+        }
     }
 
     fn make_dashboard(id: Uuid, profile_id: Option<Uuid>) -> DashboardDto {
@@ -417,6 +482,84 @@ mod tests {
             panels.is_empty(),
             "panels must be cascaded on dashboard delete"
         );
+    }
+
+    #[test]
+    fn test_dashboard_upsert_of_an_existing_row_keeps_its_panels() {
+        let path = temp_db("upsert_keeps_panels");
+        let conn = open_database(&path).expect("open");
+        MigrationRegistry::new().run_all(&conn).expect("migrate");
+
+        let profile_id = insert_profile(&conn);
+        let chart_id = insert_chart(&conn, profile_id);
+        let conn = Arc::new(Mutex::new(conn));
+
+        let dashboard_repo = DashboardsRepository::new(Arc::clone(&conn));
+        let panels_repo = DashboardPanelsRepository::new(Arc::clone(&conn));
+
+        let id = Uuid::new_v4();
+        let original = make_dashboard(id, Some(profile_id));
+        dashboard_repo.upsert(&original).expect("upsert");
+        panels_repo
+            .replace_panels_for_dashboard(id, &[test_panel(id, 0, chart_id)])
+            .expect("insert panel");
+
+        let mut renamed = original.clone();
+        renamed.name = "Renamed".to_string();
+        renamed.grid_columns = 12;
+        dashboard_repo.upsert(&renamed).expect("upsert again");
+
+        let panels = panels_repo.list_for_dashboard(id).expect("list");
+        assert_eq!(panels.len(), 1, "a row write must not delete the panels");
+
+        let loaded = dashboard_repo.get_by_id(id).expect("get").expect("exists");
+        assert_eq!(loaded.name, "Renamed");
+        assert_eq!(loaded.grid_columns, 12);
+        assert_eq!(loaded.created_at, original.created_at);
+        assert!(
+            loaded.updated_at > original.updated_at,
+            "updated_at is stamped"
+        );
+    }
+
+    #[test]
+    fn test_dashboard_upsert_with_panels_is_one_transaction() {
+        let path = temp_db("upsert_with_panels_atomic");
+        let conn = open_database(&path).expect("open");
+        MigrationRegistry::new().run_all(&conn).expect("migrate");
+
+        let profile_id = insert_profile(&conn);
+        let chart_id = insert_chart(&conn, profile_id);
+        let conn = Arc::new(Mutex::new(conn));
+
+        let dashboard_repo = DashboardsRepository::new(Arc::clone(&conn));
+        let panels_repo = DashboardPanelsRepository::new(Arc::clone(&conn));
+
+        let id = Uuid::new_v4();
+        let original = make_dashboard(id, Some(profile_id));
+        dashboard_repo
+            .upsert_with_panels(&original, &[test_panel(id, 0, chart_id)])
+            .expect("first write");
+
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_panels BEFORE INSERT ON viz_dashboard_panels
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("trigger");
+
+        let mut renamed = original.clone();
+        renamed.name = "Renamed".to_string();
+        let result = dashboard_repo.upsert_with_panels(
+            &renamed,
+            &[test_panel(id, 0, chart_id), test_panel(id, 1, chart_id)],
+        );
+
+        assert!(result.is_err());
+        let loaded = dashboard_repo.get_by_id(id).expect("get").expect("exists");
+        assert_eq!(loaded.name, "My Dashboard", "the row write rolled back");
+        assert_eq!(panels_repo.list_for_dashboard(id).expect("list").len(), 1);
     }
 
     #[test]

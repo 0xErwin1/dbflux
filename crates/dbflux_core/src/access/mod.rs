@@ -7,7 +7,7 @@ use uuid::Uuid;
 ///
 /// `Serialize` always writes the new format. `Deserialize` uses `AccessKindWire`
 /// as an intermediate to migrate the legacy `"ssm"` JSON format transparently.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum AccessKind {
     #[default]

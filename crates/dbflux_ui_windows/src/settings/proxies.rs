@@ -3,7 +3,6 @@ use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{ProxyAuth, ProxyKind, ProxyProfile};
 use dbflux_ui_base::AppStateChanged;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
-use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::*;
 use uuid::Uuid;
 
@@ -260,20 +259,6 @@ impl ProxiesSection {
 
             cx.emit(AppStateChanged);
         });
-
-        let runtime = self.app_state.read(cx).storage_runtime();
-        if let Err(e) = dbflux_app::config_loader::save_proxy_profiles(
-            runtime,
-            self.app_state.read(cx).proxies(),
-        ) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("settings.proxies.error.save_failed", error = e),
-                ),
-                cx,
-            );
-        }
 
         self.proxy_selected_idx = self
             .app_state

@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "MCP 연결 정책 할당을 저장하지 못했습니다: %{error}"
     clear_policy: "MCP 연결 정책 할당을 지우지 못했습니다: %{error}"
+  profile_error:
+    save_failed: "연결 프로필을 저장하지 못했습니다: %{error}"
+    delete_failed: "연결 프로필을 삭제하지 못했습니다: %{error}"
   tab:
     main: 기본
     settings: 설정
@@ -5465,6 +5468,8 @@ settings:
     inherited_from_named: "%{trigger} '%{name}'에서 상속되었습니다."
     error:
       secret_store_failed: 프로필의 비밀을 저장하지 못했습니다(OS 키링이 잠겨 있거나 사용할 수 없을 수 있음). 다시 시작하면 유지되지 않습니다.
+      save_failed: "인증 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "인증 프로필을 삭제하지 못했습니다: %{error}"
       write_config_failed: "프로필을 구성에 쓰지 못했습니다: %{error}"
   mcp:
     badge:
@@ -5792,6 +5797,7 @@ settings:
     error:
       host_and_user_required: 호스트와 사용자는 필수입니다
       save_failed: "SSH 터널 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "SSH 터널 프로필을 삭제하지 못했습니다: %{error}"
   proxies:
     group:
       authentication: "인증"
@@ -5828,6 +5834,7 @@ settings:
       disabled_caption: "끔"
     error:
       save_failed: "프록시 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "프록시 프로필을 삭제하지 못했습니다: %{error}"
     action:
       save: 저장
       import: "가져오기"
@@ -6203,6 +6210,7 @@ sidebar:
     script_operation_failed: "스크립트 작업에 실패했습니다: %{error}"
     list_secret_paths_failed: "시크릿 경로를 나열하지 못했습니다: %{error}"
   tree:
+    save_failed: "연결 트리를 저장할 수 없습니다: %{error}"
     container:
       relational: 테이블 (%{count})
       document: 컬렉션 (%{count})

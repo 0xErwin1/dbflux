@@ -189,7 +189,7 @@ impl SshTunnelAuthRepository {
 }
 
 /// DTO for SSH tunnel auth credentials (child table).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnelAuthDto {
     pub ssh_tunnel_profile_id: String,
     pub key_path: Option<String>,

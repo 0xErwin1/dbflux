@@ -84,5 +84,5 @@ pub use proxy::{ProxyAuth, ProxyKind, ProxyProfile, host_matches_no_proxy};
 pub use proxy_manager::ProxyManager;
 pub use ssh_tunnel_manager::SshTunnelManager;
 pub use tree::{ConnectionTree, ConnectionTreeNode, ConnectionTreeNodeKind};
-pub use tree_manager::ConnectionTreeManager;
+pub use tree_manager::{ConnectionTreeManager, TreeSnapshotSink};
 pub use uri::{decode_uri_component, split_uri_host_port, uri_host};

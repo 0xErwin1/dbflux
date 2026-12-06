@@ -4,6 +4,7 @@
 //! from both the main application and external tools/servers.
 
 pub mod access_manager;
+pub mod access_write;
 pub mod app_state;
 pub mod auth_provider_registry;
 pub mod aws_config_reflect_migration;

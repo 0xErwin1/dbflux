@@ -433,6 +433,9 @@ connection_manager:
   mcp_governance_error:
     save_policy: "保存 MCP 连接策略分配失败：%{error}"
     clear_policy: "清除 MCP 连接策略分配失败：%{error}"
+  profile_error:
+    save_failed: "保存连接配置失败：%{error}"
+    delete_failed: "删除连接配置失败：%{error}"
   tab:
     main: 基础
     settings: 设置
@@ -5466,6 +5469,8 @@ settings:
     inherited_from_named: "继承自 %{trigger} %{name} 。"
     error:
       secret_store_failed: 配置文件的密钥无法存储（操作系统密钥环可能已锁定或不可用），重启后不会保留。
+      save_failed: "保存身份验证配置失败：%{error}"
+      delete_failed: "删除身份验证配置失败：%{error}"
       write_config_failed: "将配置文件写入配置失败：%{error}"
   mcp:
     badge:
@@ -5793,6 +5798,7 @@ settings:
     error:
       host_and_user_required: 主机和用户为必填项
       save_failed: "保存 SSH 隧道配置失败：%{error}"
+      delete_failed: "删除 SSH 隧道配置失败：%{error}"
   proxies:
     group:
       authentication: "认证"
@@ -5829,6 +5835,7 @@ settings:
       disabled_caption: 关
     error:
       save_failed: "保存代理配置失败：%{error}"
+      delete_failed: "删除代理配置失败：%{error}"
     action:
       save: 保存
       import: "导入"
@@ -6202,6 +6209,7 @@ sidebar:
     script_operation_failed: "脚本操作失败：%{error}"
     list_secret_paths_failed: "无法列出密钥路径：%{error}"
   tree:
+    save_failed: "无法保存连接树：%{error}"
     container:
       relational: "表（%{count}）"
       document: "集合（%{count}）"

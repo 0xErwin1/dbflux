@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 mod close_flush;
+mod dashboards;
 mod document_focus;
 mod key_hints;
 mod secret_edit;

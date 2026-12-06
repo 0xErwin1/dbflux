@@ -576,6 +576,13 @@ pub struct ConnectionManagerWindow {
     /// grid navigation steps by it.
     driver_grid_columns: usize,
     editing_profile_id: Option<uuid::Uuid>,
+    /// The id of a new profile this form already added to the list. Its row
+    /// write failed, so the window stayed open; saving again must update that
+    /// profile, not add another one. Not shown anywhere.
+    saved_new_profile_id: Option<uuid::Uuid>,
+    /// A save is waiting for its row write to land. A second save is ignored
+    /// meanwhile.
+    profile_save_in_flight: bool,
     /// The pending keyring read of the edited profile's secrets; dropping it
     /// with the window cancels the apply step.
     secrets_read_task: Option<Task<()>>,
@@ -1096,6 +1103,8 @@ impl ConnectionManagerWindow {
             available_drivers,
             driver_grid_columns: render_driver_select::DEFAULT_GRID_COLUMNS,
             editing_profile_id: None,
+            saved_new_profile_id: None,
+            profile_save_in_flight: false,
             secrets_read_task: None,
             deferred_after_secrets_read: None,
             inputs_edited_during_read: HashSet::new(),
@@ -1241,6 +1250,7 @@ impl ConnectionManagerWindow {
 
     /// Switch to the in-window import panel, resetting it to its first step.
     pub(super) fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved_new_profile_id = None;
         self.import_panel.update(cx, |panel, cx| {
             panel.reset(window, cx);
         });
@@ -1251,6 +1261,7 @@ impl ConnectionManagerWindow {
     /// Switch to the in-window import panel, pre-selecting an external-client
     /// source (DBeaver, Beekeeper Studio, ...) instead of the native bundle.
     pub(super) fn open_import_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved_new_profile_id = None;
         self.import_panel.update(cx, |panel, cx| {
             panel.reset(window, cx);
             panel.preselect_external_source(cx);
@@ -1514,6 +1525,7 @@ impl ConnectionManagerWindow {
 
     fn select_driver(&mut self, driver_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.app_state.read(cx).drivers().get(driver_id).cloned();
+        self.saved_new_profile_id = None;
         self.form.selected_driver_id = Some(driver_id.to_string());
         self.form.selected_driver = driver.clone();
         self.form.form_save_password = true;
@@ -2250,6 +2262,7 @@ impl ConnectionManagerWindow {
         self.view = View::DriverSelect;
         self.form.selected_driver_id = None;
         self.form.selected_driver = None;
+        self.saved_new_profile_id = None;
         self.validation_errors.clear();
         self.test_status = TestStatus::None;
         self.test_error = None;

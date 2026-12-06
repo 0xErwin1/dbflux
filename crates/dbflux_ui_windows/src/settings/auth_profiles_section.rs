@@ -5,6 +5,7 @@ use super::layout;
 use super::section_trait::{SectionFocusEvent, SectionPortabilityEvent};
 use crate::connection_manager::ExportTarget;
 use crate::tokens::{FormMetrics, SettingsMetrics};
+use dbflux_app::access_write::AuthWriteOutcome;
 use dbflux_app::keymap::Modifiers;
 use dbflux_components::components::form_renderer;
 use dbflux_components::controls::InputState;
@@ -19,6 +20,7 @@ use dbflux_core::{
     AccessKind, AuthEditCapabilities, AuthEditSnapshot, AuthProfile, AuthSaveOutcome,
     DanglingMessage, FetchOptionsError, FetchOptionsRequest, FormFieldKind, LogErr, RefreshTrigger,
 };
+use dbflux_ui_base::auth_profile_writes::{add_auth_profile, update_auth_profile};
 use dbflux_ui_base::keymap::key_chord_from_gpui;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use dbflux_ui_base::{AppStateChanged, AppStateEntity};
@@ -1590,31 +1592,39 @@ impl AuthProfilesSection {
             }
         }
 
-        let is_edit = self.editing_profile_id.is_some();
-        let secrets_persisted = self.app_state.update(cx, |state, cx| {
-            let persisted = if is_edit {
-                state.update_auth_profile(profile.clone())
-            } else {
-                state.add_auth_profile(profile.clone())
-            };
+        // The row is stored in the background and the secret-kind fields reach
+        // the OS keyring after it, so whether they did is known only when the
+        // write completes. Drive the warning off that actual result (not a
+        // cached availability probe): a locked keyring reports available yet
+        // rejects writes, so only the real outcome tells us the secret was
+        // lost. A failed row write is already reported by the writer.
+        let on_done = move |outcome: AuthWriteOutcome, cx: &mut App| {
+            if has_secret_fields
+                && matches!(
+                    outcome,
+                    AuthWriteOutcome::Stored {
+                        secrets_persisted: false
+                    }
+                )
+            {
+                report_error(
+                    UserFacingError::new(
+                        ErrorKind::Storage,
+                        dbflux_i18n::t!("settings.auth_profiles.error.secret_store_failed"),
+                    ),
+                    cx,
+                );
+            }
+        };
 
-            cx.emit(AppStateChanged);
-            persisted
-        });
-
-        // The profile row is saved, but secret-kind fields live in the OS
-        // keyring. Drive this off the actual write result (not a cached
-        // availability probe): a locked keyring reports available yet rejects
-        // writes, so only the real outcome tells us the secret was lost.
-        if has_secret_fields && !secrets_persisted {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("settings.auth_profiles.error.secret_store_failed"),
-                ),
-                cx,
-            );
+        if self.editing_profile_id.is_some() {
+            update_auth_profile(&self.app_state, profile.clone(), cx, on_done);
+        } else {
+            add_auth_profile(&self.app_state, profile.clone(), cx, on_done);
         }
+        self.app_state.update(cx, |_, cx| {
+            cx.emit(AppStateChanged);
+        });
 
         if let Some(provider) = self
             .app_state
@@ -4219,3 +4229,6 @@ mod tests {
 
 #[cfg(test)]
 mod delete_confirm_tests;
+
+#[cfg(test)]
+mod write_tests;

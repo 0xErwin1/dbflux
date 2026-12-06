@@ -171,7 +171,7 @@ impl ProxyAuthRepository {
 }
 
 /// DTO for proxy auth credentials (child table).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyAuthDto {
     pub proxy_profile_id: String,
     pub username: Option<String>,

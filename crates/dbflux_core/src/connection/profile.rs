@@ -234,7 +234,7 @@ impl Default for SshAuthMethod {
 }
 
 /// SSH tunnel configuration for connecting through a bastion host.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnelConfig {
     /// SSH server hostname.
     pub host: String,
@@ -259,7 +259,7 @@ pub struct SshTunnelConfig {
 }
 
 /// Saved SSH tunnel profile for reuse across connections.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnelProfile {
     pub id: Uuid,
     pub name: String,
@@ -301,7 +301,7 @@ impl SshTunnelProfile {
 }
 
 /// Database-specific connection parameters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DbConfig {
     Postgres {
         #[serde(default)]
@@ -1542,7 +1542,7 @@ impl ConnectionEnvironment {
 ///
 /// Persisted to disk as JSON. Passwords are stored separately in the
 /// system keyring (if available) and referenced via `secret_ref()`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
     /// Unique identifier for this profile.
     pub id: Uuid,

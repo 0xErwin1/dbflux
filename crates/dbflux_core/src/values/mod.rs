@@ -163,7 +163,7 @@ pub struct ResolveContext<'a> {
     pub profile_name: &'a str,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ValueRef {
     Literal {
