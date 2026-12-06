@@ -104,12 +104,21 @@ pub(super) struct ColumnChange {
     pub default: Option<DefaultChange>,
 }
 
+const REFUSE_CHECK: &str = "SQLite tables with CHECK constraints cannot be rebuilt yet";
+const REFUSE_DEFAULT_EXPRESSION: &str =
+    "SQLite tables with a DEFAULT expression cannot be rebuilt yet";
+const REFUSE_GENERATED: &str = "SQLite tables with generated columns cannot be rebuilt yet";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
     Word,
     QuotedIdentifier,
     String,
     Symbol(char),
+    /// A SQLite expression operator, multi-character operators included. The
+    /// bounded grammar never accepts one; it exists so a refusal names the
+    /// clause instead of the first operator.
+    Operator,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -641,10 +650,14 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
                 .ok_or_else(|| "DEFAULT requires an atom".to_string())?
                 .span
                 .start;
-            parse_default_atom(&mut cursor)?;
+            parse_default_atom(&mut cursor).map_err(|_| REFUSE_DEFAULT_EXPRESSION.to_string())?;
             let default_end = cursor.previous_end()?;
             default_atom_span = Some(atom_start..default_end);
             default_span = Some(named_start..default_end);
+        } else if cursor.peek_keyword("CHECK") {
+            return Err(REFUSE_CHECK.to_string());
+        } else if cursor.peek_keyword("GENERATED") || cursor.peek_keyword("AS") {
+            return Err(REFUSE_GENERATED.to_string());
         } else if cursor.peek_keyword("COLLATE") {
             cursor.keyword("COLLATE")?;
             collation = parse_builtin_collation(&mut cursor, "rebuild supports only")?;
@@ -1135,7 +1148,10 @@ fn parse_table_constraint(source: &str, tokens: &[Token]) -> Result<TableConstra
         foreign_key.columns = columns;
         TableConstraint::ForeignKey(foreign_key)
     } else {
-        return Err("CHECK table constraints are outside the bounded rebuild grammar".to_string());
+        if cursor.peek_keyword("CHECK") {
+            return Err(REFUSE_CHECK.to_string());
+        }
+        return Err("table constraint is outside the bounded rebuild grammar".to_string());
     };
     if !cursor.is_finished() {
         return Err("table constraint contains an unsupported tail".to_string());
@@ -1275,11 +1291,29 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                 span: index..index + 1,
             });
             index += 1;
+        } else if let Some(length) = bytes.get(index..).and_then(operator_length) {
+            tokens.push(Token {
+                kind: TokenKind::Operator,
+                span: index..index + length,
+            });
+            index += length;
         } else {
             return Err(format!("unsupported token starting at byte {index}"));
         }
     }
     Ok(tokens)
+}
+
+fn operator_length(rest: &[u8]) -> Option<usize> {
+    match (rest.first()?, rest.get(1)) {
+        (b'<', Some(b'=' | b'>' | b'<'))
+        | (b'>', Some(b'=' | b'>'))
+        | (b'!', Some(b'='))
+        | (b'=', Some(b'='))
+        | (b'|', Some(b'|')) => Some(2),
+        (b'=' | b'<' | b'>' | b'*' | b'/' | b'%' | b'|' | b'&' | b'~', _) => Some(1),
+        _ => None,
+    }
 }
 
 fn quoted_token(source: &str, start: usize) -> Result<(usize, TokenKind), String> {
@@ -1422,7 +1456,7 @@ impl<'a> Cursor<'a> {
             TokenKind::String => {
                 Err("single-quoted identifiers are outside the bounded rebuild grammar".to_string())
             }
-            TokenKind::Symbol(_) => Err("expected identifier".to_string()),
+            TokenKind::Symbol(_) | TokenKind::Operator => Err("expected identifier".to_string()),
         }
     }
 }
@@ -1820,6 +1854,92 @@ mod tests {
                 default: None,
             }]);
             assert!(result.is_err(), "{new_type} must be rejected");
+        }
+    }
+
+    #[test]
+    fn tokenizes_sqlite_operators_with_multi_character_operators_as_single_tokens() {
+        let source =
+            "a >= b <= c <> d != e == f = g < h > i || j << k >> l & m | n ~ o * p / q % r";
+        let tokens = super::tokenize(source).expect("operators should tokenize");
+        let texts = tokens
+            .iter()
+            .map(|token| token.text(source))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            [
+                "a", ">=", "b", "<=", "c", "<>", "d", "!=", "e", "==", "f", "=", "g", "<", "h",
+                ">", "i", "||", "j", "<<", "k", ">>", "l", "&", "m", "|", "n", "~", "o", "*", "p",
+                "/", "q", "%", "r"
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_a_lone_bang_and_unknown_characters_while_tokenizing() {
+        for source in ["a ! b", "a @ b", "a # b", "a $ b"] {
+            assert!(
+                super::tokenize(source).is_err(),
+                "{source} must not tokenize"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_check_constraints_with_a_clear_reason() {
+        for source in [
+            "CREATE TABLE t (id INTEGER, total_cents INTEGER CHECK (total_cents >= 0))",
+            "CREATE TABLE t (a INTEGER, b INTEGER, CHECK (a <> b))",
+            "CREATE TABLE t (a INTEGER, b INTEGER, CONSTRAINT named CHECK (a <> b))",
+            "CREATE TABLE t (name TEXT CONSTRAINT short CHECK (length(name) <= 10))",
+        ] {
+            let error = parse_create_table(source).expect_err("CHECK must be refused");
+            assert_eq!(
+                error, "SQLite tables with CHECK constraints cannot be rebuilt yet",
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_default_expressions_with_a_clear_reason() {
+        for source in [
+            "CREATE TABLE t (n INTEGER DEFAULT (1 * 2))",
+            "CREATE TABLE t (s TEXT DEFAULT ('a' || 'b'))",
+            "CREATE TABLE t (s TEXT DEFAULT random())",
+        ] {
+            let error = parse_create_table(source).expect_err("expression DEFAULT must be refused");
+            assert_eq!(
+                error, "SQLite tables with a DEFAULT expression cannot be rebuilt yet",
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_generated_columns_with_a_clear_reason() {
+        for source in [
+            "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)",
+            "CREATE TABLE t (a INTEGER, b INTEGER AS (a + 1))",
+            "CREATE TABLE t (a INTEGER, b INTEGER GENERATED ALWAYS AS (a >= 1))",
+        ] {
+            let error = parse_create_table(source).expect_err("generated column must be refused");
+            assert_eq!(
+                error, "SQLite tables with generated columns cannot be rebuilt yet",
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn operators_do_not_make_other_unsupported_text_acceptable() {
+        for source in [
+            "CREATE TABLE t (a INTEGER >= 1)",
+            "CREATE TABLE t (a INTEGER, b INTEGER REFERENCES p(id) || 1)",
+            "CREATE TABLE t (a * INTEGER)",
+        ] {
+            assert!(parse_create_table(source).is_err(), "{source}");
         }
     }
 }
