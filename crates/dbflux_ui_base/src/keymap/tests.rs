@@ -751,6 +751,28 @@ fn schema_viz_layer_keeps_the_diagram_keys() {
             Command::OpenContextMenu,
         ),
         (KeyChord::new("escape", Modifiers::none()), Command::Cancel),
+        (
+            KeyChord::new("e", Modifiers::none()),
+            Command::SchemaToggleEdit,
+        ),
+        (
+            KeyChord::new("n", Modifiers::none()),
+            Command::SchemaAddTable,
+        ),
+        (
+            KeyChord::new("a", Modifiers::none()),
+            Command::SchemaAddColumn,
+        ),
+        (
+            KeyChord::new("f", Modifiers::none()),
+            Command::SchemaForeignKey,
+        ),
+        (
+            KeyChord::new("d", Modifiers::shift()),
+            Command::SchemaDiscardChanges,
+        ),
+        (KeyChord::new("z", Modifiers::ctrl()), Command::Undo),
+        (KeyChord::new("enter", Modifiers::none()), Command::Execute),
     ];
 
     let directions = [

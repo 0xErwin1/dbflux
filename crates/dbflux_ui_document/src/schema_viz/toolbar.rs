@@ -6,13 +6,24 @@ use dbflux_schema_viz::layout::LayoutFormat;
 use super::SchemaVizDocument;
 use dbflux_components::composites::{MenuItem, menu_frame, menu_row};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::Chamfer;
+use dbflux_components::primitives::{Chamfer, Icon};
 use dbflux_components::tokens::{
     ChamferCut, ChromeColors, Fields, FontSizes, SchemaMetrics, Spacing,
 };
 
 /// Minimum width of the toolbar menus.
 pub(super) const SCHEMA_MENU_WIDTH: Pixels = px(160.0);
+
+/// One segment of a toggle track.
+pub(super) struct ToggleItem {
+    pub(super) id: &'static str,
+    pub(super) label: String,
+    pub(super) active: bool,
+    pub(super) icon: Option<AppIcon>,
+    /// Why the segment cannot be used. An unavailable segment draws muted,
+    /// takes no click and says why in its tooltip.
+    pub(super) unavailable: Option<String>,
+}
 
 /// Independent on/off toggles drawn as a segmented track (the Types and
 /// Indexes switches of P1Schema): every active item shows the raised thumb.
@@ -25,21 +36,51 @@ pub(super) fn toggle_group<const N: usize>(
     on_toggle: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
     theme: &gpui_component::Theme,
 ) -> impl IntoElement {
+    segmented_toggle(
+        items.into_iter().map(|(id, label, active)| ToggleItem {
+            id,
+            label,
+            active,
+            icon: None,
+            unavailable: None,
+        }),
+        on_toggle,
+        theme,
+    )
+}
+
+/// The track of [`toggle_group`] for items that may carry an icon or be
+/// unavailable (the View / Edit switch).
+pub(super) fn segmented_toggle(
+    items: impl IntoIterator<Item = ToggleItem>,
+    on_toggle: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    theme: &gpui_component::Theme,
+) -> impl IntoElement {
     let on_toggle = std::rc::Rc::new(on_toggle);
 
-    let segments = items.into_iter().map(|(id, label, active)| {
+    let segments = items.into_iter().map(|item| {
         let on_toggle = on_toggle.clone();
+        let ToggleItem {
+            id,
+            label,
+            active,
+            icon,
+            unavailable,
+        } = item;
         let id = SharedString::from(id);
         let clicked = id.clone();
         let accessible_label = SharedString::from(label.clone());
 
         let thumb = if active {
             Chamfer::new(ChamferCut::KEYCAP).fill(theme.secondary)
+        } else if unavailable.is_some() {
+            Chamfer::new(ChamferCut::KEYCAP).fill(theme.background)
         } else {
             Chamfer::new(ChamferCut::KEYCAP)
                 .fill_hover(theme.accent)
                 .interactive(SharedString::from(format!("{id}-thumb")))
         };
+        let muted = unavailable.is_some();
 
         div()
             .id(id)
@@ -53,19 +94,30 @@ pub(super) fn toggle_group<const N: usize>(
             .relative()
             .flex()
             .items_center()
+            .gap(Spacing::XS)
             .h(SEGMENT_HEIGHT)
             .px(Fields::SEGMENT_PADDING_X)
-            .cursor_pointer()
             .text_color(if active {
                 ChromeColors::strong(theme)
             } else {
                 theme.muted_foreground
             })
-            .child(thumb)
-            .child(label)
-            .on_click(move |_, window, cx| {
-                on_toggle(&clicked, window, cx);
+            .when(muted, |segment| segment.opacity(0.5))
+            .when(!muted, |segment| {
+                segment
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| on_toggle(&clicked, window, cx))
             })
+            .when_some(unavailable, |segment, reason| {
+                segment.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(reason.clone()).build(window, cx)
+                })
+            })
+            .child(thumb)
+            .when_some(icon, |segment, icon| {
+                segment.child(Icon::new(icon).size(SchemaMetrics::HEADER_ICON))
+            })
+            .child(label)
     });
 
     div()

@@ -3828,6 +3828,48 @@ document:
         create: Crear tabla
         drop: Eliminar tabla
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "Esta conexión es de solo lectura. No se permiten cambios de esquema."
+        not_relational: "La edición de esquema solo está disponible para bases de datos relacionales."
+        no_ddl: "Este driver no puede generar cambios de esquema."
+        constraints_existing: "Este driver no puede cambiar las restricciones de una tabla existente. Las tablas nuevas sí pueden declarar las suyas."
+        columns_existing: "Este driver no puede agregar columnas a una tabla existente."
+        create_table: "Este driver no puede crear tablas."
+        select_table: "Selecciona una tabla primero."
+      bar:
+        add_table: "Agregar tabla"
+        add_column: "Agregar columna"
+        foreign_key: "Clave foránea…"
+        discard: "Descartar"
+        pending: "%{changes} cambios pendientes · %{tables} tablas"
+        no_pending: "Sin cambios pendientes"
+        errors: "%{count} errores"
+        loading: "Cargando detalles de las tablas…"
+      discard:
+        confirm: "¿Descartar %{count} cambios pendientes?"
+        cancel: "Cancelar"
+        confirm_button: "Descartar"
+      empty:
+        title: "Este esquema no tiene tablas"
+        create_first: "Crear la primera tabla"
+      fk:
+        hint_drag: "Suelta sobre una columna para crear la clave foránea · Esc cancela"
+        hint_source: "Elige la columna de origen · ↑↓ elegir · Enter confirmar · Esc cancelar"
+        hint_target: "Elige la columna de destino · ↑↓ elegir · Enter crear · Esc cancelar"
+        ok_primary_key: "%{from} = %{to} · %{column} es la clave primaria"
+        ok_unique: "%{from} = %{to} · %{column} es única"
+        err_type: "%{from} no coincide con %{to}. Cambia el tipo de la columna o elige otra."
+        err_not_unique: "%{table}.%{column} no es única. Una clave foránea debe referenciar la clave primaria o una columna única."
+      marker:
+        new: "NUEVA"
+        dropped: "ELIMINAR"
+        changed: "CAMBIADA"
+        renamed: "RENOMBRADA"
+        was: "era %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "No se pudieron cargar los detalles de las tablas: %{error}"
     error:
       connection_unavailable: La conexión no existe o no está activa
       fetch_table_details_failed: "Error al obtener los detalles de la tabla: %{error}"
@@ -3884,6 +3926,8 @@ document:
       sql_copied: Esquema exportado como SQL (copiado al portapapeles)
       sql_failed: "Error al exportar como SQL: %{error}"
     toolbar:
+      mode_view: "Ver"
+      mode_edit: "Editar"
       arrange: Organizar
       counter: "%{tables} tablas · %{relations} relaciones"
       export: Exportar
@@ -5256,6 +5300,11 @@ settings:
       layout_left_right: Diseño izquierda-derecha
       layout_snowflake: Diseño copo de nieve
       layout_compact: Diseño compacto
+      schema_toggle_edit: Cambiar entre Ver y Editar
+      schema_add_table: Agregar tabla
+      schema_add_column: Agregar columna
+      schema_foreign_key: Crear clave foránea
+      schema_discard_changes: Descartar cambios de esquema
       extend_select_left: Extender selección a la izquierda
       extend_select_right: Extender selección a la derecha
       move_to_row_start: Ir al inicio de la fila

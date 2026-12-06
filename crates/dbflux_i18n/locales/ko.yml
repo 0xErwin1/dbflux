@@ -3828,6 +3828,48 @@ document:
         create: 테이블 만들기
         drop: 테이블 삭제
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "이 연결은 읽기 전용입니다. 스키마를 변경할 수 없습니다."
+        not_relational: "스키마 편집은 관계형 데이터베이스에서만 사용할 수 있습니다."
+        no_ddl: "이 드라이버는 스키마 변경을 생성할 수 없습니다."
+        constraints_existing: "이 드라이버는 기존 테이블의 제약 조건을 변경할 수 없습니다. 새 테이블은 제약 조건을 선언할 수 있습니다."
+        columns_existing: "이 드라이버는 기존 테이블에 열을 추가할 수 없습니다."
+        create_table: "이 드라이버는 테이블을 만들 수 없습니다."
+        select_table: "먼저 테이블을 선택하세요."
+      bar:
+        add_table: "테이블 추가"
+        add_column: "열 추가"
+        foreign_key: "외래 키…"
+        discard: "취소"
+        pending: "대기 중인 변경 %{changes}개 · 테이블 %{tables}개"
+        no_pending: "대기 중인 변경 없음"
+        errors: "오류 %{count}개"
+        loading: "테이블 세부 정보 불러오는 중…"
+      discard:
+        confirm: "대기 중인 변경 %{count}개를 취소할까요?"
+        cancel: "닫기"
+        confirm_button: "변경 취소"
+      empty:
+        title: "이 스키마에는 테이블이 없습니다"
+        create_first: "첫 번째 테이블 만들기"
+      fk:
+        hint_drag: "열 위에서 놓으면 외래 키가 만들어집니다 · Esc로 취소"
+        hint_source: "원본 열 선택 · ↑↓ 선택 · Enter 확인 · Esc 취소"
+        hint_target: "대상 열 선택 · ↑↓ 선택 · Enter 생성 · Esc 취소"
+        ok_primary_key: "%{from} = %{to} · %{column}은(는) 기본 키입니다"
+        ok_unique: "%{from} = %{to} · %{column}은(는) 고유합니다"
+        err_type: "%{from}은(는) %{to}와(과) 일치하지 않습니다. 열 형식을 바꾸거나 다른 열을 선택하세요."
+        err_not_unique: "%{table}.%{column}은(는) 고유하지 않습니다. 외래 키는 기본 키 또는 고유 열을 참조해야 합니다."
+      marker:
+        new: "신규"
+        dropped: "삭제"
+        changed: "변경됨"
+        renamed: "이름 변경"
+        was: "이전: %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "테이블 세부 정보를 불러오지 못했습니다: %{error}"
     error:
       connection_unavailable: 연결을 찾을 수 없거나 활성 상태가 아닙니다
       fetch_table_details_failed: "테이블 세부 정보를 가져오지 못했습니다: %{error}"
@@ -3884,6 +3926,8 @@ document:
       sql_copied: 스키마를 SQL로 내보냈습니다 (클립보드에 복사됨)
       sql_failed: "SQL 내보내기 실패: %{error}"
     toolbar:
+      mode_view: "보기"
+      mode_edit: "편집"
       arrange: 정렬
       counter: "테이블 %{tables}개 · 관계 %{relations}개"
       export: 내보내기
@@ -5256,6 +5300,11 @@ settings:
       layout_left_right: 왼쪽-오른쪽 레이아웃
       layout_snowflake: 스노우플레이크 레이아웃
       layout_compact: 컴팩트 레이아웃
+      schema_toggle_edit: 보기와 편집 전환
+      schema_add_table: 테이블 추가
+      schema_add_column: 열 추가
+      schema_foreign_key: 외래 키 만들기
+      schema_discard_changes: 스키마 변경 취소
       extend_select_left: 왼쪽으로 선택 확장
       extend_select_right: 오른쪽으로 선택 확장
       move_to_row_start: 행 시작으로 이동

@@ -134,6 +134,11 @@ impl Workspace {
             | Command::LayoutLeftRight
             | Command::LayoutSnowflake
             | Command::LayoutCompact
+            | Command::SchemaToggleEdit
+            | Command::SchemaAddTable
+            | Command::SchemaAddColumn
+            | Command::SchemaForeignKey
+            | Command::SchemaDiscardChanges
             // Element commands (grids, inputs) normally run as the element's
             // own action; a user binding that sends one here reaches the
             // active document, which decides whether it applies.

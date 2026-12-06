@@ -7,10 +7,14 @@ use dbflux_schema_viz::layout::{
 };
 
 use super::SchemaVizDocument;
+use super::edit::{FkRowRole, marker_chip, marker_color, marker_label};
 use dbflux_components::diagram::{self, NodeCard};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::Icon;
-use dbflux_components::tokens::{ChromeColors, SchemaMetrics, SyntaxColors};
+use dbflux_components::tokens::{ChromeColors, SchemaMetrics, Spacing, SyntaxColors};
+use dbflux_core::TableRef;
+use dbflux_schema_viz::designer::PendingMarker;
+use petgraph::graph::NodeIndex;
 
 /// Longest type name shown in a column row before it is cut short.
 ///
@@ -84,7 +88,6 @@ impl SchemaVizDocument {
         let is_selected = self.selected_node.as_ref() == Some(&node_idx);
 
         let tint = ChromeColors::tint(theme);
-        let strong = ChromeColors::strong(theme);
         let muted_fg = theme.muted_foreground;
 
         let is_dragging = dragging_node == Some(node_idx);
@@ -96,6 +99,21 @@ impl SchemaVizDocument {
             None => node.id.name.clone(),
         };
 
+        let table_ref = TableRef {
+            schema: node.id.schema.clone(),
+            name: node.id.name.clone(),
+        };
+        let has_session = self.edit.designer.is_some();
+        let table_marker = has_session
+            .then(|| self.edit.summary.table_marker(&table_ref))
+            .flatten();
+        let invalid = has_session && self.edit.summary.is_invalid(&table_ref);
+        let changed_columns = if has_session {
+            self.edit.summary.changes_in(&table_ref)
+        } else {
+            0
+        };
+
         let node_header = diagram::node_header(
             AppIcon::Table,
             table_name,
@@ -103,58 +121,24 @@ impl SchemaVizDocument {
             NODE_HEADER_PX,
             theme,
             cx,
-        );
+        )
+        .when(table_marker == Some(PendingMarker::New), |header| {
+            header.child(marker_chip(
+                marker_label(PendingMarker::New),
+                marker_color(PendingMarker::New, theme),
+            ))
+        })
+        .when(changed_columns > 0, |header| {
+            header.child(marker_chip(
+                changed_columns.to_string(),
+                marker_color(PendingMarker::Changed, theme),
+            ))
+        });
 
-        let show_types = self.show_types;
         let col_rows: Vec<_> = node
             .columns
             .iter()
-            .map(|col| {
-                let key_icon = if col.is_pk {
-                    Some((AppIcon::KeyRound, theme.warning))
-                } else if col.is_fk {
-                    Some((AppIcon::Link2, theme.info))
-                } else {
-                    None
-                };
-
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(NODE_ROW_PX))
-                    .gap(SchemaMetrics::ROW_GAP)
-                    .overflow_hidden()
-                    .font_family(dbflux_components::fonts::editor_family(cx))
-                    .text_size(SchemaMetrics::ROW_FONT)
-                    .child(match key_icon {
-                        Some((icon, color)) => Icon::new(icon)
-                            .size(SchemaMetrics::ROW_ICON)
-                            .color(color)
-                            .into_any_element(),
-                        None => div()
-                            .flex_shrink_0()
-                            .w(SchemaMetrics::ROW_ICON)
-                            .into_any_element(),
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(strong)
-                            .child(col.name.clone()),
-                    )
-                    .when(show_types, |d| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(SchemaMetrics::TYPE_WIDTH)
-                                .truncate()
-                                .text_color(muted_fg)
-                                .child(truncate_type_name(&col.type_name)),
-                        )
-                    })
-            })
+            .map(|col| self.render_column_row(node_idx, &table_ref, col, theme, cx))
             .collect();
 
         // Indexes section (only when show_indexes is true and there are indexes)
@@ -229,7 +213,28 @@ impl SchemaVizDocument {
             card = card.footer(section);
         }
 
+        // A new table is ringed green and an invalid one red, over the
+        // selection edge.
+        let ring = if invalid {
+            Some(theme.danger)
+        } else if table_marker == Some(PendingMarker::New) {
+            Some(theme.success)
+        } else {
+            None
+        };
+
         card.build(theme)
+            .when_some(ring, |card, color| {
+                card.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .border_1()
+                        .border_color(color),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -297,5 +302,158 @@ impl SchemaVizDocument {
                     cx.stop_propagation();
                 }),
             )
+    }
+    /// One column of a table card: its key icon, name and type, the pending
+    /// marker of the column and, in Edit mode, the start of a foreign key.
+    fn render_column_row(
+        &self,
+        node_idx: NodeIndex,
+        table: &TableRef,
+        col: &dbflux_schema_viz::graph::ColumnSummary,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let tint = ChromeColors::tint(theme);
+        let strong = ChromeColors::strong(theme);
+        let muted_fg = theme.muted_foreground;
+        let show_types = self.show_types;
+
+        let key_icon = if col.is_pk {
+            Some((AppIcon::KeyRound, theme.warning))
+        } else if col.is_fk {
+            Some((AppIcon::Link2, theme.info))
+        } else {
+            None
+        };
+
+        let has_session = self.edit.designer.is_some();
+        let markers = if has_session {
+            self.edit.summary.markers.column(table, &col.name)
+        } else {
+            Vec::new()
+        };
+        let marker = [
+            PendingMarker::Dropped,
+            PendingMarker::New,
+            PendingMarker::Renamed,
+            PendingMarker::Changed,
+        ]
+        .into_iter()
+        .find(|candidate| markers.contains(candidate));
+        let dropped = marker == Some(PendingMarker::Dropped);
+        let renamed_from = has_session
+            .then(|| self.edit.summary.renamed_from(table, &col.name))
+            .flatten()
+            .map(str::to_owned);
+        let role = self.fk_row_role(node_idx, &col.name);
+
+        let wash = match (role, marker) {
+            (Some(FkRowRole::Target { accepted: false }), _) => Some(theme.danger.opacity(0.12)),
+            (Some(_), _) => Some(tint.opacity(0.12)),
+            (None, Some(marker)) => Some(marker_color(marker, theme).opacity(0.09)),
+            (None, None) => None,
+        };
+        let ring = match role {
+            Some(FkRowRole::Target { accepted: false }) => Some(theme.danger),
+            Some(_) => Some(tint),
+            None => None,
+        };
+
+        let column_name = col.name.clone();
+        div()
+            .id(SharedString::from(format!(
+                "schema-col-{}-{}",
+                node_idx.index(),
+                col.name
+            )))
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(NODE_ROW_PX))
+            .gap(SchemaMetrics::ROW_GAP)
+            .overflow_hidden()
+            .font_family(dbflux_components::fonts::editor_family(cx))
+            .text_size(SchemaMetrics::ROW_FONT)
+            .when_some(wash, |row, color| row.bg(color))
+            .when_some(ring, |row, color| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .border_1()
+                        .border_color(color),
+                )
+            })
+            .when_some(marker, |row, marker| {
+                row.child(
+                    div()
+                        .absolute()
+                        .left(px(1.0))
+                        .top(px(9.0))
+                        .size(Spacing::XXS)
+                        .bg(marker_color(marker, theme)),
+                )
+            })
+            .child(match key_icon {
+                Some((icon, color)) => Icon::new(icon)
+                    .size(SchemaMetrics::ROW_ICON)
+                    .color(color)
+                    .into_any_element(),
+                None => div()
+                    .flex_shrink_0()
+                    .w(SchemaMetrics::ROW_ICON)
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if dropped { muted_fg } else { strong })
+                    .when(dropped, |name| name.line_through())
+                    .child(col.name.clone()),
+            )
+            .when_some(renamed_from, |row, from| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(muted_fg)
+                        .text_size(SchemaMetrics::INDEX_LABEL_FONT)
+                        .child(dbflux_i18n::t!(
+                            "document.schema_viz.edit.marker.renamed_from",
+                            from = from
+                        )),
+                )
+            })
+            .when(show_types, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(SchemaMetrics::TYPE_WIDTH)
+                        .truncate()
+                        .text_color(muted_fg)
+                        .when(dropped, |ty| ty.line_through())
+                        .child(truncate_type_name(&col.type_name)),
+                )
+            })
+            .when(self.is_editing(), |row| {
+                row.cursor_crosshair().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        if event.click_count != 1 {
+                            return;
+                        }
+                        let local = this.viewport_local_position(event.position);
+                        let graph_point = this.graph_point(local, window);
+                        if this.begin_fk_drag(node_idx, column_name.clone(), local, graph_point, cx)
+                        {
+                            this.selected_node = Some(node_idx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+            })
     }
 }

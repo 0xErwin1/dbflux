@@ -28,7 +28,18 @@ impl SchemaVizDocument {
             return true;
         }
 
+        if let Some(handled) = self.dispatch_edit_command(cmd, cx) {
+            return handled;
+        }
+
         match cmd {
+            Command::Execute => {
+                let Some(selected) = self.selected_node else {
+                    return false;
+                };
+                self.open_schema_inspector(selected, cx);
+                true
+            }
             Command::Cancel => {
                 if self.context_menu.is_some() {
                     self.close_context_menu(cx);

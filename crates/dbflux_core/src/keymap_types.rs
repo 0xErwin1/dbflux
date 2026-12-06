@@ -265,6 +265,11 @@ pub enum Command {
     LayoutLeftRight,
     LayoutSnowflake,
     LayoutCompact,
+    SchemaToggleEdit,
+    SchemaAddTable,
+    SchemaAddColumn,
+    SchemaForeignKey,
+    SchemaDiscardChanges,
 
     // === Grids, inputs and windows ===
     ExtendSelectLeft,
@@ -553,6 +558,11 @@ impl Command {
             Command::LayoutLeftRight => "Left-right layout",
             Command::LayoutSnowflake => "Snowflake layout",
             Command::LayoutCompact => "Compact layout",
+            Command::SchemaToggleEdit => "Switch between View and Edit",
+            Command::SchemaAddTable => "Add table",
+            Command::SchemaAddColumn => "Add column",
+            Command::SchemaForeignKey => "Create foreign key",
+            Command::SchemaDiscardChanges => "Discard schema changes",
             Command::ExtendSelectLeft => "Extend selection left",
             Command::ExtendSelectRight => "Extend selection right",
             Command::MoveToRowStart => "Move to row start",
@@ -767,6 +777,11 @@ impl Command {
             Command::LayoutLeftRight => "layout_left_right",
             Command::LayoutSnowflake => "layout_snowflake",
             Command::LayoutCompact => "layout_compact",
+            Command::SchemaToggleEdit => "schema_toggle_edit",
+            Command::SchemaAddTable => "schema_add_table",
+            Command::SchemaAddColumn => "schema_add_column",
+            Command::SchemaForeignKey => "schema_foreign_key",
+            Command::SchemaDiscardChanges => "schema_discard_changes",
             Command::ExtendSelectLeft => "extend_select_left",
             Command::ExtendSelectRight => "extend_select_right",
             Command::MoveToRowStart => "move_to_row_start",
@@ -985,6 +1000,11 @@ impl Command {
             Command::LayoutLeftRight,
             Command::LayoutSnowflake,
             Command::LayoutCompact,
+            Command::SchemaToggleEdit,
+            Command::SchemaAddTable,
+            Command::SchemaAddColumn,
+            Command::SchemaForeignKey,
+            Command::SchemaDiscardChanges,
             Command::ExtendSelectLeft,
             Command::ExtendSelectRight,
             Command::MoveToRowStart,
@@ -1190,6 +1210,12 @@ impl Command {
             | Command::LayoutLeftRight
             | Command::LayoutSnowflake
             | Command::LayoutCompact => "View",
+
+            Command::SchemaToggleEdit
+            | Command::SchemaAddTable
+            | Command::SchemaAddColumn
+            | Command::SchemaForeignKey
+            | Command::SchemaDiscardChanges => "Actions",
 
             Command::PanLeft
             | Command::PanRight

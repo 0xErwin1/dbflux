@@ -214,23 +214,28 @@ impl SchemaVizDocument {
         next_in_direction(&self.layout_bounds(), current, direction)
     }
 
+    /// A node's rectangle in graph space, `(x, y, width, height)`, where the
+    /// user sees it: a table moved by hand keeps its own position.
+    pub(super) fn node_rect(&self, node_idx: NodeIndex) -> Option<(f32, f32, f32, f32)> {
+        let node = self.layout.as_ref()?.nodes.get(&node_idx)?;
+        let (x, y) = self
+            .node_position_overrides
+            .get(&node_idx)
+            .map_or((node.x, node.y), |position| (position.x, position.y));
+        Some((x, y, node.width, node.height))
+    }
+
     /// Centers the camera on the given node index, focusing on the table header.
     pub(super) fn center_on_node(&mut self, node_idx: NodeIndex) {
-        let layout = match &self.layout {
-            Some(l) => l,
-            None => return,
-        };
-
-        let node_layout = match layout.nodes.get(&node_idx) {
-            Some(n) => n,
-            None => return,
+        let Some((x, y, width, _)) = self.node_rect(node_idx) else {
+            return;
         };
 
         // Center horizontally on the node center, and vertically on the table
         // HEADER (top of the node), not the node center.
         self.pan_offset = diagram::center_on(
-            node_layout.x + node_layout.width / 2.0,
-            node_layout.y + NODE_HEADER_PX / 2.0,
+            x + width / 2.0,
+            y + NODE_HEADER_PX / 2.0,
             self.viewport_size,
             self.zoom,
         );
@@ -238,6 +243,15 @@ impl SchemaVizDocument {
 
     pub(super) fn viewport_local_position(&self, window_position: Point<Pixels>) -> Point<Pixels> {
         diagram::viewport_local_position(window_position, self.viewport_origin)
+    }
+
+    /// A viewport-local position in graph space.
+    pub(super) fn graph_point(&self, local: Point<Pixels>, window: &Window) -> (f32, f32) {
+        let pan = self.diagram_pan(window);
+        (
+            f32::from(local.x - pan.x) / self.zoom,
+            f32::from(local.y - pan.y) / self.zoom,
+        )
     }
 
     pub(super) fn diagram_pan(&self, window: &Window) -> Point<Pixels> {

@@ -1,0 +1,673 @@
+//! Edit mode of the schema diagram.
+//!
+//! Entering Edit loads the full details of every table on the canvas, builds a
+//! [`SchemaDesigner`] from them and, from then on, draws the designer's desired
+//! tables: the diagram stays the one canvas, and pending changes show as
+//! markers on its nodes, columns and edges. Every change goes through
+//! [`DesignOperation`]s; nothing here compares schemas.
+//!
+//! What the connection allows is decided by capability data (the connection's
+//! mutation policy, its category and its code generator's capabilities), never
+//! by a driver id.
+
+mod bar;
+mod foreign_key;
+mod summary;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use gpui::*;
+use petgraph::graph::NodeIndex;
+
+use dbflux_app::keymap::Command;
+use dbflux_core::{
+    CodeGenCapabilities, Connection, DatabaseCategory, MutationPolicy, TableInfo, TableRef,
+    TaskTarget,
+};
+use dbflux_schema_viz::designer::{DesignOperation, NewColumn, SchemaDesigner};
+use dbflux_schema_viz::graph::SchemaGraph;
+use dbflux_ui_base::toast::PendingToast;
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+
+use super::{SchemaVizDocument, SchemaVizMode};
+use dbflux_components::diagram::{content_bounds, snap_to_lattice};
+
+pub(super) use self::bar::{MODE_EDIT_ID, marker_chip, marker_color, marker_label};
+pub(super) use self::foreign_key::{ColumnRef, FkInteraction, FkRowRole, FkVerdict};
+pub(super) use self::summary::{EdgeMark, EditSummary};
+
+const NEW_TABLE_NAME: &str = "new_table";
+const NEW_COLUMN_NAME: &str = "new_column";
+/// A new column needs a type before the inspector can change it; `text` is the
+/// one type name every relational engine the designer targets accepts.
+const NEW_COLUMN_TYPE: &str = "text";
+/// Gap between the content and a table the designer places next to it.
+const NEW_TABLE_GAP: f32 = 60.0;
+
+/// Why the diagram cannot be edited, from what the connection reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditUnavailable {
+    ConnectionMissing,
+    ReadOnly,
+    NotRelational,
+    NoDdl,
+}
+
+impl EditUnavailable {
+    pub(super) fn reason(self) -> String {
+        match self {
+            Self::ConnectionMissing => {
+                dbflux_i18n::t!("document.schema_viz.error.connection_unavailable")
+            }
+            Self::ReadOnly => dbflux_i18n::t!("document.schema_viz.edit.unavailable.read_only"),
+            Self::NotRelational => {
+                dbflux_i18n::t!("document.schema_viz.edit.unavailable.not_relational")
+            }
+            Self::NoDdl => dbflux_i18n::t!("document.schema_viz.edit.unavailable.no_ddl"),
+        }
+    }
+
+    /// A missing connection is a transient state, not a property of the
+    /// connection worth a banner.
+    pub(super) fn shows_notice(self) -> bool {
+        self != Self::ConnectionMissing
+    }
+}
+
+/// What an editable connection can generate, for gating the edit actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EditCaps {
+    code_gen: CodeGenCapabilities,
+}
+
+impl EditCaps {
+    pub(super) fn can_create_table(self) -> bool {
+        self.code_gen.contains(CodeGenCapabilities::CREATE_TABLE)
+    }
+
+    pub(super) fn can_add_column_to_existing(self) -> bool {
+        self.code_gen.contains(CodeGenCapabilities::ADD_COLUMN)
+    }
+
+    pub(super) fn can_add_foreign_key_to_existing(self) -> bool {
+        self.code_gen.contains(CodeGenCapabilities::ADD_FOREIGN_KEY)
+    }
+}
+
+/// Decides whether a connection can be edited, from capability data alone.
+pub(super) fn evaluate_edit_access(
+    policy: MutationPolicy,
+    category: DatabaseCategory,
+    code_gen: CodeGenCapabilities,
+) -> Result<EditCaps, EditUnavailable> {
+    if policy == MutationPolicy::ReadOnly {
+        return Err(EditUnavailable::ReadOnly);
+    }
+    if category != DatabaseCategory::Relational {
+        return Err(EditUnavailable::NotRelational);
+    }
+    let any_ddl = CodeGenCapabilities::CREATE_TABLE
+        | CodeGenCapabilities::ALTER_TABLE
+        | CodeGenCapabilities::ADD_COLUMN
+        | CodeGenCapabilities::ADD_FOREIGN_KEY;
+    if !code_gen.intersects(any_ddl) {
+        return Err(EditUnavailable::NoDdl);
+    }
+    Ok(EditCaps { code_gen })
+}
+
+#[derive(Default)]
+pub(super) struct EditState {
+    /// The Edit side of the View / Edit switch is on.
+    pub(super) editing: bool,
+    /// The details of the canvas tables are being loaded.
+    pub(super) loading: bool,
+    generation: u64,
+    /// Built once the details arrive and kept across View / Edit switches, so
+    /// switching back to View never loses a pending change.
+    pub(super) designer: Option<SchemaDesigner>,
+    pub(super) summary: EditSummary,
+    pub(super) confirm_discard: bool,
+    pub(super) fk: Option<FkInteraction>,
+    #[cfg(test)]
+    pub(super) caps_override: Option<CodeGenCapabilities>,
+}
+
+impl SchemaVizDocument {
+    /// What this diagram's connection allows, or why it cannot be edited.
+    pub(super) fn edit_access(&self, cx: &App) -> Result<EditCaps, EditUnavailable> {
+        let state = self.app_state.read(cx);
+        let connection = self
+            .edit_connection(cx)
+            .ok_or(EditUnavailable::ConnectionMissing)?;
+        let policy = state
+            .connections()
+            .get(&self.profile_id)
+            .map(|connected| connected.mutation_policy)
+            .ok_or(EditUnavailable::ConnectionMissing)?;
+
+        #[cfg(test)]
+        let code_gen = self
+            .edit
+            .caps_override
+            .unwrap_or_else(|| connection.code_gen_capabilities());
+        #[cfg(not(test))]
+        let code_gen = connection.code_gen_capabilities();
+
+        evaluate_edit_access(policy, connection.metadata().category, code_gen)
+    }
+
+    fn edit_connection(&self, cx: &App) -> Option<Arc<dyn Connection>> {
+        let target = TaskTarget {
+            profile_id: self.profile_id,
+            database: self.database.clone(),
+        };
+        self.app_state
+            .read(cx)
+            .facade
+            .connections
+            .connection_for_task_target(&target)
+    }
+
+    /// The database the table details are read from, resolved the way the
+    /// diagram's own load resolves it.
+    fn detail_database(&self) -> Option<String> {
+        self.database
+            .clone()
+            .filter(|database| !database.is_empty())
+            .or_else(|| match &self.mode {
+                SchemaVizMode::Focused { schema, .. } => {
+                    schema.clone().filter(|schema| !schema.is_empty())
+                }
+                SchemaVizMode::Global => None,
+            })
+    }
+
+    /// Edit is on and the designer is ready to take operations.
+    pub(super) fn is_editing(&self) -> bool {
+        self.edit.editing && self.edit.designer.is_some()
+    }
+
+    pub(super) fn set_edit_mode(&mut self, editing: bool, cx: &mut Context<Self>) {
+        if editing == self.edit.editing {
+            return;
+        }
+        if !editing {
+            self.edit.editing = false;
+            self.edit.loading = false;
+            self.edit.generation += 1;
+            self.edit.confirm_discard = false;
+            self.edit.fk = None;
+            cx.notify();
+            return;
+        }
+
+        if let Err(unavailable) = self.edit_access(cx) {
+            self.toast(unavailable.reason(), true, cx);
+            return;
+        }
+        self.edit.editing = true;
+        if self.edit.designer.is_none() {
+            self.start_detail_load(cx);
+        }
+        cx.notify();
+    }
+
+    fn toast(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
+        self.pending_toast = Some(PendingToast { message, is_error });
+        cx.notify();
+    }
+
+    fn start_detail_load(&mut self, cx: &mut Context<Self>) {
+        let (Some(connection), Some(database)) = (self.edit_connection(cx), self.detail_database())
+        else {
+            self.fail_detail_load(
+                dbflux_i18n::t!("document.schema_viz.error.connection_unavailable"),
+                cx,
+            );
+            return;
+        };
+
+        let wanted = self.canvas_tables();
+        self.edit.loading = true;
+        self.edit.generation += 1;
+        let generation = self.edit.generation;
+
+        let task = cx.background_executor().spawn(async move {
+            wanted
+                .iter()
+                .map(|(schema, name)| {
+                    connection
+                        .table_details(&database, schema.as_deref(), name)
+                        .map_err(|error| format!("{name}: {error}"))
+                })
+                .collect::<Result<Vec<TableInfo>, String>>()
+        });
+
+        cx.spawn(async move |entity, cx| {
+            let result = task.await;
+            cx.update(|cx| {
+                let Some(entity) = entity.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |document, cx| {
+                    document.finish_detail_load(generation, result, cx);
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The tables on the canvas, by schema and name, in canvas order.
+    fn canvas_tables(&self) -> Vec<(Option<String>, String)> {
+        let Some(graph) = &self.graph else {
+            return Vec::new();
+        };
+        graph
+            .nodes()
+            .map(|(_, node)| (node.id.schema.clone(), node.id.name.clone()))
+            .collect()
+    }
+
+    pub(super) fn finish_detail_load(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<TableInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.edit.generation {
+            return;
+        }
+        self.edit.loading = false;
+
+        let designer = result
+            .and_then(|tables| SchemaDesigner::new(tables).map_err(|error| error.to_string()));
+        match designer {
+            Ok(designer) => {
+                self.edit.designer = Some(designer);
+                self.refresh_edit_view(None);
+                cx.notify();
+            }
+            Err(message) => self.fail_detail_load(message, cx),
+        }
+    }
+
+    fn fail_detail_load(&mut self, message: String, cx: &mut Context<Self>) {
+        self.edit.editing = false;
+        self.edit.loading = false;
+        report_error(
+            UserFacingError::new(
+                ErrorKind::Driver,
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.toast.details_failed",
+                    error = message
+                ),
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn node_table_ref(&self, node: NodeIndex) -> Option<TableRef> {
+        let weight = self.graph.as_ref()?.node_weight(node)?;
+        Some(TableRef {
+            schema: weight.id.schema.clone(),
+            name: weight.id.name.clone(),
+        })
+    }
+
+    fn node_for_table(&self, table: &TableRef) -> Option<NodeIndex> {
+        self.graph
+            .as_ref()?
+            .nodes()
+            .find(|(_, node)| node.id.schema == table.schema && node.id.name == table.name)
+            .map(|(index, _)| index)
+    }
+
+    fn selected_table_ref(&self) -> Option<TableRef> {
+        self.node_table_ref(self.selected_node?)
+    }
+
+    /// Rebuilds the drawn graph from the designer's tables. Tables the user
+    /// already sees keep their place; a table the designer added is placed
+    /// beside the content, so nothing overlaps.
+    pub(super) fn refresh_edit_view(&mut self, select: Option<&TableRef>) {
+        let Some(designer) = &self.edit.designer else {
+            return;
+        };
+
+        let previous: Vec<(NodeIndex, Point<f32>)> = match (&self.graph, &self.layout) {
+            (Some(graph), Some(layout)) => graph
+                .nodes()
+                .filter_map(|(index, _)| {
+                    let origin = self
+                        .node_position_overrides
+                        .get(&index)
+                        .copied()
+                        .or_else(|| layout.nodes.get(&index).map(|n| Point::new(n.x, n.y)))?;
+                    Some((index, origin))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let previous_count = previous.len();
+
+        let tables = summary::display_tables(designer);
+        let new_summary = EditSummary::compute(designer);
+        let graph = SchemaGraph::build(&tables);
+        let node_count = graph.node_count();
+
+        for (index, origin) in previous {
+            self.node_position_overrides.entry(index).or_insert(origin);
+        }
+        self.node_position_overrides
+            .retain(|index, _| index.index() < node_count);
+
+        self.edit.summary = new_summary;
+        self.graph = Some(graph);
+        self.recompute_layout();
+        self.place_new_nodes(previous_count);
+
+        self.selected_node = match select {
+            Some(table) => self.node_for_table(table),
+            None => self
+                .selected_node
+                .filter(|selected| selected.index() < node_count),
+        };
+        if previous_count == 0 {
+            self.pending_fit = true;
+        }
+    }
+
+    /// Puts every node from `first_new` on, which the designer added, to the
+    /// right of everything already drawn.
+    fn place_new_nodes(&mut self, first_new: usize) {
+        let (Some(graph), Some(layout)) = (&self.graph, &self.layout) else {
+            return;
+        };
+        let rect = |index: NodeIndex, origin: Point<f32>| {
+            layout
+                .nodes
+                .get(&index)
+                .map(|node| (origin.x, origin.y, node.width, node.height))
+        };
+
+        let mut occupied: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let mut added: Vec<NodeIndex> = Vec::new();
+        for (index, _) in graph.nodes() {
+            if index.index() < first_new {
+                let origin = self
+                    .node_position_overrides
+                    .get(&index)
+                    .copied()
+                    .or_else(|| {
+                        layout
+                            .nodes
+                            .get(&index)
+                            .map(|node| Point::new(node.x, node.y))
+                    });
+                if let Some(rect) = origin.and_then(|origin| rect(index, origin)) {
+                    occupied.push(rect);
+                }
+            } else {
+                added.push(index);
+            }
+        }
+
+        let mut placements = Vec::new();
+        for index in added {
+            let (left, top) = match content_bounds(occupied.iter().copied()) {
+                Some((_, min_y, max_x, _)) => (max_x + NEW_TABLE_GAP, min_y),
+                None => (0.0, 0.0),
+            };
+            let origin = Point::new(snap_to_lattice(left), snap_to_lattice(top));
+            if let Some(rect) = rect(index, origin) {
+                occupied.push(rect);
+            }
+            placements.push((index, origin));
+        }
+        for (index, origin) in placements {
+            self.node_position_overrides.insert(index, origin);
+        }
+    }
+
+    fn designer_apply(
+        &mut self,
+        operation: DesignOperation,
+        select: Option<TableRef>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(designer) = self.edit.designer.as_mut() else {
+            return false;
+        };
+        if let Err(error) = designer.apply(operation) {
+            self.toast(error.to_string(), true, cx);
+            return false;
+        }
+        self.refresh_edit_view(select.as_ref());
+        if let Some(selected) = self.selected_node {
+            self.center_on_node(selected);
+            self.follow_selection_in_inspector(selected, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn add_table_gate(
+        &self,
+        caps: Result<EditCaps, EditUnavailable>,
+    ) -> Result<(), String> {
+        let caps = caps.map_err(EditUnavailable::reason)?;
+        if caps.can_create_table() {
+            Ok(())
+        } else {
+            Err(dbflux_i18n::t!(
+                "document.schema_viz.edit.unavailable.create_table"
+            ))
+        }
+    }
+
+    pub(super) fn add_column_gate(
+        &self,
+        caps: Result<EditCaps, EditUnavailable>,
+    ) -> Result<(), String> {
+        let caps = caps.map_err(EditUnavailable::reason)?;
+        let table = self
+            .selected_table_ref()
+            .ok_or_else(|| dbflux_i18n::t!("document.schema_viz.edit.unavailable.select_table"))?;
+        if self.is_new_table(&table) || caps.can_add_column_to_existing() {
+            Ok(())
+        } else {
+            Err(dbflux_i18n::t!(
+                "document.schema_viz.edit.unavailable.columns_existing"
+            ))
+        }
+    }
+
+    fn is_new_table(&self, table: &TableRef) -> bool {
+        self.edit
+            .designer
+            .as_ref()
+            .is_some_and(|designer| designer.is_new_table(table))
+    }
+
+    pub(super) fn add_table(&mut self, cx: &mut Context<Self>) {
+        if let Err(reason) = self.add_table_gate(self.edit_access(cx)) {
+            self.toast(reason, true, cx);
+            return;
+        }
+        let Some(designer) = &self.edit.designer else {
+            return;
+        };
+
+        let schema = self
+            .selected_table_ref()
+            .and_then(|table| table.schema)
+            .or_else(|| {
+                self.graph
+                    .as_ref()
+                    .and_then(|graph| graph.nodes().next())
+                    .and_then(|(_, node)| node.id.schema.clone())
+            })
+            .or_else(|| match &self.mode {
+                SchemaVizMode::Focused { schema, .. } => schema.clone(),
+                SchemaVizMode::Global => None,
+            });
+        let existing: Vec<String> = designer
+            .desired_tables()
+            .iter()
+            .filter(|table| table.schema == schema)
+            .map(|table| table.name.clone())
+            .collect();
+        let name = unique_name(NEW_TABLE_NAME, &existing);
+        let table = TableRef {
+            schema: schema.clone(),
+            name: name.clone(),
+        };
+
+        self.designer_apply(DesignOperation::AddTable { schema, name }, Some(table), cx);
+    }
+
+    pub(super) fn add_column(&mut self, cx: &mut Context<Self>) {
+        if let Err(reason) = self.add_column_gate(self.edit_access(cx)) {
+            self.toast(reason, true, cx);
+            return;
+        }
+        let (Some(table), Some(designer)) = (self.selected_table_ref(), &self.edit.designer) else {
+            return;
+        };
+
+        let existing: Vec<String> = designer
+            .desired_tables()
+            .iter()
+            .find(|candidate| candidate.schema == table.schema && candidate.name == table.name)
+            .and_then(|candidate| candidate.columns.as_ref())
+            .map(|columns| columns.iter().map(|column| column.name.clone()).collect())
+            .unwrap_or_default();
+        let column = NewColumn {
+            name: unique_name(NEW_COLUMN_NAME, &existing),
+            type_name: NEW_COLUMN_TYPE.to_string(),
+            nullable: true,
+            default_value: None,
+        };
+
+        self.designer_apply(
+            DesignOperation::AddColumn {
+                table: table.clone(),
+                column,
+            },
+            Some(table),
+            cx,
+        );
+    }
+
+    fn undo_edit(&mut self, cx: &mut Context<Self>) {
+        let undone = self
+            .edit
+            .designer
+            .as_mut()
+            .is_some_and(SchemaDesigner::undo);
+        if undone {
+            let selected = self.selected_table_ref();
+            self.refresh_edit_view(selected.as_ref());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn request_discard(&mut self, cx: &mut Context<Self>) {
+        if self.edit.summary.pending > 0 {
+            self.edit.confirm_discard = true;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_discard(&mut self, cx: &mut Context<Self>) {
+        if self.edit.confirm_discard {
+            self.edit.confirm_discard = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn discard_changes(&mut self, cx: &mut Context<Self>) {
+        self.edit.confirm_discard = false;
+        self.edit.fk = None;
+        if let Some(designer) = self.edit.designer.as_mut() {
+            designer.discard();
+        }
+        let selected = self.selected_table_ref();
+        self.refresh_edit_view(selected.as_ref());
+        cx.notify();
+    }
+
+    /// The commands of Edit mode, ahead of the diagram's own. Returns `None`
+    /// when the command is not an edit command and nothing edit-related is
+    /// waiting on it.
+    pub(super) fn dispatch_edit_command(
+        &mut self,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        if self.edit.fk.is_some() {
+            return self.dispatch_foreign_key_command(command, cx);
+        }
+
+        if self.edit.confirm_discard {
+            match command {
+                Command::Execute => {
+                    self.discard_changes(cx);
+                    return Some(true);
+                }
+                Command::Cancel => {
+                    self.cancel_discard(cx);
+                    return Some(true);
+                }
+                _ => {}
+            }
+        }
+
+        match command {
+            Command::SchemaToggleEdit => {
+                let next = !self.edit.editing;
+                self.set_edit_mode(next, cx);
+                Some(true)
+            }
+            Command::SchemaAddTable
+            | Command::SchemaAddColumn
+            | Command::SchemaForeignKey
+            | Command::SchemaDiscardChanges
+            | Command::Undo => {
+                if self.is_editing() {
+                    match command {
+                        Command::SchemaAddTable => self.add_table(cx),
+                        Command::SchemaAddColumn => self.add_column(cx),
+                        Command::SchemaForeignKey => self.begin_fk_pick(cx),
+                        Command::SchemaDiscardChanges => self.request_discard(cx),
+                        _ => self.undo_edit(cx),
+                    }
+                }
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `base`, or `base_2`, `base_3`, … when the name is taken (case-insensitive).
+pub(super) fn unique_name(base: &str, existing: &[String]) -> String {
+    let taken = |candidate: &str| {
+        existing
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(candidate))
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|suffix| format!("{base}_{suffix}"))
+        .find(|candidate| !taken(candidate))
+        .unwrap_or_else(|| base.to_string())
+}

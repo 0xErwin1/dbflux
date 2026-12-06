@@ -3828,6 +3828,48 @@ document:
         create: Create table
         drop: Drop table
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "This connection is read-only. Schema changes are not allowed."
+        not_relational: "Schema editing is available for relational databases only."
+        no_ddl: "This driver cannot generate schema changes."
+        constraints_existing: "This driver cannot change constraints on an existing table. New tables can still declare their constraints."
+        columns_existing: "This driver cannot add columns to an existing table."
+        create_table: "This driver cannot create tables."
+        select_table: "Select a table first."
+      bar:
+        add_table: "Add table"
+        add_column: "Add column"
+        foreign_key: "Foreign key…"
+        discard: "Discard"
+        pending: "%{changes} pending changes · %{tables} tables"
+        no_pending: "No pending changes"
+        errors: "%{count} errors"
+        loading: "Loading table details…"
+      discard:
+        confirm: "Discard %{count} pending changes?"
+        cancel: "Cancel"
+        confirm_button: "Discard"
+      empty:
+        title: "This schema has no tables"
+        create_first: "Create the first table"
+      fk:
+        hint_drag: "Release on a column to create the foreign key · Esc cancels"
+        hint_source: "Choose the source column · ↑↓ choose · Enter confirm · Esc cancel"
+        hint_target: "Choose the target column · ↑↓ choose · Enter create · Esc cancel"
+        ok_primary_key: "%{from} = %{to} · %{column} is the primary key"
+        ok_unique: "%{from} = %{to} · %{column} is unique"
+        err_type: "%{from} does not match %{to}. Change the column type or pick another column."
+        err_not_unique: "%{table}.%{column} is not unique. A foreign key must reference the primary key or a unique column."
+      marker:
+        new: "NEW"
+        dropped: "DROP"
+        changed: "CHANGED"
+        renamed: "RENAMED"
+        was: "was %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "Could not load table details: %{error}"
     error:
       connection_unavailable: Connection not found or not active
       fetch_table_details_failed: "Failed to fetch table details: %{error}"
@@ -3884,6 +3926,8 @@ document:
       sql_copied: Schema exported as SQL (copied to clipboard)
       sql_failed: "SQL export failed: %{error}"
     toolbar:
+      mode_view: "View"
+      mode_edit: "Edit"
       arrange: Arrange
       counter: "%{tables} tables · %{relations} relations"
       export: Export
@@ -5256,6 +5300,11 @@ settings:
       layout_left_right: Left-right layout
       layout_snowflake: Snowflake layout
       layout_compact: Compact layout
+      schema_toggle_edit: Switch between View and Edit
+      schema_add_table: Add table
+      schema_add_column: Add column
+      schema_foreign_key: Create foreign key
+      schema_discard_changes: Discard schema changes
       extend_select_left: Extend selection left
       extend_select_right: Extend selection right
       move_to_row_start: Move to row start

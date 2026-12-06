@@ -1369,6 +1369,20 @@ fn schema_viz_layer() -> KeymapLayer {
         }
     }
 
+    // Edit mode of the schema designer. `e` switches between View and Edit;
+    // the rest only act in Edit mode and say why when they cannot.
+    for (key, modifiers, command) in [
+        ("e", Modifiers::none(), Command::SchemaToggleEdit),
+        ("n", Modifiers::none(), Command::SchemaAddTable),
+        ("a", Modifiers::none(), Command::SchemaAddColumn),
+        ("f", Modifiers::none(), Command::SchemaForeignKey),
+        ("d", Modifiers::shift(), Command::SchemaDiscardChanges),
+        ("z", Modifiers::ctrl(), Command::Undo),
+        ("enter", Modifiers::none(), Command::Execute),
+    ] {
+        layer.bind(KeyChord::new(key, modifiers), command);
+    }
+
     // Context menu
     layer.bind(
         KeyChord::new("m", Modifiers::none()),

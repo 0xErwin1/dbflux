@@ -2,6 +2,8 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
 
+use super::edit::MODE_EDIT_ID;
+use super::toolbar::segmented_toggle;
 use super::{SchemaVizDocument, toggle_group};
 use dbflux_app::keymap::ContextId;
 use dbflux_components::controls::Button;
@@ -27,12 +29,14 @@ impl SchemaVizDocument {
             Some(layout) => {
                 let mut canvas_children: Vec<AnyElement> = vec![diagram::dot_grid(border)];
 
-                if let Some(edges) = self.render_edges_overlay(layout, &theme) {
+                let (edges, edge_chips) = self.render_edges_overlay(layout, &theme);
+                if let Some(edges) = edges {
                     canvas_children.push(edges.into_any_element());
                 }
                 for node_div in self.render_nodes(layout, &theme, cx) {
                     canvas_children.push(node_div.into_any_element());
                 }
+                canvas_children.extend(edge_chips);
 
                 diagram::diagram_surface(background, pan, zoom, canvas_children)
             }
@@ -157,6 +161,14 @@ impl SchemaVizDocument {
             &theme,
         );
 
+        let mode_switch = segmented_toggle(
+            self.mode_switch_items(cx),
+            cx.listener(|this, id: &SharedString, _, cx| {
+                this.set_edit_mode(id.as_ref() == MODE_EDIT_ID, cx);
+            }),
+            &theme,
+        );
+
         let zoom_controls = div()
             .flex()
             .flex_shrink_0()
@@ -251,7 +263,8 @@ impl SchemaVizDocument {
                     .text_color(muted_foreground)
                     .child(counter_label),
             )
-            .child(toggles);
+            .child(toggles)
+            .child(mode_switch);
 
         // The viewport handles all pointer and scroll events.
         // It is `relative()` so child `absolute()` elements are anchored to it.
@@ -276,6 +289,13 @@ impl SchemaVizDocument {
                     event.position.x - this.panel_origin.x,
                     event.position.y - this.panel_origin.y,
                 );
+
+                if this.edit.fk.is_some() {
+                    let local = this.viewport_local_position(event.position);
+                    let graph_point = this.graph_point(local, window);
+                    this.move_fk_drag(local, graph_point, cx);
+                    return;
+                }
 
                 if let Some(node_idx) = this.dragging_node {
                     let local_position = this.viewport_local_position(event.position);
@@ -306,9 +326,10 @@ impl SchemaVizDocument {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _cx| {
+                cx.listener(|this, _, _, cx| {
                     this.is_panning = false;
                     this.dragging_node = None;
+                    this.finish_fk_drag(cx);
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
@@ -379,7 +400,9 @@ impl SchemaVizDocument {
                     });
                 })
             })
-            .child(diagram_canvas);
+            .child(diagram_canvas)
+            .children(self.render_empty_schema(cx))
+            .children(self.render_fk_tooltip(cx));
 
         let cap_warning = self.table_cap_warning.then(|| {
             div()
@@ -395,6 +418,9 @@ impl SchemaVizDocument {
 
         // Clone entity before rendering to avoid borrow conflicts with canvas below.
         let entity_for_origin = cx.entity().clone();
+
+        let edit_bar = self.render_edit_bar(cx);
+        let edit_notice = self.render_edit_notice(cx);
 
         // Context menu overlay (rendered via app's standard component)
         let context_menu = self.render_context_menu(cx);
@@ -417,6 +443,8 @@ impl SchemaVizDocument {
             .bg(background)
             .child(origin_tracker)
             .child(zoom_controls)
+            .children(edit_bar)
+            .children(edit_notice)
             .children(cap_warning)
             .child(viewport)
             .when_some(context_menu, |d, menu| d.child(menu))

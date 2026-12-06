@@ -3828,6 +3828,48 @@ document:
         create: 创建表
         drop: 删除表
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "此连接为只读，不允许更改架构。"
+        not_relational: "架构编辑仅适用于关系型数据库。"
+        no_ddl: "此驱动无法生成架构变更。"
+        constraints_existing: "此驱动无法更改现有表的约束。新表仍可声明其约束。"
+        columns_existing: "此驱动无法向现有表添加列。"
+        create_table: "此驱动无法创建表。"
+        select_table: "请先选择一个表。"
+      bar:
+        add_table: "添加表"
+        add_column: "添加列"
+        foreign_key: "外键…"
+        discard: "放弃"
+        pending: "%{changes} 项待处理变更 · %{tables} 个表"
+        no_pending: "没有待处理的变更"
+        errors: "%{count} 个错误"
+        loading: "正在加载表详情…"
+      discard:
+        confirm: "放弃 %{count} 项待处理变更？"
+        cancel: "取消"
+        confirm_button: "放弃"
+      empty:
+        title: "此架构中没有表"
+        create_first: "创建第一个表"
+      fk:
+        hint_drag: "在某一列上松开以创建外键 · Esc 取消"
+        hint_source: "选择源列 · ↑↓ 选择 · Enter 确认 · Esc 取消"
+        hint_target: "选择目标列 · ↑↓ 选择 · Enter 创建 · Esc 取消"
+        ok_primary_key: "%{from} = %{to} · %{column} 是主键"
+        ok_unique: "%{from} = %{to} · %{column} 是唯一列"
+        err_type: "%{from} 与 %{to} 不匹配。请更改列类型或选择其他列。"
+        err_not_unique: "%{table}.%{column} 不唯一。外键必须引用主键或唯一列。"
+      marker:
+        new: "新建"
+        dropped: "删除"
+        changed: "已更改"
+        renamed: "已重命名"
+        was: "原为 %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "无法加载表详情：%{error}"
     error:
       connection_unavailable: 连接不存在或未激活
       fetch_table_details_failed: "获取表详情失败：%{error}"
@@ -3884,6 +3926,8 @@ document:
       sql_copied: Schema 已导出为 SQL（已复制到剪贴板）
       sql_failed: "SQL 导出失败：%{error}"
     toolbar:
+      mode_view: "查看"
+      mode_edit: "编辑"
       arrange: 排列
       counter: "%{tables} 个表 · %{relations} 个关系"
       export: 导出
@@ -5256,6 +5300,11 @@ settings:
       layout_left_right: 左右布局
       layout_snowflake: 雪花布局
       layout_compact: 紧凑布局
+      schema_toggle_edit: 在查看与编辑之间切换
+      schema_add_table: 添加表
+      schema_add_column: 添加列
+      schema_foreign_key: 创建外键
+      schema_discard_changes: 放弃架构变更
       extend_select_left: 向左扩展选区
       extend_select_right: 向右扩展选区
       move_to_row_start: 移到行首

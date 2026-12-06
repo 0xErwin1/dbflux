@@ -1,0 +1,394 @@
+//! What Edit mode draws around the canvas: the View / Edit switch, the edit
+//! bar under the toolbar, the notice for a connection that cannot be edited,
+//! the empty-schema state and the tooltip of a foreign key in progress.
+
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::ActiveTheme;
+
+use dbflux_app::keymap::{Command, ContextId};
+use dbflux_components::controls::Button;
+use dbflux_components::icons::AppIcon;
+use dbflux_components::primitives::Icon;
+use dbflux_components::tokens::{ChromeColors, DocumentMetrics, FontSizes, SchemaMetrics, Spacing};
+use dbflux_schema_viz::designer::PendingMarker;
+use dbflux_ui_base::keymap::shortcut_label;
+
+use super::EditUnavailable;
+use crate::schema_viz::SchemaVizDocument;
+use crate::schema_viz::toolbar::ToggleItem;
+
+const MODE_VIEW_ID: &str = "schema-viz-mode-view";
+pub(in crate::schema_viz) const MODE_EDIT_ID: &str = "schema-viz-mode-edit";
+
+fn key_hint(command: Command) -> Option<SharedString> {
+    shortcut_label(ContextId::SchemaViz, command)
+}
+
+/// The colour a pending marker is drawn in: new is green, dropped red, and
+/// every kind of change the accent.
+pub(in crate::schema_viz) fn marker_color(
+    marker: PendingMarker,
+    theme: &gpui_component::Theme,
+) -> Hsla {
+    match marker {
+        PendingMarker::New => theme.success,
+        PendingMarker::Dropped => theme.danger,
+        PendingMarker::Renamed | PendingMarker::Changed => ChromeColors::tint(theme),
+    }
+}
+
+pub(in crate::schema_viz) fn marker_label(marker: PendingMarker) -> String {
+    match marker {
+        PendingMarker::New => dbflux_i18n::t!("document.schema_viz.edit.marker.new"),
+        PendingMarker::Dropped => dbflux_i18n::t!("document.schema_viz.edit.marker.dropped"),
+        PendingMarker::Changed => dbflux_i18n::t!("document.schema_viz.edit.marker.changed"),
+        PendingMarker::Renamed => dbflux_i18n::t!("document.schema_viz.edit.marker.renamed"),
+    }
+}
+
+/// A small tinted label: `NEW`, a change count, `RESTRICT was CASCADE`.
+pub(in crate::schema_viz) fn marker_chip(label: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .px(Spacing::XXS)
+        .py(px(1.0))
+        .bg(color.opacity(0.16))
+        .text_color(color)
+        .text_size(SchemaMetrics::INDEX_LABEL_FONT)
+        .font_weight(FontWeight::BOLD)
+        .child(label.into())
+}
+
+impl SchemaVizDocument {
+    /// The View / Edit segments. Edit is unavailable, with the reason in its
+    /// tooltip, while the connection cannot be edited.
+    pub(in crate::schema_viz) fn mode_switch_items(&self, cx: &App) -> [ToggleItem; 2] {
+        let editing = self.edit.editing;
+        let unavailable = if editing {
+            None
+        } else {
+            self.edit_access(cx).err().map(EditUnavailable::reason)
+        };
+
+        [
+            ToggleItem {
+                id: MODE_VIEW_ID,
+                label: dbflux_i18n::t!("document.schema_viz.toolbar.mode_view"),
+                active: !editing,
+                icon: None,
+                unavailable: None,
+            },
+            ToggleItem {
+                id: MODE_EDIT_ID,
+                label: dbflux_i18n::t!("document.schema_viz.toolbar.mode_edit"),
+                active: editing,
+                icon: Some(AppIcon::Pencil),
+                unavailable,
+            },
+        ]
+    }
+
+    /// The reason the diagram cannot be edited, as a strip under the toolbar.
+    pub(in crate::schema_viz) fn render_edit_notice(&self, cx: &App) -> Option<Stateful<Div>> {
+        if self.edit.editing {
+            return None;
+        }
+        let unavailable = self.edit_access(cx).err().filter(|u| u.shows_notice())?;
+        let theme = cx.theme();
+
+        Some(
+            div()
+                .id("schema-edit-unavailable")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(Spacing::SM)
+                .px(Spacing::MD)
+                .py(Spacing::XS)
+                .bg(theme.warning.opacity(0.08))
+                .border_b_1()
+                .border_color(theme.border)
+                .text_size(FontSizes::XS)
+                .text_color(theme.muted_foreground)
+                .child(
+                    Icon::new(AppIcon::TriangleAlert)
+                        .size(SchemaMetrics::HEADER_ICON)
+                        .color(theme.warning),
+                )
+                .child(unavailable.reason()),
+        )
+    }
+
+    fn edit_action_button(
+        &self,
+        id: &'static str,
+        label: String,
+        icon: AppIcon,
+        command: Command,
+        gate: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mut button = Button::new(id, label).icon(icon).tab_stop(false);
+        if let Some(hint) = key_hint(command) {
+            button = button.kbd(hint);
+        }
+        match gate {
+            Ok(()) => button.on_click(cx.listener(move |this, _, window, cx| {
+                this.dispatch_command(command, window, cx);
+            })),
+            Err(reason) => button.disabled(true).tooltip(reason),
+        }
+    }
+
+    /// The second toolbar row of Edit mode: what can be added, how much is
+    /// pending, and Discard.
+    pub(in crate::schema_viz) fn render_edit_bar(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.edit.editing {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+
+        let bar = div()
+            .id("schema-edit-bar")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(DocumentMetrics::GAP)
+            .w_full()
+            .h(SchemaMetrics::TOOLBAR_HEIGHT)
+            .px(DocumentMetrics::PADDING_X)
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_size(SchemaMetrics::ZOOM_FONT)
+            .text_color(muted);
+
+        if self.edit.loading || self.edit.designer.is_none() {
+            return Some(
+                bar.child(Icon::new(AppIcon::Loader).size(SchemaMetrics::HEADER_ICON))
+                    .child(dbflux_i18n::t!("document.schema_viz.edit.bar.loading")),
+            );
+        }
+
+        let pending = self.edit.summary.pending;
+        if self.edit.confirm_discard {
+            let mut cancel = Button::new(
+                "schema-edit-discard-cancel",
+                dbflux_i18n::t!("document.schema_viz.edit.discard.cancel"),
+            )
+            .tab_stop(false)
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_discard(cx)));
+            if let Some(hint) = key_hint(Command::Cancel) {
+                cancel = cancel.kbd(hint);
+            }
+            let mut confirm = Button::new(
+                "schema-edit-discard-confirm",
+                dbflux_i18n::t!("document.schema_viz.edit.discard.confirm_button"),
+            )
+            .danger()
+            .tab_stop(false)
+            .on_click(cx.listener(|this, _, _, cx| this.discard_changes(cx)));
+            if let Some(hint) = key_hint(Command::Execute) {
+                confirm = confirm.kbd(hint);
+            }
+
+            return Some(
+                bar.text_color(ChromeColors::strong(&theme))
+                    .child(dbflux_i18n::t!(
+                        "document.schema_viz.edit.discard.confirm",
+                        count = pending
+                    ))
+                    .child(cancel)
+                    .child(confirm),
+            );
+        }
+
+        let caps = self.edit_access(cx);
+        let add_table = self.edit_action_button(
+            "schema-edit-add-table",
+            dbflux_i18n::t!("document.schema_viz.edit.bar.add_table"),
+            AppIcon::Plus,
+            Command::SchemaAddTable,
+            self.add_table_gate(caps),
+            cx,
+        );
+        let add_column = self.edit_action_button(
+            "schema-edit-add-column",
+            dbflux_i18n::t!("document.schema_viz.edit.bar.add_column"),
+            AppIcon::Plus,
+            Command::SchemaAddColumn,
+            self.add_column_gate(caps),
+            cx,
+        );
+        let foreign_key = self.edit_action_button(
+            "schema-edit-foreign-key",
+            dbflux_i18n::t!("document.schema_viz.edit.bar.foreign_key"),
+            AppIcon::Link2,
+            Command::SchemaForeignKey,
+            self.foreign_key_gate(caps),
+            cx,
+        );
+        let discard = self.edit_action_button(
+            "schema-edit-discard",
+            dbflux_i18n::t!("document.schema_viz.edit.bar.discard"),
+            AppIcon::RotateCcw,
+            Command::SchemaDiscardChanges,
+            if pending > 0 {
+                Ok(())
+            } else {
+                Err(dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending"))
+            },
+            cx,
+        );
+
+        let summary = if pending == 0 {
+            dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending")
+        } else {
+            dbflux_i18n::t!(
+                "document.schema_viz.edit.bar.pending",
+                changes = pending,
+                tables = self.edit.summary.tables_touched
+            )
+        };
+        let errors = self.edit.summary.errors;
+
+        Some(
+            bar.child(add_table)
+                .child(add_column)
+                .child(foreign_key)
+                .child(div().flex_shrink_0().child(summary))
+                .when(errors > 0, |bar| {
+                    bar.child(marker_chip(
+                        dbflux_i18n::t!("document.schema_viz.edit.bar.errors", count = errors),
+                        theme.danger,
+                    ))
+                })
+                .child(div().flex_1())
+                .child(discard),
+        )
+    }
+
+    /// The canvas of a schema with no tables: the one action that makes sense.
+    pub(in crate::schema_viz) fn render_empty_schema(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let empty = self
+            .layout
+            .as_ref()
+            .is_none_or(|layout| layout.nodes.is_empty());
+        if !empty {
+            return None;
+        }
+        let theme = cx.theme().clone();
+
+        let create =
+            (self.is_editing() && self.add_table_gate(self.edit_access(cx)).is_ok()).then(|| {
+                let mut button = Button::new(
+                    "schema-edit-create-first-table",
+                    dbflux_i18n::t!("document.schema_viz.edit.empty.create_first"),
+                )
+                .primary()
+                .icon(AppIcon::Plus)
+                .tab_stop(false);
+                if let Some(hint) = key_hint(Command::SchemaAddTable) {
+                    button = button.kbd(hint);
+                }
+                button.on_click(cx.listener(|this, _, _, cx| this.add_table(cx)))
+            });
+
+        Some(
+            div()
+                .id("schema-edit-empty")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(Spacing::MD)
+                .text_size(FontSizes::SM)
+                .text_color(theme.muted_foreground)
+                .child(dbflux_i18n::t!("document.schema_viz.edit.empty.title"))
+                .children(create),
+        )
+    }
+
+    /// The tooltip of the foreign key being created: where it goes, whether
+    /// the designer takes it, and how to finish or cancel.
+    pub(in crate::schema_viz) fn render_fk_tooltip(&self, cx: &App) -> Option<Div> {
+        let tooltip = self.fk_tooltip()?;
+        let theme = cx.theme();
+
+        let card = div()
+            .id("schema-edit-fk-tooltip")
+            .flex()
+            .flex_col()
+            .gap(Spacing::XS)
+            .px(Spacing::MD)
+            .py(Spacing::SM)
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_lg()
+            .text_size(FontSizes::XS)
+            .text_color(ChromeColors::strong(theme))
+            .when(!tooltip.title.is_empty(), |card| {
+                card.child(
+                    div()
+                        .font_family(dbflux_components::fonts::editor_family(cx))
+                        .child(tooltip.title.clone()),
+                )
+            })
+            .when_some(tooltip.verdict.clone(), |card, verdict| {
+                let (icon, color) = if verdict.accepted {
+                    (AppIcon::Info, theme.muted_foreground)
+                } else {
+                    (AppIcon::CircleAlert, theme.danger)
+                };
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(Spacing::XS)
+                        .text_color(color)
+                        .child(
+                            Icon::new(icon)
+                                .size(SchemaMetrics::HEADER_ICON)
+                                .color(color),
+                        )
+                        .child(verdict.message),
+                )
+            })
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(tooltip.hint.clone()),
+            );
+
+        Some(match tooltip.pointer {
+            Some(pointer) => div()
+                .absolute()
+                .left(pointer.x + px(14.0))
+                .top(pointer.y + px(14.0))
+                .child(card),
+            None => div()
+                .absolute()
+                .bottom(Spacing::LG)
+                .left_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(card),
+        })
+    }
+}

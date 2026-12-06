@@ -27,6 +27,7 @@ mod canvas;
 mod commands;
 mod context_menu;
 mod edges;
+mod edit;
 mod export;
 mod loading;
 mod nodes;
@@ -140,6 +141,8 @@ pub struct SchemaVizDocument {
     // bring back a rail they closed.
     schema_inspector_title: Option<SharedString>,
     _schema_inspector_subscription: Option<Subscription>,
+    // Edit mode of the diagram: the designer session and what it draws.
+    edit: edit::EditState,
 }
 
 impl SchemaVizDocument {
@@ -248,6 +251,7 @@ impl SchemaVizDocument {
             schema_inspector_content: None,
             schema_inspector_title: None,
             _schema_inspector_subscription: None,
+            edit: edit::EditState::default(),
         };
 
         // Spawn async loading task with the correct per-database connection

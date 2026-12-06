@@ -1578,3 +1578,63 @@ pub(crate) const IMPORT_WIZARD: SurfaceRegistry = SurfaceRegistry {
         ),
     ],
 };
+
+/// The schema diagram and its Edit mode. The toolbar's view controls are
+/// entries of the `m` menu (zoom and layout also have their own keys); the
+/// View / Edit switch is `e`, and the edit bar's buttons are `n`, `a`, `f`
+/// and Shift+D. The discard confirmation answers Enter and Escape. Dragging
+/// from a column is the pointer path of `f`, which picks the columns with the
+/// keyboard, so column rows carry no click of their own.
+pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
+    name: "schema designer",
+    contexts: &[ContextId::SchemaViz],
+    entries: &[
+        ("schema-zoom-out", KeyboardPath::Command(Command::ZoomOut)),
+        ("schema-zoom-in", KeyboardPath::Command(Command::ZoomIn)),
+        ("schema-zoom-reset", KeyboardPath::Menu("reset-view")),
+        ("schema-fit", KeyboardPath::Menu("fit")),
+        ("schema-arrange", KeyboardPath::Menu("arrange")),
+        (
+            "schema-layout-select",
+            KeyboardPath::Command(Command::LayoutLeftRight),
+        ),
+        ("schema-export", KeyboardPath::Menu("copy-as")),
+        ("schema-viz-show-types", KeyboardPath::Menu("show-types")),
+        (
+            "schema-viz-show-indexes",
+            KeyboardPath::Menu("show-indexes"),
+        ),
+        (
+            "schema-viz-mode-*",
+            KeyboardPath::Command(Command::SchemaToggleEdit),
+        ),
+        (
+            "schema-edit-add-table",
+            KeyboardPath::Command(Command::SchemaAddTable),
+        ),
+        (
+            "schema-edit-create-first-table",
+            KeyboardPath::Command(Command::SchemaAddTable),
+        ),
+        (
+            "schema-edit-add-column",
+            KeyboardPath::Command(Command::SchemaAddColumn),
+        ),
+        (
+            "schema-edit-foreign-key",
+            KeyboardPath::Command(Command::SchemaForeignKey),
+        ),
+        (
+            "schema-edit-discard",
+            KeyboardPath::Command(Command::SchemaDiscardChanges),
+        ),
+        (
+            "schema-edit-discard-confirm",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-edit-discard-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+    ],
+};

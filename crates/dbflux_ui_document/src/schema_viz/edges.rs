@@ -4,10 +4,13 @@ use dbflux_schema_viz::layout::LayoutResult;
 use petgraph::graph::NodeIndex;
 use std::collections::HashMap;
 
+use super::edit::{EdgeMark, marker_chip, marker_color, marker_label};
 use super::nodes::row_anchor_y;
 use super::{SchemaVizDocument, routing};
 use dbflux_components::diagram::{CanvasEdge, EdgeEnds, edge_overlay};
 use dbflux_components::tokens::ChromeColors;
+use dbflux_core::TableRef;
+use dbflux_schema_viz::designer::PendingMarker;
 
 impl SchemaVizDocument {
     /// Routes every foreign key and hands the routes to the shared edge overlay.
@@ -18,11 +21,14 @@ impl SchemaVizDocument {
         &self,
         layout: &LayoutResult,
         theme: &gpui_component::theme::Theme,
-    ) -> Option<Div> {
+    ) -> (Option<Div>, Vec<AnyElement>) {
         let edge_color = ChromeColors::tint(theme);
         let edge_color_rest = theme.input;
 
-        let graph = self.graph.as_ref()?;
+        let Some(graph) = self.graph.as_ref() else {
+            return (None, Vec::new());
+        };
+        let mut chips: Vec<AnyElement> = Vec::new();
 
         let mut edges: Vec<CanvasEdge> = Vec::new();
         let mut lane_counts: HashMap<(NodeIndex, NodeIndex), usize> = HashMap::new();
@@ -103,19 +109,85 @@ impl SchemaVizDocument {
                 .selected_node
                 .is_some_and(|selected| selected == source || selected == target);
 
-            edges.push(
-                CanvasEdge::new(
-                    route,
-                    if highlighted {
-                        edge_color
-                    } else {
-                        edge_color_rest
+            let mark = if self.edit.designer.is_some() {
+                self.edit.summary.edge_mark(
+                    &TableRef {
+                        schema: from_node_weight.id.schema.clone(),
+                        name: from_node_weight.id.name.clone(),
                     },
+                    &edge_weight.name,
                 )
-                .ends(EdgeEnds::Cardinality),
+            } else {
+                None
+            };
+
+            let color = match &mark {
+                Some(EdgeMark::New) => marker_color(PendingMarker::New, theme),
+                Some(EdgeMark::Dropped) => marker_color(PendingMarker::Dropped, theme),
+                Some(EdgeMark::Changed { .. }) => marker_color(PendingMarker::Changed, theme),
+                None if highlighted => edge_color,
+                None => edge_color_rest,
+            };
+
+            if let Some(mark) = &mark {
+                chips.push(edge_chip(
+                    &route,
+                    mark,
+                    edge_weight.on_delete.as_deref(),
+                    color,
+                ));
+            }
+
+            edges.push(
+                CanvasEdge::new(route, color)
+                    .dashed(mark == Some(EdgeMark::Dropped))
+                    .ends(EdgeEnds::Cardinality),
             );
         }
 
-        edge_overlay(edges)
+        if let Some(route) = self.fk_preview_route(&bounds_by_node) {
+            edges.push(CanvasEdge::new(route, edge_color).dashed(true));
+        }
+
+        (edge_overlay(edges), chips)
     }
+}
+
+/// The label of a marked edge, at the middle of its route: the new action and,
+/// for a changed key, the one it replaces.
+fn edge_chip(
+    route: &routing::OrthogonalRoute,
+    mark: &EdgeMark,
+    on_delete: Option<&str>,
+    color: Hsla,
+) -> AnyElement {
+    let label = match mark {
+        EdgeMark::New => marker_label(PendingMarker::New),
+        EdgeMark::Dropped => marker_label(PendingMarker::Dropped),
+        EdgeMark::Changed { was } => format!(
+            "{} {}",
+            on_delete.unwrap_or("NO ACTION"),
+            dbflux_i18n::t!(
+                "document.schema_viz.edit.marker.was",
+                value = was.as_deref().unwrap_or("NO ACTION")
+            )
+        ),
+    };
+
+    let points = &route.points;
+    let middle = points.len() / 2;
+    let (x, y) = match (
+        middle.checked_sub(1).and_then(|index| points.get(index)),
+        points.get(middle),
+    ) {
+        (Some(before), Some(after)) => ((before.x + after.x) / 2.0, (before.y + after.y) / 2.0),
+        _ => (0.0, 0.0),
+    };
+
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .child(marker_chip(label, color))
+        .into_any_element()
 }

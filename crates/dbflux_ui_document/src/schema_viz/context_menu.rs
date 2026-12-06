@@ -50,6 +50,20 @@ pub(super) struct SchemaVizContextMenuState {
 }
 
 impl SchemaVizMenuAction {
+    /// The id the keyboard coverage registry knows this menu entry by.
+    #[cfg(test)]
+    pub(super) fn coverage_id(&self) -> Option<&'static str> {
+        match self {
+            Self::ResetView => Some("reset-view"),
+            Self::FitToView => Some("fit"),
+            Self::Arrange => Some("arrange"),
+            Self::CopyAsSubmenu => Some("copy-as"),
+            Self::ShowTypes(_) => Some("show-types"),
+            Self::ShowIndexes(_) => Some("show-indexes"),
+            _ => None,
+        }
+    }
+
     /// Converts this action to a MenuItem for rendering.
     pub(super) fn to_menu_item(&self) -> dbflux_components::composites::MenuItem {
         use dbflux_components::composites::MenuItem;
