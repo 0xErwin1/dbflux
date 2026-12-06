@@ -550,12 +550,28 @@ fn a_write_carries_no_secret_value() {
 
     fixture.state.add_profile_in_folder(sensitive, None);
 
-    let rendered = format!("{:?}", fixture.queued_writes());
+    let writes = fixture.queued_writes();
+    assert_eq!(writes.len(), 1);
+    let AccessWriteKind::SaveConnectionProfile { row, .. } = writes[0].kind() else {
+        panic!("the queued write saves a connection profile");
+    };
+
+    // What the background thread stores: the config has the URI without its
+    // password.
+    let stored_config =
+        serde_json::to_string(&row.profile().config).expect("serialize the queued config");
+    assert!(stored_config.contains("db.example"), "{stored_config}");
+    assert!(
+        !stored_config.contains("hunter2-not-a-real-secret"),
+        "the queued config carries no password: {stored_config}"
+    );
+
+    // What reaches logs and audit output: the id and the name only.
+    let rendered = format!("{writes:?}");
     assert!(
         !rendered.contains("hunter2-not-a-real-secret"),
         "{rendered}"
     );
-    assert!(!rendered.contains("db/pw"), "{rendered}");
     assert!(rendered.contains("sensitive"), "{rendered}");
 }
 

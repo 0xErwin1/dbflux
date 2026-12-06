@@ -1250,6 +1250,7 @@ impl ConnectionManagerWindow {
 
     /// Switch to the in-window import panel, resetting it to its first step.
     pub(super) fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved_new_profile_id = None;
         self.import_panel.update(cx, |panel, cx| {
             panel.reset(window, cx);
         });
@@ -1260,6 +1261,7 @@ impl ConnectionManagerWindow {
     /// Switch to the in-window import panel, pre-selecting an external-client
     /// source (DBeaver, Beekeeper Studio, ...) instead of the native bundle.
     pub(super) fn open_import_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved_new_profile_id = None;
         self.import_panel.update(cx, |panel, cx| {
             panel.reset(window, cx);
             panel.preselect_external_source(cx);
@@ -1523,6 +1525,7 @@ impl ConnectionManagerWindow {
 
     fn select_driver(&mut self, driver_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.app_state.read(cx).drivers().get(driver_id).cloned();
+        self.saved_new_profile_id = None;
         self.form.selected_driver_id = Some(driver_id.to_string());
         self.form.selected_driver = driver.clone();
         self.form.form_save_password = true;
@@ -2259,6 +2262,7 @@ impl ConnectionManagerWindow {
         self.view = View::DriverSelect;
         self.form.selected_driver_id = None;
         self.form.selected_driver = None;
+        self.saved_new_profile_id = None;
         self.validation_errors.clear();
         self.test_status = TestStatus::None;
         self.test_error = None;

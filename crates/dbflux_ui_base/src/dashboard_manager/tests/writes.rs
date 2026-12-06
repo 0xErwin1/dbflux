@@ -577,8 +577,15 @@ fn a_dashboard_whose_panels_failed_to_load_refuses_panel_edits_but_not_row_edits
 
     let refused =
         cx.update(|cx| append_panels(&fixture.app_state, dashboard.id, vec![], cx, |_, _| {}));
+    let rename_results = Results::default();
     let renamed = cx.update(|cx| {
-        rename_dashboard(&fixture.app_state, dashboard.id, "ok".into(), cx, |_, _| {})
+        rename_dashboard(
+            &fixture.app_state,
+            dashboard.id,
+            "ok".into(),
+            cx,
+            collect(&rename_results),
+        )
     });
     cx.run_until_parked();
 
@@ -588,6 +595,19 @@ fn a_dashboard_whose_panels_failed_to_load_refuses_panel_edits_but_not_row_edits
     );
     assert!(renamed.is_ok(), "a row-only edit never touched the panels");
     cx.run_until_parked();
+    assert_eq!(
+        *rename_results.borrow(),
+        [Ok(())],
+        "the rename completed successfully"
+    );
+    assert_eq!(
+        stored(cx, &fixture)
+            .dashboard_by_id(dashboard.id)
+            .map(|stored| stored.name.clone())
+            .as_deref(),
+        Some("ok"),
+        "the new name is stored"
+    );
     let rows: i64 = fixture.app_state.read_with(cx, |state, _| {
         test_support::query_i64(
             state.storage_runtime(),

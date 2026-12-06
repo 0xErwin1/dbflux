@@ -276,6 +276,102 @@ fn saving_again_after_a_failed_write_stores_the_same_profile_and_closes() {
     close_if_open(&window, &mut cx);
 }
 
+/// After a failed save of a new profile the form remembers its id so a retry
+/// updates it; leaving the draft with Back forgets it.
+#[::core::prelude::v1::test]
+fn going_back_to_the_driver_list_forgets_the_failed_new_profile() {
+    let mut cx = TestAppContext::single();
+    let _host = init_form_test_runtime(&mut cx);
+    let app_state = deferred_app_state(
+        &mut cx,
+        SecretStoreFixture::new(PasswordSaveOutcome::Success),
+    );
+    refuse_profile_rows(&app_state, &mut cx);
+    let window = open_new_profile_window(app_state.clone(), &mut cx);
+    save(&window, &mut cx);
+    cx.run_until_parked();
+
+    let remembered = window
+        .update(&mut cx, |manager, _, _| manager.saved_new_profile_id)
+        .expect("window is open");
+    let first_id = cx.update(|cx| app_state.read(cx).profiles()[0].id);
+    assert_eq!(remembered, Some(first_id), "a retry would update it");
+
+    window
+        .update(&mut cx, |manager, window, cx| {
+            manager.back_to_driver_select(window, cx)
+        })
+        .expect("window is open");
+
+    let after_back = window
+        .update(&mut cx, |manager, _, _| manager.saved_new_profile_id)
+        .expect("window is open");
+    assert_eq!(after_back, None, "the abandoned draft is forgotten");
+
+    close_if_open(&window, &mut cx);
+}
+
+/// A new draft started after Back creates its own profile instead of
+/// overwriting the one whose save failed.
+#[::core::prelude::v1::test]
+fn a_draft_started_after_back_creates_a_new_profile() {
+    let mut cx = TestAppContext::single();
+    let _host = init_form_test_runtime(&mut cx);
+    let app_state = deferred_app_state(
+        &mut cx,
+        SecretStoreFixture::new(PasswordSaveOutcome::Success),
+    );
+    refuse_profile_rows(&app_state, &mut cx);
+    let window = open_new_profile_window(app_state.clone(), &mut cx);
+    save(&window, &mut cx);
+    cx.run_until_parked();
+    let failed_id = cx.update(|cx| app_state.read(cx).profiles()[0].id);
+
+    window
+        .update(&mut cx, |manager, window, cx| {
+            manager.back_to_driver_select(window, cx);
+            manager.select_driver("sqlite", window, cx);
+            manager.form.input_name.update(cx, |input, cx| {
+                input.set_value("second profile", window, cx)
+            });
+            manager
+                .form
+                .driver_inputs
+                .get("path")
+                .expect("SQLite path input")
+                .update(cx, |input, cx| input.set_value(":memory:", window, cx));
+        })
+        .expect("window is open");
+    accept_profile_rows(&app_state, &mut cx);
+    save(&window, &mut cx);
+    cx.run_until_parked();
+
+    let profiles = cx.update(|cx| app_state.read(cx).profiles().to_vec());
+    assert_eq!(profiles.len(), 2, "both drafts are in the list");
+    let second = profiles
+        .iter()
+        .find(|profile| profile.name == "second profile")
+        .expect("the second draft is in the list");
+    assert_ne!(second.id, failed_id, "the second save did not reuse the id");
+
+    // The failed profile was marked dirty again, so the flush of the second
+    // save stores it as well.
+    let mut stored: Vec<(uuid::Uuid, String)> = stored_profiles(&app_state, &mut cx)
+        .into_iter()
+        .map(|profile| (profile.id, profile.name))
+        .collect();
+    stored.sort_by(|left, right| left.1.cmp(&right.1));
+    assert_eq!(
+        stored,
+        [
+            (failed_id, "new profile".to_string()),
+            (second.id, "second profile".to_string()),
+        ]
+    );
+
+    close_if_open(&window, &mut cx);
+}
+
 #[::core::prelude::v1::test]
 fn a_failed_primary_password_save_aborts_before_any_row_write() {
     let mut cx = TestAppContext::single();

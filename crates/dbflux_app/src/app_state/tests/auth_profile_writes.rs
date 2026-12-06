@@ -531,9 +531,35 @@ fn a_queued_write_holds_no_secret_value() {
         .add_auth_profile(profile("corp", &[("token", "fake-one-value")]));
 
     let writes = fixture.sink.0.lock().expect("recorded writes").clone();
-    let printed = format!("{writes:?}");
-
     assert_eq!(writes.len(), 1);
+    let crate::access_write::AccessWriteKind::SaveAuthProfile { row, .. } = writes[0].kind() else {
+        panic!("the queued write saves an auth profile");
+    };
+
+    assert_eq!(
+        row.fields,
+        HashMap::from([("region".to_string(), "eu-west-1".to_string())]),
+        "the row holds only the plain fields"
+    );
+    assert_eq!(
+        row.secret_field_names,
+        std::collections::BTreeSet::from(["token".to_string()]),
+        "the secret fields appear by name only"
+    );
+
+    // Nothing in the row, wherever it is held, carries the secret value.
+    let held_values = row
+        .fields
+        .iter()
+        .flat_map(|(name, value)| [name.as_str(), value.as_str()])
+        .chain(row.secret_field_names.iter().map(String::as_str))
+        .chain([row.name.as_str(), row.provider_id.as_str()]);
+    for held in held_values {
+        assert!(!held.contains("fake-one-value"), "{held:?} holds a secret");
+    }
+
+    // The Debug output is what reaches logs.
+    let printed = format!("{writes:?}");
     assert!(
         !printed.contains("fake-one-value"),
         "the write prints no secret"
@@ -556,11 +582,11 @@ fn pending_secret_values_are_dropped_when_the_write_completes_or_fails() {
     assert_eq!(fixture.state.pending_auth_write_count(), 0);
 }
 
-/// Connection profiles hold no foreign key to auth profile rows, and the
-/// writes are stored in the order they were requested: the profile write is
-/// queued behind the auth write at once, with nothing to wait for.
+/// Connection profiles hold no foreign key to auth profile rows, so the
+/// profile write is queued at once, behind the auth write in request order,
+/// with nothing to wait for; both end up stored.
 #[test]
-fn a_connection_profile_write_is_queued_behind_the_auth_write_ahead_of_it() {
+fn an_auth_write_and_a_connection_profile_write_are_both_queued_at_once_and_both_stored() {
     let mut fixture = Fixture::deferred();
     let _saved = fixture.state.add_auth_profile(profile("corp", &[]));
     let connection =

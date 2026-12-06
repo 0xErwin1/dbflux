@@ -382,9 +382,23 @@ fn a_panel_from_a_query_is_appended_only_after_its_chart_landed(cx: &mut TestApp
         .iter()
         .filter_map(|panel| panel.saved_chart_id())
         .collect();
-    let charts = window.update(|_, cx| app_state.read(cx).saved_charts.all_charts().len());
-    assert_eq!(charts, 2, "both charts were stored first");
-    assert_eq!(chart_ids.len(), 2, "each panel points at its own chart");
+    let mut stored_chart_ids: Vec<Uuid> = window.update(|_, cx| {
+        app_state
+            .read(cx)
+            .saved_charts
+            .all_charts()
+            .iter()
+            .map(|chart| chart.id)
+            .collect()
+    });
+    assert_eq!(stored_chart_ids.len(), 2, "both charts were stored first");
+    let mut panel_chart_ids = chart_ids;
+    panel_chart_ids.sort();
+    stored_chart_ids.sort();
+    assert_eq!(
+        panel_chart_ids, stored_chart_ids,
+        "each panel points at its own chart, none twice"
+    );
 }
 
 #[gpui::test]

@@ -1278,10 +1278,11 @@ impl DashboardDocument {
                 .find(|(_, slot)| slot.is_same_panel(&removed))
                 .map(|(position, _)| position);
 
+            let removed_at = found.map_or(panel_index, |position| position as u32);
             if let Some(position) = found {
                 self.panel_slots.remove(position);
-            }
-            if self.focused_panel_index == Some(panel_index) {
+                self.shift_indexes_after_removal(removed_at, cx);
+            } else if self.focused_panel_index == Some(panel_index) {
                 self.focused_panel_index = None;
             }
         }
@@ -1291,6 +1292,38 @@ impl DashboardDocument {
             self.pending_panels_sync = true;
         }
         cx.notify();
+    }
+
+    /// Point the view state that holds a slot index at the same panels after
+    /// the slot at `removed_at` went: an index past it moves up one, the one
+    /// on it clears, an earlier one stays.
+    fn shift_indexes_after_removal(&mut self, removed_at: u32, cx: &mut Context<Self>) {
+        self.focused_panel_index = shifted_index(self.focused_panel_index, removed_at);
+
+        if let Some(menu) = self.panel_context_menu.as_mut() {
+            match shifted_index(Some(menu.panel_index), removed_at) {
+                Some(index) => menu.panel_index = index,
+                None => self.panel_context_menu = None,
+            }
+        }
+        if let Some(editing) = self.editing_title_panel_index {
+            match shifted_index(Some(editing), removed_at) {
+                Some(index) => self.editing_title_panel_index = Some(index),
+                None => self.cancel_panel_title_edit(cx),
+            }
+        }
+        if let Some(drag) = self.drag_reorder.as_mut() {
+            match shifted_index(Some(drag.from_index), removed_at) {
+                Some(index) => drag.from_index = index,
+                None => self.drag_reorder = None,
+            }
+        }
+        if let Some(resize) = self.drag_resize.as_mut() {
+            match shifted_index(Some(resize.panel_index), removed_at) {
+                Some(index) => resize.panel_index = index,
+                None => self.drag_resize = None,
+            }
+        }
     }
 
     /// Update the title override for a panel at `panel_index`.
@@ -2431,6 +2464,18 @@ impl DashboardDocument {
 }
 
 impl EventEmitter<DocumentEvent> for DashboardDocument {}
+
+/// `index` after the slot at `removed_at` was removed: `None` when it was the
+/// removed one, one lower when it was later, unchanged when it was earlier.
+fn shifted_index(index: Option<u32>, removed_at: u32) -> Option<u32> {
+    let index = index?;
+
+    match index.cmp(&removed_at) {
+        std::cmp::Ordering::Less => Some(index),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(index - 1),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Tests

@@ -172,24 +172,40 @@ fn two_saves_in_a_row_end_with_the_last_one(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| super::writes_started(cx)), 1);
 }
 
-/// A save made while another is being written waits for it, and the later
-/// one is the one stored and applied last.
+/// A save made while another is being written waits for it: the first write
+/// lands, then the later one is written, and it is the one stored and applied
+/// last.
 #[gpui::test]
 fn a_save_made_during_a_write_lands_after_it(cx: &mut TestAppContext) {
     let app_state = app_state(cx);
+    let path = cx.update(|cx| db_path(&app_state, cx));
     let outcomes = Outcomes::default();
 
-    cx.update(|cx| {
+    let (in_flight, guard) = cx.update(|cx| {
         persist_driver_settings(&app_state, request(30, "1s"), record(&outcomes, 1), cx);
-        let in_flight = super::take_pending(&db_path(&app_state, cx), cx);
-        assert!(in_flight.is_some(), "the drain takes the first save");
+        super::take_pending(&path, cx).expect("the drain takes the first save")
+    });
+    cx.update(|cx| {
         persist_driver_settings(&app_state, request(60, "2s"), record(&outcomes, 2), cx);
     });
+
+    let result = super::write_guarded(&guard, in_flight.seq, &path, &in_flight.request);
+    cx.update(|cx| super::finish(&path, in_flight, result, cx));
+
+    assert_eq!(
+        *outcomes.borrow(),
+        vec![(1, true)],
+        "the first write landed"
+    );
+    assert_eq!(stored_interval(&app_state, cx), Some(30));
+    assert_eq!(applied_interval(&app_state, cx), Some(30));
+
     cx.run_until_parked();
 
+    assert_eq!(*outcomes.borrow(), vec![(1, true), (2, true)]);
     assert_eq!(stored_interval(&app_state, cx), Some(60));
     assert_eq!(applied_interval(&app_state, cx), Some(60));
-    assert_eq!(*outcomes.borrow(), vec![(2, true)]);
+    assert_eq!(applied_timeout(&app_state, cx).as_deref(), Some("2s"));
 }
 
 /// A failed write applies nothing, is reported once, tells its callers it was

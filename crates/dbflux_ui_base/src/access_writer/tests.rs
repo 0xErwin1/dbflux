@@ -1298,7 +1298,9 @@ mod auth_profiles {
     }
 
     #[gpui::test]
-    fn a_connection_profile_is_stored_behind_the_auth_write_ahead_of_it(cx: &mut TestAppContext) {
+    fn an_auth_write_and_a_connection_write_queued_together_are_both_stored_after_the_drain(
+        cx: &mut TestAppContext,
+    ) {
         let fixture = auth_fixture(cx);
         fixture.add(&profile("corp", &[]), cx);
         let connection = ConnectionProfile::new("pg", DbConfig::default_postgres());
@@ -1682,11 +1684,10 @@ mod connection_profiles {
         assert_eq!(error_count(&fixture, cx), 0);
     }
 
-    /// Nothing of a profile's secrets is in what the writer queues.
-    #[gpui::test]
-    fn the_queued_write_prints_no_secret(cx: &mut TestAppContext) {
-        let fixture = fixture(cx);
-        let mut sensitive = plain("sensitive");
+    /// A profile whose URI carries a password, as the form builds it before
+    /// the password is taken out.
+    fn profile_with_uri_password(name: &str) -> ConnectionProfile {
+        let mut sensitive = plain(name);
         let mut config = serde_json::to_value(&sensitive.config).expect("serialize the config");
         let fields = config
             .as_object_mut()
@@ -1701,6 +1702,49 @@ mod connection_profiles {
             ),
         );
         sensitive.config = serde_json::from_value(config).expect("deserialize the config");
+
+        sensitive
+    }
+
+    /// What the Debug output of a queued write guarantees by itself: the id
+    /// and the name of the profile, never its config, even when the URI was
+    /// not sanitized first.
+    #[gpui::test]
+    fn the_debug_output_of_a_queued_write_holds_neither_the_password_nor_the_uri(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = fixture(cx);
+        let unsanitized = profile_with_uri_password("unsanitized");
+
+        run(&fixture, cx, |state| {
+            state.add_profile_in_folder(unsanitized.clone(), None);
+        });
+
+        let rendered = format!(
+            "{:?}",
+            fixture
+                .writer
+                .slots()
+                .pending
+                .iter()
+                .map(|entry| entry.write.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(rendered.contains("unsanitized"), "{rendered}");
+        assert!(
+            !rendered.contains("hunter2-not-a-real-secret"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("db.example"), "{rendered}");
+        assert!(!rendered.contains("postgres://"), "{rendered}");
+    }
+
+    /// Nothing of a profile's secrets is in what the writer queues once the
+    /// password has been taken out of the URI.
+    #[gpui::test]
+    fn the_queued_write_prints_no_secret(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        let mut sensitive = profile_with_uri_password("sensitive");
         assert!(
             sensitive.config.strip_uri_password().is_some(),
             "the fixture carries a password in its URI"
