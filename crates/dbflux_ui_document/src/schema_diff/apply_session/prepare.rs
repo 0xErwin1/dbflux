@@ -31,13 +31,13 @@ pub struct PreparedApply {
     /// The units to run, in order: the legacy unit first, then the managed
     /// tables.
     pub(super) units: Vec<FrozenDdlApply>,
-    /// How many tables the user selected in each unit, aligned with `units`.
-    /// A table only touched by a dependent foreign key step is not counted.
-    pub(super) unit_tables: Vec<usize>,
+    /// The tables the user selected in each unit, aligned with `units`, in the
+    /// order the unit reaches them. A table only touched by a dependent
+    /// foreign key step is not listed.
+    pub(super) unit_tables: Vec<Vec<TableRef>>,
     /// What the legacy unit (always `units[0]` when present) runs.
     pub(super) legacy: Option<LegacyUnit>,
     pub plan: ApplyPlan,
-    pub preview: String,
     /// Every warning of the apply, the units' own first and then what the
     /// apply as a whole adds. The schema diff shows this list.
     pub warnings: Vec<String>,
@@ -54,11 +54,19 @@ pub struct PreparedApply {
 pub(super) struct LegacyUnit {
     /// The table of each statement, aligned with the unit's statements.
     pub(super) statement_tables: Vec<TableRef>,
-    /// The selected tables of the unit.
-    pub(super) selected: Vec<TableRef>,
     /// Whether the unit runs in one transaction.
     pub(super) transactional: bool,
     pub(super) label: TableRef,
+}
+
+/// What a table the driver alters through its own planner shows in a preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedPreview {
+    pub table: TableRef,
+    pub statements: Vec<String>,
+    /// The statements are the driver's illustrative plan, not SQL the apply
+    /// submits.
+    pub driver_managed: bool,
 }
 
 impl PreparedApply {
@@ -69,13 +77,43 @@ impl PreparedApply {
 
     /// The statements of each table the driver rebuilds through its own
     /// planner, which no plan step carries.
-    pub fn managed_previews(&self) -> Vec<(TableRef, Vec<String>)> {
+    pub fn managed_previews(&self) -> Vec<ManagedPreview> {
         let skip = usize::from(self.legacy.is_some());
         self.units
             .iter()
             .skip(skip)
-            .map(|unit| (unit.table().clone(), unit.preview_statements()))
+            .map(|unit| ManagedPreview {
+                table: unit.table().clone(),
+                statements: unit.preview_statements(),
+                driver_managed: unit.preview_is_driver_managed(),
+            })
             .collect()
+    }
+
+    /// The statements the apply submits as written, as one script. What a
+    /// driver plans itself for a rebuilt table is illustrative and is not in
+    /// it.
+    pub fn executable_preview(&self) -> String {
+        let statements: Vec<String> = self
+            .units
+            .iter()
+            .filter(|unit| !unit.preview_is_driver_managed())
+            .flat_map(FrozenDdlApply::preview_statements)
+            .collect();
+        preview_text(&statements)
+    }
+
+    /// What a confirmation shows: the executable statements, then one comment
+    /// line for each table the driver rebuilds through its own planner.
+    /// `label` names a table.
+    pub fn confirm_preview(&self, label: impl Fn(&TableRef) -> String) -> String {
+        let plans: Vec<(String, usize)> = self
+            .managed_previews()
+            .iter()
+            .filter(|preview| preview.driver_managed)
+            .map(|preview| (label(&preview.table), preview.statements.len()))
+            .collect();
+        with_driver_plan_notes(&self.executable_preview(), &plans)
     }
 
     /// What the driver's planner says about each table it rebuilds itself,
@@ -95,7 +133,7 @@ impl PreparedApply {
     }
 
     pub fn table_count(&self) -> usize {
-        self.unit_tables.iter().sum()
+        self.unit_tables.iter().map(Vec::len).sum()
     }
 }
 
@@ -127,11 +165,11 @@ pub fn prepare_changeset(
             .zip(&built.step_statements)
             .flat_map(|(step, statements)| statements.iter().map(|_| step.table.clone()))
             .collect();
-        let selected = selected_tables(&selection.changes, &managed_tables);
+        let selected = selected_tables(&selection.changes, &managed_tables, &statement_tables);
         let touched = tables_with_statements(&built.plan, &built.step_statements);
         let label = unit_label(&touched);
         let transactional = connection.supports_transactional_ddl();
-        unit_tables.push(selected.len());
+        unit_tables.push(selected);
         atomic &= transactional;
         units.push(FrozenDdlApply::legacy_unit(
             label.clone(),
@@ -140,7 +178,6 @@ pub fn prepare_changeset(
         ));
         legacy = Some(LegacyUnit {
             statement_tables,
-            selected,
             transactional,
             label,
         });
@@ -156,7 +193,7 @@ pub fn prepare_changeset(
             .prepare(&alter.request)
             .map_err(|error| ExecutorError::Generation(managed_rejection(&alter.table, &error)))?;
         atomic &= prepared.preview().table_atomic;
-        unit_tables.push(1);
+        unit_tables.push(vec![alter.table.clone()]);
         units.push(FrozenDdlApply::managed_unit(
             alter.table.clone(),
             deps.clone(),
@@ -167,10 +204,6 @@ pub fn prepare_changeset(
 
     atomic &= units.len() <= 1;
 
-    let statements: Vec<String> = units
-        .iter()
-        .flat_map(FrozenDdlApply::preview_statements)
-        .collect();
     let unit_warnings: Vec<Vec<String>> =
         units.iter().map(FrozenDdlApply::preview_warnings).collect();
     let mut warnings: Vec<String> = unit_warnings.iter().flatten().cloned().collect();
@@ -185,7 +218,6 @@ pub fn prepare_changeset(
         units,
         unit_tables,
         legacy,
-        preview: preview_text(&statements),
         plan: built.plan,
         warnings,
         unit_warnings,
@@ -211,8 +243,13 @@ pub(crate) fn preview_text(statements: &[String]) -> String {
 }
 
 /// The tables the user selected (one per table-level change), without the ones
-/// the driver changes through its own planner.
-fn selected_tables(changes: &[TableChange], managed: &[&TableRef]) -> Vec<TableRef> {
+/// the driver changes through its own planner, in the order the statements
+/// first reach them.
+fn selected_tables(
+    changes: &[TableChange],
+    managed: &[&TableRef],
+    statement_tables: &[TableRef],
+) -> Vec<TableRef> {
     let mut tables: Vec<TableRef> = Vec::new();
     for change in changes {
         let table = match change {
@@ -228,7 +265,35 @@ fn selected_tables(changes: &[TableChange], managed: &[&TableRef]) -> Vec<TableR
             tables.push(table);
         }
     }
+    tables.sort_by_key(|table| {
+        statement_tables
+            .iter()
+            .position(|candidate| candidate == table)
+            .unwrap_or(usize::MAX)
+    });
     tables
+}
+
+/// The statements, then one comment line per table the driver rebuilds
+/// itself, given as its label and the number of steps the driver plans.
+pub fn with_driver_plan_notes(executable: &str, plans: &[(String, usize)]) -> String {
+    let mut text = executable.trim_end().to_owned();
+    for (table, steps) in plans {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        let key = if *steps == 1 {
+            "document.schema_viz.edit.review.driver_plan.note.one"
+        } else {
+            "document.schema_viz.edit.review.driver_plan.note.many"
+        };
+        text.push_str(&dbflux_i18n::t!(
+            key,
+            table = table.as_str(),
+            count = *steps
+        ));
+    }
+    text
 }
 
 fn tables_with_statements(

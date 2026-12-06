@@ -451,6 +451,15 @@ impl FrozenDdlApply {
         }
     }
 
+    /// Whether the preview statements are the driver's illustrative plan
+    /// rather than SQL the apply submits as written.
+    pub fn preview_is_driver_managed(&self) -> bool {
+        match &self.execution {
+            FrozenTableExecution::Managed(plan) => plan.preview().driver_managed,
+            FrozenTableExecution::Legacy(_) => false,
+        }
+    }
+
     /// Executes the already-prepared table work exactly once.
     pub fn execute(self) -> Result<DdlApplyOutcome, ExecutorError> {
         match self.deps.policy {

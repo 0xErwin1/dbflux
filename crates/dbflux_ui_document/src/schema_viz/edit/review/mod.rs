@@ -117,9 +117,6 @@ pub(in crate::schema_viz) struct ReviewState {
     ticket: u64,
     /// What a failed apply reported, kept until the next apply.
     pub(super) failure: Option<failure::ApplyFailureReport>,
-    /// The tables of the apply that is running, in the order it reaches them,
-    /// to name the ones a failure left unapplied.
-    apply_order: Vec<TableRef>,
     /// A partly applied changeset changed the database since the designer's
     /// `before` was read, so it has to be read again before the next Review.
     pub(super) before_stale: bool,
@@ -202,7 +199,7 @@ pub(super) fn build_review(
     );
     let preview = prepared
         .as_ref()
-        .map(|units| model::confirm_preview(&executable_preview(units), &model))
+        .map(|units| model::confirm_preview(&units.executable_preview(), &model))
         .unwrap_or_default();
     let ready = ReviewReady {
         statement_count: model.statement_count(),
@@ -212,28 +209,6 @@ pub(super) fn build_review(
         error: None,
     };
     (ready, prepared)
-}
-
-/// The part of the apply's script that runs as written. The session's preview
-/// lists the ordered statements first and then the driver's own plan of each
-/// table it rebuilds, whose steps are illustrative; the plans come off the end.
-/// The session should expose this itself (see the handoff); until it does, a
-/// preview that does not end with the plans is returned whole.
-fn executable_preview(prepared: &PreparedApply) -> String {
-    let plans = prepared
-        .managed_previews()
-        .into_iter()
-        .flat_map(|(_, statements)| statements)
-        .map(|statement| model::terminated(&statement))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if plans.is_empty() {
-        return prepared.preview.clone();
-    }
-    match prepared.preview.strip_suffix(plans.as_str()) {
-        Some(executable) => executable.trim_end().to_owned(),
-        None => prepared.preview.clone(),
-    }
 }
 
 /// What the driver says about each table it rebuilds itself, under that
@@ -764,12 +739,6 @@ impl SchemaVizDocument {
             return;
         };
 
-        self.review.apply_order = self
-            .review
-            .ready
-            .as_ref()
-            .map(|ready| ready.model.apply_table_order())
-            .unwrap_or_default();
         self.review.phase = ReviewPhase::Applying;
         self.review.failure = None;
         self.review.ticket += 1;
@@ -801,7 +770,7 @@ impl SchemaVizDocument {
         ticket: u64,
         result: Result<
             crate::schema_diff::apply_session::ApplyRunOutcome,
-            crate::schema_diff::apply_session::ApplyRunFailure,
+            Box<crate::schema_diff::apply_session::ApplyRunFailure>,
         >,
         cx: &mut Context<Self>,
     ) {
@@ -815,11 +784,9 @@ impl SchemaVizDocument {
             }
             Err(failure) => {
                 // The toast was raised where the failure was caught.
-                let order = std::mem::take(&mut self.review.apply_order);
                 let show_schema = self.shows_schema_prefix();
                 self.review.failure = Some(failure::ApplyFailureReport::from_run(
                     &failure,
-                    &order,
                     |table| match (&table.schema, show_schema) {
                         (Some(schema), true) => format!("{schema}.{}", table.name),
                         _ => table.name.clone(),

@@ -14,6 +14,7 @@ use dbflux_core::{
 };
 
 use crate::schema_diff::apply::ExecutorError;
+use crate::schema_diff::apply_session::{ManagedPreview, with_driver_plan_notes};
 use crate::schema_diff::changeset::ChangesetAnalysis;
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::edit::inspector::ConstraintClass;
@@ -44,23 +45,12 @@ pub(in crate::schema_viz) fn driver_plan_summary(table: &str, steps: usize) -> S
 /// then one comment line for each table the driver rebuilds through its own
 /// planner, whose steps are illustrative and stay in the Review.
 pub(in crate::schema_viz) fn confirm_preview(executable: &str, model: &ReviewModel) -> String {
-    let mut text = executable.trim_end().to_owned();
-    for (table, steps) in model.driver_plans() {
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        let key = if steps == 1 {
-            "document.schema_viz.edit.review.driver_plan.note.one"
-        } else {
-            "document.schema_viz.edit.review.driver_plan.note.many"
-        };
-        text.push_str(&dbflux_i18n::t!(
-            key,
-            table = model.table_label(&table),
-            count = steps
-        ));
-    }
-    text
+    let plans: Vec<(String, usize)> = model
+        .driver_plans()
+        .into_iter()
+        .map(|(table, steps)| (model.table_label(&table), steps))
+        .collect();
+    with_driver_plan_notes(executable, &plans)
 }
 
 /// A statement for display on one line: every run of whitespace, line breaks
@@ -230,7 +220,7 @@ impl ReviewModel {
     pub(in crate::schema_viz) fn build(
         changes: &[TableChange],
         analysis: &ChangesetAnalysis,
-        managed_previews: &[(TableRef, Vec<String>)],
+        managed_previews: &[ManagedPreview],
         prepare_error: Option<&ExecutorError>,
         options: &ReviewOptions,
     ) -> Self {
@@ -382,30 +372,6 @@ impl ReviewModel {
             .collect()
     }
 
-    /// The tables the apply changes, in the order it reaches them: the ones
-    /// the ordered statements change first, then the ones the driver rebuilds
-    /// itself. A table only touched by a planner-added foreign key is not one
-    /// the user changed.
-    pub(in crate::schema_viz) fn apply_table_order(&self) -> Vec<TableRef> {
-        let mut ordered: Vec<TableRef> = Vec::new();
-        let rebuilt: Vec<TableRef> = self
-            .driver_plans()
-            .into_iter()
-            .map(|(table, _)| table)
-            .collect();
-        for row in self.rows.iter().filter(|row| row.kind == RowKind::Staged) {
-            if !rebuilt.contains(&row.table) && !ordered.contains(&row.table) {
-                ordered.push(row.table.clone());
-            }
-        }
-        for table in rebuilt {
-            if !ordered.contains(&table) {
-                ordered.push(table);
-            }
-        }
-        ordered
-    }
-
     pub(in crate::schema_viz) fn table_count(&self) -> usize {
         self.groups().len()
     }
@@ -543,19 +509,24 @@ impl Builder {
 
     /// The plan of a table the driver rebuilds in one unit belongs to the
     /// first of its rows; the others point at it.
-    fn attach_rebuilds(
-        &mut self,
-        previews: &[(TableRef, Vec<String>)],
-        notes: &[(TableRef, Vec<String>)],
-    ) {
-        for (table, statements) in previews {
+    fn attach_rebuilds(&mut self, previews: &[ManagedPreview], notes: &[(TableRef, Vec<String>)]) {
+        for ManagedPreview {
+            table,
+            statements,
+            driver_managed,
+        } in previews
+        {
             let mut rows = self
                 .rows
                 .iter_mut()
                 .filter(|row| row.kind == RowKind::Staged && &row.table == table);
             if let Some(first) = rows.next() {
                 first.statements.clear();
-                first.driver_plan = Some(statements.clone());
+                if *driver_managed {
+                    first.driver_plan = Some(statements.clone());
+                } else {
+                    first.statements = statements.iter().map(|each| terminated(each)).collect();
+                }
                 first.notes = notes
                     .iter()
                     .find(|(noted, _)| noted == table)

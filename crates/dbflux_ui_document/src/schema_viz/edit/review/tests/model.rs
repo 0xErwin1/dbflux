@@ -175,6 +175,17 @@ fn model(
     )
 }
 
+fn rebuild(
+    table: TableRef,
+    statements: Vec<String>,
+) -> crate::schema_diff::apply_session::ManagedPreview {
+    crate::schema_diff::apply_session::ManagedPreview {
+        table,
+        statements,
+        driver_managed: true,
+    }
+}
+
 fn invoices_scenario() -> (Vec<TableInfo>, Vec<TableChange>) {
     let customers = table("customers", &["id"], Vec::new());
     let invoices = table(
@@ -428,6 +439,37 @@ fn a_changeset_that_cannot_be_ordered_keeps_every_change_and_blocks_with_the_rea
 }
 
 #[test]
+fn a_managed_table_whose_statements_are_not_illustrative_shows_them_as_statements() {
+    let before = vec![table("parent", &["id", "name", "note"], Vec::new())];
+    let mut after = before[0].clone();
+    for column in after.columns.as_mut().unwrap().iter_mut().skip(1) {
+        column.type_name = "bigint".to_string();
+    }
+    let changes = diff_schema(&before, &[after]);
+    let analysis = analyze_changeset_with(&driver(&Recording, true), &before, &changes, &[]);
+    let mut plan = rebuild(
+        TableRef::with_schema("public", "parent"),
+        vec!["ALTER TABLE parent".to_string()],
+    );
+    plan.driver_managed = false;
+
+    let model = ReviewModel::build(
+        &changes,
+        &analysis,
+        &[plan],
+        None,
+        &ReviewOptions {
+            show_schema: true,
+            managed_notes: Vec::new(),
+        },
+    );
+
+    assert_eq!(model.rows()[0].statements, ["ALTER TABLE parent;"]);
+    assert!(model.rows()[0].driver_plan.is_none());
+    assert!(model.driver_plans().is_empty());
+}
+
+#[test]
 fn a_table_the_driver_rebuilds_shows_its_statements_once() {
     let before = vec![table("parent", &["id", "name", "note"], Vec::new())];
     let mut after = before[0].clone();
@@ -441,7 +483,7 @@ fn a_table_the_driver_rebuilds_shows_its_statements_once() {
     let model = ReviewModel::build(
         &changes,
         &analysis,
-        &[(parent, vec!["REBUILD parent".to_string()])],
+        &[rebuild(parent, vec!["REBUILD parent".to_string()])],
         None,
         &ReviewOptions {
             show_schema: true,
@@ -725,8 +767,8 @@ fn each_rebuilt_table_shows_only_its_own_notes() {
         &changes,
         &analysis,
         &[
-            (alpha.clone(), vec!["REBUILD alpha".to_string()]),
-            (beta.clone(), vec!["REBUILD beta".to_string()]),
+            rebuild(alpha.clone(), vec!["REBUILD alpha".to_string()]),
+            rebuild(beta.clone(), vec!["REBUILD beta".to_string()]),
         ],
         None,
         &ReviewOptions {
@@ -771,7 +813,7 @@ fn a_rebuilt_table_reads_as_one_line_and_the_confirmation_keeps_only_what_runs()
     let model = ReviewModel::build(
         &changes,
         &analysis,
-        &[(parent.clone(), plan)],
+        &[rebuild(parent.clone(), plan)],
         None,
         &ReviewOptions {
             show_schema: false,
@@ -809,15 +851,5 @@ fn a_rebuilt_table_reads_as_one_line_and_the_confirmation_keeps_only_what_runs()
     assert!(
         preview.contains("parent") && preview.contains("20"),
         "{preview}"
-    );
-
-    assert_eq!(
-        model
-            .apply_table_order()
-            .iter()
-            .map(|table| table.name.as_str())
-            .collect::<Vec<_>>(),
-        ["child", "parent"],
-        "the ordered statements come first, the driver's rebuilds after"
     );
 }

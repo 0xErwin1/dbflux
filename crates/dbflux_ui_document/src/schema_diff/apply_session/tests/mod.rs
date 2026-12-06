@@ -449,7 +449,7 @@ fn only_the_selected_changes_reach_the_database() {
         &selection(only_new_parent),
     )
     .unwrap();
-    assert_eq!(prepared.preview, "CREATE TABLE new_parent;");
+    assert_eq!(prepared.executable_preview(), "CREATE TABLE new_parent;");
     execute_prepared(prepared).unwrap();
 
     assert_eq!(
@@ -984,4 +984,217 @@ fn the_first_unit_is_never_prepared_again() {
     execute_prepared(prepared).unwrap();
 
     assert_eq!(connection.recorded(), ["PREPARE parent", "MANAGED EXECUTE"]);
+}
+
+fn names(tables: &[TableRef]) -> Vec<&str> {
+    tables.iter().map(|table| table.name.as_str()).collect()
+}
+
+#[test]
+fn the_executable_preview_leaves_out_what_the_driver_plans_itself() {
+    let (before, changes) = parent_retyped_with_a_new_table();
+    let connection = Fake::new(true, true, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    assert_eq!(prepared.executable_preview(), "CREATE TABLE fresh;");
+    let managed = prepared.managed_previews();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].table.name, "parent");
+    assert_eq!(managed[0].statements, ["managed parent"]);
+    assert!(
+        managed[0].driver_managed,
+        "the planner's steps are illustrative"
+    );
+}
+
+#[test]
+fn the_confirm_preview_adds_one_note_line_per_rebuilt_table() {
+    let (before, changes) = parent_retyped_with_a_new_table();
+    let connection = Fake::new(true, true, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let preview = prepared.confirm_preview(|table| table.name.clone());
+
+    assert!(
+        preview.starts_with("CREATE TABLE fresh;\n\n--"),
+        "{preview}"
+    );
+    assert_eq!(
+        preview
+            .lines()
+            .filter(|line| line.starts_with("--"))
+            .count(),
+        1
+    );
+    assert!(preview.contains("parent"), "{preview}");
+    assert!(!preview.contains("managed parent"), "{preview}");
+}
+
+#[test]
+fn a_selection_without_a_rebuild_confirms_exactly_the_statements() {
+    let (before, changes) = cross_table_before_and_changes();
+    let connection = Fake::new(true, false, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    assert_eq!(
+        prepared.confirm_preview(|table| table.name.clone()),
+        prepared.executable_preview()
+    );
+    assert!(!prepared.executable_preview().contains("--"));
+}
+
+fn two_new_tables() -> Vec<TableChange> {
+    diff_schema(
+        &[],
+        &[
+            table("alpha", &["id"], Vec::new()),
+            table("beta", &["id"], Vec::new()),
+        ],
+    )
+}
+
+fn assert_lists_match_counts(failure: &super::ApplyRunFailure) {
+    assert_eq!(failure.tables_applied, failure.applied.len(), "{failure:?}");
+    assert_eq!(
+        failure.tables_remaining,
+        failure.not_attempted.len(),
+        "{failure:?}"
+    );
+    assert_eq!(
+        failure.applied.len()
+            + usize::from(failure.failed.is_some())
+            + failure.unfinished.len()
+            + failure.not_attempted.len(),
+        failure.total_tables,
+        "{failure:?}"
+    );
+}
+
+#[test]
+fn a_transactional_failure_lists_the_whole_unit_as_not_applied() {
+    let connection = Fake::new(true, false, Some("CREATE TABLE beta"));
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &[],
+        &selection(two_new_tables()),
+    )
+    .unwrap();
+
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert!(failure.applied.is_empty(), "{failure:?}");
+    assert_eq!(failure.failed, None, "the transaction does not say which");
+    assert_eq!(names(&failure.unfinished), ["alpha", "beta"]);
+    assert!(failure.not_attempted.is_empty());
+    assert_lists_match_counts(&failure);
+}
+
+#[test]
+fn a_non_transactional_failure_mid_unit_splits_the_unit_by_statement() {
+    let connection = Fake::new(false, false, Some("CREATE TABLE beta"));
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &[],
+        &selection(two_new_tables()),
+    )
+    .unwrap();
+
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(names(&failure.applied), ["alpha"]);
+    assert_eq!(
+        failure.failed.as_ref().map(|t| t.name.as_str()),
+        Some("beta")
+    );
+    assert!(failure.unfinished.is_empty());
+    assert!(failure.not_attempted.is_empty());
+    assert_lists_match_counts(&failure);
+}
+
+#[test]
+fn a_non_transactional_failure_leaves_later_tables_and_managed_units_not_attempted() {
+    let parent = table("parent", &["id", "name"], Vec::new());
+    let mut parent_after = parent.clone();
+    if let Some(columns) = parent_after.columns.as_mut() {
+        columns[1].type_name = "bigint".to_string();
+    }
+    let before = vec![parent];
+    let changes = diff_schema(
+        &before,
+        &[
+            parent_after,
+            table("alpha", &["id"], Vec::new()),
+            table("beta", &["id"], Vec::new()),
+            table("gamma", &["id"], Vec::new()),
+        ],
+    );
+    let connection = Fake::new(false, true, Some("CREATE TABLE beta"));
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(names(&failure.applied), ["alpha"]);
+    assert_eq!(
+        failure.failed.as_ref().map(|t| t.name.as_str()),
+        Some("beta")
+    );
+    assert_eq!(names(&failure.not_attempted), ["gamma", "parent"]);
+    assert_lists_match_counts(&failure);
+}
+
+#[test]
+fn a_managed_unit_failure_names_that_table_and_what_committed_before_it() {
+    let (before, changes) = parent_retyped_with_a_new_table();
+    let connection = Fake::with_drifting_planner();
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(names(&failure.applied), ["fresh"]);
+    assert_eq!(
+        failure.failed.as_ref().map(|table| table.name.as_str()),
+        Some("parent")
+    );
+    assert!(failure.unfinished.is_empty());
+    assert!(failure.not_attempted.is_empty());
+    assert_lists_match_counts(&failure);
 }

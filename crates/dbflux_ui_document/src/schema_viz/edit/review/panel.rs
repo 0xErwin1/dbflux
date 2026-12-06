@@ -114,37 +114,29 @@ fn render_apply_failure(
         sentence(&display(&report.reason)),
         dbflux_i18n::t!("document.schema_viz.edit.review.failed_kept")
     ));
-    banner = banner.with_pre(match &report.tables {
-        Some(tables) => {
-            let list = |names: &[String]| {
-                if names.is_empty() {
-                    dbflux_i18n::t!("document.schema_viz.edit.review.failure.none")
-                } else {
-                    names.join(", ")
-                }
-            };
-            format!(
-                "{}\n{}\n{}",
-                dbflux_i18n::t!(
-                    "document.schema_viz.edit.review.failure.applied",
-                    tables = list(&tables.applied)
-                ),
-                dbflux_i18n::t!(
-                    "document.schema_viz.edit.review.failure.failed",
-                    tables = list(&tables.failed)
-                ),
-                dbflux_i18n::t!(
-                    "document.schema_viz.edit.review.failure.not_attempted",
-                    tables = list(&tables.not_attempted)
-                ),
-            )
+    let tables = &report.tables;
+    let list = |names: &[String]| {
+        if names.is_empty() {
+            dbflux_i18n::t!("document.schema_viz.edit.review.failure.none")
+        } else {
+            names.join(", ")
         }
-        None => dbflux_i18n::t!(
-            "document.schema_viz.edit.review.failure.counts",
-            applied = report.tables_applied,
-            total = report.tables_total
+    };
+    banner = banner.with_pre(format!(
+        "{}\n{}\n{}",
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.failure.applied",
+            tables = list(&tables.applied)
         ),
-    });
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.failure.failed",
+            tables = list(&tables.failed)
+        ),
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.failure.not_attempted",
+            tables = list(&tables.not_attempted)
+        ),
+    ));
     div()
         .id("schema-review-failure")
         .debug_selector(|| "schema-review-failure".to_string())

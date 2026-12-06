@@ -1437,7 +1437,10 @@ impl SchemaDiffDocument {
         let PreparationState::Ready(batch) = &self.preparation else {
             return;
         };
-        let preview = format_cached_preview(&batch.prepared.preview, &batch.prepared.warnings);
+        let preview = format_cached_preview(
+            &batch.prepared.confirm_preview(qualified),
+            &batch.prepared.warnings,
+        );
         match action {
             PreparedAction::Preview => {
                 self.pending_preview = Some(PendingPreview {

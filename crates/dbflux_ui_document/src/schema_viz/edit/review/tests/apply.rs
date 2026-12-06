@@ -1017,7 +1017,7 @@ fn a_partly_failed_apply_keeps_the_designer_refreshes_before_and_names_the_faili
         "says why: {}",
         failure.reason
     );
-    let tables = failure.tables.expect("the run's counts match the tables");
+    let tables = failure.tables.clone();
     assert_eq!(tables.applied, ["customers"], "what committed");
     assert_eq!(tables.failed, ["orders"], "where it stopped");
     assert!(tables.not_attempted.is_empty());
