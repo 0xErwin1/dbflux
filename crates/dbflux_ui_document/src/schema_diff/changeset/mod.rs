@@ -111,7 +111,7 @@ pub fn build_changeset_with(
     })
 }
 
-fn qualified(table: &TableRef) -> String {
+pub(crate) fn qualified(table: &TableRef) -> String {
     match &table.schema {
         Some(schema) => format!("{schema}.{}", table.name),
         None => table.name.clone(),

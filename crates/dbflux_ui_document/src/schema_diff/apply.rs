@@ -367,6 +367,29 @@ pub struct FrozenApplyFailure {
 }
 
 impl FrozenDdlApply {
+    /// One unit of already-ordered statements, possibly spanning several
+    /// tables. `table` only labels the unit in audit events and failures.
+    pub fn legacy_unit(table: TableRef, deps: DdlApplyDeps, statements: Vec<String>) -> Self {
+        Self {
+            table,
+            deps,
+            execution: FrozenTableExecution::Legacy(statements),
+        }
+    }
+
+    /// A driver-prepared table alteration, executed by the driver itself.
+    pub fn managed_unit(
+        table: TableRef,
+        deps: DdlApplyDeps,
+        plan: Box<dyn dbflux_core::PreparedTableAlter>,
+    ) -> Self {
+        Self {
+            table,
+            deps,
+            execution: FrozenTableExecution::Managed(plan),
+        }
+    }
+
     pub fn table(&self) -> &TableRef {
         &self.table
     }

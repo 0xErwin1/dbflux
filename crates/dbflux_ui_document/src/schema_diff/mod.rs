@@ -4,6 +4,7 @@
 //! The document, pane, and view live here as the subsystem grows.
 
 pub mod apply;
+pub mod apply_session;
 pub mod changeset;
 mod constraint_statements;
 pub mod diff_source;

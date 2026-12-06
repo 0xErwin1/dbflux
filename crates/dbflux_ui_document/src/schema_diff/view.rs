@@ -20,8 +20,8 @@ use dbflux_components::primitives::{Badge, BadgeTone, Icon, Text};
 use dbflux_components::tokens::{ChromeColors, Fields, FontSizes, Heights, Radii, Spacing};
 use dbflux_core::{
     ConnectedProfile, Connection, EventSink, ExecutionClassification, MutationPolicy,
-    QueryLanguage, ReadOnlyReason, RefreshPolicy, RiskedChange, SchemaChange,
-    TableCreationMetadata, TableInfo, TableRef, diff_schema,
+    QueryLanguage, RefreshPolicy, ReviewRow, RiskedChange, SchemaChange, TableChange,
+    TableCreationMetadata, TableInfo, TableRef, diff_schema, plan_apply_order,
 };
 use dbflux_storage::error::StorageError;
 use dbflux_storage::repositories::sch_schema_snapshots::{
@@ -36,10 +36,19 @@ use gpui::*;
 use gpui_component::ActiveTheme;
 use uuid::Uuid;
 
-use super::apply::{
-    DdlApplyDeps, DdlApplyExecutor, FrozenDdlApply, TableLevelAction,
-    build_statements_for_table_action,
+use super::apply::{DdlApplyDeps, TableLevelAction, build_statements_for_table_action};
+#[cfg(test)]
+use super::apply_session::read_only_toast_message;
+use super::apply_session::{
+    ApplyCompletionDisposition, binding_is_current, confirmation_binding_for_outcome,
 };
+use super::apply_session::{
+    ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
+    apply_completion_disposition, approval_unavailable_toast, error_toast, execute_prepared,
+    highest_classification, policy_gate, prepare_changeset, report_apply_failure,
+    route_to_approval,
+};
+use super::changeset::qualified;
 use super::diff_source::{
     DiffMode, PartitionedChanges, ReferenceTarget, RiskBadge, SourcePicker, TableActionOutcome,
     UnsupportedChange, classify_table_action, live_reference_ready,
@@ -164,21 +173,6 @@ fn document_state_for(state: &ComputeState) -> DocumentState {
     }
 }
 
-/// Successful multi-table apply summary (FIX-6 aggregate reporting).
-struct ApplyRunOutcome {
-    statements_applied: usize,
-    tables_applied: usize,
-}
-
-/// Multi-table apply failure carrying the running progress so the user learns
-/// how many tables committed before the stop and which one failed.
-struct ApplyRunFailure {
-    failed_table: String,
-    tables_applied: usize,
-    statements_applied: usize,
-    message: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PreparationContext {
     mode: DiffMode,
@@ -197,11 +191,7 @@ struct PreparationContext {
     table_actions: Vec<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PreparationBinding {
-    ticket: u64,
-    context: PreparationContext,
-}
+type PreparationBinding = super::apply_session::PreparationBinding<PreparationContext>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ComputeBinding {
@@ -278,15 +268,6 @@ fn snapshot_reference_context(
     })
 }
 
-fn binding_is_current(
-    active_ticket: u64,
-    completed_ticket: u64,
-    completed_context: &PreparationContext,
-    current_context: Option<&PreparationContext>,
-) -> bool {
-    active_ticket == completed_ticket && current_context == Some(completed_context)
-}
-
 fn apply_compute_error<Group>(
     is_current: bool,
     compute_state: &mut ComputeState,
@@ -310,41 +291,6 @@ fn audit_event_sink(audit_service: &dbflux_audit::AuditService) -> Arc<dyn Event
     Arc::new(audit_service.clone())
 }
 
-fn confirmation_binding_for_outcome(
-    open_binding: Option<PreparationBinding>,
-    outcome: &MutationConfirmOutcome,
-    current_context: Option<&PreparationContext>,
-) -> Option<PreparationBinding> {
-    open_binding.filter(|binding| {
-        !matches!(outcome, MutationConfirmOutcome::Cancelled)
-            && current_context == Some(&binding.context)
-    })
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ApplyCompletionDisposition {
-    releases_active_binding: bool,
-    publishes_document: bool,
-    releases_loading_state: bool,
-    reports_error_globally: bool,
-}
-
-fn apply_completion_disposition(
-    active_apply: Option<&PreparationBinding>,
-    completed: &PreparationBinding,
-    current_context: Option<&PreparationContext>,
-    is_failure: bool,
-) -> ApplyCompletionDisposition {
-    let releases_active_binding = active_apply == Some(completed);
-    let publishes_document = releases_active_binding && current_context == Some(&completed.context);
-    ApplyCompletionDisposition {
-        releases_active_binding,
-        publishes_document,
-        releases_loading_state: releases_active_binding && !publishes_document,
-        reports_error_globally: is_failure,
-    }
-}
-
 fn release_stale_apply_loading(
     completion: &ApplyCompletionDisposition,
     active_compute: Option<&ComputeBinding>,
@@ -363,9 +309,7 @@ fn release_stale_apply_loading(
 
 struct PreparedApplyBatch {
     binding: PreparationBinding,
-    tables: Vec<FrozenDdlApply>,
-    preview: String,
-    warnings: Vec<String>,
+    prepared: PreparedApply,
 }
 
 enum PreparationState {
@@ -396,10 +340,7 @@ struct PendingConfirmation {
 
 enum PreparedAction {
     Preview,
-    Confirm {
-        summary: String,
-        require_opt_in: bool,
-    },
+    Confirm { scope: ApplyScope },
 }
 
 /// The schema-diff & apply document entity.
@@ -422,6 +363,9 @@ pub struct SchemaDiffDocument {
     /// same-connection reference databases. Loaded off the UI thread.
     connection_databases: Vec<String>,
     groups: Vec<TableDiffGroup>,
+    /// The target-side tables the diff was computed from (`before`), with the
+    /// details the changeset ordering needs (foreign keys, constraints).
+    target_tables: Vec<TableInfo>,
     /// Selected applicable changes as `(group_index, applicable_index)`.
     selected: HashSet<(usize, usize)>,
     /// Selected whole-table actions, as `group_index`.
@@ -514,6 +458,7 @@ impl SchemaDiffDocument {
             reference: None,
             connection_databases: Vec::new(),
             groups: Vec::new(),
+            target_tables: Vec::new(),
             selected: HashSet::new(),
             selected_table_actions: HashSet::new(),
             snapshots: Vec::new(),
@@ -1037,11 +982,8 @@ impl SchemaDiffDocument {
             };
 
             let table_changes = diff_schema(&before, &after);
-            Ok::<Vec<TableDiffGroup>, String>(build_groups(
-                &*target_connection,
-                table_changes,
-                &reference_metadata,
-            ))
+            let groups = build_groups(&*target_connection, table_changes, &reference_metadata);
+            Ok::<_, String>((groups, before))
         });
 
         cx.spawn(async move |this, cx| {
@@ -1049,12 +991,13 @@ impl SchemaDiffDocument {
             cx.update(|cx| {
                 this.update(cx, |doc, cx| {
                     match result {
-                        Ok(groups) => {
+                        Ok((groups, before)) => {
                             if !doc.compute_binding_is_current(&binding, cx) {
                                 return;
                             }
                             doc.active_compute = None;
                             doc.groups = groups;
+                            doc.target_tables = before;
                             doc.selected = doc.default_selection();
                             doc.selected_table_actions = doc.default_table_action_selection();
                             doc.compute_state = if doc.groups.is_empty() {
@@ -1076,6 +1019,7 @@ impl SchemaDiffDocument {
                                 return;
                             }
                             doc.active_compute = None;
+                            doc.target_tables.clear();
                             report_error(UserFacingError::new(ErrorKind::Driver, message), cx);
                         }
                     }
@@ -1380,26 +1324,23 @@ impl SchemaDiffDocument {
                 connected.read_only_reason,
             )
         };
-        if matches!(policy, MutationPolicy::ReadOnly) {
-            self.pending_toast = Some(PendingToast {
-                message: read_only_toast_message(read_only_reason),
-                is_error: true,
-            });
-            cx.notify();
-            return;
-        }
-        if matches!(policy, MutationPolicy::ApprovalRequired) {
-            self.invalidate_preparation();
-            if matches!(action, PreparedAction::Confirm { .. }) {
-                self.route_to_approval(&selected, cx);
-            } else {
-                self.pending_toast = Some(PendingToast {
-                    message: dbflux_i18n::t!("document.schema_diff.toast.approval_unavailable"),
-                    is_error: true,
-                });
+        match policy_gate(policy, read_only_reason) {
+            PolicyGate::Proceed => {}
+            PolicyGate::ReadOnly(message) => {
+                self.pending_toast = Some(error_toast(message));
                 cx.notify();
+                return;
             }
-            return;
+            PolicyGate::ApprovalRequired => {
+                self.invalidate_preparation();
+                if matches!(action, PreparedAction::Confirm { .. }) {
+                    self.route_selection_to_approval(&selected, cx);
+                } else {
+                    self.pending_toast = Some(approval_unavailable_toast());
+                    cx.notify();
+                }
+                return;
+            }
         }
         if let PreparationState::Ready(batch) = &self.preparation
             && batch.binding.context == context
@@ -1421,41 +1362,25 @@ impl SchemaDiffDocument {
         });
         self.pending_prepared_action = Some(action);
         let task_context = context.clone();
-        let executors = selected
-            .into_iter()
-            .map(|work| {
-                build_executor_for_work(
-                    work,
-                    DdlApplyDeps {
-                        connection: Arc::clone(&connection),
-                        event_sink: Some(Arc::clone(&event_sink)),
-                        connection_id: connection_id.clone(),
-                        driver_id: driver_id.clone(),
-                        policy: MutationPolicy::Allowed,
-                        read_only_reason: None,
-                    },
-                )
-            })
-            .collect();
+        let changeset = self.changeset_selection().selection;
+        let before = self.target_tables.clone();
+        let deps = DdlApplyDeps {
+            connection: Arc::clone(&connection),
+            event_sink: Some(Arc::clone(&event_sink)),
+            connection_id,
+            driver_id,
+            policy: MutationPolicy::Allowed,
+            read_only_reason: None,
+        };
         let task = cx.background_executor().spawn(async move {
-            let tables =
-                DdlApplyExecutor::prepare_all(executors).map_err(|error| error.to_string())?;
-            let statements = tables
-                .iter()
-                .flat_map(FrozenDdlApply::preview_statements)
-                .collect::<Vec<_>>();
-            let warnings = tables
-                .iter()
-                .flat_map(FrozenDdlApply::preview_warnings)
-                .collect::<Vec<_>>();
+            let prepared = prepare_changeset(&connection, deps, &before, &changeset)
+                .map_err(|error| error.to_string())?;
             Ok::<_, String>(PreparedApplyBatch {
                 binding: PreparationBinding {
                     ticket,
                     context: task_context,
                 },
-                tables,
-                preview: statements.join(";\n\n") + ";",
-                warnings,
+                prepared,
             })
         });
         cx.spawn(async move |this, cx| {
@@ -1506,7 +1431,7 @@ impl SchemaDiffDocument {
         let PreparationState::Ready(batch) = &self.preparation else {
             return;
         };
-        let preview = format_cached_preview(&batch.preview, &batch.warnings);
+        let preview = format_cached_preview(&batch.prepared.preview, &batch.prepared.warnings);
         match action {
             PreparedAction::Preview => {
                 self.pending_preview = Some(PendingPreview {
@@ -1514,20 +1439,10 @@ impl SchemaDiffDocument {
                     sql: preview,
                 });
             }
-            PreparedAction::Confirm {
-                summary,
-                require_opt_in,
-            } => {
+            PreparedAction::Confirm { scope } => {
                 self.pending_confirm = Some(PendingConfirmation {
                     binding: batch.binding.clone(),
-                    request: MutationConfirmHardRequest {
-                        summary,
-                        type_to_confirm: "APPLY".to_string(),
-                        sql_preview: preview,
-                        sample_rows: None,
-                        sample_columns: Vec::new(),
-                        require_opt_in,
-                    },
+                    request: scope.confirm_request(preview),
                 })
             }
         }
@@ -1557,22 +1472,12 @@ impl SchemaDiffDocument {
             .iter()
             .map(|work| work.changes.len() + work.table_action.is_some() as usize)
             .sum();
-        let target = self
-            .database
-            .clone()
-            .unwrap_or_else(|| dbflux_i18n::t!("document.schema_diff.summary.this_connection"));
-        let summary = dbflux_i18n::t!(
-            "document.schema_diff.summary.apply",
-            count = total,
-            target = target
+        let scope = ApplyScope::new(
+            total,
+            self.database.as_deref(),
+            self.has_destructive_selection(),
         );
-        self.prepare_selected(
-            PreparedAction::Confirm {
-                summary,
-                require_opt_in: self.has_destructive_selection(),
-            },
-            cx,
-        );
+        self.prepare_selected(PreparedAction::Confirm { scope }, cx);
     }
 
     fn on_confirm_outcome(&mut self, outcome: MutationConfirmOutcome, cx: &mut Context<Self>) {
@@ -1622,23 +1527,20 @@ impl SchemaDiffDocument {
             };
             (connected.mutation_policy, connected.read_only_reason)
         };
-        if matches!(policy, MutationPolicy::ReadOnly) {
-            self.invalidate_preparation();
-            self.pending_toast = Some(PendingToast {
-                message: read_only_toast_message(read_only_reason),
-                is_error: true,
-            });
-            cx.notify();
-            return;
-        }
-        if matches!(policy, MutationPolicy::ApprovalRequired) {
-            self.invalidate_preparation();
-            self.pending_toast = Some(PendingToast {
-                message: dbflux_i18n::t!("document.schema_diff.toast.approval_unavailable"),
-                is_error: true,
-            });
-            cx.notify();
-            return;
+        match policy_gate(policy, read_only_reason) {
+            PolicyGate::Proceed => {}
+            PolicyGate::ReadOnly(message) => {
+                self.invalidate_preparation();
+                self.pending_toast = Some(error_toast(message));
+                cx.notify();
+                return;
+            }
+            PolicyGate::ApprovalRequired => {
+                self.invalidate_preparation();
+                self.pending_toast = Some(approval_unavailable_toast());
+                cx.notify();
+                return;
+            }
         }
         let preparation = std::mem::replace(&mut self.preparation, PreparationState::Idle);
         let PreparationState::Ready(batch) = preparation else {
@@ -1667,39 +1569,13 @@ impl SchemaDiffDocument {
         self.preparation_ticket = self.preparation_ticket.wrapping_add(1);
         self.compute_state = ComputeState::Loading;
         self.in_flight_apply = Some(binding.clone());
-        let total_tables = batch.tables.len();
-        let task = cx.background_executor().spawn(async move {
-            FrozenDdlApply::execute_all(batch.tables)
-                .map(|outcome| ApplyRunOutcome {
-                    statements_applied: outcome.statements_applied,
-                    tables_applied: outcome.tables_applied,
-                })
-                .map_err(|failure| ApplyRunFailure {
-                    failed_table: qualified(&failure.failed_table),
-                    tables_applied: failure.tables_applied,
-                    statements_applied: failure.statements_applied,
-                    message: failure.error.to_string(),
-                })
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { execute_prepared(batch.prepared) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             if let Err(failure) = &result {
-                let remaining = total_tables.saturating_sub(failure.tables_applied + 1);
-                report_error_async(
-                    UserFacingError::new(
-                        ErrorKind::Driver,
-                        dbflux_i18n::t!(
-                            "document.schema_diff.toast.apply_partial_failure",
-                            applied = failure.tables_applied,
-                            total = total_tables,
-                            statements = failure.statements_applied,
-                            table = failure.failed_table.as_str(),
-                            error = failure.message.as_str(),
-                            remaining = remaining
-                        ),
-                    ),
-                    cx,
-                );
+                report_apply_failure(failure, cx);
             }
             cx.update(|cx| {
                 this.update(cx, |doc, cx| {
@@ -1725,16 +1601,10 @@ impl SchemaDiffDocument {
                     }
                     match result {
                         Ok(outcome) => {
-                            doc.pending_toast = Some(PendingToast {
-                                message: dbflux_i18n::t!(
-                                    "document.schema_diff.toast.applied",
-                                    statements = outcome.statements_applied,
-                                    tables = outcome.tables_applied
-                                ),
-                                is_error: false,
-                            });
+                            doc.pending_toast = Some(applied_toast(&outcome));
                             doc.compute_state = ComputeState::Idle;
                             doc.groups.clear();
+                            doc.target_tables.clear();
                             doc.selected.clear();
                             doc.selected_table_actions.clear();
                         }
@@ -1755,68 +1625,134 @@ impl SchemaDiffDocument {
         cx.notify();
     }
 
-    #[cfg(feature = "mcp")]
-    fn route_to_approval(&mut self, selected: &[SelectedTableWork], cx: &mut Context<Self>) {
-        let classification = selected
-            .iter()
-            .flat_map(|w| {
-                w.changes
-                    .iter()
-                    .map(|c| c.risk)
-                    .chain(w.table_action.as_ref().map(|(_, risk)| *risk))
-            })
-            .fold(ExecutionClassification::AdminSafe, |acc, risk| {
-                acc.max(risk)
-            });
-
-        let payload = serde_json::json!({
-            "profile_id": self.profile_id.to_string(),
-            "database": self.database,
-            "change_count": selected
+    fn route_selection_to_approval(
+        &mut self,
+        selected: &[SelectedTableWork],
+        cx: &mut Context<Self>,
+    ) {
+        let request = ApprovalRequest {
+            profile_id: self.profile_id,
+            database: self.database.as_deref(),
+            change_count: selected
                 .iter()
-                .map(|w| w.changes.len() + w.table_action.is_some() as usize)
-                .sum::<usize>(),
-        });
-        let connection_id = self.profile_id.to_string();
+                .map(|work| work.changes.len() + work.table_action.is_some() as usize)
+                .sum(),
+            classification: highest_classification(selected.iter().flat_map(|work| {
+                work.changes
+                    .iter()
+                    .map(|change| change.risk)
+                    .chain(work.table_action.as_ref().map(|(_, risk)| *risk))
+            })),
+        };
+        let toast = route_to_approval(&self.app_state, &request, cx);
+        self.pending_toast = Some(toast);
+        cx.notify();
+    }
 
-        let enqueue = self.app_state.update(cx, |app, _| {
-            app.request_mcp_execution(
-                "user".to_string(),
-                connection_id,
-                "schema_diff.apply".to_string(),
-                classification,
-                payload,
-            )
-        });
+    /// The selected work as one changeset, with where each table change and
+    /// change came from in this document's groups.
+    fn changeset_selection(&self) -> DiffChangeset {
+        changeset_from_selection(&self.groups, &self.selected, &self.selected_table_actions)
+    }
 
-        match enqueue {
-            Ok(_) => {
-                self.pending_toast = Some(PendingToast {
-                    message: dbflux_i18n::t!("document.schema_diff.toast.approval_queued"),
-                    is_error: false,
-                });
+    /// The Review rows of the current selection in global apply order, each
+    /// as the group and applicable change it stands for (`None` for a whole
+    /// table create or drop). Refused when the selection cannot be ordered.
+    pub fn review_order(&self) -> Result<Vec<ReviewPosition>, String> {
+        let changeset = self.changeset_selection();
+        let plan = plan_apply_order(&self.target_tables, &changeset.selection.changes)
+            .map_err(|error| error.to_string())?;
+        Ok(review_positions(&plan.review_rows(), &changeset.origins))
+    }
+}
+
+/// Where a Review row sits in the document: its group and, for a change, the
+/// index into that group's applicable changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewPosition {
+    pub group_index: usize,
+    pub applicable_index: Option<usize>,
+}
+
+/// Where a table change of the selected changeset came from.
+struct ChangeOrigin {
+    group_index: usize,
+    /// For a `TableModified`, the applicable index of each picked change.
+    applicable_indices: Vec<usize>,
+}
+
+struct DiffChangeset {
+    selection: ChangesetSelection,
+    /// Aligned with `selection.changes`.
+    origins: Vec<ChangeOrigin>,
+}
+
+fn changeset_from_selection(
+    groups: &[TableDiffGroup],
+    selected: &HashSet<(usize, usize)>,
+    selected_table_actions: &HashSet<usize>,
+) -> DiffChangeset {
+    let mut selection = ChangesetSelection::default();
+    let mut origins = Vec::new();
+
+    for (group_index, group) in groups.iter().enumerate() {
+        if selected_table_actions.contains(&group_index)
+            && let Some(TableActionOutcome::Applicable { action, .. }) = &group.table_action
+        {
+            match action {
+                TableLevelAction::Create(info, metadata) => {
+                    selection
+                        .changes
+                        .push(TableChange::TableAdded((**info).clone()));
+                    selection.creation_metadata.extend(metadata.clone());
+                }
+                TableLevelAction::Drop(table) => {
+                    selection
+                        .changes
+                        .push(TableChange::TableRemoved(table.clone()));
+                }
             }
-            Err(e) => {
-                self.pending_toast = Some(PendingToast {
-                    message: dbflux_i18n::t!(
-                        "document.schema_diff.toast.approval_queue_failed",
-                        error = e.to_string()
-                    ),
-                    is_error: true,
-                });
-            }
+            origins.push(ChangeOrigin {
+                group_index,
+                applicable_indices: Vec::new(),
+            });
         }
-        cx.notify();
+
+        let applicable_indices: Vec<usize> = (0..group.applicable.len())
+            .filter(|change_index| selected.contains(&(group_index, *change_index)))
+            .collect();
+        if !applicable_indices.is_empty() {
+            selection.changes.push(TableChange::TableModified {
+                table: group.table.clone(),
+                changes: applicable_indices
+                    .iter()
+                    .filter_map(|index| group.applicable.get(*index).cloned())
+                    .collect(),
+            });
+            origins.push(ChangeOrigin {
+                group_index,
+                applicable_indices,
+            });
+        }
     }
 
-    #[cfg(not(feature = "mcp"))]
-    fn route_to_approval(&mut self, _selected: &[SelectedTableWork], cx: &mut Context<Self>) {
-        self.pending_toast = Some(PendingToast {
-            message: dbflux_i18n::t!("document.schema_diff.toast.approval_unavailable"),
-            is_error: true,
-        });
-        cx.notify();
-    }
+    DiffChangeset { selection, origins }
+}
+
+fn review_positions(rows: &[ReviewRow], origins: &[ChangeOrigin]) -> Vec<ReviewPosition> {
+    rows.iter()
+        .filter_map(|row| {
+            let origin = origins.get(row.table_change)?;
+            let applicable_index = match row.change {
+                Some(change) => Some(*origin.applicable_indices.get(change)?),
+                None => None,
+            };
+            Some(ReviewPosition {
+                group_index: origin.group_index,
+                applicable_index,
+            })
+        })
+        .collect()
 }
 
 /// Qualified-name key `(schema, table)` for reference-side creation metadata.
@@ -1997,36 +1933,6 @@ fn selection_refusal(selected: &[SelectedTableWork]) -> Option<String> {
     })
 }
 
-/// Builds a `DdlApplyExecutor` for one table's selected work, attaching the
-/// whole-table action when present.
-fn build_executor_for_work(work: SelectedTableWork, deps: DdlApplyDeps) -> DdlApplyExecutor {
-    let executor = DdlApplyExecutor::new(work.table, work.changes, deps);
-    match work.table_action {
-        Some((action, _risk)) => executor.with_table_action(action),
-        None => executor,
-    }
-}
-
-/// Text for the `run_apply` refusal toast when the connection is read-only,
-/// differentiated by why it is read-only. Mirrors
-/// `apply::read_only_message`'s reason branching under the `toast.*` key
-/// family so the two refusal surfaces never drift.
-///
-/// `None` falls back to the generic message: `ConnectedProfile` only sets
-/// `read_only_reason` when `mutation_policy` is `ReadOnly`, but a `None`
-/// reason on a `ReadOnly` policy is still handled instead of panicking.
-fn read_only_toast_message(reason: Option<ReadOnlyReason>) -> String {
-    match reason {
-        Some(ReadOnlyReason::ProfileSetting) => {
-            dbflux_i18n::t!("document.schema_diff.toast.read_only_profile")
-        }
-        Some(ReadOnlyReason::ServerEnforced) => {
-            dbflux_i18n::t!("document.schema_diff.toast.read_only_server")
-        }
-        None => dbflux_i18n::t!("document.schema_diff.toast.read_only"),
-    }
-}
-
 fn format_cached_preview(sql: &str, warnings: &[String]) -> String {
     let warning_lines = warnings
         .iter()
@@ -2041,13 +1947,6 @@ fn format_cached_preview(sql: &str, warnings: &[String]) -> String {
         sql.to_string()
     } else {
         format!("{}\n\n{sql}", warning_lines.join("\n"))
-    }
-}
-
-fn qualified(table: &TableRef) -> String {
-    match &table.schema {
-        Some(schema) => format!("{schema}.{}", table.name),
-        None => table.name.clone(),
     }
 }
 
@@ -4131,5 +4030,149 @@ mod tests {
             Some(Toggled::True),
             "selecting is announced"
         );
+    }
+
+    mod changeset_selection_tests {
+        use std::collections::HashSet;
+
+        use dbflux_core::{
+            ColumnSnapshot, ExecutionClassification, ReviewRow, RiskedChange, SchemaChange,
+            TableChange, TableInfo, TableRef,
+        };
+
+        use super::super::{
+            ChangeOrigin, ReviewPosition, TableDiffGroup, changeset_from_selection,
+            review_positions,
+        };
+        use crate::schema_diff::apply::TableLevelAction;
+        use crate::schema_diff::diff_source::TableActionOutcome;
+
+        fn info(name: &str) -> TableInfo {
+            TableInfo {
+                name: name.to_string(),
+                schema: None,
+                columns: None,
+                indexes: None,
+                foreign_keys: None,
+                constraints: None,
+                sample_fields: None,
+                presentation: Default::default(),
+                child_items: None,
+                storage_hints: None,
+                pseudo_columns: Box::default(),
+            }
+        }
+
+        fn column_added(name: &str) -> RiskedChange {
+            RiskedChange {
+                change: SchemaChange::ColumnAdded(ColumnSnapshot {
+                    name: name.to_string(),
+                    type_name: "text".to_string(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                }),
+                risk: ExecutionClassification::AdminSafe,
+            }
+        }
+
+        fn action_group(table: &str, action: TableLevelAction) -> TableDiffGroup {
+            TableDiffGroup {
+                table: TableRef::new(table),
+                header: table.to_string(),
+                applicable: Vec::new(),
+                unsupported: Vec::new(),
+                table_action: Some(TableActionOutcome::Applicable {
+                    action,
+                    risk: ExecutionClassification::AdminSafe,
+                }),
+            }
+        }
+
+        fn groups() -> Vec<TableDiffGroup> {
+            vec![
+                action_group(
+                    "fresh",
+                    TableLevelAction::Create(Box::new(info("fresh")), None),
+                ),
+                TableDiffGroup {
+                    table: TableRef::new("users"),
+                    header: "users".to_string(),
+                    applicable: vec![column_added("a"), column_added("b"), column_added("c")],
+                    unsupported: Vec::new(),
+                    table_action: None,
+                },
+                action_group("old", TableLevelAction::Drop(TableRef::new("old"))),
+            ]
+        }
+
+        #[test]
+        fn only_the_selected_changes_and_table_actions_form_the_changeset() {
+            let selected: HashSet<(usize, usize)> = [(1, 0), (1, 2)].into_iter().collect();
+            let actions: HashSet<usize> = [2].into_iter().collect();
+
+            let changeset = changeset_from_selection(&groups(), &selected, &actions);
+
+            assert_eq!(changeset.selection.changes.len(), 2);
+            match &changeset.selection.changes[0] {
+                TableChange::TableModified { table, changes } => {
+                    assert_eq!(table.name, "users");
+                    assert_eq!(changes.len(), 2);
+                }
+                other => panic!("expected the modified table first, got {other:?}"),
+            }
+            assert!(matches!(
+                &changeset.selection.changes[1],
+                TableChange::TableRemoved(table) if table.name == "old"
+            ));
+            assert_eq!(changeset.origins[0].group_index, 1);
+            assert_eq!(changeset.origins[0].applicable_indices, [0, 2]);
+            assert_eq!(changeset.origins[1].group_index, 2);
+        }
+
+        #[test]
+        fn an_empty_selection_is_an_empty_changeset() {
+            let changeset = changeset_from_selection(&groups(), &HashSet::new(), &HashSet::new());
+            assert!(changeset.selection.changes.is_empty());
+            assert!(changeset.origins.is_empty());
+        }
+
+        #[test]
+        fn review_rows_map_back_to_groups_and_applicable_indices() {
+            let origins = [
+                ChangeOrigin {
+                    group_index: 1,
+                    applicable_indices: vec![0, 2],
+                },
+                ChangeOrigin {
+                    group_index: 2,
+                    applicable_indices: Vec::new(),
+                },
+            ];
+            let rows = [
+                ReviewRow {
+                    table_change: 1,
+                    change: None,
+                },
+                ReviewRow {
+                    table_change: 0,
+                    change: Some(1),
+                },
+            ];
+
+            assert_eq!(
+                review_positions(&rows, &origins),
+                [
+                    ReviewPosition {
+                        group_index: 2,
+                        applicable_index: None
+                    },
+                    ReviewPosition {
+                        group_index: 1,
+                        applicable_index: Some(2)
+                    },
+                ]
+            );
+        }
     }
 }

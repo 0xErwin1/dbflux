@@ -1,0 +1,661 @@
+use std::sync::{Arc, Mutex};
+
+use dbflux_components::modals::MutationConfirmOutcome;
+use dbflux_core::{
+    AddColumnRequest, AddForeignKeyRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator,
+    ColumnInfo, Connection, DatabaseCategory, DbError, DbKind, DdlRejection, DefaultSqlDialect,
+    DriverCapabilities, DriverMetadata, DriverMetadataBuilder, DropColumnRequest,
+    DropForeignKeyRequest, ExecutionClassification, ForeignKeyInfo, FormattedError, MutationPolicy,
+    PreparedTableAlter, QueryHandle, QueryLanguage, QueryRequest, QueryResult, ReadOnlyReason,
+    SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, TableAlterOutcome, TableAlterPlanner,
+    TableAlterPreview, TableAlterRequest, TableAlterRoute, TableChange, TableInfo, TableRef,
+    diff_schema,
+};
+
+use super::{
+    ApplyScope, ChangesetSelection, PolicyGate, PreparationBinding, apply_completion_disposition,
+    binding_is_current, confirmation_binding_for_outcome, execute_prepared, highest_classification,
+    policy_gate, prepare_changeset, read_only_toast_message,
+};
+use crate::schema_diff::apply::{DdlApplyDeps, ExecutorError};
+
+struct Generator;
+
+impl CodeGenerator for Generator {
+    fn capabilities(&self) -> CodeGenCapabilities {
+        CodeGenCapabilities::ADD_COLUMN
+            | CodeGenCapabilities::ALTER_COLUMN
+            | CodeGenCapabilities::DROP_COLUMN
+            | CodeGenCapabilities::FOREIGN_KEYS
+    }
+
+    fn generate_add_column(&self, request: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
+        Ok(vec![format!(
+            "ADD COLUMN {}.{}",
+            request.table_name, request.column_name
+        )])
+    }
+
+    fn generate_drop_column(
+        &self,
+        request: &DropColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Ok(vec![format!(
+            "DROP COLUMN {}.{}",
+            request.table_name, request.column_name
+        )])
+    }
+
+    fn generate_alter_column(
+        &self,
+        request: &AlterColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Ok(vec![format!(
+            "ALTER COLUMN {}.{}",
+            request.table_name, request.column_name
+        )])
+    }
+
+    fn generate_add_foreign_key(&self, request: &AddForeignKeyRequest) -> Option<String> {
+        Some(format!(
+            "ADD FK {} ON {}",
+            request.constraint_name, request.table_name
+        ))
+    }
+
+    fn generate_drop_foreign_key(&self, request: &DropForeignKeyRequest) -> Option<String> {
+        Some(format!(
+            "DROP FK {} ON {}",
+            request.constraint_name, request.table_name
+        ))
+    }
+}
+
+type Calls = Arc<Mutex<Vec<String>>>;
+
+struct Planner {
+    calls: Calls,
+}
+
+struct Prepared {
+    calls: Calls,
+    preview: TableAlterPreview,
+}
+
+impl TableAlterPlanner for Planner {
+    fn prepare(&self, request: &TableAlterRequest) -> Result<Box<dyn PreparedTableAlter>, DbError> {
+        Ok(Box::new(Prepared {
+            calls: Arc::clone(&self.calls),
+            preview: TableAlterPreview {
+                route: TableAlterRoute::Rebuild,
+                statements: vec![format!("managed {}", request.table.name)],
+                warnings: Vec::new(),
+                table_atomic: true,
+                driver_managed: true,
+            },
+        }))
+    }
+}
+
+impl PreparedTableAlter for Prepared {
+    fn preview(&self) -> &TableAlterPreview {
+        &self.preview
+    }
+
+    fn execute(self: Box<Self>) -> Result<TableAlterOutcome, DbError> {
+        record(&self.calls, "MANAGED EXECUTE");
+        Ok(TableAlterOutcome {
+            statement_count: 1,
+            table_atomic: true,
+        })
+    }
+}
+
+fn record(calls: &Calls, entry: &str) {
+    calls
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(entry.to_string());
+}
+
+struct Fake {
+    meta: DriverMetadata,
+    transactional: bool,
+    calls: Calls,
+    planner: Option<Planner>,
+    fail_on: Option<&'static str>,
+}
+
+impl Fake {
+    fn new(transactional: bool, with_planner: bool, fail_on: Option<&'static str>) -> Arc<Self> {
+        let calls: Calls = Arc::default();
+        Arc::new(Self {
+            meta: DriverMetadataBuilder::new(
+                "test",
+                "Test",
+                DatabaseCategory::Relational,
+                QueryLanguage::Sql,
+            )
+            .capabilities(DriverCapabilities::TRANSACTIONS)
+            .build(),
+            transactional,
+            planner: with_planner.then(|| Planner {
+                calls: Arc::clone(&calls),
+            }),
+            calls,
+            fail_on,
+        })
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Connection for Fake {
+    fn metadata(&self) -> &DriverMetadata {
+        &self.meta
+    }
+
+    fn ping(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn execute(&self, request: &QueryRequest) -> Result<QueryResult, DbError> {
+        record(&self.calls, &request.sql);
+        if let Some(needle) = self.fail_on
+            && request.sql.contains(needle)
+        {
+            return Err(DbError::QueryFailed(FormattedError::new(
+                "simulated failure",
+            )));
+        }
+        Ok(QueryResult::empty())
+    }
+
+    fn cancel(&self, _handle: &QueryHandle) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+        Err(DbError::NotSupported("stub".to_string()))
+    }
+
+    fn kind(&self) -> DbKind {
+        DbKind::Postgres
+    }
+
+    fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+        SchemaLoadingStrategy::SingleDatabase
+    }
+
+    fn dialect(&self) -> &dyn SqlDialect {
+        &DefaultSqlDialect
+    }
+
+    fn code_generator(&self) -> &dyn CodeGenerator {
+        &Generator
+    }
+
+    fn supports_transactional_ddl(&self) -> bool {
+        self.transactional
+    }
+
+    fn table_alter_planner(&self) -> Option<&dyn TableAlterPlanner> {
+        self.planner
+            .as_ref()
+            .map(|planner| planner as &dyn TableAlterPlanner)
+    }
+
+    fn generate_code(&self, generator_id: &str, table: &TableInfo) -> Result<String, DbError> {
+        match generator_id {
+            "drop_table" => Ok(format!("DROP TABLE {}", table.name)),
+            other => Err(DbError::NotSupported(other.to_string())),
+        }
+    }
+
+    fn generate_code_with_creation_metadata(
+        &self,
+        generator_id: &str,
+        table: &TableInfo,
+        _metadata: Option<&dbflux_core::TableCreationMetadata>,
+    ) -> Result<String, DbError> {
+        match generator_id {
+            "create_table" => Ok(format!("CREATE TABLE {}", table.name)),
+            other => Err(DbError::NotSupported(other.to_string())),
+        }
+    }
+}
+
+fn deps(connection: &Arc<Fake>) -> DdlApplyDeps {
+    DdlApplyDeps {
+        connection: Arc::clone(connection) as Arc<dyn Connection>,
+        event_sink: None,
+        connection_id: "connection".to_string(),
+        driver_id: "test".to_string(),
+        policy: MutationPolicy::Allowed,
+        read_only_reason: None,
+    }
+}
+
+fn foreign_key(name: &str, column: &str, target: &str) -> ForeignKeyInfo {
+    ForeignKeyInfo {
+        name: name.to_string(),
+        columns: vec![column.to_string()],
+        referenced_table: target.to_string(),
+        referenced_schema: Some("public".to_string()),
+        referenced_columns: vec!["id".to_string()],
+        on_delete: None,
+        on_update: None,
+    }
+}
+
+fn table(name: &str, columns: &[&str], keys: Vec<ForeignKeyInfo>) -> TableInfo {
+    TableInfo {
+        name: name.to_string(),
+        schema: Some("public".to_string()),
+        columns: Some(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(position, name)| ColumnInfo {
+                    name: name.to_string(),
+                    type_name: "integer".to_string(),
+                    nullable: true,
+                    is_primary_key: position == 0,
+                    default_value: None,
+                    enum_values: None,
+                })
+                .collect(),
+        ),
+        indexes: None,
+        foreign_keys: Some(keys),
+        constraints: Some(Vec::new()),
+        sample_fields: None,
+        presentation: Default::default(),
+        child_items: None,
+        storage_hints: None,
+        pseudo_columns: Box::default(),
+    }
+}
+
+fn selection(changes: Vec<TableChange>) -> ChangesetSelection {
+    ChangesetSelection {
+        changes,
+        creation_metadata: Vec::new(),
+    }
+}
+
+fn position(calls: &[String], statement: &str) -> usize {
+    calls
+        .iter()
+        .position(|call| call == statement)
+        .unwrap_or_else(|| panic!("{statement} not run: {calls:?}"))
+}
+
+/// A new parent and a child with a key to it, plus a dropped table that a
+/// kept table still references.
+fn cross_table_before_and_changes() -> (Vec<TableInfo>, Vec<TableChange>) {
+    let before = vec![
+        table("legacy_parent", &["id"], Vec::new()),
+        table(
+            "legacy_child",
+            &["id", "parent_id"],
+            vec![foreign_key("legacy_child_fk", "parent_id", "legacy_parent")],
+        ),
+    ];
+    let after = [
+        table("legacy_child", &["id", "parent_id"], Vec::new()),
+        table(
+            "new_child",
+            &["id", "parent_id"],
+            vec![foreign_key("new_child_fk", "parent_id", "new_parent")],
+        ),
+        table("new_parent", &["id"], Vec::new()),
+    ];
+    let changes = diff_schema(&before, &after);
+    (before, changes)
+}
+
+#[test]
+fn a_cross_table_selection_runs_in_plan_order_as_one_transaction() {
+    let (before, changes) = cross_table_before_and_changes();
+    let connection = Fake::new(true, false, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+    assert!(prepared.atomic);
+    assert_eq!(prepared.unit_count(), 1);
+    assert_eq!(prepared.table_count(), 4);
+
+    let outcome = execute_prepared(prepared).unwrap();
+
+    let calls = connection.recorded();
+    assert_eq!(calls.first().map(String::as_str), Some("BEGIN"));
+    assert_eq!(calls.last().map(String::as_str), Some("COMMIT"));
+    assert_eq!(calls.iter().filter(|call| *call == "BEGIN").count(), 1);
+    assert!(
+        position(&calls, "CREATE TABLE new_parent") < position(&calls, "CREATE TABLE new_child")
+    );
+    assert!(
+        position(&calls, "CREATE TABLE new_child")
+            < position(&calls, "ADD FK new_child_fk ON new_child")
+    );
+    assert!(
+        position(&calls, "DROP FK legacy_child_fk ON legacy_child")
+            < position(&calls, "DROP TABLE legacy_parent")
+    );
+    assert_eq!(outcome.statements_applied, 5);
+    assert_eq!(outcome.tables_applied, 4);
+}
+
+#[test]
+fn the_review_rows_follow_the_apply_order() {
+    let (before, changes) = cross_table_before_and_changes();
+    let connection = Fake::new(true, false, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes.clone()),
+    )
+    .unwrap();
+
+    let rows = prepared.review_rows();
+    let tables_in_order: Vec<String> = rows
+        .iter()
+        .map(|row| match &changes[row.table_change] {
+            TableChange::TableAdded(info) => format!("add {}", info.name),
+            TableChange::TableRemoved(table) => format!("drop {}", table.name),
+            TableChange::TableModified { table, .. } => format!("modify {}", table.name),
+        })
+        .collect();
+    let parent = tables_in_order
+        .iter()
+        .position(|row| row == "add new_parent");
+    let child = tables_in_order
+        .iter()
+        .position(|row| row == "add new_child");
+    assert!(parent < child, "{tables_in_order:?}");
+}
+
+#[test]
+fn only_the_selected_changes_reach_the_database() {
+    let (before, changes) = cross_table_before_and_changes();
+    let only_new_parent: Vec<TableChange> = changes
+        .into_iter()
+        .filter(
+            |change| matches!(change, TableChange::TableAdded(info) if info.name == "new_parent"),
+        )
+        .collect();
+    let connection = Fake::new(true, false, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(only_new_parent),
+    )
+    .unwrap();
+    assert_eq!(prepared.preview, "CREATE TABLE new_parent;");
+    execute_prepared(prepared).unwrap();
+
+    assert_eq!(
+        connection.recorded(),
+        ["BEGIN", "CREATE TABLE new_parent", "COMMIT"]
+    );
+}
+
+#[test]
+fn a_refusal_from_the_planner_runs_nothing() {
+    let orphan = table(
+        "orphan",
+        &["id", "parent_id"],
+        vec![foreign_key("orphan_fk", "parent_id", "missing")],
+    );
+    let changes = diff_schema(&[], &[orphan]);
+    let connection = Fake::new(true, false, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let refusal = prepare_changeset(&connection_dyn, deps(&connection), &[], &selection(changes))
+        .err()
+        .unwrap();
+
+    assert!(
+        matches!(&refusal, ExecutorError::Generation(reason) if reason.contains("missing")),
+        "{refusal:?}"
+    );
+    assert!(connection.recorded().is_empty());
+}
+
+#[test]
+fn a_managed_table_next_to_the_unit_makes_the_apply_non_atomic() {
+    let parent = table("parent", &["id", "name"], Vec::new());
+    let mut parent_after = parent.clone();
+    if let Some(columns) = parent_after.columns.as_mut() {
+        columns[1].type_name = "bigint".to_string();
+    }
+    let fresh = table("fresh", &["id"], Vec::new());
+    let before = vec![parent];
+    let changes = diff_schema(&before, &[parent_after, fresh]);
+    let connection = Fake::new(true, true, None);
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+
+    assert!(!prepared.atomic);
+    assert_eq!(prepared.unit_count(), 2);
+    assert!(
+        prepared
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("not atomic")),
+        "{:?}",
+        prepared.warnings
+    );
+
+    let outcome = execute_prepared(prepared).unwrap();
+
+    assert_eq!(
+        connection.recorded(),
+        ["BEGIN", "CREATE TABLE fresh", "COMMIT", "MANAGED EXECUTE"]
+    );
+    assert_eq!(outcome.tables_applied, 2);
+}
+
+#[test]
+fn a_failure_reports_the_tables_that_committed_and_the_failing_unit() {
+    let parent = table("parent", &["id", "name"], Vec::new());
+    let mut parent_after = parent.clone();
+    if let Some(columns) = parent_after.columns.as_mut() {
+        columns[1].type_name = "bigint".to_string();
+    }
+    let fresh = table("fresh", &["id"], Vec::new());
+    let other = table("other", &["id"], Vec::new());
+    let before = vec![parent];
+    let changes = diff_schema(&before, &[parent_after, fresh, other]);
+    let connection = Fake::new(false, true, Some("CREATE TABLE other"));
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(failure.tables_applied, 0);
+    assert_eq!(failure.total_tables, 3);
+    assert_eq!(failure.tables_remaining, 1);
+    assert_eq!(failure.statements_applied, 1);
+    assert_eq!(failure.failed_table, "2 tables");
+    assert!(failure.message.contains("simulated failure"), "{failure:?}");
+    assert!(
+        !connection
+            .recorded()
+            .contains(&"MANAGED EXECUTE".to_string())
+    );
+}
+
+#[test]
+fn a_single_table_unit_keeps_that_table_as_its_label() {
+    let before = vec![table("users", &["id"], Vec::new())];
+    let after = [table("users", &["id", "email"], Vec::new())];
+    let changes = diff_schema(&before, &after);
+    let connection = Fake::new(false, false, Some("ADD COLUMN"));
+    let connection_dyn: Arc<dyn Connection> = connection.clone();
+
+    let prepared = prepare_changeset(
+        &connection_dyn,
+        deps(&connection),
+        &before,
+        &selection(changes),
+    )
+    .unwrap();
+    let failure = execute_prepared(prepared).err().unwrap();
+
+    assert_eq!(failure.failed_table, "public.users");
+    assert_eq!(failure.tables_applied, 0);
+    assert_eq!(failure.tables_remaining, 0);
+}
+
+#[test]
+fn the_policy_gate_refuses_read_only_and_defers_approval() {
+    assert_eq!(
+        policy_gate(MutationPolicy::Allowed, None),
+        PolicyGate::Proceed
+    );
+    assert_eq!(
+        policy_gate(
+            MutationPolicy::ReadOnly,
+            Some(ReadOnlyReason::ProfileSetting)
+        ),
+        PolicyGate::ReadOnly(read_only_toast_message(Some(
+            ReadOnlyReason::ProfileSetting
+        )))
+    );
+    assert_eq!(
+        policy_gate(MutationPolicy::ReadOnly, None),
+        PolicyGate::ReadOnly(read_only_toast_message(None))
+    );
+    assert_eq!(
+        policy_gate(MutationPolicy::ApprovalRequired, None),
+        PolicyGate::ApprovalRequired
+    );
+}
+
+#[test]
+fn approval_is_queued_under_the_highest_risk() {
+    assert_eq!(
+        highest_classification([
+            ExecutionClassification::AdminSafe,
+            ExecutionClassification::AdminDestructive,
+            ExecutionClassification::Admin,
+        ]),
+        ExecutionClassification::AdminDestructive
+    );
+    assert_eq!(
+        highest_classification([]),
+        ExecutionClassification::AdminSafe
+    );
+}
+
+#[test]
+fn the_scope_gives_the_modal_its_counts_target_and_opt_in() {
+    let scope = ApplyScope::new(3, Some("shop"), true);
+    assert_eq!(scope.target_label, "shop");
+
+    let request = scope.confirm_request("DROP TABLE a;".to_string());
+    assert_eq!(request.summary, scope.summary());
+    assert_eq!(request.type_to_confirm, "APPLY");
+    assert_eq!(request.sql_preview, "DROP TABLE a;");
+    assert!(request.require_opt_in);
+
+    let safe = ApplyScope::new(1, None, false);
+    assert!(!safe.confirm_request(String::new()).require_opt_in);
+}
+
+#[test]
+fn a_binding_is_current_only_for_its_ticket_and_context() {
+    assert!(binding_is_current(2, 2, &"ctx", Some(&"ctx")));
+    assert!(!binding_is_current(3, 2, &"ctx", Some(&"ctx")));
+    assert!(!binding_is_current(2, 2, &"ctx", Some(&"other")));
+    assert!(!binding_is_current(2, 2, &"ctx", None));
+}
+
+#[test]
+fn a_confirmation_outlives_neither_a_cancel_nor_a_context_change() {
+    let binding = || PreparationBinding {
+        ticket: 1,
+        context: "ctx",
+    };
+    assert!(
+        confirmation_binding_for_outcome(
+            Some(binding()),
+            &MutationConfirmOutcome::Cancelled,
+            Some(&"ctx")
+        )
+        .is_none()
+    );
+    assert!(
+        confirmation_binding_for_outcome(
+            Some(binding()),
+            &MutationConfirmOutcome::Confirmed,
+            Some(&"changed")
+        )
+        .is_none()
+    );
+    assert_eq!(
+        confirmation_binding_for_outcome(
+            Some(binding()),
+            &MutationConfirmOutcome::Confirmed,
+            Some(&"ctx")
+        ),
+        Some(binding())
+    );
+}
+
+#[test]
+fn a_completion_publishes_only_for_the_active_binding_and_current_context() {
+    let active = PreparationBinding {
+        ticket: 1,
+        context: "ctx",
+    };
+    let publishes = apply_completion_disposition(Some(&active), &active, Some(&"ctx"), false);
+    assert!(publishes.releases_active_binding && publishes.publishes_document);
+
+    let stale_context = apply_completion_disposition(Some(&active), &active, Some(&"new"), true);
+    assert!(stale_context.releases_loading_state && !stale_context.publishes_document);
+    assert!(stale_context.reports_error_globally);
+
+    let newer = PreparationBinding {
+        ticket: 2,
+        context: "ctx",
+    };
+    let superseded = apply_completion_disposition(Some(&newer), &active, Some(&"ctx"), false);
+    assert!(!superseded.releases_active_binding && !superseded.publishes_document);
+}
