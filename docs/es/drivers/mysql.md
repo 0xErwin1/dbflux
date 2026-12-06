@@ -52,6 +52,7 @@ Base de datos relacional open-source popular.
   de una tabla origen, soporte de `TRUNCATE TABLE`, y un toggle de integridad
   referencial (`SET FOREIGN_KEY_CHECKS`) para migraciones seguras con FK. Tanto
   MySQL como MariaDB comparten este soporte.
+- Tablas declaradas: cuando el editor de tablas aporta metadatos de creación completos (identidad, orden de la clave primaria, sin bloqueos), `CREATE TABLE` se genera a partir de las columnas declaradas (`AUTO_INCREMENT`, validación de tipo y valor por defecto con el nombre de la columna) en lugar de `SHOW CREATE TABLE`, porque la tabla aún no existe. Sin metadatos, «Generate SQL», la comparación de esquemas y la transferencia siguen copiando la definición real con `SHOW CREATE TABLE`.
 - Las inserciones y actualizaciones de filas aceptan expresiones SQL (`NOW()`, `UUID()`, `DEFAULT`) en una celda, escritas tal cual en lugar de como un literal entre comillas.
 - Envía el atributo de conexión `program_name` como `dbflux/<version>`, visible
   en `performance_schema.session_connect_attrs`.

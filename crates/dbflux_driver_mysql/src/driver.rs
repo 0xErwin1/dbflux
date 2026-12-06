@@ -2688,6 +2688,23 @@ impl Connection for MysqlConnection {
         }
     }
 
+    fn generate_code_with_creation_metadata(
+        &self,
+        generator_id: &str,
+        table: &TableInfo,
+        creation_metadata: Option<&dbflux_core::TableCreationMetadata>,
+    ) -> Result<String, DbError> {
+        match (
+            generator_id,
+            declared_table::CreateTableSource::from_metadata(creation_metadata),
+        ) {
+            ("create_table", declared_table::CreateTableSource::Declared(metadata)) => {
+                declared_table::declared_create_table_ddl(table, metadata)
+            }
+            _ => self.generate_code(generator_id, table),
+        }
+    }
+
     fn set_active_database(&self, database: Option<&str>) -> Result<(), DbError> {
         let mut state = self
             .query_conn
@@ -7059,3 +7076,7 @@ mod identifier_quoting_tests;
 
 #[cfg(test)]
 mod constraint_codegen_tests;
+
+mod declared_table;
+#[cfg(test)]
+mod declared_table_tests;
