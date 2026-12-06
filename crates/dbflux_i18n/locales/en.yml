@@ -3746,6 +3746,8 @@ document:
         one: "%{count} aggregate row is incomplete and will be excluded from the query"
         many: "%{count} aggregate rows are incomplete and will be excluded from the query"
   schema_diff:
+    refusal:
+      table_alter: "%{table} can't be altered as requested: %{cause}"
     action:
       apply: "Apply…"
       compute_diff: Compute Diff
@@ -3916,6 +3918,10 @@ document:
           why: "Added by the planner, not by you: other changes in this set would break this foreign key, so it is dropped first and created again afterwards."
         blocked:
           unsupported: "Apply is unavailable until the unsupported changes are reverted or edited: %{reason}"
+          title: "These changes can't be applied together"
+          footer: "Apply is unavailable until the problem above is resolved."
+          summary: "The database refused part of this changeset. Nothing was run."
+          details: "Details from the database"
           changeset: "These changes cannot be applied together: %{reason}"
         atomic: "All statements run in one transaction. If one fails, none are applied."
         not_atomic: "Not atomic: if a statement fails, the ones before it stay applied."

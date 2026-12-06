@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dbflux_core::{
-    ApplyPlan, Connection, ReviewRow, TableChange, TableCreationMetadata, TableInfo, TableRef,
+    ApplyPlan, Connection, DbError, ReviewRow, TableChange, TableCreationMetadata, TableInfo,
+    TableRef,
 };
 
 use crate::schema_diff::apply::{DdlApplyDeps, ExecutorError, FrozenDdlApply};
@@ -134,12 +135,9 @@ pub fn prepare_changeset(
                 "managed table alteration planner disappeared during preparation".to_string(),
             )
         })?;
-        let prepared = planner.prepare(&alter.request).map_err(|error| {
-            ExecutorError::Generation(format!(
-                "{}: managed table alteration rejected: {error}",
-                qualified(&alter.table)
-            ))
-        })?;
+        let prepared = planner
+            .prepare(&alter.request)
+            .map_err(|error| ExecutorError::Generation(managed_rejection(&alter.table, &error)))?;
         atomic &= prepared.preview().table_atomic;
         unit_tables.push(1);
         units.push(FrozenDdlApply::managed_unit(
@@ -240,5 +238,32 @@ fn unit_label(tables: &BTreeSet<(Option<String>, String)>) -> TableRef {
             schema: None,
             name: format!("{} tables", tables.len()),
         },
+    }
+}
+
+/// The refusal of a table the driver alters itself. The first line is the
+/// sentence a person reads: the table and the cause. The second line is the
+/// driver's own chain, kept for whoever needs to report it; the Review panel
+/// shows it apart from the sentence, and `split_refusal` separates them.
+pub(super) fn managed_rejection(table: &TableRef, error: &DbError) -> String {
+    let cause = match error {
+        DbError::NotSupported(reason) => reason.clone(),
+        other => other.to_string(),
+    };
+    let name = qualified(table);
+    let sentence = dbflux_i18n::t!(
+        "document.schema_diff.refusal.table_alter",
+        table = name.as_str(),
+        cause = cause.as_str()
+    );
+    format!("{sentence}\n{name}: managed table alteration rejected: {error}")
+}
+
+/// Separates a refusal into the sentence and the driver chain behind it.
+pub fn split_refusal(refusal: &str) -> (&str, Option<&str>) {
+    match refusal.split_once('\n') {
+        Some((sentence, details)) if !details.trim().is_empty() => (sentence, Some(details)),
+        Some((sentence, _)) => (sentence, None),
+        None => (refusal, None),
     }
 }

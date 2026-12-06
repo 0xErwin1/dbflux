@@ -83,6 +83,12 @@ impl ReviewReady {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_error(mut self, message: &str) -> Self {
+        self.error = Some(message.to_string());
+        self
+    }
+
     pub(super) fn blocked(&self) -> Option<Blocked> {
         match &self.error {
             Some(message) => Some(Blocked::Changeset(message.clone())),

@@ -214,6 +214,12 @@ impl ColumnSteps {
         }
         let scratch = RusqliteConnection::open_in_memory()
             .map_err(|error| refused(format!("the scratch database did not open: {error}")))?;
+        // The scratch database holds only this table, so a foreign key would
+        // point at a table that does not exist there. The probe validates the
+        // column steps, not referential integrity.
+        scratch
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .map_err(|error| refused(format!("the scratch database did not open: {error}")))?;
         scratch
             .execute_batch(&source)
             .map_err(|error| refused(format!("the definition could not be replayed: {error}")))?;
@@ -965,5 +971,76 @@ mod tests {
             .execute()
             .expect("a case-only rename must apply");
         assert_eq!(fixture.names(), ["id", "Name", "obsolete"]);
+    }
+
+    fn fixture_with(sql: &str) -> Fixture {
+        let state = Arc::new(Mutex::new(SqliteConnectionState::new(
+            RusqliteConnection::open_in_memory().expect("in-memory SQLite should open"),
+        )));
+        state
+            .lock()
+            .expect("state mutex should not be poisoned")
+            .execute_batch(sql)
+            .expect("fixture should be created");
+        let connection = SqliteConnection::for_test(state.clone());
+        Fixture { state, connection }
+    }
+
+    #[test]
+    fn a_table_with_a_foreign_key_and_a_row_accepts_an_add_and_a_rename() {
+        let fixture = fixture_with(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE teams (id INTEGER PRIMARY KEY);
+             CREATE TABLE people (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT,
+                 team_id INTEGER REFERENCES teams (id),
+                 CHECK (length(name) < 50)
+             );
+             CREATE TRIGGER people_audit AFTER INSERT ON people
+                 BEGIN UPDATE teams SET id = id WHERE id = new.team_id; END;
+             CREATE VIEW people_names AS SELECT name FROM people;
+             INSERT INTO teams VALUES (1);
+             INSERT INTO people VALUES (1, 'ada', 1);
+             PRAGMA foreign_keys = OFF;",
+        );
+        fixture
+            .prepare(
+                vec![
+                    add_nickname(),
+                    TableAlterOperation::RenameColumn {
+                        from: "name".to_string(),
+                        to: "full_name".to_string(),
+                    },
+                ],
+                Vec::new(),
+            )
+            .expect("a foreign key to another table must not refuse the column steps")
+            .execute()
+            .expect("the steps should apply");
+        assert_eq!(fixture.names(), ["id", "full_name", "team_id", "nickname"]);
+    }
+
+    #[test]
+    fn the_probe_still_enforces_check_constraints_on_the_copied_row() {
+        let fixture = fixture_with(
+            "CREATE TABLE teams (id INTEGER PRIMARY KEY);
+             CREATE TABLE people (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT CHECK (length(name) > 0),
+                 team_id INTEGER REFERENCES teams (id)
+             ) STRICT;
+             INSERT INTO people VALUES (1, 'ada', NULL);",
+        );
+        let outcome = fixture.prepare(
+            vec![TableAlterOperation::AddColumn {
+                name: "nick".to_string(),
+                type_name: "VARCHAR(10)".to_string(),
+                nullable: true,
+                default: None,
+            }],
+            Vec::new(),
+        );
+        assert!(matches!(outcome, Err(DbError::NotSupported(_))));
     }
 }

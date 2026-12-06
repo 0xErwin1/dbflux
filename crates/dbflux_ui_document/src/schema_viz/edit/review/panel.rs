@@ -9,9 +9,9 @@ use gpui_component::ActiveTheme;
 use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::controls::Button;
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{Badge, BadgeTone, Icon, Text};
+use dbflux_components::primitives::{Badge, BadgeTone, BannerBlock, BannerVariant, Icon, Text};
 use dbflux_components::tokens::{
-    ChromeColors, DocumentMetrics, FontSizes, SchemaMetrics, Spacing, ui,
+    ChromeColors, DocumentMetrics, FontSizes, Heights, SchemaMetrics, Spacing, ui,
 };
 use dbflux_ui_base::keymap::shortcut_label;
 
@@ -19,6 +19,7 @@ use super::model::{
     Blocked, ReviewGroup, ReviewModel, ReviewRow, RowKind, WholeTable, single_line, terminated,
 };
 use super::{ReviewGrouping, ReviewPhase, ReviewReady};
+use crate::schema_diff::apply_session::split_refusal;
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::SchemaVizDocument;
 use crate::schema_viz::edit::marker_chip;
@@ -49,9 +50,37 @@ pub(in crate::schema_viz) fn blocked_text(blocked: &Blocked) -> String {
         }
         Blocked::Changeset(reason) => dbflux_i18n::t!(
             "document.schema_viz.edit.review.blocked.changeset",
-            reason = reason.as_str()
+            reason = split_refusal(reason).0
         ),
     }
+}
+
+/// The refusal that belongs to the whole changeset: what happened, the
+/// specific reason in a sentence, and the driver's own chain apart from it.
+fn render_changeset_refusal(refusal: &str) -> AnyElement {
+    let (reason, details) = split_refusal(refusal);
+    let mut banner = BannerBlock::new(
+        BannerVariant::Danger,
+        dbflux_i18n::t!("document.schema_viz.edit.review.blocked.title"),
+    )
+    .with_icon(Icon::new(AppIcon::CircleX).size(Heights::ICON_SM))
+    .with_body(format!(
+        "{reason} {}",
+        dbflux_i18n::t!("document.schema_viz.edit.review.blocked.summary")
+    ));
+    if let Some(details) = details {
+        banner = banner.with_pre(format!(
+            "{}\n{details}",
+            dbflux_i18n::t!("document.schema_viz.edit.review.blocked.details")
+        ));
+    }
+    div()
+        .id("schema-review-refusal")
+        .debug_selector(|| "schema-review-refusal".to_string())
+        .w_full()
+        .pb(Spacing::XS)
+        .child(banner)
+        .into_any_element()
 }
 
 /// The rows in the order the panel draws them, as indexes into the model.
@@ -237,6 +266,12 @@ impl SchemaVizDocument {
         let mut children: Vec<AnyElement> = Vec::new();
         let mut cursor_child = 0;
 
+        if let Some(Blocked::Changeset(refusal)) = ready.blocked()
+            && !refusal.is_empty()
+        {
+            children.push(render_changeset_refusal(&refusal));
+        }
+
         children.push(
             div()
                 .flex()
@@ -286,6 +321,7 @@ impl SchemaVizDocument {
 
         div()
             .id("schema-review-rows")
+            .debug_selector(|| "schema-review-rows".to_string())
             .flex_1()
             .min_h_0()
             .flex()
@@ -488,7 +524,15 @@ impl SchemaVizDocument {
             )));
         }
         if let Some(blocked) = &blocked {
-            notes.push(div().text_color(theme.danger).child(blocked_text(blocked)));
+            // A refusal of the whole changeset is the callout in the body;
+            // the footer keeps one muted line and the button's tooltip.
+            let text = match blocked {
+                Blocked::Changeset(reason) if !reason.is_empty() => {
+                    dbflux_i18n::t!("document.schema_viz.edit.review.blocked.footer")
+                }
+                other => blocked_text(other),
+            };
+            notes.push(div().text_color(theme.muted_foreground).child(text));
         } else {
             notes.push(div().child(if ready.atomic {
                 dbflux_i18n::t!("document.schema_viz.edit.review.atomic")

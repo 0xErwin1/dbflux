@@ -3746,6 +3746,8 @@ document:
         one: "%{count} fila agregada está incompleta y se excluirá de la consulta"
         many: "%{count} filas agregadas están incompletas y se excluirán de la consulta"
   schema_diff:
+    refusal:
+      table_alter: "%{table} no se puede modificar como se pidió: %{cause}"
     action:
       apply: "Aplicar…"
       compute_diff: Calcular diferencia
@@ -3916,6 +3918,10 @@ document:
           why: "La agregó el planificador, no tú: otros cambios de este conjunto romperían esta clave foránea, así que se elimina primero y se crea de nuevo después."
         blocked:
           unsupported: "Aplicar no está disponible hasta revertir o editar los cambios no compatibles: %{reason}"
+          title: "Estos cambios no se pueden aplicar juntos"
+          footer: "Aplicar no está disponible hasta que se resuelva el problema de arriba."
+          summary: "La base de datos rechazó una parte de este conjunto de cambios. No se ejecutó nada."
+          details: "Detalle de la base de datos"
           changeset: "Estos cambios no se pueden aplicar juntos: %{reason}"
         atomic: "Todas las sentencias se ejecutan en una transacción. Si una falla, no se aplica ninguna."
         not_atomic: "No es atómico: si una sentencia falla, las anteriores quedan aplicadas."

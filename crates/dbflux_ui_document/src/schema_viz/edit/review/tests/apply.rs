@@ -892,6 +892,56 @@ fn a_failed_refresh_blocks_the_next_review_until_the_database_can_be_read(cx: &m
 }
 
 #[gpui::test]
+fn a_changeset_refusal_shows_as_a_callout_in_the_body_and_apply_stays_disabled(
+    cx: &mut TestAppContext,
+) {
+    use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+    let mut env = env(cx, Options::default());
+    let capture = FrameCapture::observe(env.h.window);
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+    assert!(
+        env.h.window.debug_bounds("schema-review-refusal").is_none(),
+        "a coherent changeset has no refusal callout"
+    );
+
+    env.h.with(|document, _, cx| {
+        document.review.ready = document.review.ready.take().map(|ready| ready.with_error(
+            "main.orders can't be altered as requested: the cause\nmain.orders: managed table alteration rejected: Operation not supported: the cause",
+        ));
+        cx.notify();
+    });
+    env.h.window.run_until_parked();
+
+    let callout = env
+        .h
+        .window
+        .debug_bounds("schema-review-refusal")
+        .expect("the refusal is a callout in the panel body");
+    let panel = env
+        .h
+        .window
+        .debug_bounds("schema-review-rows")
+        .expect("the body is drawn");
+    assert!(
+        callout.top() >= panel.top() && callout.bottom() <= panel.bottom() + callout.size.height,
+        "the callout is inside the body: {callout:?} in {panel:?}"
+    );
+    assert!(
+        callout.size.width <= panel.size.width,
+        "{callout:?} {panel:?}"
+    );
+
+    let checked = designer_coverage().assert_covered(&capture.frame(env.h.window));
+    assert!(
+        !checked.iter().any(|id| id == "schema-review-apply"),
+        "Apply… is disabled while the changeset is refused: {checked:?}"
+    );
+    assert!(matches!(env.blocked(), Some(Blocked::Changeset(_))));
+}
+
+#[gpui::test]
 fn the_diagram_is_locked_while_statements_run(cx: &mut TestAppContext) {
     let mut env = env(cx, Options::default());
     env.stage_column("orders", "note");

@@ -22,7 +22,7 @@ pub use policy::{
     ApplyScope, PolicyGate, approval_unavailable_toast, error_toast, policy_gate,
     read_only_toast_message,
 };
-pub use prepare::{ChangesetSelection, PreparedApply, prepare_changeset};
+pub use prepare::{ChangesetSelection, PreparedApply, prepare_changeset, split_refusal};
 pub use run::{
     ApplyRunFailure, ApplyRunOutcome, applied_toast, apply_failure_message, execute_prepared,
     report_apply_failure,

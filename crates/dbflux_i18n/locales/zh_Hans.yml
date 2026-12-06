@@ -3746,6 +3746,8 @@ document:
         one: "%{count} 个聚合行不完整，将被排除在查询之外"
         many: "%{count} 个聚合行不完整，将被排除在查询之外"
   schema_diff:
+    refusal:
+      table_alter: "无法按要求修改 %{table}：%{cause}"
     action:
       apply: 应用…
       compute_diff: 计算差异
@@ -3916,6 +3918,10 @@ document:
           why: "由规划器添加，并非你的编辑：这组变更中的其他变更会破坏此外键，因此先删除它，之后再重新创建。"
         blocked:
           unsupported: "在还原或编辑不支持的变更之前无法应用：%{reason}"
+          title: "这些变更无法一起应用"
+          footer: "在解决上面的问题之前，无法应用。"
+          summary: "数据库拒绝了这组变更中的一部分。未执行任何操作。"
+          details: "数据库返回的详细信息"
           changeset: "这些变更无法一起应用：%{reason}"
         atomic: "所有语句在同一个事务中运行。若有一条失败，则全部不会应用。"
         not_atomic: "非原子操作：若某条语句失败，其之前的语句仍然生效。"

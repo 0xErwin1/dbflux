@@ -12,10 +12,11 @@ use dbflux_core::{
     diff_schema,
 };
 
+use super::prepare::managed_rejection;
 use super::{
     ApplyScope, ChangesetSelection, PolicyGate, PreparationBinding, apply_completion_disposition,
     binding_is_current, confirmation_binding_for_outcome, execute_prepared, highest_classification,
-    policy_gate, prepare_changeset, read_only_toast_message,
+    policy_gate, prepare_changeset, read_only_toast_message, split_refusal,
 };
 use crate::schema_diff::apply::{DdlApplyDeps, ExecutorError};
 
@@ -766,4 +767,37 @@ fn the_preview_terminates_every_statement_once() {
         super::prepare::preview_text(&statements),
         "CREATE TABLE a (id int);\n\nCREATE TABLE b (id int);"
     );
+}
+
+#[test]
+fn a_managed_rejection_is_a_sentence_naming_the_table_and_the_cause() {
+    let table = TableRef {
+        schema: Some("main".to_string()),
+        name: "orders".to_string(),
+    };
+    let error = DbError::NotSupported(
+        "SQLite cannot validate the column additions on main.orders: no such table".to_string(),
+    );
+
+    let message = managed_rejection(&table, &error);
+    let (sentence, details) = split_refusal(&message);
+
+    assert_eq!(
+        sentence,
+        "main.orders can't be altered as requested: SQLite cannot validate the column additions on main.orders: no such table"
+    );
+    assert!(!sentence.contains("Operation not supported"));
+    assert!(!sentence.contains("managed table alteration rejected"));
+    let details = details.expect("the driver chain stays available");
+    assert!(details.starts_with("main.orders: managed table alteration rejected: "));
+    assert!(details.contains("Operation not supported"));
+}
+
+#[test]
+fn a_refusal_without_a_driver_chain_is_only_a_sentence() {
+    assert_eq!(
+        split_refusal("cycle between a and b"),
+        ("cycle between a and b", None)
+    );
+    assert_eq!(split_refusal("sentence\n  "), ("sentence", None));
 }

@@ -3743,6 +3743,8 @@ document:
         one: "%{count} linha de agregação está incompleta e será excluída da consulta"
         many: "%{count} linhas de agregação estão incompletas e serão excluídas da consulta"
   schema_diff:
+    refusal:
+      table_alter: "%{table} não pode ser alterada como solicitado: %{cause}"
     action:
       apply: "Aplicar…"
       compute_diff: Calcular diferenças
@@ -3913,6 +3915,10 @@ document:
           why: "Adicionada pelo planejador, não por você: outras alterações deste conjunto quebrariam esta chave estrangeira, então ela é removida primeiro e criada de novo depois."
         blocked:
           unsupported: "Aplicar fica indisponível até as alterações sem suporte serem revertidas ou editadas: %{reason}"
+          title: "Estas alterações não podem ser aplicadas juntas"
+          footer: "Aplicar fica indisponível até que o problema acima seja resolvido."
+          summary: "O banco de dados recusou parte deste conjunto de alterações. Nada foi executado."
+          details: "Detalhes do banco de dados"
           changeset: "Estas alterações não podem ser aplicadas juntas: %{reason}"
         atomic: "Todas as instruções rodam em uma transação. Se uma falhar, nenhuma é aplicada."
         not_atomic: "Não atômico: se uma instrução falhar, as anteriores permanecem aplicadas."
