@@ -1674,6 +1674,10 @@ pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::SchemaAddConstraint),
         ),
         (
+            "schema-inspector-table-name",
+            KeyboardPath::Command(Command::SchemaRenameTable),
+        ),
+        (
             "schema-inspector-choose-*",
             KeyboardPath::Command(Command::Execute),
         ),

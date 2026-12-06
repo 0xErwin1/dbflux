@@ -754,3 +754,16 @@ fn a_completion_publishes_only_for_the_active_binding_and_current_context() {
     let superseded = apply_completion_disposition(Some(&newer), &active, Some(&"ctx"), false);
     assert!(!superseded.releases_active_binding && !superseded.publishes_document);
 }
+
+#[test]
+fn the_preview_terminates_every_statement_once() {
+    let statements = vec![
+        "CREATE TABLE a (id int);".to_string(),
+        "CREATE TABLE b (id int)".to_string(),
+    ];
+
+    assert_eq!(
+        super::prepare::preview_text(&statements),
+        "CREATE TABLE a (id int);\n\nCREATE TABLE b (id int);"
+    );
+}

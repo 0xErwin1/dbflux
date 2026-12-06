@@ -1842,6 +1842,7 @@ fn schema_inspector_layer() -> KeymapLayer {
         ("space", Modifiers::none(), Command::ExpandCollapse),
         ("a", Modifiers::none(), Command::SchemaAddColumn),
         ("c", Modifiers::none(), Command::SchemaAddConstraint),
+        ("r", Modifiers::none(), Command::SchemaRenameTable),
         ("d", Modifiers::none(), Command::Delete),
         ("delete", Modifiers::none(), Command::Delete),
         ("u", Modifiers::none(), Command::SchemaRevertRow),

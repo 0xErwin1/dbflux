@@ -140,6 +140,7 @@ impl Workspace {
             | Command::SchemaForeignKey
             | Command::SchemaDiscardChanges
             | Command::SchemaAddConstraint
+            | Command::SchemaRenameTable
             | Command::SchemaRevertRow
             | Command::SchemaReviewChanges
             | Command::SchemaReviewGroupBy

@@ -4936,8 +4936,23 @@ palette:
       name: "Abrir acciones del panel…"
     analyze_dump_file:
       name: "Analizar volcado de base de datos…"
+    schema_toggle_edit:
+      name: "Esquema: Cambiar entre Ver y Editar"
+    schema_add_table:
+      name: "Esquema: Agregar tabla"
+    schema_add_column:
+      name: "Esquema: Agregar columna"
+    schema_foreign_key:
+      name: "Esquema: Crear clave foránea"
+    schema_rename_table:
+      name: "Esquema: Renombrar tabla"
+    schema_review_changes:
+      name: "Esquema: Revisar cambios"
+    schema_discard_changes:
+      name: "Esquema: Descartar cambios"
   category:
     editor: Editor
+    schema: Esquema
     tabs: Pestañas
     results: Resultados
     connections: Conexiones
@@ -5409,6 +5424,7 @@ settings:
       schema_foreign_key: Crear clave foránea
       schema_discard_changes: Descartar cambios de esquema
       schema_add_constraint: "Agregar restricción"
+      schema_rename_table: "Renombrar tabla"
       schema_revert_row: "Revertir fila"
       extend_select_left: Extender selección a la izquierda
       extend_select_right: Extender selección a la derecha

@@ -2111,6 +2111,41 @@ impl Workspace {
                 dbflux_i18n::t!("palette.category.editor"),
             ),
             PaletteCommand::new(
+                "schema_toggle_edit",
+                dbflux_i18n::t!("palette.command.schema_toggle_edit.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_add_table",
+                dbflux_i18n::t!("palette.command.schema_add_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_add_column",
+                dbflux_i18n::t!("palette.command.schema_add_column.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_foreign_key",
+                dbflux_i18n::t!("palette.command.schema_foreign_key.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_rename_table",
+                dbflux_i18n::t!("palette.command.schema_rename_table.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_review_changes",
+                dbflux_i18n::t!("palette.command.schema_review_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
+                "schema_discard_changes",
+                dbflux_i18n::t!("palette.command.schema_discard_changes.name"),
+                dbflux_i18n::t!("palette.category.schema"),
+            ),
+            PaletteCommand::new(
                 "insert_snippet",
                 dbflux_i18n::t!("palette.command.insert_snippet.name"),
                 dbflux_i18n::t!("palette.category.editor"),

@@ -4936,8 +4936,23 @@ palette:
       name: "패널 작업 열기…"
     analyze_dump_file:
       name: "데이터베이스 덤프 분석…"
+    schema_toggle_edit:
+      name: "스키마: 보기와 편집 전환"
+    schema_add_table:
+      name: "스키마: 테이블 추가"
+    schema_add_column:
+      name: "스키마: 열 추가"
+    schema_foreign_key:
+      name: "스키마: 외래 키 만들기"
+    schema_rename_table:
+      name: "스키마: 테이블 이름 바꾸기"
+    schema_review_changes:
+      name: "스키마: 변경 사항 검토"
+    schema_discard_changes:
+      name: "스키마: 변경 사항 버리기"
   category:
     editor: 편집기
+    schema: 스키마
     tabs: 탭
     results: 결과
     connections: 연결
@@ -5409,6 +5424,7 @@ settings:
       schema_foreign_key: 외래 키 만들기
       schema_discard_changes: 스키마 변경 취소
       schema_add_constraint: "제약 조건 추가"
+      schema_rename_table: "테이블 이름 바꾸기"
       schema_revert_row: "행 되돌리기"
       extend_select_left: 왼쪽으로 선택 확장
       extend_select_right: 오른쪽으로 선택 확장

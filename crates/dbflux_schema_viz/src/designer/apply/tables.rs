@@ -74,3 +74,75 @@ pub(super) fn set_identity(
     target.identity = identity;
     Ok(())
 }
+
+pub(super) fn rename_new_table(
+    state: &mut DesignState,
+    table: &TableRef,
+    to: String,
+) -> Result<(), DesignError> {
+    let to = require_name(&to, "table")?;
+    let index = state.table_index(table)?;
+    let owner = state
+        .tables
+        .get(index)
+        .ok_or_else(|| DesignError::TableNotFound {
+            table: table.clone(),
+        })?;
+    if owner.origin.is_some() {
+        return Err(DesignError::ExistingTableRename {
+            table: table.clone(),
+        });
+    }
+
+    let schema = owner.template.schema.clone();
+    let taken = state.tables.iter().enumerate().any(|(position, other)| {
+        position != index
+            && names_match(&other.template.name, &to)
+            && match (&other.template.schema, &schema) {
+                (Some(left), Some(right)) => names_match(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    });
+    if taken {
+        return Err(DesignError::DuplicateTable {
+            table: TableRef { schema, name: to },
+        });
+    }
+
+    // Which keys point at the table is decided before its name changes.
+    let referencing: Vec<(usize, usize)> = state
+        .tables
+        .iter()
+        .enumerate()
+        .flat_map(|(owner_index, other)| {
+            other
+                .foreign_keys
+                .iter()
+                .enumerate()
+                .filter(|(_, foreign_key)| {
+                    state
+                        .referenced_table(other.template.schema.as_deref(), foreign_key)
+                        .is_some_and(|target| {
+                            target.template.name == table.name
+                                && target.template.schema == table.schema
+                        })
+                })
+                .map(move |(key_index, _)| (owner_index, key_index))
+        })
+        .collect();
+
+    for (owner_index, key_index) in referencing {
+        if let Some(foreign_key) = state
+            .tables
+            .get_mut(owner_index)
+            .and_then(|other| other.foreign_keys.get_mut(key_index))
+        {
+            foreign_key.referenced_table = to.clone();
+        }
+    }
+    if let Some(renamed) = state.tables.get_mut(index) {
+        renamed.template.name = to;
+    }
+    Ok(())
+}

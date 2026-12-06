@@ -2245,8 +2245,15 @@ impl Sidebar {
     }
 
     fn design_schema(&mut self, item_id: &str, cx: &mut Context<Self>) {
-        let Some(SchemaNodeId::Database { profile_id, name }) = parse_node_id(item_id) else {
-            return;
+        let (profile_id, name) = match parse_node_id(item_id) {
+            Some(SchemaNodeId::Database { profile_id, name }) => (profile_id, name),
+            Some(SchemaNodeId::Profile { profile_id }) => {
+                let Some(name) = self.single_database_name(item_id, cx) else {
+                    return;
+                };
+                (profile_id, name)
+            }
+            _ => return,
         };
         cx.emit(SidebarEvent::DesignSchema {
             profile_id,

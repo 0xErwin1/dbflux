@@ -10,6 +10,7 @@ mod constraints;
 mod outputs;
 mod rebase;
 mod renames;
+mod table_rename;
 mod validation;
 
 use dbflux_core::{

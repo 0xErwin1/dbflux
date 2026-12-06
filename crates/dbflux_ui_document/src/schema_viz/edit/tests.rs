@@ -139,7 +139,8 @@ pub(in crate::schema_viz::edit) fn harness_on(
     driver: FakeDriver,
     connect: impl FnOnce(&ConnectionProfile) -> Arc<dyn Connection>,
 ) -> Harness<'_> {
-    cx.update(gpui_component::init);
+    // `theme::init` initializes gpui-component; doing it twice binds every
+    // input key twice and each Enter would reach the input twice.
     cx.update(theme::init);
     cx.update(init_keymap);
     cx.update(|cx| {
@@ -797,6 +798,16 @@ fn keys_switch_mode_add_undo_and_discard(cx: &mut TestAppContext) {
     harness.window.simulate_keystrokes("n");
     assert_eq!(harness.node_count(), 3);
     assert_eq!(harness.pending(), 1);
+    assert!(
+        harness.read(|document| document
+            .edit
+            .inspector
+            .editing
+            .as_ref()
+            .is_some_and(|edit| edit.field == super::inspector::CellField::TableName)),
+        "the new table's name is open for editing"
+    );
+    harness.window.simulate_keystrokes("escape");
 
     harness.window.simulate_keystrokes("a");
     assert_eq!(harness.column_names("new_table"), ["new_column"]);
@@ -821,7 +832,9 @@ fn keys_switch_mode_add_undo_and_discard(cx: &mut TestAppContext) {
         "nothing to discard, nothing to confirm"
     );
 
-    harness.window.simulate_keystrokes("n shift-d");
+    harness
+        .window
+        .simulate_keystrokes("n escape escape shift-d");
     assert!(harness.read(|document| document.edit.confirm_discard));
     harness.window.simulate_keystrokes("escape");
     assert!(!harness.read(|document| document.edit.confirm_discard));
@@ -993,7 +1006,7 @@ fn the_diagram_chrome_is_covered_in_every_edit_state(cx: &mut TestAppContext) {
         "{checked:?}"
     );
 
-    harness.window.simulate_keystrokes("shift-d");
+    harness.window.simulate_keystrokes("escape escape shift-d");
     let checked = coverage().assert_covered(&capture.frame(harness.window));
     for id in ["schema-edit-discard-confirm", "schema-edit-discard-cancel"] {
         assert!(

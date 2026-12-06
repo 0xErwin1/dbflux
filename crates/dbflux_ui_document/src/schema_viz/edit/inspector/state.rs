@@ -17,6 +17,9 @@ pub(in crate::schema_viz) enum CellField {
     Null,
     Default,
     Key,
+    /// The name of a table created in this changeset, edited in the header.
+    /// Not a cell of a column row, so it is not in the Tab order.
+    TableName,
 }
 
 impl CellField {
@@ -46,6 +49,7 @@ impl CellField {
             Self::Null => "null",
             Self::Default => "default",
             Self::Key => "key",
+            Self::TableName => "table-name",
         }
     }
 }

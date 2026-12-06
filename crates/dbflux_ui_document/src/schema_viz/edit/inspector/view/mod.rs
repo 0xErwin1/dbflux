@@ -142,6 +142,16 @@ impl EditInspector {
                     window,
                     move |this: &mut Self, _, event: &InputEvent, _window, cx| match event {
                         InputEvent::Change => {
+                            // The widget still holds the text of the edit that
+                            // just ended until the next render moves it; what
+                            // it reports now is not what the user typed into
+                            // the edit that is open.
+                            let synced = this.document.upgrade().is_some_and(|document| {
+                                document.read(cx).edit.inspector.text_serial == this.synced_serial
+                            });
+                            if !synced {
+                                return;
+                            }
                             let text = watched.read(cx).value().to_string();
                             this.update_document(cx, |document, cx| on_text(document, &text, cx));
                         }
@@ -217,7 +227,10 @@ impl EditInspector {
         if self.synced_serial != serial {
             self.synced_serial = serial;
             if let Some(text) = edit_text {
-                cell.update(cx, |input, cx| input.set_value(text, window, cx));
+                cell.update(cx, |input, cx| {
+                    input.set_value(text, window, cx);
+                    input.select_all(window, cx);
+                });
             } else if let Some((name_text, expression_text, _)) = &form {
                 name.update(cx, |input, cx| {
                     input.set_value(name_text.clone(), window, cx)
@@ -318,7 +331,7 @@ impl Render for EditInspector {
                 .into_any_element();
         };
 
-        let header = self.render_header(&model, &theme, cx);
+        let header = self.render_header(&model, editing.as_ref(), &theme, cx);
         let body = match form {
             Some(form) => self.render_form(&model, &form, &theme, cx),
             None => self.render_grids(

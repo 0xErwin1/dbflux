@@ -170,11 +170,28 @@ pub fn prepare_changeset(
         units,
         unit_tables,
         legacy,
-        preview: statements.join(";\n\n") + ";",
+        preview: preview_text(&statements),
         plan: built.plan,
         warnings,
         atomic,
     })
+}
+
+/// The statements as one script, each terminated by exactly one `;`: some
+/// generators (SQLite) already end their statements with it.
+pub(crate) fn preview_text(statements: &[String]) -> String {
+    statements
+        .iter()
+        .map(|statement| {
+            let trimmed = statement.trim_end();
+            if trimmed.ends_with(';') {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed};")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// The tables the user selected (one per table-level change), without the ones

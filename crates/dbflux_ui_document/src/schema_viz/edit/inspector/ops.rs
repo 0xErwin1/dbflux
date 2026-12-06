@@ -499,7 +499,7 @@ impl SchemaVizDocument {
         let control = match field {
             CellField::Name => ColumnControl::Rename,
             CellField::Type | CellField::Default => ColumnControl::Alter,
-            CellField::Null | CellField::Key => return,
+            CellField::Null | CellField::Key | CellField::TableName => return,
         };
         let Some((_, row)) = self.column_for(column, control, cx) else {
             return;
@@ -521,6 +521,7 @@ impl SchemaVizDocument {
         }
         self.edit.inspector.cell = field.index();
         self.edit.inspector.focused = true;
+        self.edit.inspector.pending_focus = true;
         self.edit.inspector.text_serial += 1;
         self.edit.inspector.editing = Some(CellEdit {
             column: column.to_string(),
@@ -531,10 +532,76 @@ impl SchemaVizDocument {
         cx.notify();
     }
 
+    /// Opens the name of the selected table for editing in the inspector
+    /// header. Only a table created in this changeset has a name to change:
+    /// the diff has no table rename.
+    pub(in crate::schema_viz) fn begin_table_name_edit(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.edit.inspector.editing.is_some() && !self.commit_cell_edit(cx) {
+            return;
+        }
+        let Some(table) = self.selected_table_ref() else {
+            return;
+        };
+        if !self.is_new_table(&table) {
+            let reason = dbflux_schema_viz::designer::DesignError::ExistingTableRename {
+                table: table.clone(),
+            }
+            .to_string();
+            self.toast(reason, true, cx);
+            return;
+        }
+        if let Some(node) = self.selected_node {
+            self.open_schema_inspector(node, cx);
+        }
+        self.edit.inspector.focused = true;
+        self.edit.inspector.pending_focus = true;
+        self.edit.inspector.text_serial += 1;
+        self.edit.inspector.editing = Some(CellEdit {
+            column: table.name.clone(),
+            field: CellField::TableName,
+            text: table.name,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Stages the new name of the selected new table; the inspector follows
+    /// the table to its new identity.
+    fn rename_selected_table(
+        &mut self,
+        to: &str,
+        cx: &mut gpui::Context<Self>,
+    ) -> Result<(), String> {
+        let table = self.selected_table_ref().ok_or_else(String::new)?;
+        let renamed = TableRef {
+            schema: table.schema.clone(),
+            name: to.trim().to_string(),
+        };
+        let previous = self.edit.inspector.table.replace(renamed.clone());
+        let result = self.apply_inspector_op(
+            DesignOperation::RenameNewTable {
+                table,
+                to: to.to_string(),
+            },
+            Some(renamed),
+            cx,
+        );
+        if result.is_err() {
+            self.edit.inspector.table = previous;
+        } else {
+            self.remount_inspector(cx);
+        }
+        result
+    }
+
     pub(in crate::schema_viz) fn set_cell_text(&mut self, text: &str) {
         if let Some(edit) = self.edit.inspector.editing.as_mut() {
-            edit.text = text.to_string();
-            edit.error = None;
+            // The widget reports the text it was just given back; that is not
+            // a new edit, and it must not wipe the designer's refusal.
+            if edit.text != text {
+                edit.text = text.to_string();
+                edit.error = None;
+            }
         }
     }
 
@@ -554,6 +621,9 @@ impl SchemaVizDocument {
         let Some(edit) = self.edit.inspector.editing.clone() else {
             return true;
         };
+        if edit.field == CellField::TableName {
+            return self.commit_table_name(&edit, cx);
+        }
         let current = self.selected_column(&edit.column).map(|(_, row)| row);
         let unchanged = current.as_ref().is_none_or(|row| match edit.field {
             CellField::Name => row.name == edit.text.trim(),
@@ -587,6 +657,30 @@ impl SchemaVizDocument {
                     };
                     self.begin_cell_edit(&name, CellField::Type, cx);
                 }
+                cx.notify();
+                true
+            }
+            Err(message) => {
+                if let Some(open) = self.edit.inspector.editing.as_mut() {
+                    open.error = Some(message);
+                }
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn commit_table_name(&mut self, edit: &CellEdit, cx: &mut gpui::Context<Self>) -> bool {
+        let result = if edit.text.trim() == edit.column {
+            Ok(())
+        } else {
+            self.rename_selected_table(&edit.text, cx)
+        };
+        match result {
+            Ok(()) => {
+                self.edit.inspector.editing = None;
+                self.edit.inspector.text_serial += 1;
+                self.edit.inspector.pending_focus = true;
                 cx.notify();
                 true
             }

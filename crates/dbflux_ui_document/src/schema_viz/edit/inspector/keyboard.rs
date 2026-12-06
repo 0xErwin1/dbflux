@@ -106,6 +106,7 @@ impl SchemaVizDocument {
                     }
                     CellField::Null => self.toggle_column_nullable(&name, cx),
                     CellField::Key => self.toggle_column_key(&name, cx),
+                    CellField::TableName => {}
                 }
             }
             Some(RowRef::Constraint(row)) => {
@@ -262,6 +263,7 @@ impl SchemaVizDocument {
                 None => {}
             },
             Command::SchemaAddColumn => self.add_column(cx),
+            Command::SchemaRenameTable => self.begin_table_name_edit(cx),
             Command::SchemaAddConstraint => self.open_chooser(cx),
             Command::Undo => self.undo_edit(cx),
             Command::Cancel | Command::FocusLeft => self.leave_inspector(window, cx),

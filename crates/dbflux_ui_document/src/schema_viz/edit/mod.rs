@@ -38,6 +38,7 @@ use self::inspector::{CellField, EditInspector};
 use crate::handle::DocumentEvent;
 use crate::schema_viz::inspector::SchemaInspectorEvent;
 
+use super::relations::normalize_table_identity;
 use super::{SchemaVizDocument, SchemaVizMode};
 use dbflux_components::diagram::{content_bounds, snap_to_lattice};
 
@@ -323,6 +324,7 @@ impl SchemaVizDocument {
             self.close_review_for_view(cx);
             self.reset_inspector();
             self.remount_inspector(cx);
+            self.close_orphaned_inspector(cx);
             cx.notify();
             return;
         }
@@ -366,6 +368,7 @@ impl SchemaVizDocument {
                 .map(|(schema, name)| {
                     connection
                         .table_details(&database, schema.as_deref(), name)
+                        .map(|details| normalize_table_identity(details, schema.as_deref()))
                         .map_err(|error| format!("{name}: {error}"))
                 })
                 .collect::<Result<Vec<TableInfo>, String>>()
@@ -531,6 +534,7 @@ impl SchemaVizDocument {
         if self.selected_node.is_none() || !self.inspector_target_is_selected() {
             self.reset_inspector();
         }
+        self.close_orphaned_inspector(cx);
         self.invalidate_review(cx);
     }
 
@@ -683,7 +687,9 @@ impl SchemaVizDocument {
             name: name.clone(),
         };
 
-        self.designer_apply(DesignOperation::AddTable { schema, name }, Some(table), cx);
+        if self.designer_apply(DesignOperation::AddTable { schema, name }, Some(table), cx) {
+            self.begin_table_name_edit(cx);
+        }
     }
 
     pub(super) fn add_column(&mut self, cx: &mut Context<Self>) {
@@ -748,6 +754,26 @@ impl SchemaVizDocument {
         inspector.chooser = None;
         inspector.form = None;
         inspector.text_serial += 1;
+    }
+
+    /// Closes the rail when the inspector in it has nothing to show: no table
+    /// is selected any more, or in Edit the designer no longer holds the
+    /// selected table (undone, dropped, discarded or replaced by a reload).
+    pub(super) fn close_orphaned_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.schema_inspector_title.is_none() {
+            return;
+        }
+        let selected_exists = self.selected_node.is_some_and(|node| {
+            self.graph
+                .as_ref()
+                .is_some_and(|graph| graph.node_weight(node).is_some())
+        });
+        let orphaned = !selected_exists || (self.is_editing() && self.inspector_model().is_none());
+        if orphaned {
+            self.reset_inspector();
+            self.mark_inspector_closed();
+            cx.emit(DocumentEvent::CloseInspector);
+        }
     }
 
     /// Mounts the inspector that matches the mode (the editing one while the

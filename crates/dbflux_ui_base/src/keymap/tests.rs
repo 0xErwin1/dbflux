@@ -2633,6 +2633,7 @@ fn schema_inspector_keys_drive_its_rows_and_leave_its_fields_their_letters() {
         ("space", Command::ExpandCollapse),
         ("a", Command::SchemaAddColumn),
         ("c", Command::SchemaAddConstraint),
+        ("r", Command::SchemaRenameTable),
         ("d", Command::Delete),
         ("delete", Command::Delete),
         ("u", Command::SchemaRevertRow),
@@ -2648,7 +2649,7 @@ fn schema_inspector_keys_drive_its_rows_and_leave_its_fields_their_letters() {
         );
     }
 
-    for keys in ["j", "a", "c", "d", "u", "space"] {
+    for keys in ["j", "a", "c", "r", "d", "u", "space"] {
         let in_field = top_action(&keymap, keys, &field);
         assert!(
             in_field

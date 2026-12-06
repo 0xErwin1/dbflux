@@ -271,6 +271,7 @@ pub enum Command {
     SchemaForeignKey,
     SchemaDiscardChanges,
     SchemaAddConstraint,
+    SchemaRenameTable,
     SchemaRevertRow,
     SchemaReviewChanges,
     SchemaReviewGroupBy,
@@ -331,6 +332,13 @@ impl Command {
             "open_script_file" => Some(Command::OpenScriptFile),
             "toggle_comment" => Some(Command::ToggleComment),
             "format_query" => Some(Command::FormatQuery),
+            "schema_toggle_edit" => Some(Command::SchemaToggleEdit),
+            "schema_add_table" => Some(Command::SchemaAddTable),
+            "schema_add_column" => Some(Command::SchemaAddColumn),
+            "schema_foreign_key" => Some(Command::SchemaForeignKey),
+            "schema_rename_table" => Some(Command::SchemaRenameTable),
+            "schema_review_changes" => Some(Command::SchemaReviewChanges),
+            "schema_discard_changes" => Some(Command::SchemaDiscardChanges),
             "insert_snippet" => Some(Command::InsertSnippet),
             "go_to_query_error" => Some(Command::GoToQueryError),
             "open_history" => Some(Command::ToggleHistoryDropdown),
@@ -568,6 +576,7 @@ impl Command {
             Command::SchemaForeignKey => "Create foreign key",
             Command::SchemaDiscardChanges => "Discard schema changes",
             Command::SchemaAddConstraint => "Add constraint",
+            Command::SchemaRenameTable => "Rename table",
             Command::SchemaRevertRow => "Revert row",
             Command::SchemaReviewChanges => "Review schema changes",
             Command::SchemaReviewGroupBy => "Group the review by table or apply order",
@@ -791,6 +800,7 @@ impl Command {
             Command::SchemaForeignKey => "schema_foreign_key",
             Command::SchemaDiscardChanges => "schema_discard_changes",
             Command::SchemaAddConstraint => "schema_add_constraint",
+            Command::SchemaRenameTable => "schema_rename_table",
             Command::SchemaRevertRow => "schema_revert_row",
             Command::SchemaReviewChanges => "schema_review_changes",
             Command::SchemaReviewGroupBy => "schema_review_group_by",
@@ -1018,6 +1028,7 @@ impl Command {
             Command::SchemaForeignKey,
             Command::SchemaDiscardChanges,
             Command::SchemaAddConstraint,
+            Command::SchemaRenameTable,
             Command::SchemaRevertRow,
             Command::SchemaReviewChanges,
             Command::SchemaReviewGroupBy,
@@ -1233,6 +1244,7 @@ impl Command {
             | Command::SchemaForeignKey
             | Command::SchemaDiscardChanges
             | Command::SchemaAddConstraint
+            | Command::SchemaRenameTable
             | Command::SchemaRevertRow
             | Command::SchemaReviewChanges
             | Command::SchemaReviewGroupBy => "Actions",
@@ -1899,6 +1911,13 @@ mod tests {
             "save_query",
             "toggle_comment",
             "format_query",
+            "schema_toggle_edit",
+            "schema_add_table",
+            "schema_add_column",
+            "schema_foreign_key",
+            "schema_rename_table",
+            "schema_review_changes",
+            "schema_discard_changes",
             "go_to_query_error",
             "open_history",
             "cancel_query",

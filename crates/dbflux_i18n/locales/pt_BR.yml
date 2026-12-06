@@ -4930,8 +4930,23 @@ palette:
       name: "Abrir ações do painel…"
     analyze_dump_file:
       name: "Analisar dump de banco de dados…"
+    schema_toggle_edit:
+      name: "Esquema: Alternar entre Ver e Editar"
+    schema_add_table:
+      name: "Esquema: Adicionar tabela"
+    schema_add_column:
+      name: "Esquema: Adicionar coluna"
+    schema_foreign_key:
+      name: "Esquema: Criar chave estrangeira"
+    schema_rename_table:
+      name: "Esquema: Renomear tabela"
+    schema_review_changes:
+      name: "Esquema: Revisar alterações"
+    schema_discard_changes:
+      name: "Esquema: Descartar alterações"
   category:
     editor: Editor
+    schema: Esquema
     tabs: Abas
     results: Resultados
     connections: Conexões
@@ -5402,6 +5417,7 @@ settings:
       schema_foreign_key: Criar chave estrangeira
       schema_discard_changes: Descartar alterações de esquema
       schema_add_constraint: "Adicionar restrição"
+      schema_rename_table: "Renomear tabela"
       schema_revert_row: "Reverter linha"
       extend_select_left: Estender seleção para a esquerda
       extend_select_right: Estender seleção para a direita

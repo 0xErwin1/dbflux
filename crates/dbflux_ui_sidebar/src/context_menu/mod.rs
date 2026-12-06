@@ -731,6 +731,16 @@ impl Sidebar {
                             ),
                         ],
                     );
+                    if self.single_database_name(item_id, cx).is_some() {
+                        Self::append_menu_section(
+                            &mut items,
+                            schema_edit_menu_item(
+                                dbflux_i18n::t!("sidebar.menu.design_schema"),
+                                ContextMenuAction::DesignSchema,
+                                self.schema_edit_entry(item_id, cx),
+                            ),
+                        );
+                    }
                 } else {
                     let connect_label = if connect_failed {
                         dbflux_i18n::t!("sidebar.menu.retry_connect")
@@ -2361,6 +2371,24 @@ impl Sidebar {
         )
     }
 
+    /// The name a connection's only database goes by, for a connection whose
+    /// tree has no Database node (a single-file database): its schema tree
+    /// hangs directly from the connection, so the connection is where its
+    /// whole-schema entries belong. `None` when the connection lists databases
+    /// (those entries live on the Database nodes) or its schema is not loaded.
+    pub(super) fn single_database_name(&self, item_id: &str, cx: &App) -> Option<String> {
+        let profile_id = Self::extract_profile_id_from_item(item_id)?;
+        let state = self.app_state.read(cx);
+        let schema = state.connections().get(&profile_id)?.schema.as_ref()?;
+        if !schema.is_relational() || !schema.databases().is_empty() {
+            return None;
+        }
+        schema
+            .current_database()
+            .map(str::to_owned)
+            .or_else(|| schema.schemas().first().map(|schema| schema.name.clone()))
+    }
+
     pub(super) fn is_relational_with_fk_support(&self, item_id: &str, cx: &App) -> bool {
         let Some(profile_id) = Self::extract_profile_id_from_item(item_id) else {
             return false;
@@ -3487,6 +3515,96 @@ mod menu_availability_tests {
             *events.lock().expect("events"),
             vec!["design:main".to_string(), "edit:public.orders".to_string()]
         );
+    }
+
+    #[gpui::test]
+    async fn a_connection_without_database_nodes_offers_design_schema_on_its_own_node(
+        cx: &mut TestAppContext,
+    ) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let connection = AdapterFakeConnection::lazy();
+        connection.set_code_gen(CodeGenCapabilities::CREATE_TABLE);
+        connect_profile(&state, cx, profile_id, connection, None);
+        let sidebar = cx.add_window(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let sidebar_entity = sidebar.root(cx).expect("sidebar root");
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let _recorder = cx.update(|cx| {
+            cx.new(|cx| {
+                let events = events.clone();
+                cx.subscribe(&sidebar_entity, move |_, _, event: &SidebarEvent, _| {
+                    if let SidebarEvent::DesignSchema { database, .. } = event {
+                        events.lock().expect("events").push(database.clone());
+                    }
+                })
+                .detach();
+                RecorderView
+            })
+        });
+        let profile_item = SchemaNodeId::Profile { profile_id }.to_string();
+
+        let without_schema = |sidebar: &mut Sidebar, cx: &mut Context<Sidebar>| {
+            let items =
+                sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx);
+            menu_row(&items, "Design schema…").is_some()
+        };
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                assert!(!without_schema(sidebar, cx), "nothing loaded yet");
+            })
+            .expect("sidebar alive");
+
+        state.update(cx, |state, _| {
+            state
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connected")
+                .schema = Some(dbflux_core::SchemaSnapshot::relational(
+                dbflux_core::RelationalSchema {
+                    databases: Vec::new(),
+                    current_database: Some("main".into()),
+                    schemas: Vec::new(),
+                    tables: Vec::new(),
+                    views: Vec::new(),
+                },
+            ));
+        });
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                let items =
+                    sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx);
+                let row = menu_row(&items, "Design schema…").expect("design schema row");
+                assert!(row.is_selectable());
+                sidebar.run_menu_action(ContextMenuAction::DesignSchema, profile_item.clone(), cx);
+            })
+            .expect("sidebar alive");
+        cx.run_until_parked();
+        assert_eq!(*events.lock().expect("events"), vec!["main".to_string()]);
+
+        state.update(cx, |state, _| {
+            let connected = state
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connected");
+            if let Some(dbflux_core::DataStructure::Relational(schema)) = connected
+                .schema
+                .as_mut()
+                .map(|schema| &mut schema.structure)
+            {
+                schema.databases = vec![dbflux_core::DatabaseInfo {
+                    name: "main".into(),
+                    is_current: true,
+                }];
+            }
+        });
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                assert!(
+                    !without_schema(sidebar, cx),
+                    "a connection that lists databases keeps the entry on them"
+                );
+            })
+            .expect("sidebar alive");
     }
 
     struct RecorderView;

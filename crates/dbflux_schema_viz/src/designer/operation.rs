@@ -22,8 +22,8 @@ pub struct CheckDefinition {
     pub expression: String,
 }
 
-/// One user edit. Tables are addressed by their current name; there is no
-/// table rename.
+/// One user edit. Tables are addressed by their current name. Only a table
+/// created in this changeset can be renamed: the diff has no table rename.
 #[derive(Debug, Clone)]
 pub enum DesignOperation {
     AddTable {
@@ -32,6 +32,12 @@ pub enum DesignOperation {
     },
     DropTable {
         table: TableRef,
+    },
+    /// Renames a table created in this changeset, and the foreign keys of the
+    /// changeset that reference it.
+    RenameNewTable {
+        table: TableRef,
+        to: String,
     },
     AddColumn {
         table: TableRef,

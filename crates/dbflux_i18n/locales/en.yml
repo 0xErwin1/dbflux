@@ -4936,8 +4936,23 @@ palette:
       name: "Open pane actions…"
     analyze_dump_file:
       name: "Analyze database dump…"
+    schema_toggle_edit:
+      name: "Schema: Switch between View and Edit"
+    schema_add_table:
+      name: "Schema: Add table"
+    schema_add_column:
+      name: "Schema: Add column"
+    schema_foreign_key:
+      name: "Schema: Create foreign key"
+    schema_rename_table:
+      name: "Schema: Rename table"
+    schema_review_changes:
+      name: "Schema: Review changes"
+    schema_discard_changes:
+      name: "Schema: Discard changes"
   category:
     editor: Editor
+    schema: Schema
     tabs: Tabs
     results: Results
     connections: Connections
@@ -5409,6 +5424,7 @@ settings:
       schema_foreign_key: Create foreign key
       schema_discard_changes: Discard schema changes
       schema_add_constraint: "Add constraint"
+      schema_rename_table: "Rename table"
       schema_revert_row: "Revert row"
       extend_select_left: Extend selection left
       extend_select_right: Extend selection right

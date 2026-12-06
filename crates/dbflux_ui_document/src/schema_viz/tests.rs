@@ -1270,6 +1270,85 @@ fn loader_uses_the_schema_when_no_database_was_passed() {
     );
 }
 
+/// A driver with an implicit schema reports `None` on its table details while
+/// the sidebar names the same tables with the default schema: both must land on
+/// one identity, or the focused graph has no node for the requested table.
+#[test]
+fn loader_unifies_an_implicit_schema_with_the_requested_one() {
+    let mut source = FakeSource::new();
+    source.tables.insert(
+        (Some("main".to_owned()), "orders".to_owned()),
+        per_table_response(
+            "orders",
+            None,
+            vec![
+                plain_column("id", true),
+                plain_column("customers_id", false),
+            ],
+            vec![],
+            vec![ForeignKeyInfo {
+                name: "fk_orders_customers".to_owned(),
+                columns: vec!["customers_id".to_owned()],
+                referenced_table: "customers".to_owned(),
+                referenced_schema: None,
+                referenced_columns: vec!["id".to_owned()],
+                on_delete: None,
+                on_update: None,
+            }],
+        ),
+    );
+    source.tables.insert(
+        (None, "customers".to_owned()),
+        per_table_response(
+            "customers",
+            None,
+            vec![plain_column("id", true)],
+            vec![],
+            vec![],
+        ),
+    );
+    source.tables.insert(
+        (Some("main".to_owned()), "customers".to_owned()),
+        per_table_response(
+            "customers",
+            None,
+            vec![plain_column("id", true)],
+            vec![],
+            vec![],
+        ),
+    );
+
+    let result = SchemaVizDocument::load_focused_schema_blocking(
+        None,
+        SchemaVizMode::Focused {
+            table: "orders".to_owned(),
+            schema: Some("main".to_owned()),
+        },
+        &source,
+        Arc::new(CancelToken::new()),
+    )
+    .expect("the focused load succeeds");
+
+    assert!(
+        result
+            .tables
+            .iter()
+            .all(|table| table.schema.as_deref() == Some("main")),
+        "every table carries the requested schema: {:?}",
+        result
+            .tables
+            .iter()
+            .map(|table| (&table.name, &table.schema))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(result.graph.node_count(), 2, "focal table and its neighbor");
+    assert_eq!(
+        result.graph.edge_count(),
+        1,
+        "the implicit-schema key still links them"
+    );
+}
+
 /// The database is still required when there is no schema to stand in for it:
 /// a whole-database diagram has nothing else to name its metadata calls after.
 #[test]

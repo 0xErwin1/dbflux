@@ -248,6 +248,7 @@ impl SchemaVizDocument {
                                 Some(pan) => doc.pan_offset = pan,
                                 None => doc.pending_fit = true,
                             }
+                            doc.close_orphaned_inspector(cx);
                             doc.rebuild_designer_after_reload(cx);
                         }
                         Err(msg) => {

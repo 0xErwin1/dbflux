@@ -26,6 +26,7 @@ impl EditInspector {
     pub(super) fn render_header(
         &self,
         model: &TableModel,
+        editing: Option<&super::super::state::CellEdit>,
         theme: &gpui_component::Theme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -57,16 +58,7 @@ impl EditInspector {
                             .size(SchemaInspectorMetrics::HEADER_ICON)
                             .color(ChromeColors::tint(theme)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(dbflux_components::fonts::editor_family(cx))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(ChromeColors::strong(theme))
-                            .child(name),
-                    )
+                    .child(self.render_table_name(model, name, editing, theme, cx))
                     .when(model.changes > 0, |row| {
                         row.child(marker_chip(
                             crate::labels::schema_edit_changes(model.changes),
@@ -97,6 +89,37 @@ impl EditInspector {
                             crate::labels::schema_inspector_constraints(model.constraints.len())
                     )),
             )
+    }
+
+    /// The table's name in the header. A table created in this changeset has a
+    /// name the user can change: pressing it (or `r` in the inspector) opens
+    /// an input there; an existing table's name is plain text.
+    fn render_table_name(
+        &self,
+        model: &TableModel,
+        name: String,
+        editing: Option<&super::super::state::CellEdit>,
+        theme: &gpui_component::Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let cell = div().id("schema-inspector-table-name").flex_1().min_w_0();
+        let open = editing.filter(|edit| edit.field == CellField::TableName);
+        if let (Some(edit), Some(input)) = (open, self.cell_input.as_ref()) {
+            return cell.child(Input::new(input).small().w_full().error(edit.error.clone()));
+        }
+
+        let cell = cell
+            .truncate()
+            .font_family(dbflux_components::fonts::editor_family(cx))
+            .font_weight(FontWeight::BOLD)
+            .text_color(ChromeColors::strong(theme))
+            .child(name);
+        if !model.is_new_table {
+            return cell;
+        }
+        cell.on_click(cx.listener(|this, _, _, cx| {
+            this.update_document(cx, |document, cx| document.begin_table_name_edit(cx));
+        }))
     }
 
     #[expect(

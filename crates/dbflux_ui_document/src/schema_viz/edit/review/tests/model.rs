@@ -8,7 +8,9 @@ use crate::schema_diff::apply::TableLevelAction;
 use crate::schema_diff::changeset::{ChangesetDriver, analyze_changeset_with};
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::edit::review::ReviewGrouping;
-use crate::schema_viz::edit::review::model::{Blocked, ReviewModel, RowKind, WholeTable};
+use crate::schema_viz::edit::review::model::{
+    Blocked, ReviewModel, RowKind, WholeTable, terminated,
+};
 use crate::schema_viz::edit::review::panel::display_order;
 
 struct Recording;
@@ -518,4 +520,17 @@ fn the_risk_of_rows_the_diff_has_no_change_for_matches_the_diff_classification()
         .find(|row| row.kind == RowKind::Dependent)
         .unwrap();
     assert_eq!(dependent_row.risk, diff_risk_of_replaced_key);
+}
+
+#[test]
+fn a_statement_is_terminated_once() {
+    assert_eq!(
+        terminated("CREATE TABLE t (id int)"),
+        "CREATE TABLE t (id int);"
+    );
+    assert_eq!(
+        terminated("CREATE TABLE t (id int);"),
+        "CREATE TABLE t (id int);"
+    );
+    assert_eq!(terminated("DROP TABLE t;  \n"), "DROP TABLE t;");
 }

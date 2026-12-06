@@ -318,6 +318,209 @@ fn a_new_column_opens_its_name_then_its_type_for_editing(cx: &mut TestAppContext
     assert_eq!(harness.pending(), 1, "one added column");
 }
 
+/// The inspector as the rail mounts it, so the cell editors are real inputs.
+fn mount_inspector(harness: &mut Harness<'_>) {
+    let document = harness.document.clone();
+    let host = harness.host.clone();
+    harness.window.update(|_, cx| {
+        let inspector = cx.new(|cx| EditInspector::new(document.downgrade(), cx));
+        host.update(cx, |host, cx| {
+            host.inspector = Some(inspector.into());
+            cx.notify();
+        });
+    });
+    harness.with(|document, _, cx| {
+        document.open_schema_inspector(petgraph::graph::NodeIndex::new(1), cx)
+    });
+    harness.window.run_until_parked();
+}
+
+#[gpui::test]
+fn the_type_editor_of_a_new_column_opens_on_its_type_not_its_name(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+
+    harness.with(|document, _, cx| document.add_column(cx));
+    harness.window.run_until_parked();
+    harness.window.simulate_input("total");
+    harness.window.simulate_keystrokes("enter");
+    harness.window.run_until_parked();
+
+    let editing = harness
+        .read(|document| document.edit.inspector.editing.clone())
+        .expect("the type is next");
+    assert_eq!(
+        (editing.column.as_str(), editing.field),
+        ("total", CellField::Type)
+    );
+    assert_eq!(
+        editing.text, "text",
+        "the editor holds the column's type, not the name just typed"
+    );
+
+    harness.window.simulate_keystrokes("enter");
+    harness.window.run_until_parked();
+    assert_eq!(harness.column("total").type_name, "text");
+    assert_eq!(harness.pending(), 1, "one added column");
+}
+
+#[gpui::test]
+fn a_refused_edit_keeps_its_reason_while_the_widget_syncs(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+
+    harness.with(|document, _, cx| document.begin_cell_edit("ref", CellField::Name, cx));
+    harness.window.run_until_parked();
+    harness.window.simulate_input("customer_id");
+    harness.window.simulate_keystrokes("enter");
+    harness.window.run_until_parked();
+
+    let editing = harness
+        .read(|document| document.edit.inspector.editing.clone())
+        .expect("a refused name keeps the editor open");
+    assert_eq!(editing.text, "customer_id");
+    assert!(
+        editing
+            .error
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty()),
+        "the designer's reason stays under the cell: {editing:?}"
+    );
+    assert_eq!(harness.pending(), 0, "nothing was staged");
+}
+
+#[gpui::test]
+fn opening_a_cell_with_the_keyboard_gives_its_input_the_focus(cx: &mut TestAppContext) {
+    use dbflux_app::keymap::{Command, ContextId};
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+
+    harness.with(|document, _, cx| document.focus_inspector(cx));
+    harness.window.run_until_parked();
+    harness.with(|document, window, cx| {
+        document.dispatch_inspector_command(Command::SelectNext, window, cx);
+        document.dispatch_inspector_command(Command::SelectPrev, window, cx);
+        document.dispatch_inspector_command(Command::Execute, window, cx);
+    });
+    harness.window.run_until_parked();
+    assert_eq!(context(&mut harness), ContextId::TextInput);
+
+    harness.window.simulate_input("x");
+    harness.window.simulate_keystrokes("tab space");
+    harness.window.run_until_parked();
+
+    let (editing, cell, row) = harness.read(|document| {
+        (
+            document.edit.inspector.editing.clone(),
+            document.edit.inspector.cell,
+            document.edit.inspector.row,
+        )
+    });
+    let editing = editing.expect("the cell is still open");
+    assert_eq!(editing.field, CellField::Name);
+    assert!(
+        editing.text.starts_with('x') && editing.text.ends_with(' '),
+        "typing, Tab and Space go to the input: {:?}",
+        editing.text
+    );
+    assert_eq!((row, cell), (0, 0), "the grid cursor did not move");
+}
+
+#[gpui::test]
+fn a_new_table_opens_its_name_for_editing_and_follows_a_rename(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+
+    harness.with(|document, _, cx| document.add_table(cx));
+    harness.window.run_until_parked();
+
+    let editing = harness
+        .read(|document| document.edit.inspector.editing.clone())
+        .expect("n opens the name of the new table");
+    assert_eq!(
+        (editing.field, editing.text.as_str()),
+        (CellField::TableName, "new_table")
+    );
+    assert_eq!(
+        context(&mut harness),
+        dbflux_app::keymap::ContextId::TextInput
+    );
+
+    harness.window.simulate_input("teams");
+    harness.window.simulate_keystrokes("enter");
+    harness.window.run_until_parked();
+
+    let (selected, inspected, editing, names) = harness.read(|document| {
+        (
+            document.selected_table_ref(),
+            document.edit.inspector.table.clone(),
+            document.edit.inspector.editing.clone(),
+            document
+                .edit
+                .designer
+                .as_ref()
+                .expect("designer")
+                .desired_tables()
+                .into_iter()
+                .map(|table| table.name)
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert!(editing.is_none(), "the name is staged: {editing:?}");
+    assert_eq!(selected.map(|table| table.name).as_deref(), Some("teams"));
+    assert_eq!(inspected.map(|table| table.name).as_deref(), Some("teams"));
+    assert!(names.contains(&"teams".to_owned()) && !names.contains(&"new_table".to_owned()));
+    assert_eq!(harness.pending(), 1, "still one new table");
+}
+
+#[gpui::test]
+fn a_refused_table_name_keeps_the_editor_open_with_the_reason(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    harness.with(|document, _, cx| document.add_table(cx));
+    harness.window.run_until_parked();
+
+    harness.window.simulate_input("customers");
+    harness.window.simulate_keystrokes("enter");
+    harness.window.run_until_parked();
+
+    let editing = harness
+        .read(|document| document.edit.inspector.editing.clone())
+        .expect("a refused name keeps the editor open");
+    assert_eq!(editing.field, CellField::TableName);
+    assert!(
+        editing
+            .error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("already exists"))
+    );
+}
+
+#[gpui::test]
+fn an_existing_table_cannot_be_renamed_from_the_inspector(cx: &mut TestAppContext) {
+    use dbflux_app::keymap::Command;
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    harness.with(|document, _, cx| document.focus_inspector(cx));
+    harness.window.run_until_parked();
+
+    let (editing, toast) = harness.with(|document, window, cx| {
+        document.dispatch_inspector_command(Command::SchemaRenameTable, window, cx);
+        (
+            document.edit.inspector.editing.clone(),
+            document.pending_toast.take().map(|toast| toast.message),
+        )
+    });
+    assert!(editing.is_none());
+    assert_eq!(
+        toast.as_deref(),
+        Some("renaming existing tables is not supported")
+    );
+    assert_eq!(harness.pending(), 0);
+}
+
 #[gpui::test]
 fn the_pending_text_uses_the_right_plural(cx: &mut TestAppContext) {
     assert_eq!(
@@ -1036,6 +1239,62 @@ fn discarding_the_changes_clears_the_inspector_of_a_vanished_table(cx: &mut Test
     press_every_table_key(&mut harness);
     assert_eq!(harness.pending(), 0);
     assert_eq!(harness.node_count(), 2);
+}
+
+/// Counts the times the document asks the workspace to close the rail.
+fn count_rail_closes(harness: &mut Harness<'_>) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let closes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let document = harness.document.clone();
+    let seen = closes.clone();
+    harness.window.update(|_, cx| {
+        cx.subscribe(
+            &document,
+            move |_, event: &crate::handle::DocumentEvent, _| {
+                if matches!(event, crate::handle::DocumentEvent::CloseInspector) {
+                    seen.set(seen.get() + 1);
+                }
+            },
+        )
+        .detach();
+    });
+    closes
+}
+
+#[gpui::test]
+fn the_inspector_island_closes_when_its_table_no_longer_exists(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    let closes = count_rail_closes(&mut harness);
+    harness.with(|document, _, cx| document.add_table(cx));
+    harness.with(|document, _, cx| document.focus_inspector(cx));
+    assert!(
+        harness.read(|document| document.schema_inspector_title.is_some()),
+        "the island is open on the new table"
+    );
+
+    harness.with(|document, _, cx| document.undo_edit(cx));
+    assert!(
+        harness.read(|document| document.schema_inspector_title.is_none()),
+        "undo removed the table, so the island has nothing to show"
+    );
+    assert_eq!(closes.get(), 1, "the workspace is asked to close the rail");
+}
+
+#[gpui::test]
+fn the_inspector_island_closes_when_the_selection_is_gone_after_a_reload(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    let closes = count_rail_closes(&mut harness);
+    harness.with(|document, _, cx| document.focus_inspector(cx));
+    assert!(harness.read(|document| document.schema_inspector_title.is_some()));
+
+    harness.with(|document, _, cx| {
+        document.selected_node = None;
+        document.close_orphaned_inspector(cx);
+    });
+    assert!(harness.read(|document| document.schema_inspector_title.is_none()));
+    assert_eq!(closes.get(), 1);
+
+    harness.with(|document, _, cx| document.close_orphaned_inspector(cx));
+    assert_eq!(closes.get(), 1, "a closed island is not closed again");
 }
 
 #[gpui::test]

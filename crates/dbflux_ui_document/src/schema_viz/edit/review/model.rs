@@ -17,6 +17,17 @@ use crate::schema_diff::apply::{ExecutorError, TableLevelAction};
 use crate::schema_diff::changeset::{ChangesetAnalysis, qualified};
 use crate::schema_diff::diff_source::RiskBadge;
 
+/// A statement as it is shown: terminated by exactly one `;`, whether or not
+/// the generator already ended it with one.
+pub(in crate::schema_viz) fn terminated(statement: &str) -> String {
+    let trimmed = statement.trim_end();
+    if trimmed.ends_with(';') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed};")
+    }
+}
+
 /// A whole-table action, which marks its group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::schema_viz) enum WholeTable {

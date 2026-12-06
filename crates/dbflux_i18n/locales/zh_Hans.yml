@@ -4936,8 +4936,23 @@ palette:
       name: 打开面板操作…
     analyze_dump_file:
       name: 分析数据库转储…
+    schema_toggle_edit:
+      name: "架构: 在查看和编辑之间切换"
+    schema_add_table:
+      name: "架构: 添加表"
+    schema_add_column:
+      name: "架构: 添加列"
+    schema_foreign_key:
+      name: "架构: 创建外键"
+    schema_rename_table:
+      name: "架构: 重命名表"
+    schema_review_changes:
+      name: "架构: 查看更改"
+    schema_discard_changes:
+      name: "架构: 放弃更改"
   category:
     editor: 编辑器
+    schema: 架构
     tabs: 标签页
     results: 结果
     connections: 连接
@@ -5409,6 +5424,7 @@ settings:
       schema_foreign_key: 创建外键
       schema_discard_changes: 放弃架构变更
       schema_add_constraint: "添加约束"
+      schema_rename_table: "重命名表"
       schema_revert_row: "还原行"
       extend_select_left: 向左扩展选区
       extend_select_right: 向右扩展选区

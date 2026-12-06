@@ -13,6 +13,9 @@ pub enum DesignError {
     #[error("table {} no longer exists in the database", table_label(.table))]
     TableVanished { table: TableRef },
 
+    #[error("renaming existing tables is not supported")]
+    ExistingTableRename { table: TableRef },
+
     #[error("table {} already exists", table_label(.table))]
     DuplicateTable { table: TableRef },
 

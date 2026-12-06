@@ -341,7 +341,7 @@ impl SchemaVizDocument {
         }
 
         match source.table_details(database, schema, name) {
-            Ok(details) => LoadedRelation::Loaded(details),
+            Ok(details) => LoadedRelation::Loaded(normalize_table_identity(details, schema)),
             Err(error) => LoadedRelation::Failed(error),
         }
     }
@@ -716,4 +716,33 @@ impl SchemaVizDocument {
             _ => true,
         }
     }
+}
+
+/// Gives a table read from the driver the identity it was requested under.
+///
+/// A driver with an implicit schema reports `None` on its table details and on
+/// the foreign keys that point inside the same namespace, while the sidebar
+/// names the same tables with the schema they are listed under. The request
+/// names the identity, so a table that reports no schema takes the requested
+/// one, and so do its keys that name none; otherwise the graph, the focused
+/// lookup and the designer disagree on what a table is. A table that reports
+/// its own schema is left as the driver said.
+pub(super) fn normalize_table_identity(
+    mut table: TableInfo,
+    requested_schema: Option<&str>,
+) -> TableInfo {
+    let (None, Some(requested)) = (table.schema.as_ref(), requested_schema) else {
+        return table;
+    };
+
+    table.schema = Some(requested.to_owned());
+    if let Some(foreign_keys) = table.foreign_keys.as_mut() {
+        for foreign_key in foreign_keys
+            .iter_mut()
+            .filter(|foreign_key| foreign_key.referenced_schema.is_none())
+        {
+            foreign_key.referenced_schema = Some(requested.to_owned());
+        }
+    }
+    table
 }

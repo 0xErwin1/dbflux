@@ -15,6 +15,9 @@ pub(super) fn apply_operation(
     match operation {
         DesignOperation::AddTable { schema, name } => tables::add_table(state, schema, name),
         DesignOperation::DropTable { table } => tables::drop_table(state, &table),
+        DesignOperation::RenameNewTable { table, to } => {
+            tables::rename_new_table(state, &table, to)
+        }
         DesignOperation::SetIdentity { table, identity } => {
             tables::set_identity(state, &table, identity)
         }
