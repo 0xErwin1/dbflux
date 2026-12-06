@@ -105,6 +105,8 @@ Cuando el árbol recibe el foco sin ninguna fila seleccionada, se vuelve a selec
 | `Ctrl+s` / `Cmd+s`             | Guardar query                            |
 | `Ctrl+Shift+s` / `Cmd+Shift+s` | Guardar archivo como                     |
 | `Ctrl+/` / `Cmd+/`             | Alternar comentario de línea             |
+| `Ctrl+Shift+f` / `Cmd+Option+l` | Formatear la selección, o el statement bajo el cursor |
+| `Ctrl+Alt+j` / `Cmd+j` | Insertar snippet (abre el selector de snippets) |
 | `Shift+F10`                    | Abrir el menú de acciones del panel      |
 | `Enter`                        | Enfocar / ejecutar                       |
 
@@ -133,6 +135,11 @@ texto. `Enter`, o escribir cualquier otro carácter, conserva la sugerencia
 insertada y cierra el menú; `Escape` restaura la palabra escrita. Todo el ciclo
 es un único paso de deshacer.
 
+Mientras se completa un snippet y no hay un menú de sugerencias abierto, `Tab` /
+`Shift+Tab` pasan al campo siguiente / anterior del snippet en lugar de indentar.
+`Tab` en el último campo, o `Escape`, termina el snippet. Con un menú de
+sugerencias abierto, `Tab` sigue recorriendo sus sugerencias.
+
 La barra de acciones del borde izquierdo del editor también es un menú. `Shift+F10` abre el menú de **acciones
 del panel** desde el texto del editor, en cualquier modo de Vim y sin Vim.
 `Ctrl+k` mueve el foco a la barra de contexto de ejecución, donde `m` (o
@@ -140,8 +147,8 @@ del panel** desde el texto del editor, en cualquier modo de Vim y sin Vim.
 controles de conexión, así que su barra de contexto solo contiene un botón
 **Acciones**, que `Ctrl+k` enfoca y que se pulsa con `Enter`, `m` o un clic. El
 menú lista Ejecutar (Cancelar mientras corre una query), Ejecutar en
-una pestaña nueva, Guardar, Formatear, Historial de consultas, Explicar y
-Gráfico, cada una con su atajo cuando lo tiene. Muévete con `j` / `k` y elige con
+una pestaña nueva, Guardar, Formatear, Ir al error de la consulta (habilitado
+mientras hay un error marcado), Historial de consultas, Explicar y Gráfico, cada una con su atajo cuando lo tiene. Muévete con `j` / `k` y elige con
 `Enter`, como en cualquier [menú contextual](#menú-contextual); `Escape` lo
 cierra. Mientras la consulta tiene resultados, el menú sigue con la cabecera de
 resultados: Actualizar y el intervalo de actualización automática, Pestaña de
@@ -372,6 +379,17 @@ donde se cambian como cualquier otro atajo. Al grabar teclas que empiezan por
 la tecla líder se guarda la propia líder, mostrada como `Leader`, así que el
 atajo sigue a la tecla líder cuando esta cambia.
 
+**Pistas de teclas.** Un momento después de pulsar la tecla líder (200 ms por
+defecto), una pista lista las teclas que pueden seguir y el comando que ejecuta
+cada una, leídas del mapa de teclas vigente, así que los atajos que cambiaste
+aparecen tal como los dejaste. Mientras la pista está abierta, la espera de un
+segundo queda en pausa, así que permanece hasta que pulses la siguiente tecla;
+cualquier tecla que no continúe la secuencia la cierra. Desactívala, elige su
+estilo (Isla, Barra o Esquina), su retardo y su orden, o muéstrala para
+cualquier secuencia pendiente (como `d d` en la cuadrícula de resultados) en
+**Settings → Keybindings → Key hints**. Consulta
+[Configuración](SETTINGS.md#keybindings).
+
 **Editores de solo lectura** (definiciones de rutinas): aceptan los
 movimientos, `yy` y `y` con movimiento; `x`, `r`, `R`, `o`, `O`, `p`, `P`, `Ctrl+Shift+V`, `dd`, `cc`, `c` / `d` con movimiento, `c` en Visual y `u`
 no hacen nada. Borrar tampoco modifica el portapapeles.
@@ -589,6 +607,16 @@ El panel de tareas está debajo de los documentos y empieza colapsado. Colapsado
 La tarea seleccionada se resalta mientras el panel tiene el foco; hacer clic en una fila también la selecciona. El menú de acciones lista **Mostrar salida**, **Cancelar tarea** y **Descartar** de la tarea seleccionada, y después **Limpiar terminadas** y **Ocultar el panel de tareas**, cada una con su atajo; se maneja con las teclas del menú contextual. **Borrar tareas terminadas** también está en la paleta de comandos.
 
 **Cancelar tarea** solo se ofrece para el trabajo que se detiene al cancelarlo, como una consulta, una exportación o un escaneo de claves. Una escritura ya enviada al servidor, una lectura de clave o una única consulta de metadatos llega hasta el final y no muestra cancelar.
+
+Cada fila dice "destino · tipo": la conexión para la que corre la tarea y lo que hace, por ejemplo `prod-pg · Conectar` o `staging · Cambiar de base de datos: analytics`. Un drop nombra su objeto (`prod-pg · DROP TABLE users`), y una conexión probada antes de guardarla muestra el nombre escrito en el formulario. Una tarea sin conexión conserva su propia descripción.
+
+**Cancelando.** Cancelar una tarea no significa que se haya detenido. Una tarea cuyo worker debe confirmar muestra **Cancelando…** con el motivo "Cancelación solicitada. Esperando a que el trabajo confirme que se detuvo.", su botón de cancelar queda deshabilitado, y pasa a **Cancelada** solo cuando el trabajo realmente se detuvo; si termina o falla antes, muestra eso. Una tarea que se está cancelando sigue contando como trabajo en curso.
+
+**Cuando cancelar está deshabilitado.** Una tarea que no se puede detener sigue corriendo y dice por qué bajo su fila: una sentencia ya enviada al servidor ("La sentencia ya se envió al servidor y ya no se puede cancelar."), cambios aplicados sin transacción ("Los cambios se aplican sin transacción y ya no se pueden cancelar."), o un driver que no admite cancelar un comando en ejecución ("`<driver>` no admite cancelar un comando en ejecución."). Pulsar `c` sobre una tarea así no hace nada.
+
+**Etapas.** Una tarea formada por pasos, como una conexión con sus hooks, los muestra bajo la fila del padre como **En espera**, en curso, **Con error** o **Cancelada**. Cancelar al padre pide cancelar todas las etapas. Una etapa que no puede detenerse rechaza la petición, sigue en curso y mantiene al padre en cancelación hasta que termine. Una etapa registrada como pendiente que no había empezado muestra **No iniciada**. Una etapa con error muestra su error bajo su fila, y cualquier otra etapa muestra ahí su salida. Los hooks que la conexión aún no había alcanzado no tienen fila.
+
+La barra de estado muestra un chip **N cancelando** junto a los contadores de en curso y fallidas mientras alguna tarea se cancela; el encabezado del panel también las cuenta.
 
 ## Centro de notificaciones
 
@@ -892,6 +920,9 @@ Mientras un campo de texto o un desplegable abierto tiene el foco, estas teclas 
 | `Ctrl+Enter` / `Cmd+Enter` | Ejecutar la consulta |
 | `Ctrl+Shift+Enter` / `Cmd+Shift+Enter` | Ejecutar la consulta en una pestaña nueva |
 | `Ctrl+Shift+z` | Rehacer (Linux y Windows; macOS usa `Cmd+Shift+z`) |
+| `Ctrl+Insert` | Copiar la selección (Linux y Windows) |
+| `Shift+Insert` | Pegar (Linux y Windows) |
+| `Shift+Delete` | Cortar la selección, o borrar el carácter siguiente si no hay nada seleccionado (Linux y Windows). En un campo de contraseña borra la selección sin copiarla |
 
 Mientras escribes en un campo de texto fuera de un diálogo, como la búsqueda de
 la sidebar o la barra de contexto de ejecución, los atajos globales que llevan

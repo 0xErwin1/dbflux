@@ -114,6 +114,43 @@ fn mysql_fetch_dependents_lists_views_and_foreign_key_children() -> Result<(), D
     })
 }
 
+/// A database or table named like an injected statement is only a name: browsing
+/// its indexes and switching to it must not run the statement planted in it.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_crafted_database_and_table_names_do_not_run_sql() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri.clone())?;
+
+        let crafted_table = "zz`;CREATE TABLE testdb.injected_tbl (id INT)#";
+        let crafted_database = "real`;CREATE TABLE testdb.injected_db (id INT)#";
+
+        let mut setup =
+            mysql::Conn::new(uri.as_str()).map_err(|e| DbError::query_failed(e.to_string()))?;
+        for statement in [
+            format!(
+                "CREATE TABLE testdb.`{}` (id INT, KEY idx_id (id))",
+                crafted_table.replace('`', "``")
+            ),
+            format!("CREATE DATABASE `{}`", crafted_database.replace('`', "``")),
+        ] {
+            setup
+                .query_drop(statement)
+                .map_err(|e| DbError::query_failed(e.to_string()))?;
+        }
+
+        let details = connection.table_details("testdb", None, crafted_table)?;
+        assert_eq!(details.name, crafted_table);
+        connection.set_active_database(Some(crafted_database))?;
+
+        let injected: Vec<String> = setup
+            .query("SHOW TABLES FROM testdb LIKE 'injected%'")
+            .map_err(|e| DbError::query_failed(e.to_string()))?;
+        assert!(injected.is_empty(), "planted statement ran: {injected:?}");
+        Ok(())
+    })
+}
+
 /// The text type MySQL uses for an untyped column holds a value longer than
 /// `TEXT`'s 65,535-byte limit, in strict mode.
 #[test]
@@ -524,6 +561,334 @@ fn mysql_explain() -> Result<(), DbError> {
         let table_ref = TableRef::new("explain_test");
         let result = connection.explain(&ExplainRequest::new(table_ref))?;
         assert!(!result.rows.is_empty() || result.text_body.is_some());
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_query_plan_is_structured_and_never_runs_the_statement() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        connection.set_active_database(Some("testdb"))?;
+
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_test (id INT PRIMARY KEY, name VARCHAR(20), KEY idx_name (name))",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO plan_test (id, name) VALUES (1, 'kept')",
+        ))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "SELECT * FROM plan_test WHERE name = 'kept'",
+        ))?;
+        assert_eq!(plan.raw_format, dbflux_core::PlanFormat::Json);
+        assert_eq!(plan.roots.len(), 1);
+        let table = &plan.roots[0].children[0];
+        assert_eq!(table.relation.as_deref(), Some("plan_test"));
+        assert_eq!(table.index.as_deref(), Some("idx_name"));
+        assert!(plan.roots[0].estimated_total_cost.is_some());
+
+        connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "DELETE FROM plan_test WHERE id = 1",
+        ))?;
+        let remaining = connection.execute(&QueryRequest::new("SELECT count(*) FROM plan_test"))?;
+        assert_eq!(remaining.rows[0][0], Value::Int(1));
+
+        let multiple =
+            connection.query_plan(&dbflux_core::QueryPlanRequest::new("SELECT 1; SELECT 2"));
+        assert!(multiple.is_err());
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_query_plan_never_runs_a_writing_stored_function() -> Result<(), DbError> {
+    // MySQL 5.7 runs a stored function found in a derived table while explaining.
+    containers::with_mysql_57_url(|uri| {
+        let (connection, _) = connect_mysql(uri.clone())?;
+        connection.set_active_database(Some("testdb"))?;
+
+        connection.execute(&QueryRequest::new("CREATE TABLE fn_t1 (a INT)"))?;
+        connection.execute(&QueryRequest::new("CREATE TABLE fn_t2 (b INT)"))?;
+        connection.execute(&QueryRequest::new("INSERT INTO fn_t1 VALUES (1)"))?;
+
+        // The driver's statement splitter cannot create a function with a body.
+        let setup_opts = mysql::Opts::from_url(&uri)
+            .map_err(|e| DbError::query_failed(format!("setup options invalid: {e}")))?;
+        let mut setup = mysql::Conn::new(setup_opts)
+            .map_err(|e| DbError::query_failed(format!("setup connect failed: {e}")))?;
+        setup
+            .query_drop("SET GLOBAL log_bin_trust_function_creators = 1")
+            .map_err(|e| DbError::query_failed(format!("setup failed: {e}")))?;
+        setup
+            .query_drop("USE testdb")
+            .map_err(|e| DbError::query_failed(format!("setup failed: {e}")))?;
+        setup
+            .query_drop(
+                "CREATE FUNCTION fn_writer(i INT) RETURNS INT DETERMINISTIC MODIFIES SQL DATA \
+                 BEGIN INSERT INTO fn_t2 VALUES (i); RETURN i; END",
+            )
+            .map_err(|e| DbError::query_failed(format!("function setup failed: {e}")))?;
+
+        let outcome = connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "SELECT * FROM fn_t1 AS a1, (SELECT fn_writer(5)) AS a2",
+        ));
+        let written = connection.execute(&QueryRequest::new("SELECT COUNT(*) FROM fn_t2"))?;
+        assert_eq!(written.rows[0][0], Value::Int(0), "the function ran");
+        assert!(
+            outcome.is_err(),
+            "a plan that would run a writing function must be refused, got {outcome:?}"
+        );
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "INSERT INTO fn_t1 VALUES (2)",
+        ))?;
+        assert!(!plan.roots.is_empty());
+        let rows = connection.execute(&QueryRequest::new("SELECT COUNT(*) FROM fn_t1"))?;
+        assert_eq!(rows.rows[0][0], Value::Int(1));
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_query_plan_works_when_the_session_uses_json_format_version_2() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+        connection.set_active_database(Some("testdb"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE plan_v2 (id INT PRIMARY KEY, name VARCHAR(20))",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "SET SESSION explain_json_format_version = 2",
+        ))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::new(
+            "SELECT * FROM plan_v2 WHERE id = 1",
+        ))?;
+        assert!(!plan.roots.is_empty());
+        assert!(plan.raw.contains("query_block"), "{}", plan.raw);
+
+        let version = connection.execute(&QueryRequest::new(
+            "SELECT CAST(@@session.explain_json_format_version AS CHAR)",
+        ))?;
+        assert_eq!(version.rows[0][0], Value::Int(2));
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_analyzed_plan_reports_actuals() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        connection.set_active_database(Some("testdb"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE analyze_test (id INT PRIMARY KEY, name VARCHAR(20), KEY idx_name (name))",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO analyze_test VALUES (1, 'a'), (2, 'b'), (3, 'b'), (4, 'c')",
+        ))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::analyzed(
+            "SELECT * FROM analyze_test WHERE name = 'b'",
+        ))?;
+
+        assert_eq!(plan.raw_format, dbflux_core::PlanFormat::Text);
+        assert!(plan.execution_time.is_some());
+
+        let lookup = plan
+            .roots
+            .iter()
+            .find_map(|root| find_node(root, "analyze_test"))
+            .expect("a node reads analyze_test");
+        assert_eq!(lookup.actual_rows, Some(2.0));
+        assert_eq!(lookup.actual_loops, Some(1));
+        assert!(lookup.actual_startup_time.is_some());
+        assert!(lookup.actual_total_time.is_some());
+        assert!(lookup.estimated_rows.is_some());
+        assert_eq!(lookup.index.as_deref(), Some("idx_name"));
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_analyze_ignores_a_json_session_explain_format() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        connection.set_active_database(Some("testdb"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE analyze_format (id INT PRIMARY KEY)",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO analyze_format VALUES (1), (2)",
+        ))?;
+        connection.execute(&QueryRequest::new("SET SESSION explain_format = JSON"))?;
+
+        let plan = connection.query_plan(&dbflux_core::QueryPlanRequest::analyzed(
+            "SELECT * FROM analyze_format",
+        ))?;
+
+        let scan = plan
+            .roots
+            .iter()
+            .find_map(|root| find_node(root, "analyze_format"))
+            .expect("a node reads analyze_format");
+        assert_eq!(scan.actual_rows, Some(2.0));
+        assert!(scan.estimated_total_cost.is_some());
+
+        Ok(())
+    })
+}
+
+fn find_node<'plan>(
+    node: &'plan dbflux_core::PlanNode,
+    relation: &str,
+) -> Option<&'plan dbflux_core::PlanNode> {
+    if node.relation.as_deref() == Some(relation) {
+        return Some(node);
+    }
+
+    node.children
+        .iter()
+        .find_map(|child| find_node(child, relation))
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_analyze_refuses_a_write_and_leaves_the_row_unchanged() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        connection.set_active_database(Some("testdb"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE analyze_guard (id INT PRIMARY KEY, name VARCHAR(20))",
+        ))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO analyze_guard VALUES (1, 'kept')",
+        ))?;
+
+        for statement in [
+            "UPDATE analyze_guard SET name = 'changed' WHERE id = 1",
+            "DELETE FROM analyze_guard",
+            "WITH gone AS (SELECT 1) DELETE FROM analyze_guard",
+        ] {
+            let error = connection
+                .query_plan(&dbflux_core::QueryPlanRequest::analyzed(statement))
+                .expect_err("a write is refused");
+            assert_eq!(
+                error.to_string(),
+                "Analyze is only available for read statements; this statement is not a plain read, so only the estimate can run.",
+                "{statement}"
+            );
+        }
+
+        let rows = connection.execute(&QueryRequest::new("SELECT name FROM analyze_guard"))?;
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0][0], Value::Text("kept".to_string()));
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_analyze_cannot_leave_a_write_behind_through_a_stored_function() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri.clone())?;
+
+        connection.set_active_database(Some("testdb"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE side_effects (n INT) ENGINE=InnoDB",
+        ))?;
+        // The driver's statement splitter cannot create a compound-body
+        // function, so setup uses the text protocol.
+        let setup_opts = mysql::Opts::from_url(&uri)
+            .map_err(|e| DbError::query_failed(format!("setup options invalid: {e}")))?;
+        let mut setup = mysql::Conn::new(setup_opts)
+            .map_err(|e| DbError::query_failed(format!("setup connect failed: {e}")))?;
+        setup
+            .query_drop("SET GLOBAL log_bin_trust_function_creators = 1")
+            .map_err(|e| DbError::query_failed(format!("setup failed: {e}")))?;
+        setup
+            .query_drop(
+                "CREATE FUNCTION write_side_effect() RETURNS INT NOT DETERMINISTIC MODIFIES SQL DATA \
+                 BEGIN INSERT INTO side_effects VALUES (1); RETURN 1; END",
+            )
+            .map_err(|e| DbError::query_failed(format!("function setup failed: {e}")))?;
+
+        // Control: the classifier sees a plain SELECT, and without the
+        // read-only transaction the function does write.
+        connection.execute(&QueryRequest::new("SELECT write_side_effect()"))?;
+        let control =
+            connection.execute(&QueryRequest::new("SELECT count(*) FROM side_effects"))?;
+        assert_eq!(control.rows[0][0], Value::Int(1));
+        connection.execute(&QueryRequest::new("DELETE FROM side_effects"))?;
+
+        let outcome = connection.query_plan(&dbflux_core::QueryPlanRequest::analyzed(
+            "SELECT write_side_effect()",
+        ));
+        let error = outcome.expect_err("the server refuses the write");
+        assert!(
+            error.to_string().to_lowercase().contains("read only"),
+            "refused by the read-only transaction: {error}"
+        );
+
+        let after = connection.execute(&QueryRequest::new("SELECT count(*) FROM side_effects"))?;
+        assert_eq!(after.rows[0][0], Value::Int(0));
+
+        connection.execute(&QueryRequest::new("INSERT INTO side_effects VALUES (2)"))?;
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_analyze_inside_an_open_transaction_is_refused_and_keeps_it() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        connection.set_active_database(Some("testdb"))?;
+        connection.execute(&QueryRequest::new(
+            "CREATE TABLE analyze_tx (n INT) ENGINE=InnoDB",
+        ))?;
+        connection.execute(&QueryRequest::new("START TRANSACTION"))?;
+        connection.execute(&QueryRequest::new("INSERT INTO analyze_tx VALUES (1)"))?;
+
+        let error = connection
+            .query_plan(&dbflux_core::QueryPlanRequest::analyzed(
+                "SELECT * FROM analyze_tx",
+            ))
+            .expect_err("analyze is refused inside an open transaction");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot run inside an open transaction"),
+            "{error}"
+        );
+
+        let own = connection.execute(&QueryRequest::new("SELECT count(*) FROM analyze_tx"))?;
+        assert_eq!(
+            own.rows[0][0],
+            Value::Int(1),
+            "the open transaction survived"
+        );
+
+        connection.execute(&QueryRequest::new("ROLLBACK"))?;
+        let after = connection.execute(&QueryRequest::new("SELECT count(*) FROM analyze_tx"))?;
+        assert_eq!(after.rows[0][0], Value::Int(0));
 
         Ok(())
     })
@@ -1418,6 +1783,56 @@ fn mysql_decimal_values_keep_exact_precision() -> Result<(), DbError> {
         assert_eq!(row[1], Value::Decimal("99999999999999999999".to_string()));
         assert_eq!(row[2], Value::Decimal("1123.40".to_string()));
         assert_eq!(row[3], Value::Decimal("0.0001".to_string()));
+
+        Ok(())
+    })
+}
+
+/// A DDL `DEFAULT` rendered by the dialect for a non-ASCII text that also
+/// needs the hex path (it holds a quote and a backslash) is stored exactly,
+/// in a `latin1` column as well as a `utf8mb4` one.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_ddl_default_with_hex_literal_round_trips_through_latin1_and_utf8mb4() -> Result<(), DbError>
+{
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+        connection.set_active_database(Some("testdb"))?;
+
+        let input = "é'\\ü";
+        let literal = connection
+            .dialect()
+            .value_to_literal(&Value::Text(input.to_string()));
+        assert!(
+            literal.starts_with("_utf8mb4 X'"),
+            "the input must take the hex branch, got {literal}"
+        );
+
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE hex_default_roundtrip (\
+             id INT PRIMARY KEY, \
+             latin1_value VARCHAR(32) CHARACTER SET latin1 DEFAULT ({literal}), \
+             utf8_value VARCHAR(32) CHARACTER SET utf8mb4 DEFAULT ({literal}))"
+        )))?;
+        connection.execute(&QueryRequest::new(
+            "INSERT INTO hex_default_roundtrip (id) VALUES (1)",
+        ))?;
+
+        // HEX() of the UTF-8 conversion avoids any client-side charset decoding.
+        let result = connection.execute(&QueryRequest::new(
+            "SELECT HEX(CONVERT(latin1_value USING utf8mb4)), HEX(utf8_value) \
+             FROM hex_default_roundtrip WHERE id = 1",
+        ))?;
+        let expected_hex = hex::encode(input.as_bytes()).to_uppercase();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0], Value::Text(expected_hex.clone()));
+        assert_eq!(result.rows[0][1], Value::Text(expected_hex));
+
+        let values = connection.execute(&QueryRequest::new(
+            "SELECT latin1_value, utf8_value FROM hex_default_roundtrip WHERE id = 1",
+        ))?;
+        assert_eq!(values.rows[0][0], Value::Text(input.to_string()));
+        assert_eq!(values.rows[0][1], Value::Text(input.to_string()));
 
         Ok(())
     })

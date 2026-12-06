@@ -36,6 +36,10 @@ pub mod forms;
 
 pub mod icon;
 
+/// The key-hint overlay: the live keymap's bindings that continue the
+/// pending keystrokes, shown after a delay in one of three styles.
+pub mod key_hints;
+
 /// The keyboard-coverage rule as a reusable registry: a product fills in its
 /// surfaces, element ids and commands over its own keyboard vocabulary, and
 /// a rendered-frame check fails when a clickable element has no keyboard
@@ -51,6 +55,10 @@ pub mod keymap;
 /// users the whole keyboard surface.
 pub use bolt_keys as keys;
 pub mod modals;
+/// Product-agnostic motion: tokens' easing curves, the shared live clock for
+/// indicators, the entrance vocabulary, first-seen tracking and the
+/// interruptible slide. Everything honors reduced motion.
+pub mod motion;
 pub mod palette;
 pub mod primitives;
 pub mod selector;

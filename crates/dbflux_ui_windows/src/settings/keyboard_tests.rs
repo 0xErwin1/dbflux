@@ -5,7 +5,7 @@
 use super::hooks_section::{HookFocus, HookFormField};
 use super::keybindings_section::{KeybindingsListItem, KeybindingsSelection};
 use super::{ActiveSettingsSection, SettingsCoordinator, SettingsFocus, SettingsSectionId};
-use dbflux_app::keymap::Command;
+use dbflux_app::keymap::{Command, ContextId};
 use dbflux_core::{HookExecutionMode, ThemeSetting};
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_ui_base::AppStateEntity;
@@ -66,14 +66,18 @@ fn general_theme(
     window: &mut VisualTestContext,
 ) -> ThemeSetting {
     window.update(|_, cx| match &settings.read(cx).active_section_entity {
-        ActiveSettingsSection::General(section) => section.read(cx).gen_settings.theme,
+        ActiveSettingsSection::General(section) | ActiveSettingsSection::Appearance(section) => {
+            section.read(cx).gen_settings.theme
+        }
         _ => unreachable!("the general section is open"),
     })
 }
 
 fn general_cursor(settings: &Entity<SettingsCoordinator>, window: &mut VisualTestContext) -> usize {
     window.update(|_, cx| match &settings.read(cx).active_section_entity {
-        ActiveSettingsSection::General(section) => section.read(cx).gen_form_cursor,
+        ActiveSettingsSection::General(section) | ActiveSettingsSection::Appearance(section) => {
+            section.read(cx).gen_form_cursor
+        }
         _ => unreachable!("the general section is open"),
     })
 }
@@ -99,8 +103,8 @@ fn ctrl_h_and_ctrl_l_move_between_navigation_and_section(cx: &mut TestAppContext
 /// The theme row is a segmented field: Left and Right pick the choice next
 /// to the current one and stop at either end.
 #[gpui::test]
-fn arrows_move_the_choice_of_a_segmented_general_row(cx: &mut TestAppContext) {
-    let (settings, window) = open_settings(cx, SettingsSectionId::General);
+fn arrows_move_the_choice_of_a_segmented_appearance_row(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx, SettingsSectionId::Appearance);
     focus_content(&settings, window);
     assert_eq!(
         general_cursor(&settings, window),
@@ -110,8 +114,8 @@ fn arrows_move_the_choice_of_a_segmented_general_row(cx: &mut TestAppContext) {
 
     window.update(|_, cx| {
         let section = match &settings.read(cx).active_section_entity {
-            ActiveSettingsSection::General(section) => section.clone(),
-            _ => unreachable!("the general section is open"),
+            ActiveSettingsSection::Appearance(section) => section.clone(),
+            _ => unreachable!("the appearance section is open"),
         };
         section.update(cx, |section, _| {
             section.gen_settings.theme = ThemeSetting::Dark
@@ -283,6 +287,206 @@ fn the_keybindings_editor_records_sequences_and_edits_predicates(cx: &mut TestAp
 
     window.update(|_, cx| keybindings.update(cx, |section, cx| section.reset_all(cx)));
     assert!(keymap_overrides().is_empty(), "the defaults are back");
+}
+
+/// The unbound Copy as Markdown row takes a recorded shortcut like any other
+/// row: the override is stored and bound in the Results context, and the
+/// row's reset unbinds it again.
+#[gpui::test]
+fn recording_keys_for_an_unbound_row_binds_them_and_reset_unbinds(cx: &mut TestAppContext) {
+    let _keymap_state = dbflux_ui_base::keymap::keymap_state_test_guard();
+    use dbflux_app::keymap::{BindingSlot, ContextId, KeyChord, Modifiers};
+    use dbflux_ui_base::keymap::{effective_keymap, keymap_overrides};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Keybindings);
+    focus_content(&settings, window);
+
+    let keybindings = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::Keybindings(section) => section.clone(),
+        _ => unreachable!("the keybindings section is open"),
+    });
+
+    let slot = BindingSlot::unbound(ContextId::Results, Command::ResultsCopyAsMarkdown);
+    let chord = KeyChord::new("f19", Modifiers::ctrl_shift());
+
+    window.update(|_, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.start_recording(slot.clone(), ContextId::Results, cx)
+        })
+    });
+    window.simulate_keystrokes("ctrl-shift-f19");
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    window.run_until_parked();
+
+    assert!(keymap_overrides().is_overridden(&slot));
+    assert_eq!(
+        effective_keymap().resolve(ContextId::Results, &chord),
+        Some(Command::ResultsCopyAsMarkdown)
+    );
+
+    window.update(|_, cx| keybindings.update(cx, |section, cx| section.reset_binding(&slot, cx)));
+    assert!(!keymap_overrides().is_overridden(&slot));
+    assert_eq!(effective_keymap().resolve(ContextId::Results, &chord), None);
+}
+
+/// The Key hints group applies at once: toggling "Show key hints" updates
+/// the live and stored general settings without arming the unsaved-changes
+/// guard, and the group's rows disable with the hints.
+#[gpui::test]
+fn key_hints_changes_apply_at_once_and_disable_the_other_rows(cx: &mut TestAppContext) {
+    use dbflux_core::{KeyHintScopeSetting, KeyHintStyleSetting};
+    use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Keybindings);
+    let capture = FrameCapture::observe(window);
+
+    let keybindings = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::Keybindings(section) => section.clone(),
+        _ => unreachable!("the keybindings section is open"),
+    });
+
+    let live_settings = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            keybindings
+                .read(cx)
+                .app_state
+                .read(cx)
+                .general_settings()
+                .clone()
+        })
+    };
+
+    assert!(
+        live_settings(window).key_hints_enabled,
+        "the hints start enabled"
+    );
+
+    // The checkbox's click handler path.
+    window.update(|_, cx| {
+        keybindings.update(cx, |section, cx| section.set_key_hints_enabled(false, cx))
+    });
+
+    assert!(
+        !live_settings(window).key_hints_enabled,
+        "the toggle applies to the live settings at once"
+    );
+    assert_eq!(
+        window.update(|_, cx| settings
+            .read(cx)
+            .active_section_entity
+            .unsaved_change_count(cx)),
+        0,
+        "an applied change never counts as unsaved"
+    );
+
+    window.run_until_parked();
+    let stored_enabled = window.update(|_, cx| {
+        keybindings
+            .read(cx)
+            .app_state
+            .read(cx)
+            .storage_runtime()
+            .general_settings()
+            .get()
+            .expect("stored general settings readable")
+            .map(|dto| dto.key_hints_enabled)
+    });
+    assert_eq!(
+        stored_enabled,
+        Some(0),
+        "the toggle reached the database without a save"
+    );
+
+    // The other rows are disabled while the hints are off.
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+    let frame = capture.frame(window);
+    let node_disabled =
+        |id: &str| control_accessibility_node(&frame, id).is_some_and(|node| node.is_disabled());
+    for id in [
+        "key-hints-style",
+        "key-hints-order",
+        "key-hints-scope",
+        "key-hints-delay",
+    ] {
+        assert!(
+            node_disabled(id),
+            "{id} must be disabled while the hints are off"
+        );
+    }
+
+    // A style change and a delay change take the same immediate path, and
+    // turning the hints back on enables the rows again.
+    window.update(|_, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.set_key_hints_enabled(true, cx);
+            section.set_key_hints_style(KeyHintStyleSetting::Corner, cx);
+            section.set_key_hints_scope(KeyHintScopeSetting::AnyPending, cx);
+        })
+    });
+    window.update(|window, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.key_hints_delay.update(cx, |input, cx| {
+                input.set_value("5000".to_string(), window, cx)
+            });
+            section.apply_key_hints_delay(window, cx);
+        })
+    });
+    window.run_until_parked();
+    assert_eq!(
+        window.update(|_, cx| keybindings
+            .read(cx)
+            .key_hints_delay
+            .read(cx)
+            .value()
+            .to_string()),
+        "2000",
+        "an out-of-range delay is saved clamped and the field shows the saved value"
+    );
+    assert_eq!(live_settings(window).key_hints_delay_ms, 2000);
+
+    window.update(|window, cx| {
+        keybindings.update(cx, |section, cx| {
+            section.key_hints_delay.update(cx, |input, cx| {
+                input.set_value("1500".to_string(), window, cx)
+            });
+            section.apply_key_hints_delay(window, cx);
+        })
+    });
+    window.run_until_parked();
+
+    let live = live_settings(window);
+    assert!(live.key_hints_enabled);
+    assert_eq!(live.key_hints_style, KeyHintStyleSetting::Corner);
+    assert_eq!(live.key_hints_delay_ms, 1500);
+    assert_eq!(live.key_hints_scope, KeyHintScopeSetting::AnyPending);
+    assert_eq!(
+        window.update(|_, cx| settings
+            .read(cx)
+            .active_section_entity
+            .unsaved_change_count(cx)),
+        0,
+        "no change of the group counts as unsaved"
+    );
+
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+    let frame = capture.frame(window);
+    for id in [
+        "key-hints-style",
+        "key-hints-order",
+        "key-hints-scope",
+        "key-hints-delay",
+    ] {
+        let node = control_accessibility_node(&frame, id);
+        assert!(node.is_some(), "{id} is an accessible control");
+        assert!(
+            !node.is_some_and(|node| node.is_disabled()),
+            "{id} must be enabled again once the hints are on"
+        );
+    }
 }
 
 fn proxies_focus(
@@ -711,6 +915,33 @@ fn recording_a_leader_binding_keeps_it_relative_to_the_leader(cx: &mut TestAppCo
     });
 }
 
+/// The Snippets section's own clickable elements: a row is picked with J and
+/// K, Delete (D) asks to delete the open snippet, Cancel (Escape) leaves a new
+/// snippet's form and the language dropdown opens with Enter.
+const SNIPPETS_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
+    dbflux_ui_base::keyboard_coverage::SurfaceRegistry {
+        name: "settings snippets",
+        contexts: &[ContextId::Settings, ContextId::FormNavigation],
+        entries: &[
+            (
+                "snippet-row-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::SelectNext),
+            ),
+            (
+                "delete-snippet",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Delete),
+            ),
+            (
+                "cancel-snippet",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
+            ),
+            (
+                "snippet-language.*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+        ],
+    };
+
 /// Every section of the settings window. The tests above prove the
 /// navigation, section keys and form rings.
 #[gpui::test]
@@ -723,8 +954,10 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
 
     let sections = [
         SettingsSectionId::General,
+        SettingsSectionId::Appearance,
         SettingsSectionId::Audit,
         SettingsSectionId::Keybindings,
+        SettingsSectionId::Snippets,
         SettingsSectionId::Updates,
         SettingsSectionId::Proxies,
         SettingsSectionId::SshTunnels,
@@ -749,10 +982,166 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
         });
         window.run_until_parked();
 
-        let checked = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+        let checked = Coverage::new(SETTINGS)
+            .with_surface(SNIPPETS_SURFACE)
+            .assert_covered(&capture.frame(window));
         assert!(
             checked.iter().any(|id| id.starts_with("settings-nav-")),
             "{section:?}: {checked:?}"
         );
     }
+}
+
+/// A new snippet's form adds the Cancel button, and each key it answers is
+/// bound.
+#[gpui::test]
+fn the_new_snippet_form_is_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Snippets);
+    let capture = FrameCapture::observe(window);
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| match &settings.active_section_entity {
+            ActiveSettingsSection::Snippets(section) => {
+                section.update(cx, |section, cx| section.begin_new_snippet(window, cx))
+            }
+            _ => unreachable!("the snippets section is open"),
+        })
+    });
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let covered = Coverage::new(SETTINGS)
+        .with_surface(SNIPPETS_SURFACE)
+        .assert_covered(&capture.frame(window));
+    assert!(
+        covered.iter().any(|id| id == "cancel-snippet"),
+        "{covered:?}"
+    );
+}
+
+/// The shared confirmation a section opens adds its buttons and the dialog
+/// close button to the settings window, and each answers a key.
+#[gpui::test]
+fn the_settings_confirmation_controls_are_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::{SETTINGS, SETTINGS_CONFIRM};
+    use dbflux_components::modals::{ConfirmRequest, ModalVariant};
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture, MODAL_CHROME};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::General);
+    let capture = FrameCapture::observe(window);
+    window.update(|_, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.section_confirm.update(cx, |confirm, cx| {
+                confirm.open(
+                    ConfirmRequest {
+                        title: "Discard changes".to_string(),
+                        body: "Discard the unsaved changes?".to_string(),
+                        variant: ModalVariant::Default,
+                        confirm_label: "Discard".to_string(),
+                    },
+                    cx,
+                )
+            })
+        })
+    });
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let covered = Coverage::new(SETTINGS)
+        .with_surface(SETTINGS_CONFIRM)
+        .with_surface(MODAL_CHROME)
+        .assert_covered(&capture.frame(window));
+    assert!(
+        covered.iter().any(|id| id == "confirm-confirm"),
+        "{covered:?}"
+    );
+}
+
+/// `R` on an accent field of the Appearance page puts the palette accent
+/// back, through the keymap's own binding.
+#[gpui::test]
+fn r_resets_the_focused_accent_field(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx, SettingsSectionId::Appearance);
+    focus_content(&settings, window);
+
+    let section = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::Appearance(section) => section.clone(),
+        _ => unreachable!("the appearance section is open"),
+    });
+    window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section
+                .input_accent_dark
+                .update(cx, |input, cx| input.set_value("#2F7D6D", window, cx));
+        })
+    });
+
+    window.simulate_keystrokes("j");
+    assert_eq!(
+        general_cursor(&settings, window),
+        1,
+        "the cursor is on the dark accent"
+    );
+
+    window.simulate_keystrokes("r");
+
+    let text = window.update(|_, cx| {
+        section
+            .read(cx)
+            .input_accent_dark
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(text, "#702963", "R resets the focused field");
+}
+
+/// The enabled Reset buttons of a custom accent are covered.
+#[gpui::test]
+fn the_accent_reset_buttons_are_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Appearance);
+    let capture = FrameCapture::observe(window);
+    let section = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::Appearance(section) => section.clone(),
+        _ => unreachable!("the appearance section is open"),
+    });
+    window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section
+                .input_accent_dark
+                .update(cx, |input, cx| input.set_value("#2F7D6D", window, cx));
+        })
+    });
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let checked = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+    assert!(
+        checked.iter().any(|id| id == "accent-reset-dark"),
+        "{checked:?}"
+    );
+}
+
+/// The accessible node of the control `id` names: the element itself when it
+/// carries a role, otherwise its first child that does (a dropdown's root has
+/// no role; its trigger button does).
+fn control_accessibility_node<'a>(
+    frame: &'a gpui::AccessibilityFrame,
+    id: &str,
+) -> Option<&'a gpui::accesskit::Node> {
+    let own = frame
+        .nodes()
+        .find(|(_, node)| node.id() == id)
+        .and_then(|(_, node)| frame.accessibility_node(node));
+    own.or_else(|| {
+        frame
+            .nodes()
+            .filter(|(_, node)| node.parent() == Some(id))
+            .find_map(|(_, node)| frame.accessibility_node(node))
+    })
 }

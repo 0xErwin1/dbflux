@@ -198,6 +198,8 @@ barra de acciones del borde izquierdo del editor de queries, haz clic en el bot�
 current query in a chart document") para abrir la query actual en un documento
 de gráfico.
 
+Un gráfico vuelve a ejecutar su query al abrirse, en cada actualización (manual o por intervalo) y cuando cambia el rango de tiempo, sin que nadie lea el texto. Por eso cada ejecución clasifica primero el texto de la query: debe ser una sola sentencia, contada por `;`, que el clasificador califique como lectura (o lectura de metadatos), en cualquier perfil, de solo lectura o no. Un gráfico sobre una escritura, o sobre un búfer con más de una sentencia separada por `;`, no se ejecuta: su estado de error explica el motivo y el texto no se envía. La comprobación solo lee texto. No ve lo que hace una función llamada desde un `SELECT`, y un dialecto que separa sentencias sin `;` (SQL Server) o ejecuta un script como una sola entrada (MongoDB) puede dejar pasar varias sentencias como una. El límite real es el rol de la base de datos: apunta un gráfico a una conexión cuyo rol no pueda escribir. Deja una sola `SELECT` en el editor antes de crear el gráfico.
+
 ### Chart this query
 
 El menú contextual de un data grid ofrece un elemento "Chart this query". El

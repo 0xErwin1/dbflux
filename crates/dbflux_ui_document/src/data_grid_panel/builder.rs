@@ -113,6 +113,11 @@ impl DataGridPanel {
     /// Called by the builder's Reset action. The next query falls back to
     /// the `TableBrowseRequest` path.
     pub fn clear_builder_draft_spec(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "telemetry")]
+        {
+            self.builder.usage_generation = self.builder.usage_generation.wrapping_add(1);
+            self.builder.queued_usage = None;
+        }
         self.builder.builder_draft_spec = None;
         self.builder.visual_select = None;
         self.builder.current_visual_spec = None;
@@ -913,12 +918,38 @@ impl DataGridPanel {
                         return;
                     }
 
+                    #[cfg(feature = "telemetry")]
+                    let usage_ticket = self.capture_builder_usage(cx);
                     self.apply_builder_draft_spec(spec, cx);
-                    self.refresh(window, cx);
+                    #[cfg(feature = "telemetry")]
+                    {
+                        self.builder.queued_usage = usage_ticket.as_ref().and_then(|usage| {
+                            Some(QueuedBuilderUsage {
+                                usage: usage.clone(),
+                                spec: self.builder.builder_draft_spec.clone()?,
+                                select: self.builder.visual_select.clone()?,
+                                cancel: None,
+                            })
+                        });
+                    }
+                    self.refresh_with_origin(
+                        window,
+                        cx,
+                        #[cfg(feature = "telemetry")]
+                        usage_ticket,
+                    );
+                    #[cfg(feature = "telemetry")]
+                    if let Some(queued) = self.builder.queued_usage.as_mut() {
+                        queued.cancel = self.runner.primary_token().cloned();
+                    }
                 }
             }
 
             BuilderEvent::SpecChanged(spec) => {
+                #[cfg(feature = "telemetry")]
+                {
+                    self.builder.usage_generation = self.builder.usage_generation.wrapping_add(1);
+                }
                 // Live edit: cache the read for the next Run. A rejected spec is a
                 // transient editing state, so it caches `None` without a toast here;
                 // the failure is surfaced when the user actually Runs (see
@@ -1002,39 +1033,44 @@ impl DataGridPanel {
             _ => return,
         };
 
-        let result = self.app_state.update(cx, |app, _cx| {
-            app.saved_queries.save(&profile_id, &name, &spec)
-        });
+        let builder_panel = self.builder.builder_panel.as_ref().map(Entity::downgrade);
 
-        match result {
-            Ok(summary) => {
-                if let Some(panel) = &self.builder.builder_panel {
-                    panel.update(cx, |p, _| {
-                        p.loaded_id = Some(summary.id);
-                    });
-                }
-                dbflux_ui_base::toast::Toast::success(crate::labels::saved_query_saved_as_toast(
-                    &name,
-                ))
-                .meta_right(dbflux_ui_base::toast::now_hms())
-                .push(cx);
-            }
-            Err(e) => {
-                dbflux_ui_base::user_error::report_error(
-                    dbflux_ui_base::user_error::UserFacingError::new(
-                        dbflux_ui_base::user_error::ErrorKind::Storage,
-                        crate::labels::saved_query_already_exists_error(&name),
+        dbflux_ui_base::saved_queries::save_query(
+            &self.app_state,
+            profile_id,
+            name.clone(),
+            spec,
+            cx,
+            move |result, cx| match result {
+                Ok(summary) => {
+                    if let Some(panel) = builder_panel.and_then(|panel| panel.upgrade()) {
+                        panel.update(cx, |p, _| {
+                            p.loaded_id = Some(summary.id);
+                        });
+                    }
+                    dbflux_ui_base::toast::Toast::success(
+                        crate::labels::saved_query_saved_as_toast(&name),
                     )
-                    .with_cause(e.to_string()),
-                    cx,
-                );
-            }
-        }
+                    .meta_right(dbflux_ui_base::toast::now_hms())
+                    .push(cx);
+                }
+                Err(e) => {
+                    dbflux_ui_base::user_error::report_error(
+                        dbflux_ui_base::user_error::UserFacingError::new(
+                            dbflux_ui_base::user_error::ErrorKind::Storage,
+                            crate::labels::saved_query_already_exists_error(&name),
+                        )
+                        .with_cause(e.to_string()),
+                        cx,
+                    );
+                }
+            },
+        );
     }
 
     /// Imports a saved query from another connection into this panel's profile.
     pub(super) fn import_builder_query(&mut self, source_id: String, cx: &mut Context<Self>) {
-        use dbflux_ui_base::saved_query_manager::ConnectionTableProbe;
+        use dbflux_ui_base::saved_query_manager::{ConnectionTableProbe, TableProbe};
 
         let profile_id = match &self.source {
             DataSource::Table { profile_id, .. } => *profile_id,
@@ -1068,32 +1104,39 @@ impl DataGridPanel {
             .and_then(|c| c.active_database.clone())
             .unwrap_or_default();
 
-        let probe = ConnectionTableProbe::new(conn.as_ref(), &database);
+        // The probe borrows the live connection, so it runs on the foreground
+        // between the repository's read and its write.
+        let probe = move |spec: &dbflux_core::VisualQuerySpec| {
+            ConnectionTableProbe::new(conn.as_ref(), &database)
+                .check_table_exists(spec.source.schema.as_deref(), &spec.source.table)
+        };
 
-        let result = self.app_state.update(cx, |app, _cx| {
-            app.saved_queries
-                .import_to(&source_id, &profile_id_str, &probe)
-        });
-
-        match result {
-            Ok(_summary) => {
-                dbflux_ui_base::toast::Toast::success(dbflux_i18n::t!(
-                    "document.data.grid.toast.query_imported"
-                ))
-                .meta_right(dbflux_ui_base::toast::now_hms())
-                .push(cx);
-            }
-            Err(e) => {
-                dbflux_ui_base::user_error::report_error(
-                    dbflux_ui_base::user_error::UserFacingError::new(
-                        dbflux_ui_base::user_error::ErrorKind::User,
-                        dbflux_i18n::t!("document.data.saved_query.error.import_failed"),
-                    )
-                    .with_cause(e.to_string()),
-                    cx,
-                );
-            }
-        }
+        dbflux_ui_base::saved_queries::import_query(
+            &self.app_state,
+            source_id,
+            profile_id_str,
+            probe,
+            cx,
+            |result, cx| match result {
+                Ok(_summary) => {
+                    dbflux_ui_base::toast::Toast::success(dbflux_i18n::t!(
+                        "document.data.grid.toast.query_imported"
+                    ))
+                    .meta_right(dbflux_ui_base::toast::now_hms())
+                    .push(cx);
+                }
+                Err(e) => {
+                    dbflux_ui_base::user_error::report_error(
+                        dbflux_ui_base::user_error::UserFacingError::new(
+                            dbflux_ui_base::user_error::ErrorKind::User,
+                            dbflux_i18n::t!("document.data.saved_query.error.import_failed"),
+                        )
+                        .with_cause(e.to_string()),
+                        cx,
+                    );
+                }
+            },
+        );
     }
 
     /// Returns a reference to the driver's `QueryGenerator`, if connected.
@@ -1110,5 +1153,106 @@ impl DataGridPanel {
         let connected = state.connections().get(&profile_id)?;
 
         connected.connection.query_generator()
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub(crate) fn bind_builder_usage_owner<T: 'static>(&mut self, owner: WeakEntity<T>) {
+        // A grid can outlive its tab through workers or chart adapters.
+        self.builder.usage_generation = self.builder.usage_generation.wrapping_add(1);
+        self.builder.queued_usage = None;
+        self.builder.usage_owner_is_alive = Some(Box::new(move || owner.upgrade().is_some()));
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub(super) fn capture_builder_usage(&mut self, cx: &mut Context<Self>) -> Option<BuilderUsage> {
+        self.builder.usage_generation = self.builder.usage_generation.wrapping_add(1);
+        if !self
+            .builder
+            .usage_owner_is_alive
+            .as_ref()
+            .is_some_and(|alive| alive())
+        {
+            return None;
+        }
+        let DataSource::Table {
+            profile_id,
+            database,
+            table,
+            pagination,
+            order_by,
+            ..
+        } = &self.source
+        else {
+            return None;
+        };
+        let ticket = self.app_state.update(cx, |state, _| {
+            let source = state.telemetry_usage_source(chrono::Utc::now())?;
+            match source.ticket() {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    log::warn!("Usage ticket capture failed: {error:?}");
+                    None
+                }
+            }
+        })?;
+        Some(BuilderUsage {
+            ticket,
+            generation: self.builder.usage_generation,
+            profile_id: *profile_id,
+            database: database.clone(),
+            table: table.clone(),
+            pagination: pagination.clone(),
+            order_by: order_by.clone(),
+            mutation: None,
+        })
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub(super) fn builder_usage_is_current(&self, usage: &BuilderUsage, cx: &App) -> bool {
+        self.builder
+            .usage_owner_is_alive
+            .as_ref()
+            .is_some_and(|alive| alive())
+            && self.builder.usage_generation == usage.generation
+            && usage.mutation.as_ref().is_none_or(|mutation| {
+                self.builder.builder_draft_spec == mutation.draft
+                    && mutation.owner.upgrade().is_some_and(|owner| {
+                        self.builder.builder_panel.as_ref() == Some(&owner)
+                            && owner
+                                .read(cx)
+                                .build_mutation_spec_and_opts()
+                                .is_some_and(|(spec, _)| spec == mutation.spec)
+                    })
+            })
+            && matches!(&self.source, DataSource::Table { profile_id, database, table, pagination, order_by, .. }
+                if *profile_id == usage.profile_id && *database == usage.database && *table == usage.table
+                    && *pagination == usage.pagination && *order_by == usage.order_by)
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub(super) fn take_queued_builder_usage(&mut self, cx: &App) -> Option<BuilderUsage> {
+        let queued = self.builder.queued_usage.take()?;
+        (self.builder_usage_is_current(&queued.usage, cx)
+            && queued
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| !cancel.is_cancelled())
+            && self.builder.builder_draft_spec.as_ref() == Some(&queued.spec)
+            && self.builder.visual_select.as_ref() == Some(&queued.select))
+        .then_some(queued.usage)
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub(super) fn record_builder_usage(&self, usage: Option<BuilderUsage>, cx: &App) {
+        let Some(usage) = usage else {
+            return;
+        };
+        if self.builder_usage_is_current(&usage, cx)
+            && let Err(error) = usage
+                .ticket
+                .record(dbflux_core::observability::usage::UsageFeature::VisualQueryBuilder)
+        {
+            log::warn!("Usage completion failed: {error:?}");
+        }
     }
 }

@@ -717,7 +717,7 @@ impl Sidebar {
     fn build_connect_failure_rows(profile_id: Uuid, state: &AppStateEntity) -> Vec<TreeItem> {
         let failed = state.connect_failure(profile_id).is_some()
             && !state.connections().contains_key(&profile_id)
-            && !state.is_operation_pending(profile_id, None);
+            && !state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(profile_id));
 
         if !failed {
             return Vec::new();
@@ -1842,7 +1842,8 @@ fn build_kv_database_children(
     let plan = plan_keyspace_rows(keyspaces, connected.active_database.as_deref());
 
     let database_item = |row: KeyspaceRow| -> TreeItem {
-        let is_pending = state.is_operation_pending(profile_id, Some(&row.name));
+        let is_pending =
+            state.is_task_target_claimed(&dbflux_core::TaskTarget::database(profile_id, &row.name));
         let is_active_db = connected.active_database.as_deref() == Some(&row.name);
 
         let db_children = if is_pending {
@@ -2445,7 +2446,10 @@ fn build_named_db_children(
             .databases()
             .iter()
             .any(|db| db.name == *db_name && db.is_current);
-        let is_pending = state.is_operation_pending(profile_id, Some(db_name));
+        let is_pending = state.is_task_target_claimed(&dbflux_core::TaskTarget::database(
+            profile_id,
+            db_name.as_str(),
+        ));
         let is_active_db = connected.active_database.as_deref() == Some(db_name.as_str());
 
         let db_children = if let DatabaseLayout::Folder(folder) = layout {
@@ -3866,18 +3870,12 @@ mod tests {
 
         // Insert a row into cfg_connection_profiles so that FK constraints
         // on viz_dashboards.profile_id and viz_saved_charts.profile_id succeed.
-        {
-            let conn = rt
-                .viz_connection()
-                .expect("viz connection should open in test");
-            let guard = conn.lock().unwrap();
-            guard
-                .execute(
-                    "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-                    rusqlite::params![profile_id.to_string(), "test"],
-                )
-                .unwrap();
-        }
+        dbflux_storage::test_support::insert_connection_profile(
+            &rt,
+            &profile_id.to_string(),
+            "test",
+        )
+        .unwrap();
 
         let state = dbflux_ui_base::AppStateEntity::new_with_storage_runtime(rt)
             .expect("test storage setup");

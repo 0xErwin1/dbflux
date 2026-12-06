@@ -1,4 +1,6 @@
 mod actions;
+#[cfg(feature = "mcp")]
+mod approval_alerts;
 mod dispatch;
 pub mod inspector;
 #[cfg(test)]
@@ -13,6 +15,7 @@ use actions::TabPlacement;
 pub use inspector::{WorkspaceInspector, WorkspaceInspectorEvent};
 
 use crate::app::{AppStateChanged, AppStateEntity};
+use bolt::key_hints::KeyHints;
 use dbflux_components;
 use dbflux_core::observability::actions::CONFIG_CHANGE;
 use dbflux_ui_base::app_state_entity::{
@@ -51,7 +54,7 @@ use crate::ui::views::status_bar::OpenApprovalsRequested;
 use crate::ui::views::status_bar::{StatusBar, ToggleTasksPanel};
 use crate::ui::views::tasks_panel::{CollapseTasksPanel, TasksPanel};
 use dbflux_components::icons::DriverIconTone;
-use dbflux_components::tokens::{Heights, Spacing};
+use dbflux_components::tokens::Spacing;
 #[cfg(test)]
 use dbflux_core::{CollectionRef, TableRef};
 use dbflux_core::{ExecutionContext, QueryLanguage};
@@ -317,6 +320,13 @@ pub(super) struct PendingOpenRoutine {
     pub body: String,
 }
 
+#[cfg(feature = "telemetry")]
+#[derive(Default)]
+struct TelemetryWake {
+    pending: std::cell::Cell<bool>,
+    waker: std::cell::RefCell<Option<std::task::Waker>>,
+}
+
 pub struct Workspace {
     app_state: Entity<AppStateEntity>,
     sidebar: Entity<Sidebar>,
@@ -337,6 +347,11 @@ pub struct Workspace {
 
     workspace_inspector: Entity<inspector::WorkspaceInspector>,
     _workspace_inspector_subscription: Subscription,
+
+    /// The window's key hints (which-key), observed so every visibility
+    /// change re-renders the workspace.
+    key_hints: Entity<KeyHints>,
+    _key_hints_subscription: Subscription,
 
     /// S8 modals — rendered as full-screen overlays via `Modal`.
     modal_delete_connection: Entity<crate::ui::overlays::modals::ModalDeleteConnection>,
@@ -406,6 +421,22 @@ pub struct Workspace {
     /// Background task handle for periodic audit purge.
     /// Kept to ensure the task stays alive for the workspace lifetime.
     _background_purge_task: Option<Task<()>>,
+    /// Requests already announced by the MCP approval alerts.
+    #[cfg(feature = "mcp")]
+    approval_alerts: approval_alerts::ApprovalAlertTracker,
+    /// Poll of the approval queue that raises those alerts.
+    #[cfg(feature = "mcp")]
+    _approval_alert_task: Option<Task<()>>,
+    /// The poll's queue read while one is in flight, which makes the next
+    /// tick skip instead of queueing a second read.
+    #[cfg(feature = "mcp")]
+    approval_poll_read: Option<Task<()>>,
+    #[cfg(feature = "mcp")]
+    approval_poll_in_flight: bool,
+    #[cfg(feature = "telemetry")]
+    _telemetry_task: Option<Task<()>>,
+    #[cfg(feature = "telemetry")]
+    telemetry_wake: std::rc::Rc<TelemetryWake>,
 
     /// Pending login modal open request from a settings window auth-profile
     /// login flow. Consumed in render() to call `login_modal.open_manual`.
@@ -453,6 +484,15 @@ pub struct QuitConfirmed;
 impl EventEmitter<QuitConfirmed> for Workspace {}
 
 impl Workspace {
+    /// The state this workspace drives.
+    ///
+    /// The app-control server starts its work from here: the telemetry owner it
+    /// is handed counts usage, while the tasks panel it feeds belongs to this
+    /// window's own state.
+    pub(crate) fn app_state(&self) -> &Entity<AppStateEntity> {
+        &self.app_state
+    }
+
     pub fn new(
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -468,6 +508,7 @@ impl Workspace {
         dbflux_ui_base::app_state_entity::publish_vim_setting(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_font_settings(&app_state, cx);
         dbflux_ui_base::app_state_entity::publish_scrollbar_setting(&app_state, cx);
+        dbflux_ui_base::app_state_entity::publish_accent_setting(&app_state, cx);
         dbflux_ui_base::toast::publish_auto_dismiss_setting(&app_state, &toast_host, cx);
 
         // Subscribed before the startup diagnostics below are reported, so
@@ -495,6 +536,17 @@ impl Workspace {
         // slow or unmounted folder never delays the window.
         rescan_scripts_in_background(&app_state, cx);
 
+        // Fills the saved document queries cache once, in the background; the
+        // rail lists it as empty until then. Later windows find it requested.
+        dbflux_ui_base::saved_document_queries::warm(&app_state, cx);
+
+        // Same for the snippets: completion and the picker read an empty list
+        // until the cache lands, and a failure is only logged here because
+        // nothing the user did asked for it.
+        dbflux_ui_base::snippets::warm(&app_state, cx, |error, _| {
+            log::warn!("snippets could not be loaded at startup: {error}");
+        });
+
         let sidebar = cx.new(|cx| Sidebar::new(app_state.clone(), window, cx));
         let sidebar_dock = cx.new(|cx| SidebarDock::new(sidebar.clone(), cx));
         let tasks_panel = cx.new(|cx| TasksPanel::new(app_state.clone(), window, cx));
@@ -514,6 +566,30 @@ impl Workspace {
             cx.new(|cx| crate::ui::overlays::updates::WhatsNewDialog::new(app_state.clone(), cx));
         let welcome_dialog =
             cx.new(|cx| crate::ui::overlays::updates::WelcomeDialog::new(app_state.clone(), cx));
+
+        let key_hints = cx.new(|cx| KeyHints::new(window, cx));
+        let key_hints_subscription = cx.observe(&key_hints, |_, _, cx| cx.notify());
+
+        #[cfg(feature = "telemetry")]
+        cx.subscribe(
+            &welcome_dialog,
+            |this,
+             _,
+             _: &crate::ui::overlays::updates::welcome::TelemetryDisclosureDismissed,
+             cx| {
+                this.dismiss_telemetry_disclosure(cx);
+            },
+        )
+        .detach();
+
+        // Saved Settings preferences (or any app-state change) wake the
+        // retained telemetry worker so a due delivery is prepared at once;
+        // no new worker or emitter is created.
+        #[cfg(feature = "telemetry")]
+        cx.subscribe(&app_state, |this, _, _: &AppStateChanged, _| {
+            this.telemetry_wake.wake();
+        })
+        .detach();
 
         let modal_delete_connection =
             cx.new(crate::ui::overlays::modals::ModalDeleteConnection::new);
@@ -997,6 +1073,9 @@ impl Workspace {
                     let _ = window;
                     this.open_auth_profiles_settings(cx);
                 }
+                LoginModalEvent::PipelineLoginCancelled => {
+                    this.cancel_pipeline_for_dismissed_login(cx);
+                }
             },
         )
         .detach();
@@ -1213,10 +1292,17 @@ impl Workspace {
                     }
                 }
                 SidebarEvent::PipelineStarted {
+                    profile_id,
                     profile_name,
                     watcher,
                 } => {
-                    this.start_pipeline_progress(profile_name.clone(), watcher.clone(), window, cx);
+                    this.start_pipeline_progress(
+                        *profile_id,
+                        profile_name.clone(),
+                        watcher.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 SidebarEvent::RequestDeleteConnection {
                     connection_name,
@@ -1307,10 +1393,27 @@ impl Workspace {
                     );
                 }
                 SidebarEvent::OpenDashboard { dashboard_id } => {
-                    this.open_dashboard(*dashboard_id, window, cx);
+                    #[cfg(feature = "telemetry")]
+                    let usage_ticket = this.capture_dashboard_usage_ticket(cx);
+                    this.open_dashboard(
+                        *dashboard_id,
+                        #[cfg(feature = "telemetry")]
+                        usage_ticket,
+                        window,
+                        cx,
+                    );
                 }
                 SidebarEvent::OpenRemoteDashboard { profile_id, name } => {
-                    this.open_remote_dashboard(*profile_id, name.clone(), window, cx);
+                    #[cfg(feature = "telemetry")]
+                    let usage_ticket = this.capture_dashboard_usage_ticket(cx);
+                    this.open_remote_dashboard(
+                        *profile_id,
+                        name.clone(),
+                        #[cfg(feature = "telemetry")]
+                        usage_ticket,
+                        window,
+                        cx,
+                    );
                 }
                 SidebarEvent::OpenSavedChart { chart_id } => {
                     this.open_saved_chart(*chart_id, window, cx);
@@ -1733,6 +1836,8 @@ impl Workspace {
             tab_bar,
             workspace_inspector,
             _workspace_inspector_subscription: workspace_inspector_subscription,
+            key_hints,
+            _key_hints_subscription: key_hints_subscription,
             modal_delete_connection,
             modal_active_query,
             pending_active_query: None,
@@ -1767,6 +1872,18 @@ impl Workspace {
             pane_actions_menu: None,
             last_user_error: None,
             _background_purge_task: None,
+            #[cfg(feature = "mcp")]
+            approval_alerts: approval_alerts::ApprovalAlertTracker::default(),
+            #[cfg(feature = "mcp")]
+            _approval_alert_task: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_read: None,
+            #[cfg(feature = "mcp")]
+            approval_poll_in_flight: false,
+            #[cfg(feature = "telemetry")]
+            _telemetry_task: None,
+            #[cfg(feature = "telemetry")]
+            telemetry_wake: std::rc::Rc::new(TelemetryWake::default()),
             pending_login_modal_open: None,
         };
 
@@ -1792,6 +1909,11 @@ impl Workspace {
                     }
                 }
             }
+        }
+
+        #[cfg(feature = "mcp")]
+        {
+            workspace._approval_alert_task = Some(Self::spawn_approval_alerts(window, cx));
         }
 
         // Spawn periodic audit purge task if configured.
@@ -1945,6 +2067,21 @@ impl Workspace {
                 dbflux_i18n::t!("palette.category.editor"),
             ),
             PaletteCommand::new(
+                "format_query",
+                dbflux_i18n::t!("palette.command.format_query.name"),
+                dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
+                "insert_snippet",
+                dbflux_i18n::t!("palette.command.insert_snippet.name"),
+                dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
+                "go_to_query_error",
+                dbflux_i18n::t!("palette.command.go_to_query_error.name"),
+                dbflux_i18n::t!("palette.category.editor"),
+            ),
+            PaletteCommand::new(
                 "open_history",
                 dbflux_i18n::t!("palette.command.open_history.name"),
                 dbflux_i18n::t!("palette.category.editor"),
@@ -1985,6 +2122,11 @@ impl Workspace {
             PaletteCommand::new(
                 "export_results",
                 dbflux_i18n::t!("palette.command.export_results.name"),
+                dbflux_i18n::t!("palette.category.results"),
+            ),
+            PaletteCommand::new(
+                "results_copy_as_markdown",
+                dbflux_i18n::t!("palette.command.results_copy_as_markdown.name"),
                 dbflux_i18n::t!("palette.category.results"),
             ),
             // Connections
@@ -2533,12 +2675,14 @@ impl Workspace {
 
     fn start_pipeline_progress(
         &mut self,
+        profile_id: uuid::Uuid,
         profile_name: String,
         watcher: dbflux_core::StateWatcher,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let progress = cx.new(|cx| pipeline::PipelineProgress::new(profile_name, watcher, cx));
+        let progress =
+            cx.new(|cx| pipeline::PipelineProgress::new(profile_id, profile_name, watcher, cx));
 
         let pipeline_profile_name = progress.read(cx).profile_name().to_string();
 
@@ -2603,6 +2747,26 @@ impl Workspace {
 
         self.pipeline_progress = Some(progress);
         self._pipeline_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    /// Cancels the connection whose sign-in the user dismissed, the same way
+    /// cancelling its task from the background tasks panel does, so nothing
+    /// after the sign-in keeps running. The progress subscription is dropped
+    /// at once so a verification URL already in flight cannot reopen the
+    /// dialog before the pipeline observes the cancellation.
+    fn cancel_pipeline_for_dismissed_login(&mut self, cx: &mut Context<Self>) {
+        let Some(progress) = self.pipeline_progress.take() else {
+            return;
+        };
+        self._pipeline_subscription = None;
+
+        let profile_id = progress.read(cx).profile_id();
+        self.app_state.update(cx, |state, cx| {
+            state.cancel_running_connect_tasks_for_profile(profile_id);
+            cx.emit(AppStateChanged);
+        });
+
         cx.notify();
     }
 

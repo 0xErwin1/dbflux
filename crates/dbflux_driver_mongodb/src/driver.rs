@@ -35,7 +35,7 @@ use dbflux_core::{
 };
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mongodb::action::Action;
-use mongodb::options::ClientOptions;
+use mongodb::options::{ClientOptions, UpdateModifications};
 use mongodb::sync::{Client, Database};
 use uuid::Uuid;
 
@@ -165,6 +165,7 @@ pub static MONGODB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
         supports_window_functions: false,
         supports_ctes: false,
         supports_explain: false,
+        supports_explain_analyze: false,
         max_query_parameters: 0,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -3357,12 +3358,12 @@ pub enum MongoOperation {
     },
     UpdateOne {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     UpdateMany {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     DeleteOne {
@@ -3415,7 +3416,42 @@ pub fn json_array_to_bson_docs(val: &serde_json::Value) -> Result<Vec<Document>,
     arr.iter().map(json_to_bson_doc).collect()
 }
 
+/// Convert the update argument of `updateOne`/`updateMany`, which is either an
+/// update document or an aggregation pipeline (MongoDB 4.2+). `method` names the
+/// call in error messages.
+pub fn json_to_update_modifications(
+    val: &serde_json::Value,
+    method: &str,
+) -> Result<UpdateModifications, DbError> {
+    match val {
+        serde_json::Value::Object(_) => json_to_bson_doc(val).map(UpdateModifications::Document),
+        serde_json::Value::Array(stages) if stages.is_empty() => Err(DbError::query_failed(
+            format!("{method} requires at least one stage in the update pipeline"),
+        )),
+        serde_json::Value::Array(_) => {
+            json_array_to_bson_docs(val).map(UpdateModifications::Pipeline)
+        }
+        _ => Err(DbError::query_failed(format!(
+            "{method} requires an update document or pipeline"
+        ))),
+    }
+}
+
 fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
+    json_to_bson_in(val, false)
+}
+
+/// Whether a value stored under `key` is an `_id`, where a 24-character hex
+/// string is read as an ObjectId. Operators (`$in`, `$eq`, ...) inherit the
+/// context of the key they sit under.
+fn is_id_context(key: &str, parent_is_id: bool) -> bool {
+    key == "_id" || key.ends_with("._id") || (parent_is_id && key.starts_with('$'))
+}
+
+/// Converts JSON to BSON. A 24-character hex string becomes an ObjectId only
+/// in an `_id` context; anywhere else it stays a string, and an ObjectId is
+/// written explicitly as `ObjectId("...")` or `{"$oid": "..."}`.
+fn json_to_bson_in(val: &serde_json::Value, is_id: bool) -> Result<Bson, DbError> {
     match val {
         serde_json::Value::Null => Ok(Bson::Null),
         serde_json::Value::Bool(b) => Ok(Bson::Boolean(*b)),
@@ -3429,8 +3465,8 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             }
         }
         serde_json::Value::String(s) => {
-            // Check for ObjectId format (24 hex chars)
-            if s.len() == 24
+            if is_id
+                && s.len() == 24
                 && s.chars().all(|c| c.is_ascii_hexdigit())
                 && let Ok(oid) = bson::oid::ObjectId::parse_str(s)
             {
@@ -3439,7 +3475,10 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             Ok(Bson::String(s.clone()))
         }
         serde_json::Value::Array(arr) => {
-            let bson_arr: Result<Vec<Bson>, _> = arr.iter().map(json_to_bson).collect();
+            let bson_arr: Result<Vec<Bson>, _> = arr
+                .iter()
+                .map(|item| json_to_bson_in(item, is_id))
+                .collect();
             Ok(Bson::Array(bson_arr?))
         }
         serde_json::Value::Object(obj) => {
@@ -3465,7 +3504,7 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
 
             let mut doc = Document::new();
             for (k, v) in obj {
-                doc.insert(k.clone(), json_to_bson(v)?);
+                doc.insert(k.clone(), json_to_bson_in(v, is_id_context(k, is_id))?);
             }
             Ok(Bson::Document(doc))
         }

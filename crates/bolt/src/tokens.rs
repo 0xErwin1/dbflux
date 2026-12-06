@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui::{BoxShadow, Hsla, Pixels, Point, Rems, hsla, px, rems, rgb};
 
 /// Rem size, in pixels, at the default interface font size.
@@ -664,7 +666,7 @@ impl ValueTypeColors {
 pub struct SyntaxColors {
     pub keyword: Hsla,
     pub string: Hsla,
-    /// Numbers and NULL literals.
+    /// Numbers.
     pub number: Hsla,
     pub comment: Hsla,
     /// Types and built-in identifiers.
@@ -729,14 +731,16 @@ impl SyntaxColors {
         colors.with_keyword(Self::keyword_for_current(cx))
     }
 
-    /// The accent role a keyword takes: the accent tint on dark, the accent on light.
+    /// The keyword role of the installed brand for the active palette. It is
+    /// the brand's own keyword color, not its accent, so a user accent never
+    /// recolors the editor.
     pub fn keyword_for_current(cx: &gpui::App) -> Hsla {
         let brand = crate::brand::brand(cx);
 
         match crate::palette::resolved_mode(cx) {
-            crate::palette::PaletteMode::Light => brand.accent,
+            crate::palette::PaletteMode::Light => brand.keyword_light,
             crate::palette::PaletteMode::Dark | crate::palette::PaletteMode::System => {
-                brand.accent_tint
+                brand.keyword_dark
             }
         }
     }
@@ -760,6 +764,12 @@ impl SyntaxColors {
     /// Schema-tree column icon.
     pub fn column(&self) -> Hsla {
         self.operator
+    }
+
+    /// A NULL value in the data grid and the row inspector. NULL is a
+    /// keyword, so it takes the keyword role, as in the SQL editor.
+    pub fn null_value(&self) -> Hsla {
+        self.keyword
     }
 
     /// Schema-tree custom type icon.
@@ -968,6 +978,15 @@ impl MenuMetrics {
     /// Trailing check mark of a checked row, sized like the submenu chevron.
     /// (13 px)
     pub const CHECK_ICON: Rems = ui(13.0);
+
+    /// Default width of a submenu flyout. (240 px)
+    pub const SUBMENU_WIDTH: Pixels = px(240.0);
+    /// How far a flyout overlaps its parent panel, so the two frames meet
+    /// instead of leaving a seam. (8 px)
+    pub const SUBMENU_OVERLAP: Pixels = px(8.0);
+    /// Gap kept between a flyout and the window edge it may flip against.
+    /// (6 px)
+    pub const FLYOUT_MARGIN: Pixels = px(6.0);
 }
 
 /// Geometry of the resize gutter between two panes (`composites::Splitter`),
@@ -1134,6 +1153,91 @@ impl ResultMetrics {
     pub const STATEMENT_FONT: Rems = ui(11.5);
     /// Search-in-results field width. (240 px)
     pub const SEARCH_WIDTH: Rems = ui(240.0);
+}
+
+/// Geometry of `key_hints::KeyHints`, the pending-input hint's three styles.
+pub struct KeyHintMetrics;
+
+impl KeyHintMetrics {
+    /// Default delay before the hint appears. (200 ms)
+    pub const DEFAULT_DELAY: Duration = Duration::from_millis(200);
+
+    /// One entry column: its keycaps and label. (200 px)
+    pub const COLUMN_WIDTH: Rems = ui(200.0);
+    /// One entry row. (28 px)
+    pub const ROW_HEIGHT: Rems = ui(28.0);
+    /// Gap between an entry's keycaps and its label. (8 px)
+    pub const ENTRY_GAP: Pixels = px(8.0);
+    /// Horizontal padding of an entry cell. (6 px)
+    pub const ENTRY_PADDING_X: Pixels = px(6.0);
+    /// Narrowest a single-letter keycap draws before it yields to its label.
+    /// (10 px)
+    pub const KEYCAP_MIN_WIDTH: Rems = ui(10.0);
+    /// Entry label size. (12.5 px)
+    pub const ENTRY_FONT: Rems = ui(12.5);
+    /// Chevron of a grouped entry and the separator between the title row's
+    /// pending keycaps. (12 px)
+    pub const CHEVRON: Rems = ui(12.0);
+
+    /// Vertical padding of the island and corner surfaces. (10 px)
+    pub const SURFACE_PADDING_Y: Pixels = px(10.0);
+    /// Horizontal padding of the island and corner surfaces. (14 px)
+    pub const SURFACE_PADDING_X: Pixels = px(14.0);
+    /// Gap between the title row, the divider and the entry grid. (6 px)
+    pub const SURFACE_GAP: Pixels = px(6.0);
+    /// Title row height. (22 px)
+    pub const TITLE_HEIGHT: Rems = ui(22.0);
+    /// Title text size. (11.5 px)
+    pub const TITLE_FONT: Rems = ui(11.5);
+    /// Gap between the title row's items. (8 px)
+    pub const TITLE_GAP: Pixels = px(8.0);
+
+    /// Gap between the keycaps of one pending chord, such as `Ctrl K`.
+    pub const KEYCAP_GAP: Pixels = px(3.0);
+    /// Fill alpha of the tint wash behind a pending keycap. (0.14)
+    pub const PENDING_FILL_ALPHA: f32 = 0.14;
+
+    /// Distance from the bottom of the document area the island and corner
+    /// surfaces keep: the host's result footer (36 px) plus its 8 px gap.
+    pub const ISLAND_INSET: Rems = ui(44.0);
+    /// Side margin the island surface keeps inside the document area.
+    /// (16 px)
+    pub const ISLAND_MARGIN_X: Pixels = px(16.0);
+    /// Most columns the island surface draws at full width. (4)
+    pub const ISLAND_MAX_COLUMNS: usize = 4;
+    /// Most rows the island and bar draw before the last cell becomes
+    /// "+N more". (3)
+    pub const MAX_ROWS: usize = 3;
+    /// Column gap of the island and corner entry grids. (8 px)
+    pub const COLUMN_GAP: Pixels = px(8.0);
+
+    /// Vertical padding inside the bar band. (9 px)
+    pub const BAR_PADDING_Y: Pixels = px(9.0);
+    /// Horizontal padding inside the bar band. (12 px)
+    pub const BAR_PADDING_X: Pixels = px(12.0);
+    /// Gap between the bar's title slot, entry grid and cancel slot. (10 px)
+    pub const BAR_GAP: Pixels = px(10.0);
+    /// Fixed width of the bar's title slot. (104 px)
+    pub const BAR_TITLE_WIDTH: Rems = ui(104.0);
+    /// Fixed width of the bar's cancel slot. (124 px)
+    pub const BAR_CANCEL_WIDTH: Rems = ui(124.0);
+    /// Column gap of the bar's entry grid. (6 px)
+    pub const BAR_COLUMN_GAP: Pixels = px(6.0);
+
+    /// Corner surface width. (300 px)
+    pub const CORNER_WIDTH: Rems = ui(300.0);
+    /// Gap between the corner surface and the document area's right edge.
+    /// (16 px)
+    pub const CORNER_EDGE_INSET: Pixels = px(16.0);
+    /// Most of the document area height the corner column may grow to.
+    pub const CORNER_MAX_HEIGHT_FRACTION: f32 = 0.7;
+    /// Host chrome below the document area (the status bar) that the hint
+    /// cannot see when it sizes from the window viewport. (40 px)
+    pub const BOTTOM_CHROME_ALLOWANCE: Pixels = px(40.0);
+    /// Below this corner width the title row drops its cancel hint. (260 px)
+    pub const CANCEL_MIN_WIDTH: Pixels = px(260.0);
+    /// "+N more" cell: width of its centered ellipsis glyph. (24 px)
+    pub const MORE_ELLIPSIS_WIDTH: Rems = ui(24.0);
 }
 
 /// Geometry of the migrate wizard's Run phase, from the wizard design board.
@@ -2257,6 +2361,48 @@ impl Anim {
     pub const FAST_MS: u64 = 150;
 }
 
+/// Motion tokens: durations, distances and the pulse floor behind
+/// [`crate::motion`].
+pub struct Motion;
+
+impl Motion {
+    /// Duration of the `appear` and `scrim_in` entrances.
+    pub const ENTER: Duration = Duration::from_millis(220);
+
+    /// Duration of the `pop_in` entrance used by dialogs and palettes.
+    pub const POP: Duration = Duration::from_millis(340);
+
+    /// Duration of the opacity-only `popover_in` entrance.
+    pub const POPOVER: Duration = Duration::from_millis(300);
+
+    /// Duration of an interruptible `Slide`.
+    pub const SLIDE: Duration = Duration::from_millis(220);
+
+    /// How long a row counts as entering after `FirstSeen` first sees it.
+    pub const FIRST_SEEN_WINDOW: Duration = Duration::from_millis(300);
+
+    /// Cadence of the shared live clock's frame requests (about 30 fps).
+    pub const LIVE_FRAME: Duration = Duration::from_millis(33);
+
+    /// Period of one full turn of a rotating loader.
+    pub const SPIN_PERIOD: Duration = Duration::from_millis(1200);
+
+    /// Period of one pulse breath.
+    pub const PULSE_PERIOD: Duration = Duration::from_millis(1400);
+
+    /// Distance `appear` rises through while it fades in.
+    pub const RISE: Pixels = px(6.0);
+
+    /// Distance `pop_in` rises through while it fades in.
+    pub const POP_RISE: Pixels = px(12.0);
+
+    /// Strength of the `pop_in` overshoot (just under 2% past the target).
+    pub const POP_OVERSHOOT: f32 = 0.7;
+
+    /// Lowest opacity a pulsing element reaches.
+    pub const PULSE_MIN_OPACITY: f32 = 0.35;
+}
+
 /// Chart-specific geometry tokens — fonts, gaps, swatch/dot sizes, row heights,
 /// and reserved column widths used by chart element factories (`axis_bar`,
 /// `point_inspector`, `legend`).
@@ -2548,9 +2694,17 @@ impl Widths {
 mod tests {
     use super::{
         BASE_REM, Borders, ChartGeometry, ChromeColorSlot, ChromeEdgeRole, ChromeSurfaceRole,
-        DocumentTreeMetrics, FontSizes, Radii, Shadows, Spacing, ValueTypeColors, ui,
+        DocumentTreeMetrics, FontSizes, Radii, Shadows, Spacing, SyntaxColors, ValueTypeColors, ui,
     };
     use gpui::{hsla, px, rems};
+
+    #[test]
+    fn a_null_value_takes_the_keyword_role_in_both_palettes() {
+        for colors in [SyntaxColors::dark(), SyntaxColors::light()] {
+            assert_eq!(colors.null_value(), colors.keyword);
+            assert_ne!(colors.null_value(), colors.number);
+        }
+    }
 
     #[test]
     fn ui_expresses_design_pixels_in_rems_of_the_base_size() {

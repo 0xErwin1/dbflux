@@ -1,4 +1,5 @@
 use dbflux_mcp::{McpGovernanceService, McpRuntime};
+use std::sync::Arc;
 
 fn build_runtime(rt: &dbflux_storage::StorageRuntime) -> McpRuntime {
     let audit_path = dbflux_audit::temp_sqlite_path(&format!(
@@ -22,7 +23,7 @@ fn build_runtime(rt: &dbflux_storage::StorageRuntime) -> McpRuntime {
         .pending_executions()
         .expect("pending_executions store should open");
 
-    McpRuntime::new(audit, Box::new(store))
+    McpRuntime::new(audit, Arc::new(store))
 }
 
 fn sample_plan() -> dbflux_approval::ExecutionPlan {
@@ -89,7 +90,7 @@ fn expired_approval_is_filtered_at_list_time() {
         let store = rt
             .pending_executions()
             .expect("pending_executions store should open");
-        let mut store: Box<dyn dbflux_approval::PendingExecutionStore> = Box::new(store);
+        let store: Arc<dyn dbflux_approval::PendingExecutionStore> = Arc::new(store);
         store
             .create_pending(&plan, Some(past_ms))
             .expect("create_pending with past expires_at should succeed");

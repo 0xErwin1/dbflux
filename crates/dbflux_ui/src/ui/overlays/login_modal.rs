@@ -39,6 +39,9 @@ pub enum LoginModalState {
 
 pub enum LoginModalEvent {
     OpenAuthProfilesSettings,
+    /// The user dismissed a sign-in that a connection pipeline is waiting
+    /// on, so that connection must be cancelled with everything after it.
+    PipelineLoginCancelled,
 }
 
 pub struct LoginModal {
@@ -46,10 +49,14 @@ pub struct LoginModal {
     state: LoginModalState,
     focus_handle: FocusHandle,
     last_provider_name: Option<String>,
+    /// Whether the sign-in shown was requested by a connection pipeline,
+    /// as opposed to a manual sign-in from settings.
+    pipeline_bound: bool,
     timeout_generation: u64,
     success_generation: u64,
-    spinner_frame: usize,
-    _spinner_task: Option<Task<()>>,
+    /// Redraws the waiting state once a second so the elapsed caption and
+    /// the timeout bar advance even when Reduce motion stills the spinner.
+    _elapsed_refresh: Option<Task<()>>,
 }
 
 fn failed_state_shows_open_auth_profiles_button(provider_name: Option<&str>) -> bool {
@@ -63,11 +70,36 @@ impl LoginModal {
             state: LoginModalState::Idle,
             focus_handle: cx.focus_handle(),
             last_provider_name: None,
+            pipeline_bound: false,
             timeout_generation: 0,
             success_generation: 0,
-            spinner_frame: 0,
-            _spinner_task: None,
+            _elapsed_refresh: None,
         }
+    }
+
+    /// Replacing the stored task cancels a loop left over from an earlier
+    /// sign-in.
+    fn start_elapsed_refresh(&mut self, cx: &mut Context<Self>) {
+        self._elapsed_refresh = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+
+                let still_waiting = this
+                    .update(cx, |modal, cx| {
+                        let waiting = modal.visible
+                            && matches!(modal.state, LoginModalState::WaitingForBrowser { .. });
+                        if waiting {
+                            cx.notify();
+                        }
+                        waiting
+                    })
+                    .unwrap_or(false);
+
+                if !still_waiting {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn apply_pipeline_state(
@@ -88,6 +120,7 @@ impl LoginModal {
                     verification_url
                 );
                 self.visible = true;
+                self.pipeline_bound = true;
                 self.last_provider_name = Some(provider_name.clone());
                 self.state = LoginModalState::WaitingForBrowser {
                     provider_name: provider_name.clone(),
@@ -98,7 +131,7 @@ impl LoginModal {
                 };
                 self.focus_handle.focus(window, cx);
                 self.schedule_timeout(cx);
-                self.start_spinner(cx);
+                self.start_elapsed_refresh(cx);
             }
             PipelineState::Failed { stage, error } => {
                 self.visible = true;
@@ -135,6 +168,22 @@ impl LoginModal {
         cx.notify();
     }
 
+    /// Closes the dialog at the user's request. Dismissing a sign-in that a
+    /// connection is still waiting on cancels that connection, so the
+    /// verification URL arriving later cannot reopen the dialog and a later
+    /// sign-in to the same session cannot connect it behind the user's back.
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        let cancels_pipeline =
+            self.pipeline_bound && matches!(self.state, LoginModalState::WaitingForBrowser { .. });
+
+        self.close(cx);
+
+        if cancels_pipeline {
+            self.pipeline_bound = false;
+            cx.emit(LoginModalEvent::PipelineLoginCancelled);
+        }
+    }
+
     fn schedule_timeout(&mut self, cx: &mut Context<Self>) {
         self.timeout_generation += 1;
         let generation = self.timeout_generation;
@@ -156,47 +205,18 @@ impl LoginModal {
                             error: dbflux_i18n::t!("login.error.timed_out"),
                         };
                         this.visible = true;
+                        // The sign-in gave up, so the connection waiting on
+                        // it gives up too instead of running on unseen.
+                        if this.pipeline_bound {
+                            this.pipeline_bound = false;
+                            cx.emit(LoginModalEvent::PipelineLoginCancelled);
+                        }
                         cx.notify();
                     }
                 });
             });
         })
         .detach();
-    }
-
-    /// Advances the waiting indicator every `Spinner::INTERVAL_MS` while the
-    /// modal waits for the browser. Replacing the stored task cancels a loop
-    /// left over from an earlier login, so the spinner never runs twice as
-    /// fast. The elapsed caption reads whole seconds from `started_at`, so
-    /// these extra renders cannot move it ahead of the wall clock.
-    fn start_spinner(&mut self, cx: &mut Context<Self>) {
-        self.spinner_frame = 0;
-
-        self._spinner_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(Spinner::INTERVAL_MS))
-                    .await;
-
-                let still_waiting = this
-                    .update(cx, |modal, cx| {
-                        let waiting = modal.visible
-                            && matches!(modal.state, LoginModalState::WaitingForBrowser { .. });
-
-                        if waiting {
-                            modal.spinner_frame = Spinner::next_frame(modal.spinner_frame);
-                            cx.notify();
-                        }
-
-                        waiting
-                    })
-                    .unwrap_or(false);
-
-                if !still_waiting {
-                    break;
-                }
-            }
-        }));
     }
 
     fn schedule_success_close(&mut self, cx: &mut Context<Self>) {
@@ -234,6 +254,7 @@ impl LoginModal {
     ) {
         let provider_name = provider_name.into();
         self.visible = true;
+        self.pipeline_bound = false;
         self.last_provider_name = Some(provider_name.clone());
         self.state = LoginModalState::WaitingForBrowser {
             provider_name,
@@ -243,8 +264,8 @@ impl LoginModal {
             started_at: Instant::now(),
         };
         self.focus_handle.focus(window, cx);
+        self.start_elapsed_refresh(cx);
         self.schedule_timeout(cx);
-        self.start_spinner(cx);
         cx.notify();
     }
 
@@ -368,7 +389,7 @@ impl LoginModal {
             .flex()
             .items_center()
             .gap(ModalMetrics::PROGRESS_GAP)
-            .child(Spinner::new(self.spinner_frame))
+            .child(Spinner::live())
             .child(
                 div()
                     .flex_shrink_0()
@@ -456,7 +477,7 @@ impl Render for LoginModal {
 
         let entity = cx.entity().downgrade();
         let close = move |_window: &mut Window, cx: &mut App| {
-            entity.update(cx, |this, cx| this.close(cx)).ok();
+            entity.update(cx, |this, cx| this.dismiss(cx)).ok();
         };
 
         let frame = Modal::new(dbflux_i18n::t!("login.window_title"))
@@ -483,7 +504,7 @@ impl Render for LoginModal {
                     .gap(ModalMetrics::FOOTER_GAP)
                     .child(
                         Button::new("sso-cancel", dbflux_i18n::t!("login.action.cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
                     )
                     .child(
                         Button::new("sso-copy-url", dbflux_i18n::t!("login.action.copy_url"))
@@ -539,7 +560,7 @@ impl Render for LoginModal {
                     .child(
                         Button::new("sso-failed-close", dbflux_i18n::t!("login.action.close"))
                             .primary()
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
                     );
 
                 frame
@@ -569,13 +590,12 @@ impl Render for LoginModal {
 #[cfg(test)]
 mod tests {
     use super::{
-        LoginModal, SSO_LOGIN_TIMEOUT, failed_state_shows_open_auth_profiles_button,
-        login_progress_label,
+        LoginModal, LoginModalEvent, SSO_LOGIN_TIMEOUT,
+        failed_state_shows_open_auth_profiles_button, login_progress_label,
     };
     use crate::ui::labels::login_user_code;
     use dbflux_core::PipelineState;
     use gpui::{AccessibilityFrame, FrameObserver, TestAppContext, VisualTestContext};
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -684,13 +704,12 @@ mod tests {
             .expect("the elapsed caption is rendered")
     }
 
-    /// The waiting indicator animates on its own timer, and the extra renders
-    /// it causes do not move the elapsed caption: each spinner tick is driven
-    /// by a full second of test clock, far more than the wall-clock time the
-    /// test takes, and the caption never shows more seconds than have really
-    /// elapsed.
+    /// The live waiting indicator keeps the modal re-rendering, and those
+    /// extra renders do not move the elapsed caption: each step is a full
+    /// second of test clock, far more than the wall-clock time the test takes,
+    /// and the caption never shows more seconds than have really elapsed.
     #[gpui::test]
-    fn waiting_indicator_animates_without_advancing_the_elapsed_caption(cx: &mut TestAppContext) {
+    fn waiting_indicator_is_shown_without_advancing_the_elapsed_caption(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
 
         let capture = Arc::new(FrameCapture::default());
@@ -710,15 +729,11 @@ mod tests {
         });
         visual.run_until_parked();
 
-        let spinner_frame =
-            |visual: &mut VisualTestContext| visual.update(|_, cx| modal.read(cx).spinner_frame);
-
         let first = latest_frame(&capture);
         assert!(
             has_node(&first, "login-waiting-indicator"),
             "the waiting indicator is rendered"
         );
-        let mut spinner_frames = HashSet::from([spinner_frame(visual)]);
         let mut shown_seconds = vec![shown_elapsed_seconds(&first)];
 
         const TEST_CLOCK_PER_TICK: Duration = Duration::from_secs(1);
@@ -728,17 +743,16 @@ mod tests {
             visual.run_until_parked();
 
             let frame = latest_frame(&capture);
-            spinner_frames.insert(spinner_frame(visual));
+            assert!(
+                has_node(&frame, "login-waiting-indicator"),
+                "the waiting indicator stays rendered while waiting"
+            );
             shown_seconds.push(shown_elapsed_seconds(&frame));
         }
 
         let test_clock_advanced = TEST_CLOCK_PER_TICK * ticks;
         let wall_clock_seconds = wall_clock_start.elapsed().as_secs();
 
-        assert!(
-            spinner_frames.len() > 1,
-            "the waiting indicator did not animate: {spinner_frames:?}"
-        );
         assert!(
             test_clock_advanced.as_secs() > wall_clock_seconds,
             "the test ran too slowly to tell spinner ticks from wall-clock seconds"
@@ -750,6 +764,113 @@ mod tests {
             "the elapsed caption ran ahead of the wall clock ({wall_clock_seconds}s): \
              {shown_seconds:?}"
         );
+    }
+
+    fn waiting_for_login(url: Option<&str>) -> PipelineState {
+        PipelineState::WaitingForLogin {
+            provider_name: "AWS SSO".to_string(),
+            verification_url: url.map(str::to_string),
+        }
+    }
+
+    /// Counts the `PipelineLoginCancelled` events a modal emits.
+    fn count_pipeline_cancellations(
+        modal: &gpui::Entity<LoginModal>,
+        visual: &mut VisualTestContext,
+    ) -> Arc<Mutex<usize>> {
+        let count = Arc::new(Mutex::new(0usize));
+        let count_for_subscription = count.clone();
+        visual.update(|_, cx| {
+            cx.subscribe(modal, move |_, event: &LoginModalEvent, _| {
+                if matches!(event, LoginModalEvent::PipelineLoginCancelled) {
+                    *count_for_subscription.lock().expect("count lock") += 1;
+                }
+            })
+            .detach();
+        });
+        count
+    }
+
+    /// Cancelling or closing a sign-in that a connection waits on asks for
+    /// that connection to be cancelled, once, and hides the dialog.
+    #[gpui::test]
+    fn dismissing_a_pipeline_sign_in_requests_cancellation(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (modal, visual) = cx.add_window_view(LoginModal::new);
+        let cancellations = count_pipeline_cancellations(&modal, visual);
+
+        visual.update(|window, cx| {
+            modal.update(cx, |modal, cx| {
+                modal.apply_pipeline_state("dev", &waiting_for_login(None), window, cx);
+                modal.dismiss(cx);
+                modal.dismiss(cx);
+            });
+        });
+        visual.run_until_parked();
+
+        assert_eq!(*cancellations.lock().expect("count lock"), 1);
+        assert!(!visual.update(|_, cx| modal.read(cx).visible));
+    }
+
+    /// A pipeline sign-in that times out cancels its connection, once; a
+    /// manual sign-in that times out cancels nothing.
+    #[gpui::test]
+    fn a_timed_out_pipeline_sign_in_requests_cancellation(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (modal, visual) = cx.add_window_view(LoginModal::new);
+        let cancellations = count_pipeline_cancellations(&modal, visual);
+
+        visual.update(|window, cx| {
+            modal.update(cx, |modal, cx| {
+                modal.apply_pipeline_state("dev", &waiting_for_login(None), window, cx);
+            });
+        });
+        visual.executor().advance_clock(SSO_LOGIN_TIMEOUT);
+        visual.run_until_parked();
+
+        assert_eq!(*cancellations.lock().expect("count lock"), 1);
+        visual.update(|_, cx| modal.update(cx, |modal, cx| modal.dismiss(cx)));
+        assert_eq!(*cancellations.lock().expect("count lock"), 1);
+
+        visual.update(|window, cx| {
+            modal.update(cx, |modal, cx| {
+                modal.open_manual("AWS SSO", "dev", None, window, cx)
+            });
+        });
+        visual.executor().advance_clock(SSO_LOGIN_TIMEOUT);
+        visual.run_until_parked();
+
+        assert_eq!(*cancellations.lock().expect("count lock"), 1);
+    }
+
+    /// Closing a manual sign-in from settings, or the failure report of a
+    /// connection, does not cancel anything.
+    #[gpui::test]
+    fn dismissing_a_manual_sign_in_or_a_failure_cancels_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+
+        let (modal, visual) = cx.add_window_view(LoginModal::new);
+        let cancellations = count_pipeline_cancellations(&modal, visual);
+
+        visual.update(|window, cx| {
+            modal.update(cx, |modal, cx| {
+                modal.open_manual("AWS SSO", "dev", None, window, cx);
+                modal.dismiss(cx);
+
+                modal.apply_pipeline_state("dev", &waiting_for_login(None), window, cx);
+                let failed = PipelineState::Failed {
+                    stage: "Authenticating".to_string(),
+                    error: "denied".to_string(),
+                };
+                modal.apply_pipeline_state("dev", &failed, window, cx);
+                modal.dismiss(cx);
+            });
+        });
+        visual.run_until_parked();
+
+        assert_eq!(*cancellations.lock().expect("count lock"), 0);
     }
 
     #[test]

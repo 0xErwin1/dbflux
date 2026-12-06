@@ -277,7 +277,7 @@ impl PartitionListView {
                     )
                     .child(div().truncate().child(self.source_line.clone())),
             )
-            .when(self.refreshing, |toolbar| toolbar.child(Spinner::new(2)))
+            .when(self.refreshing, |toolbar| toolbar.child(Spinner::live()))
             .child(
                 div()
                     .debug_selector(|| "partition-list-refresh".to_string())
@@ -402,7 +402,7 @@ impl PartitionListView {
                 .gap(Spacing::SM)
                 .text_size(FontSizes::XS)
                 .text_color(cx.theme().muted_foreground)
-                .child(Spinner::new(3))
+                .child(Spinner::live())
                 .child(dbflux_i18n::t!("components.partition_list.loading"))
                 .into_any_element(),
             LoadingState::Failed { message } => div()

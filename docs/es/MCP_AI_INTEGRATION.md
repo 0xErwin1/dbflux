@@ -35,6 +35,8 @@ servidor desde esa base de datos al arrancar. El flag `--config-dir` se acepta
 por compatibilidad de CLI, pero no reubica la base de datos unificada;
 governance y audit siempre leen desde `~/.local/share/dbflux/dbflux.db`.
 
+**Frontera de confianza.** Las aprobaciones, las políticas y los clientes de confianza se guardan en el `dbflux.db` local sin protección de integridad. Cualquier proceso que se ejecute como tu usuario con acceso a una shell o a archivos, incluido un agente que tenga una shell, puede editarlos directamente, por ejemplo aprobar su propia ejecución pendiente con `sqlite3`. Por eso la governance de MCP es una frontera solo frente a agentes restringidos a la superficie MCP; no des a un agente acceso a MCP y a la vez una shell o acceso a archivos de tu directorio de datos.
+
 ## 2. Ejecutar el servidor MCP
 
 ### Build
@@ -107,6 +109,17 @@ Toda solicitud de IA se hace cumplir a través de todas estas capas, en orden:
    datos SQLite unificada y es consultable/exportable. Ver `docs/AUDIT.md` para
    el esquema completo de eventos.
 
+Las tools que no reciben conexión (`list_connections`, las de scripts salvo
+`execute_script`, las de auditoría, `list_pending_executions`,
+`get_pending_execution` y `wait_for_approval`) no pasan por el gate de conexión y se evalúan en un scope sin
+conexión. En ese scope cada trusted client activo tiene `builtin/read-only` más
+todos los roles y policies que tenga asignados en cualquier conexión con MCP
+habilitado. Un cliente que puede escribir en una conexión puede, por lo tanto,
+crear y actualizar scripts, sujeto a las mismas decisiones Allow, Ask o Deny; un
+cliente sin asignaciones de conexión conserva acceso de solo lectura. El scope se
+calcula al arrancar el servidor MCP, así que reinicia la sesión MCP del agente
+después de cambiar asignaciones.
+
 Las seis capas se ejecutan dentro del proceso del servidor en cada solicitud
 `tools/call`. Ninguna puede saltarse desde el lado del cliente.
 
@@ -123,6 +136,9 @@ Las seis capas se ejecutan dentro del proceso del servidor en cada solicitud
 | Schema          | `list_tables`             | metadata                               | Lista tablas y vistas dentro de un schema. Con `names_only: true` devuelve los nombres como strings en lugar de un objeto por entrada |
 | Schema          | `list_collections`        | metadata                               | Lista colecciones de MongoDB. Acepta `names_only` igual que `list_tables`                                            |
 | Schema          | `describe_object`         | metadata                               | Obtiene las definiciones de columnas/campos e índices de una tabla                                                   |
+| Root Sections   | `list_root_sections`      | metadata                               | Lista las secciones raíz que declara la conexión (hoy, los buckets de un almacenamiento de objetos), con las acciones que ofrece cada una y su clasificación |
+| Root Sections   | `list_root_section_items` | metadata                               | Devuelve una página de los elementos de una sección. Pasa `page_token` con el `next_page_token` anterior; `null` significa la última página |
+| Root Sections   | `run_root_section_action` | la que declara la acción               | Ejecuta una acción declarada sobre un elemento, por ejemplo borrar un bucket. La clasificación que el driver declaró para esa acción es la que evalúa el motor de políticas |
 | Read            | `select_data`             | read                                   | Ejecuta un SELECT estructurado contra una tabla o colección. Los `joins` con otras tablas se ejecutan en drivers que declaran soporte de joins; los documentales, clave-valor y demás drivers que no lo declaran devuelven un error explícito. La condición `on` solo acepta comparaciones entre columnas unidas por `AND`. Con joins se rechazan una tabla calificada con esquema en conexiones que descartan el esquema (SQLite, Turso), `$ilike` en drivers que no lo declaran y una dirección de `order_by` distinta de `asc` o `desc`. SQL Server también ejecuta los joins, con su límite de filas generado como `OFFSET … FETCH`; las pruebas de joins se ejecutan en SQLite |
 | Read            | `count_records`           | read                                   | Devuelve un conteo de filas/documentos para un target                                                                |
 | Read            | `aggregate_data`          | read                                   | Ejecuta un pipeline de agregación de solo lectura                                                                    |
@@ -147,13 +163,18 @@ Las seis capas se ejecutan dentro del proceso del servidor en cada solicitud
 | Scripts         | `delete_script`           | admin                                  | Elimina permanentemente un script                                                                                    |
 | Scripts         | `execute_script`          | computed                               | Ejecuta un script guardado de consultas de base de datos contra una conexión. La clasificación se deriva del cuerpo del script. Los scripts Lua, Python y Bash se rechazan (ver más abajo) |
 | Aprobación      | `request_execution`       | admin                                  | Encola una llamada para que la apruebe una persona. Una vez aprobada, llama a la tool con los mismos argumentos para ejecutarla una vez |
-| Aprobación      | `list_pending_executions` | read                                   | Muestra todas las ejecuciones pendientes de aprobación                                                               |
-| Aprobación      | `get_pending_execution`   | read                                   | Obtiene los detalles de una ejecución pendiente específica. Una rechazada devuelve `status: "rejected"` y el motivo |
+| Aprobación      | `list_pending_executions` | read                                   | Muestra las ejecuciones pendientes de aprobación del cliente que llama; las de otros clientes nunca se listan |
+| Aprobación      | `get_pending_execution`   | read                                   | Obtiene los detalles de una ejecución pendiente del cliente que llama; la de otro cliente se informa como no encontrada. Una aprobada, rechazada o vencida devuelve ese estado, y la rechazada además el motivo |
+| Aprobación      | `wait_for_approval`       | read                                   | Espera, sin sondeo, hasta que se decide una ejecución pendiente del cliente que llama o transcurre `timeout_secs` (por defecto 60, de 1 a 120). Devuelve `approved`, `rejected` (con el motivo), `expired`, `still_pending` o `not_found`; la solicitud de otro cliente se informa como no encontrada |
 | Aprobación      | `approve_execution`       | —                                      | Siempre se deniega por MCP. Una persona aprueba en DBFlux                                                            |
 | Aprobación      | `reject_execution`        | —                                      | Siempre se deniega por MCP. Una persona rechaza en DBFlux                                                            |
-| Auditoría       | `query_audit_logs`        | read                                   | Busca y filtra el audit trail                                                                                        |
-| Auditoría       | `get_audit_entry`         | read                                   | Obtiene una entrada específica del audit log por ID                                                                  |
-| Auditoría       | `export_audit_logs`       | read                                   | Descarga entradas del audit log como CSV o JSON                                                                      |
+| Auditoría       | `query_audit_logs`        | read                                   | Busca y filtra el audit trail del propio cliente que llama (límite por defecto 100, máximo 1000)                      |
+| Auditoría       | `get_audit_entry`         | read                                   | Obtiene por ID una entrada del audit log del cliente que llama; la de otro actor se informa como no encontrada        |
+| Auditoría       | `export_audit_logs`       | read                                   | Descarga como CSV o JSON las entradas del audit log del cliente que llama (límite por defecto 100, máximo 1000)       |
+
+Las tools de auditoría solo ven los eventos del propio cliente que llama. `query_audit_logs` y `export_audit_logs` fuerzan el filtro de actor al id del cliente que llama (un argumento `actor_id` se ignora), y `get_audit_entry` informa como no encontrada una entrada registrada para otro actor. `limit` vale 100 por defecto y se limita a 1000, tanto en la consulta como en la exportación.
+
+Las secciones raíz son los tipos de objeto que declara el driver y que se muestran en la raíz de una conexión, expuestos por la misma costura que usa la barra lateral. Una conexión que no anuncia `DriverCapabilities::ROOT_SECTIONS` no declara ninguna, y ambas herramientas de listado responden con un error en lugar de una lista vacía. Los ids de sección, de acción y de elemento provienen de la declaración de la propia conexión: un par que la declaración no incluye, o un elemento que el listado de la sección nunca muestra, se rechaza como parámetro inválido antes de ejecutar cualquier acción. Probar que un elemento figura en el listado lee ese listado, así que solo ocurre antes de la decisión de política para un cliente al que ya se le permite listar los elementos de esa sección; a cualquier otro se le rechaza dentro de la llamada autorizada, donde una denegación no puede notar la diferencia. El recorrido lee como máximo 100 páginas: un elemento que encuentra queda verificado sea cual sea la longitud del listado, y solo se rechaza el que no encontró quedando otra página sin leer, con un error que dice que el elemento no se pudo verificar y que no se ejecutó ninguna acción. Ese elemento nunca se informa como inexistente. La clasificación de una acción pertenece al driver que la declara, y por eso `run_root_section_action` no tiene una clase fija: el motor de políticas, el flujo de aprobación y la fila de auditoría ven la clase que el driver declaró, y una acción por encima de `read` en un perfil de solo lectura se rechaza con `connection_read_only`. Las políticas integradas incluyen estas tres herramientas, así que un rol de solo lectura puede listar secciones y ejecutar únicamente las acciones declaradas como lectura.
 
 Cuando el driver hace fallar una llamada a `select_data`, `count_records`, `aggregate_data` o `describe_object` y la tabla o colección no figura en los metadatos de esquema de la base de datos o del esquema consultado, el error indica dónde se buscó el nombre y lista los nombres listados más parecidos. Dice "is not listed" (no figura), porque la tabla puede no existir o la conexión puede no tener acceso a ella. Si la llamada no pasó `database` y el servidor lista más de una base de datos, el error agrega que la tabla puede estar en otra. Para tablas, no para colecciones, `count_records`, `aggregate_data` y `select_data` donde no se revisa antes de ejecutarse (ver abajo) hacen lo mismo con una columna nombrada en `where` u `order_by`. Una sugerencia solo incluye los nombres que el cliente tiene permitido listar: los nombres de tablas requieren `list_tables`, los de columnas requieren `describe_object` y los datos de bases de datos requieren `list_databases`. El texto de error del driver se conserva al final. La búsqueda solo se ejecuta después de que el driver hace fallar la llamada, y los drivers que no exponen estos metadatos devuelven el error original.
 
@@ -205,12 +226,17 @@ que ninguna otra policy asignada al actor la permita.
 
 1. El agente llama a una tool cuya clase la policy decide como Ask. El servidor
    encola la llamada como ejecución pendiente, registra un evento de auditoría
-   `mcp_authorize` con outcome `pending` y responde con un error JSON-RPC cuyos
-   datos son `{"code": "approval_required", "status": "pending", "pending_id": "..."}`.
+   `mcp_authorize` con outcome `pending` y responde con un resultado normal, no un error, cuyo
+   contenido estructurado es `{"code": "approval_required", "status": "pending", "pending_id": "...", "wait_tool": "wait_for_approval", ...}` y cuyo texto indica al agente qué hacer.
 2. Una persona aprueba o rechaza la llamada en DBFlux (**Workspace → Pending
    Approvals**). El servidor y la app comparten la cola a través de
    `dbflux.db`, así que una llamada encolada por `dbflux mcp` aparece en la app.
-3. El agente vuelve a llamar a la misma tool con los mismos argumentos. El
+3. El agente llama a `wait_for_approval` con el `pending_id`. Relee la cola compartida
+   aproximadamente una vez por segundo, como máximo `timeout_secs` (por defecto 60,
+   máximo 120), y devuelve `approved`, `rejected`, `expired` o `still_pending`; con
+   `still_pending` el agente vuelve a llamarla. Una llamada en espera no bloquea
+   otras llamadas de la misma sesión.
+4. Tras `approved`, el agente vuelve a llamar a la misma tool con los mismos argumentos. El
    servidor encuentra la aprobación que coincide con el actor, la conexión, la
    tool y los argumentos, la consume y ejecuta la llamada. El evento
    `mcp_authorize` de esa llamada tiene outcome `success` y nombra la aprobación
@@ -220,14 +246,24 @@ Una aprobación ejecuta una llamada. Repetir la llamada otra vez encola una nuev
 solicitud, igual que cambiar cualquier argumento. Una llamada rechazada nunca se
 ejecuta. Una aprobación vence 24 horas después de encolarse la llamada.
 
-Tras un rechazo, `get_pending_execution` devuelve `status: "rejected"` y un
+La cola de aprobaciones tiene un tope por actor. Solicitar una llamada idéntica (mismo actor, conexión, tool y argumentos) a una que ya está pendiente y sin vencer devuelve esa entrada pendiente en lugar de crear otra. Un actor puede tener como máximo 20 aprobaciones pendientes y sin vencer; la solicitud distinta número 21 se deniega con un error cuyo mensaje indica que se alcanzó el límite por actor de 20 aprobaciones pendientes y que hay que resolver las existentes o esperar a que venzan. En la ruta de política Ask, la denegación se audita como un evento `mcp_authorize` con outcome `failure`. Una llamada explícita a `request_execution` que alcanza el límite se audita como un evento `mcp_tool_execute_failed` con outcome `failure`. Las entradas vencidas no cuentan para el límite. El tope y la deduplicación los aplica cada runtime contra el `dbflux.db` compartido y no son atómicos entre runtimes: dos runtimes que lean la cola al mismo tiempo pueden añadir ambos una entrada, así que un actor puede superar brevemente las 20 aprobaciones pendientes o tener entradas duplicadas.
+
+`wait_for_approval` devuelve `next_action`: `repeat_identical_call` para `approved`,
+`do_not_retry` para `rejected` y `expired`, y `call_wait_for_approval_again` para
+`still_pending`. `get_pending_execution` informa del mismo estado real (`approved`,
+`rejected`, `expired`) en lugar de no encontrada, pero los agentes deben preferir
+`wait_for_approval` al sondeo.
+
+Un agente que puede ejecutar un comando en segundo plano puede vigilar la cola en lugar de llamar a `wait_for_approval`. El resultado `approval_required` incluye `watch_command`, un `<dbflux> mcp approvals watch --pending-id <id>` listo para ejecutar. Lee el mismo `dbflux.db` aproximadamente una vez por segundo, imprime exactamente una línea JSON `{"event": "approved" | "rejected" | "expired" | "not_found", "pending_id": ..., "tool_id": ..., "actor_id": ..., "connection_id": ..., "reason": ...}` (`reason` solo en un rechazo que lo tenga) y termina con código `0`; `not_found` termina con `1`. Con `--timeout <secs>` imprime `{"event": "still_pending", "pending_id": ...}` y termina con `124` si nadie decidió a tiempo. Sin `--pending-id` emite una línea por evento (`pending`, `approved`, `rejected`, `expired`) hasta `--timeout` (código `0`) o indefinidamente, incluidas las solicitudes ya pendientes al arrancar; `--client-id <id>` conserva solo las solicitudes de ese actor. El modo stream informa una decisión solo para una solicitud que ya anunció como `pending`: una solicitud creada y decidida dentro de un mismo sondeo (alrededor de un segundo) no produce ninguna línea, así que para seguir una solicitud concreta usa `--pending-id`. Cada línea se vacía (flush) de inmediato. Si no se puede abrir `dbflux.db`, el comando escribe un error en stderr y termina con un código distinto de cero. `dbflux mcp approvals watch --help` lista los eventos y los códigos de salida.
+
+Tras un rechazo, `wait_for_approval` y `get_pending_execution` devuelven `status: "rejected"` y un
 campo `reason` con el texto que la persona escribió al rechazar, recortado y
 limitado a 500 caracteres, o `null` si no escribió ninguno. El mismo motivo queda
 registrado en el evento de auditoría `mcp_reject_execution`.
 
 `request_execution` encola una llamada de forma explícita, con el mismo resultado
-que llamar a la tool bajo Ask. `request_execution`, `list_pending_executions` y
-`get_pending_execution` solo crean o leen entradas de la cola, así que bajo Ask
+que llamar a la tool bajo Ask. `request_execution`, `list_pending_executions`,
+`get_pending_execution` y `wait_for_approval` solo crean o leen entradas de la cola, así que bajo Ask
 se ejecutan sin encolarse ellas mismas.
 
 Los clientes MCP nunca pueden aprobar ni rechazar: `approve_execution` y
@@ -266,6 +302,8 @@ todavía puede modificar, y no detiene las funciones con efectos externos, como 
 MCP de solo lectura, las credenciales de base de datos con privilegios mínimos
 siguen siendo el límite real.
 
+En SQL Server e InfluxDB la clase sale de una lectura léxica del texto que falla de forma cerrada. En SQL Server un lote es `read` solo si es una única sentencia `SELECT` o `WITH` sin otra palabra de sentencia, cláusula `INTO` ni función con efectos fuera de comentarios, cadenas y nombres entrecomillados, porque T-SQL no necesita `;` entre sentencias y ejecuta el resto del lote cuando falla una primera palabra desconocida: `EXPLAIN`, `DESC`, `DESCRIBE` y `SHOW` no son T-SQL y se clasifican por encima de `read`. En InfluxDB, `SELECT ... INTO`, cada sentencia de escritura o destructiva tras un `;` (las lecturas posteriores siguen siendo lecturas; decide la más peligrosa), el `to()` de Flux con cualquier grafía, un argumento `host:` y cualquier import de Flux fuera de una lista corta de paquetes puros se clasifican por encima de `read`. La comprobación no es un analizador: no ve qué hace un procedimiento al que se llama y también rechaza texto inofensivo, como una columna con nombre de palabra de sentencia. El rol de la base de datos sigue siendo el límite.
+
 El auto-refresh del editor usa la misma aplicación. En una conexión cuyo driver
 no puede aplicar solo lectura, el auto-refresh vuelve a Manual.
 
@@ -294,6 +332,22 @@ Cuando el perfil de una conexión tiene **Solo lectura** activado en el Connecti
 `execute_script` gobierna un script de lectura como `write` en un driver que no puede imponer solo lectura, como se describe arriba, así que en una conexión de solo lectura con ese driver también se deniega. `select_data`, `count_records` y las demás herramientas de lectura se siguen ejecutando.
 
 El servidor MCP lee el ajuste de `dbflux.db` en cada llamada, así que un cambio hecho en la GUI se aplica a la siguiente llamada sin reiniciar el servidor. Si el servidor no puede leer el archivo, trata la conexión como de solo lectura.
+
+### Cancelar una llamada a una tool
+
+Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el servidor detiene la llamada hasta donde la base de datos lo permite, y nunca responde que detuvo un trabajo que sigue en ejecución:
+
+- **Aún no se envió nada.** Una llamada cancelada antes de que su sentencia llegue a la base de datos no envía nada y responde `Cancelled before anything was sent to the database.`
+- **Lecturas y metadatos.** La mayoría de las lecturas (`select_data`, `count_records`, las tools de esquema, `explain_query`) se ejecutan en la conexión que comparten todas las peticiones, con cualquier driver, así que cancelar podría detener la sentencia de otra petición: siguen hasta que la base de datos las termina y la llamada devuelve su resultado. Solo una lectura que se ejecuta en su propia sesión aislada (hoy DuckDB) se detiene con la cancelación de consultas del driver.
+- **Escrituras, DDL, llamadas destructivas y scripts de escritura.** Una vez enviada la sentencia no hay vuelta atrás: la sentencia, y las sentencias restantes de la misma operación, se ejecutan hasta que la base de datos las termina, y la llamada devuelve su resultado.
+
+Mientras la ventana de DBFlux está abierta, una llamada en ejecución aparece también en su panel de tareas en segundo plano, y el botón Cancelar de esa fila sigue las mismas reglas: una llamada que aún no envió nada se detiene, mientras que una llamada sobre una conexión compartida o después de su punto de no retorno responde que no se puede cancelar y muestra el motivo en la fila. La fila muestra **Cancelando** desde la solicitud hasta que el proceso informa qué logró la cancelación, incluso para una llamada que se negará a detener: una cancelación que rechaza (una conexión compartida, una llamada después de su punto de no retorno o una petición que no pudo entregar) devuelve la fila a **En ejecución** con ese motivo mientras la llamada continúa, y nunca muestra **Cancelada** mientras el trabajo sigue en ejecución.
+
+Una llamada que falla sale sola del panel alrededor de un minuto después de terminar, como una que termina bien, para que los errores del agente no se acumulen ahí; la llamada queda en el registro de auditoría.
+
+La fila es best effort. Aparece solo cuando la ventana abierta acepta el registro, que se envía en segundo plano, así que una llamada muy corta puede terminar antes de que aparezca su fila. En cualquier caso la llamada se ejecuta exactamente igual; solo falta la fila.
+
+El servidor registra en el log el resultado de cada cancelación.
 
 ## 6. Policies y roles integrados
 
@@ -550,9 +604,10 @@ Para evitar contaminar las máquinas de desarrollo durante los tests:
 
 ### La llamada responde con `approval_required`
 
-- La policy decide la clase de la llamada como Ask. Aprueba la ejecución
-  pendiente indicada por `pending_id` en **Workspace → Pending Approvals** y
-  repite la llamada con los mismos argumentos.
+- La policy decide la clase de la llamada como Ask. Es un resultado normal, no un
+  error: la llamada no se ejecutó. Aprueba la ejecución pendiente indicada por
+  `pending_id` en **Workspace → Pending Approvals**; el agente lo sabe mediante
+  `wait_for_approval` y repite la llamada con los mismos argumentos.
 - Repetir la llamada con otros argumentos encola una nueva solicitud en lugar de
   usar la aprobación.
 - Un agente no puede aprobar sus propias llamadas: `approve_execution` y

@@ -437,6 +437,54 @@ OptionGroup::new(
 .aria_label("Secrets in a bundle")
 ```
 
+### Cascading menus
+
+A cascading (flyout) menu is a tree of `MenuNode`s: a row with children is a
+submenu, and nothing else marks one. `MenuItem` rows are shared with the flat
+menus, so a checkable, danger or disabled row looks the same at every depth.
+
+```rust
+let nodes = vec![
+    MenuNode::header("Grid"),
+    MenuNode::checked("grid.options", "Show options", true),
+    MenuNode::row("Sort by").children(vec![
+        MenuNode::radio("sort.name", "Name", true),
+        MenuNode::radio("sort.size", "Size", false),
+        MenuNode::separator(),
+        MenuNode::action("sort.clear", "Clear"),
+    ]),
+    MenuNode::action("grid.delete", "Delete").danger(),
+];
+```
+
+Four pieces, and a surface owns the state:
+
+- `MenuNode` is the row tree. `id(..)` is the value activation reports back,
+  `children(..)` makes the row a submenu, `children_width(..)` replaces
+  `MenuMetrics::SUBMENU_WIDTH` for its flyout, and `keep_open(..)` overrides the
+  default, which is open for a checkable row and closed for every other row.
+- `MenuNav` holds the cursor: one path of row indices, so a level is open
+exactly when the path reaches it. `reset`, `step`, `open_child`, `back`,
+`close_all`, `hover` and `set_level` are the whole vocabulary, and they skip
+separators, headers and disabled rows.
+- `HoverIntent` decides when a hovered row opens. `enter`, `leave`,
+  `pointer_moved` and `mark_open` feed it, and `tick(now)` returns the due
+  `HoverTick`. It opens after `HOVER_OPEN_DELAY` and closes after
+  `HOVER_CLOSE_GRACE`, and `in_corridor` suppresses the close while the pointer
+  crosses the triangle between the row it left and the flyout it heads for.
+- `render_menu_tree` draws every open level and reports through one callback:
+  `Activated { id, path }`, `Opened { level, index }` and
+  `Hovered { level, index }`. Mount the result inside a full-size layer behind
+  `render_menu_overlay`, so an outside click dismisses the whole cascade.
+
+`place_flyout` is the pure placement policy. A flyout opens beside the parent
+with its first row level with the parent row, flips left when the right edge
+would overflow, slides up rather than growing past the bottom edge, and caps its
+height so content taller than the surface scrolls inside it. It takes the
+parent frame, the row top and a `FlyoutSpec`, and returns the side, the origin,
+the height cap and whether it scrolls — no window involved, so the policy is
+tested as arithmetic.
+
 ### Form popovers
 
 `Popover` is the floating surface a screen opens over one thing it is about: a
@@ -492,6 +540,49 @@ hover with `hover_anchor(true/false, window, cx)`; once the surface is open it
 follows the pointer itself. A surface dismissed while the pointer still rests
 on its anchor waits for the pointer to leave and come back. Both timings are
 exported constants, so a test advances the gpui clock by them.
+
+### Key hints
+
+`bolt::key_hints` is the pending-input hint: while a keystroke sequence is
+open, one `KeyHints` entity per window lists the live keymap's bindings that
+continue the keys typed so far, so a user override shows without any product
+work. The product publishes the settings and the action-label resolver once
+and renders two slots:
+
+```rust
+bolt::key_hints::set_settings(bolt::key_hints::KeyHintSettings {
+    leader: Some(Keystroke::parse("space")?),
+    ..Default::default()
+}, cx);
+bolt::key_hints::install_labels(|action, cx| command_label(action), cx);
+
+let hints = cx.new(|cx| bolt::key_hints::KeyHints::new(window, cx));
+hints.read(cx).document_overlay(window, cx) // Island / Corner: last child of the document area
+hints.read(cx).bar(window, cx)              // Bar: directly above the status bar
+```
+
+The three styles share one model and one set of rules and differ only in
+placement and layout. **Island** (default) centers a popup surface above the
+document area's footer, wrapping entries into up to four 200 px columns and
+three rows. **Bar** is a flat full-width band above the status bar with as
+many columns as fit and up to three rows. **Corner** anchors one 300 px
+column to the bottom right, growing to at most 70% of the document height.
+In every style the last cell becomes `+N more` past the capacity, several
+bindings under one next key group into one entry (a chevron and `N
+bindings`), and the title row shows the pending keycaps, the leader word
+while the sequence is exactly the leader, and "any other key cancels".
+
+Visibility: the hint appears after the settings' delay — every newer
+keystroke restarts the timer through a generation counter — and hides at
+once when the sequence clears or has no continuation. While visible it
+pauses gpui's pending-input timeout so the sequence never flushes under the
+reader, and resumes it on hide. The hint is passive (no focus, no click
+handlers) and enters with `popover_in`.
+
+Actions get their labels only through the product's `install_labels`
+resolver; a binding whose next key completes it is skipped when it has no label, while a longer binding counts in its group with or without one. Strings go through the text
+seam: `key_hints.leader`, `key_hints.cancel`, `key_hints.more` and
+`key_hints.group`.
 
 ## Reading colors
 
@@ -631,6 +722,68 @@ ModalCode::new("codegen", code)
     .highlights_with_tone(unresolved, BadgeTone::Warning)
     .line_numbers(true)
 ```
+
+## Motion
+
+`bolt::motion` holds everything that moves, and `tokens::Motion` holds its
+numbers. A surface never writes its own duration or curve.
+
+| Token | Value | Used by |
+|---|---|---|
+| `ENTER` | 220 ms | `appear`, `scrim_in` |
+| `POP` | 340 ms | `pop_in` |
+| `POPOVER` | 300 ms | `popover_in` |
+| `SLIDE` | 220 ms | `Slide` |
+| `FIRST_SEEN_WINDOW` | 300 ms | `FirstSeen` |
+| `LIVE_FRAME` | 33 ms | redraw cadence of live indicators |
+| `PULSE_PERIOD` | 1400 ms | `pulse` |
+| `SPIN_PERIOD` | 1200 ms | one turn of a rotating loader |
+| `RISE`, `POP_RISE` | 6 px, 12 px | distance an entrance travels |
+
+### Entrances
+
+The `Entrance` trait adds four entrances to any styled element:
+
+```rust
+use bolt::motion::Entrance;
+
+card.pop_in("confirm-card")        // dialogs and palettes: fade, rise, slight overshoot
+row.appear(("result-row", index))  // content: fade and rise
+menu.popover_in("column-menu")     // anchored surfaces: opacity only
+backdrop.scrim_in("confirm-scrim") // backdrops: opacity only
+```
+
+An entrance moves its element with a relative offset, so siblings never
+reflow. Do not animate margins or sizes for an entrance. An anchored surface
+uses `popover_in`, which changes nothing but opacity, so the size its
+positioner measured stays valid.
+
+An entrance plays once per element id and plays again when the element is
+removed and added back. A virtualized list removes and adds rows as they
+scroll, so it keeps a `FirstSeen` and applies `appear` only while
+`is_entering(key, now)` is true.
+
+### Live indicators
+
+Spinners and pulses read one shared clock (`live_phase`, `live_elapsed`)
+instead of each running a timer. `Spinner::live()` and `pulse(element, window,
+cx)` call `request_live_frame`, which schedules one redraw per view and
+cadence however many indicators the view holds. A view with no live indicator
+requests no frames.
+
+### Slides
+
+`Slide` is the open fraction of a collapsible panel, from 0 to 1. `retarget`
+starts from the fraction the panel has reached, so a panel reverses mid-flight
+without a jump. Multiply the panel's stored size by `fraction(now)`; never
+interpolate the stored size itself. `Slide` holds no timer: the owner requests
+a frame while `is_running(now)` is true.
+
+### Reduced motion
+
+Everything here follows `App::reduce_motion`: entrances draw their final
+frame, live indicators stay still and request no frames, and a `Slide` jumps
+to its target when `retarget` is told motion is reduced.
 
 ## Sizes
 

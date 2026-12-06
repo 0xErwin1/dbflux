@@ -25,7 +25,11 @@ pub struct SettingsRepository {
 
 impl SettingsRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    #[expect(
+        dead_code,
+        reason = "sealed with the connection surface; no in-crate caller remains"
+    )]
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
     }
 

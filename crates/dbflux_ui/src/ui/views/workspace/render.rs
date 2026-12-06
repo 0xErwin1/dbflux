@@ -5,7 +5,9 @@ use dbflux_components::controls::Button;
 use dbflux_components::modals::Modal;
 use dbflux_components::modals::ModalVariant;
 use dbflux_components::primitives::Text;
-use dbflux_components::tokens::{ChromeColors, Feedback, IslandMetrics, ShellMetrics, TabMetrics};
+use dbflux_components::tokens::{
+    ChromeColors, Feedback, IslandMetrics, MenuMetrics, ShellMetrics, TabMetrics,
+};
 use dbflux_ui_document::DocumentSidePanel;
 use gpui_component::resizable::ResizablePanel;
 
@@ -36,6 +38,14 @@ fn palette_command_opens_native_window(command_id: &str) -> bool {
 /// that close it.
 fn palette_command_focuses_a_popover(command_id: &str) -> bool {
     command_id == "toggle_notifications"
+}
+
+/// Palette commands that open a picker over the focused document and move
+/// focus into its search input. The workspace still takes focus before the
+/// command, leaving the closed palette's input, but must not take it again
+/// afterwards: that refocus would pull the keys away from the picker.
+fn palette_command_opens_a_picker(command_id: &str) -> bool {
+    command_id == "insert_snippet"
 }
 
 impl Workspace {
@@ -198,6 +208,7 @@ impl Render for Workspace {
             // returns, or not at all if the window closes first.
             let refocus_parent = !palette_command_opens_native_window(command_id)
                 && !palette_command_focuses_a_popover(command_id);
+            let refocus_after = refocus_parent && !palette_command_opens_a_picker(command_id);
             defer_to_end_of_effect_cycle(window, cx, move |this, window, cx| {
                 // Focus leaves the closed palette's input first, so a menu
                 // the command opens returns focus to the workspace, not to
@@ -206,7 +217,7 @@ impl Render for Workspace {
                     this.focus_handle.focus(window, cx);
                 }
                 this.handle_command(command_id, window, cx);
-                if refocus_parent {
+                if refocus_after {
                     this.focus_handle.focus(window, cx);
                 }
             });
@@ -340,13 +351,15 @@ impl Render for Workspace {
         let inspector_entity = self.workspace_inspector.clone();
 
         let desk = ChromeColors::desk(cx.theme());
-        let sidebar_collapsed = self.is_sidebar_collapsed(cx);
+        let sidebar_open_fraction = self.sidebar_dock.read(cx).open_fraction(cx);
         let sidebar_context_menu = self.sidebar.read(cx).context_menu_state().cloned();
         let tab_context_menu = self.tab_bar.read(cx).context_menu_state().cloned();
         let child_picker_open = self.sidebar.read(cx).has_child_picker_open();
 
         let title_bar = self.render_title_bar(window, cx).into_any_element();
         let rail = self.render_rail(cx).into_any_element();
+        let key_hints_overlay = self.key_hints.read(cx).document_overlay(window, cx);
+        let key_hints_bar = self.key_hints.read(cx).bar(window, cx);
 
         let document_area = if has_tabs {
             div()
@@ -394,6 +407,7 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("document-area")
+                            .relative()
                             .flex()
                             .flex_col()
                             .size_full()
@@ -421,7 +435,8 @@ impl Render for Workspace {
                                     }
                                 }),
                             )
-                            .child(document_area),
+                            .child(document_area)
+                            .when_some(key_hints_overlay, |this, overlay| this.child(overlay)),
                     ),
             )
             .when(tasks_expanded, |panels| {
@@ -681,6 +696,7 @@ impl Render for Workspace {
             }))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .size_full()
@@ -699,7 +715,7 @@ impl Render for Workspace {
                                 div()
                                     .id("sidebar-panel")
                                     .h_full()
-                                    .when(!sidebar_collapsed, |panel| panel.ml(IslandMetrics::GAP))
+                                    .ml(IslandMetrics::GAP * sidebar_open_fraction)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
@@ -720,7 +736,19 @@ impl Render for Workspace {
                             )
                             .when(inspector_open, |body| body.child(inspector_entity.clone())),
                     )
-                    .child(status_bar),
+                    .child(status_bar)
+                    .when_some(key_hints_bar, |body, bar| {
+                        body.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(
+                                    ShellMetrics::STATUS_BAR_HEIGHT.to_pixels(window.rem_size()),
+                                )
+                                .child(bar),
+                        )
+                    }),
             )
             .children(self.render_notifications_popover(window, cx))
             .child(command_palette)
@@ -841,43 +869,12 @@ impl Render for Workspace {
             // Context menu rendered at workspace level for proper positioning
             .when_some(sidebar_context_menu, |this, menu| {
                 use crate::ui::components::context_menu as ctx;
+                use dbflux_components::composites::{
+                    MenuTreeEvent, MenuTreeLayout, render_menu_tree,
+                };
                 use dbflux_ui_sidebar::ContextMenuItem;
 
                 let sidebar_entity = self.sidebar.clone();
-
-                let menu_x = menu.position.x;
-                let menu_y = menu.position.y;
-                let menu_width = px(160.0);
-                let menu_gap = Spacing::XS;
-                let menu_item_height = Heights::ROW_COMPACT.to_pixels(window.rem_size());
-                let separator_height = px(1.0) + Spacing::XS * 2.0;
-                let menu_container_padding = px(4.0);
-
-                let parent_entry = menu.parent_stack.last();
-
-                // Anchor the submenu to its owning row by summing the actual
-                // rendered height of every preceding row. Separators are ~9px,
-                // not a full ROW_COMPACT, so a flat `height * index` over-counts
-                // and pushes the submenu too far down.
-                let submenu_y_offset = if let Some((parent_items, parent_selected)) = parent_entry {
-                    let rows_above =
-                        parent_items
-                            .iter()
-                            .take(*parent_selected)
-                            .fold(px(0.0), |acc, item| {
-                                acc + if item.is_separator {
-                                    separator_height
-                                } else {
-                                    menu_item_height
-                                }
-                            });
-
-                    menu_container_padding + rows_above
-                } else {
-                    px(0.0)
-                };
-
-                let in_submenu = parent_entry.is_some();
 
                 // Overlay to dismiss on outside click
                 let sidebar_dismiss = sidebar_entity.clone();
@@ -885,74 +882,44 @@ impl Render for Workspace {
                     sidebar_dismiss.update(cx, |s, cx| s.close_context_menu(cx));
                 });
 
-                this.child(overlay)
-                    // Parent menu (shown when in submenu, at original position)
-                    .when_some(parent_entry, |d, (parent_items, parent_selected)| {
-                        let shared_items = ContextMenuItem::to_menu_items(parent_items);
-                        let sidebar_click = sidebar_entity.clone();
-                        let sidebar_hover = sidebar_entity.clone();
+                // Every open level of the cascade is one sibling panel placed
+                // by Bolt's flyout placement, so the horizontal flip, the
+                // vertical clamp and the internal scroll all come from the
+                // component rather than from this render.
+                let nodes = ContextMenuItem::to_menu_nodes(&menu.items);
+                let layout = MenuTreeLayout {
+                    origin: menu.position,
+                    width: MenuMetrics::SUBMENU_WIDTH,
+                    viewport: window.bounds().size,
+                    // The old flat menu drew a highlight with no focus ring;
+                    // the ring is reserved for surfaces that know the keyboard
+                    // opened the menu.
+                    keyboard_focus: false,
+                };
 
-                        d.child(
-                            deferred(
-                                anchored()
-                                    .position(point(menu_x, menu_y))
-                                    .snap_to_window()
-                                    .child(ctx::render_menu_container(
-                                        "parent-menu",
-                                        &shared_items,
-                                        Some(*parent_selected),
-                                        move |idx, cx| {
-                                            sidebar_click.update(cx, |s, cx| {
-                                                s.context_menu_parent_execute_at(idx, cx);
-                                            });
-                                        },
-                                        move |idx, cx| {
-                                            sidebar_hover.update(cx, |s, cx| {
-                                                s.context_menu_parent_hover_at(idx, cx);
-                                            });
-                                        },
-                                        cx,
-                                    )),
-                            )
-                            .with_priority(1),
-                        )
-                    })
-                    // Current menu (submenu to the right of parent, or main menu at click position)
-                    .child({
-                        let shared_items = ContextMenuItem::to_menu_items(&menu.items);
-                        let sidebar_click = sidebar_entity.clone();
-                        let sidebar_hover = sidebar_entity.clone();
-
-                        let menu_left = if in_submenu {
-                            menu_x + menu_width + menu_gap
-                        } else {
-                            menu_x
-                        };
-                        let menu_top = menu_y + submenu_y_offset;
-
-                        deferred(
-                            anchored()
-                                .position(point(menu_left, menu_top))
-                                .snap_to_window()
-                                .child(ctx::render_menu_container(
-                                    "context-menu",
-                                    &shared_items,
-                                    Some(menu.selected_index),
-                                    move |idx, cx| {
-                                        sidebar_click.update(cx, |s, cx| {
-                                            s.context_menu_execute_at(idx, cx);
-                                        });
-                                    },
-                                    move |idx, cx| {
-                                        sidebar_hover.update(cx, |s, cx| {
-                                            s.context_menu_hover_at(idx, cx);
-                                        });
-                                    },
-                                    cx,
-                                )),
-                        )
-                        .with_priority(1)
-                    })
+                this.child(overlay).child(
+                    deferred(render_menu_tree(
+                        "context-menu",
+                        &nodes,
+                        &menu.nav,
+                        layout,
+                        move |event, cx| {
+                            sidebar_entity.update(cx, |s, cx| match event {
+                                MenuTreeEvent::Activated { path, .. } => {
+                                    s.context_menu_activated(&path, cx);
+                                }
+                                MenuTreeEvent::Opened { level, index } => {
+                                    s.context_menu_open_flyout(level, index, cx);
+                                }
+                                MenuTreeEvent::Hovered { level, index } => {
+                                    s.context_menu_row_hovered(level, index, cx);
+                                }
+                            });
+                        },
+                        cx,
+                    ))
+                    .with_priority(1),
+                )
             })
             // The toast menu opens where the toasts stack, under the title
             // bar at the right edge.
@@ -1111,7 +1078,7 @@ mod tests {
 
     use super::{
         defer_to_end_of_effect_cycle, palette_command_focuses_a_popover,
-        palette_command_opens_native_window,
+        palette_command_opens_a_picker, palette_command_opens_native_window,
     };
 
     #[test]
@@ -1170,6 +1137,13 @@ mod tests {
     fn popover_palette_commands_skip_the_parent_refocus() {
         assert!(palette_command_focuses_a_popover("toggle_notifications"));
         assert!(!palette_command_focuses_a_popover("open_audit_viewer"));
+    }
+
+    #[test]
+    fn picker_palette_commands_skip_the_refocus_after_the_command() {
+        assert!(palette_command_opens_a_picker("insert_snippet"));
+        assert!(!palette_command_opens_a_picker("format_query"));
+        assert!(!palette_command_opens_a_picker("open_audit_viewer"));
     }
 
     #[test]

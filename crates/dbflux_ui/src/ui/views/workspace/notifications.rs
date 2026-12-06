@@ -72,12 +72,12 @@ impl NotificationsPopoverState {
 }
 
 /// What an approval row shows about a pending MCP execution.
-struct PendingApproval {
-    id: String,
-    tool_id: String,
-    actor_id: String,
-    connection_id: String,
-    classification_label: String,
+pub(super) struct PendingApproval {
+    pub(super) id: String,
+    pub(super) tool_id: String,
+    pub(super) actor_id: String,
+    pub(super) connection_id: String,
+    pub(super) classification_label: String,
     classification_tone: BadgeTone,
     created_at_epoch_ms: i64,
 }
@@ -183,36 +183,59 @@ impl Workspace {
     /// MCP executions waiting for a decision; empty without MCP support or
     /// when the governance service cannot list them.
     #[cfg(feature = "mcp")]
-    fn pending_approvals(&self, cx: &App) -> Vec<PendingApproval> {
+    pub(super) fn pending_approvals(&self, cx: &App) -> Vec<PendingApproval> {
+        self.try_pending_approvals(cx).unwrap_or_else(|error| {
+            log::debug!("Failed to list pending MCP approvals: {error}");
+            Vec::new()
+        })
+    }
+
+    /// MCP executions waiting for a decision, or why the queue could not be
+    /// read, so a caller can tell a failed read from an empty queue.
+    #[cfg(feature = "mcp")]
+    pub(super) fn try_pending_approvals(&self, cx: &App) -> Result<Vec<PendingApproval>, String> {
         use crate::ui::document::McpApprovalsView;
 
-        let pending = match self.app_state.read(cx).list_mcp_pending_executions() {
-            Ok(pending) => pending,
-            Err(error) => {
-                log::debug!("Failed to list pending MCP approvals: {error}");
-                return Vec::new();
-            }
-        };
+        let state = self.app_state.read(cx);
+        let pending = state
+            .cached_mcp_pending_executions()
+            .map_err(str::to_string)?;
 
-        pending
-            .into_iter()
+        Ok(pending
+            .iter()
             .map(|pending| PendingApproval {
                 classification_label: McpApprovalsView::classification_display(
                     pending.classification,
                 ),
                 classification_tone: McpApprovalsView::classification_tone(pending.classification),
-                id: pending.id,
-                tool_id: pending.tool_id,
-                actor_id: pending.actor_id,
-                connection_id: pending.connection_id,
+                id: pending.id.clone(),
+                tool_id: pending.tool_id.clone(),
+                actor_id: pending.actor_id.clone(),
+                connection_id: pending.connection_id.clone(),
                 created_at_epoch_ms: pending.created_at_epoch_ms,
             })
-            .collect()
+            .collect())
     }
 
     #[cfg(not(feature = "mcp"))]
     fn pending_approvals(&self, _cx: &App) -> Vec<PendingApproval> {
         Vec::new()
+    }
+
+    /// The profile name of an approval's connection, its raw id when no
+    /// profile matches, or a dash when the request names no connection.
+    pub(super) fn approval_connection_name(&self, connection_id: &str, cx: &App) -> String {
+        if connection_id.is_empty() {
+            return "\u{2014}".to_string();
+        }
+
+        self.app_state
+            .read(cx)
+            .profiles()
+            .iter()
+            .find(|profile| profile.id.to_string() == connection_id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| connection_id.to_string())
     }
 
     fn notification_sources(&self, cx: &App) -> NotificationSources {
@@ -324,7 +347,12 @@ impl Workspace {
         self.mark_notification_read(key, cx);
     }
 
-    fn review_approval(&mut self, pending_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn review_approval(
+        &mut self,
+        pending_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_notifications(window, cx);
 
         #[cfg(feature = "mcp")]
@@ -838,17 +866,7 @@ impl Workspace {
             .into_iter()
             .find(|pending| pending.id == pending_id)?;
 
-        let connection = if pending.connection_id.is_empty() {
-            "\u{2014}".to_string()
-        } else {
-            self.app_state
-                .read(cx)
-                .profiles()
-                .iter()
-                .find(|profile| profile.id.to_string() == pending.connection_id)
-                .map(|profile| profile.name.clone())
-                .unwrap_or_else(|| pending.connection_id.clone())
-        };
+        let connection = self.approval_connection_name(&pending.connection_id, cx);
 
         let waiting = waiting_label(pending.created_at_epoch_ms, now.timestamp_millis());
 
@@ -1701,6 +1719,68 @@ mod tests {
         ] {
             assert!(ids.contains(&id), "the palette must list {id}");
         }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn the_popover_readers_follow_the_snapshot_until_it_is_refreshed(cx: &mut TestAppContext) {
+        let mut harness = open_workspace(cx);
+        let workspace = harness.workspace.clone();
+        let app_state = harness.app_state.clone();
+
+        let id = harness.window.update(|_, cx| {
+            crate::ui::approvals_fixture::queue_from_another_process(&app_state, "update", cx)
+        });
+        let listed = |harness: &mut Harness<'_>| {
+            let workspace = workspace.clone();
+            harness.window.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .try_pending_approvals(cx)
+                    .map(|pending| pending.into_iter().map(|row| row.id).collect::<Vec<_>>())
+            })
+        };
+
+        assert_eq!(listed(&mut harness), Ok(Vec::new()));
+
+        harness.window.update(|_, cx| {
+            app_state.update(cx, |state, _| state.refresh_pending_approvals_snapshot());
+        });
+
+        assert_eq!(listed(&mut harness), Ok(vec![id]));
+    }
+
+    /// A store that cannot be read reaches the popover reader as the same
+    /// error the store returned, not as an empty queue.
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn an_unreadable_store_reaches_the_popover_reader_as_an_error(cx: &mut TestAppContext) {
+        let harness = open_workspace(cx);
+        let workspace = harness.workspace.clone();
+        let app_state = harness.app_state.clone();
+
+        let (store_error, read) = harness.window.update(|_, cx| {
+            dbflux_storage::test_support::execute_batch(
+                app_state.read(cx).storage_runtime(),
+                "DROP TABLE app_pending_executions",
+            )
+            .expect("drop the pending executions table");
+            let store_error = app_state
+                .read(cx)
+                .list_mcp_pending_executions()
+                .expect_err("the store cannot be read");
+            app_state.update(cx, |state, _| state.refresh_pending_approvals_snapshot());
+
+            (
+                store_error,
+                workspace
+                    .read(cx)
+                    .try_pending_approvals(cx)
+                    .map(|pending| pending.len()),
+            )
+        });
+
+        assert_eq!(read, Err(store_error));
     }
 
     #[cfg(feature = "mcp")]

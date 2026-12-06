@@ -127,6 +127,11 @@ jobs:
       - name: Check mouse-down handlers
         run: python3 scripts/lint.py mouse-down
 
+      # Only dbflux_storage talks to the internal SQLite database; see
+      # scripts/storage_boundary_allowlist.txt for user-file exceptions.
+      - name: Check storage boundary
+        run: python3 scripts/lint.py storage-boundary
+
   # Gated at the job level, unlike cross-platform-check in tests.yml: the
   # required "Clippy" context is carried by clippy-result below, not by these
   # matrix legs. Fail-open like every other gate: `always()` keeps this job
@@ -196,7 +201,7 @@ jobs:
             libclang-dev
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16  # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           # Deliberately not shared with the cross-platform job in tests.yml;
           # see the note on its cache key.
@@ -276,6 +281,6 @@ jobs:
       # advisory backlog is triaged.
       - name: Run cargo-deny
         continue-on-error: true
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25  # v2
+        uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9  # v2
         with:
           command: check advisories licenses bans sources

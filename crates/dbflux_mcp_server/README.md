@@ -126,13 +126,25 @@ Claude: I can see the following MCP tools available: connect, list_connections, 
 | `describe_object` | Get table/collection schema | Metadata |
 | `explain_query` | Get query execution plan | Metadata |
 
+### Root Sections
+
+The object kinds a driver declares at the root of a connection (object-storage buckets today), through the same `RootSectionSource` seam the sidebar renders.
+
+| Tool | Description | Classification |
+|------|-------------|----------------|
+| `list_root_sections` | List the sections the connection declares, with each section's item actions and their classifications | Metadata |
+| `list_root_section_items` | One page of a section's items. `page_token` continues from the previous `next_page_token` | Metadata |
+| `run_root_section_action` | Run one declared item action, for example deleting a bucket. The classification the driver declared for that action is the one the policy engine evaluates | Declared by the action |
+
+A section id, action id or item id the connection does not declare is refused as an invalid parameter before any item action runs. Proving it needs the connection's own declaration, so the refusal reads that declaration first and names no declared id: `list_root_sections` reports them, once policy allows it. An item is proved against the section's listing before the policy decision only when the policy already lets that client list the section's items; otherwise the same proof runs inside the authorized call, so a denial cannot tell a missing item from a listed one. The walk reads at most 100 pages: an item it finds is verified whatever the listing's length, and only an item it has not found with another page still unread is refused, with an error saying the item could not be verified and no action ran. Such an item is never reported as missing. An action above `read` on a read-only profile is denied with `connection_read_only`.
+
 ### Data Queries
 
 | Tool | Description | Classification |
 |------|-------------|----------------|
 | `select_data` | Query data with WHERE clause, optionally across joined tables | Read |
 | `count_records` | Count records matching filter | Read |
-| `aggregate_data` | Aggregate data (COUNT, SUM, AVG, MIN, MAX) | Read |
+| `aggregate_data` | Aggregate data (COUNT, SUM, AVG, MIN, MAX); `limit` defaults to 100 and is capped at 10000 | Read |
 
 #### Joins in `select_data`
 
@@ -199,19 +211,24 @@ See [DDL Safety Guide](./docs/DDL_SAFETY.md) for detailed classification rules.
 |------|-------------|----------------|
 | `list_scripts` | List saved scripts | Metadata |
 | `get_script` | Get script content | Metadata |
-| `create_script` | Create new script file | Write |
-| `update_script` | Update script content | Write |
+| `create_script` | Create new query-language script file (`sql`, `js`, `mongodb`, `redis`, `red`, `cypher`, `cyp`, `influxql`, `flux`, `cql`, `cwli`, `ppl`; any case) | Write |
+| `update_script` | Update the content of an existing query-language script | Write |
 | `delete_script` | Delete script file | Destructive |
 | `execute_script` | Execute script against connection | Read / Write / Destructive |
 
 `execute_script` classifies the script body. A script classified as `Read` or `Metadata` runs where the database rejects data modification for the session: a read-only transaction on PostgreSQL, Redshift and MySQL/MariaDB, `PRAGMA query_only` on SQLite, and `readonly = 2` on ClickHouse. Where the driver cannot provide that, or the connection is already inside a transaction, the script is governed as a `Write`, so the policy approves or denies it like any other write. This does not stop functions with external effects, such as PostgreSQL `dblink_exec`, `COPY ... TO PROGRAM`, `lo_export`, `pg_terminate_backend` and advisory locks, or MySQL `GET_LOCK` and user-defined functions. Least-privilege database credentials remain the real boundary.
+
+An approval of `execute_script` covers the exact script content: the call is matched on the SHA-256 of the content that runs, so rewriting the file after an approval queues a new pending execution instead of running. The server reads the script once and runs the bytes it hashed. A client that is not trusted, or a connection without MCP enabled, is refused and audited before any connection is opened, so no PreConnect hook runs and no secret is read. Results are capped at 10000 rows, the same cap `select_data` and `aggregate_data` use.
+
+`create_script` and `update_script` only handle query-language files. A Lua, Python or shell script (`lua`, `py`, `sh`, `bash`, `ps1`, ...) is rejected with an error that lists the allowed extensions, because DBFlux runs those with the user's full capabilities when the user opens them.
 
 ### Approval & Audit
 
 | Tool | Description | Classification |
 |------|-------------|----------------|
 | `list_pending_executions` | List operations awaiting approval | Metadata |
-| `get_pending_execution` | Get pending execution details | Metadata |
+| `get_pending_execution` | Get pending execution details; reports approved, rejected and expired requests with their real status | Metadata |
+| `wait_for_approval` | Wait (default 60 s, max 120 s) until a pending execution is approved, rejected or expired; returns `approved`, `rejected`, `expired`, `still_pending` or `not_found` | Read |
 | `request_execution` | Queue an operation for approval by a person | Admin |
 | `approve_execution` | Always denied over MCP; a person approves in DBFlux | — |
 | `reject_execution` | Always denied over MCP; a person rejects in DBFlux | — |
@@ -440,9 +457,11 @@ Register AI clients to assign policies:
 ### Approval Workflow
 
 1. **Operation requires approval**: the policy decides its class as Ask (e.g., `DROP TABLE` under the built-in `admin` policy)
-2. **Queued in pending executions**, stored in `dbflux.db` and shared with the DBFlux app; the call returns a JSON-RPC error with `code: "approval_required"` and the `pending_id`
+2. **Queued in pending executions**, stored in `dbflux.db` and shared with the DBFlux app; the call returns a normal (non-error) result whose structured content has `code: "approval_required"`, the `pending_id` and `wait_tool: "wait_for_approval"`
 3. **A person approves or rejects** it in DBFlux (Workspace → Pending Approvals). MCP clients cannot: `approve_execution` / `reject_execution` are always denied over MCP
-4. **The agent repeats the call** with the same arguments: an approved call runs once, a rejected one is queued again and never runs
+4. **The agent calls `wait_for_approval`** with the `pending_id` instead of polling; it returns `approved`, `rejected` (with the reason), `expired` or `still_pending` (call it again)
+   Agents that can run a background command may instead run the `watch_command` from the `approval_required` result (`dbflux mcp approvals watch --pending-id <id>`): it prints one JSON line (`approved`, `rejected` with `reason`, `expired` or `not_found`) and exits `0` (`1` for `not_found`; `124` with `--timeout` and `still_pending`). Without `--pending-id` it streams one line per event (`pending`, `approved`, `rejected`, `expired`); `--client-id` filters by actor. Stream mode only reports decisions for requests it already announced as `pending`; a request created and decided within one poll (about a second) yields no line, so use `--pending-id` for a specific request. See `dbflux mcp approvals watch --help`
+5. **The agent repeats the call** with the same arguments: an approved call runs once, a rejected one is queued again and never runs
 
 ### Audit Logging
 
@@ -640,7 +659,6 @@ See `crates/dbflux_core/src/query/column_ref.rs` for implementation.
 | Error | Cause | Recovery |
 |-------|-------|----------|
 | `PolicyDenied` | Policy engine denied request | Check trusted clients and role policies |
-| `ApprovalRequired` | Operation requires human approval | Call `list_pending_executions` and wait for approval |
 | `InvalidWhereClause` | WHERE clause syntax error | Fix JSON structure, check operator usage |
 | `ColumnNotFound` | Column does not exist | Use `describe_object` to get column names |
 | `TypeMismatch` | Type coercion failed | Fix value type or use explicit casting |

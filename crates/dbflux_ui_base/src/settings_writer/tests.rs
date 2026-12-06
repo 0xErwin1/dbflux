@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use dbflux_core::GeneralSettings;
 use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::test_support;
 use gpui::{AppContext as _, Entity, TestAppContext};
 
 use super::{enqueue, flush_pending, persist_general_settings};
@@ -321,14 +322,12 @@ fn quitting_the_app_writes_the_pending_change(cx: &mut TestAppContext) {
     });
     cx.quit();
 
-    let connection = rusqlite::Connection::open(&path).expect("open the settings database");
-    let stored: i64 = connection
-        .query_row(
-            "SELECT max_history_entries FROM cfg_general_settings",
-            [],
-            |row| row.get(0),
-        )
-        .expect("read the stored settings");
-    assert_eq!(stored, 88);
+    let stored = test_support::query_value_at(
+        &path,
+        "SELECT max_history_entries FROM cfg_general_settings",
+        &[],
+    )
+    .expect("read the stored settings");
+    assert_eq!(stored, Some(test_support::SqlValue::Integer(88)));
     assert_eq!(*outcomes.borrow(), vec![(1, true)]);
 }

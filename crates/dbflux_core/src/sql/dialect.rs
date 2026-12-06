@@ -198,6 +198,26 @@ pub trait SqlDialect: Send + Sync {
     /// Escape a string for use inside a single-quoted literal.
     fn escape_string(&self, s: &str) -> String;
 
+    /// Whether `\` escapes the next character inside `'...'` and `"..."`
+    /// string literals (MySQL, ClickHouse). Scanners that skip quoted spans
+    /// rely on this to find where a literal really ends; it cannot be probed
+    /// through `escape_string` because a dialect may render literals as hex.
+    fn string_backslash_escapes(&self) -> bool {
+        false
+    }
+
+    /// Whether `[name]` quotes an identifier (SQL Server), so `[`..`]` can
+    /// hold parentheses, commas and quotes that are not SQL syntax.
+    fn bracket_quoted_identifiers(&self) -> bool {
+        false
+    }
+
+    /// Whether a column may be declared without a type (SQLite, Turso), so an
+    /// explicitly empty type is a valid request rather than a missing one.
+    fn allows_typeless_columns(&self) -> bool {
+        false
+    }
+
     /// Returns the placeholder style for this dialect.
     fn placeholder_style(&self) -> PlaceholderStyle;
 

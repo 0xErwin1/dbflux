@@ -34,6 +34,8 @@ cargo test --workspace
 
 `scripts/lint.py` 只覆盖 `crates/` 下的第一方 crate，从不对 `vendor/` 下的第三方 crate 执行 lint 或重新格式化。
 
+`python3 scripts/lint.py storage-boundary` 会拒绝 `crates/dbflux_storage` 之外出现 `rusqlite`，以及 `dbflux_storage` 中暴露 SQLite 连接类型的公开项。只有 `dbflux_storage` 访问内部的 `dbflux.db`；读取用户自己 SQLite 文件的代码列在 `scripts/storage_boundary_allowlist.txt` 中。
+
 也可以使用 [`cargo-nextest`](https://nexte.st) 运行测试（在这个工作区上更快，由 Nix 开发 shell 提供）。注意 nextest 不会运行文档测试：
 
 ```bash

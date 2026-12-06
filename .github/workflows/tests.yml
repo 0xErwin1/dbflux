@@ -158,7 +158,7 @@ jobs:
             libclang-dev
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16  # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           shared-key: ci-deterministic
           cache-targets: true
@@ -169,9 +169,22 @@ jobs:
           # Pull requests and releases still restore from main.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # A pull request whose Cargo.lock differs from main restores main's cache
+      # by prefix, which can carry an unfinished DuckDB source tree; see the
+      # same step in the cross-platform job for why it is dropped.
+      - name: Drop unfinished DuckDB source trees
+        shell: bash
+        run: |
+          for tree in target/duckdb-sources/*/; do
+            if [ -d "$tree" ] && [ ! -f "$tree.complete" ]; then
+              echo "removing unfinished $tree"
+              rm -rf "$tree"
+            fi
+          done
+
       - name: Install cargo-nextest
         if: matrix.shard != 'doctests'
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283  # v2
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519  # v2
         with:
           tool: cargo-nextest@0.9.133
 
@@ -278,7 +291,7 @@ jobs:
             libxkbcommon-x11-dev
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16  # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           shared-key: ci-live-${{ matrix.group }}
           cache-targets: true
@@ -511,7 +524,7 @@ jobs:
           components: rust-src
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16  # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
         with:
           # Not shared with clippy in style.yml. The two jobs used to share a
           # key, and only the first to finish could save it: it held clippy's

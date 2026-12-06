@@ -18,7 +18,7 @@ use rusqlite::{Result as SqliteResult, Transaction};
 use crate::migrations::{Migration, MigrationError};
 
 /// Extended audit events schema migration.
-pub struct MigrationImpl;
+pub(crate) struct MigrationImpl;
 
 impl Migration for MigrationImpl {
     fn name(&self) -> &str {

@@ -1186,7 +1186,7 @@ impl DataTable {
             "table-rows",
             row_count,
             move |visible_range: Range<usize>, _window: &mut Window, cx: &mut App| {
-                let null_color = crate::tokens::SyntaxColors::for_current(cx).number;
+                let null_color = crate::tokens::SyntaxColors::for_current(cx).null_value();
                 let font_size = fonts::grid_font_size(cx);
                 let row_height = fonts::grid_row_height(cx);
                 let nested_icon = fonts::grid_px(cx, CollectionMetrics::NESTED_ICON);
@@ -1253,14 +1253,12 @@ impl DataTable {
                                 let coord = CellCoord::new(coord.row, coord.col);
                                 cx.stop_propagation();
                                 state.update(cx, |state, cx| {
-                                    state.focus(window, cx);
-                                    state.select_cell(coord, cx);
-                                    cx.emit(DataTableEvent::ContextMenuRequested {
-                                        row: coord.row,
-                                        col: coord.col,
-                                        position: event.position,
-                                        is_column_header: false,
-                                    });
+                                    state.request_cell_context_menu(
+                                        coord,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
                                 });
                             },
                         )

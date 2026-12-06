@@ -17,15 +17,11 @@ pub struct QueryHistoryRepository {
 }
 
 impl QueryHistoryRepository {
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self {
             conn,
             max_entries: 1000,
         }
-    }
-
-    pub fn with_max_entries(conn: OwnedConnection, max_entries: usize) -> Self {
-        Self { conn, max_entries }
     }
 
     fn conn(&self) -> &Connection {

@@ -7,6 +7,7 @@ pub(super) struct FakeConnection {
     active_database: RwLock<Option<String>>,
     current_region: Option<String>,
     secret_stores: Vec<FakeSecretStore>,
+    root_sections: Option<Arc<super::FakeRootSectionSource>>,
 }
 
 impl FakeConnection {
@@ -26,6 +27,8 @@ impl FakeConnection {
             _ => None,
         };
 
+        let root_sections = rwlock_read(&state.root_sections).clone();
+
         Self {
             kind,
             state,
@@ -33,6 +36,7 @@ impl FakeConnection {
             active_database: RwLock::new(active_database_from_profile(profile)),
             current_region,
             secret_stores,
+            root_sections,
         }
     }
 
@@ -86,6 +90,37 @@ impl Connection for FakeConnection {
 
     fn execute(&self, req: &QueryRequest) -> Result<QueryResult, DbError> {
         self.execute_internal(req).map_err(|error| *error)
+    }
+
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        mutex_lock(&self.state.query_plan_requests).push(request.clone());
+
+        let analyzed = match request.mode {
+            dbflux_core::QueryPlanMode::Analyze => {
+                rwlock_read(&self.state.analyzed_plan_outcome).clone()
+            }
+            dbflux_core::QueryPlanMode::Estimate => None,
+        };
+        let Some(outcome) = analyzed.or_else(|| rwlock_read(&self.state.plan_outcome).clone())
+        else {
+            return Err(DbError::NotSupported(
+                "Query plans are not supported by this driver".to_string(),
+            ));
+        };
+
+        match request.mode {
+            dbflux_core::QueryPlanMode::Estimate => {
+                dbflux_core::single_plan_statement(&request.query)?;
+            }
+            dbflux_core::QueryPlanMode::Analyze => {
+                dbflux_core::analyze_statement(&dbflux_core::QueryLanguage::Sql, &request.query)?;
+            }
+        }
+
+        outcome.to_result()
     }
 
     fn execute_with_handle(
@@ -171,6 +206,25 @@ impl Connection for FakeConnection {
         }
     }
 
+    fn table_details(
+        &self,
+        _database: &str,
+        _schema: Option<&str>,
+        table: &str,
+    ) -> Result<dbflux_core::TableInfo, DbError> {
+        let call = self
+            .state
+            .table_details_calls
+            .fetch_add(1, Ordering::Relaxed);
+
+        match rwlock_read(&self.state.table_details).get(table) {
+            Some(outcome) => fake_table_details_answer(outcome, call, table),
+            None => Err(DbError::NotSupported(
+                "table_details not supported".to_string(),
+            )),
+        }
+    }
+
     fn update_row(&self, patch: &RowPatch) -> Result<CrudResult, DbError> {
         mutex_lock(&self.state.crud_ops).push(CrudOp::Update(patch.clone()));
         Ok(CrudResult::new(1, None))
@@ -197,6 +251,7 @@ impl Connection for FakeConnection {
     fn language_service(&self) -> &dyn dbflux_core::LanguageService {
         match self.kind {
             DbKind::Redis => &REDIS_LANGUAGE_SERVICE,
+            DbKind::MongoDB => &MONGO_LANGUAGE_SERVICE,
             _ => &SQL_LANGUAGE_SERVICE,
         }
     }
@@ -205,10 +260,42 @@ impl Connection for FakeConnection {
         &DEFAULT_SQL_DIALECT
     }
 
+    fn query_generator(&self) -> Option<&dyn dbflux_core::QueryGenerator> {
+        static GENERATOR: dbflux_core::SqlMutationGenerator =
+            dbflux_core::SqlMutationGenerator::new(&DEFAULT_SQL_DIALECT);
+        Some(&GENERATOR)
+    }
+
     fn secret_stores(&self) -> Vec<&dyn SecretStoreSource> {
         self.secret_stores
             .iter()
             .map(|store| store as &dyn SecretStoreSource)
             .collect()
+    }
+
+    fn root_section_source(&self) -> Option<&dyn dbflux_core::RootSectionSource> {
+        self.root_sections
+            .as_deref()
+            .map(|source| source as &dyn dbflux_core::RootSectionSource)
+    }
+}
+
+fn fake_table_details_answer(
+    outcome: &FakeTableDetails,
+    call: usize,
+    table: &str,
+) -> Result<dbflux_core::TableInfo, DbError> {
+    match outcome {
+        FakeTableDetails::Info(info) => Ok((**info).clone()),
+        FakeTableDetails::NotFound => Err(DbError::object_not_found(format!(
+            "table {table} not found"
+        ))),
+        FakeTableDetails::Failure(message) => Err(DbError::connection_failed(message.clone())),
+        FakeTableDetails::Sequence(answers) => match answers.get(call).or(answers.last()) {
+            Some(answer) => fake_table_details_answer(answer, call, table),
+            None => Err(DbError::NotSupported(
+                "table_details not supported".to_string(),
+            )),
+        },
     }
 }

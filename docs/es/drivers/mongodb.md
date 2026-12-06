@@ -29,7 +29,12 @@ Driver de documentos MongoDB para DBFlux.
   y `db.method(...)`, con un fallback de documento JSON para
   retrocompatibilidad. Métodos soportados: `find`, `findOne`, `aggregate`,
   `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`,
-  `updateMany`, `deleteOne`, `deleteMany`. Los errores de parseo llevan
+  `updateMany`, `deleteOne`, `deleteMany`. `updateOne` y `updateMany` aceptan
+  un documento de actualización o un pipeline de agregación con etapas de
+  actualización (MongoDB 4.2+), tanto en una sentencia suelta como en scripts,
+  así que un campo se puede actualizar a partir de su propio valor
+  (`[{ $set: { name: { $trim: { input: "$name" } } } }]`);
+  un pipeline vacío se rechaza antes de llegar al servidor. Allí donde un filtro o documento llega al driver como JSON (sentencias de shell, scripts, campos de consulta, herramientas de documentos de MCP), una cadena de 24 dígitos hexadecimales se lee como `ObjectId` solo como valor de `_id` (incluidas rutas como `author._id` y operadores como `$in` dentro de ellas); en cualquier otro lugar sigue siendo una cadena. `{ "$oid": "…" }` escribe un `ObjectId` de forma explícita en todas partes, y `ObjectId("…")` también en sentencias de shell y scripts. Los errores de parseo llevan
   posiciones de byte-offset para los diagnósticos del editor.
 - Pipelines de agregación (`AGGREGATION`); las capacidades de query anuncian
   order-by, group-by, having, limit y offset.
@@ -159,6 +164,6 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 - Los enteros escritos desde el grid se guardan como `Int32` si caben y como `Int64` si no, sin importar el ancho que tenía el campo.
 - El parser de shell del editor no lee constructores como `NumberDecimal(...)` o `ISODate(...)` dentro de argumentos JSON; las escrituras con tipo pasan por la edición de campos del grid.
 - La comprobación de cambios en el servidor compara una lectura nueva del documento con la copia de la página justo antes de escribir; un cambio que llegue entre esa lectura y la escritura no se detecta.
-- Un valor de texto de 24 dígitos hexadecimales en los campos de consulta se ejecuta como `ObjectId`, así que una cadena así no se puede buscar como texto desde los campos ni desde el constructor visual.
+- En el constructor visual, una condición de texto rechaza un valor de 24 dígitos hexadecimales y una condición ObjectId lo envía como `ObjectId`. Una cadena así no se puede buscar como texto desde el constructor. En los campos de consulta es un `ObjectId` solo como valor de `_id`; en otro lugar escribe `{"$oid": "…"}`.
 - Los valores decimales en las condiciones del constructor se comparan como double, así que no coinciden con campos `Decimal128`.
 - `{"$date": ...}` solo acepta una cadena RFC 3339; las formas numérica y `{"$numberLong": ...}` del JSON extendido no se decodifican.

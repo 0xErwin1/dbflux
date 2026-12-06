@@ -23,6 +23,8 @@ AI 客户端（Claude Desktop / Cursor / 任意 MCP 客户端）
 
 MCP 服务器与 DBFlux 界面应用是两个相互独立的进程。它们共享同一个统一的 SQLite 数据库 `~/.local/share/dbflux/dbflux.db`（连接配置、治理、审计、历史记录、会话）。在界面中配置的治理规则（受信客户端、角色、策略、按连接的设置），由服务器在启动时从该数据库读取。`--config-dir` 参数仅为兼容命令行而保留，并不会改变统一数据库的位置；治理与审计始终从 `~/.local/share/dbflux/dbflux.db` 读取。
 
+**信任边界。** 批准、策略和受信客户端以不带完整性保护的方式保存在本地 `dbflux.db` 中。任何以你的用户身份运行、拥有 shell 或文件访问权限的进程（包括拥有 shell 的智能体）都可以直接编辑它们，例如用 `sqlite3` 批准自己待处理的执行。因此 MCP 治理只对被限制在 MCP 接口内的智能体构成边界；不要同时给智能体 MCP 访问权限以及对你数据目录的 shell 或文件访问权限。
+
 ## 2. 运行 MCP 服务器
 
 ### 构建
@@ -83,6 +85,8 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 5. **审批流程**：Ask 决定会把调用排入待审批执行队列。由人在 DBFlux 中批准或驳回；已批准的调用会在智能体以相同参数再次调用时执行一次。
 6. **审计追踪**：每一个决策都会追加到统一 SQLite 数据库的 `aud_audit_events` 表中，可查询、可导出。完整的事件结构参见 `docs/AUDIT.md`。
 
+不接收连接的工具（`list_connections`、除 `execute_script` 外的脚本工具、审计工具、`list_pending_executions`、`get_pending_execution` 与 `wait_for_approval`）不经过连接闸门，而是在无连接的作用域中评估。在该作用域中，每个处于活动状态的受信任客户端都拥有 `builtin/read-only`，以及它在任何启用了 MCP 的连接上被分配的所有角色和策略。因此，在某个连接上可以写入的客户端可以创建和更新脚本，并同样受 Allow、Ask 或 Deny 决策约束；没有任何连接分配的客户端仍保持只读访问。该作用域在 MCP 服务器启动时计算，因此修改分配后请重启代理的 MCP 会话。
+
 这六层都会在每一个 `tools/call` 请求中，于服务器进程内依次执行；任何一层都无法从客户端绕过。
 
 ## 4. 标准工具清单（v1）
@@ -98,6 +102,9 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 | Schema | `list_tables` | metadata | 列出 Schema 内的表与视图。传入 `names_only: true` 时，以字符串形式返回名称，而不是每项一个对象 |
 | Schema | `list_collections` | metadata | 列出 MongoDB 的集合。与 `list_tables` 一样接受 `names_only` |
 | Schema | `describe_object` | metadata | 获取某个表的列/字段定义与索引 |
+| 根分区 | `list_root_sections` | metadata | 列出连接声明的根分区（目前是对象存储的存储桶），以及每个分区提供的条目操作及其分类 |
+| 根分区 | `list_root_section_items` | metadata | 返回某个分区条目的一页。把上一页的 `next_page_token` 作为 `page_token` 传入；`null` 表示最后一页 |
+| 根分区 | `run_root_section_action` | 由该操作声明 | 执行某个已声明的条目操作，例如删除存储桶。策略引擎评估的就是驱动程序为该操作声明的分类 |
 | 读取 | `select_data` | read | 对表或集合执行结构化的 SELECT。与其他表的 `joins` 在声明支持 join 的驱动程序上执行；文档型、键值型以及其他未声明支持的驱动程序会返回明确的错误。`on` 条件只接受用 `AND` 连接的列比较。使用 join 时，在会从生成的查询中去掉 schema 的连接（SQLite、Turso）上使用带 schema 限定的表、在未声明支持 `$ilike` 的驱动上使用 `$ilike`，以及 `order_by` 方向不是 `asc` 或 `desc`，都会被拒绝。SQL Server 也能执行 join，其行数限制会生成为 `OFFSET … FETCH`；join 测试在 SQLite 上运行 |
 | 读取 | `count_records` | read | 返回目标的行数/文档数 |
 | 读取 | `aggregate_data` | read | 运行只读的聚合管道 |
@@ -122,13 +129,18 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 | 脚本 | `delete_script` | admin | 永久删除脚本 |
 | 脚本 | `execute_script` | computed | 对某个连接执行已保存的数据库查询脚本。执行类别由脚本内容推导。Lua、Python 和 Bash 脚本会被拒绝（见下文） |
 | 审批 | `request_execution` | admin | 把一次调用排队等待人工审批。批准后，以相同参数调用该工具本身即可执行一次 |
-| 审批 | `list_pending_executions` | read | 查看所有等待审批的执行 |
-| 审批 | `get_pending_execution` | read | 获取某个待审批执行的详情。被驳回的执行返回 `status: "rejected"` 以及审批人给出的原因 |
+| 审批 | `list_pending_executions` | read | 查看调用方客户端自己等待审批的执行；其他客户端的执行不会列出 |
+| 审批 | `get_pending_execution` | read | 获取调用方客户端某个待审批执行的详情；其他客户端的执行会报告为未找到。已批准、被驳回或已过期的执行返回相应状态，被驳回的还附带审批人给出的原因 |
+| 审批 | `wait_for_approval` | read | 无需轮询，等待调用方客户端的某个待审批执行被决定，或等到 `timeout_secs`（默认 60，范围 1 到 120）秒。返回 `approved`、`rejected`（附原因）、`expired`、`still_pending` 或 `not_found`；其他客户端的请求会报告为未找到 |
 | 审批 | `approve_execution` | — | 通过 MCP 调用时始终被拒绝。由人在 DBFlux 中批准 |
 | 审批 | `reject_execution` | — | 通过 MCP 调用时始终被拒绝。由人在 DBFlux 中驳回 |
-| 审计 | `query_audit_logs` | read | 搜索并筛选审计追踪 |
-| 审计 | `get_audit_entry` | read | 按 ID 获取单条审计日志 |
-| 审计 | `export_audit_logs` | read | 以 CSV 或 JSON 下载审计日志条目 |
+| 审计 | `query_audit_logs` | read | 搜索并筛选调用方客户端自己的审计追踪（默认 limit 100，最大 1000） |
+| 审计 | `get_audit_entry` | read | 按 ID 获取调用方客户端的一条审计日志；其他执行者的条目会被报告为未找到 |
+| 审计 | `export_audit_logs` | read | 以 CSV 或 JSON 下载调用方客户端的审计日志条目（默认 limit 100，最大 1000） |
+
+审计工具只能看到调用方客户端自己的事件。`query_audit_logs` 与 `export_audit_logs` 会把执行者过滤条件强制设为调用方客户端的 id（`actor_id` 参数会被忽略），`get_audit_entry` 会把其他执行者记录的条目报告为未找到。`limit` 默认为 100，查询与导出都以 1000 为上限。
+
+根分区是驱动程序声明的对象类别，显示在连接的根位置，并通过侧边栏所用的同一接缝暴露。不声明 `DriverCapabilities::ROOT_SECTIONS` 的连接没有任何分区，此时两个列出工具会返回错误而不是空列表。分区、操作和条目的 id 都来自连接自身的声明：声明中没有的组合，或分区列表从未显示的条目，会在执行任何操作之前作为无效参数被拒绝。要确认某个条目已被列出就必须读取列表，因此这一检查只对已被允许列出该分区条目的客户端在策略决策之前执行；其他客户端在已授权的调用内部被拒绝，拒绝结果无法分辨这种差别。该检查最多读取 100 页：找到的条目无论列表多长都算已确认；只有当没有找到、且仍有未读页面时才会以“无法确认该条目，且未执行任何操作”的错误被拒绝，绝不把它报告为不存在。操作的分类属于声明它的驱动程序，因此 `run_root_section_action` 没有固定分类：策略引擎、审批流程和审计记录看到的都是驱动程序声明的分类，而在只读配置上高于 `read` 的操作会以 `connection_read_only` 被拒绝。内置策略已包含这三个工具，因此只读角色可以列出分区，并且只能执行声明为读取的操作。
 
 当驱动使 `select_data`、`count_records`、`aggregate_data` 或 `describe_object` 调用失败，且所查询的数据库或 schema 的元数据中没有列出该表或集合时，错误信息会说明在哪里查找了这个名称，并列出最接近的已列出名称。错误信息的措辞是 "is not listed"（未列出），因为该表可能不存在，也可能是该连接无权访问它。如果调用没有传入 `database`，而服务器列出了多个数据库，错误信息还会提示该表可能位于另一个数据库中。对于表（不包括集合），`count_records`、`aggregate_data`，以及在执行前不做检查的引擎上的 `select_data`（见下文），对 `where` 或 `order_by` 中引用的列做同样的处理。提示只包含客户端有权列出的名称：表名需要 `list_tables`，列名需要 `describe_object`，数据库信息需要 `list_databases`。驱动自身的错误文本保留在末尾。只有在驱动使调用失败之后才会执行这项查找，不提供这些元数据的驱动会返回原始错误。
 
@@ -169,15 +181,22 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 
 ### 审批流程
 
-1. 智能体调用的工具，其类别被策略决定为 Ask。服务器把该调用排入待审批执行队列，记录一条 outcome 为 `pending` 的 `mcp_authorize` 审计事件，并返回一个 JSON-RPC 错误，其数据为 `{"code": "approval_required", "status": "pending", "pending_id": "..."}`。
+1. 智能体调用的工具，其类别被策略决定为 Ask。服务器把该调用排入待审批执行队列，记录一条 outcome 为 `pending` 的 `mcp_authorize` 审计事件，并返回一个普通结果而不是错误，其结构化内容为 `{"code": "approval_required", "status": "pending", "pending_id": "...", "wait_tool": "wait_for_approval", ...}`，文本则告诉智能体下一步该做什么。
 2. 由人在 DBFlux 中批准或驳回该调用（**Workspace → 待审批项**）。服务器与应用通过 `dbflux.db` 共享该队列，因此由 `dbflux mcp` 排队的调用会出现在应用中。
-3. 智能体以相同参数再次调用同一工具。服务器找到与执行者、连接、工具及参数都匹配的批准记录，消耗它并执行该调用。该调用的 `mcp_authorize` 事件 outcome 为 `success`，并在 `details_json.pending_execution_id` 中注明所用的批准记录。
+3. 智能体用 `pending_id` 调用 `wait_for_approval`。它大约每秒重新读取一次共享队列，最长 `timeout_secs`（默认 60，最大 120）秒，然后返回 `approved`、`rejected`、`expired` 或 `still_pending`；若为 `still_pending`，智能体再次调用它。等待中的调用不会阻塞同一会话上的其他调用。
+4. 在 `approved` 之后，智能体以相同参数再次调用同一工具。服务器找到与执行者、连接、工具及参数都匹配的批准记录，消耗它并执行该调用。该调用的 `mcp_authorize` 事件 outcome 为 `success`，并在 `details_json.pending_execution_id` 中注明所用的批准记录。
 
 一次批准只执行一次调用。再次重复调用会排入新的请求，修改任何参数也是如此。被驳回的调用永远不会执行。批准在调用排队 24 小时后失效。
 
-驳回之后，`get_pending_execution` 返回 `status: "rejected"` 以及 `reason` 字段，其中是审批人驳回时输入的文本（去除首尾空白，最多 500 个字符）；未填写时为 `null`。同一原因也会记录在 `mcp_reject_execution` 审计事件中。
+审批队列按执行者设有上限。请求一个与已在待处理且未过期的调用完全相同（相同执行者、连接、工具和参数）的调用时，会返回那条待处理记录，而不会再创建一条。每个执行者最多可有 20 条待处理且未过期的批准；第 21 个不同的请求会被拒绝，错误消息说明已达到每个执行者 20 条待处理批准的上限，并提示处理现有项或等待其过期。在策略 Ask 路径上，该拒绝会作为 outcome 为 `failure` 的 `mcp_authorize` 事件写入审计。达到上限的显式 `request_execution` 调用会作为 outcome 为 `failure` 的 `mcp_tool_execute_failed` 事件写入审计。已过期的条目不计入上限。上限和去重由各个运行时针对共享的 `dbflux.db` 执行，跨运行时并非原子操作：两个运行时同时读取队列时都可能新增条目，因此某个执行者可能短暂超过 20 条待处理批准，或出现重复条目。
 
-`request_execution` 显式地把调用排队，效果与在 Ask 下直接调用该工具相同。`request_execution`、`list_pending_executions` 与 `get_pending_execution` 只创建或读取队列条目，因此在 Ask 下它们直接执行，自身不会被排队。
+`wait_for_approval` 会返回 `next_action`：`approved` 为 `repeat_identical_call`，`rejected` 与 `expired` 为 `do_not_retry`，`still_pending` 为 `call_wait_for_approval_again`。`get_pending_execution` 也会报告同样的真实状态（`approved`、`rejected`、`expired`），而不是未找到，但智能体应优先使用 `wait_for_approval` 而不是轮询。
+
+能够运行后台命令的智能体可以监视队列，而不必调用 `wait_for_approval`。`approval_required` 结果带有 `watch_command`，即可直接运行的 `<dbflux> mcp approvals watch --pending-id <id>`。它大约每秒读取一次同一个 `dbflux.db`，只输出一行 JSON `{"event": "approved" | "rejected" | "expired" | "not_found", "pending_id": ..., "tool_id": ..., "actor_id": ..., "connection_id": ..., "reason": ...}`（仅在带有理由的驳回时才有 `reason`），并以 `0` 退出；`not_found` 以 `1` 退出。使用 `--timeout <secs>` 时，若无人及时决定，则输出 `{"event": "still_pending", "pending_id": ...}` 并以 `124` 退出。不带 `--pending-id` 时，它为每个事件（`pending`、`approved`、`rejected`、`expired`）输出一行，直到 `--timeout`（退出码 `0`）或一直持续，启动时已处于待审批的请求也包括在内；`--client-id <id>` 只保留该执行者的请求。流模式只报告已作为 `pending` 宣布过的请求的决定：在一次轮询（约一秒）内创建并决定的请求不会输出任何行，因此要跟踪特定请求请使用 `--pending-id`。每一行都会立即 flush。若无法打开 `dbflux.db`，该命令会向 stderr 写出错误并以非零码退出。`dbflux mcp approvals watch --help` 列出事件和退出码。
+
+驳回之后，`wait_for_approval` 与 `get_pending_execution` 返回 `status: "rejected"` 以及 `reason` 字段，其中是审批人驳回时输入的文本（去除首尾空白，最多 500 个字符）；未填写时为 `null`。同一原因也会记录在 `mcp_reject_execution` 审计事件中。
+
+`request_execution` 显式地把调用排队，效果与在 Ask 下直接调用该工具相同。`request_execution`、`list_pending_executions`、`get_pending_execution` 与 `wait_for_approval` 只创建或读取队列条目，因此在 Ask 下它们直接执行，自身不会被排队。
 
 MCP 客户端永远不能批准或驳回：无论策略如何设置，`approve_execution` 与 `reject_execution` 通过 MCP 调用时都会被拒绝，错误代码为 `self_approval_forbidden`，且每次尝试都会被审计。只有人在 DBFlux 界面中处理待审批执行。
 
@@ -195,6 +214,8 @@ MCP 客户端永远不能批准或驳回：无论策略如何设置，`approve_e
 | Redis | Redis 没有只读会话，因此 DBFlux 在发送脚本的那一条命令之前，用服务器在 `COMMAND INFO` 中为它报告的标志进行检查。只有当服务器将其标记为 `readonly`（或命令为 `PING`、`ECHO`、`TIME`、`INFO`），且没有报告任何表示副作用的标志（如 `write`、`admin`、`blocking`、`pubsub` 或 `may_replicate`）时，命令才会运行。带子命令的命令（如 `CONFIG` 或 `OBJECT`）按子命令判断，这需要 Redis 7 或更高版本。事务、`SELECT`、订阅、所有脚本命令（`EVAL`、`EVALSHA`、`FCALL` 及其 `_RO` 形式）、`PFCOUNT`、模块命令、服务器无法描述的命令，以及计数为负的 `SRANDMEMBER`、`HRANDFIELD` 或 `ZRANDMEMBER` 都会被拒绝。这保护的是数据，而不是可用性：`KEYS *` 等开销较大的读取仍会运行，并且 DBFlux 不设置 Redis 读取超时 |
 
 SQL Server、Turso、外部 IPC 驱动程序、DynamoDB、CloudWatch 和 InfluxDB 无法强制只读，Redis Cluster 连接以及无法响应 `COMMAND INFO` 的 Redis 服务器也不能。在这些连接上，以及在会话中已有未结束事务的任何连接上，脚本按 `write` 进行治理：适用策略对 `write` 的决定（Allow、Ask 或 Deny），审计记录为 `write`。
+
+在 SQL Server 和 InfluxDB 上，类别来自对文本的词法读取，无法判断时一律拒绝。在 SQL Server 上，批处理只有在是单条 `SELECT` 或 `WITH` 语句、且在注释、字符串和带引号的名称之外没有其他语句关键字、`INTO` 子句或带副作用的函数时才是 `read`，因为 T-SQL 的语句之间不需要 `;`，并且在未知的首个单词失败后会继续执行批处理的其余部分：`EXPLAIN`、`DESC`、`DESCRIBE` 和 `SHOW` 不是 T-SQL，会被评为高于 `read`。在 InfluxDB 上，`SELECT ... INTO`、`;` 之后的写入或破坏性语句（之后的读取仍是读取；由最危险的一条决定）、任何写法的 Flux `to()`、`host:` 参数，以及不在纯包短名单内的 Flux import，都会被评为高于 `read`。该检查不是解析器：它看不到被调用的过程做了什么，也会拒绝无害的文本，例如与语句关键字同名的列。数据库角色仍然是边界。
 
 数据库阻止的是会话中的数据修改，但临时表除外，PostgreSQL 和 MySQL 的只读事务仍可修改它们；数据库也不会阻止具有外部影响的函数，例如 PostgreSQL 的 `dblink_exec`、`COPY ... TO PROGRAM`、`lo_export`、`pg_terminate_backend` 和咨询锁（advisory lock），或 MySQL 的 `GET_LOCK` 和用户定义函数。对于只读的 MCP 客户端，最小权限的数据库凭据仍然是真正的边界。
 
@@ -215,6 +236,22 @@ SQL Server、Turso、外部 IPC 驱动程序、DynamoDB、CloudWatch 和 InfluxD
 如上文所述，在无法强制只读的驱动上，`execute_script` 会把读取脚本按 `write` 处理，因此在使用这类驱动的只读连接上它也会被拒绝。`select_data`、`count_records` 和其他读取工具仍会执行。
 
 MCP 服务器在每次调用时都会从 `dbflux.db` 读取该设置，因此在 GUI 中所做的更改无需重启服务器即可在下一次调用时生效。如果服务器无法读取该文件，则会将该连接视为只读。
+
+### 取消工具调用
+
+当 MCP 客户端取消请求（`notifications/cancelled`）时，服务器会在数据库允许的范围内停止该工具调用，并且绝不会对仍在运行的工作回答已停止：
+
+- **尚未发送任何内容。** 在语句到达数据库之前被取消的调用不会发送任何内容，并回答 `Cancelled before anything was sent to the database.`
+- **读取与元数据。** 大多数读取（`select_data`、`count_records`、架构工具、`explain_query`）无论使用哪个驱动，都在所有请求共享的连接上运行，取消可能会停止另一个请求的语句：它们会一直运行到数据库完成，调用返回其结果。只有在自己独立的会话上运行的读取（目前为 DuckDB）才会通过驱动的查询取消被停止。
+- **写入、DDL、破坏性调用和写入脚本。** 语句一旦发送就无法撤回：该语句以及同一操作中剩余的语句会一直运行到数据库完成，调用返回其结果。
+
+当 DBFlux 窗口打开时，正在运行的调用也会作为一行出现在后台任务面板中，该行的取消按钮遵循相同规则：尚未发送任何内容的调用会被停止，而在共享连接上或已越过不可回退点的调用会回答无法取消，并在该行显示原因。从请求取消到进程报告取消结果期间，该行显示 **正在取消**，即使进程将拒绝停止该调用也是如此：进程拒绝的取消（共享连接、已越过不可回退点的调用，或无法投递的请求）会把该行连同原因恢复为 **运行中**，调用继续运行；在工作仍在运行时绝不显示 **已取消**。
+
+失败的工具调用与已完成的调用一样，会在结束约一分钟后自动从面板中移除，因此代理的错误不会在面板中堆积；该调用仍保留在审计日志中。
+
+该行是尽力而为的：只有打开的窗口接受注册时才会出现，而注册是在后台发送的，因此极短的调用可能在行出现之前就已经结束。无论哪种情况，调用本身的执行完全相同，只是缺少那一行。
+
+服务器会在日志中记录每次取消的结果。
 
 ## 6. 内置策略与角色
 
@@ -412,7 +449,7 @@ if !outcome.allowed {
 
 ### 调用返回 `approval_required`
 
-- 策略把该调用的类别决定为 Ask。请在 **Workspace → 待审批项** 中批准 `pending_id` 所指的待审批执行，然后以相同参数重复该调用。
+- 策略把该调用的类别决定为 Ask。这是普通结果而不是错误：该调用尚未执行。请在 **Workspace → 待审批项** 中批准 `pending_id` 所指的待审批执行；智能体通过 `wait_for_approval` 得知后，以相同参数重复该调用。
 - 以不同参数重复调用会排入新的请求，而不会使用该批准。
 - 智能体不能批准自己的调用：`approve_execution` 与 `reject_execution` 通过 MCP 调用时始终被拒绝（`self_approval_forbidden`）。
 

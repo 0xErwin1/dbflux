@@ -98,7 +98,7 @@ impl From<rusqlite::Error> for MigrationError {
 /// - Contains all DDL in `run()` that creates/modifies schema
 ///
 /// Migrations are idempotent by nature (CREATE TABLE IF NOT EXISTS etc.).
-pub trait Migration: Send {
+pub(crate) trait Migration: Send {
     /// Returns the unique name of this migration.
     ///
     /// Must match the filename prefix (e.g., `001_initial` for `001_initial.rs`).
@@ -123,13 +123,13 @@ pub trait Migration: Send {
 /// let registry = MigrationRegistry::new();
 /// registry.run_all(&conn)?;
 /// ```
-pub struct MigrationRegistry {
+pub(crate) struct MigrationRegistry {
     migrations: Vec<Box<dyn Migration>>,
 }
 
 impl MigrationRegistry {
     /// Creates a new registry with all registered migrations.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut registry = Self {
             migrations: Vec::new(),
         };
@@ -192,13 +192,19 @@ impl MigrationRegistry {
         registry.register(mod_047_general_settings_grid_fk_labels::MigrationImpl);
         registry.register(mod_048_general_settings_scrollbar_visibility::MigrationImpl);
         registry.register(mod_049_general_settings_inspector_width::MigrationImpl);
+        registry.register(mod_050_cfg_telemetry::MigrationImpl);
+        registry.register(mod_051_general_settings_accent_color::MigrationImpl);
+        registry.register(mod_052_general_settings_mcp_approval_notifications::MigrationImpl);
+        registry.register(mod_053_snp_snippets::MigrationImpl);
+        registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
+        registry.register(mod_055_general_settings_key_hints::MigrationImpl);
         registry
     }
 
     /// Registers a migration with the registry.
     ///
     /// Migrations are executed in the order they are registered.
-    pub fn register<M: Migration + 'static>(&mut self, migration: M) {
+    pub(crate) fn register<M: Migration + 'static>(&mut self, migration: M) {
         self.migrations.push(Box::new(migration));
     }
 
@@ -218,7 +224,7 @@ impl MigrationRegistry {
     /// Returns [`MigrationError`] if:
     /// - A database error occurs while checking applied migrations
     /// - A migration's `run()` method returns an error
-    pub fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
+    pub(crate) fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
         let mut remaining_migrations = {
             let outer_tx =
                 conn.unchecked_transaction()
@@ -324,7 +330,11 @@ impl MigrationRegistry {
     }
 
     /// Returns a list of migrations that have not yet been applied.
-    pub fn get_pending(&self, conn: &Connection) -> Result<Vec<&dyn Migration>, MigrationError> {
+    #[cfg(test)]
+    pub(crate) fn get_pending(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<&dyn Migration>, MigrationError> {
         self.ensure_sys_migrations(conn)?;
 
         let applied: std::collections::HashSet<String> = self
@@ -378,7 +388,7 @@ impl Default for MigrationRegistry {
     }
 }
 
-pub mod aud_schema;
+pub(crate) mod aud_schema;
 mod mod_001_initial;
 mod mod_002_audit_extended;
 mod mod_003_audit_settings;
@@ -431,31 +441,16 @@ mod mod_046_connection_profile_read_only;
 mod mod_047_general_settings_grid_fk_labels;
 mod mod_048_general_settings_scrollbar_visibility;
 mod mod_049_general_settings_inspector_width;
-
-pub use mod_001_initial::MigrationImpl;
-pub use mod_002_audit_extended::MigrationImpl as MigrationImplAuditExtended;
-pub use mod_003_audit_settings::MigrationImpl as MigrationImplAuditSettings;
-pub use mod_004_audit_saved_filters::MigrationImpl as MigrationImplAuditSavedFilters;
-pub use mod_005_rpc_service_kind::MigrationImpl as MigrationImplRpcServiceKind;
-pub use mod_006_rpc_service_api_contract::MigrationImpl as MigrationImplRpcServiceApiContract;
-pub use mod_007_session_exec_ctx_json::MigrationImpl as MigrationImplSessionExecCtxJson;
-pub use mod_008_general_settings_style::MigrationImpl as MigrationImplGeneralSettingsStyle;
-pub use mod_010_aws_reflect_migration_flag::MigrationImpl as MigrationImplAwsReflectMigrationFlag;
+mod mod_050_cfg_telemetry;
+mod mod_051_general_settings_accent_color;
+mod mod_052_general_settings_mcp_approval_notifications;
+mod mod_053_snp_snippets;
+mod mod_054_general_settings_reduce_motion;
+mod mod_055_general_settings_key_hints;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
 // ---------------------------------------------------------------------------
-
-/// Verifies database integrity using `PRAGMA integrity_check`.
-pub fn verify_integrity(conn: &Connection) -> Result<bool, StorageError> {
-    let result: String = conn
-        .pragma_query_value(None, "integrity_check", |row| row.get(0))
-        .map_err(|source| StorageError::Sqlite {
-            path: conn_path(conn),
-            source,
-        })?;
-    Ok(result == "ok")
-}
 
 /// Records, for the migrations of the current run, whether the database
 /// already held applied migrations when the run started, that is, whether this
@@ -514,6 +509,16 @@ fn conn_path(conn: &Connection) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod aud_schema_tests;
+    mod audit_settings_migration_014;
+    mod editor_row_limit_migration;
+    mod general_settings_fonts_migration;
+    mod general_settings_inspector_width_migration;
+    mod general_settings_key_hints_migration;
+    mod general_settings_scrollbar_visibility_migration;
+    mod get_applied_migrations_tests;
+    mod grid_fk_labels_migration;
+    mod qry_saved_queries_migration;
     use super::*;
     use rusqlite::Connection;
 
@@ -1185,6 +1190,12 @@ mod tests {
             "047_general_settings_grid_fk_labels",
             "048_general_settings_scrollbar_visibility",
             "049_general_settings_inspector_width",
+            "050_cfg_telemetry",
+            "051_general_settings_accent_color",
+            "052_general_settings_mcp_approval_notifications",
+            "053_snp_snippets",
+            "054_general_settings_reduce_motion",
+            "055_general_settings_key_hints",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

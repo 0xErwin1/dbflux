@@ -29,9 +29,16 @@ En una pestaña de consulta los resultados están debajo del editor. En una
 pantalla ancha, muévelos a la derecha del editor con el botón de panel de la
 cabecera de resultados, la entrada **Mostrar los resultados a la derecha** de
 las acciones del panel o **Mover los resultados junto al editor o debajo** en la
-paleta de comandos. El mismo control los vuelve a poner debajo. Arrastra el
-divisor para cambiar el tamaño de cada lado. Las pestañas de consulta nuevas se
-abren con la última posición elegida.
+paleta de comandos. El mismo control los vuelve a poner debajo. Las pestañas de
+consulta nuevas se abren con la última posición elegida.
+
+Arrastra el divisor para cambiar el tamaño de cada lado. La división en la que
+lo dejas se recuerda para esa posición, una para los resultados debajo del
+editor y otra para los resultados a su lado: las pestañas de consulta nuevas,
+los resultados al volver a mostrarse y el siguiente arranque se abren con ella.
+Una división que deja un lado en menos de un quinceavo del otro no se restaura,
+para que un divisor arrastrado casi hasta un borde no vuelva a abrir el panel
+colapsado; esa división se abre a la mitad.
 
 En cualquiera de las dos posiciones, `Ctrl+j` lleva el teclado del editor a los
 resultados y `Ctrl+k` lo devuelve.
@@ -184,6 +191,8 @@ En el data grid:
 - `y` — copiar la fila seleccionada.
 - `Ctrl+c` (`Cmd+c`) — copiar la(s) celda(s) seleccionada(s) al portapapeles.
 
+Un valor de más de 100 caracteres, o con un salto de línea, se edita en el diálogo del editor de celda. El diálogo resalta los valores JSON y XML; un valor con una línea de más de 4096 bytes, como un HTML con una imagen base64 incrustada, se abre como texto plano sin ajuste de línea, así abre rápido y se desplaza en horizontal.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/results/editing-dark.webp">
   <img src="../images/results/editing-light.webp" alt="La tabla customers con una celda editada aún sin guardar y los botones Save y Revert habilitados">
@@ -267,13 +276,29 @@ resultado e incluyen:
 
 - **CSV**
 - **JSON (pretty)** y **JSON (compact)**
+- **Markdown** (una tabla de GitHub Flavored Markdown, para resultados de tabla; las columnas enteras y de coma flotante se alinean a la derecha)
 - **Text**
 - **Binary** (para resultados con forma binaria)
 
 Las secciones **Guardar filas cargadas como archivo** y **Copiar filas cargadas
 al portapapeles** del menú escriben las filas que tiene la cuadrícula, que en una
 tabla son la página actual, y el aviso indica cuántas filas fueron al archivo o
-al portapapeles.
+al portapapeles. Cuando la vista de tabla tiene seleccionado un rango de más de
+una celda, las entradas de copia copian solo las filas y columnas seleccionadas,
+en el orden de la cuadrícula y tal como esta las muestra, con las ediciones sin
+guardar y las inserciones pendientes incluidas. Una sola celda seleccionada es el
+cursor, así que la copia toma todas las filas cargadas.
+
+El menú contextual de las celdas de la tabla (clic derecho, o `m`) incluye
+**Copiar como Markdown** justo después de **Copiar**. Copia el rango seleccionado
+como tabla Markdown, o todas las filas cargadas cuando hay una sola celda
+seleccionada, igual que **Markdown** en la sección de copia del menú de
+exportación. El command palette lista la misma acción como **Copiar como
+Markdown** (`results_copy_as_markdown`); no tiene atajo por defecto y
+Settings → Keybindings lo lista en Results con **Sin atajo**, listo para
+recibir uno. Hacer clic derecho en una celda
+dentro de la selección actual la conserva, así que estas entradas de copia actúan
+sobre todo el rango; hacerlo fuera de ella selecciona la celda pulsada.
 
 Cuando la cuadrícula muestra una tabla o una colección leída página a página, el
 menú añade **Exportar todas las filas a un archivo**, en CSV, JSON (un array

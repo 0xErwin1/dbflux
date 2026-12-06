@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -5,10 +6,14 @@ use uuid::Uuid;
 
 use crate::store::{
     ExecutionPlan, PendingExecution, PendingExecutionStore, PendingStatus, PendingStoreError,
+    approval_matches_plan,
 };
 
 /// Default approval TTL: 24 hours in milliseconds.
 pub const DEFAULT_APPROVAL_TTL_MS: i64 = 86_400_000;
+
+/// Most pending, unexpired approvals one actor may have queued at once.
+pub const MAX_PENDING_PER_ACTOR: usize = 20;
 
 /// Longest rejection reason kept, in characters. Longer reasons are truncated.
 pub const MAX_REJECTION_REASON_CHARS: usize = 500;
@@ -55,17 +60,22 @@ pub enum ApprovalError {
     PendingNotFound(Uuid),
     #[error("pending execution is not in pending state: {0}")]
     InvalidTransition(Uuid),
+    #[error(
+        "per-actor limit of {limit} pending approvals reached for '{actor_id}': \
+         resolve or wait for expiry of existing pending approvals before requesting more"
+    )]
+    PendingLimitReached { actor_id: String, limit: usize },
     #[error(transparent)]
     Store(#[from] PendingStoreError),
 }
 
 pub struct ApprovalService {
-    store: Box<dyn PendingExecutionStore>,
+    store: Arc<dyn PendingExecutionStore>,
     ttl_ms: i64,
 }
 
 impl ApprovalService {
-    pub fn new(store: Box<dyn PendingExecutionStore>) -> Self {
+    pub fn new(store: Arc<dyn PendingExecutionStore>) -> Self {
         Self {
             store,
             ttl_ms: DEFAULT_APPROVAL_TTL_MS,
@@ -73,8 +83,17 @@ impl ApprovalService {
     }
 
     /// Creates an `ApprovalService` with a custom TTL for pending executions.
-    pub fn with_ttl(store: Box<dyn PendingExecutionStore>, ttl_ms: i64) -> Self {
+    pub fn with_ttl(store: Arc<dyn PendingExecutionStore>, ttl_ms: i64) -> Self {
         Self { store, ttl_ms }
+    }
+
+    /// Returns a clone of the handle to the queue this service works on.
+    ///
+    /// Another owner that holds it reads and writes the same pending
+    /// executions as the service, so a request made through either side is
+    /// visible to the other.
+    pub fn store(&self) -> Arc<dyn PendingExecutionStore> {
+        Arc::clone(&self.store)
     }
 
     /// Sets the TTL for newly created pending executions.
@@ -86,6 +105,27 @@ impl ApprovalService {
         &mut self,
         plan: &ExecutionPlan,
     ) -> Result<PendingExecution, ApprovalError> {
+        let pending = self.store.list_pending()?;
+
+        if let Some(existing) = pending
+            .iter()
+            .find(|entry| approval_matches_plan(&entry.plan, plan))
+        {
+            return Ok(existing.clone());
+        }
+
+        let queued_for_actor = pending
+            .iter()
+            .filter(|entry| entry.plan.actor_id == plan.actor_id)
+            .count();
+
+        if queued_for_actor >= MAX_PENDING_PER_ACTOR {
+            return Err(ApprovalError::PendingLimitReached {
+                actor_id: plan.actor_id.clone(),
+                limit: MAX_PENDING_PER_ACTOR,
+            });
+        }
+
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -122,24 +162,14 @@ impl ApprovalService {
     }
 
     pub fn approve(&mut self, pending_id: Uuid) -> Result<ApprovedExecution, ApprovalError> {
-        let pending = self
-            .store
-            .get_pending(pending_id)?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
-
-        if pending.status != PendingStatus::Pending {
-            return Err(ApprovalError::InvalidTransition(pending_id));
-        }
-
-        let replay_plan = pending.plan.clone();
         let updated = self
             .store
-            .update_status(pending_id, PendingStatus::Approved)?
+            .decide_pending(pending_id, PendingStatus::Approved, None)?
             .ok_or(ApprovalError::PendingNotFound(pending_id))?;
 
         Ok(ApprovedExecution {
+            replay_plan: updated.plan.clone(),
             pending: updated,
-            replay_plan,
         })
     }
 
@@ -150,19 +180,10 @@ impl ApprovalService {
         pending_id: Uuid,
         reason: Option<&str>,
     ) -> Result<RejectedExecution, ApprovalError> {
-        let pending = self
-            .store
-            .get_pending(pending_id)?
-            .ok_or(ApprovalError::PendingNotFound(pending_id))?;
-
-        if pending.status != PendingStatus::Pending {
-            return Err(ApprovalError::InvalidTransition(pending_id));
-        }
-
         let reason = normalize_rejection_reason(reason);
         let updated = self
             .store
-            .record_rejection(pending_id, reason.as_deref())?
+            .decide_pending(pending_id, PendingStatus::Rejected, reason.as_deref())?
             .ok_or(ApprovalError::PendingNotFound(pending_id))?;
 
         Ok(RejectedExecution { pending: updated })
@@ -171,6 +192,8 @@ impl ApprovalService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use dbflux_policy::ExecutionClassification;
 
     use crate::store::{ExecutionPlan, InMemoryPendingExecutionStore, PendingStatus};
@@ -188,7 +211,98 @@ mod tests {
     }
 
     fn service() -> ApprovalService {
-        ApprovalService::new(Box::new(InMemoryPendingExecutionStore::default()))
+        ApprovalService::new(Arc::new(InMemoryPendingExecutionStore::default()))
+    }
+
+    fn plan_for(actor_id: &str, index: usize) -> ExecutionPlan {
+        ExecutionPlan {
+            actor_id: actor_id.to_string(),
+            payload: serde_json::json!({"query": format!("delete from t where id = {index}")}),
+            ..sample_plan()
+        }
+    }
+
+    #[test]
+    fn identical_pending_request_returns_the_existing_entry() {
+        let mut service = service();
+
+        let first = service
+            .request_execution(&sample_plan())
+            .expect("first request should succeed");
+        let second = service
+            .request_execution(&sample_plan())
+            .expect("identical request should succeed");
+
+        assert_eq!(first.id, second.id);
+        assert_eq!(service.list_pending().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn pending_request_is_not_deduplicated_across_actors_or_payloads() {
+        let mut service = service();
+
+        let first = service.request_execution(&sample_plan()).expect("first");
+        let other_actor = service
+            .request_execution(&plan_for("bob", 0))
+            .expect("other actor");
+        let other_payload = service
+            .request_execution(&plan_for("alice", 1))
+            .expect("other payload");
+
+        assert_ne!(first.id, other_actor.id);
+        assert_ne!(first.id, other_payload.id);
+        assert_eq!(service.list_pending().expect("list").len(), 3);
+    }
+
+    #[test]
+    fn request_beyond_the_per_actor_limit_is_rejected_without_affecting_others() {
+        let mut service = service();
+
+        for index in 0..super::MAX_PENDING_PER_ACTOR {
+            service
+                .request_execution(&plan_for("alice", index))
+                .expect("request within the limit should succeed");
+        }
+
+        let result = service.request_execution(&plan_for("alice", super::MAX_PENDING_PER_ACTOR));
+        let error = result.expect_err("the 21st distinct request must be rejected");
+        assert!(matches!(
+            error,
+            super::ApprovalError::PendingLimitReached { limit: 20, .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "per-actor limit of 20 pending approvals reached for 'alice': \
+             resolve or wait for expiry of existing pending approvals before requesting more"
+        );
+        assert_eq!(service.list_pending().expect("list").len(), 20);
+
+        service
+            .request_execution(&plan_for("bob", 0))
+            .expect("another actor is unaffected by alice's limit");
+
+        service
+            .request_execution(&plan_for("alice", 0))
+            .expect("an identical request still returns the existing entry at the limit");
+        assert_eq!(service.list_pending().expect("list").len(), 21);
+    }
+
+    #[test]
+    fn expired_pending_entries_do_not_count_toward_the_limit() {
+        let mut service = service();
+        service.set_ttl_ms(1);
+
+        for index in 0..super::MAX_PENDING_PER_ACTOR {
+            service
+                .request_execution(&plan_for("alice", index))
+                .expect("request should succeed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        service.set_ttl_ms(super::DEFAULT_APPROVAL_TTL_MS);
+
+        service
+            .request_execution(&plan_for("alice", 100))
+            .expect("expired entries must not count");
     }
 
     #[test]
@@ -293,7 +407,7 @@ mod tests {
     #[test]
     fn purge_removes_expired_entries_from_list() {
         let store = InMemoryPendingExecutionStore::default();
-        let mut service = ApprovalService::new(Box::new(store));
+        let mut service = ApprovalService::new(Arc::new(store));
 
         // Force TTL of 1ms so the row expires almost immediately.
         service.set_ttl_ms(1);
@@ -402,5 +516,82 @@ mod tests {
             normalized.chars().count(),
             super::MAX_REJECTION_REASON_CHARS
         );
+    }
+
+    #[test]
+    fn store_handle_shares_the_queue_with_the_service() {
+        let mut service = service();
+        let handle = service.store();
+
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+
+        let listed = handle.list_pending().expect("list should succeed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, pending.id);
+
+        handle
+            .update_status(pending.id, PendingStatus::Approved)
+            .expect("update should succeed")
+            .expect("the entry must be found through the handle");
+
+        let consumed = service
+            .consume_approved(&sample_plan())
+            .expect("consume should succeed")
+            .expect("an approval recorded through the handle must be consumed by the service");
+        assert_eq!(consumed.id, pending.id);
+    }
+
+    #[test]
+    fn approve_after_another_owner_rejected_fails_and_keeps_the_rejection() {
+        let mut service = service();
+        let handle = service.store();
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+
+        handle
+            .decide_pending(pending.id, PendingStatus::Rejected, Some("too risky"))
+            .expect("decide should succeed")
+            .expect("the other owner wins the decision");
+
+        let result = service.approve(pending.id);
+        assert!(
+            matches!(result, Err(super::ApprovalError::PendingNotFound(id)) if id == pending.id),
+            "expected the not-pending error, got {result:?}"
+        );
+        let stored = handle
+            .get_execution(pending.id)
+            .expect("get should succeed")
+            .expect("entry must still exist");
+        assert_eq!(stored.status, PendingStatus::Rejected);
+        assert_eq!(stored.rejection_reason.as_deref(), Some("too risky"));
+    }
+
+    #[test]
+    fn reject_after_another_owner_approved_fails_and_keeps_the_approval() {
+        let mut service = service();
+        let handle = service.store();
+        let pending = service
+            .request_execution(&sample_plan())
+            .expect("request_execution should succeed");
+
+        handle
+            .decide_pending(pending.id, PendingStatus::Approved, None)
+            .expect("decide should succeed")
+            .expect("the other owner wins the decision");
+
+        let result = service.reject(pending.id, Some("changed my mind"));
+        assert!(
+            matches!(result, Err(super::ApprovalError::PendingNotFound(id)) if id == pending.id),
+            "expected the not-pending error, got {result:?}"
+        );
+        let stored = handle
+            .get_execution(pending.id)
+            .expect("get should succeed")
+            .expect("entry must still exist");
+        assert_eq!(stored.status, PendingStatus::Approved);
+        assert!(stored.rejection_reason.is_none());
     }
 }

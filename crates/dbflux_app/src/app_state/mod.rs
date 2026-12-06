@@ -27,7 +27,7 @@ use dbflux_storage::repositories::viz_dashboards::DashboardsRepository;
 use dbflux_storage::repositories::viz_saved_chart_binding_y::SavedChartBindingYRepository;
 use dbflux_storage::repositories::viz_saved_chart_series::SavedChartSeriesRepository;
 use dbflux_storage::repositories::viz_saved_charts::SavedChartsRepository;
-use dbflux_storage::{DocumentQueryRepo, SavedQueryRepo};
+use dbflux_storage::{DocumentQueryRepo, SavedQueryRepo, SnippetRepo};
 
 #[cfg(feature = "mcp")]
 use dbflux_mcp::{
@@ -110,6 +110,8 @@ pub struct AppState {
     general_settings: GeneralSettings,
     update_settings: crate::updates::UpdateSettings,
     update_check: crate::updates::UpdateCheckState,
+    #[cfg(feature = "telemetry")]
+    telemetry: Option<crate::telemetry::TelemetryScheduler>,
     driver_overrides: HashMap<DriverKey, GlobalOverrides>,
     driver_settings: HashMap<DriverKey, FormValues>,
     hook_definitions: HashMap<String, EditableGlobalHook>,
@@ -117,6 +119,7 @@ pub struct AppState {
     scripts_directory_diagnostics: Vec<ScriptsDirectoryDiagnostic>,
     protected_hook_rows: Vec<crate::config_loader::ProtectedHookRow>,
     detached_hook_tasks: HashMap<Uuid, HashSet<TaskId>>,
+    cancel_dispatch_failures: CancelFailureSink,
     auth_provider_registry: AuthProviderRegistry,
     secret_provider_registry: crate::secret_provider_registry::SecretProviderRegistry,
     history_manager: crate::history_manager_sqlite::HistoryManager,
@@ -149,6 +152,22 @@ pub struct AppState {
     remembered_connection_passwords: HashMap<Uuid, SecretString>,
     #[cfg(feature = "mcp")]
     mcp_runtime: McpRuntime,
+    /// The last read of the pending-approvals queue, or why it failed. Render
+    /// and per-interaction paths read this instead of the store; see
+    /// [`AppState::cached_mcp_pending_executions`].
+    #[cfg(feature = "mcp")]
+    pending_approvals_snapshot: Result<Vec<PendingExecutionSummary>, String>,
+    /// Pending executions with a decision on its way to the store, so a
+    /// second decision for the same one is ignored instead of repeating the
+    /// store call. See [`AppState::begin_pending_decision`].
+    #[cfg(feature = "mcp")]
+    pending_decisions_in_flight: HashSet<String>,
+    /// Orders writes to `pending_approvals_snapshot`: the last ticket handed
+    /// out, and the newest one whose result was stored.
+    #[cfg(feature = "mcp")]
+    snapshot_tickets_issued: u64,
+    #[cfg(feature = "mcp")]
+    snapshot_ticket_stored: u64,
 
     /// Repository for `viz_saved_charts` and its child tables.
     pub saved_charts_repo: Arc<SavedChartsRepository>,
@@ -164,11 +183,91 @@ pub struct AppState {
     pub saved_query_repo: Arc<SavedQueryRepo>,
     /// Repository for `qry_saved_document_queries`.
     pub document_query_repo: Arc<DocumentQueryRepo>,
+    /// Repository for `snp_snippets`.
+    pub snippet_repo: Arc<SnippetRepo>,
     /// Repository for `sch_schema_snapshots` and its child tables.
     pub schema_snapshot_repo: Arc<SchemaSnapshotRepo>,
 }
 
 impl AppState {
+    /// Explicit foreground initialization only; constructor/startup neither
+    /// reads endpoint configuration nor constructs a blocking HTTP client.
+    #[cfg(feature = "telemetry")]
+    pub fn initialize_telemetry(
+        &mut self,
+        config: crate::telemetry::TelemetryConfig,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.initialize_telemetry_inner(config, crate::telemetry::BuildIdentity::compiled(), now)
+    }
+
+    /// Test-only seam: the same initialization with a caller-supplied identity,
+    /// so a composition test can drive a scheduler that admits a fixture RC
+    /// build (`BuildIdentity::compiled()` rejects dev versions, which would
+    /// leave every delivery permanently `Skipped(UnsupportedBuild)`). Production
+    /// and telemetry-off builds do not contain this method.
+    #[cfg(all(feature = "telemetry", any(test, feature = "test-support")))]
+    pub fn initialize_telemetry_with_identity(
+        &mut self,
+        config: crate::telemetry::TelemetryConfig,
+        identity: Result<crate::telemetry::BuildIdentity, crate::telemetry::TelemetryError>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.initialize_telemetry_inner(config, identity, now)
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn initialize_telemetry_inner(
+        &mut self,
+        config: crate::telemetry::TelemetryConfig,
+        identity: Result<crate::telemetry::BuildIdentity, crate::telemetry::TelemetryError>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        if self.telemetry.is_none() {
+            self.telemetry = Some(crate::telemetry::TelemetryScheduler::new(
+                self.storage_runtime.telemetry(),
+                config,
+                identity,
+                Arc::new(self.audit_service.clone()),
+                {
+                    let audit = self.audit_service.clone();
+                    let degraded = self.audit_degraded;
+                    Arc::new(move || !degraded && audit.is_enabled())
+                },
+                now,
+            )?);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry(&self) -> Option<&crate::telemetry::TelemetryScheduler> {
+        self.telemetry.as_ref()
+    }
+
+    /// Capture the source before starting work; failures never fail the user's operation.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_usage_source(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<dbflux_core::observability::usage::UsageSource> {
+        if self.audit_degraded || !self.audit_service.is_enabled() {
+            return None;
+        }
+        match self.telemetry.as_mut()?.usage_source(now) {
+            Ok(source) => source,
+            Err(error) => {
+                log::error!("{error}");
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_mut(&mut self) -> Option<&mut crate::telemetry::TelemetryScheduler> {
+        self.telemetry.as_mut()
+    }
+
     /// Writes a profile's secret-kind field values to the OS keyring under
     /// per-field references. The matching SQLite rows store only the reference.
     ///
@@ -513,26 +612,6 @@ impl AppState {
             .get(&profile_id)
             .map(|conn| conn.redis_key_cache.is_stale(keyspace))
             .unwrap_or(true)
-    }
-
-    // --- Pending operations ---
-
-    pub fn is_operation_pending(&self, profile_id: Uuid, database: Option<&str>) -> bool {
-        self.facade
-            .connections
-            .is_operation_pending(profile_id, database)
-    }
-
-    pub fn start_pending_operation(&mut self, profile_id: Uuid, database: Option<&str>) -> bool {
-        self.facade
-            .connections
-            .start_pending_operation(profile_id, database)
-    }
-
-    pub fn finish_pending_operation(&mut self, profile_id: Uuid, database: Option<&str>) {
-        self.facade
-            .connections
-            .finish_pending_operation(profile_id, database);
     }
 
     // --- Connect failures ---
@@ -975,15 +1054,6 @@ impl AppState {
             .capture_database_refresh_guard(profile_id, database)
     }
 
-    pub fn database_refresh_guard_is_same_session(
-        &self,
-        guard: &dbflux_core::DatabaseRefreshGuard,
-    ) -> bool {
-        self.facade
-            .connections
-            .database_refresh_guard_is_same_session(guard)
-    }
-
     pub fn database_refresh_guard_is_current(
         &self,
         guard: &dbflux_core::DatabaseRefreshGuard,
@@ -1016,6 +1086,23 @@ impl AppState {
             .prepare_fetch_table_details(profile_id, database, schema, table)
     }
 
+    /// Prepares a fenced fetch of one table's details that ignores the cache,
+    /// for checking the table against the database as it is now. Execute it
+    /// off the UI thread, then write the result through
+    /// [`AppState::apply_fetched_table_details`], which rejects it when the
+    /// session or the table's cache changed in between.
+    pub fn prepare_refetch_table_details(
+        &self,
+        profile_id: Uuid,
+        database: &str,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<FencedTableDetailsParams, TableDetailsPrepareError> {
+        self.facade
+            .connections
+            .prepare_refetch_table_details(profile_id, database, schema, table)
+    }
+
     /// Invalidates one table's cached details and dependents and fences its older requests.
     pub fn invalidate_table_details(
         &mut self,
@@ -1027,6 +1114,11 @@ impl AppState {
         self.facade
             .connections
             .invalidate_table_details(profile_id, database, schema, table)
+    }
+
+    /// Drops every cached table's details and dependents of one connection.
+    pub fn clear_table_details(&mut self, profile_id: Uuid) -> bool {
+        self.facade.connections.clear_table_details(profile_id)
     }
 
     /// Prepares a session-fenced table-details fetch for the shared object
@@ -1042,6 +1134,17 @@ impl AppState {
         self.facade
             .connections
             .prepare_fetch_table_details_fenced(profile_id, database, schema, table)
+    }
+
+    /// Whether a failed fenced table-details fetch answered for the session,
+    /// connection and cache that are current now.
+    pub fn is_table_details_failure_current(
+        &self,
+        failure: &dbflux_core::FencedTableDetailsFailure,
+    ) -> bool {
+        self.facade
+            .connections
+            .is_table_details_failure_current(failure)
     }
 
     pub fn apply_fetched_table_details(
@@ -1394,16 +1497,29 @@ impl AppState {
         }
     }
 
+    /// Clears a removed proxy or SSH tunnel from every connection profile
+    /// that uses it, then saves the profiles. Without this, the next profile
+    /// save writes the removed id back and its foreign key rejects the row.
+    /// `clear` returns whether it changed the profile.
+    fn clear_access_references(&mut self, mut clear: impl FnMut(&mut ConnectionProfile) -> bool) {
+        let mut changed = false;
+        for profile in self.profiles_mut() {
+            changed |= clear(profile);
+        }
+        if changed {
+            self.save_profiles();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn remove_ssh_tunnel(&mut self, idx: usize) -> Option<SshTunnelProfile> {
         let removed = self.facade.remove_ssh_tunnel(idx)?;
         let tunnel_name = removed.name.clone();
         let tunnel_id = removed.id.to_string();
 
-        let save_result = crate::config_loader::save_ssh_tunnels(
-            &self.storage_runtime,
-            &self.facade.ssh_tunnels.items,
-        );
+        // `save_ssh_tunnels` only upserts the remaining tunnels, so the
+        // removed row has to be deleted explicitly or it reappears on restart.
+        let save_result = self.storage_runtime.ssh_tunnels().delete(&tunnel_id);
 
         let (outcome, error_msg) = match &save_result {
             Ok(()) => (EventOutcome::Success, None),
@@ -1420,8 +1536,21 @@ impl AppState {
         );
 
         if let Err(e) = save_result {
-            log::error!("Failed to save SSH tunnel profiles after remove: {}", e);
+            log::error!("Failed to delete SSH tunnel profile: {}", e);
         }
+
+        let removed_id = removed.id;
+        self.clear_access_references(|profile| {
+            let references = matches!(
+                profile.access_kind,
+                Some(dbflux_core::access::AccessKind::Ssh { ssh_tunnel_profile_id })
+                    if ssh_tunnel_profile_id == removed_id
+            );
+            if references {
+                profile.access_kind = None;
+            }
+            references
+        });
         Some(removed)
     }
 
@@ -1497,10 +1626,9 @@ impl AppState {
         let proxy_name = removed.name.clone();
         let proxy_id = removed.id.to_string();
 
-        let save_result = crate::config_loader::save_proxy_profiles(
-            &self.storage_runtime,
-            &self.facade.proxies.items,
-        );
+        // `save_proxy_profiles` only upserts the remaining proxies, so the
+        // removed row has to be deleted explicitly or it reappears on restart.
+        let save_result = self.storage_runtime.proxy_profiles().delete(&proxy_id);
 
         let (outcome, error_msg) = match &save_result {
             Ok(()) => (EventOutcome::Success, None),
@@ -1517,8 +1645,26 @@ impl AppState {
         );
 
         if let Err(e) = save_result {
-            log::error!("Failed to save proxy profiles after remove: {}", e);
+            log::error!("Failed to delete proxy profile: {}", e);
         }
+
+        let removed_id = removed.id;
+        self.clear_access_references(|profile| {
+            let mut references = false;
+            if profile.proxy_profile_id == Some(removed_id) {
+                profile.proxy_profile_id = None;
+                references = true;
+            }
+            if matches!(
+                profile.access_kind,
+                Some(dbflux_core::access::AccessKind::Proxy { proxy_profile_id })
+                    if proxy_profile_id == removed_id
+            ) {
+                profile.access_kind = None;
+                references = true;
+            }
+            references
+        });
         Some(removed)
     }
 
@@ -2081,6 +2227,69 @@ impl AppState {
         self.facade.tasks.fail_with_details(id, error, details);
     }
 
+    pub fn start_task_handle(
+        &mut self,
+        request: dbflux_core::TaskRequest,
+    ) -> dbflux_core::TaskHandle {
+        self.facade.tasks.start_handle(request)
+    }
+
+    /// Starts the task unless one of the same kind group and target is in
+    /// flight. See [`dbflux_core::TaskManager::try_start`].
+    pub fn try_start_task(
+        &mut self,
+        request: dbflux_core::TaskRequest,
+    ) -> Result<dbflux_core::TaskHandle, dbflux_core::TaskBusy> {
+        self.facade.tasks.try_start(request)
+    }
+
+    pub fn is_task_busy(
+        &self,
+        kind: dbflux_core::TaskKind,
+        target: &dbflux_core::TaskTarget,
+    ) -> bool {
+        self.facade.tasks.is_busy(kind, target)
+    }
+
+    /// Whether a claiming task is in flight on `target`, `Cancelling`
+    /// included. See [`dbflux_core::TaskRequest::claims_target`].
+    pub fn is_task_target_claimed(&self, target: &dbflux_core::TaskTarget) -> bool {
+        self.facade.tasks.is_target_claimed(target)
+    }
+
+    pub fn child_tasks(&self, id: TaskId) -> Vec<TaskSnapshot> {
+        self.facade.tasks.children_of(id)
+    }
+
+    pub fn activate_task(&mut self, id: TaskId) -> bool {
+        self.facade.tasks.activate(id)
+    }
+
+    /// A user's cancel of a task; a part that cancels its parent, such as a
+    /// stage of a connect, cancels the whole operation. See
+    /// [`dbflux_core::TaskManager::request_cancel_with_parent`].
+    pub fn request_cancel_task(&mut self, id: TaskId) -> dbflux_core::CancelRequestOutcome {
+        self.facade.tasks.request_cancel_with_parent(id)
+    }
+
+    pub fn acknowledge_task_cancelled(&mut self, id: TaskId) -> bool {
+        self.facade.tasks.acknowledge_cancelled(id)
+    }
+
+    pub fn mark_task_point_of_no_return(&mut self, id: TaskId, reason: impl Into<String>) {
+        self.facade.tasks.mark_point_of_no_return(id, reason);
+    }
+
+    /// See [`dbflux_core::TaskManager::settle_discarded`].
+    pub fn settle_task_discarded(&mut self, id: TaskId) -> bool {
+        self.facade.tasks.settle_discarded(id)
+    }
+
+    /// See [`dbflux_core::TaskManager::enter_point_of_no_return`].
+    pub fn enter_task_point_of_no_return(&mut self, id: TaskId, reason: impl Into<String>) -> bool {
+        self.facade.tasks.enter_point_of_no_return(id, reason)
+    }
+
     #[allow(dead_code)]
     pub fn cancel_task(&mut self, id: TaskId) -> bool {
         self.facade.tasks.cancel(id)
@@ -2111,6 +2320,29 @@ impl AppState {
         task_ids
             .into_iter()
             .filter(|task_id| self.facade.tasks.cancel(*task_id))
+            .count()
+    }
+
+    /// Cancels only `task_ids` among the profile's detached hook tasks, so a
+    /// caller that owns some of them leaves the rest (a retry's) running.
+    pub fn cancel_detached_hook_tasks_in(
+        &mut self,
+        profile_id: Uuid,
+        task_ids: &[TaskId],
+    ) -> usize {
+        if let Some(registered) = self.detached_hook_tasks.get_mut(&profile_id) {
+            for task_id in task_ids {
+                registered.remove(task_id);
+            }
+
+            if registered.is_empty() {
+                self.detached_hook_tasks.remove(&profile_id);
+            }
+        }
+
+        task_ids
+            .iter()
+            .filter(|task_id| self.facade.tasks.cancel(**task_id))
             .count()
     }
 
@@ -2260,25 +2492,48 @@ impl AppState {
     /// connection lock held by the running query) and callers run on the UI
     /// thread. The query's own task reports the cancellation when it ends.
     ///
-    /// Only `cancel_active` is called. Calling the cancel handle as well
-    /// sends a second server cancel request, which the server may apply to
-    /// the next statement run on the same connection.
+    /// Only the statement running at this call is cancelled; see
+    /// `dispatch_driver_cancel`.
     pub fn cancel_query_for_target(&self, target: &dbflux_core::TaskTarget) {
-        let Some(connection) = self.facade.connections.connection_for_task_target(target) else {
-            return;
-        };
+        if let Some(connection) = self.facade.connections.connection_for_task_target(target) {
+            let driver = connection.metadata().display_name.clone();
+            let statement = connection.active_query();
 
-        let spawned = std::thread::Builder::new()
-            .name("dbflux-query-cancel".to_string())
-            .spawn(move || {
-                if let Err(error) = connection.cancel_active() {
-                    log::warn!("Failed to send cancel to database: {}", error);
-                }
-            });
-
-        if let Err(error) = spawned {
-            log::warn!("Failed to start the query cancel thread: {}", error);
+            if let Err(error) =
+                dispatch_driver_cancel(connection, statement, self.cancel_dispatch_failures.clone())
+            {
+                record_cancel_failure(&self.cancel_dispatch_failures, driver, error);
+            }
         }
+    }
+
+    /// Takes the driver cancels that failed after the request had been
+    /// accepted (the driver call runs on its own thread, so the failure
+    /// cannot reach the user at dispatch time). The UI reports each one.
+    pub fn take_cancel_dispatch_failures(&self) -> Vec<CancelDispatchFailure> {
+        std::mem::take(
+            &mut *self
+                .cancel_dispatch_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Builds the cancel hook of a query task that runs on `connection`.
+    ///
+    /// The hook is bound to the connection that executes the query, not to
+    /// whatever the registry holds for the profile when the user cancels: a
+    /// reconnect in between must not send the cancel to the new connection.
+    /// A driver that does not declare `QUERY_CANCELLATION` yields
+    /// `CancelOutcome::NotSupported` worded by `messages`. `None` is a query
+    /// on its own session, where interrupting the shared connection would hit
+    /// unrelated work; the hook then only requests the stop.
+    pub fn query_cancel_hook(
+        &self,
+        connection: Option<Arc<dyn dbflux_core::Connection>>,
+        messages: CancelMessages,
+    ) -> dbflux_core::CancelHook {
+        driver_cancel_hook(connection, self.cancel_dispatch_failures.clone(), messages)
     }
 
     /// Sends a driver-level cancel for a running query task.
@@ -2327,9 +2582,10 @@ impl AppState {
     }
 
     /// Cancels the running query tasks selected like [`Self::running_query_tasks`],
-    /// sending the driver-level cancel before marking each task cancelled.
+    /// through each task's own cancel request, so a driver that cannot cancel
+    /// keeps its task running.
     ///
-    /// Returns the number of tasks that were cancelled.
+    /// Returns the number of tasks that accepted the cancel.
     pub fn cancel_running_query_tasks(&mut self, profile_id: Option<Uuid>) -> usize {
         let task_ids: Vec<TaskId> = self
             .running_query_tasks(profile_id)
@@ -2340,43 +2596,53 @@ impl AppState {
         let mut cancelled = 0;
 
         for task_id in task_ids {
-            self.cancel_query_for_task(task_id);
-
-            if self.facade.tasks.cancel(task_id) {
-                cancelled += 1;
+            match self.facade.tasks.request_cancel(task_id) {
+                // A task with a driver hook sent the cancel itself. One
+                // without a hook finished on the spot and still needs the
+                // driver told.
+                dbflux_core::CancelRequestOutcome::Cancelled => {
+                    self.cancel_query_for_task(task_id);
+                    cancelled += 1;
+                }
+                dbflux_core::CancelRequestOutcome::Cancelling => cancelled += 1,
+                _ => {}
             }
         }
 
         cancelled
     }
 
+    /// Asks every in-flight connect attempt of the profile to cancel.
+    ///
+    /// The attempt owns its stages and detached hooks as child tasks, so the
+    /// request reaches them through the task hierarchy. The attempt turns
+    /// `Cancelled` once its worker stops, and only then is the profile free
+    /// for a retry, so nothing is released for it here.
+    ///
+    /// Returns how many attempts accepted the request.
     pub fn cancel_running_connect_tasks_for_profile(&mut self, profile_id: Uuid) -> usize {
-        let connect_task_ids: Vec<TaskId> = self
+        let attempts: Vec<TaskId> = self
             .facade
             .tasks
             .running_tasks()
             .into_iter()
-            .filter(|task| task.kind == TaskKind::Connect && task.profile_id == Some(profile_id))
+            .filter(|task| {
+                task.kind == TaskKind::Connect
+                    && task.parent_id.is_none()
+                    && task.profile_id == Some(profile_id)
+            })
             .map(|task| task.id)
             .collect();
 
-        let cancelled = connect_task_ids
-            .into_iter()
-            .filter(|task_id| self.facade.tasks.cancel(*task_id))
-            .count();
+        let mut accepted = 0;
 
-        // Clear the profile-level pending-operation entry so the sidebar can
-        // reflect the cancelled state and the user can retry without waiting
-        // for the (potentially long-running) async connect task to unwind.
-        // `finish_pending_operation` is a HashSet remove, so the eventual
-        // duplicate call from the async task's own cancellation path is a no-op.
-        if cancelled > 0 {
-            self.facade
-                .connections
-                .finish_pending_operation(profile_id, None);
+        for task_id in attempts {
+            if self.facade.tasks.cancel(task_id) {
+                accepted += 1;
+            }
         }
 
-        cancelled
+        accepted
     }
 
     pub fn connections_mut(&mut self) -> &mut HashMap<Uuid, ConnectedProfile> {
@@ -2405,6 +2671,65 @@ impl AppState {
 
     pub fn audit_service(&self) -> &dbflux_audit::AuditService {
         &self.audit_service
+    }
+
+    /// The saved telemetry level, or `None` when the optional telemetry
+    /// module is unavailable. UI surfaces use the `TelemetryLevel` re-export
+    /// and must not depend on the protocol crate.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_level(&self) -> Option<crate::telemetry::TelemetryLevel> {
+        self.telemetry
+            .as_ref()
+            .map(|scheduler| scheduler.state().level())
+    }
+
+    /// Persists the telemetry level on the storage owner, in the foreground.
+    /// Leaving Basic cancels a queued Basic delivery and Off also cancels a
+    /// queued ping; it never resets the installation identity.
+    #[cfg(feature = "telemetry")]
+    pub fn set_telemetry_level(
+        &mut self,
+        level: crate::telemetry::TelemetryLevel,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.telemetry_mut()
+            .ok_or(crate::telemetry::TelemetryError::Storage)?
+            .set_level(level, now)
+    }
+
+    /// Rotates the installation identity immediately, in the foreground.
+    /// Cancels old-identity pending work; acknowledged build history survives.
+    #[cfg(feature = "telemetry")]
+    pub fn reset_telemetry_install_id(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::telemetry::TelemetryError> {
+        self.telemetry_mut()
+            .ok_or(crate::telemetry::TelemetryError::Storage)?
+            .reset(now)
+    }
+
+    /// The installation identifier for display, masked to its first and last
+    /// four hex characters (`a3f9…71c2`). `None` when telemetry is unavailable.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_install_id_masked(&self) -> Option<String> {
+        let id = self
+            .telemetry
+            .as_ref()?
+            .state()
+            .install_id()
+            .simple()
+            .to_string();
+        Some(format!("{}…{}", &id[..4], &id[id.len() - 4..]))
+    }
+
+    /// Whether a delivery endpoint is configured: `None` when telemetry is
+    /// unavailable, `Some(false)` means delivery is honestly unavailable.
+    #[cfg(feature = "telemetry")]
+    pub fn telemetry_delivery_configured(&self) -> Option<bool> {
+        self.telemetry
+            .as_ref()
+            .map(crate::telemetry::TelemetryScheduler::endpoint_configured)
     }
 
     /// Wires the tracing bridge's shared atomics into the audit service so that
@@ -2753,14 +3078,135 @@ impl AppState {
             tool_id,
         );
 
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .request_execution_mut(plan)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
+    /// Reads the pending-approvals queue from the store. For event handlers
+    /// that need fresh data; render paths use
+    /// [`Self::cached_mcp_pending_executions`].
     pub fn list_mcp_pending_executions(&self) -> Result<Vec<PendingExecutionSummary>, String> {
         dbflux_mcp::McpGovernanceService::list_pending_executions(&self.mcp_runtime)
             .map_err(|error| error.to_string())
+    }
+
+    /// The pending-approvals queue as of the last
+    /// [`Self::refresh_pending_approvals_snapshot`], or the error that read
+    /// returned. Never touches the store, so it is safe on a render path; it
+    /// can lag a request created by another process until the next poll.
+    pub fn cached_mcp_pending_executions(&self) -> Result<&[PendingExecutionSummary], &str> {
+        self.pending_approvals_snapshot
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(String::as_str)
+    }
+
+    /// Reads the store and replaces the snapshot, whether the read succeeded
+    /// or failed. The read and the store are one foreground step, so it is
+    /// newer than every background read that is still in flight and wins
+    /// over it.
+    pub fn refresh_pending_approvals_snapshot(&mut self) {
+        let read = self.list_mcp_pending_executions();
+
+        self.store_newest_snapshot(read);
+    }
+
+    /// Marks the start of a background read of the queue. Call it on the
+    /// foreground before the read is spawned and hand the ticket to
+    /// [`Self::store_pending_approvals_snapshot`] with the result.
+    pub fn begin_pending_approvals_read(&mut self) -> SnapshotTicket {
+        self.snapshot_tickets_issued += 1;
+
+        SnapshotTicket {
+            order: self.snapshot_tickets_issued,
+        }
+    }
+
+    /// Replaces the snapshot with a read the caller made off the foreground
+    /// through [`Self::pending_approvals_queue`], so the foreground never
+    /// reads the store to refresh it. Returns `false` and changes nothing
+    /// when a read or decision that started later already stored its result:
+    /// this one is older than the snapshot, and the caller must not announce
+    /// it. The ticket is consumed either way.
+    pub fn store_pending_approvals_snapshot(
+        &mut self,
+        ticket: SnapshotTicket,
+        read: Result<Vec<PendingExecutionSummary>, String>,
+    ) -> bool {
+        if ticket.order <= self.snapshot_ticket_stored {
+            return false;
+        }
+
+        self.snapshot_ticket_stored = ticket.order;
+        self.pending_approvals_snapshot = read;
+        true
+    }
+
+    /// Stores a result produced in the same foreground step that asks for it.
+    fn store_newest_snapshot(&mut self, read: Result<Vec<PendingExecutionSummary>, String>) {
+        self.snapshot_tickets_issued += 1;
+        self.snapshot_ticket_stored = self.snapshot_tickets_issued;
+        self.pending_approvals_snapshot = read;
+    }
+
+    /// A `Send` handle on the pending queue for reading it or deciding on it
+    /// from a background thread. The caller applies the result with
+    /// [`Self::store_pending_approvals_snapshot`] or
+    /// [`Self::complete_pending_decision`] on the foreground.
+    pub fn pending_approvals_queue(&self) -> dbflux_mcp::PendingQueue {
+        self.mcp_runtime.pending_queue()
+    }
+
+    /// Replaces the runtime on a store the test controls.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_pending_approvals_store(
+        &mut self,
+        store: Arc<dyn dbflux_approval::PendingExecutionStore>,
+    ) {
+        self.mcp_runtime = McpRuntime::new(self.audit_service.clone(), store);
+    }
+
+    /// Claims the decision slot of `pending_id`. Returns `None` when a
+    /// decision for it is already on its way to the store, and the caller
+    /// must then do nothing. The claim goes to
+    /// [`Self::complete_pending_decision`], which releases the slot.
+    pub fn begin_pending_decision(&mut self, pending_id: &str) -> Option<DecisionClaim> {
+        self.pending_decisions_in_flight
+            .insert(pending_id.to_string())
+            .then(|| DecisionClaim {
+                pending_id: pending_id.to_string(),
+            })
+    }
+
+    /// Applies a decision whose store part ran off the foreground: releases
+    /// the slot, writes the audit row and queues the runtime event when the
+    /// store accepted it, and replaces the snapshot with the queue read the
+    /// background step made right after, accepted or not.
+    ///
+    /// The snapshot is ordered as of this call, not of the decision's start:
+    /// the queue read behind it ran after the store write, so it is newer
+    /// than any read that was still in flight when this decision completes,
+    /// including one that started after the decision did but listed the
+    /// queue before the write.
+    pub fn complete_pending_decision(
+        &mut self,
+        claim: DecisionClaim,
+        decided: Result<dbflux_mcp::DecidedExecution, dbflux_mcp::GovernanceError>,
+        queue_after: Result<Vec<PendingExecutionSummary>, String>,
+    ) -> Result<ApprovalOutcome, String> {
+        self.pending_decisions_in_flight.remove(&claim.pending_id);
+
+        let result = decided
+            .and_then(|decided| self.mcp_runtime.record_decision(decided))
+            .map_err(|error| error.to_string());
+
+        self.store_newest_snapshot(queue_after);
+        result
     }
 
     pub fn get_mcp_pending_execution(
@@ -2775,9 +3221,13 @@ impl AppState {
         &mut self,
         pending_id: &str,
     ) -> Result<ApprovalOutcome, String> {
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .approve_pending_execution_with_origin_mut(pending_id, "local", EventOrigin::local())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
     /// Rejects a pending MCP execution. `reason` is shown to the requesting
@@ -2787,14 +3237,18 @@ impl AppState {
         pending_id: &str,
         reason: Option<&str>,
     ) -> Result<ApprovalOutcome, String> {
-        self.mcp_runtime
+        let result = self
+            .mcp_runtime
             .reject_pending_execution_with_origin_mut(
                 pending_id,
                 "local",
                 reason,
                 EventOrigin::local(),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 
     pub fn drain_mcp_runtime_events(&mut self) -> Vec<McpRuntimeEvent> {
@@ -2970,7 +3424,10 @@ impl AppState {
     #[allow(dead_code)]
     pub fn reload_mcp_runtime_from_db(&mut self) -> Result<(), String> {
         self.mcp_runtime.clear();
-        self.bootstrap_mcp_runtime_from_persistence()
+        let result = self.bootstrap_mcp_runtime_from_persistence();
+
+        self.refresh_pending_approvals_snapshot();
+        result
     }
 }
 
@@ -2982,6 +3439,11 @@ impl AppState {
 
     pub fn auth_provider_registry(&self) -> &AuthProviderRegistry {
         &self.auth_provider_registry
+    }
+
+    /// Makes `provider` available to connections and auth profiles.
+    pub fn register_auth_provider(&mut self, provider: Arc<dyn dbflux_core::DynAuthProvider>) {
+        self.auth_provider_registry.register(provider);
     }
 
     pub fn auth_provider_by_id(
@@ -3264,6 +3726,143 @@ impl AppState {
     }
 }
 
+/// Position of a background read of the pending queue among the writes to the
+/// snapshot. Only [`AppState::begin_pending_approvals_read`] makes one; it is
+/// neither `Clone` nor `Copy` and storing a result consumes it, so a ticket
+/// cannot be invented or used for two results.
+#[cfg(feature = "mcp")]
+#[derive(Debug)]
+#[must_use = "a read without its ticket cannot be stored"]
+pub struct SnapshotTicket {
+    order: u64,
+}
+
+/// Proof that the decision slot of one pending execution is held. Only
+/// [`AppState::begin_pending_decision`] makes one and
+/// [`AppState::complete_pending_decision`] consumes it.
+#[cfg(feature = "mcp")]
+#[derive(Debug)]
+#[must_use = "the slot stays taken until the claim completes"]
+pub struct DecisionClaim {
+    pending_id: String,
+}
+
+/// A driver cancel that failed after it was dispatched, so the task could
+/// not be told: the query keeps running until it finishes on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelDispatchFailure {
+    pub driver: String,
+    pub error: String,
+}
+
+type CancelFailureSink = Arc<std::sync::Mutex<Vec<CancelDispatchFailure>>>;
+
+/// How the UI words a driver cancel that did not happen.
+#[derive(Clone, Copy)]
+pub struct CancelMessages {
+    /// The driver cannot cancel a running command (argument: driver name).
+    pub unsupported: fn(driver: &str) -> String,
+    /// The cancel could not be sent now (arguments: driver name, error).
+    pub not_sent: fn(driver: &str, error: &str) -> String,
+}
+
+fn record_cancel_failure(sink: &CancelFailureSink, driver: String, error: String) {
+    log::warn!("Failed to send cancel to {driver}: {error}");
+
+    sink.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(CancelDispatchFailure { driver, error });
+}
+
+/// Sends the driver-level cancel on its own thread: it may block on a
+/// network round trip or on the lock the running query holds.
+///
+/// Returns an error only when the thread cannot start. A failure of the
+/// driver call itself happens later, on that thread, and lands in `sink`.
+///
+/// `statement` is what the connection was running when the cancel was
+/// requested. A running statement is cancelled only while it still runs, so
+/// a cancel that reaches the driver late cannot stop the next statement. An
+/// idle connection gets no cancel. A driver that does not track its
+/// statement gets `cancel_active`.
+///
+/// The cancel handle is never called as well: it sends a second server
+/// cancel request, which the server may apply to the next statement run on
+/// the same connection.
+fn dispatch_driver_cancel(
+    connection: Arc<dyn dbflux_core::Connection>,
+    statement: dbflux_core::ActiveQuery,
+    sink: CancelFailureSink,
+) -> Result<(), String> {
+    let query = match statement {
+        dbflux_core::ActiveQuery::Idle => return Ok(()),
+        dbflux_core::ActiveQuery::Running(query) => Some(query),
+        dbflux_core::ActiveQuery::Untracked => None,
+    };
+    let driver = connection.metadata().display_name.clone();
+
+    std::thread::Builder::new()
+        .name("dbflux-query-cancel".to_string())
+        .spawn(move || {
+            let cancelled = match &query {
+                Some(query) => connection.cancel_if_running(query),
+                None => connection.cancel_active(),
+            };
+
+            if let Err(error) = cancelled {
+                record_cancel_failure(&sink, driver, error.to_string());
+            }
+        })
+        .map(|_detached| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Cancel hook that asks `connection`'s driver to stop the running query.
+/// Without a connection the hook only requests the stop.
+pub fn driver_cancel_hook(
+    connection: Option<Arc<dyn dbflux_core::Connection>>,
+    sink: CancelFailureSink,
+    messages: CancelMessages,
+) -> dbflux_core::CancelHook {
+    driver_cancel_hook_with(connection, sink, messages, dispatch_driver_cancel)
+}
+
+fn driver_cancel_hook_with(
+    connection: Option<Arc<dyn dbflux_core::Connection>>,
+    sink: CancelFailureSink,
+    messages: CancelMessages,
+    dispatch: impl Fn(
+        Arc<dyn dbflux_core::Connection>,
+        dbflux_core::ActiveQuery,
+        CancelFailureSink,
+    ) -> Result<(), String>
+    + Send
+    + Sync
+    + 'static,
+) -> dbflux_core::CancelHook {
+    Arc::new(move || {
+        let Some(connection) = connection.clone() else {
+            return dbflux_core::CancelOutcome::Requested;
+        };
+        let driver = connection.metadata().display_name.clone();
+
+        if !connection.supports(dbflux_core::DriverCapabilities::QUERY_CANCELLATION) {
+            return dbflux_core::CancelOutcome::NotSupported {
+                reason: (messages.unsupported)(&driver),
+            };
+        }
+
+        let statement = connection.active_query();
+
+        match dispatch(connection, statement, sink.clone()) {
+            Ok(()) => dbflux_core::CancelOutcome::Requested,
+            Err(error) => dbflux_core::CancelOutcome::DeliveryFailed {
+                reason: (messages.not_sent)(&driver, &error),
+            },
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3279,6 +3878,16 @@ mod tests {
         ServiceRpcApiContract,
     };
     use dbflux_driver_ipc::IpcDriver;
+
+    #[cfg(feature = "telemetry")]
+    mod telemetry;
+
+    mod target_claims;
+
+    #[cfg(feature = "mcp")]
+    mod pending_approvals;
+
+    mod query_cancel;
 
     #[test]
     fn profile_session_generation_absent_profile_is_none() {
@@ -4587,6 +5196,92 @@ mod tests {
                 dbflux_core::HookKind::Command { command, .. } if command == "echo hi"
             ),
             "resolved hook must carry the seeded command"
+        );
+    }
+
+    #[test]
+    fn removed_proxy_and_ssh_tunnel_stay_deleted_after_reload() {
+        let mut state = state_for_task_tests();
+
+        let proxy = dbflux_core::ProxyProfile {
+            id: Uuid::new_v4(),
+            name: "corporate".to_string(),
+            kind: dbflux_core::ProxyKind::Http,
+            host: "proxy.example.com".to_string(),
+            port: 8080,
+            auth: dbflux_core::ProxyAuth::None,
+            no_proxy: None,
+            enabled: true,
+            save_secret: false,
+        };
+        let tunnel = SshTunnelProfile {
+            id: Uuid::new_v4(),
+            name: "bastion".to_string(),
+            config: dbflux_core::SshTunnelConfig {
+                host: "bastion.example.com".to_string(),
+                port: 22,
+                user: "deploy".to_string(),
+                auth_method: dbflux_core::SshAuthMethod::Password,
+                ssh_config_host: None,
+            },
+            save_secret: false,
+        };
+
+        state.add_proxy(proxy.clone());
+        state.add_ssh_tunnel(tunnel.clone());
+
+        let mut through_tunnel =
+            ConnectionProfile::new("through tunnel", dbflux_core::DbConfig::default_postgres());
+        through_tunnel.access_kind = Some(AccessKind::Ssh {
+            ssh_tunnel_profile_id: tunnel.id,
+        });
+        let mut through_proxy =
+            ConnectionProfile::new("through proxy", dbflux_core::DbConfig::default_postgres());
+        through_proxy.proxy_profile_id = Some(proxy.id);
+        through_proxy.access_kind = Some(AccessKind::Proxy {
+            proxy_profile_id: proxy.id,
+        });
+        state.add_profile_in_folder(through_tunnel.clone(), None);
+        state.add_profile_in_folder(through_proxy.clone(), None);
+
+        let loaded =
+            crate::config_loader::load_config(state.storage_runtime()).expect("load configuration");
+        assert_eq!(loaded.proxy_profiles.len(), 1, "proxy must be persisted");
+        assert_eq!(loaded.ssh_tunnels.len(), 1, "tunnel must be persisted");
+
+        state.remove_proxy(0).expect("remove proxy");
+        state.remove_ssh_tunnel(0).expect("remove tunnel");
+
+        let loaded =
+            crate::config_loader::load_config(state.storage_runtime()).expect("load configuration");
+        assert!(
+            loaded.proxy_profiles.is_empty(),
+            "removed proxy must not come back from storage"
+        );
+        assert!(
+            loaded.ssh_tunnels.is_empty(),
+            "removed SSH tunnel must not come back from storage"
+        );
+
+        for profile in state.profiles_mut() {
+            assert!(profile.access_kind.is_none(), "{}", profile.name);
+            assert!(profile.proxy_profile_id.is_none(), "{}", profile.name);
+            profile.name.push_str(" (renamed)");
+        }
+        state.save_profiles();
+
+        let loaded =
+            crate::config_loader::load_config(state.storage_runtime()).expect("load configuration");
+        let mut names: Vec<_> = loaded
+            .profiles
+            .iter()
+            .map(|profile| profile.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["through proxy (renamed)", "through tunnel (renamed)"],
+            "profiles that used the removed proxy or tunnel must still save"
         );
     }
 

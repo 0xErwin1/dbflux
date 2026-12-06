@@ -1,33 +1,45 @@
 use dbflux_core::{RpcServiceKind, ServiceConfig, ServiceRpcApiContract};
 
 use crate::bootstrap::StorageRuntime;
+use crate::error::StorageError;
 
-pub fn load_service_configs(runtime: &StorageRuntime) -> Vec<ServiceConfig> {
+/// Reads every stored RPC service with its args and env. Any failed read is an
+/// error: a service returned with empty args or env would be written back that
+/// way by the next save.
+pub fn try_load_service_configs(
+    runtime: &StorageRuntime,
+) -> Result<Vec<ServiceConfig>, StorageError> {
     let repo = runtime.services();
 
-    if let Ok(entries) = repo.all() {
-        entries
-            .into_iter()
-            .map(|dto| {
-                let args = repo.get_args(&dto.socket_id).unwrap_or_default();
-                let env = repo.get_env(&dto.socket_id).unwrap_or_default();
-                let api_contract = service_api_contract_from_dto(&dto);
+    repo.all()?
+        .into_iter()
+        .map(|dto| {
+            let args = repo.get_args(&dto.socket_id)?;
+            let env = repo.get_env(&dto.socket_id)?;
+            let api_contract = service_api_contract_from_dto(&dto);
 
-                ServiceConfig {
-                    socket_id: dto.socket_id,
-                    enabled: dto.enabled,
-                    command: dto.command,
-                    args,
-                    env,
-                    startup_timeout_ms: dto.startup_timeout_ms.map(|value| value as u64),
-                    kind: rpc_service_kind_from_storage(&dto.service_kind),
-                    api_contract,
-                }
+            Ok(ServiceConfig {
+                socket_id: dto.socket_id,
+                enabled: dto.enabled,
+                command: dto.command,
+                args,
+                env,
+                startup_timeout_ms: dto.startup_timeout_ms.map(|value| value as u64),
+                kind: rpc_service_kind_from_storage(&dto.service_kind),
+                api_contract,
             })
-            .collect()
-    } else {
+        })
+        .collect()
+}
+
+/// Read-only convenience for callers that never write the list back: a failed
+/// read is logged and yields no services. Code that saves services must use
+/// [`try_load_service_configs`].
+pub fn load_service_configs(runtime: &StorageRuntime) -> Vec<ServiceConfig> {
+    try_load_service_configs(runtime).unwrap_or_else(|error| {
+        log::error!("Failed to load RPC services: {error}");
         Vec::new()
-    }
+    })
 }
 
 fn rpc_service_kind_from_storage(kind: &str) -> RpcServiceKind {

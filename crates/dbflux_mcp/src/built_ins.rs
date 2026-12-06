@@ -38,6 +38,9 @@ pub fn builtin_policies() -> Vec<ToolPolicyDto> {
                 "list_tables".to_string(),
                 "list_collections".to_string(),
                 "describe_object".to_string(),
+                "list_root_sections".to_string(),
+                "list_root_section_items".to_string(),
+                "run_root_section_action".to_string(),
                 "select_data".to_string(),
                 "count_records".to_string(),
                 "aggregate_data".to_string(),
@@ -64,6 +67,9 @@ pub fn builtin_policies() -> Vec<ToolPolicyDto> {
                 "list_tables".to_string(),
                 "list_collections".to_string(),
                 "describe_object".to_string(),
+                "list_root_sections".to_string(),
+                "list_root_section_items".to_string(),
+                "run_root_section_action".to_string(),
                 "select_data".to_string(),
                 "count_records".to_string(),
                 "aggregate_data".to_string(),
@@ -95,6 +101,9 @@ pub fn builtin_policies() -> Vec<ToolPolicyDto> {
                 "list_tables".to_string(),
                 "list_collections".to_string(),
                 "describe_object".to_string(),
+                "list_root_sections".to_string(),
+                "list_root_section_items".to_string(),
+                "run_root_section_action".to_string(),
                 "select_data".to_string(),
                 "count_records".to_string(),
                 "aggregate_data".to_string(),
@@ -121,6 +130,7 @@ pub fn builtin_policies() -> Vec<ToolPolicyDto> {
                 "request_execution".to_string(),
                 "list_pending_executions".to_string(),
                 "get_pending_execution".to_string(),
+                "wait_for_approval".to_string(),
                 "query_audit_logs".to_string(),
                 "get_audit_entry".to_string(),
                 "export_audit_logs".to_string(),
@@ -209,5 +219,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A catalog tool no built-in policy lists is denied for every built-in
+    /// role, so a newly added tool would be unreachable until someone edits a
+    /// policy by hand. Approvals are excluded on purpose: they stay human-only.
+    #[test]
+    fn every_canonical_tool_reaches_a_builtin_policy_except_the_human_only_approvals() {
+        let human_only = ["approve_execution", "reject_execution"];
+        let allowed: Vec<String> = builtin_policies()
+            .into_iter()
+            .flat_map(|policy| policy.allowed_tools)
+            .collect();
+
+        for tool in crate::CANONICAL_V1_TOOLS {
+            if human_only.contains(tool) {
+                continue;
+            }
+
+            assert!(
+                allowed.iter().any(|candidate| candidate == tool),
+                "{tool} is in the MCP tool catalog but no built-in policy allows it"
+            );
+        }
+    }
+
+    #[test]
+    fn every_builtin_policy_allowing_get_pending_execution_allows_wait_for_approval() {
+        let mut listing = 0;
+
+        for policy in builtin_policies() {
+            let has = |tool: &str| policy.allowed_tools.iter().any(|allowed| allowed == tool);
+
+            assert_eq!(
+                has("get_pending_execution"),
+                has("wait_for_approval"),
+                "{} must treat both approval status tools alike",
+                policy.id
+            );
+            listing += usize::from(has("wait_for_approval"));
+        }
+
+        assert!(listing > 0, "at least one built-in must allow the tool");
     }
 }

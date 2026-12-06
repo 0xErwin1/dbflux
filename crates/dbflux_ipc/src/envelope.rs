@@ -17,7 +17,14 @@ impl ProtocolVersion {
     }
 }
 
-pub const APP_CONTROL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
+/// App-control minor version that introduced the MCP tool usage messages.
+pub const APP_CONTROL_TELEMETRY_MINOR: u16 = 1;
+/// App-control minor version that introduced the MCP execution messages.
+pub const APP_CONTROL_MCP_EXECUTION_MINOR: u16 = 2;
+/// Current app-control version. A GUI that does not know a message answers it
+/// with the unavailable form of that message's reply, and the MCP process then
+/// behaves as it does without a GUI.
+pub const APP_CONTROL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 2);
 pub const DRIVER_RPC_V1_0: ProtocolVersion = ProtocolVersion::new(1, 0);
 pub const DRIVER_RPC_V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
 pub const DRIVER_RPC_V1_2: ProtocolVersion = ProtocolVersion::new(1, 2);
@@ -126,11 +133,20 @@ pub fn negotiate_highest_mutual_version(
 #[cfg(test)]
 mod tests {
     use super::{
+        APP_CONTROL_MCP_EXECUTION_MINOR, APP_CONTROL_TELEMETRY_MINOR, APP_CONTROL_VERSION,
         AUTH_PROVIDER_RPC_V1_3, DRIVER_RPC_SUPPORTED_VERSIONS, DRIVER_RPC_V1_1, DRIVER_RPC_V1_2,
         DRIVER_RPC_V1_3, DRIVER_RPC_V1_4, DRIVER_RPC_V1_5, DRIVER_RPC_V1_6, DRIVER_RPC_V1_7,
         DRIVER_RPC_V1_8, DRIVER_RPC_V1_9, DRIVER_RPC_V1_10, DRIVER_RPC_VERSION, ProtocolVersion,
         RpcApiContract, RpcApiFamily, negotiate_highest_mutual_version,
     };
+
+    #[test]
+    fn app_control_version_carries_the_mcp_execution_messages() {
+        assert_eq!(APP_CONTROL_VERSION, ProtocolVersion::new(1, 2));
+        assert_eq!(APP_CONTROL_VERSION.minor, APP_CONTROL_MCP_EXECUTION_MINOR);
+        // The telemetry messages keep their own, older minimum.
+        assert_eq!(APP_CONTROL_TELEMETRY_MINOR, 1);
+    }
 
     #[test]
     fn rpc_api_contract_requires_matching_family_and_major() {

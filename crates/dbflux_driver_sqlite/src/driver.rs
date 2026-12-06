@@ -24,7 +24,8 @@ use dbflux_core::{
     SqlQueryBuilder, SyntaxInfo, TableInfo, TransactionCapabilities, TransactionStateNote,
     TransferFamily, Value, ViewInfo, WhereOperator, field_file_path, generate_delete_template,
     generate_drop_table, generate_insert_template, generate_select_star, generate_update_template,
-    render_semantic_filter_sql, strip_leading_comments, validate_ddl_fragment,
+    render_semantic_filter_sql, strip_leading_comments, validate_column_type,
+    validate_ddl_fragment,
 };
 use rusqlite::{Connection as RusqliteConnection, InterruptHandle, OptionalExtension};
 
@@ -126,6 +127,7 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
         supports_window_functions: true,
         supports_ctes: true,
         supports_explain: true,
+        supports_explain_analyze: false,
         max_query_parameters: 32766,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -193,6 +195,10 @@ pub static METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverMetadata 
 pub struct SqliteDialect;
 
 impl SqlDialect for SqliteDialect {
+    fn allows_typeless_columns(&self) -> bool {
+        true
+    }
+
     fn type_value_expressions(&self, type_name: &str) -> Vec<&'static str> {
         use dbflux_core::TypeFamily;
 
@@ -356,18 +362,25 @@ impl CodeGenerator for SqliteCodeGenerator {
     }
 
     fn generate_add_column(&self, req: &AddColumnRequest) -> Result<Vec<String>, DdlRejection> {
-        validate_ddl_fragment(req.type_name, "column type")?;
+        // SQLite allows a column with no declared type and introspection
+        // reports it as an empty type name, so only a non-empty one is parsed.
+        if !req.type_name.is_empty() {
+            validate_column_type(req.type_name, "column type")?;
+        }
         if let Some(default) = req.default {
             validate_ddl_fragment(default, "column default")?;
         }
 
         let table = self.qualified(req.schema_name, req.table_name);
         let mut sql = format!(
-            "ALTER TABLE {} ADD COLUMN {} {}",
+            "ALTER TABLE {} ADD COLUMN {}",
             table,
             self.quote(req.column_name),
-            req.type_name
         );
+        if !req.type_name.is_empty() {
+            sql.push(' ');
+            sql.push_str(req.type_name);
+        }
 
         if !req.nullable {
             sql.push_str(" NOT NULL");
@@ -956,9 +969,14 @@ impl Connection for SqliteConnection {
             }
 
             match req.limit {
-                Some(limit) if bounded_statements.len() > 1 => {
-                    execute_bounded_batch(&conn, &bounded_statements, limit, start, &self.cancelled)
-                }
+                Some(limit) if bounded_statements.len() > 1 => execute_bounded_batch(
+                    &conn,
+                    &req.sql,
+                    &bounded_statements,
+                    limit,
+                    start,
+                    &self.cancelled,
+                ),
                 _ => execute_sql(&conn, &req.sql, req.limit, start, &self.cancelled),
             }
         };
@@ -1373,6 +1391,19 @@ impl Connection for SqliteConnection {
 
         let sql = format!("EXPLAIN QUERY PLAN {}", query);
         self.execute(&QueryRequest::new(sql))
+    }
+
+    fn query_plan(
+        &self,
+        request: &dbflux_core::QueryPlanRequest,
+    ) -> Result<dbflux_core::QueryPlan, DbError> {
+        if request.mode == dbflux_core::QueryPlanMode::Analyze {
+            return Err(dbflux_core::analyze_unsupported());
+        }
+
+        let sql = crate::plan::explain_statement(&request.query)?;
+        let result = self.execute(&QueryRequest::new(sql))?;
+        dbflux_core::parse_sqlite_query_plan(&result)
     }
 
     fn describe_table(&self, request: &DescribeRequest) -> Result<QueryResult, DbError> {
@@ -1873,10 +1904,13 @@ fn execute_sql(
     }
 
     let mut result_sets: Vec<QueryResult> = Vec::with_capacity(statements.len());
+    let mut locator = dbflux_core::StatementLocator::new(sql);
     for statement in &statements {
-        result_sets.push(execute_one_statement(
-            conn, statement, None, start, cancelled,
-        )?);
+        let statement_start = locator.locate(statement);
+        result_sets.push(
+            execute_one_statement(conn, statement, None, start, cancelled)
+                .map_err(|error| dbflux_core::StatementLocator::place(error, statement_start))?,
+        );
     }
 
     let mut primary = result_sets.remove(0);
@@ -1965,6 +1999,7 @@ fn execute_query_only_statements(
 
     let mut remaining_rows = limit;
     let mut primary: Option<QueryResult> = None;
+    let mut locator = dbflux_core::StatementLocator::new(sql);
 
     for statement in &statements {
         if !read_query_only(conn)? {
@@ -1973,7 +2008,9 @@ fn execute_query_only_statements(
             ));
         }
 
-        let result = execute_one_statement(conn, statement, remaining_rows, start, cancelled)?;
+        let statement_start = locator.locate(statement);
+        let result = execute_one_statement(conn, statement, remaining_rows, start, cancelled)
+            .map_err(|error| dbflux_core::StatementLocator::place(error, statement_start))?;
 
         if let Some(rows) = remaining_rows.as_mut() {
             let retained_rows = u32::try_from(result.rows.len()).unwrap_or(u32::MAX);
@@ -2041,6 +2078,7 @@ fn settle_failed_transaction(
 /// stops at the first failure and the first result set is the primary one.
 fn execute_bounded_batch(
     conn: &RusqliteConnection,
+    request: &str,
     statements: &[&str],
     limit: u32,
     start: Instant,
@@ -2048,10 +2086,12 @@ fn execute_bounded_batch(
 ) -> Result<QueryResult, DbError> {
     let mut remaining_rows = limit;
     let mut primary: Option<QueryResult> = None;
+    let mut locator = dbflux_core::StatementLocator::new(request);
 
     for statement in statements {
-        let result =
-            execute_one_statement(conn, statement, Some(remaining_rows), start, cancelled)?;
+        let statement_start = locator.locate(statement);
+        let result = execute_one_statement(conn, statement, Some(remaining_rows), start, cancelled)
+            .map_err(|error| dbflux_core::StatementLocator::place(error, statement_start))?;
 
         let retained_rows = u32::try_from(result.rows.len()).unwrap_or(u32::MAX);
         remaining_rows = remaining_rows.saturating_sub(retained_rows);
@@ -2327,6 +2367,19 @@ impl SqliteErrorFormatter {
 
                 FormattedError::new(message)
                     .with_code(format!("{:?} ({})", err.code, err.extended_code))
+            }
+            rusqlite::Error::SqlInputError { error, offset, .. } => {
+                let mut formatted = FormattedError::new(e.to_string())
+                    .with_code(format!("{:?} ({})", error.code, error.extended_code));
+
+                // The offset is a byte offset into the statement that was
+                // prepared; the caller shifts it to the start of that
+                // statement in the request.
+                if let Ok(offset) = usize::try_from(*offset) {
+                    formatted = formatted.with_position(offset);
+                }
+
+                formatted
             }
             _ => FormattedError::new(e.to_string()),
         }
@@ -3534,6 +3587,7 @@ mod tests {
                 type_name: Some("INTEGER".to_string()),
                 nullable: false,
                 is_primary_key: true,
+                kind: dbflux_core::ColumnKind::Unknown,
             }],
             if_not_exists: false,
         };
@@ -3649,6 +3703,37 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_codegen_adds_a_typeless_column_but_still_rejects_bad_types() {
+        let generator = SqliteCodeGenerator;
+        let request = AddColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            column_name: "blob_ish",
+            type_name: "",
+            nullable: false,
+            default: Some("0"),
+        };
+
+        assert_eq!(
+            generator
+                .generate_add_column(&request)
+                .expect("an empty type is a typeless SQLite column"),
+            vec!["ALTER TABLE \"users\" ADD COLUMN \"blob_ish\" NOT NULL DEFAULT 0;"]
+        );
+
+        for type_name in ["int, DROP COLUMN x", "  ", "\t"] {
+            let smuggled = AddColumnRequest {
+                type_name,
+                ..request
+            };
+            assert!(
+                generator.generate_add_column(&smuggled).is_err(),
+                "{type_name:?} must stay rejected"
+            );
+        }
+    }
+
+    #[test]
     fn sqlite_codegen_generates_add_column_nullable_without_default() {
         let generator = SqliteCodeGenerator;
         let request = AddColumnRequest {
@@ -3667,6 +3752,25 @@ mod tests {
         assert_eq!(
             statements,
             vec!["ALTER TABLE \"users\" ADD COLUMN \"nickname\" TEXT;"]
+        );
+    }
+
+    #[test]
+    fn sqlite_declares_typeless_columns_for_the_mcp_type_gate() {
+        assert!(SqliteDialect.allows_typeless_columns());
+        assert!(
+            dbflux_core::validate_dialect_column_type("", "column type", &SqliteDialect).is_ok()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type("  ", "column type", &SqliteDialect).is_err()
+        );
+        assert!(
+            dbflux_core::validate_dialect_column_type(
+                "int, DROP COLUMN x",
+                "column type",
+                &SqliteDialect
+            )
+            .is_err()
         );
     }
 
@@ -4090,5 +4194,42 @@ mod read_only_tests {
 
         assert!(state.lock().expect("state mutex").is_autocommit());
         assert!(!query_only_enabled(&state));
+    }
+
+    #[test]
+    fn a_syntax_error_maps_to_a_position_inside_the_prepared_statement() {
+        let connection = rusqlite::Connection::open_in_memory().expect("in-memory database");
+        let sql = "SELECT 1 FROM items WHERE = 1";
+        let error = connection
+            .prepare(sql)
+            .expect_err("the statement is invalid");
+
+        let formatted = super::SqliteErrorFormatter::format_sqlite_error(&error);
+
+        assert_eq!(formatted.position, Some(sql.find('=').expect("token")));
+    }
+
+    #[test]
+    fn an_error_without_an_input_token_has_no_position() {
+        let formatted =
+            super::SqliteErrorFormatter::format_sqlite_error(&rusqlite::Error::QueryReturnedNoRows);
+
+        assert_eq!(formatted.position, None);
+    }
+
+    #[test]
+    fn a_read_only_script_error_position_is_relative_to_the_whole_script() {
+        let (_state, connection) = connection_with_one_row();
+        let sql = "SELECT 'é';\n  SELECT id FROM items WHERE = 1";
+
+        let error = connection
+            .execute(&read_only(sql))
+            .expect_err("the second statement is invalid");
+
+        let position = error
+            .formatted()
+            .and_then(|formatted| formatted.position)
+            .expect("the syntax error carries a position");
+        assert_eq!(&sql[position..=position], "=");
     }
 }

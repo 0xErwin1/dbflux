@@ -326,15 +326,19 @@ async fn list_tables(check: &ColumnCheck<'_>) -> Vec<(TableRef, Option<TableColu
     let connection = check.connection.clone();
     let database = check.database.map(str::to_string);
 
-    tokio::task::spawn_blocking(move || {
-        tables
-            .into_iter()
-            .map(|table| {
-                let columns = listed_columns(connection.as_ref(), &table, database.as_deref());
-                (table, columns)
-            })
-            .collect()
-    })
+    crate::execution::run_driver_work(
+        crate::execution::CancelTarget::shared(connection.clone()),
+        crate::execution::DriverWork::Cancellable,
+        move || {
+            tables
+                .into_iter()
+                .map(|table| {
+                    let columns = listed_columns(connection.as_ref(), &table, database.as_deref());
+                    (table, columns)
+                })
+                .collect()
+        },
+    )
     .await
     .log_err_with("Column check task failed")
     .unwrap_or_default()
@@ -496,51 +500,57 @@ async fn read_scope(
     let connection = call.connection.clone();
     let call_database = call.database.map(str::to_string);
 
-    tokio::task::spawn_blocking(move || {
-        let snapshot = if list_names {
-            lookup_result(connection.schema(), "read the schema")
-        } else {
-            None
-        };
+    crate::execution::run_driver_work(
+        crate::execution::CancelTarget::shared(connection.clone()),
+        crate::execution::DriverWork::Cancellable,
+        move || {
+            let snapshot = if list_names {
+                lookup_result(connection.schema(), "read the schema")
+            } else {
+                None
+            };
 
-        let databases: Vec<&str> = snapshot
-            .iter()
-            .flat_map(|snapshot| snapshot.databases())
-            .map(|database| database.name.as_str())
-            .collect();
+            let databases: Vec<&str> = snapshot
+                .iter()
+                .flat_map(|snapshot| snapshot.databases())
+                .map(|database| database.name.as_str())
+                .collect();
 
-        if let Some(qualifier) = &qualifier_database
-            && !databases.contains(&qualifier.as_str())
-        {
-            return None;
-        }
+            if let Some(qualifier) = &qualifier_database
+                && !databases.contains(&qualifier.as_str())
+            {
+                return None;
+            }
 
-        let database_from_caller = qualifier_database.is_some() || call_database.is_some();
-        let database = qualifier_database
-            .or(call_database)
-            .or_else(|| connection.active_database())
-            .or_else(|| snapshot.as_ref().and_then(current_database));
+            let database_from_caller = qualifier_database.is_some() || call_database.is_some();
+            let database = qualifier_database
+                .or(call_database)
+                .or_else(|| connection.active_database())
+                .or_else(|| snapshot.as_ref().and_then(current_database));
 
-        let database_count = databases.len();
-        let scope = Scope {
-            database,
-            schema,
-            database_from_caller,
-        };
+            let database_count = databases.len();
+            let scope = Scope {
+                database,
+                schema,
+                database_from_caller,
+            };
 
-        let names = snapshot
-            .as_ref()
-            .and_then(|snapshot| listed_names(connection.as_ref(), snapshot, &scope, is_collection))
-            .filter(|names| !names.is_empty());
+            let names = snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    listed_names(connection.as_ref(), snapshot, &scope, is_collection)
+                })
+                .filter(|names| !names.is_empty());
 
-        Some((
-            scope,
-            Listing {
-                names,
-                database_count,
-            },
-        ))
-    })
+            Some((
+                scope,
+                Listing {
+                    names,
+                    database_count,
+                },
+            ))
+        },
+    )
     .await
     .log_err_with("Not-found hint lookup task failed")?
 }
@@ -585,12 +595,16 @@ async fn table_columns(
     let schema = scope.schema.clone();
     let table = table.to_string();
 
-    let details = tokio::task::spawn_blocking(move || {
-        lookup_result(
-            connection.table_details(&database, schema.as_deref(), &table),
-            "read the columns of a table",
-        )
-    })
+    let details = crate::execution::run_driver_work(
+        crate::execution::CancelTarget::shared(connection.clone()),
+        crate::execution::DriverWork::Cancellable,
+        move || {
+            lookup_result(
+                connection.table_details(&database, schema.as_deref(), &table),
+                "read the columns of a table",
+            )
+        },
+    )
     .await
     .log_err_with("Column lookup task failed")??;
 
@@ -793,6 +807,7 @@ mod tests {
         table_names: true,
         column_names: true,
         databases: true,
+        section_items: true,
     };
 
     fn names(values: &[&str]) -> Vec<String> {

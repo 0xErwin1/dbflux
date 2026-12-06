@@ -13,6 +13,8 @@ use dbflux_core::{Connection, VisualQuerySpec};
 use dbflux_storage::{SavedQueryRepo, SavedQuerySummary, error::StorageError};
 use uuid::Uuid;
 
+use crate::write_turn::{WriteQueue, WriteTurn};
+
 // ---------------------------------------------------------------------------
 // TableProbe trait — seam for cross-connection table-existence check
 // ---------------------------------------------------------------------------
@@ -67,6 +69,39 @@ impl<'a> TableProbe for ConnectionTableProbe<'a> {
 pub struct SavedQueryManager {
     repo: Arc<SavedQueryRepo>,
     cache: std::collections::HashMap<String, Vec<SavedQuerySummary>>,
+    write_queue: WriteQueue,
+}
+
+/// Reads the spec an import starts from: the first repository step of
+/// [`SavedQueryManager::import_to`], run on the background by the async path.
+pub fn read_import_source(
+    repo: &SavedQueryRepo,
+    source_id: &str,
+) -> Result<VisualQuerySpec, StorageError> {
+    repo.get(source_id)?
+        .ok_or_else(|| StorageError::Data(format!("saved query not found: {source_id}")))
+}
+
+/// Writes the imported copy: the last repository step of
+/// [`SavedQueryManager::import_to`], after the table probe passed. The copy
+/// keeps the source's name; a row already holding that name in the target
+/// profile is replaced by the repository's `INSERT OR REPLACE`.
+pub fn write_import(
+    repo: &SavedQueryRepo,
+    source_id: &str,
+    source_spec: &VisualQuerySpec,
+    target_profile_id: &str,
+) -> Result<SavedQuerySummary, StorageError> {
+    let source_name = repo
+        .list_all()?
+        .into_iter()
+        .find(|s| s.id == source_id)
+        .map(|s| s.name)
+        .unwrap_or_else(|| source_spec.source.table.clone());
+
+    let new_id = Uuid::now_v7().to_string();
+
+    repo.upsert_by_id(&new_id, target_profile_id, &source_name, source_spec)
 }
 
 impl SavedQueryManager {
@@ -78,7 +113,48 @@ impl SavedQueryManager {
         Self {
             repo,
             cache: std::collections::HashMap::new(),
+            write_queue: WriteQueue::default(),
         }
+    }
+
+    /// A clone of the repository handle, for a step that runs off the
+    /// foreground.
+    pub fn repo(&self) -> Arc<SavedQueryRepo> {
+        Arc::clone(&self.repo)
+    }
+
+    /// Takes the next place in the line of background writes.
+    pub fn next_write_turn(&mut self) -> WriteTurn {
+        self.write_queue.next_turn()
+    }
+
+    /// Applies a write the repository already accepted to the cache, without
+    /// touching the repository.
+    ///
+    /// A profile that was never listed stays uncached, so the next `list`
+    /// reads it whole instead of finding a partial list. For a cached profile
+    /// the row replaces the one with its id (and the one holding its name,
+    /// which the repository replaces too) and the list is kept in the
+    /// repository's `updated_at DESC` order; a summary older than the cached
+    /// row with the same id is ignored, so writes applied out of order keep
+    /// the newest. Rows with equal `updated_at` have no order in the
+    /// repository either; the one applied last goes first.
+    pub fn apply_saved(&mut self, summary: &SavedQuerySummary) {
+        let Some(cached) = self.cache.get_mut(&summary.profile_id) else {
+            return;
+        };
+
+        let is_older_than_cached = cached
+            .iter()
+            .any(|row| row.id == summary.id && row.updated_at > summary.updated_at);
+
+        if is_older_than_cached {
+            return;
+        }
+
+        cached.retain(|row| row.id != summary.id && row.name != summary.name);
+        cached.insert(0, summary.clone());
+        cached.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
     }
 
     /// Lists saved queries for `profile_id`, ordered by `updated_at DESC`.
@@ -229,28 +305,14 @@ impl SavedQueryManager {
         target_profile_id: &str,
         probe: &dyn TableProbe,
     ) -> Result<SavedQuerySummary, StorageError> {
-        let source_spec = self
-            .repo
-            .get(source_id)?
-            .ok_or_else(|| StorageError::Data(format!("saved query not found: {source_id}")))?;
+        let source_spec = read_import_source(&self.repo, source_id)?;
 
         probe.check_table_exists(
             source_spec.source.schema.as_deref(),
             &source_spec.source.table,
         )?;
 
-        let source_name = self
-            .repo
-            .list_all()?
-            .into_iter()
-            .find(|s| s.id == source_id)
-            .map(|s| s.name)
-            .unwrap_or_else(|| source_spec.source.table.clone());
-
-        let new_id = Uuid::now_v7().to_string();
-        let summary =
-            self.repo
-                .upsert_by_id(&new_id, target_profile_id, &source_name, &source_spec)?;
+        let summary = write_import(&self.repo, source_id, &source_spec, target_profile_id)?;
 
         self.invalidate_and_reload(target_profile_id);
 
@@ -282,21 +344,24 @@ mod tests {
     use super::*;
     use dbflux_core::{Projection, SourceTable, VisualQuerySpec};
     use dbflux_storage::bootstrap::StorageRuntime;
-    use rusqlite::Connection as RusqliteConn;
-    use std::sync::{Arc, Mutex};
+    use dbflux_storage::test_support;
+    use std::sync::Arc;
 
     // ---- helpers -----------------------------------------------------------
 
     fn make_manager() -> SavedQueryManager {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        SavedQueryManager::new(Arc::new(SavedQueryRepo::new(conn)))
+        make_manager_from_runtime(&rt)
     }
 
-    fn make_manager_from_conn(conn: Arc<Mutex<RusqliteConn>>) -> SavedQueryManager {
-        SavedQueryManager::new(Arc::new(SavedQueryRepo::new(conn)))
+    fn make_manager_from_runtime(rt: &StorageRuntime) -> SavedQueryManager {
+        SavedQueryManager::new(Arc::new(saved_query_repo(rt)))
+    }
+
+    fn saved_query_repo(rt: &StorageRuntime) -> SavedQueryRepo {
+        rt.shared_repositories()
+            .expect("shared repositories should open in test")
+            .saved_queries
     }
 
     fn sample_spec(table: &str) -> VisualQuerySpec {
@@ -318,13 +383,8 @@ mod tests {
         }
     }
 
-    fn insert_profile(conn: &Arc<Mutex<RusqliteConn>>, profile_id: &str) {
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cfg_connection_profiles (id, name) VALUES (?1, ?2)",
-                rusqlite::params![profile_id, "test-profile"],
-            )
+    fn insert_profile(rt: &StorageRuntime, profile_id: &str) {
+        test_support::insert_connection_profile(rt, profile_id, "test-profile")
             .expect("insert test profile");
     }
 
@@ -360,11 +420,8 @@ mod tests {
     #[test]
     fn test_list_returns_saved_query_after_save() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         mgr.save("p1", "My Query", &sample_spec("users")).unwrap();
 
@@ -377,11 +434,8 @@ mod tests {
     #[test]
     fn test_save_updates_cache_on_success() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         mgr.save("p1", "Q1", &sample_spec("orders")).unwrap();
         mgr.save("p1", "Q2", &sample_spec("products")).unwrap();
@@ -393,11 +447,8 @@ mod tests {
     #[test]
     fn test_save_same_name_overwrites_existing_row() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(Arc::clone(&conn));
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let first = mgr
             .save("p1", "Active users", &sample_spec("users"))
@@ -418,12 +469,9 @@ mod tests {
     #[test]
     fn test_list_order_stable_by_updated_at_desc() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
+        insert_profile(&rt, "p1");
 
-        let repo = Arc::new(SavedQueryRepo::new(Arc::clone(&conn)));
+        let repo = Arc::new(saved_query_repo(&rt));
 
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -438,13 +486,12 @@ mod tests {
         )
         .unwrap();
 
-        conn.lock()
-            .unwrap()
-            .execute(
-                "UPDATE qry_saved_queries SET updated_at = ?1 WHERE name = 'First'",
-                rusqlite::params![now_ms - 1000],
-            )
-            .unwrap();
+        test_support::execute(
+            &rt,
+            "UPDATE qry_saved_queries SET updated_at = ?1 WHERE name = 'First'",
+            &[(now_ms - 1000).into()],
+        )
+        .unwrap();
 
         repo.upsert_by_id(
             &Uuid::now_v7().to_string(),
@@ -464,11 +511,8 @@ mod tests {
     #[test]
     fn test_delete_removes_from_cache() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let summary = mgr.save("p1", "ToDelete", &sample_spec("t")).unwrap();
         mgr.delete(&summary.id, "p1").unwrap();
@@ -481,11 +525,8 @@ mod tests {
     #[test]
     fn test_rename_updates_cache() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let summary = mgr.save("p1", "OldName", &sample_spec("t")).unwrap();
         mgr.rename(&summary.id, "p1", "NewName").unwrap();
@@ -498,11 +539,8 @@ mod tests {
     #[test]
     fn test_rename_conflict_returns_err_and_cache_unchanged() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         mgr.save("p1", "Alpha", &sample_spec("t1")).unwrap();
         let beta = mgr.save("p1", "Beta", &sample_spec("t2")).unwrap();
@@ -522,11 +560,8 @@ mod tests {
     #[test]
     fn test_fork_creates_new_row_with_copy_suffix() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "p1");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "p1");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr.save("p1", "MyQuery", &sample_spec("t")).unwrap();
         let forked = mgr.fork(&original.id, "p1").unwrap();
@@ -543,12 +578,9 @@ mod tests {
     #[test]
     fn test_import_to_succeeds_when_table_exists() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "source-profile");
-        insert_profile(&conn, "target-profile");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "source-profile");
+        insert_profile(&rt, "target-profile");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr
             .save("source-profile", "ImportMe", &sample_spec("users"))
@@ -569,12 +601,9 @@ mod tests {
     #[test]
     fn test_import_to_fails_when_table_absent() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "source-profile");
-        insert_profile(&conn, "target-profile");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "source-profile");
+        insert_profile(&rt, "target-profile");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr
             .save("source-profile", "Query", &sample_spec("missing_table"))
@@ -593,12 +622,9 @@ mod tests {
     #[test]
     fn test_import_to_fails_when_connection_offline() {
         let rt = StorageRuntime::in_memory().unwrap();
-        let conn = rt
-            .viz_connection()
-            .expect("viz connection should open in test");
-        insert_profile(&conn, "source-profile");
-        insert_profile(&conn, "target-profile");
-        let mut mgr = make_manager_from_conn(conn);
+        insert_profile(&rt, "source-profile");
+        insert_profile(&rt, "target-profile");
+        let mut mgr = make_manager_from_runtime(&rt);
 
         let original = mgr
             .save("source-profile", "Query", &sample_spec("t"))

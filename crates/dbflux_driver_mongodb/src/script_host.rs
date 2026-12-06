@@ -22,7 +22,10 @@ use dbflux_core::{
 use mongodb::bson::doc;
 use mongodb::sync::{Client, Database};
 
-use crate::driver::{MongoOperation, format_mongo_query_error, json_array_to_bson_docs};
+use crate::driver::{
+    MongoOperation, format_mongo_query_error, json_array_to_bson_docs, json_to_update_modifications,
+};
+use mongodb::options::UpdateModifications;
 
 /// Hard cap on the number of documents a single script-dispatched `find`/
 /// `aggregate` may return. Enforced during collection (`collect_cursor_documents_capped`),
@@ -111,12 +114,12 @@ pub(crate) fn script_operation_to_mongo_operation(
         },
         ScriptMethod::UpdateOne => MongoOperation::UpdateOne {
             filter: arg_doc(args, 0)?,
-            update: arg_doc_required(args, 1, "updateOne")?,
+            update: arg_update_required(args, 1, "updateOne")?,
             upsert: arg_upsert(args, 2),
         },
         ScriptMethod::UpdateMany => MongoOperation::UpdateMany {
             filter: arg_doc(args, 0)?,
-            update: arg_doc_required(args, 1, "updateMany")?,
+            update: arg_update_required(args, 1, "updateMany")?,
             upsert: arg_upsert(args, 2),
         },
         ScriptMethod::ReplaceOne => MongoOperation::ReplaceOne {
@@ -167,6 +170,18 @@ fn arg_doc_required(
         .get(index)
         .ok_or_else(|| DbError::query_failed(format!("{method}() requires a document argument")))?;
     crate::driver::json_to_bson_doc(value)
+}
+
+fn arg_update_required(
+    args: &[serde_json::Value],
+    index: usize,
+    method: &str,
+) -> Result<UpdateModifications, DbError> {
+    let method = format!("{method}()");
+    let value = args.get(index).ok_or_else(|| {
+        DbError::query_failed(format!("{method} requires an update document or pipeline"))
+    })?;
+    json_to_update_modifications(value, &method)
 }
 
 fn arg_doc_array(args: &[serde_json::Value], index: usize) -> Result<Vec<Document>, DbError> {
@@ -667,7 +682,7 @@ mod tests {
         match operation {
             MongoOperation::UpdateOne {
                 filter,
-                update,
+                update: UpdateModifications::Document(update),
                 upsert,
             } => {
                 assert_eq!(filter, doc! { "_id": 1i64 });
@@ -676,6 +691,96 @@ mod tests {
             }
             other => panic!("expected UpdateOne, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn update_many_accepts_a_pipeline() {
+        let operation = script_operation_to_mongo_operation(&op(
+            ScriptTarget::Container("pages".to_string()),
+            ScriptMethod::UpdateMany,
+            vec![
+                serde_json::json!({"url": {"$regex": "^https://old"}}),
+                serde_json::json!([
+                    {"$set": {"url": {"$replaceAll": {"input": "$url", "find": "old", "replacement": "new"}}}}
+                ]),
+            ],
+        ))
+        .expect("updateMany with a pipeline should convert");
+
+        match operation {
+            MongoOperation::UpdateMany {
+                filter,
+                update: UpdateModifications::Pipeline(stages),
+                upsert,
+            } => {
+                assert_eq!(filter, doc! { "url": { "$regex": "^https://old" } });
+                assert_eq!(
+                    stages,
+                    vec![doc! { "$set": { "url": { "$replaceAll": {
+                        "input": "$url",
+                        "find": "old",
+                        "replacement": "new",
+                    } } } }]
+                );
+                assert!(!upsert);
+            }
+            other => panic!("expected UpdateMany with a pipeline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_one_accepts_a_pipeline() {
+        let operation = script_operation_to_mongo_operation(&op(
+            ScriptTarget::Container("users".to_string()),
+            ScriptMethod::UpdateOne,
+            vec![
+                serde_json::json!({"_id": 1}),
+                serde_json::json!([{"$unset": "legacy"}]),
+            ],
+        ))
+        .expect("updateOne with a pipeline should convert");
+
+        match operation {
+            MongoOperation::UpdateOne {
+                update: UpdateModifications::Pipeline(stages),
+                ..
+            } => assert_eq!(stages, vec![doc! { "$unset": "legacy" }]),
+            other => panic!("expected UpdateOne with a pipeline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_many_rejects_an_empty_pipeline() {
+        let error = script_operation_to_mongo_operation(&op(
+            ScriptTarget::Container("users".to_string()),
+            ScriptMethod::UpdateMany,
+            vec![serde_json::json!({}), serde_json::json!([])],
+        ))
+        .expect_err("an empty update pipeline must be rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("updateMany() requires at least one stage in the update pipeline"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn update_one_requires_an_update_argument() {
+        let error = script_operation_to_mongo_operation(&op(
+            ScriptTarget::Container("users".to_string()),
+            ScriptMethod::UpdateOne,
+            vec![serde_json::json!({"_id": 1})],
+        ))
+        .expect_err("a missing update argument must be rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("updateOne() requires an update document or pipeline"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

@@ -295,7 +295,8 @@ crates/
         form_nav.rs         # FormGridNav<F> 通用二维网格导航
         form_section.rs     # 用于键盘导航的 FormSection trait
         section_trait.rs    # SettingsSection trait
-        general.rs          # 常规设置（主题、安全开关）
+        general.rs          # 常规设置（安全开关、启动、刷新）
+        appearance_section.rs # 外观页面（主题、密度、语言、字体）
         keybindings.rs      # 键盘快捷键设置节
         auth_profiles_section.rs # 依据提供程序表单定义动态增删改查认证配置文件
         proxies.rs          # 带 FormGridNav 的代理增删改查表单
@@ -556,10 +557,14 @@ crates/
       audit.rs              # 带 AuditEventDto 的 AuditRepository
       *.rs                  # 其他领域存储库
     src/legacy.rs           # JSON 到 SQLite 的导入
+  dbflux_diagram/           # 与领域无关的图表几何（不含 GPUI）
+    src/layout/             # 基于 LayoutNode + LayoutEdge（边权重）的 layered_left_right / compact_grid / radial
+    src/routing.rs          # route_edge：节点矩形之间沿坐标轴的边路由
+    src/navigation/         # next_in_direction / spatial_order：节点之间的键盘选择
   dbflux_schema_viz/        # Schema 可视化
     src/lib.rs              # 重导出：graph、layout、dbml、sql 模块，DbmlScope、SqlScope
     src/graph.rs            # SchemaGraph、TableNode、FkEdge
-    src/layout.rs           # 布局算法：LeftRight、Snowflake、Compact
+    src/layout.rs           # 表格尺寸计算 + LeftRight、Snowflake、Compact，由 dbflux_diagram 负责摆放
     src/dbml.rs             # DBML 导出（3 种范围：FocalTable、Subgraph、FullSchema）
     src/sql.rs              # SQL DDL 导出：CREATE TABLE + ALTER TABLE ADD CONSTRAINT（同样 3 种范围）
   dbflux_test_support/       # 用于集成测试的 Docker 容器与固件（Fixture）
@@ -669,7 +674,8 @@ crates/
 - **文档树**：`crates/dbflux_components/src/components/document_tree/` 面向文档数据库的层级式 JSON/BSON 查看器，支持键盘导航（j/k/h/l）、搜索（Ctrl+F 或 /）、可折叠节点，以及多种视图模式（仅键、键+预览、完整值）。
 - **键值视图**：`crates/dbflux_ui_document/src/key_value/` Redis 专用的文档标签页，按类型渲染（String、Hash、List、Set、SortedSet、Stream），支持分页、变更与右键菜单。通过 `key_value/pane.rs` 中构造的 `PaneHandle` 与工作区集成。
 - **原生控制台**：`crates/dbflux_ui_document/src/console/` 是一个命令控制台，供驱动声明了 `DriverCapabilities::NATIVE_CONSOLE` 的连接使用；`DriverMetadata::native_console()` 根据查询语言推导其提示符与示例。命令先经过驱动 `LanguageService` 的校验与危险命令检测，再通过 `Connection::execute` 运行（当驱动提供隔离会话时，经由编辑器的 `ExecutionSessionBinding`）；确认后会携带已确认的上限，产生与编辑器相同的 `query_execute` 审计记录，并进入共享的查询历史。编辑器的行数上限只会发送给声明了 `DriverCapabilities::REQUEST_ROW_LIMIT` 的驱动。输入补全复用编辑器的 `QueryCompletionProvider`。键值文档以及表和集合的 `DataDocument` 会停靠该控制台；`ConsoleDocument`（`console_document/`、`DocumentKey::Console`）则在单独的标签页中承载它，可从数据库在侧边栏中的菜单打开。
-- **Schema 可视化**：`crates/dbflux_schema_viz/` 提供 `SchemaGraph`（表节点与外键边）、布局算法（LeftRight、Snowflake、Compact）、DBML 导出与 SQL DDL 导出。通过 `crates/dbflux_ui_document/src/schema_viz/mod.rs` 中的 `SchemaVizDocument` 访问，带工具栏下拉菜单（Layout、Export）、Toast 提示、审计事件与可取消的后台任务加载。通过 `schema_viz/pane.rs` 中构造的 `PaneHandle` 与工作区集成。
+- **图表画布**：`crates/dbflux_diagram/` 提供与领域无关的几何能力（基于带尺寸节点与带权重边的分层、紧凑网格和放射状布局，正交边路由，空间键盘导航），`crates/dbflux_components/src/diagram/` 则是构建在其上的 GPUI 画布（用于平移/缩放/适应窗口的视口计算、点阵网格与变换后的表面、带宽度绘制的边、带页眉/主体/页脚插槽的节点卡片）。节点内容与事件处理器由使用方提供；目前的使用方是 Schema 图。
+- **Schema 可视化**：`crates/dbflux_schema_viz/` 提供 `SchemaGraph`（表节点与外键边）、布局算法（LeftRight、Snowflake、Compact，负责计算表格尺寸并将摆放委托给 `dbflux_diagram`）、DBML 导出与 SQL DDL 导出。通过 `crates/dbflux_ui_document/src/schema_viz/mod.rs` 中的 `SchemaVizDocument` 访问，带工具栏下拉菜单（Layout、Export）、Toast 提示、审计事件与可取消的后台任务加载。通过 `schema_viz/pane.rs` 中构造的 `PaneHandle` 与工作区集成。
 - 单元格编辑器模态框：`crates/dbflux_components/src/modals/cell_editor.rs` 为 JSON 列与长文本/多行文本提供模态编辑器，带 JSON 校验与格式化。
 - 文档预览模态框：`crates/dbflux_components/src/modals/document_preview.rs` 全屏 JSON 文档预览，带内联 JSON 编辑器。
 - 命令面板：`crates/dbflux_ui/src/ui/overlays/command_palette.rs` 面向全部应用动作的模糊搜索命令面板。
@@ -762,9 +768,40 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - 失败策略：`Disconnect`（中止流程）、`Warn`（继续但给出警告）、`Ignore`（仅记日志）。
 - 设置界面：全局定义在 `crates/dbflux_ui_windows/src/settings/hooks.rs`；按配置文件的阶段绑定在 `crates/dbflux_ui_windows/src/connection_manager/hooks_tab.rs`。
 
+### Background Tasks
+
+`TaskManager`（`crates/dbflux_core/src/core/task/`）是所有可取消或长时间运行操作的唯一所有者：查询、连接阶段与钩子、架构加载、删除、导出和连接测试。任务面板和状态栏只读取它的快照；不要在旁边再加一个“是否在运行”的集合或单独的取消令牌。
+
+- **启动**：构造 `TaskRequest`（类型、描述、可选的 `TaskTarget`，以及尚未保存的连接使用的 `target_label`）并启动。`start_handle` 返回 `TaskHandle`，其中包含任务 id 和工作线程轮询的 `CancelToken`。
+- **目标占用**：用 `claims_target()` 创建的请求在 `Running` 或 `Cancelling` 期间占用其目标（连接占用连接，数据库切换或刷新占用该数据库）。`try_start` 会拒绝同一目标上任何类型的第二个占用任务，侧边栏的加载指示和重试保护读取 `TaskManager::is_target_claimed`。不再有单独的待处理操作集合：已请求取消但尚未停止的任务仍占用目标，同一目标上已有 DROP 进行时，另一个 DROP 会被拒绝。
+- **去重与替换**：当同一类型组（所有钩子阶段算一组）的任务已在同一目标上进行时，`try_start` 以 `TaskBusy` 拒绝，且与注册原子完成。`supersede_key` 则会取消带有相同键的较早任务。`TestConnection` 任务与查询、导出一样是交互式的，不计入后台任务上限。
+- **取消策略**：`CancelPolicy::Immediate` 在请求取消时立即把任务置为 `Cancelled`。`CancelPolicy::WorkerAcknowledged` 把任务转为 `Cancelling`，只有工作线程的 `acknowledge_cancelled` 才会把它置为 `Cancelled`。
+- **取消钩子**：可选的 `CancelHook` 在 `request_cancel` 内运行（不得阻塞），返回 `CancelOutcome`：`Stopped`（工作已停止）、`Requested`（已请求停止，由工作线程确认）或 `NotSupported { reason }`（任务保持 `Running`，面板显示原因，例如驱动无法取消正在运行的命令）。
+- **不可回退点**：工作线程在执行无法撤销的步骤（如发送 DDL）之前调用 `enter_point_of_no_return(id, reason)`。此后取消被拒绝，面板会禁用取消并显示原因。
+- **阶段**：带有 `parent` 的 `TaskRequest` 会注册子任务；`pending()` 将其注册为 `Pending`，直到 `activate`。取消父任务会取消其子任务，从未开始的子任务以 `Skipped` 结束，显示为“未开始”。
+- **MCP 执行**：窗口打开期间，独立的 `dbflux mcp` 进程通过 app control 注册每个正在运行的调用（`crates/dbflux_ui/src/ipc_server/mcp_executions/`）。IPC 循环为每次调用持有一个 `TaskKind::McpTool` 任务（`MCP · select_data`），其取消钩子请求进程停止该调用。从请求取消到进程报告取消结果期间，该行显示 `Cancelling`，即使进程将拒绝停止该调用也是如此：进程拒绝的取消——所有请求共享的连接、已越过不可回退点的调用，或无法投递的请求——会把该行连同原因恢复为 `Running`，调用继续运行；只有进程报告调用在发送任何内容之前结束时才显示 `Cancelled`。轮询中断的调用会以该原因标记为失败，而不会一直列为运行中。注册是尽力而为的：只有打开的窗口接受注册时才会出现该行，而在注册到达之前就结束的短调用根本没有行；无论哪种情况，调用的执行都完全相同。
+- **规则**：在 `WorkerAcknowledged` 下，只有当工作确实停止时，任务才显示为 `Cancelled`；工作可能仍在运行时，状态是 `Cancelling`，或带原因的 `Running`，绝不是 `Cancelled`。`Immediate` 是旧策略：它立即显示为 `Cancelled`，并不确认工作已停止，因此只用于工作会被丢弃或无人观察的场景，或尚未迁移到 `WorkerAcknowledged` 的任务。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: stage registered with pending()
+    [*] --> Running: start / try_start
+    Pending --> Running: activate
+    Pending --> Skipped: parent cancelled
+    Running --> Completed
+    Running --> Failed
+    Running --> Cancelled: Immediate, or hook reports Stopped
+    Running --> Cancelling: WorkerAcknowledged, or hook reports Requested
+    Running --> Running: NotSupported or point of no return (cancel refused with a reason)
+    Cancelling --> Running: the work refuses the cancel, with the reason
+    Cancelling --> Cancelled: worker acknowledges
+    Cancelling --> Completed: work finished anyway
+    Cancelling --> Failed
+```
+
 ### 设置窗口
 
-- 设置划分为以下各节：常规、键盘快捷键、认证配置文件、代理、SSH 隧道、服务、Hooks、驱动程序、审计与关于。MCP 各节（受信客户端、角色、策略）在 `mcp` feature 下按 feature 门控。
+- 设置划分为以下各节：常规、外观、键盘快捷键、认证配置文件、代理、SSH 隧道、服务、Hooks、驱动程序、审计与关于。MCP 各节（受信客户端、角色、策略）在 `mcp` feature 下按 feature 门控。
 - 侧边栏使用 `TreeNav` 组件，带有可折叠的网络/连接类别。
 - `UiStateStore` 把侧边栏折叠状态持久化到 `~/.local/share/dbflux/dbflux.db` 中的 `st_ui_state` 表。
 - 认证配置文件一节由提供程序驱动（`DynAuthProvider::form_def`），并支持导入提供程序发现的配置（对 AWS 而言来自 `~/.aws/config`）。
@@ -813,6 +850,7 @@ DBFlux 把图表配置持久化为**已保存图表**，并把它们组合成**�
 - `migrations/`：基于 trait 的迁移系统（`Migration` trait，含 `name()` 与 `run(&Transaction)`）。`MigrationRegistry` 持有全部迁移并按顺序执行，在 `sys_migrations` 中跟踪完成情况。具幂等性 —— 执行前先检查 `sys_migrations`。
 - `repositories/`：所有领域存储库都实现 `Repository` trait（`all()`、`find_by_id()`、`upsert()`、`delete()`）。`AuditRepository` 用 `AuditEventDto` 处理审计事件。
 - `legacy.rs`：在首次启动时把旧版 JSON 文件导入 SQLite（幂等，在 `sys_legacy_imports` 中跟踪）
+- 边界：只有 `dbflux_storage` 访问内部的 `dbflux.db`，且不暴露任何连接类型。其他 crate 使用 `StorageRuntime` 访问器和仓库（测试使用 `dbflux_storage::test_support`）。`python3 scripts/lint.py storage-boundary` 负责检查；读取用户自己 SQLite 文件的代码列在 `scripts/storage_boundary_allowlist.txt` 中。
 
 **旧版 JSON 导入顺序**：先认证/代理/SSH，再是连接配置（外键依赖顺序）。导入来源：
 - `profiles.json` → `cfg_connection_profiles` + 子表

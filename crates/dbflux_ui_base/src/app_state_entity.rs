@@ -24,6 +24,7 @@ use crate::saved_chart_manager::SavedChartManager;
 use crate::saved_document_query_manager::SavedDocumentQueryManager;
 use crate::saved_query_manager::SavedQueryManager;
 use crate::schema_snapshot_manager::SchemaSnapshotManager;
+use crate::snippet_manager::SnippetManager;
 use crate::user_error::{ErrorKind, UserFacingError};
 
 /// Publishes the Vim settings now and after every app-state change, so every
@@ -71,6 +72,95 @@ pub fn publish_scrollbar_setting(app_state: &Entity<AppStateEntity>, cx: &mut gp
     .detach();
 }
 
+/// Publishes the accent colors now and after every app-state change. When
+/// they change, the theme is applied again so every open window takes the new
+/// accent. The settings window applies the saved theme itself first, which
+/// leaves nothing to redo here.
+pub fn publish_accent_setting(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
+    apply_accent_setting(app_state, cx);
+
+    cx.subscribe(app_state, |app_state, _: &AppStateChanged, cx| {
+        apply_accent_setting(&app_state, cx);
+    })
+    .detach();
+}
+
+fn apply_accent_setting(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
+    let settings = app_state.read(cx).general_settings();
+    let (theme, style) = (settings.theme, settings.style);
+    let overrides =
+        dbflux_components::theme::AccentOverrides::new(settings.accent_dark, settings.accent_light);
+
+    if dbflux_components::theme::set_accent_overrides(cx, overrides) {
+        dbflux_components::theme::apply_theme(theme, style, None, cx);
+        cx.refresh_windows();
+    }
+}
+
+/// Maps the product's key-hints settings onto the `bolt::key_hints`
+/// settings the key-hint windows read: the enums translate one to one, the
+/// delay is the stored milliseconds, and the leader is the Vim leader
+/// setting parsed as one gpui keystroke, `None` when it does not parse or
+/// names no key (which keeps a leader-scoped hint from ever showing).
+pub fn key_hint_settings_from_general(
+    settings: &dbflux_core::GeneralSettings,
+) -> bolt::key_hints::KeyHintSettings {
+    bolt::key_hints::KeyHintSettings {
+        enabled: settings.key_hints_enabled,
+        style: match settings.key_hints_style {
+            dbflux_core::KeyHintStyleSetting::Island => bolt::key_hints::KeyHintStyle::Island,
+            dbflux_core::KeyHintStyleSetting::Bar => bolt::key_hints::KeyHintStyle::Bar,
+            dbflux_core::KeyHintStyleSetting::Corner => bolt::key_hints::KeyHintStyle::Corner,
+        },
+        delay: std::time::Duration::from_millis(u64::from(settings.key_hints_delay_ms)),
+        order: match settings.key_hints_order {
+            dbflux_core::KeyHintOrderSetting::Keymap => bolt::key_hints::KeyHintOrder::Keymap,
+            dbflux_core::KeyHintOrderSetting::Alphabetical => {
+                bolt::key_hints::KeyHintOrder::Alphabetical
+            }
+        },
+        scope: match settings.key_hints_scope {
+            dbflux_core::KeyHintScopeSetting::LeaderOnly => {
+                bolt::key_hints::KeyHintScope::LeaderOnly
+            }
+            dbflux_core::KeyHintScopeSetting::AnyPending => {
+                bolt::key_hints::KeyHintScope::AnyPending
+            }
+        },
+        // The hint must name the leader the keymap actually binds, which falls
+        // back to the default when the stored setting is not one key.
+        leader: gpui::Keystroke::parse(&crate::keymap::gpui_keystroke(
+            &crate::keymap::vim_leader_from_setting(&settings.vim_leader),
+        ))
+        .ok(),
+    }
+}
+
+/// Publishes the key-hint settings now and after every app-state change, so
+/// the hints follow Settings > Keybindings live. The startup call sits next
+/// to `set_reduce_motion` in the app's `main`.
+pub fn publish_key_hint_settings(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
+    apply_key_hint_settings(app_state, cx);
+
+    cx.subscribe(app_state, |app_state, _: &AppStateChanged, cx| {
+        apply_key_hint_settings(&app_state, cx);
+    })
+    .detach();
+}
+
+/// Applies the key-hint settings from the app state's general settings.
+/// `set_settings` refreshes every window, so it is skipped when nothing
+/// changed: this runs on every app-state change.
+fn apply_key_hint_settings(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
+    let settings = key_hint_settings_from_general(app_state.read(cx).general_settings());
+
+    if bolt::key_hints::settings(cx) == settings {
+        return;
+    }
+
+    bolt::key_hints::set_settings(settings, cx);
+}
+
 fn apply_scrollbar_setting(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
     let mode = scrollbar_mode_for(app_state.read(cx).general_settings().scrollbar_visibility);
 
@@ -99,10 +189,14 @@ pub fn resolve_font_settings(
     dbflux_components::font_settings::resolve(settings, cx)
 }
 
+/// Resolves the saved choices and publishes them. Bolt keeps the choices, so
+/// the resolution runs again once the platform installs the system fonts it
+/// loaded after the first frame; until then a family chosen from those fonts is
+/// missing and the bundled face stands in for it.
 fn apply_font_settings(app_state: &Entity<AppStateEntity>, cx: &mut gpui::App) {
-    let fonts = resolve_font_settings(app_state.read(cx).general_settings(), cx);
+    let choices = dbflux_components::font_settings::choices(app_state.read(cx).general_settings());
 
-    if dbflux_components::fonts::set(cx, fonts) {
+    if dbflux_components::fonts::apply_choices(cx, choices) {
         dbflux_components::theme::apply_fonts(cx);
         cx.refresh_windows();
     }
@@ -265,6 +359,9 @@ pub struct AppStateEntity {
     /// Queries saved from the document query builder, listed per collection.
     pub saved_document_queries: SavedDocumentQueryManager,
 
+    /// Code snippets of every language, warmed from SQLite in the background.
+    pub snippets: SnippetManager,
+
     /// Persisted schema-snapshot manager — mutated via `capture`/`capture_deep`
     /// (on-connect auto-capture and the explicit deep-capture path).
     pub schema_snapshots: SchemaSnapshotManager,
@@ -333,6 +430,7 @@ impl AppStateEntity {
         let saved_queries = SavedQueryManager::new(Arc::clone(&inner.saved_query_repo));
         let saved_document_queries =
             SavedDocumentQueryManager::new(Arc::clone(&inner.document_query_repo));
+        let snippets = SnippetManager::new(Arc::clone(&inner.snippet_repo));
         let schema_snapshots = SchemaSnapshotManager::new(Arc::clone(&inner.schema_snapshot_repo));
         let hook_load_diagnostics = inner.take_hook_load_diagnostics();
         let scripts_directory_diagnostics = inner.take_scripts_directory_diagnostics();
@@ -344,6 +442,7 @@ impl AppStateEntity {
             dashboards,
             saved_queries,
             saved_document_queries,
+            snippets,
             schema_snapshots,
             object_tree: ObjectTreeCoordinator::default(),
             pending_edit_reconnect_prompt: None,
@@ -377,6 +476,7 @@ impl AppStateEntity {
         let saved_queries = SavedQueryManager::new(Arc::clone(&inner.saved_query_repo));
         let saved_document_queries =
             SavedDocumentQueryManager::new(Arc::clone(&inner.document_query_repo));
+        let snippets = SnippetManager::new(Arc::clone(&inner.snippet_repo));
         let schema_snapshots = SchemaSnapshotManager::new(Arc::clone(&inner.schema_snapshot_repo));
         let hook_load_diagnostics = inner.take_hook_load_diagnostics();
         let scripts_directory_diagnostics = inner.take_scripts_directory_diagnostics();
@@ -388,6 +488,7 @@ impl AppStateEntity {
             dashboards,
             saved_queries,
             saved_document_queries,
+            snippets,
             schema_snapshots,
             object_tree: ObjectTreeCoordinator::default(),
             pending_edit_reconnect_prompt: None,
@@ -827,6 +928,48 @@ mod font_setting_tests {
             assert_eq!(theme.light_theme.mono_font_size, Some(18.0));
         });
     }
+
+    /// The saved choices are kept, so the pass that runs once the platform
+    /// installs its system fonts resolves them again. Without them the
+    /// resolution could not tell a chosen family that was missing apart from
+    /// the bundled face it fell back to, and a system family the user picked
+    /// would stay dropped for the session.
+    #[gpui::test]
+    fn the_saved_font_choices_are_kept_for_the_late_resolution(cx: &mut TestAppContext) {
+        cx.update(dbflux_components::theme::init);
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup")
+            })
+        });
+
+        cx.update(|cx| publish_font_settings(&app_state, cx));
+        let saved = cx.update(|cx| {
+            app_state.update(cx, |state, cx| {
+                let mut settings = state.general_settings().clone();
+                settings.ui_font_family = Some("Missing Sans".to_string());
+                state.update_general_settings(settings.clone());
+                cx.emit(AppStateChanged);
+                settings
+            })
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(
+                fonts::current(cx).ui_family,
+                SharedString::from(AppFonts::INTERFACE),
+                "a family the text system does not have falls back for now"
+            );
+            assert_eq!(
+                cx.global::<fonts::FontSettingsGlobal>().choices(),
+                Some(&dbflux_components::font_settings::choices(&saved))
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -895,5 +1038,250 @@ mod scrollbar_setting_tests {
             cx.update(|cx| Theme::global(cx).scrollbar_mode),
             ScrollbarMode::Always
         );
+    }
+}
+
+#[cfg(test)]
+mod accent_setting_tests {
+    use super::{
+        AppStateChanged, AppStateEntity, key_hint_settings_from_general, publish_accent_setting,
+    };
+    use dbflux_core::AccentColor;
+    use dbflux_storage::bootstrap::StorageRuntime;
+    use gpui::{AppContext as _, TestAppContext};
+    use gpui_component::theme::Theme;
+
+    /// The saved accent applies at startup, follows each save and returns to
+    /// the palette accent when the override is cleared.
+    #[gpui::test]
+    fn the_accent_is_published_and_cleared_with_the_settings(cx: &mut TestAppContext) {
+        cx.update(dbflux_components::theme::init);
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup")
+            })
+        });
+        let primary =
+            |cx: &mut TestAppContext| cx.update(|cx| Theme::global(cx).tokens.primary.color);
+        let palette_accent = primary(cx);
+
+        cx.update(|cx| publish_accent_setting(&app_state, cx));
+        assert_eq!(primary(cx), palette_accent, "no override keeps the palette");
+
+        let save = |cx: &mut TestAppContext, accent: Option<AccentColor>| {
+            cx.update(|cx| {
+                app_state.update(cx, |state, cx| {
+                    let mut settings = state.general_settings().clone();
+                    settings.accent_dark = accent;
+                    state.update_general_settings(settings);
+                    cx.emit(AppStateChanged);
+                });
+            });
+            cx.run_until_parked();
+        };
+
+        save(cx, Some(AccentColor::from_rgb(0x2F7D6D))); // guardrail-allow: test accent value, not a UI color
+        assert_ne!(primary(cx), palette_accent, "the saved accent applies");
+
+        save(cx, None);
+        assert_eq!(
+            primary(cx),
+            palette_accent,
+            "Reset returns the palette accent"
+        );
+    }
+
+    /// A stored accent equal to the palette's own hex is no override: the
+    /// palette brand stays installed byte for byte.
+    #[gpui::test]
+    fn a_stored_palette_accent_installs_the_palette_brand(cx: &mut TestAppContext) {
+        cx.update(dbflux_components::theme::init);
+        let palette_fill = cx.update(|cx| Theme::global(cx).tokens.primary.color);
+        let palette_ring = cx.update(|cx| Theme::global(cx).ring);
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup");
+                let mut settings = state.general_settings().clone();
+                settings.accent_dark = Some(dbflux_components::theme::palette_accent());
+                state.update_general_settings(settings);
+                state
+            })
+        });
+
+        cx.update(|cx| publish_accent_setting(&app_state, cx));
+
+        cx.update(|cx| {
+            let theme = Theme::global(cx);
+            assert_eq!(theme.tokens.primary.color, palette_fill);
+            assert_eq!(theme.ring, palette_ring);
+        });
+    }
+
+    /// An accent saved before startup applies as soon as it is published.
+    #[gpui::test]
+    fn a_saved_accent_applies_when_published(cx: &mut TestAppContext) {
+        cx.update(dbflux_components::theme::init);
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup");
+                let mut settings = state.general_settings().clone();
+                settings.accent_dark = Some(AccentColor::from_rgb(0x2F7D6D)); // guardrail-allow: test accent value, not a UI color
+                state.update_general_settings(settings);
+                state
+            })
+        });
+        let palette_accent = cx.update(|cx| Theme::global(cx).tokens.primary.color);
+
+        cx.update(|cx| publish_accent_setting(&app_state, cx));
+
+        assert_ne!(
+            cx.update(|cx| Theme::global(cx).tokens.primary.color),
+            palette_accent
+        );
+    }
+
+    /// The default settings map to every bolt default except the leader:
+    /// the default Vim leader is one stored key, so it parses to a keystroke
+    /// instead of the bolt default's `None`.
+    #[test]
+    fn key_hint_settings_map_the_defaults_one_to_one() {
+        let settings = dbflux_core::GeneralSettings::default();
+
+        let mapped = key_hint_settings_from_general(&settings);
+
+        assert!(mapped.enabled);
+        assert_eq!(mapped.style, bolt::key_hints::KeyHintStyle::Island);
+        assert_eq!(
+            mapped.delay,
+            std::time::Duration::from_millis(u64::from(
+                dbflux_core::GeneralSettings::DEFAULT_KEY_HINTS_DELAY_MS
+            ))
+        );
+        assert_eq!(mapped.order, bolt::key_hints::KeyHintOrder::Keymap);
+        assert_eq!(mapped.scope, bolt::key_hints::KeyHintScope::LeaderOnly);
+        assert_eq!(
+            mapped.leader,
+            gpui::Keystroke::parse("space").ok(),
+            "the default Vim leader must parse into a leader keystroke"
+        );
+    }
+
+    #[test]
+    fn key_hint_settings_map_every_style_order_and_scope() {
+        let styles = [
+            (
+                dbflux_core::KeyHintStyleSetting::Island,
+                bolt::key_hints::KeyHintStyle::Island,
+            ),
+            (
+                dbflux_core::KeyHintStyleSetting::Bar,
+                bolt::key_hints::KeyHintStyle::Bar,
+            ),
+            (
+                dbflux_core::KeyHintStyleSetting::Corner,
+                bolt::key_hints::KeyHintStyle::Corner,
+            ),
+        ];
+        let orders = [
+            (
+                dbflux_core::KeyHintOrderSetting::Keymap,
+                bolt::key_hints::KeyHintOrder::Keymap,
+            ),
+            (
+                dbflux_core::KeyHintOrderSetting::Alphabetical,
+                bolt::key_hints::KeyHintOrder::Alphabetical,
+            ),
+        ];
+        let scopes = [
+            (
+                dbflux_core::KeyHintScopeSetting::LeaderOnly,
+                bolt::key_hints::KeyHintScope::LeaderOnly,
+            ),
+            (
+                dbflux_core::KeyHintScopeSetting::AnyPending,
+                bolt::key_hints::KeyHintScope::AnyPending,
+            ),
+        ];
+
+        for (product, bolt) in styles {
+            let settings = dbflux_core::GeneralSettings {
+                key_hints_style: product,
+                ..Default::default()
+            };
+            assert_eq!(key_hint_settings_from_general(&settings).style, bolt);
+        }
+
+        for (product, bolt) in orders {
+            let settings = dbflux_core::GeneralSettings {
+                key_hints_order: product,
+                ..Default::default()
+            };
+            assert_eq!(key_hint_settings_from_general(&settings).order, bolt);
+        }
+
+        for (product, bolt) in scopes {
+            let settings = dbflux_core::GeneralSettings {
+                key_hints_scope: product,
+                ..Default::default()
+            };
+            assert_eq!(key_hint_settings_from_general(&settings).scope, bolt);
+        }
+    }
+
+    #[test]
+    fn key_hint_settings_map_the_enabled_flag_and_the_delay() {
+        let mut settings = dbflux_core::GeneralSettings {
+            key_hints_enabled: false,
+            key_hints_delay_ms: 0,
+            ..Default::default()
+        };
+
+        let mapped = key_hint_settings_from_general(&settings);
+        assert!(!mapped.enabled);
+        assert_eq!(mapped.delay, std::time::Duration::ZERO);
+
+        settings.key_hints_enabled = true;
+        settings.key_hints_delay_ms = 2000;
+        let mapped = key_hint_settings_from_general(&settings);
+        assert!(mapped.enabled);
+        assert_eq!(mapped.delay, std::time::Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn key_hint_settings_parse_the_leader_and_drop_an_invalid_one() {
+        for leader in ["space", ",", "backspace"] {
+            let settings = dbflux_core::GeneralSettings {
+                vim_leader: leader.to_string(),
+                ..Default::default()
+            };
+
+            assert_eq!(
+                key_hint_settings_from_general(&settings).leader,
+                gpui::Keystroke::parse(leader).ok(),
+                "`{leader}` must parse into the leader keystroke"
+            );
+        }
+
+        for leader in ["", "ctrl+k g"] {
+            let settings = dbflux_core::GeneralSettings {
+                vim_leader: leader.to_string(),
+                ..Default::default()
+            };
+
+            assert_eq!(
+                key_hint_settings_from_general(&settings).leader,
+                gpui::Keystroke::parse("space").ok(),
+                "`{leader}` is not one key, so the keymap binds the default leader and the hint follows it"
+            );
+        }
     }
 }

@@ -14,7 +14,9 @@ license.workspace = true
 clap.workspace = true
 dbflux_app.workspace = true
 dbflux_ipc.workspace = true
-interprocess.workspace = true
+
+[features]
+mcp = ["dbflux_app/mcp"]
 
 [lints]
 workspace = true

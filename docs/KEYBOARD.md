@@ -104,6 +104,8 @@ When the tree gains focus with no row selected, the row selected last is selecte
 | `Ctrl+s` / `Cmd+s` | Save query |
 | `Ctrl+Shift+s` / `Cmd+Shift+s` | Save file as |
 | `Ctrl+/` / `Cmd+/` | Toggle line comment |
+| `Ctrl+Shift+f` / `Cmd+Option+l` | Format the selection, or the statement under the cursor |
+| `Ctrl+Alt+j` / `Cmd+j` | Insert snippet (opens the snippet picker) |
 | `Shift+F10` | Open the pane actions menu |
 | `Enter` | Focus / execute |
 
@@ -129,13 +131,19 @@ a suggestion, the arrow keys also update the text. `Enter`, or typing any other
 character, keeps the inserted suggestion and closes the menu; `Escape` restores
 the word you typed. The whole cycle is one undo step.
 
+While a snippet is being filled in and no completion menu is open, `Tab` /
+`Shift+Tab` move to the next / previous snippet field instead of indenting.
+`Tab` on the last field, or `Escape`, ends the snippet. With a completion menu
+open, `Tab` keeps cycling its suggestions.
+
 The action strip on the editor's left edge is also a menu. `Shift+F10` opens the **pane actions** menu
 from the editor text, in every Vim mode and without Vim. `Ctrl+k` moves focus to
 the execution context bar, where `m` (or `Shift+F10`) opens it too. A script
 editor (Lua, Python, Bash) has no connection controls, so its context bar holds
 only an **Actions** button, which `Ctrl+k` focuses and `Enter`, `m` or a click
-presses. The menu lists Run (Cancel while a query runs), Run in new tab, Save, Format, Query
-history, Explain and Chart, each with its shortcut when it has one. Move with
+presses. The menu lists Run (Cancel while a query runs), Run in new tab, Save, Format, Go to
+query error (enabled while a failed query's error is marked), Query history,
+Explain and Chart, each with its shortcut when it has one. Move with
 `j` / `k` and choose with `Enter`, as in any [context menu](#context-menu);
 `Escape` closes it. While the query has results, the menu goes on with the
 results header: Refresh and the auto-refresh interval, Next and Previous result
@@ -355,6 +363,15 @@ changed like any other binding. Recording keys that start with the leader key
 stores the leader itself, shown as `Leader`, so the binding moves with the
 leader.
 
+**Key hints.** A moment after you press the leader (200 ms by default), a hint
+lists the keys that can follow and the command each one runs, read from the
+keymap in force, so changed bindings show as you set them. While the hint is
+open, the one-second wait is paused, so it stays until you press the next key;
+any key that does not continue the sequence closes it. Turn it off, choose its
+style (Island, Bar or Corner), its delay and its order, or show it for every
+pending sequence (such as `d d` in the results grid) in **Settings →
+Keybindings → Key hints**. See [Settings](SETTINGS.md#keybindings).
+
 **Read-only editors** (routine definitions) accept motions, `yy`, and
 motion-based `y`; `x`, `r`, `R`, `o`, `O`, `p`, `P`, `Ctrl+Shift+V`, `dd`, `cc`, motion-based `c` / `d`, Visual `c`, and `u` do nothing there.
 A read-only delete does not change the clipboard.
@@ -563,6 +580,16 @@ The tasks panel sits under the documents and starts collapsed. Collapsed, it tak
 The selected task is highlighted while the panel has focus; clicking a row selects it too. The actions menu lists the selected task's **Show output**, **Cancel task** and **Dismiss**, then **Clear finished** and **Hide the tasks panel**, each with its shortcut; the context menu keys drive it. **Clear finished tasks** is also a command palette entry.
 
 **Cancel task** is offered only for work that stops when cancelled, such as a query, an export or a key scan. A write already sent to the server, a key read, or a single metadata request runs to the end and shows no cancel.
+
+Each row reads "target · kind": the connection the task runs for and what it does, for example `prod-pg · Connect` or `staging · Switch database: analytics`. A drop names its object instead (`prod-pg · DROP TABLE users`), and a connection tested before it is saved shows the name typed in the form. A task with no connection keeps its own description.
+
+**Cancelling.** Cancelling a task does not mean it has stopped. A task whose worker has to confirm shows **Cancelling…** with the reason "Cancel requested. Waiting for the work to confirm it stopped.", its cancel button is disabled, and it turns **Cancelled** only when the work really stopped; if it finishes or fails first, it shows that instead. A cancelling task still counts as running work.
+
+**When cancel is disabled.** A task that cannot be stopped keeps running and says why under its row: a statement already sent to the server ("The statement was already sent to the server and can no longer be cancelled."), changes applied without a transaction ("Changes are applied without a transaction and can no longer be cancelled."), or a driver that does not support cancelling a running command ("`<driver>` does not support cancelling a running command."). Pressing `c` on such a task does nothing.
+
+**Stages.** A task made of steps, such as a connection with its hooks, shows them under the parent row as **Waiting**, running, **Failed** or **Cancelled**. Cancelling the parent asks every stage to cancel. A stage that cannot be stopped refuses the request, keeps running, and keeps the parent cancelling until it finishes. A stage that was registered as pending and had not begun shows **Not started**. A failed stage shows its error under its row, and any other stage shows its output there. Hooks the connection had not reached yet have no row.
+
+The status bar shows a **N cancelling** chip next to the running and failed counts while any task is cancelling; the panel header counts them too.
 
 ## Notifications center
 
@@ -854,6 +881,9 @@ While a text field or an open dropdown has focus, these keys (including `Enter`)
 | `Ctrl+Enter` / `Cmd+Enter` | Run the query |
 | `Ctrl+Shift+Enter` / `Cmd+Shift+Enter` | Run the query in a new tab |
 | `Ctrl+Shift+z` | Redo (Linux and Windows; macOS uses `Cmd+Shift+z`) |
+| `Ctrl+Insert` | Copy the selection (Linux and Windows) |
+| `Shift+Insert` | Paste (Linux and Windows) |
+| `Shift+Delete` | Cut the selection, or delete the next character when nothing is selected (Linux and Windows). In a password field it deletes the selection without copying it |
 
 While you type in a text field outside a dialog, such as the sidebar search or
 the execution context bar, the global shortcuts that hold `Ctrl` or `Cmd`, or

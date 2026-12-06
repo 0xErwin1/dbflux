@@ -43,7 +43,7 @@ mod summary;
 mod tests;
 
 pub use control::TransactionControl;
-pub use load::{MAX_SCRIPT_BYTES, load_script};
+pub use load::{MAX_SCRIPT_BYTES, load_script, load_script_with};
 pub use run::{
     Disposition, OnError, RunEnd, RunOptions, ScriptProgress, ScriptReport, ScriptTransaction,
     StatementFailure, run_script,

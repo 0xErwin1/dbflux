@@ -23,7 +23,7 @@ fn runtime() -> StorageRuntime {
 #[test]
 fn create_and_get_round_trip() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let entry = store
         .create_pending(&sample_plan(), None)
@@ -54,7 +54,7 @@ fn create_and_get_round_trip() {
 #[test]
 fn update_status_changes_stored_row() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let entry = store
         .create_pending(&sample_plan(), None)
@@ -81,7 +81,7 @@ fn update_status_changes_stored_row() {
 #[test]
 fn list_pending_excludes_expired_entries() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let past_ms = 1_000i64;
     store
@@ -98,7 +98,7 @@ fn list_pending_excludes_expired_entries() {
 #[test]
 fn list_pending_excludes_non_pending_status() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let entry = store
         .create_pending(&sample_plan(), None)
@@ -117,7 +117,7 @@ fn list_pending_excludes_non_pending_status() {
 #[test]
 fn list_pending_includes_non_expired_entries() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let far_future_ms = i64::MAX;
     store
@@ -133,7 +133,7 @@ fn restart_survival_same_db_retains_pending_entry() {
     let rt = StorageRuntime::in_memory().expect("in_memory runtime should succeed");
 
     let entry = {
-        let mut store_a = rt.pending_executions().expect("store A should open");
+        let store_a = rt.pending_executions().expect("store A should open");
         store_a
             .create_pending(&sample_plan(), None)
             .expect("create_pending should succeed")
@@ -169,7 +169,7 @@ fn get_pending_returns_none_for_unknown_id() {
 #[test]
 fn payload_with_nested_json_survives_round_trip() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let plan = ExecutionPlan {
         connection_id: "conn-a".to_string(),
@@ -196,7 +196,7 @@ fn payload_with_nested_json_survives_round_trip() {
 #[test]
 fn approved_plan_is_consumed_exactly_once() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let entry = store
         .create_pending(&sample_plan(), None)
@@ -224,7 +224,7 @@ fn approved_plan_is_consumed_exactly_once() {
 #[test]
 fn consume_approved_skips_pending_rejected_and_other_payloads() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     store
         .create_pending(&sample_plan(), None)
@@ -256,7 +256,7 @@ fn consume_approved_skips_pending_rejected_and_other_payloads() {
 #[test]
 fn purge_keeps_live_approvals_and_drops_consumed_and_rejected_rows() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let approved = store
         .create_pending(&sample_plan(), None)
@@ -302,10 +302,10 @@ fn approval_given_by_one_process_is_consumed_by_another() {
     let app_runtime = StorageRuntime::for_path(path.clone()).expect("app runtime should open");
     let server_runtime =
         StorageRuntime::for_path(path.clone()).expect("server runtime should open");
-    let mut app_store = app_runtime
+    let app_store = app_runtime
         .pending_executions()
         .expect("app store should open");
-    let mut server_store = server_runtime
+    let server_store = server_runtime
         .pending_executions()
         .expect("server store should open");
 
@@ -340,7 +340,7 @@ fn approval_given_by_one_process_is_consumed_by_another() {
 #[test]
 fn record_rejection_stores_the_reason_for_the_requester() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let entry = store
         .create_pending(&sample_plan(), None)
@@ -371,7 +371,7 @@ fn record_rejection_stores_the_reason_for_the_requester() {
 #[test]
 fn record_rejection_without_reason_keeps_it_empty() {
     let rt = runtime();
-    let mut store = rt.pending_executions().expect("store should open");
+    let store = rt.pending_executions().expect("store should open");
 
     let entry = store
         .create_pending(&sample_plan(), None)
@@ -383,4 +383,200 @@ fn record_rejection_without_reason_keeps_it_empty() {
 
     assert_eq!(rejected.status, PendingStatus::Rejected);
     assert!(rejected.rejection_reason.is_none());
+}
+
+#[test]
+fn concurrent_consume_approved_across_two_handles_yields_exactly_one_winner() {
+    const THREADS: usize = 8;
+
+    let path = std::env::temp_dir().join(format!(
+        "dbflux_pending_concurrent_consume_{}_{}.sqlite",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+
+    let first_runtime = StorageRuntime::for_path(path.clone()).expect("first runtime should open");
+    let second_runtime =
+        StorageRuntime::for_path(path.clone()).expect("second runtime should open");
+    let first = std::sync::Arc::new(first_runtime.pending_executions().expect("first store"));
+    let second = std::sync::Arc::new(second_runtime.pending_executions().expect("second store"));
+
+    let entry = first
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+    second
+        .update_status(entry.id, PendingStatus::Approved)
+        .expect("update_status should succeed");
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|index| {
+            let store = if index % 2 == 0 {
+                std::sync::Arc::clone(&first)
+            } else {
+                std::sync::Arc::clone(&second)
+            };
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.consume_approved(&sample_plan())
+            })
+        })
+        .collect();
+
+    let mut winners = 0;
+    for worker in workers {
+        let outcome = worker
+            .join()
+            .expect("worker must not panic")
+            .expect("consume_approved should succeed");
+        if outcome.is_some() {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1, "one approval must authorize exactly one call");
+
+    let stored = first
+        .get_execution(entry.id)
+        .expect("get_execution should succeed")
+        .expect("entry must still exist");
+    assert_eq!(stored.status, PendingStatus::Consumed);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let file = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("failed to remove {}: {error}", file.display()),
+        }
+    }
+}
+
+#[test]
+fn concurrent_decide_pending_across_two_handles_yields_exactly_one_winner() {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 25;
+
+    let path = std::env::temp_dir().join(format!(
+        "dbflux_pending_concurrent_decide_{}_{}.sqlite",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+
+    let first_runtime = StorageRuntime::for_path(path.clone()).expect("first runtime should open");
+    let second_runtime =
+        StorageRuntime::for_path(path.clone()).expect("second runtime should open");
+    let first = std::sync::Arc::new(first_runtime.pending_executions().expect("first store"));
+    let second = std::sync::Arc::new(second_runtime.pending_executions().expect("second store"));
+
+    for _ in 0..ROUNDS {
+        let entry = first
+            .create_pending(&sample_plan(), None)
+            .expect("create_pending should succeed");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|index| {
+                let store = if index % 2 == 0 {
+                    std::sync::Arc::clone(&first)
+                } else {
+                    std::sync::Arc::clone(&second)
+                };
+                let status = if index < THREADS / 2 {
+                    PendingStatus::Approved
+                } else {
+                    PendingStatus::Rejected
+                };
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store
+                        .decide_pending(entry.id, status, Some("no"))
+                        .map(|outcome| (status, outcome))
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        for worker in workers {
+            let (status, outcome) = worker
+                .join()
+                .expect("worker must not panic")
+                .expect("decide_pending should succeed");
+            if let Some(decided) = outcome {
+                assert_eq!(decided.status, status);
+                winners.push(status);
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one decider may win");
+
+        let stored = first
+            .get_execution(entry.id)
+            .expect("get_execution should succeed")
+            .expect("entry must still exist");
+        assert_eq!(stored.status, winners[0]);
+        assert_eq!(
+            stored.rejection_reason.is_some(),
+            winners[0] == PendingStatus::Rejected,
+            "a reason is stored only when a reject won"
+        );
+    }
+
+    for suffix in ["", "-wal", "-shm"] {
+        let file = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("failed to remove {}: {error}", file.display()),
+        }
+    }
+}
+
+#[test]
+fn decide_pending_ignores_expired_unknown_and_decided_rows() {
+    let rt = runtime();
+    let store = rt.pending_executions().expect("store should open");
+
+    let expired = store
+        .create_pending(&sample_plan(), Some(1_000))
+        .expect("create_pending should succeed");
+    assert!(
+        store
+            .decide_pending(expired.id, PendingStatus::Approved, None)
+            .expect("decide_pending should not error")
+            .is_none()
+    );
+    let stored = store
+        .get_execution(expired.id)
+        .expect("get_execution should succeed")
+        .expect("row must still exist");
+    assert_eq!(stored, expired, "an expired row must stay unchanged");
+
+    assert!(
+        store
+            .decide_pending(uuid::Uuid::new_v4(), PendingStatus::Approved, None)
+            .expect("decide_pending should not error")
+            .is_none()
+    );
+
+    let live = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+    let rejected = store
+        .decide_pending(live.id, PendingStatus::Rejected, Some("unsafe"))
+        .expect("decide_pending should succeed")
+        .expect("a live pending row can be decided");
+    assert_eq!(rejected.status, PendingStatus::Rejected);
+    assert_eq!(rejected.rejection_reason.as_deref(), Some("unsafe"));
+    assert!(
+        store
+            .decide_pending(live.id, PendingStatus::Approved, None)
+            .expect("decide_pending should not error")
+            .is_none()
+    );
+    let stored = store
+        .get_execution(live.id)
+        .expect("get_execution should succeed")
+        .expect("row must still exist");
+    assert_eq!(stored, rejected, "a decided row must stay unchanged");
 }

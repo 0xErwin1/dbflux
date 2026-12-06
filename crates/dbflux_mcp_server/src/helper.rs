@@ -11,14 +11,25 @@ use serde::Serialize;
 /// serialization failure is surfaced as an `ErrorData` instead of a panic.
 pub(crate) fn to_json_content<T: Serialize>(value: &T) -> Result<ContentBlock, ErrorData> {
     serde_json::to_string_pretty(value)
-        .map(ContentBlock::text)
+        .map(|serialized| {
+            #[cfg(feature = "telemetry")]
+            if crate::telemetry_usage::observing()
+                && let Ok(value) = serde_json::from_str(&serialized)
+            {
+                crate::telemetry_usage::observe_json(&value);
+            }
+            ContentBlock::text(serialized)
+        })
         .map_err(|error| {
             ErrorData::internal_error(format!("Failed to serialize response: {error}"), None)
         })
 }
 
-#[allow(dead_code)]
-pub(crate) fn json_to_sql_literal(value: &serde_json::Value, _dialect: &dyn SqlDialect) -> String {
+/// Render a JSON value as a SQL literal through the dialect's own literal
+/// rules. Strings go through `value_to_literal`, not a hand-rolled quote
+/// doubling: dialects such as MySQL treat `\` as an escape, so `a\' , x`
+/// would otherwise close the string early.
+pub(crate) fn json_to_sql_literal(value: &serde_json::Value, dialect: &dyn SqlDialect) -> String {
     match value {
         serde_json::Value::Null => "NULL".to_string(),
         serde_json::Value::Bool(b) => {
@@ -29,15 +40,15 @@ pub(crate) fn json_to_sql_literal(value: &serde_json::Value, _dialect: &dyn SqlD
             }
         }
         serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        serde_json::Value::String(s) => dialect.value_to_literal(&Value::Text(s.clone())),
         serde_json::Value::Array(arr) => {
             let items: Vec<String> = arr
                 .iter()
-                .map(|v| json_to_sql_literal(v, _dialect))
+                .map(|v| json_to_sql_literal(v, dialect))
                 .collect();
             format!("({})", items.join(", "))
         }
-        serde_json::Value::Object(_) => "'{}'".to_string(), // Empty object as literal
+        serde_json::Value::Object(_) => dialect.value_to_literal(&Value::Json(value.to_string())),
     }
 }
 
@@ -77,6 +88,8 @@ pub(crate) fn json_to_db_value(value: serde_json::Value) -> Value {
 /// array containing every set in batch order.
 #[allow(dead_code)]
 pub(crate) fn serialize_query_result(result: &QueryResult) -> serde_json::Value {
+    #[cfg(feature = "telemetry")]
+    observe_query_result(result);
     let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
     let rows = serialize_rows(result);
 
@@ -98,6 +111,11 @@ pub(crate) fn serialize_query_result(result: &QueryResult) -> serde_json::Value 
             "row_count": result.rows.len(),
         })
     }
+}
+
+#[cfg(feature = "telemetry")]
+pub(crate) fn observe_query_result(result: &QueryResult) {
+    crate::telemetry_usage::observe_typed(result);
 }
 
 /// The failure that stopped a multi-statement script run, when the result
@@ -160,6 +178,10 @@ pub(crate) fn serialize_mutation_result(
     affected_key: &str,
     include_records: bool,
 ) -> serde_json::Value {
+    #[cfg(feature = "telemetry")]
+    {
+        crate::telemetry_usage::observe_primary_mutation(result, affected_key);
+    }
     let mut response = serde_json::Map::new();
     response.insert(
         affected_key.to_string(),
@@ -222,6 +244,150 @@ mod tests {
     use super::*;
     use dbflux_core::{ColumnKind, ColumnMeta, QueryResult, Value};
     use std::time::Duration;
+
+    /// A MySQL-shaped dialect: `escape_string` only doubles quotes (exactly like
+    /// the real one), while `value_to_literal` hex-encodes text that carries a
+    /// quote or backslash so it is correct under every `sql_mode`.
+    struct MysqlLikeDialect;
+
+    impl SqlDialect for MysqlLikeDialect {
+        fn quote_identifier(&self, name: &str) -> String {
+            format!("`{name}`")
+        }
+
+        fn qualified_table(&self, _schema: Option<&str>, table: &str) -> String {
+            self.quote_identifier(table)
+        }
+
+        fn value_to_literal(&self, value: &Value) -> String {
+            match value {
+                Value::Text(text) | Value::Json(text) => {
+                    if text
+                        .chars()
+                        .any(|c| c == '\'' || c == '\\' || c.is_control())
+                    {
+                        let hex: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
+                        format!("X'{hex}'")
+                    } else {
+                        format!("'{text}'")
+                    }
+                }
+                other => format!("{other:?}"),
+            }
+        }
+
+        fn escape_string(&self, text: &str) -> String {
+            text.replace('\'', "''")
+        }
+
+        fn placeholder_style(&self) -> dbflux_core::PlaceholderStyle {
+            dbflux_core::PlaceholderStyle::QuestionMark
+        }
+    }
+
+    #[test]
+    fn json_to_sql_literal_keeps_backslash_quote_inside_one_mysql_string() {
+        let literal = json_to_sql_literal(&serde_json::json!("a\\' , x"), &MysqlLikeDialect);
+
+        assert_eq!(literal, "X'615c27202c2078'");
+    }
+
+    #[test]
+    fn json_to_sql_literal_escapes_nested_strings_through_the_dialect() {
+        let literal = json_to_sql_literal(&serde_json::json!(["a\\'", "ok"]), &MysqlLikeDialect);
+        assert_eq!(literal, "(X'615c27', 'ok')");
+
+        let object = json_to_sql_literal(&serde_json::json!({"k": "v'"}), &MysqlLikeDialect);
+        assert!(object.starts_with("X'"), "object literal: {object}");
+    }
+
+    #[test]
+    fn json_to_sql_literal_keeps_default_dialect_output() {
+        let dialect = dbflux_core::DefaultSqlDialect;
+
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!("it's"), &dialect),
+            "'it''s'"
+        );
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!(null), &dialect),
+            "NULL"
+        );
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!(true), &dialect),
+            "TRUE"
+        );
+        assert_eq!(json_to_sql_literal(&serde_json::json!(42), &dialect), "42");
+        assert_eq!(
+            json_to_sql_literal(&serde_json::json!([1, "a"]), &dialect),
+            "(1, 'a')"
+        );
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn telemetry_mutation_serialization_keeps_nested_failure_private() {
+        use crate::{
+            governance::tests::{create_test_state, with_usage_owner},
+            telemetry_usage::scope_call,
+        };
+        let state = create_test_state();
+        let mut policy = dbflux_mcp::builtin_policies()
+            .into_iter()
+            .find(|policy| policy.id == "builtin/admin")
+            .expect("policy");
+        policy.allowed_classes.append(&mut policy.approval_classes);
+        state
+            .runtime
+            .write()
+            .await
+            .upsert_policy_mut(policy)
+            .expect("allow mutation");
+        let (responses, finishes, counts, leases) =
+            with_usage_owner(state, |middleware| async move {
+                let mut responses = Vec::new();
+                for failure in [true, false] {
+                    let mut result = QueryResult::empty();
+                    result.affected_rows = Some(0);
+                    let mut nested = QueryResult::empty();
+                    nested.metadata_extra = Some(std::collections::HashMap::from([(
+                        if failure {
+                            "script_failure"
+                        } else {
+                            "rows_truncated"
+                        }
+                        .into(),
+                        serde_json::json!(true),
+                    )]));
+                    let mut extra = QueryResult::empty();
+                    extra.additional_results.push(nested);
+                    result.additional_results.push(extra);
+                    let response = scope_call(middleware.authorize_and_execute(
+                        "update_records",
+                        None,
+                        dbflux_policy::ExecutionClassification::Write,
+                        || async {
+                            let value = serialize_mutation_result(&result, "updated", true);
+                            Ok(rmcp::model::CallToolResult::success(vec![to_json_content(
+                                &value,
+                            )?]))
+                        },
+                    ))
+                    .await
+                    .expect("unchanged mutation result");
+                    responses.push(response);
+                }
+                responses
+            })
+            .await;
+        assert_eq!(
+            serde_json::to_value(&responses[0]).expect("serialize"),
+            serde_json::to_value(&responses[1]).expect("serialize")
+        );
+        assert_eq!(finishes, [false, true]);
+        assert_eq!(counts, [0, 0, 0, 0, 1, 0]);
+        assert_eq!(leases, 0);
+    }
 
     #[test]
     fn mutation_affected_rows_prefers_driver_metadata() {

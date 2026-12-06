@@ -295,7 +295,8 @@ crates/
         form_nav.rs         # FormGridNav<F> 범용 2D 그리드 내비게이션
         form_section.rs     # 키보드 내비게이션을 위한 FormSection 트레이트
         section_trait.rs    # SettingsSection 트레이트
-        general.rs          # 일반 설정 (테마, 안전 토글)
+        general.rs          # 일반 설정 (안전 토글, 시작, 새로 고침)
+        appearance_section.rs # 모양 페이지 (테마, 밀도, 언어, 글꼴)
         keybindings.rs      # 키 바인딩 설정 섹션
         auth_profiles_section.rs # 공급자 폼 정의별 동적 인증 프로필 CRUD
         proxies.rs          # FormGridNav를 사용한 프록시 CRUD 폼
@@ -548,10 +549,14 @@ crates/
       audit.rs              # AuditEventDto가 있는 AuditRepository
       *.rs                  # 기타 도메인 리포지토리
     src/legacy.rs           # JSON-to-SQLite 가져오기
+  dbflux_diagram/           # 도메인과 무관한 다이어그램 기하 (GPUI 없음)
+    src/layout/             # LayoutNode + LayoutEdge(간선 가중치) 위의 layered_left_right / compact_grid / radial
+    src/routing.rs          # route_edge: 노드 사각형 사이의 축 정렬 간선 경로
+    src/navigation/         # next_in_direction / spatial_order: 노드 간 키보드 선택
   dbflux_schema_viz/        # 스키마 시각화
     src/lib.rs              # 재내보내기: graph, layout, dbml, sql 모듈, DbmlScope, SqlScope
     src/graph.rs            # SchemaGraph, TableNode, FkEdge
-    src/layout.rs           # 레이아웃 알고리즘: LeftRight, Snowflake, Compact
+    src/layout.rs           # 테이블 크기 계산 + LeftRight, Snowflake, Compact, 배치는 dbflux_diagram이 수행
     src/dbml.rs             # DBML 내보내기 (3가지 범위: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL 내보내기: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (같은 3가지 범위)
   dbflux_test_support/       # 통합 테스트용 Docker 컨테이너 및 픽스처
@@ -661,7 +666,8 @@ crates/
 - **문서 트리**: `crates/dbflux_components/src/components/document_tree/` — 키보드 탐색(j/k/h/l), 검색(Ctrl+F 또는 /), 접을 수 있는 노드, 뷰 모드(Keys Only, Keys+Preview, Full Values)를 갖춘 문서 데이터베이스용 계층적 JSON/BSON 뷰어입니다.
 - **키-값 뷰**: `crates/dbflux_ui_document/src/key_value/` — 타입별 렌더링(String, Hash, List, Set, SortedSet, Stream), 페이지 나누기, 변경, 상황에 맞는 메뉴를 갖춘 Redis 전용 문서 탭입니다. `key_value/pane.rs`에서 생성된 `PaneHandle`을 통해 워크스페이스와 통합됩니다.
 - **네이티브 콘솔**: `crates/dbflux_ui_document/src/console/`는 드라이버가 `DriverCapabilities::NATIVE_CONSOLE`을 알리는 연결을 위한 명령 콘솔입니다. `DriverMetadata::native_console()`은 쿼리 언어에서 프롬프트와 예시를 도출합니다. 명령은 드라이버 `LanguageService`의 검증과 위험 명령 감지를 거친 뒤 `Connection::execute`로 실행되고(드라이버가 격리된 세션을 제공하면 편집기의 `ExecutionSessionBinding`을 통해), 확인 후에는 확인된 상한을 함께 가지며, 편집기와 같은 `query_execute` 감사 행을 남기고 공유 쿼리 기록에 들어갑니다. 편집기의 행 제한은 `DriverCapabilities::REQUEST_ROW_LIMIT`을 알리는 드라이버에만 전송됩니다. 입력 자동 완성은 편집기의 `QueryCompletionProvider`를 재사용합니다. 키-값 문서와 테이블 및 컬렉션 `DataDocument`가 이 콘솔을 붙이며, `ConsoleDocument`(`console_document/`, `DocumentKey::Console`)는 사이드바의 데이터베이스 메뉴에서 여는 별도 탭에서 이 콘솔을 호스팅합니다.
-- **스키마 시각화**: `crates/dbflux_schema_viz/`는 `SchemaGraph`(테이블 노드와 외래 키 간선), 레이아웃 알고리즘(LeftRight, Snowflake, Compact), DBML 내보내기, SQL DDL 내보내기를 제공합니다. `crates/dbflux_ui_document/src/schema_viz/mod.rs`의 `SchemaVizDocument`를 통해 사용하며, 도구 모음 드롭다운(Layout, Export), 토스트 피드백, 감사 이벤트, 취소 가능한 백그라운드 작업 로딩을 갖추고 있습니다. `schema_viz/pane.rs`에서 생성된 `PaneHandle`을 통해 워크스페이스와 통합됩니다.
+- **다이어그램 캔버스**: `crates/dbflux_diagram/`은 도메인과 무관한 기하(크기가 있는 노드와 가중치가 있는 간선 위의 계층형·컴팩트 그리드·방사형 레이아웃, 직교 간선 라우팅, 공간 기반 키보드 탐색)를, `crates/dbflux_components/src/diagram/`은 그 위에 구축된 GPUI 캔버스(이동/확대·축소/맞춤을 위한 뷰포트 계산, 점 격자와 변환된 표면, 두께가 있는 간선, 헤더/본문/푸터 슬롯을 갖춘 노드 카드)를 담고 있습니다. 노드 내용과 이벤트 핸들러는 사용하는 쪽에서 제공하며, 현재 사용하는 쪽은 스키마 다이어그램입니다.
+- **스키마 시각화**: `crates/dbflux_schema_viz/`는 `SchemaGraph`(테이블 노드와 외래 키 간선), 레이아웃 알고리즘(LeftRight, Snowflake, Compact — 테이블 크기를 계산하고 배치는 `dbflux_diagram`에 위임), DBML 내보내기, SQL DDL 내보내기를 제공합니다. `crates/dbflux_ui_document/src/schema_viz/mod.rs`의 `SchemaVizDocument`를 통해 사용하며, 도구 모음 드롭다운(Layout, Export), 토스트 피드백, 감사 이벤트, 취소 가능한 백그라운드 작업 로딩을 갖추고 있습니다. `schema_viz/pane.rs`에서 생성된 `PaneHandle`을 통해 워크스페이스와 통합됩니다.
 - 셀 편집기 모달: `crates/dbflux_components/src/modals/cell_editor.rs`는 JSON 검증과 포맷팅을 갖춘, JSON 열과 길거나 여러 줄인 텍스트용 모달 편집기를 제공합니다.
 - 문서 미리보기 모달: `crates/dbflux_components/src/modals/document_preview.rs` — 인라인 JSON 편집기가 있는 전체 화면 JSON 문서 미리보기입니다.
 - 명령 팔레트: `crates/dbflux_ui/src/ui/overlays/command_palette.rs` — 모든 앱 액션을 위한 퍼지 검색 명령 팔레트입니다.
@@ -751,6 +757,37 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - 실패 정책: `Disconnect`(흐름 중단), `Warn`(경고와 함께 계속), `Ignore`(기록만 수행).
 - 설정 UI: 전역 정의는 `crates/dbflux_ui_windows/src/settings/hooks.rs`, 프로필별 단계 바인딩은 `crates/dbflux_ui_windows/src/connection_manager/hooks_tab.rs`입니다.
 
+### Background Tasks
+
+`TaskManager`(`crates/dbflux_core/src/core/task/`)는 취소할 수 있거나 오래 걸리는 모든 작업(쿼리, 연결 단계와 훅, 스키마 로드, 삭제, 내보내기, 연결 테스트)의 유일한 소유자입니다. 작업 패널과 상태 표시줄은 그 스냅샷만 읽습니다. 옆에 "실행 중인가"를 나타내는 별도 집합이나 별도 취소 토큰을 추가하지 마세요.
+
+- **시작**: `TaskRequest`(종류, 설명, 선택적 `TaskTarget`, 아직 저장되지 않은 연결을 위한 `target_label`)를 만들어 시작합니다. `start_handle`은 작업 id와 워커가 확인하는 `CancelToken`을 담은 `TaskHandle`을 반환합니다.
+- **대상 점유**: `claims_target()`으로 만든 요청은 `Running` 또는 `Cancelling` 상태인 동안 대상을 점유합니다(연결은 연결을, 데이터베이스 전환·새로 고침은 해당 데이터베이스를 점유). `try_start`는 종류와 상관없이 같은 대상을 점유하려는 두 번째 작업을 거부하며, 사이드바 스피너와 재시도 가드는 `TaskManager::is_target_claimed`를 읽습니다. 별도의 대기 중 작업 집합은 없습니다. 취소를 요청했지만 아직 멈추지 않은 작업은 대상을 계속 점유하고, 같은 대상의 DROP이 진행 중이면 다른 DROP은 거부됩니다.
+- **중복 방지와 교체**: 같은 종류 그룹(모든 훅 단계는 한 그룹)의 작업이 같은 대상에 대해 진행 중이면 `try_start`가 등록과 원자적으로 `TaskBusy`로 거부합니다. 대신 `supersede_key`는 같은 키를 가진 이전 작업을 취소합니다. `TestConnection` 작업은 쿼리, 내보내기처럼 대화형이므로 백그라운드 작업 상한에 포함되지 않습니다.
+- **취소 정책**: `CancelPolicy::Immediate`는 취소가 요청되는 즉시 작업을 `Cancelled`로 만듭니다. `CancelPolicy::WorkerAcknowledged`는 `Cancelling`으로 바꾸고, 워커의 `acknowledge_cancelled`만이 `Cancelled`로 만듭니다.
+- **취소 훅**: 선택적 `CancelHook`은 `request_cancel` 안에서 실행되며(차단하면 안 됩니다) `CancelOutcome`을 반환합니다. `Stopped`(작업이 이미 멈춤), `Requested`(중지를 요청함, 워커가 확인), `NotSupported { reason }`(작업은 `Running`으로 남고 패널이 이유를 표시합니다. 실행 중인 명령을 취소할 수 없는 드라이버가 그 예입니다).
+- **되돌릴 수 없는 지점**: 워커는 DDL 전송처럼 되돌릴 수 없는 단계 직전에 `enter_point_of_no_return(id, reason)`을 호출합니다. 이후 취소는 거부되고, 패널은 취소를 비활성화하고 이유를 보여 줍니다.
+- **단계**: `parent`가 있는 `TaskRequest`는 자식 작업을 등록하며, `pending()`은 `activate`까지 `Pending`으로 등록합니다. 부모를 취소하면 자식도 취소되고, 시작하지 않은 자식은 `Skipped`로 끝나 "시작 안 됨"으로 표시됩니다.
+- **MCP 실행**: 창이 열려 있는 동안 독립 실행형 `dbflux mcp` 프로세스가 실행 중인 각 도구 호출을 app control로 등록합니다(`crates/dbflux_ui/src/ipc_server/mcp_executions/`). IPC 루프는 호출마다 `TaskKind::McpTool` 작업(`MCP · select_data`) 하나를 소유하고, 그 취소 훅이 프로세스에 호출 중지를 요청합니다. 행은 취소를 요청한 때부터 프로세스가 취소 결과를 보고할 때까지 `Cancelling`으로 표시되며, 프로세스가 멈추기를 거부할 호출도 마찬가지입니다. 프로세스가 거부한 취소—모든 요청이 공유하는 연결, 되돌릴 수 없는 지점을 지난 호출, 전달하지 못한 요청—는 그 이유와 함께 행을 `Running`으로 되돌리고 호출은 계속 실행되며, `Cancelled`는 프로세스가 아무것도 보내기 전에 호출이 끝났다고 보고한 경우에만 붙습니다. 폴이 끊긴 호출은 계속 실행 중인 행으로 남지 않고 그 이유와 함께 실패로 표시됩니다. 등록은 최선의 노력입니다. 열린 창이 등록을 수락할 때만 행이 나타나며, 등록이 도착하기 전에 끝날 만큼 짧은 호출은 행이 전혀 없습니다. 어느 경우든 호출은 동일하게 실행됩니다.
+- **규칙**: `WorkerAcknowledged`에서는 작업이 실제로 멈췄을 때만 `Cancelled`로 표시됩니다. 작업이 계속 실행 중일 수 있으면 상태는 `Cancelling`이거나 이유가 붙은 `Running`이며, 절대 `Cancelled`가 아닙니다. `Immediate`는 기존 정책으로, 즉시 `Cancelled`로 표시되며 작업이 멈췄는지는 확인하지 않습니다. 따라서 작업이 버려지거나 관찰되지 않는 곳, 또는 아직 `WorkerAcknowledged`로 옮기지 않은 작업에서만 사용합니다.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: stage registered with pending()
+    [*] --> Running: start / try_start
+    Pending --> Running: activate
+    Pending --> Skipped: parent cancelled
+    Running --> Completed
+    Running --> Failed
+    Running --> Cancelled: Immediate, or hook reports Stopped
+    Running --> Cancelling: WorkerAcknowledged, or hook reports Requested
+    Running --> Running: NotSupported or point of no return (cancel refused with a reason)
+    Cancelling --> Running: the work refuses the cancel, with the reason
+    Cancelling --> Cancelled: worker acknowledges
+    Cancelling --> Completed: work finished anyway
+    Cancelling --> Failed
+```
+
 ### 설정 창
 
 - 설정은 다음 섹션으로 구성됩니다: 일반, 키 바인딩, 인증 프로필, 프록시, SSH 터널, 서비스, 훅, 드라이버, 감사, 정보. MCP 섹션(신뢰할 수 있는 클라이언트, 역할, 정책)은 `mcp` 기능 플래그로 게이트됩니다.
@@ -802,6 +839,7 @@ DBFlux는 차트 구성을 **저장된 차트(Saved Charts)**로 영속화하고
 - `migrations/`: 트레이트 기반 마이그레이션 시스템(`name()`과 `run(&Transaction)`을 가진 `Migration` 트레이트). `MigrationRegistry`는 모든 마이그레이션을 보유하고 순서대로 실행하며, 완료 여부를 `sys_migrations`에 기록합니다. 멱등적입니다 — 실행 전에 `sys_migrations`를 확인합니다.
 - `repositories/`: 모든 도메인 리포지토리는 `Repository` 트레이트(`all()`, `find_by_id()`, `upsert()`, `delete()`)를 구현합니다. `AuditRepository`는 `AuditEventDto`로 감사 이벤트를 처리합니다.
 - `legacy.rs`: 첫 시작 시 레거시 JSON 파일을 SQLite로 가져옵니다(멱등적이며 `sys_legacy_imports`에 기록됨)
+- 경계: 내부 `dbflux.db`에는 `dbflux_storage`만 접근하며 연결 타입을 노출하지 않습니다. 다른 크레이트는 `StorageRuntime` 접근자와 리포지토리를 사용합니다(테스트는 `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary`가 이를 검사하며, 사용자 자신의 SQLite 파일을 읽는 코드는 `scripts/storage_boundary_allowlist.txt`에 나열합니다.
 
 **레거시 JSON 가져오기 순서**: 인증/프록시/SSH를 먼저 가져오고, 그다음 연결 프로필을 가져옵니다(FK 종속성 순서). 가져오기 원본:
 - `profiles.json` → `cfg_connection_profiles` + 하위 테이블

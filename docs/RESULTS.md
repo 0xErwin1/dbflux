@@ -27,8 +27,14 @@ In a query tab the results sit below the editor. On a wide screen, move them to
 the right of the editor with the panel button in the results header, the
 **Show results on the right** entry of the pane actions, or **Move results
 beside or below the editor** in the command palette. The same control moves
-them back below. Drag the divider to resize the two sides. New query tabs open
-with the position you chose last.
+them back below. New query tabs open with the position you chose last.
+
+Drag the divider to resize the two sides. The split you leave is remembered for
+that position, one for results below the editor and one for results beside it:
+new query tabs, showing the results again and the next start open with it. A
+split that leaves one side under a fifteenth of the other is not restored, so a
+divider dragged almost to an edge does not reopen the pane collapsed; that
+split opens at half instead.
 
 In either position, `Ctrl+j` moves the keyboard from the editor to the results
 and `Ctrl+k` moves it back.
@@ -170,6 +176,8 @@ In the data grid:
 - `y` — copy the selected row.
 - `Ctrl+c` (`Cmd+c`) — copy the selected cell(s) to the clipboard.
 
+A value longer than 100 characters, or one with a line break, is edited in the cell editor dialog. The dialog highlights JSON and XML values; a value with a line longer than 4096 bytes, such as HTML with an embedded base64 image, opens as plain text without wrapping, so it opens quickly and scrolls sideways.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/results/editing-dark.webp">
   <img src="images/results/editing-light.webp" alt="The customers table with one edited cell not yet saved, and the Save and Revert buttons enabled">
@@ -245,12 +253,27 @@ command palette. The available formats depend on the result shape and include:
 
 - **CSV**
 - **JSON (pretty)** and **JSON (compact)**
+- **Markdown** (a GitHub Flavored Markdown table, for table results; integer and float columns are right-aligned)
 - **Text**
 - **Binary** (for binary-shaped results)
 
 The menu's **Save loaded rows as file** and **Copy loaded rows to clipboard**
 sections write the rows the grid holds, which for a table is the current page,
 and the toast states how many rows went into the file or the clipboard.
+When the table view has a range of more than one cell selected, the copy
+entries copy only the selected rows and columns, in grid order and as the grid
+shows them, unsaved edits and pending inserts included. A single selected cell
+is the cursor, so the copy takes every loaded row.
+
+The table cell context menu (right click, or `m`) lists **Copy as Markdown**
+right after **Copy**. It copies the selected range as a Markdown table, or every
+loaded row when one cell is selected, exactly like **Markdown** in the export
+menu's copy section. The command palette lists the same action as **Copy as
+Markdown** (`results_copy_as_markdown`); it has no default key binding, and
+Settings → Keybindings lists it under Results with **No shortcut**, ready to
+take one. Right-clicking a cell inside
+the current selection keeps that selection, so these copy entries act on the
+whole range; right-clicking outside it selects the clicked cell.
 
 When the grid shows a table or a collection read page by page, the menu adds
 **Export all rows to file**, in CSV, JSON (one array with an object per

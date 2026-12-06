@@ -21,7 +21,7 @@ use dbflux_storage::repositories::viz_dashboards::DashboardsRepository;
 use dbflux_storage::repositories::viz_saved_chart_binding_y::SavedChartBindingYRepository;
 use dbflux_storage::repositories::viz_saved_chart_series::SavedChartSeriesRepository;
 use dbflux_storage::repositories::viz_saved_charts::SavedChartsRepository;
-use dbflux_storage::{DocumentQueryRepo, SavedQueryRepo};
+use dbflux_storage::{DocumentQueryRepo, SavedQueryRepo, SnippetRepo};
 
 #[cfg(feature = "mcp")]
 use dbflux_mcp::{
@@ -214,7 +214,13 @@ impl AppState {
         }
 
         let secret_provider_registry = Self::build_secret_provider_registry(services.clone());
-        let auth_provider_registry = Self::build_auth_provider_registry(services, audit_emitter);
+        // An in-memory runtime is a test runtime: it must not reflect the host's
+        // `~/.aws` profiles into the app state, or results depend on the machine.
+        let auth_provider_registry = if storage_runtime.temp_root().is_some() {
+            AuthProviderRegistry::new()
+        } else {
+            Self::build_auth_provider_registry(services, audit_emitter)
+        };
 
         let facade = Self::build_session_facade(
             drivers,
@@ -240,6 +246,7 @@ impl AppState {
             dashboard_panels_repo,
             saved_query_repo,
             document_query_repo,
+            snippet_repo,
             schema_snapshot_repo,
         ) = Self::build_viz_repositories(&storage_runtime)?;
 
@@ -251,6 +258,8 @@ impl AppState {
             general_settings,
             update_settings,
             update_check: crate::updates::UpdateCheckState::default(),
+            #[cfg(feature = "telemetry")]
+            telemetry: None,
             driver_overrides,
             driver_settings,
             hook_definitions,
@@ -258,6 +267,7 @@ impl AppState {
             scripts_directory_diagnostics,
             protected_hook_rows,
             detached_hook_tasks: HashMap::new(),
+            cancel_dispatch_failures: Default::default(),
             auth_provider_registry,
             secret_provider_registry,
             history_manager,
@@ -273,6 +283,14 @@ impl AppState {
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
+            #[cfg(feature = "mcp")]
+            pending_approvals_snapshot: Ok(Vec::new()),
+            #[cfg(feature = "mcp")]
+            pending_decisions_in_flight: std::collections::HashSet::new(),
+            #[cfg(feature = "mcp")]
+            snapshot_tickets_issued: 0,
+            #[cfg(feature = "mcp")]
+            snapshot_ticket_stored: 0,
             saved_charts_repo,
             saved_chart_series_repo,
             saved_chart_binding_y_repo,
@@ -280,6 +298,7 @@ impl AppState {
             dashboard_panels_repo,
             saved_query_repo,
             document_query_repo,
+            snippet_repo,
             schema_snapshot_repo,
         };
 
@@ -337,7 +356,7 @@ impl AppState {
             Err(e) => {
                 log::error!("Failed to initialize audit service at {:?}: {}", db_path, e);
                 let store = dbflux_audit::store::sqlite::SqliteAuditStore::new(":memory:")
-                    .expect("in-memory audit store must work: rusqlite :memory: unavailable");
+                    .expect("in-memory audit store must work: SQLite :memory: unavailable");
                 let svc = dbflux_audit::AuditService::new(store);
                 svc.set_enabled(false);
                 (svc, true)
@@ -433,15 +452,15 @@ impl AppState {
         audit_service: &dbflux_audit::AuditService,
         storage_runtime: &dbflux_storage::bootstrap::StorageRuntime,
     ) -> McpRuntime {
-        let approval_store: Box<dyn dbflux_approval::PendingExecutionStore> =
+        let approval_store: Arc<dyn dbflux_approval::PendingExecutionStore> =
             match storage_runtime.pending_executions() {
-                Ok(store) => Box::new(store),
+                Ok(store) => Arc::new(store),
                 Err(e) => {
                     log::error!(
                         "Failed to open pending executions store; \
                          approvals will not survive restart: {e}"
                     );
-                    Box::new(dbflux_approval::InMemoryPendingExecutionStore::default())
+                    Arc::new(dbflux_approval::InMemoryPendingExecutionStore::default())
                 }
             };
         McpRuntime::new(audit_service.clone(), approval_store)
@@ -464,31 +483,23 @@ impl AppState {
             Arc<DashboardPanelsRepository>,
             Arc<SavedQueryRepo>,
             Arc<DocumentQueryRepo>,
+            Arc<SnippetRepo>,
             Arc<SchemaSnapshotRepo>,
         ),
         dbflux_storage::error::StorageError,
     > {
-        let viz_conn = storage_runtime.viz_connection()?;
-        let saved_charts_repo = Arc::new(SavedChartsRepository::new(Arc::clone(&viz_conn)));
-        let saved_chart_series_repo =
-            Arc::new(SavedChartSeriesRepository::new(Arc::clone(&viz_conn)));
-        let saved_chart_binding_y_repo =
-            Arc::new(SavedChartBindingYRepository::new(Arc::clone(&viz_conn)));
-        let dashboards_repo = Arc::new(DashboardsRepository::new(Arc::clone(&viz_conn)));
-        let dashboard_panels_repo = Arc::new(DashboardPanelsRepository::new(Arc::clone(&viz_conn)));
-        let saved_query_repo = Arc::new(SavedQueryRepo::new(Arc::clone(&viz_conn)));
-        let document_query_repo = Arc::new(DocumentQueryRepo::new(Arc::clone(&viz_conn)));
-        let schema_snapshot_repo = Arc::new(SchemaSnapshotRepo::new(Arc::clone(&viz_conn)));
+        let repositories = storage_runtime.shared_repositories()?;
 
         Ok((
-            saved_charts_repo,
-            saved_chart_series_repo,
-            saved_chart_binding_y_repo,
-            dashboards_repo,
-            dashboard_panels_repo,
-            saved_query_repo,
-            document_query_repo,
-            schema_snapshot_repo,
+            Arc::new(repositories.saved_charts),
+            Arc::new(repositories.saved_chart_series),
+            Arc::new(repositories.saved_chart_binding_y),
+            Arc::new(repositories.dashboards),
+            Arc::new(repositories.dashboard_panels),
+            Arc::new(repositories.saved_queries),
+            Arc::new(repositories.document_queries),
+            Arc::new(repositories.snippets),
+            Arc::new(repositories.schema_snapshots),
         ))
     }
 
@@ -497,8 +508,12 @@ impl AppState {
     /// audit settings bootstrap, and auth secret hydration/migration.
     fn run_post_construction_bootstraps(state: &mut Self) {
         #[cfg(feature = "mcp")]
-        if let Err(e) = state.bootstrap_mcp_runtime_from_persistence() {
-            log::warn!("Failed to bootstrap MCP runtime from persistence: {}", e);
+        {
+            if let Err(e) = state.bootstrap_mcp_runtime_from_persistence() {
+                log::warn!("Failed to bootstrap MCP runtime from persistence: {}", e);
+            }
+
+            state.refresh_pending_approvals_snapshot();
         }
 
         #[cfg(feature = "aws")]

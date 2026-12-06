@@ -7,7 +7,7 @@ mod shell_path;
 use dbflux_audit::AuditService;
 use dbflux_cli::{Cli, Dispatch, Parser};
 use dbflux_core::ShutdownPhase;
-use dbflux_core::observability::actions::{SYSTEM_SHUTDOWN, SYSTEM_STARTUP};
+use dbflux_core::observability::actions::{SYSTEM_SHUTDOWN, SYSTEM_STARTUP, SYSTEM_STARTUP_FAILED};
 use dbflux_core::observability::tracing_bridge::{
     BridgeConfig, BridgeHandle, FmtWriter, ShutdownError,
 };
@@ -220,6 +220,55 @@ fn emit_system_startup(audit_service: &AuditService) {
     }
 }
 
+/// Reports a storage error that stops startup on stderr, in a native error
+/// dialog and in the audit log when it is still reachable, so the user
+/// learns why the window never opened.
+fn report_startup_failure(error: &dbflux_storage::error::StorageError) {
+    let message = format!("DBFlux could not start: {error}");
+    eprintln!("{message}\nCheck that the DBFlux data directory is accessible and not corrupted.");
+
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("DBFlux could not start")
+        .set_description(&message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+
+    // After the dialog: opening the audit store can block on a locked or
+    // corrupted database, and the user must see the error first.
+    record_startup_failure(&message);
+}
+
+/// Records the startup failure in the audit log. An audit store that cannot
+/// be opened is reported on stderr and skipped, so it never replaces the
+/// original error.
+fn record_startup_failure(message: &str) {
+    let audit_service = match dbflux_storage::paths::dbflux_db_path()
+        .map_err(|error| error.to_string())
+        .and_then(|path| AuditService::new_sqlite(path).map_err(|error| error.to_string()))
+    {
+        Ok(service) => service,
+        Err(error) => {
+            eprintln!("DBFlux: the startup failure was not written to the audit log: {error}");
+            return;
+        }
+    };
+
+    let event = EventRecord::new(
+        dbflux_core::chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Error,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_typed_action(SYSTEM_STARTUP_FAILED)
+    .with_summary(message)
+    .with_actor_id("system");
+
+    if let Err(error) = audit_service.record(event) {
+        eprintln!("DBFlux: the startup failure was not written to the audit log: {error}");
+    }
+}
+
 /// Emits a system shutdown audit event via the provided audit service.
 fn emit_system_shutdown(audit_service: &AuditService) {
     let now_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
@@ -257,6 +306,12 @@ fn install_default_crypto_provider() {
 }
 
 fn main() {
+    // Before any thread exists: the Vulkan loader reads its driver variables while it
+    // initialises, so the boot GPU's driver is selected by replacing this process with the same
+    // `argv` and one extra variable (see `odd/tasks/gpui-cold-start.md`, S4).
+    #[cfg(target_os = "linux")]
+    gpui_linux::select_vulkan_driver();
+
     install_panic_hook();
     install_default_crypto_provider();
 
@@ -346,11 +401,8 @@ fn run_gui() {
 
         let app_state_inner = match AppStateEntity::new() {
             Ok(state) => state,
-            Err(e) => {
-                eprintln!(
-                    "DBFlux: failed to initialize storage — cannot open database: {e}\n\
-                     Check that ~/.local/share/dbflux is accessible and not corrupted."
-                );
+            Err(error) => {
+                report_startup_failure(&error);
                 cx.quit();
                 return;
             }
@@ -405,8 +457,13 @@ fn run_gui() {
         let font_settings =
             dbflux_ui_base::app_state_entity::resolve_font_settings(&general_settings, cx);
         dbflux_ui::theme::init_with_settings(theme_setting, style_setting, font_settings, cx);
+        cx.set_reduce_motion(general_settings.reduce_motion);
+        dbflux_ui_base::app_state_entity::publish_key_hint_settings(&app_state, cx);
 
         let channel = dbflux_core::ReleaseChannel::current();
+
+        // Names desktop notifications after this channel's build.
+        cx.set_app_identity(channel.app_id(), channel.display_name());
 
         // Open the window where the user left it, pushed back inside the work
         // area of the displays attached now. With nothing saved this is the
@@ -499,6 +556,8 @@ fn run_gui() {
                 workspace.clone(),
                 window.window_handle(),
                 auth_token,
+                #[cfg(feature = "telemetry")]
+                app_state.downgrade(),
                 cx,
             );
             info!("IPC server started");

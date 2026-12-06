@@ -707,6 +707,10 @@ impl DataGridPanel {
             }
         }
 
+        if self.dispatch_edit_guard_command(cmd, cx) {
+            return true;
+        }
+
         // Handle context menu commands when menu is open
         if self.context_menu.is_some() {
             return self.dispatch_menu_command(cmd, window, cx);
@@ -916,6 +920,14 @@ impl DataGridPanel {
             }
             Command::ResultsCopyCell => {
                 self.handle_copy(window, cx);
+                true
+            }
+            Command::ResultsCopyAsMarkdown => {
+                self.copy_to_clipboard_with_format(
+                    dbflux_export::ExportFormat::Markdown,
+                    window,
+                    cx,
+                );
                 true
             }
             Command::CycleDocumentView => {
