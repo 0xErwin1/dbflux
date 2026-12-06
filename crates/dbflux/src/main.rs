@@ -34,7 +34,7 @@ use interprocess::local_socket::{
     Listener as IpcListener, ListenerNonblockingMode, ListenerOptions,
 };
 use log::info;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,7 +131,7 @@ fn install_shutdown_signal_handlers() {
         if result != 0 {
             log::warn!(
                 "Failed to install {name} handler, graceful shutdown on {name} unavailable: {}",
-                io::Error::last_os_error()
+                std::io::Error::last_os_error()
             );
         }
     }
