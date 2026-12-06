@@ -20,7 +20,8 @@
 ```mermaid
 flowchart TB
     subgraph Shell["二进制外壳"]
-        bin["dbflux<br/>（main、CLI、单实例 IPC、<br/>mcp 子命令）"]
+        bin["dbflux<br/>（main、GUI 启动）"]
+        cli["dbflux_cli<br/>（clap 解析器、mcp 子命令、<br/>单实例 IPC 客户端）"]
     end
 
     subgraph UI["呈现层 —— 6 个 UI crate"]
@@ -53,6 +54,7 @@ flowchart TB
         policy["ExecutionClassification、<br/>模式变更分类"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -128,7 +130,10 @@ crates/
   dbflux/                   # 二进制外壳：main 入口、CLI、单实例 IPC
     src/
       main.rs               # 应用入口、日志、窗口引导、IPC socket
-      cli.rs                # CLI 参数解析、单实例 IPC 客户端
+  dbflux_cli/               # CLI（clap）：参数解析、无窗口命令、单实例 IPC 客户端
+    src/lib.rs              # `Cli` 解析器，分派到 GUI 或命令
+    src/commands/           # 子命令（`mcp`、`mcp approvals`），受 `mcp` feature 控制
+    src/launcher/           # 聚焦正在运行的实例或在其中打开脚本，启动 GUI
   dbflux_components/        # 与领域无关的叶子 crate：主题、设计令牌、图标、基础组件、复合组件、
     src/                    # 控件、排版、数据表格、文档树、树形导航、
       theme.rs              # 主题定义
@@ -365,7 +370,7 @@ crates/
       config_loader.rs       # 基于 SQLite 的配置持久化
       rpc_services/          # 用于运行时引导的 RPC 服务发现/适配接缝（external_audit 等）
       history_manager_sqlite.rs # 基于 SQLite 的查询历史
-      mcp_command.rs         # MCP 子命令集成与参数解析
+      mcp_command.rs         # 运行 MCP 服务器与 `mcp approvals`（参数由 dbflux_cli 解析）
       keymap/                # 键盘系统（纯领域类型）
         mod.rs               # 从 dbflux_core::keymap_types 重新导出 Command/ContextId
         focus.rs             # FocusTarget 枚举（纯领域）
@@ -579,7 +584,7 @@ crates/
 
 - 应用入口：`crates/dbflux/src/main.rs` 负责初始化日志、主题与主 GPUI 窗口。
 - 全局应用状态：`crates/dbflux_app/src/app_state.rs`（普通结构体，不依赖 GPUI）持有驱动程序、配置、活动连接、历史记录、任务管理器与密钥存储访问入口。
-- CLI 与单实例：`crates/dbflux/src/cli.rs` 负责解析参数；`crates/dbflux_ui/src/ipc_server.rs` 运行应用控制 IPC 服务器，处理 `Focus` 与 `OpenScript` 命令。
+- CLI 与单实例：`crates/dbflux_cli/` 负责解析参数；`crates/dbflux_ui/src/ipc_server.rs` 运行应用控制 IPC 服务器，处理 `Focus` 与 `OpenScript` 命令。
 - 资源：`crates/dbflux_ui/src/assets.rs` 实现 GPUI 的 `AssetSource`，用于提供内嵌的 SVG 图标。
 - 工作区界面外壳：`crates/dbflux_ui/src/ui/views/workspace/` 串联各面板（侧边栏/dock、文档区、底部 dock）、命令面板与焦点路由，分散在 `mod.rs`、`actions.rs`、`dispatch.rs` 与 `render.rs` 中。该模块留在 `dbflux_ui`。
 
@@ -811,7 +816,7 @@ stateDiagram-v2
 ### IPC/RPC 集成
 
 - `crates/dbflux_ipc/` 定义带版本号的应用控制与驱动程序 RPC 契约、传输分帧、跨平台 Socket 命名，以及 IPC 认证令牌（`auth.rs`）。
-- `crates/dbflux_ui/src/ipc_server.rs`（留在 `dbflux_ui`）运行应用控制 IPC 服务器，实现单实例行为（`Focus`、`OpenScript`）。当启动第二个实例时，`crates/dbflux/src/cli.rs` 充当 IPC 客户端。
+- `crates/dbflux_ui/src/ipc_server.rs`（留在 `dbflux_ui`）运行应用控制 IPC 服务器，实现单实例行为（`Focus`、`OpenScript`）。当启动第二个实例时，`crates/dbflux_cli/` 充当 IPC 客户端。
 - `crates/dbflux_core/src/config/app.rs` 仅处理旧版 config.json 的导入（已弃用）。
 - `crates/dbflux_app/src/app_state.rs` 在启动时探测每个已配置的 RPC 服务（`Hello`），并以内存中的驱动程序键 `rpc:<socket_id>` 注册它。
 - `crates/dbflux_driver_ipc/src/driver.rs` 把 `DbDriver` 实现为 RPC 代理，并且只关闭由 DBFlux 自己启动的受管宿主进程。

@@ -11,6 +11,7 @@ pub mod config_loader;
 pub mod history_manager_sqlite;
 pub mod hook_executor;
 pub mod keymap;
+#[cfg(feature = "mcp")]
 pub mod mcp_command;
 pub mod metric_catalog_cache;
 #[cfg(all(feature = "mcp", any(test, feature = "test-support")))]
