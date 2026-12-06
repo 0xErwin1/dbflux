@@ -416,7 +416,7 @@ impl SshTunnelProfileRepository {
 
 /// DTO for SSH tunnel profile storage.
 /// Uses native columns instead of config_json.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnelProfileDto {
     pub id: String,
     pub name: String,

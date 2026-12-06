@@ -397,7 +397,7 @@ impl ProxyProfileRepository {
 
 /// DTO for proxy profile storage.
 /// Uses native auth_kind column instead of auth_json.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyProfileDto {
     pub id: String,
     pub name: String,

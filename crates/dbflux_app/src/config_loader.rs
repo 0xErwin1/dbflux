@@ -185,10 +185,21 @@ pub fn save_driver_settings(
                 updated_at: String::new(),
             };
             overrides_repo.upsert(&dto)?;
-        } else {
-            if existing_overrides_keys.contains(key) {
-                overrides_repo.delete(key)?;
-            }
+        } else if settings.contains_key(key) {
+            // Setting values reference their driver's overrides row, so a
+            // driver with settings and no overrides still needs an all-`None`
+            // row. `load_driver_maps` drops it as empty on the way back.
+            overrides_repo.upsert(&DriverOverridesDto {
+                driver_key: key.clone(),
+                refresh_policy: None,
+                refresh_interval_secs: None,
+                confirm_dangerous: None,
+                requires_where: None,
+                requires_preview: None,
+                updated_at: String::new(),
+            })?;
+        } else if existing_overrides_keys.contains(key) {
+            overrides_repo.delete(key)?;
         }
 
         if let Some(sv) = settings.get(key) {
@@ -4193,5 +4204,364 @@ mod tests {
             default_db_config_for_kind(DbKind::Turso),
             DbConfig::Turso { ref url } if url.is_empty()
         ));
+    }
+
+    mod round_trips {
+        use super::command_hook;
+        use crate::config_loader::{
+            HookDefinitionSave, load_config, save_auth_profiles, save_driver_settings,
+            save_hook_definitions, save_profiles, save_proxy_profiles, save_ssh_tunnels,
+        };
+        use dbflux_core::{
+            AccessKind, AuthProfile, ConnectionEnvironment, ConnectionHookBindings,
+            ConnectionHooks, ConnectionMcpGovernance, ConnectionMcpPolicyBinding,
+            ConnectionProfile, DbConfig, DriverKey, FormValues, GlobalOverrides, NavigatorView,
+            ProxyAuth, ProxyKind, ProxyProfile, RefreshPolicySetting, SshAuthMethod,
+            SshTunnelConfig, SshTunnelProfile, ValueRef,
+        };
+        use dbflux_storage::bootstrap::StorageRuntime;
+        use std::collections::HashMap;
+        use uuid::Uuid;
+
+        /// Opens a second runtime on the file of `writer`, as a restart would.
+        fn fresh_reader(writer: &StorageRuntime) -> StorageRuntime {
+            StorageRuntime::for_path(writer.dbflux_db_path().to_path_buf())
+                .expect("reopen the database")
+        }
+
+        fn proxy(
+            kind: ProxyKind,
+            auth: ProxyAuth,
+            no_proxy: Option<&str>,
+            enabled: bool,
+        ) -> ProxyProfile {
+            ProxyProfile {
+                id: Uuid::new_v4(),
+                name: format!("{kind:?} proxy"),
+                kind,
+                host: "proxy.corp.example".to_string(),
+                port: 3128,
+                auth,
+                no_proxy: no_proxy.map(str::to_string),
+                enabled,
+                save_secret: true,
+            }
+        }
+
+        #[test]
+        fn proxy_profiles_round_trip_for_every_kind_and_auth() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let mut proxies = vec![
+                proxy(
+                    ProxyKind::Socks5,
+                    ProxyAuth::Basic {
+                        username: "svc-user".to_string(),
+                    },
+                    Some("localhost,*.internal"),
+                    false,
+                ),
+                proxy(ProxyKind::Http, ProxyAuth::None, Some("10.0.0.0/8"), true),
+                proxy(ProxyKind::Https, ProxyAuth::None, None, true),
+            ];
+            save_proxy_profiles(&writer, &proxies).expect("save proxies");
+
+            let mut loaded = load_config(&fresh_reader(&writer))
+                .expect("load configuration")
+                .proxy_profiles;
+            loaded.sort_by_key(|candidate| candidate.id);
+            proxies.sort_by_key(|candidate| candidate.id);
+            assert_eq!(loaded, proxies);
+        }
+
+        fn tunnel(
+            auth_method: SshAuthMethod,
+            ssh_config_host: Option<&str>,
+            name: &str,
+        ) -> SshTunnelProfile {
+            SshTunnelProfile {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+                config: SshTunnelConfig {
+                    host: "bastion.example.com".to_string(),
+                    port: 2222,
+                    user: "deploy".to_string(),
+                    auth_method,
+                    ssh_config_host: ssh_config_host.map(str::to_string),
+                },
+                save_secret: true,
+            }
+        }
+
+        #[test]
+        fn ssh_tunnel_profiles_round_trip_for_every_auth_method() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let mut tunnels = vec![
+                tunnel(
+                    SshAuthMethod::PrivateKey {
+                        key_path: Some("/home/user/.ssh/id_ed25519".into()),
+                    },
+                    None,
+                    "key",
+                ),
+                tunnel(
+                    SshAuthMethod::PrivateKey {
+                        key_path: Some("/keys/bastion".into()),
+                    },
+                    Some("prod-bastion"),
+                    "key with ssh config host",
+                ),
+                tunnel(
+                    SshAuthMethod::PrivateKey { key_path: None },
+                    None,
+                    "agent key",
+                ),
+                tunnel(SshAuthMethod::Password, None, "password"),
+                tunnel(
+                    SshAuthMethod::Password,
+                    Some("staging-bastion"),
+                    "password with ssh config host",
+                ),
+            ];
+            save_ssh_tunnels(&writer, &tunnels).expect("save tunnels");
+
+            let mut loaded = load_config(&fresh_reader(&writer))
+                .expect("load configuration")
+                .ssh_tunnels;
+            loaded.sort_by_key(|candidate| candidate.id);
+            tunnels.sort_by_key(|candidate| candidate.id);
+            assert_eq!(loaded, tunnels);
+        }
+
+        #[test]
+        fn driver_overrides_and_setting_values_round_trip() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let full_overrides = GlobalOverrides {
+                refresh_policy: Some(RefreshPolicySetting::Interval),
+                refresh_interval_secs: Some(45),
+                confirm_dangerous: Some(false),
+                requires_where: Some(true),
+                requires_preview: Some(true),
+            };
+            let manual_overrides = GlobalOverrides {
+                refresh_policy: Some(RefreshPolicySetting::Manual),
+                refresh_interval_secs: None,
+                confirm_dangerous: Some(true),
+                requires_where: Some(false),
+                requires_preview: Some(false),
+            };
+            let both = DriverKey::from("postgres");
+            let overrides_only = DriverKey::from("mysql");
+            let settings_only = DriverKey::from("redis");
+
+            let overrides: HashMap<DriverKey, GlobalOverrides> = [
+                (both.clone(), full_overrides),
+                (overrides_only, manual_overrides),
+            ]
+            .into();
+            let settings: HashMap<DriverKey, FormValues> = [
+                (
+                    both,
+                    FormValues::from([
+                        ("scan_batch_size".to_string(), "500".to_string()),
+                        ("allow_flush".to_string(), "true".to_string()),
+                    ]),
+                ),
+                (
+                    settings_only,
+                    FormValues::from([("key_separator".to_string(), ":".to_string())]),
+                ),
+            ]
+            .into();
+            save_driver_settings(&writer, &overrides, &settings).expect("save driver settings");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.driver_overrides, overrides);
+            assert_eq!(loaded.driver_settings, settings);
+        }
+
+        fn full_profile(
+            hook_definition_id: &str,
+            access_kind: AccessKind,
+            proxy_profile_id: Option<Uuid>,
+            auth_profile_id: Uuid,
+        ) -> ConnectionProfile {
+            let mut config = DbConfig::default_postgres();
+            if let DbConfig::Postgres {
+                host,
+                port,
+                user,
+                database,
+                ssl_mode,
+                ..
+            } = &mut config
+            {
+                *host = "db.internal.example".to_string();
+                *port = 6543;
+                *user = "analyst".to_string();
+                *database = "warehouse".to_string();
+                *ssl_mode = Some("verify-full".to_string());
+            }
+
+            let mut profile = ConnectionProfile::new("full profile", config);
+            profile.save_password = false;
+            profile.settings_overrides = Some(GlobalOverrides {
+                refresh_policy: Some(RefreshPolicySetting::Interval),
+                refresh_interval_secs: Some(30),
+                confirm_dangerous: Some(false),
+                requires_where: Some(true),
+                requires_preview: Some(true),
+            });
+            profile.connection_settings = Some(FormValues::from([(
+                "statement_timeout".to_string(),
+                "15s".to_string(),
+            )]));
+            profile.hooks = Some(ConnectionHooks {
+                post_connect: vec![command_hook("echo connected")],
+                ..ConnectionHooks::default()
+            });
+            profile.hook_bindings = Some(ConnectionHookBindings {
+                pre_disconnect: vec![hook_definition_id.to_string()],
+                ..ConnectionHookBindings::default()
+            });
+            profile.proxy_profile_id = proxy_profile_id;
+            profile.auth_profile_id = Some(auth_profile_id);
+            profile.value_refs = HashMap::from([
+                (
+                    "password".to_string(),
+                    ValueRef::secret("vault", "db/pw", Some("value".to_string())),
+                ),
+                ("host".to_string(), ValueRef::env("DB_HOST")),
+                ("user".to_string(), ValueRef::literal("analyst")),
+                (
+                    "database".to_string(),
+                    ValueRef::dotenv("/etc/db.env", "DB_NAME"),
+                ),
+                (
+                    "ssl_root_cert_path".to_string(),
+                    ValueRef::file("/etc/ca.json", Some("ca".to_string())),
+                ),
+                (
+                    "port".to_string(),
+                    ValueRef::Parameter {
+                        provider: "ssm".to_string(),
+                        name: "/db/port".to_string(),
+                        json_key: Some("port".to_string()),
+                    },
+                ),
+                (
+                    "ssl_client_cert_path".to_string(),
+                    ValueRef::Auth {
+                        field: "certificate".to_string(),
+                    },
+                ),
+            ]);
+            profile.access_kind = Some(access_kind);
+            profile.mcp_governance = Some(ConnectionMcpGovernance {
+                enabled: true,
+                policy_bindings: vec![
+                    ConnectionMcpPolicyBinding {
+                        actor_id: "claude-desktop".to_string(),
+                        role_ids: vec!["analyst".to_string(), "operator".to_string()],
+                        policy_ids: vec!["read-and-ask".to_string()],
+                    },
+                    ConnectionMcpPolicyBinding {
+                        actor_id: "ci-bot".to_string(),
+                        role_ids: vec![],
+                        policy_ids: vec!["deny-all".to_string(), "read-only".to_string()],
+                    },
+                ],
+            });
+            profile.read_only_flag = true;
+            profile.environment = Some(ConnectionEnvironment::Production);
+            profile.navigator_view = NavigatorView::Compact;
+            profile.show_all_databases = false;
+            profile
+        }
+
+        fn saved_hook_definition_id(runtime: &StorageRuntime) -> String {
+            let saved = save_hook_definitions(
+                runtime,
+                &[HookDefinitionSave {
+                    id: None,
+                    name: "notify".to_string(),
+                    hook: command_hook("echo notify"),
+                }],
+                &[],
+            )
+            .expect("save hook definition");
+            saved["notify"].id.clone().expect("generated definition id")
+        }
+
+        fn saved_auth_profile(runtime: &StorageRuntime) -> AuthProfile {
+            let auth_profile = AuthProfile {
+                id: Uuid::new_v4(),
+                name: "corp sso".to_string(),
+                provider_id: "aws-sso".to_string(),
+                fields: HashMap::from([("region".to_string(), "eu-west-1".to_string())]),
+                secret_fields: HashMap::new(),
+                enabled: false,
+                read_only: false,
+                dangling_origin: None,
+            };
+            save_auth_profiles(runtime, std::slice::from_ref(&auth_profile))
+                .expect("save auth profile");
+            auth_profile
+        }
+
+        #[test]
+        fn connection_profile_through_a_proxy_round_trips_with_the_proxy_profile_id() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let proxy_profile = proxy(ProxyKind::Socks5, ProxyAuth::None, None, true);
+            save_proxy_profiles(&writer, std::slice::from_ref(&proxy_profile)).expect("save proxy");
+            let auth_profile = saved_auth_profile(&writer);
+            let definition_id = saved_hook_definition_id(&writer);
+
+            let profile = full_profile(
+                &definition_id,
+                AccessKind::Proxy {
+                    proxy_profile_id: proxy_profile.id,
+                },
+                Some(proxy_profile.id),
+                auth_profile.id,
+            );
+            save_profiles(&writer, std::slice::from_ref(&profile)).expect("save profile");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.profiles, vec![profile]);
+            assert_eq!(loaded.proxy_profiles, vec![proxy_profile]);
+            assert_eq!(loaded.auth_profiles.len(), 1);
+            assert_eq!(loaded.auth_profiles[0].id, auth_profile.id);
+        }
+
+        #[test]
+        fn connection_profile_through_an_ssh_tunnel_round_trips_with_both_references() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let ssh_tunnel = tunnel(
+                SshAuthMethod::PrivateKey {
+                    key_path: Some("/keys/bastion".into()),
+                },
+                Some("prod-bastion"),
+                "bastion",
+            );
+            save_ssh_tunnels(&writer, std::slice::from_ref(&ssh_tunnel)).expect("save tunnel");
+            let auth_profile = saved_auth_profile(&writer);
+            let definition_id = saved_hook_definition_id(&writer);
+
+            let profile = full_profile(
+                &definition_id,
+                AccessKind::Ssh {
+                    ssh_tunnel_profile_id: ssh_tunnel.id,
+                },
+                None,
+                auth_profile.id,
+            );
+            save_profiles(&writer, std::slice::from_ref(&profile)).expect("save profile");
+
+            let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
+            assert_eq!(loaded.profiles, vec![profile]);
+            assert_eq!(loaded.ssh_tunnels, vec![ssh_tunnel]);
+            assert_eq!(loaded.auth_profiles.len(), 1);
+            assert_eq!(loaded.auth_profiles[0].id, auth_profile.id);
+        }
     }
 }
