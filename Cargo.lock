@@ -3847,6 +3847,7 @@ dependencies = [
  "dbml-rs",
  "log",
  "petgraph",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

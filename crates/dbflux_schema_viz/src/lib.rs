@@ -1,4 +1,5 @@
 pub mod dbml;
+pub mod designer;
 pub mod graph;
 pub mod layout;
 pub mod sql;
