@@ -47,6 +47,9 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
+mod selected_schema;
+
+use self::selected_schema::SelectedSchemaSession;
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
@@ -1264,11 +1267,13 @@ impl PostgresDriver {
         let notices = NoticeBuffer::default();
 
         if ssl_mode == PgSslMode::Disable {
-            let client = connect_client(&uri, NoTls, &notices)
+            let mut client = connect_client(&uri, NoTls, &notices)
                 .map_err(|e| format_pg_uri_error(&e, base_uri))?;
 
             let cancel_token = client.cancel_token();
             log::info!("[CONNECT] PostgreSQL connection established via URI");
+
+            let selected_schema = SelectedSchemaSession::capture(&mut client);
 
             return Ok(Box::new(PostgresConnection {
                 client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
@@ -1277,6 +1282,7 @@ impl PostgresDriver {
                 cancel_token,
                 active_query: Arc::new(RwLock::new(None)),
                 cancel_state: Arc::default(),
+                selected_schema,
             }));
         }
 
@@ -1285,7 +1291,7 @@ impl PostgresDriver {
             &tls_files,
         )?);
 
-        let client = match connect_client(&uri, tls, &notices) {
+        let mut client = match connect_client(&uri, tls, &notices) {
             Ok(c) => c,
             Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
                 log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
@@ -1298,6 +1304,8 @@ impl PostgresDriver {
         let cancel_token = client.cancel_token();
         log::info!("[CONNECT] PostgreSQL connection established via URI");
 
+        let selected_schema = SelectedSchemaSession::capture(&mut client);
+
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
@@ -1305,6 +1313,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema,
         }))
     }
 
@@ -1321,10 +1330,12 @@ impl PostgresDriver {
         );
 
         let notices = NoticeBuffer::default();
-        let client = connect_postgres(params, &notices)?;
+        let mut client = connect_postgres(params, &notices)?;
 
         let cancel_token = client.cancel_token();
         log::info!("Successfully connected to {}:{}", params.host, params.port);
+
+        let selected_schema = SelectedSchemaSession::capture(&mut client);
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
@@ -1333,6 +1344,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema,
         }))
     }
 
@@ -1359,7 +1371,7 @@ impl PostgresDriver {
         let phase_start = Instant::now();
 
         let notices = NoticeBuffer::default();
-        let client = connect_postgres(
+        let mut client = connect_postgres(
             &PostgresConnectParams {
                 host: "127.0.0.1",
                 port: local_port,
@@ -1387,6 +1399,8 @@ impl PostgresDriver {
             ssh_host
         );
 
+        let selected_schema = SelectedSchemaSession::capture(&mut client);
+
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
@@ -1394,6 +1408,7 @@ impl PostgresDriver {
             cancel_token,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
+            selected_schema,
         }))
     }
 }
@@ -1506,6 +1521,7 @@ pub struct PostgresConnection {
     cancel_token: PgCancelToken,
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_state: Arc<CancelState>,
+    selected_schema: SelectedSchemaSession,
 }
 
 struct PostgresCancelHandle {
@@ -2152,6 +2168,8 @@ impl Connection for PostgresConnection {
         // block) raise no notice on success, and an error result drops the
         // notices, so the drained buffer holds only the user's statements.
         self.notices.clear();
+
+        self.selected_schema.apply(&mut client, req)?;
 
         let routed = if req.read_only.is_required() {
             Some(execute_read_only_request(
