@@ -5792,6 +5792,7 @@ settings:
     error:
       host_and_user_required: 호스트와 사용자는 필수입니다
       save_failed: "SSH 터널 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "SSH 터널 프로필을 삭제하지 못했습니다: %{error}"
   proxies:
     group:
       authentication: "인증"
@@ -5828,6 +5829,7 @@ settings:
       disabled_caption: "끔"
     error:
       save_failed: "프록시 프로필을 저장하지 못했습니다: %{error}"
+      delete_failed: "프록시 프로필을 삭제하지 못했습니다: %{error}"
     action:
       save: 저장
       import: "가져오기"

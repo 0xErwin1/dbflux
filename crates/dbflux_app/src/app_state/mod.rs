@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 mod bootstrap;
 
+use crate::access_write::{AccessWrite, AccessWriteAudit, AccessWriteKind, AccessWriteState};
 use crate::auth_provider_registry::{AuthProviderRegistry, RegistryAuthProviderWrapper};
 use crate::config_loader::EditableGlobalHook;
 use crate::rpc_services::ExternalDriverDiagnostic;
@@ -125,6 +126,7 @@ pub struct AppState {
     history_manager: crate::history_manager_sqlite::HistoryManager,
     scripts_directory: Option<ScriptsDirectory>,
     storage_runtime: StorageRuntime,
+    access_writes: AccessWriteState,
     audit_service: dbflux_audit::AuditService,
     /// Session-scoped cache for metric catalog data (namespaces + metrics pages).
     ///
@@ -1459,6 +1461,17 @@ impl AppState {
     }
 
     pub fn save_profiles(&self) {
+        // A connection profile holds foreign keys to proxy and tunnel rows. A
+        // save asked for while one of those rows is still being written waits
+        // for it, or the profile row would be rejected for pointing at a row
+        // that is not stored yet.
+        if self.access_writes.outstanding_saves > 0 {
+            self.access_writes
+                .profiles_save_waiting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+
         if let Err(e) = crate::config_loader::save_profiles(
             &self.storage_runtime,
             &self.facade.profiles.profiles,
@@ -1467,40 +1480,105 @@ impl AppState {
         }
     }
 
-    // --- SshTunnelManager ---
+    // --- Proxy and SSH tunnel storage writes ---
 
-    pub fn add_ssh_tunnel(&mut self, tunnel: SshTunnelProfile) {
-        let tunnel_name = tunnel.name.clone();
-        let tunnel_id = tunnel.id.to_string();
-        self.facade.ssh_tunnels.items.push(tunnel.clone());
-        let save_result = crate::config_loader::save_ssh_tunnels(
-            &self.storage_runtime,
-            &self.facade.ssh_tunnels.items,
-        );
+    /// Hands every later proxy and SSH tunnel storage write to `sink` instead
+    /// of running it on the calling thread. The in-memory lists change
+    /// exactly as before; only the storage write moves. Until this is called,
+    /// writes are synchronous, which is what bootstrap and non-UI callers rely
+    /// on.
+    pub fn defer_access_writes(&mut self, sink: Arc<dyn crate::access_write::AccessWriteSink>) {
+        self.access_writes.sink = Some(sink);
+    }
 
-        let (outcome, error_msg) = match &save_result {
+    pub fn access_writes_are_deferred(&self) -> bool {
+        self.access_writes.sink.is_some()
+    }
+
+    /// Stores `write` through the sink, or on the calling thread when none is
+    /// installed. Without a sink the outcome is recorded at once.
+    fn submit_access_write(&mut self, write: crate::access_write::AccessWrite) {
+        if let Some(sink) = self.access_writes.sink.clone() {
+            if write.is_save() {
+                self.access_writes.outstanding_saves += 1;
+            }
+            sink.submit(write);
+            return;
+        }
+
+        let result = write.apply(&self.storage_runtime);
+        if let Err(e) = &result {
+            log::error!("Failed to store {}: {}", write.audit().object_type, e);
+        }
+        self.record_access_write_event(&write, &result);
+    }
+
+    /// Records the outcome of a write handed to the sink. The writer calls this
+    /// on the foreground once the write has finished, whether it stored the
+    /// profile or failed; the audit event carries that result.
+    ///
+    /// Connection profiles saved while the write was outstanding are saved
+    /// here, once no save is left outstanding.
+    pub fn finish_access_write(
+        &mut self,
+        write: &crate::access_write::AccessWrite,
+        result: &Result<(), dbflux_storage::error::StorageError>,
+    ) {
+        self.record_access_write_event(write, result);
+
+        if write.is_save() {
+            self.access_writes.outstanding_saves =
+                self.access_writes.outstanding_saves.saturating_sub(1);
+        }
+
+        if self.access_writes.outstanding_saves == 0
+            && self
+                .access_writes
+                .profiles_save_waiting
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.save_profiles();
+        }
+    }
+
+    fn record_access_write_event(
+        &self,
+        write: &crate::access_write::AccessWrite,
+        result: &Result<(), dbflux_storage::error::StorageError>,
+    ) {
+        let (outcome, error_msg) = match result {
             Ok(()) => (EventOutcome::Success, None),
             Err(e) => (EventOutcome::Failure, Some(e.to_string())),
         };
+        let audit = write.audit();
 
         self.record_config_event(
             outcome,
-            CONFIG_CREATE,
-            "ssh_tunnel_profile",
-            tunnel_id,
-            format!("Created SSH tunnel '{}'", tunnel_name),
+            audit.action,
+            audit.object_type,
+            audit.object_id.clone(),
+            audit.summary.clone(),
             error_msg,
         );
+    }
 
-        if let Err(e) = save_result {
-            log::error!("Failed to save SSH tunnel profiles: {}", e);
-        }
+    // --- SshTunnelManager ---
+
+    pub fn add_ssh_tunnel(&mut self, tunnel: SshTunnelProfile) {
+        self.facade.ssh_tunnels.items.push(tunnel.clone());
+        self.submit_access_write(ssh_tunnel_write(tunnel, CONFIG_CREATE, "Created"));
     }
 
     /// Clears a removed proxy or SSH tunnel from every connection profile
     /// that uses it, then saves the profiles. Without this, the next profile
     /// save writes the removed id back and its foreign key rejects the row.
     /// `clear` returns whether it changed the profile.
+    ///
+    /// The row delete may still be waiting for its turn when the profiles are
+    /// saved. Both orders end the same: the profiles saved here no longer
+    /// reference the id, and the foreign keys are ON DELETE SET NULL, so a
+    /// delete that comes first nulls the stored reference the save then
+    /// writes as null again.
     fn clear_access_references(&mut self, mut clear: impl FnMut(&mut ConnectionProfile) -> bool) {
         let mut changed = false;
         for profile in self.profiles_mut() {
@@ -1514,30 +1592,18 @@ impl AppState {
     #[allow(dead_code)]
     pub fn remove_ssh_tunnel(&mut self, idx: usize) -> Option<SshTunnelProfile> {
         let removed = self.facade.remove_ssh_tunnel(idx)?;
-        let tunnel_name = removed.name.clone();
-        let tunnel_id = removed.id.to_string();
 
-        // `save_ssh_tunnels` only upserts the remaining tunnels, so the
-        // removed row has to be deleted explicitly or it reappears on restart.
-        let save_result = self.storage_runtime.ssh_tunnels().delete(&tunnel_id);
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-        };
-
-        self.record_config_event(
-            outcome,
-            CONFIG_DELETE,
-            "ssh_tunnel_profile",
-            tunnel_id,
-            format!("Deleted SSH tunnel '{}'", tunnel_name),
-            error_msg,
-        );
-
-        if let Err(e) = save_result {
-            log::error!("Failed to delete SSH tunnel profile: {}", e);
-        }
+        // Saving only upserts a profile, so the removed row has to be deleted
+        // explicitly or it reappears on restart.
+        self.submit_access_write(AccessWrite::new(
+            AccessWriteKind::DeleteSshTunnel(removed.id),
+            AccessWriteAudit {
+                action: CONFIG_DELETE,
+                object_type: "ssh_tunnel_profile",
+                object_id: removed.id.to_string(),
+                summary: format!("Deleted SSH tunnel '{}'", removed.name),
+            },
+        ));
 
         let removed_id = removed.id;
         self.clear_access_references(|profile| {
@@ -1556,8 +1622,6 @@ impl AppState {
 
     #[allow(dead_code)]
     pub fn update_ssh_tunnel(&mut self, tunnel: SshTunnelProfile) {
-        let tunnel_name = tunnel.name.clone();
-        let tunnel_id = tunnel.id.to_string();
         if let Some(existing) = self
             .facade
             .ssh_tunnels
@@ -1566,87 +1630,31 @@ impl AppState {
             .find(|t| t.id == tunnel.id)
         {
             *existing = tunnel.clone();
-            let save_result = crate::config_loader::save_ssh_tunnels(
-                &self.storage_runtime,
-                &self.facade.ssh_tunnels.items,
-            );
-
-            let (outcome, error_msg) = match &save_result {
-                Ok(()) => (EventOutcome::Success, None),
-                Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-            };
-
-            self.record_config_event(
-                outcome,
-                CONFIG_UPDATE,
-                "ssh_tunnel_profile",
-                tunnel_id,
-                format!("Updated SSH tunnel '{}'", tunnel_name),
-                error_msg,
-            );
-
-            if let Err(e) = save_result {
-                log::error!("Failed to save SSH tunnel profiles: {}", e);
-            }
+            self.submit_access_write(ssh_tunnel_write(tunnel, CONFIG_UPDATE, "Updated"));
         }
     }
 
     // --- ProxyManager ---
 
     pub fn add_proxy(&mut self, proxy: dbflux_core::ProxyProfile) {
-        let proxy_name = proxy.name.clone();
-        let proxy_id = proxy.id.to_string();
         self.facade.proxies.items.push(proxy.clone());
-        let save_result = crate::config_loader::save_proxy_profiles(
-            &self.storage_runtime,
-            &self.facade.proxies.items,
-        );
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-        };
-
-        self.record_config_event(
-            outcome,
-            CONFIG_CREATE,
-            "proxy_profile",
-            proxy_id,
-            format!("Created proxy '{}'", proxy_name),
-            error_msg,
-        );
-
-        if let Err(e) = save_result {
-            log::error!("Failed to save proxy profiles: {}", e);
-        }
+        self.submit_access_write(proxy_write(proxy, CONFIG_CREATE, "Created"));
     }
 
     pub fn remove_proxy(&mut self, idx: usize) -> Option<dbflux_core::ProxyProfile> {
         let removed = self.facade.remove_proxy(idx)?;
-        let proxy_name = removed.name.clone();
-        let proxy_id = removed.id.to_string();
 
-        // `save_proxy_profiles` only upserts the remaining proxies, so the
-        // removed row has to be deleted explicitly or it reappears on restart.
-        let save_result = self.storage_runtime.proxy_profiles().delete(&proxy_id);
-
-        let (outcome, error_msg) = match &save_result {
-            Ok(()) => (EventOutcome::Success, None),
-            Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-        };
-
-        self.record_config_event(
-            outcome,
-            CONFIG_DELETE,
-            "proxy_profile",
-            proxy_id,
-            format!("Deleted proxy '{}'", proxy_name),
-            error_msg,
-        );
-
-        if let Err(e) = save_result {
-            log::error!("Failed to delete proxy profile: {}", e);
-        }
+        // Saving only upserts a profile, so the removed row has to be deleted
+        // explicitly or it reappears on restart.
+        self.submit_access_write(AccessWrite::new(
+            AccessWriteKind::DeleteProxy(removed.id),
+            AccessWriteAudit {
+                action: CONFIG_DELETE,
+                object_type: "proxy_profile",
+                object_id: removed.id.to_string(),
+                summary: format!("Deleted proxy '{}'", removed.name),
+            },
+        ));
 
         let removed_id = removed.id;
         self.clear_access_references(|profile| {
@@ -1669,8 +1677,6 @@ impl AppState {
     }
 
     pub fn update_proxy(&mut self, proxy: dbflux_core::ProxyProfile) {
-        let proxy_name = proxy.name.clone();
-        let proxy_id = proxy.id.to_string();
         if let Some(existing) = self
             .facade
             .proxies
@@ -1679,28 +1685,7 @@ impl AppState {
             .find(|p| p.id == proxy.id)
         {
             *existing = proxy.clone();
-            let save_result = crate::config_loader::save_proxy_profiles(
-                &self.storage_runtime,
-                &self.facade.proxies.items,
-            );
-
-            let (outcome, error_msg) = match &save_result {
-                Ok(()) => (EventOutcome::Success, None),
-                Err(e) => (EventOutcome::Failure, Some(e.to_string())),
-            };
-
-            self.record_config_event(
-                outcome,
-                CONFIG_UPDATE,
-                "proxy_profile",
-                proxy_id,
-                format!("Updated proxy '{}'", proxy_name),
-                error_msg,
-            );
-
-            if let Err(e) = save_result {
-                log::error!("Failed to save proxy profiles: {}", e);
-            }
+            self.submit_access_write(proxy_write(proxy, CONFIG_UPDATE, "Updated"));
         }
     }
 
@@ -3775,6 +3760,36 @@ pub struct CancelMessages {
     pub unsupported: fn(driver: &str) -> String,
     /// The cancel could not be sent now (arguments: driver name, error).
     pub not_sent: fn(driver: &str, error: &str) -> String,
+}
+
+fn proxy_write(
+    proxy: dbflux_core::ProxyProfile,
+    action: dbflux_core::observability::AuditAction,
+    verb: &str,
+) -> AccessWrite {
+    let audit = AccessWriteAudit {
+        action,
+        object_type: "proxy_profile",
+        object_id: proxy.id.to_string(),
+        summary: format!("{verb} proxy '{}'", proxy.name),
+    };
+
+    AccessWrite::new(AccessWriteKind::SaveProxy(proxy), audit)
+}
+
+fn ssh_tunnel_write(
+    tunnel: SshTunnelProfile,
+    action: dbflux_core::observability::AuditAction,
+    verb: &str,
+) -> AccessWrite {
+    let audit = AccessWriteAudit {
+        action,
+        object_type: "ssh_tunnel_profile",
+        object_id: tunnel.id.to_string(),
+        summary: format!("{verb} SSH tunnel '{}'", tunnel.name),
+    };
+
+    AccessWrite::new(AccessWriteKind::SaveSshTunnel(tunnel), audit)
 }
 
 fn record_cancel_failure(sink: &CancelFailureSink, driver: String, error: String) {

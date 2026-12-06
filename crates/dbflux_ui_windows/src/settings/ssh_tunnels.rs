@@ -4,7 +4,6 @@ use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{SshAuthMethod, SshTunnelProfile};
 use dbflux_ui_base::AppStateChanged;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
-use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::*;
 use uuid::Uuid;
 
@@ -347,20 +346,6 @@ impl SshTunnelsSection {
 
             cx.emit(AppStateChanged);
         });
-
-        let runtime = self.app_state.read(cx).storage_runtime();
-        if let Err(e) = dbflux_app::config_loader::save_ssh_tunnels(
-            runtime,
-            self.app_state.read(cx).ssh_tunnels(),
-        ) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("settings.ssh_tunnels.error.save_failed", error = e),
-                ),
-                cx,
-            );
-        }
 
         self.ssh_selected_idx = self
             .app_state

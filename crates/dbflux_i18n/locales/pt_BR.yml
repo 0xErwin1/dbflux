@@ -5786,6 +5786,7 @@ settings:
     error:
       host_and_user_required: O host e o usuário são obrigatórios
       save_failed: "Falha ao salvar os perfis de túnel SSH: %{error}"
+      delete_failed: "Falha ao excluir o perfil de túnel SSH: %{error}"
   proxies:
     group:
       authentication: "Autenticação"
@@ -5822,6 +5823,7 @@ settings:
       disabled_caption: "desl."
     error:
       save_failed: "Falha ao salvar os perfis de proxy: %{error}"
+      delete_failed: "Falha ao excluir o perfil de proxy: %{error}"
     action:
       save: Salvar
       import: "Importar"

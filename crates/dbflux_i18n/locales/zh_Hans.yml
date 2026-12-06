@@ -5793,6 +5793,7 @@ settings:
     error:
       host_and_user_required: 主机和用户为必填项
       save_failed: "保存 SSH 隧道配置失败：%{error}"
+      delete_failed: "删除 SSH 隧道配置失败：%{error}"
   proxies:
     group:
       authentication: "认证"
@@ -5829,6 +5830,7 @@ settings:
       disabled_caption: 关
     error:
       save_failed: "保存代理配置失败：%{error}"
+      delete_failed: "删除代理配置失败：%{error}"
     action:
       save: 保存
       import: "导入"

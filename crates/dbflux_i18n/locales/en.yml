@@ -5793,6 +5793,7 @@ settings:
     error:
       host_and_user_required: Host and user are required
       save_failed: "Failed to save SSH tunnel profiles: %{error}"
+      delete_failed: "Failed to delete the SSH tunnel profile: %{error}"
   proxies:
     group:
       authentication: "Authentication"
@@ -5829,6 +5830,7 @@ settings:
       disabled_caption: "off"
     error:
       save_failed: "Failed to save proxy profiles: %{error}"
+      delete_failed: "Failed to delete the proxy profile: %{error}"
     action:
       save: Save
       import: "Import"

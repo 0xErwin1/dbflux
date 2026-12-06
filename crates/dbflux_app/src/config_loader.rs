@@ -997,46 +997,94 @@ pub fn save_proxy_profiles(
     let repo = runtime.proxy_profiles();
 
     for profile in profiles {
-        let kind_str = match profile.kind {
-            dbflux_core::ProxyKind::Http => "Http",
-            dbflux_core::ProxyKind::Https => "Https",
-            dbflux_core::ProxyKind::Socks5 => "Socks5",
-        };
-
-        let dto = dbflux_storage::repositories::proxy_profiles::ProxyProfileDto {
-            id: profile.id.to_string(),
-            name: profile.name.clone(),
-            kind: kind_str.to_string(),
-            host: profile.host.clone(),
-            port: profile.port as i32,
-            auth_kind: match &profile.auth {
-                dbflux_core::ProxyAuth::None => "none".to_string(),
-                dbflux_core::ProxyAuth::Basic { .. } => "basic".to_string(),
-            },
-            no_proxy: profile.no_proxy.clone(),
-            enabled: profile.enabled,
-            save_secret: profile.save_secret,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-
-        // Convert ProxyAuth to ProxyAuthDto for child table
-        let auth_dto = match &profile.auth {
-            dbflux_core::ProxyAuth::Basic { username } => {
-                Some(dbflux_storage::repositories::proxy_auth::ProxyAuthDto {
-                    proxy_profile_id: profile.id.to_string(),
-                    username: Some(username.clone()),
-                    domain: None,
-                    password_secret_ref: None,
-                })
-            }
-            dbflux_core::ProxyAuth::None => None,
-        };
-
-        repo.upsert(&dto, auth_dto.as_ref())?;
+        save_proxy_profile_to(&repo, profile)?;
     }
 
     Ok(())
+}
+
+/// Upserts one proxy profile with its auth row. Never deletes anything.
+pub fn save_proxy_profile(
+    runtime: &StorageRuntime,
+    profile: &ProxyProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    save_proxy_profile_to(&runtime.proxy_profiles(), profile)
+}
+
+/// [`save_proxy_profile`] through a connection of its own to the database at
+/// `db_path`: the repository connection of a [`StorageRuntime`] cannot leave
+/// the thread that owns it, so a write made on a background thread opens its
+/// own.
+pub fn save_proxy_profile_at(
+    db_path: &std::path::Path,
+    profile: &ProxyProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?;
+
+    save_proxy_profile_to(&repo, profile)
+}
+
+/// Deletes the proxy profile row `id` and, by cascade, its auth row.
+pub fn delete_proxy_profile(
+    runtime: &StorageRuntime,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    runtime.proxy_profiles().delete(&id.to_string())
+}
+
+/// [`delete_proxy_profile`] through a connection of its own to `db_path`.
+pub fn delete_proxy_profile_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?
+        .delete(&id.to_string())
+}
+
+/// The repository upsert writes the profile row and its auth row in one
+/// transaction.
+fn save_proxy_profile_to(
+    repo: &dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository,
+    profile: &ProxyProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let kind_str = match profile.kind {
+        dbflux_core::ProxyKind::Http => "Http",
+        dbflux_core::ProxyKind::Https => "Https",
+        dbflux_core::ProxyKind::Socks5 => "Socks5",
+    };
+
+    let dto = dbflux_storage::repositories::proxy_profiles::ProxyProfileDto {
+        id: profile.id.to_string(),
+        name: profile.name.clone(),
+        kind: kind_str.to_string(),
+        host: profile.host.clone(),
+        port: profile.port as i32,
+        auth_kind: match &profile.auth {
+            dbflux_core::ProxyAuth::None => "none".to_string(),
+            dbflux_core::ProxyAuth::Basic { .. } => "basic".to_string(),
+        },
+        no_proxy: profile.no_proxy.clone(),
+        enabled: profile.enabled,
+        save_secret: profile.save_secret,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Convert ProxyAuth to ProxyAuthDto for child table
+    let auth_dto = match &profile.auth {
+        dbflux_core::ProxyAuth::Basic { username } => {
+            Some(dbflux_storage::repositories::proxy_auth::ProxyAuthDto {
+                proxy_profile_id: profile.id.to_string(),
+                username: Some(username.clone()),
+                domain: None,
+                password_secret_ref: None,
+            })
+        }
+        dbflux_core::ProxyAuth::None => None,
+    };
+
+    repo.upsert(&dto, auth_dto.as_ref())
 }
 
 pub fn save_ssh_tunnels(
@@ -1046,51 +1094,99 @@ pub fn save_ssh_tunnels(
     let repo = runtime.ssh_tunnels();
 
     for tunnel in tunnels {
-        let auth_method_str = match &tunnel.config.auth_method {
-            dbflux_core::SshAuthMethod::PrivateKey { .. } => "key",
-            dbflux_core::SshAuthMethod::Password => "password",
-        };
-
-        let dto = dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileDto {
-            id: tunnel.id.to_string(),
-            name: tunnel.name.clone(),
-            host: tunnel.config.host.clone(),
-            port: tunnel.config.port as i32,
-            user: tunnel.config.user.clone(),
-            auth_method: auth_method_str.to_string(),
-            key_path: None,
-            passphrase_secret_ref: None,
-            password_secret_ref: None,
-            save_secret: tunnel.save_secret,
-            ssh_config_host: tunnel.config.ssh_config_host.clone(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-
-        // Convert SshAuthMethod to SshTunnelAuthDto for child table
-        let auth_dto = match &tunnel.config.auth_method {
-            dbflux_core::SshAuthMethod::PrivateKey { key_path } => Some(
-                dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
-                    ssh_tunnel_profile_id: tunnel.id.to_string(),
-                    key_path: key_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    password_secret_ref: None,
-                    passphrase_secret_ref: None,
-                },
-            ),
-            dbflux_core::SshAuthMethod::Password => Some(
-                dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
-                    ssh_tunnel_profile_id: tunnel.id.to_string(),
-                    key_path: None,
-                    password_secret_ref: Some("dbflux:secret:ssh:password:placeholder".to_string()),
-                    passphrase_secret_ref: None,
-                },
-            ),
-        };
-
-        repo.upsert(&dto, auth_dto.as_ref())?;
+        save_ssh_tunnel_to(&repo, tunnel)?;
     }
 
     Ok(())
+}
+
+/// Upserts one SSH tunnel profile with its auth row. Never deletes anything.
+pub fn save_ssh_tunnel(
+    runtime: &StorageRuntime,
+    tunnel: &SshTunnelProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    save_ssh_tunnel_to(&runtime.ssh_tunnels(), tunnel)
+}
+
+/// [`save_ssh_tunnel`] through a connection of its own to the database at
+/// `db_path`, for a background thread.
+pub fn save_ssh_tunnel_at(
+    db_path: &std::path::Path,
+    tunnel: &SshTunnelProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let repo =
+        dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository::open_at(
+            db_path,
+        )?;
+
+    save_ssh_tunnel_to(&repo, tunnel)
+}
+
+/// Deletes the SSH tunnel profile row `id` and, by cascade, its auth row.
+pub fn delete_ssh_tunnel(
+    runtime: &StorageRuntime,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    runtime.ssh_tunnels().delete(&id.to_string())
+}
+
+/// [`delete_ssh_tunnel`] through a connection of its own to `db_path`.
+pub fn delete_ssh_tunnel_at(
+    db_path: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository::open_at(db_path)?
+        .delete(&id.to_string())
+}
+
+/// The repository upsert writes the profile row and its auth row in one
+/// transaction.
+fn save_ssh_tunnel_to(
+    repo: &dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository,
+    tunnel: &SshTunnelProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let auth_method_str = match &tunnel.config.auth_method {
+        dbflux_core::SshAuthMethod::PrivateKey { .. } => "key",
+        dbflux_core::SshAuthMethod::Password => "password",
+    };
+
+    let dto = dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileDto {
+        id: tunnel.id.to_string(),
+        name: tunnel.name.clone(),
+        host: tunnel.config.host.clone(),
+        port: tunnel.config.port as i32,
+        user: tunnel.config.user.clone(),
+        auth_method: auth_method_str.to_string(),
+        key_path: None,
+        passphrase_secret_ref: None,
+        password_secret_ref: None,
+        save_secret: tunnel.save_secret,
+        ssh_config_host: tunnel.config.ssh_config_host.clone(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Convert SshAuthMethod to SshTunnelAuthDto for child table
+    let auth_dto = match &tunnel.config.auth_method {
+        dbflux_core::SshAuthMethod::PrivateKey { key_path } => Some(
+            dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
+                ssh_tunnel_profile_id: tunnel.id.to_string(),
+                key_path: key_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                password_secret_ref: None,
+                passphrase_secret_ref: None,
+            },
+        ),
+        dbflux_core::SshAuthMethod::Password => Some(
+            dbflux_storage::repositories::ssh_tunnel_auth::SshTunnelAuthDto {
+                ssh_tunnel_profile_id: tunnel.id.to_string(),
+                key_path: None,
+                password_secret_ref: Some("dbflux:secret:ssh:password:placeholder".to_string()),
+                passphrase_secret_ref: None,
+            },
+        ),
+    };
+
+    repo.upsert(&dto, auth_dto.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -4253,9 +4349,10 @@ mod tests {
     mod round_trips {
         use super::command_hook;
         use crate::config_loader::{
-            HookDefinitionSave, load_config, save_auth_profiles, save_driver_settings,
-            save_driver_settings_at, save_hook_definitions, save_profiles, save_proxy_profiles,
-            save_ssh_tunnels,
+            HookDefinitionSave, delete_proxy_profile_at, delete_ssh_tunnel_at, load_config,
+            save_auth_profiles, save_driver_settings, save_driver_settings_at,
+            save_hook_definitions, save_profiles, save_proxy_profile, save_proxy_profile_at,
+            save_proxy_profiles, save_ssh_tunnel, save_ssh_tunnel_at, save_ssh_tunnels,
         };
         use dbflux_core::{
             AccessKind, AuthProfile, ConnectionEnvironment, ConnectionHookBindings,
@@ -4375,6 +4472,188 @@ mod tests {
             loaded.sort_by_key(|candidate| candidate.id);
             tunnels.sort_by_key(|candidate| candidate.id);
             assert_eq!(loaded, tunnels);
+        }
+
+        fn basic_proxy() -> ProxyProfile {
+            proxy(
+                ProxyKind::Socks5,
+                ProxyAuth::Basic {
+                    username: "svc-user".to_string(),
+                },
+                Some("localhost"),
+                true,
+            )
+        }
+
+        fn proxy_ids(runtime: &StorageRuntime) -> Vec<Uuid> {
+            let mut ids: Vec<Uuid> = load_config(&fresh_reader(runtime))
+                .expect("load configuration")
+                .proxy_profiles
+                .iter()
+                .map(|candidate| candidate.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        fn tunnel_ids(runtime: &StorageRuntime) -> Vec<Uuid> {
+            let mut ids: Vec<Uuid> = load_config(&fresh_reader(runtime))
+                .expect("load configuration")
+                .ssh_tunnels
+                .iter()
+                .map(|candidate| candidate.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+
+        #[test]
+        fn the_path_taking_proxy_save_stores_what_the_runtime_taking_one_stores() {
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+            let profile = basic_proxy();
+
+            save_proxy_profile(&by_runtime, &profile).expect("save by runtime");
+            save_proxy_profile_at(by_path.dbflux_db_path(), &profile).expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.proxy_profiles, vec![profile]);
+            assert_eq!(from_path.proxy_profiles, from_runtime.proxy_profiles);
+        }
+
+        /// Saving one profile writes that record only, and never deletes.
+        #[test]
+        fn saving_one_proxy_leaves_the_others_untouched() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let first = basic_proxy();
+            let second = proxy(ProxyKind::Http, ProxyAuth::None, None, true);
+            save_proxy_profiles(&writer, &[first.clone(), second.clone()]).expect("seed");
+
+            let mut renamed = first.clone();
+            renamed.name = "renamed".to_string();
+            save_proxy_profile_at(writer.dbflux_db_path(), &renamed).expect("save one");
+
+            let mut loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .proxy_profiles;
+            loaded.sort_by_key(|candidate| candidate.id);
+            let mut expected = vec![renamed, second];
+            expected.sort_by_key(|candidate| candidate.id);
+            assert_eq!(loaded, expected);
+        }
+
+        /// The auth row is written in the transaction of its profile: when the
+        /// auth row is refused, neither a new profile nor the edit of a stored
+        /// one is kept.
+        #[test]
+        fn a_proxy_and_its_auth_row_land_together_or_not_at_all() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let stored = basic_proxy();
+            save_proxy_profile_at(writer.dbflux_db_path(), &stored).expect("seed");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_proxy_auth BEFORE INSERT ON cfg_proxy_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install insert trigger");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_proxy_auth_edit BEFORE UPDATE ON cfg_proxy_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install update trigger");
+
+            let new_profile = basic_proxy();
+            assert!(save_proxy_profile_at(writer.dbflux_db_path(), &new_profile).is_err());
+            let mut edited = stored.clone();
+            edited.name = "edited".to_string();
+            assert!(save_proxy_profile_at(writer.dbflux_db_path(), &edited).is_err());
+
+            let loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .proxy_profiles;
+            assert_eq!(loaded, vec![stored]);
+        }
+
+        #[test]
+        fn deleting_a_proxy_by_path_removes_its_row_and_auth_row_only() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let doomed = basic_proxy();
+            let kept = basic_proxy();
+            save_proxy_profiles(&writer, &[doomed.clone(), kept.clone()]).expect("seed");
+
+            delete_proxy_profile_at(writer.dbflux_db_path(), doomed.id).expect("delete");
+
+            assert_eq!(proxy_ids(&writer), vec![kept.id]);
+            let auth = fresh_reader(&writer)
+                .proxy_profiles()
+                .get_auth(&doomed.id.to_string())
+                .expect("read auth");
+            assert!(auth.is_none(), "the auth row goes with its profile");
+        }
+
+        #[test]
+        fn the_path_taking_tunnel_save_stores_what_the_runtime_taking_one_stores() {
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+            let profile = tunnel(
+                SshAuthMethod::PrivateKey {
+                    key_path: Some("/keys/bastion".into()),
+                },
+                Some("prod-bastion"),
+                "bastion",
+            );
+
+            save_ssh_tunnel(&by_runtime, &profile).expect("save by runtime");
+            save_ssh_tunnel_at(by_path.dbflux_db_path(), &profile).expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.ssh_tunnels, vec![profile]);
+            assert_eq!(from_path.ssh_tunnels, from_runtime.ssh_tunnels);
+        }
+
+        #[test]
+        fn a_tunnel_and_its_auth_row_land_together_or_not_at_all() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let stored = tunnel(SshAuthMethod::Password, None, "stored");
+            save_ssh_tunnel_at(writer.dbflux_db_path(), &stored).expect("seed");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_tunnel_auth BEFORE INSERT ON cfg_ssh_tunnel_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install insert trigger");
+            dbflux_storage::test_support::execute_batch(
+                &writer,
+                "CREATE TRIGGER refuse_tunnel_auth_edit BEFORE UPDATE ON cfg_ssh_tunnel_auth \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install update trigger");
+
+            let new_profile = tunnel(SshAuthMethod::Password, None, "new");
+            assert!(save_ssh_tunnel_at(writer.dbflux_db_path(), &new_profile).is_err());
+            let mut edited = stored.clone();
+            edited.name = "edited".to_string();
+            assert!(save_ssh_tunnel_at(writer.dbflux_db_path(), &edited).is_err());
+
+            let loaded = load_config(&fresh_reader(&writer))
+                .expect("load")
+                .ssh_tunnels;
+            assert_eq!(loaded, vec![stored]);
+        }
+
+        #[test]
+        fn deleting_a_tunnel_by_path_removes_only_that_tunnel() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let doomed = tunnel(SshAuthMethod::Password, None, "doomed");
+            let kept = tunnel(SshAuthMethod::PrivateKey { key_path: None }, None, "kept");
+            save_ssh_tunnels(&writer, &[doomed.clone(), kept.clone()]).expect("seed");
+
+            delete_ssh_tunnel_at(writer.dbflux_db_path(), doomed.id).expect("delete");
+
+            assert_eq!(tunnel_ids(&writer), vec![kept.id]);
         }
 
         #[test]

@@ -5283,6 +5283,64 @@ mod ssh_config_host_tests {
         assert_eq!(saved.name, "alpha", "the profile is named after the alias");
     }
 
+    /// With the storage write off the foreground, "Save as tunnel" still
+    /// selects the new tunnel at once from the in-memory list; the row is
+    /// stored when the executor runs.
+    #[gpui::test]
+    fn save_as_tunnel_selects_the_new_tunnel_before_its_row_is_stored(cx: &mut TestAppContext) {
+        let _toast_host = init_test_runtime(cx);
+        let app_state = test_app_state(cx);
+        cx.update(|cx| {
+            dbflux_ui_base::access_writer::persist_access_writes_in_background(&app_state, cx);
+        });
+        let fixture = ssh_config_fixture("save-as-tunnel-deferred");
+        let window = open_ssh_form_window(app_state.clone(), cx);
+        inject_fixture_hosts(&window, &fixture, cx);
+
+        window
+            .update(cx, |manager, window, cx| {
+                manager.apply_ssh_config_host_index(1, window, cx);
+                manager.save_current_ssh_as_tunnel(cx);
+            })
+            .expect("save the aliased inline config as a tunnel");
+
+        let selected = window
+            .update(cx, |manager, _window, _cx| {
+                manager.access.selected_ssh_tunnel_id
+            })
+            .expect("read the selection")
+            .expect("the new tunnel is selected");
+        let listed = cx.update(|cx| {
+            app_state
+                .read(cx)
+                .ssh_tunnels()
+                .iter()
+                .any(|tunnel| tunnel.id == selected)
+        });
+        assert!(listed, "the selected tunnel is in the list at once");
+
+        let db_path = cx.update(|cx| {
+            app_state
+                .read(cx)
+                .storage_runtime()
+                .dbflux_db_path()
+                .to_path_buf()
+        });
+        let stored_tunnels = |path: &std::path::Path| {
+            let reader = StorageRuntime::for_path(path.to_path_buf()).expect("reopen database");
+            dbflux_app::config_loader::load_config(&reader)
+                .expect("load configuration")
+                .ssh_tunnels
+        };
+        assert!(stored_tunnels(&db_path).is_empty());
+
+        cx.run_until_parked();
+
+        let stored = stored_tunnels(&db_path);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, selected);
+    }
+
     /// The saved-tunnel selector keeps its previous behaviour: applying a
     /// manual tunnel fills the inline fields exactly and they validate, and
     /// clearing the selection resets the form (PRESERVE).

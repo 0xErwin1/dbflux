@@ -329,3 +329,362 @@ fn a_section_rebuilt_during_a_driver_write_holds_the_saved_values(cx: &mut TestA
     window.run_until_parked();
     assert_eq!(applied_interval(&app_state, window), Some(45));
 }
+
+// --- Proxies and SSH tunnels: the storage write runs off the foreground ---
+
+fn start_access_writer(app_state: &Entity<AppStateEntity>, window: &mut VisualTestContext) {
+    window.update(|_, cx| {
+        dbflux_ui_base::access_writer::persist_access_writes_in_background(app_state, cx);
+    });
+}
+
+fn db_path(
+    app_state: &Entity<AppStateEntity>,
+    window: &mut VisualTestContext,
+) -> std::path::PathBuf {
+    window.update(|_, cx| {
+        app_state
+            .read(cx)
+            .storage_runtime()
+            .dbflux_db_path()
+            .to_path_buf()
+    })
+}
+
+/// Counts every statement that stores a row of `table` (an insert, or the
+/// update an upsert falls back to), so a test can tell how many writes a
+/// single user action made.
+fn log_writes_to(table: &str, app_state: &Entity<AppStateEntity>, window: &mut VisualTestContext) {
+    dbflux_storage::test_support::execute_batch_at(
+        &db_path(app_state, window),
+        &format!(
+            "CREATE TABLE write_log (n INTEGER); \
+             CREATE TRIGGER log_insert AFTER INSERT ON {table} BEGIN INSERT INTO write_log VALUES (1); END; \
+             CREATE TRIGGER log_update AFTER UPDATE ON {table} BEGIN INSERT INTO write_log VALUES (1); END;"
+        ),
+    )
+    .expect("install the write log");
+}
+
+fn logged_writes(app_state: &Entity<AppStateEntity>, window: &mut VisualTestContext) -> usize {
+    dbflux_storage::test_support::query_column_at(
+        &db_path(app_state, window),
+        "SELECT n FROM write_log",
+        &[],
+    )
+    .expect("read the write log")
+    .len()
+}
+
+fn stored_config(
+    app_state: &Entity<AppStateEntity>,
+    window: &mut VisualTestContext,
+) -> dbflux_app::config_loader::LoadedConfig {
+    let reader = StorageRuntime::for_path(db_path(app_state, window)).expect("reopen database");
+
+    dbflux_app::config_loader::load_config(&reader).expect("load configuration")
+}
+
+fn unread_errors(app_state: &Entity<AppStateEntity>, window: &mut VisualTestContext) -> u32 {
+    window.update(|_, cx| app_state.read(cx).unread_error_count)
+}
+
+fn proxies_section(
+    settings: &Entity<SettingsCoordinator>,
+    window: &mut VisualTestContext,
+) -> Entity<crate::settings::proxies_section::ProxiesSection> {
+    window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::Proxies(section) => section.clone(),
+        _ => unreachable!("the proxies section is open"),
+    })
+}
+
+fn tunnels_section(
+    settings: &Entity<SettingsCoordinator>,
+    window: &mut VisualTestContext,
+) -> Entity<crate::settings::ssh_tunnels_section::SshTunnelsSection> {
+    window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::SshTunnels(section) => section.clone(),
+        _ => unreachable!("the SSH tunnels section is open"),
+    })
+}
+
+/// Fills the name of a new proxy and saves it, as the Save button does.
+fn save_new_proxy(
+    settings: &Entity<SettingsCoordinator>,
+    name: &str,
+    window: &mut VisualTestContext,
+) {
+    let section = proxies_section(settings, window);
+    window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section
+                .input_proxy_name
+                .update(cx, |input, cx| input.set_value(name, window, cx));
+            section.save_proxy(window, cx);
+        });
+    });
+}
+
+fn save_new_tunnel(
+    settings: &Entity<SettingsCoordinator>,
+    name: &str,
+    window: &mut VisualTestContext,
+) {
+    let section = tunnels_section(settings, window);
+    window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section
+                .input_tunnel_name
+                .update(cx, |input, cx| input.set_value(name, window, cx));
+            section.save_tunnel(window, cx);
+        });
+    });
+}
+
+fn request_transition_unparked(
+    settings: &Entity<SettingsCoordinator>,
+    target: SettingsSectionId,
+    window: &mut VisualTestContext,
+) {
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.request_section_transition(target, window, cx);
+        });
+    });
+}
+
+/// The list, the selection and the form are settled when the save returns,
+/// so leaving the section right away neither prompts nor loses the proxy,
+/// and the one write lands once the executor runs.
+#[gpui::test]
+fn saving_a_proxy_and_switching_away_at_once_does_not_prompt(cx: &mut TestAppContext) {
+    let (settings, app_state, window) = open_settings_at(SettingsSectionId::Proxies, cx);
+    start_access_writer(&app_state, window);
+    log_writes_to("cfg_proxy_profiles", &app_state, window);
+
+    save_new_proxy(&settings, "corp", window);
+
+    let section = proxies_section(&settings, window);
+    let (selected, proxy_count) = window.update(|_, cx| {
+        (
+            section.read(cx).proxy_selected_idx,
+            app_state.read(cx).proxies().len(),
+        )
+    });
+    assert_eq!(proxy_count, 1, "the list holds the proxy at once");
+    assert_eq!(selected, Some(0), "the saved proxy is selected by id");
+    assert!(stored_config(&app_state, window).proxy_profiles.is_empty());
+
+    request_transition_unparked(&settings, SettingsSectionId::About, window);
+    window.run_until_parked();
+
+    assert_eq!(active_section(window, &settings), SettingsSectionId::About);
+    assert!(!confirm_visible(&settings, window));
+    assert_eq!(stored_config(&app_state, window).proxy_profiles.len(), 1);
+    assert_eq!(
+        logged_writes(&app_state, window),
+        1,
+        "one write per user action"
+    );
+    assert_eq!(unread_errors(&app_state, window), 0);
+}
+
+#[gpui::test]
+fn editing_a_saved_proxy_makes_one_write(cx: &mut TestAppContext) {
+    let (settings, app_state, window) = open_settings_at(SettingsSectionId::Proxies, cx);
+    start_access_writer(&app_state, window);
+    save_new_proxy(&settings, "corp", window);
+    window.run_until_parked();
+    log_writes_to("cfg_proxy_profiles", &app_state, window);
+
+    let proxy = window.update(|_, cx| app_state.read(cx).proxies()[0].clone());
+    let section = proxies_section(&settings, window);
+    window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section.edit_proxy(&proxy, window, cx);
+            section
+                .input_proxy_name
+                .update(cx, |input, cx| input.set_value("corp renamed", window, cx));
+            section.save_proxy(window, cx);
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(logged_writes(&app_state, window), 1);
+    let stored = stored_config(&app_state, window).proxy_profiles;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].name, "corp renamed");
+}
+
+/// A failed write is reported once. The list keeps the proxy and the store
+/// does not have it; the screen stays as it was after a save.
+#[gpui::test]
+fn a_failed_proxy_write_is_reported_once_and_the_list_keeps_the_proxy(cx: &mut TestAppContext) {
+    let (settings, app_state, window) = open_settings_at(SettingsSectionId::Proxies, cx);
+    start_access_writer(&app_state, window);
+    dbflux_storage::test_support::execute_batch_at(
+        &db_path(&app_state, window),
+        "CREATE TRIGGER refuse_proxies BEFORE INSERT ON cfg_proxy_profiles \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .expect("install trigger");
+
+    save_new_proxy(&settings, "corp", window);
+    window.run_until_parked();
+
+    assert_eq!(unread_errors(&app_state, window), 1);
+    assert_eq!(window.update(|_, cx| app_state.read(cx).proxies().len()), 1);
+    assert!(stored_config(&app_state, window).proxy_profiles.is_empty());
+    let section = proxies_section(&settings, window);
+    let selected = window.update(|_, cx| section.read(cx).proxy_selected_idx);
+    assert_eq!(selected, Some(0));
+}
+
+#[gpui::test]
+fn saving_a_tunnel_and_switching_away_at_once_does_not_prompt(cx: &mut TestAppContext) {
+    let (settings, app_state, window) = open_settings_at(SettingsSectionId::SshTunnels, cx);
+    start_access_writer(&app_state, window);
+    log_writes_to("cfg_ssh_tunnel_profiles", &app_state, window);
+
+    save_new_tunnel(&settings, "bastion", window);
+
+    let section = tunnels_section(&settings, window);
+    let (selected, tunnel_count) = window.update(|_, cx| {
+        (
+            section.read(cx).ssh_selected_idx,
+            app_state.read(cx).ssh_tunnels().len(),
+        )
+    });
+    assert_eq!(tunnel_count, 1);
+    assert_eq!(selected, Some(0));
+    assert!(stored_config(&app_state, window).ssh_tunnels.is_empty());
+
+    request_transition_unparked(&settings, SettingsSectionId::About, window);
+    window.run_until_parked();
+
+    assert_eq!(active_section(window, &settings), SettingsSectionId::About);
+    assert!(!confirm_visible(&settings, window));
+    assert_eq!(stored_config(&app_state, window).ssh_tunnels.len(), 1);
+    assert_eq!(logged_writes(&app_state, window), 1);
+    assert_eq!(unread_errors(&app_state, window), 0);
+}
+
+/// Confirming the delete of a proxy that a connection profile uses: the
+/// profile ends without the proxy, the proxy row is gone, nothing failed.
+#[gpui::test]
+fn deleting_a_proxy_in_use_through_the_screen_settles_without_errors(cx: &mut TestAppContext) {
+    let (settings, app_state, window) = open_settings_at(SettingsSectionId::Proxies, cx);
+    start_access_writer(&app_state, window);
+    let proxy = dbflux_core::ProxyProfile::new("corp", dbflux_core::ProxyKind::Http);
+    let mut profile =
+        dbflux_core::ConnectionProfile::new("via proxy", dbflux_core::DbConfig::default_postgres());
+    profile.proxy_profile_id = Some(proxy.id);
+    profile.access_kind = Some(dbflux_core::access::AccessKind::Proxy {
+        proxy_profile_id: proxy.id,
+    });
+    window.update(|_, cx| {
+        app_state.update(cx, |state, _| {
+            state.add_proxy(proxy.clone());
+            state.add_profile_in_folder(profile.clone(), None);
+        });
+    });
+    window.run_until_parked();
+    assert_eq!(
+        stored_config(&app_state, window).profiles[0].proxy_profile_id,
+        Some(proxy.id)
+    );
+
+    let section = proxies_section(&settings, window);
+    window.update(|_, cx| {
+        section.update(cx, |section, cx| {
+            section.request_delete_proxy(proxy.id, cx);
+            section.confirm_delete_proxy(cx);
+        });
+    });
+    window.run_until_parked();
+
+    let stored = stored_config(&app_state, window);
+    assert!(stored.proxy_profiles.is_empty());
+    assert_eq!(stored.profiles.len(), 1);
+    assert_eq!(stored.profiles[0].proxy_profile_id, None);
+    assert_eq!(unread_errors(&app_state, window), 0);
+}
+
+#[gpui::test]
+fn editing_a_saved_tunnel_makes_one_write_and_keeps_the_selection(cx: &mut TestAppContext) {
+    let (settings, app_state, window) = open_settings_at(SettingsSectionId::SshTunnels, cx);
+    start_access_writer(&app_state, window);
+    save_new_tunnel(&settings, "bastion", window);
+    window.run_until_parked();
+    log_writes_to("cfg_ssh_tunnel_profiles", &app_state, window);
+
+    let tunnel = window.update(|_, cx| app_state.read(cx).ssh_tunnels()[0].clone());
+    let section = tunnels_section(&settings, window);
+    window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section.edit_tunnel(&tunnel, window, cx);
+            section.input_tunnel_name.update(cx, |input, cx| {
+                input.set_value("bastion renamed", window, cx)
+            });
+            section.save_tunnel(window, cx);
+        });
+    });
+    let selected = window.update(|_, cx| section.read(cx).ssh_selected_idx);
+    assert_eq!(selected, Some(0), "the edited tunnel is selected by id");
+
+    request_transition_unparked(&settings, SettingsSectionId::About, window);
+    window.run_until_parked();
+
+    assert_eq!(active_section(window, &settings), SettingsSectionId::About);
+    assert!(!confirm_visible(&settings, window));
+    assert_eq!(logged_writes(&app_state, window), 1);
+    let stored = stored_config(&app_state, window).ssh_tunnels;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].name, "bastion renamed");
+    assert_eq!(unread_errors(&app_state, window), 0);
+}
+
+#[gpui::test]
+fn deleting_a_tunnel_through_the_screen_makes_one_write_and_does_not_prompt(
+    cx: &mut TestAppContext,
+) {
+    let (settings, app_state, window) = open_settings_at(SettingsSectionId::SshTunnels, cx);
+    start_access_writer(&app_state, window);
+    save_new_tunnel(&settings, "bastion", window);
+    window.run_until_parked();
+    dbflux_storage::test_support::execute_batch_at(
+        &db_path(&app_state, window),
+        "CREATE TABLE write_log (n INTEGER); \
+         CREATE TRIGGER log_delete AFTER DELETE ON cfg_ssh_tunnel_profiles \
+         BEGIN INSERT INTO write_log VALUES (1); END;",
+    )
+    .expect("install the delete log");
+
+    let tunnel = window.update(|_, cx| app_state.read(cx).ssh_tunnels()[0].clone());
+    let section = tunnels_section(&settings, window);
+    window.update(|_, cx| {
+        section.update(cx, |section, cx| {
+            section.request_delete_tunnel(tunnel.id, cx);
+            section.confirm_delete_tunnel(cx);
+        });
+    });
+    let (listed, selected) = window.update(|_, cx| {
+        (
+            app_state.read(cx).ssh_tunnels().len(),
+            section.read(cx).ssh_selected_idx,
+        )
+    });
+    assert_eq!(listed, 0, "the list drops the tunnel at once");
+    assert_eq!(selected, None);
+    assert_eq!(stored_config(&app_state, window).ssh_tunnels.len(), 1);
+
+    request_transition_unparked(&settings, SettingsSectionId::About, window);
+    window.run_until_parked();
+
+    assert_eq!(active_section(window, &settings), SettingsSectionId::About);
+    assert!(!confirm_visible(&settings, window));
+    assert!(stored_config(&app_state, window).ssh_tunnels.is_empty());
+    assert_eq!(logged_writes(&app_state, window), 1);
+    assert_eq!(unread_errors(&app_state, window), 0);
+}
