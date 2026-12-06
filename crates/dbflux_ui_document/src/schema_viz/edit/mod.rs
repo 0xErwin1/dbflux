@@ -86,6 +86,10 @@ impl EditUnavailable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EditCaps {
     code_gen: CodeGenCapabilities,
+    /// The connection plans table alterations itself
+    /// (`Connection::table_alter_planner`), so it rebuilds a table for
+    /// changes its per-statement generator cannot express.
+    table_alter_planner: bool,
 }
 
 impl EditCaps {
@@ -107,6 +111,7 @@ pub(super) fn evaluate_edit_access(
     policy: MutationPolicy,
     category: DatabaseCategory,
     code_gen: CodeGenCapabilities,
+    table_alter_planner: bool,
 ) -> Result<EditCaps, EditUnavailable> {
     if policy == MutationPolicy::ReadOnly {
         return Err(EditUnavailable::ReadOnly);
@@ -121,7 +126,10 @@ pub(super) fn evaluate_edit_access(
     if !code_gen.intersects(any_ddl) {
         return Err(EditUnavailable::NoDdl);
     }
-    Ok(EditCaps { code_gen })
+    Ok(EditCaps {
+        code_gen,
+        table_alter_planner,
+    })
 }
 
 #[derive(Default)]
@@ -140,6 +148,8 @@ pub(super) struct EditState {
     pub(super) inspector: inspector::InspectorState,
     #[cfg(test)]
     pub(super) caps_override: Option<CodeGenCapabilities>,
+    #[cfg(test)]
+    pub(super) planner_override: Option<bool>,
 }
 
 impl SchemaVizDocument {
@@ -163,7 +173,16 @@ impl SchemaVizDocument {
         #[cfg(not(test))]
         let code_gen = connection.code_gen_capabilities();
 
-        evaluate_edit_access(policy, connection.metadata().category, code_gen)
+        let table_alter_planner = connection.table_alter_planner().is_some();
+        #[cfg(test)]
+        let table_alter_planner = self.edit.planner_override.unwrap_or(table_alter_planner);
+
+        evaluate_edit_access(
+            policy,
+            connection.metadata().category,
+            code_gen,
+            table_alter_planner,
+        )
     }
 
     fn edit_connection(&self, cx: &App) -> Option<Arc<dyn Connection>> {
@@ -392,7 +411,7 @@ impl SchemaVizDocument {
         if previous_count == 0 {
             self.pending_fit = true;
         }
-        if self.selected_node.is_none() {
+        if self.selected_node.is_none() || !self.inspector_target_is_selected() {
             self.reset_inspector();
         }
     }
@@ -712,6 +731,7 @@ impl SchemaVizDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
+        self.sync_inspector_target(cx);
         if self.edit.fk.is_some() {
             return self.dispatch_foreign_key_command(command, cx);
         }

@@ -14,9 +14,32 @@ use crate::schema_viz::SchemaVizDocument;
 impl SchemaVizDocument {
     /// The rows of the selected table, as the designer has them.
     pub(in crate::schema_viz) fn inspector_model(&self) -> Option<TableModel> {
+        if !self.inspector_target_is_selected() {
+            return None;
+        }
         let designer = self.edit.designer.as_ref()?;
         let table = self.selected_table_ref()?;
         TableModel::build(designer, &self.edit.summary, &table)
+    }
+
+    /// Whether the cursor and open edits of the inspector belong to the table
+    /// that is selected now. They stop doing so when the selection moves to
+    /// another table without going through the inspector.
+    pub(in crate::schema_viz) fn inspector_target_is_selected(&self) -> bool {
+        self.edit
+            .inspector
+            .table
+            .as_ref()
+            .is_none_or(|table| Some(table) == self.selected_table_ref().as_ref())
+    }
+
+    /// Forgets the cursor and open edits of a table that is no longer the
+    /// selected one, so no key can stage them on another table.
+    pub(in crate::schema_viz) fn sync_inspector_target(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.inspector_target_is_selected() {
+            self.reset_inspector();
+            cx.notify();
+        }
     }
 
     /// Applies one operation of the inspector and redraws the canvas from the
@@ -524,6 +547,7 @@ impl SchemaVizDocument {
     /// editor open with the reason beside it; returns whether the edit is
     /// over.
     pub(in crate::schema_viz) fn commit_cell_edit(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+        self.sync_inspector_target(cx);
         let Some(edit) = self.edit.inspector.editing.clone() else {
             return true;
         };

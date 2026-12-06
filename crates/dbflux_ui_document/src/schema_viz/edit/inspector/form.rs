@@ -331,6 +331,9 @@ impl SchemaVizDocument {
 
     /// The operation the form would stage.
     fn form_operation(&self) -> Option<(TableRef, DesignOperation)> {
+        if !self.inspector_target_is_selected() {
+            return None;
+        }
         let form = self.edit.inspector.form.as_ref()?;
         let table = self.selected_table_ref()?;
         let operation = match form.class {
@@ -672,6 +675,7 @@ impl SchemaVizDocument {
 
     /// Stages the form. A refused form stays open with the designer's reason.
     pub(in crate::schema_viz) fn stage_form(&mut self, cx: &mut gpui::Context<Self>) {
+        self.sync_inspector_target(cx);
         self.refresh_form_verdict();
         let Some(form) = self.edit.inspector.form.as_ref() else {
             return;

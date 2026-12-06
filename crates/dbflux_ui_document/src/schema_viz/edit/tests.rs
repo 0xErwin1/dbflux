@@ -294,18 +294,29 @@ impl Harness<'_> {
 #[test]
 fn access_is_decided_from_capability_data() {
     assert_eq!(
-        evaluate_edit_access(MutationPolicy::ReadOnly, DatabaseCategory::Relational, FULL),
+        evaluate_edit_access(
+            MutationPolicy::ReadOnly,
+            DatabaseCategory::Relational,
+            FULL,
+            false
+        ),
         Err(EditUnavailable::ReadOnly)
     );
     assert_eq!(
-        evaluate_edit_access(MutationPolicy::Allowed, DatabaseCategory::Document, FULL),
+        evaluate_edit_access(
+            MutationPolicy::Allowed,
+            DatabaseCategory::Document,
+            FULL,
+            false
+        ),
         Err(EditUnavailable::NotRelational)
     );
     assert_eq!(
         evaluate_edit_access(
             MutationPolicy::Allowed,
             DatabaseCategory::Relational,
-            CodeGenCapabilities::empty()
+            CodeGenCapabilities::empty(),
+            false
         ),
         Err(EditUnavailable::NoDdl)
     );
@@ -313,7 +324,8 @@ fn access_is_decided_from_capability_data() {
         evaluate_edit_access(
             MutationPolicy::ApprovalRequired,
             DatabaseCategory::Relational,
-            FULL
+            FULL,
+            false
         )
         .is_ok(),
         "approval only queues the apply, so editing stays available"
@@ -326,6 +338,7 @@ fn each_action_is_gated_by_its_own_capability() {
         MutationPolicy::Allowed,
         DatabaseCategory::Relational,
         CodeGenCapabilities::CREATE_TABLE,
+        false,
     )
     .expect("creating tables is enough to edit");
 

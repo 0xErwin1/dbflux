@@ -1380,6 +1380,8 @@ fn schema_viz_layer() -> KeymapLayer {
         ("d", Modifiers::shift(), Command::SchemaDiscardChanges),
         ("z", Modifiers::ctrl(), Command::Undo),
         ("enter", Modifiers::none(), Command::Execute),
+        // Into the inspector of the selected table; Ctrl+H comes back.
+        ("l", Modifiers::ctrl(), Command::FocusRight),
     ] {
         layer.bind(KeyChord::new(key, modifiers), command);
     }

@@ -22,14 +22,18 @@ impl EditCaps {
         self.code_gen.contains(CodeGenCapabilities::RENAME_COLUMN)
     }
 
-    /// Type, nullability and default of a column that already exists.
+    /// Type, nullability and default of a column that already exists. A
+    /// connection with a table-alter planner applies them by rebuilding the
+    /// table, whatever its statement generator offers.
     pub(in crate::schema_viz) fn can_alter_existing(self) -> bool {
-        self.code_gen
-            .intersects(CodeGenCapabilities::ALTER_COLUMN | CodeGenCapabilities::ALTER_TABLE)
+        self.table_alter_planner
+            || self
+                .code_gen
+                .intersects(CodeGenCapabilities::ALTER_COLUMN | CodeGenCapabilities::ALTER_TABLE)
     }
 
     pub(in crate::schema_viz) fn can_drop_column_existing(self) -> bool {
-        self.code_gen.contains(CodeGenCapabilities::DROP_COLUMN)
+        self.table_alter_planner || self.code_gen.contains(CodeGenCapabilities::DROP_COLUMN)
     }
 
     /// Whether constraints of `class` can be added to and dropped from an

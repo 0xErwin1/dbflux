@@ -705,6 +705,58 @@ fn a_sqlite_like_connection_edits_columns_but_only_new_tables_declare_keys(
     assert!(harness.read(|document| document.edit.inspector.form.is_some()));
 }
 
+/// What SQLite really offers: its planner rebuilds a table, so type,
+/// nullability, default and drops of existing columns need no per-statement
+/// capability.
+const PLANNER_ONLY: CodeGenCapabilities = CodeGenCapabilities::CRUD
+    .union(CodeGenCapabilities::CREATE_TABLE)
+    .union(CodeGenCapabilities::ADD_COLUMN)
+    .union(CodeGenCapabilities::INLINE_FOREIGN_KEYS_ON_CREATE);
+
+#[gpui::test]
+fn a_connection_with_a_table_alter_planner_alters_and_drops_existing_columns(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, PLANNER_ONLY, vec![customers(), orders()]);
+    harness.with(|document, _, _| document.edit.planner_override = Some(true));
+
+    assert!(harness.edit_cell("ref", CellField::Type, "integer"));
+    assert!(harness.edit_cell("ref", CellField::Default, "'n/a'"));
+    harness.with(|document, _, cx| document.toggle_column_nullable("ref", cx));
+    harness.with(|document, _, cx| document.drop_column("customer_id", cx));
+    assert_eq!(harness.pending(), 4);
+    assert!(harness.column("customer_id").dropped);
+
+    let ref_row = harness.column("ref");
+    let (alter, drop, key) = harness.gates(|document, cx| {
+        (
+            document.column_gate(&ref_row, super::ColumnControl::Alter, cx),
+            document.column_gate(&ref_row, super::ColumnControl::Drop, cx),
+            document.key_gate(cx),
+        )
+    });
+    assert_eq!(alter, Ok(()));
+    assert_eq!(drop, Ok(()));
+    assert!(
+        key.is_err(),
+        "constraints of an existing table stay gated on their own capabilities"
+    );
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::Unique, None, cx);
+    });
+    assert!(harness.read(|document| document.edit.inspector.form.is_none()));
+}
+
+#[gpui::test]
+fn without_a_table_alter_planner_those_changes_stay_refused(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, PLANNER_ONLY, vec![customers(), orders()]);
+    harness.with(|document, _, _| document.edit.planner_override = Some(false));
+
+    assert!(!harness.edit_cell("ref", CellField::Type, "integer"));
+    harness.with(|document, _, cx| document.drop_column("customer_id", cx));
+    assert_eq!(harness.pending(), 0);
+}
+
 fn context(harness: &mut Harness<'_>) -> dbflux_app::keymap::ContextId {
     harness.read(|document| document.active_context())
 }
@@ -914,4 +966,204 @@ fn the_inspector_is_covered_in_every_state(cx: &mut TestAppContext) {
             "{id} in {checked:?}"
         );
     }
+}
+
+/// A table added in the changeset, selected, with the inspector holding the
+/// keyboard, a cell open and a constraint form open.
+fn busy_on_a_new_table(harness: &mut Harness<'_>) {
+    harness.with(|document, _, cx| document.add_table(cx));
+    harness.with(|document, _, cx| document.focus_inspector(cx));
+    harness.with(|document, _, cx| {
+        document.open_constraint_form(ConstraintClass::Unique, None, cx);
+    });
+    assert!(harness.read(|document| document.edit.inspector.form.is_some()));
+}
+
+/// Every key that acts on a table, as the inspector and the canvas send it.
+fn press_every_table_key(harness: &mut Harness<'_>) {
+    for key in ["space", "d", "u", "a", "c", "enter", "escape", "j", "k"] {
+        harness.window.simulate_keystrokes(key);
+    }
+    harness.with(|document, _, cx| {
+        document.toggle_column_key("id", cx);
+        document.toggle_column_nullable("id", cx);
+        document.revert_column("id", cx);
+        document.add_column(cx);
+        document.open_constraint_form(ConstraintClass::Check, None, cx);
+    });
+}
+
+fn assert_inspector_cleared(harness: &mut Harness<'_>) {
+    let (selected, table, editing, form, focused) = harness.read(|document| {
+        let inspector = &document.edit.inspector;
+        (
+            document.selected_node,
+            inspector.table.clone(),
+            inspector.editing.clone(),
+            inspector.form.is_some(),
+            inspector.focused,
+        )
+    });
+    assert_eq!(selected, None, "the table is gone, so is the selection");
+    assert_eq!(table, None);
+    assert_eq!(editing, None);
+    assert!(!form && !focused, "no form or keyboard left behind");
+}
+
+#[gpui::test]
+fn undoing_the_selected_new_table_clears_the_inspector_and_keys_do_nothing(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    busy_on_a_new_table(&mut harness);
+
+    harness.with(|document, _, cx| document.undo_edit(cx));
+    assert_inspector_cleared(&mut harness);
+
+    press_every_table_key(&mut harness);
+    assert_eq!(harness.pending(), 0, "no key re-created or edited anything");
+    assert_eq!(harness.node_count(), 2);
+}
+
+#[gpui::test]
+fn discarding_the_changes_clears_the_inspector_of_a_vanished_table(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    busy_on_a_new_table(&mut harness);
+
+    harness.with(|document, _, cx| document.discard_changes(cx));
+    assert_inspector_cleared(&mut harness);
+
+    press_every_table_key(&mut harness);
+    assert_eq!(harness.pending(), 0);
+    assert_eq!(harness.node_count(), 2);
+}
+
+#[gpui::test]
+fn dropping_the_selected_new_table_clears_the_inspector(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    busy_on_a_new_table(&mut harness);
+
+    harness.with(|document, _, cx| {
+        let table = document.selected_table_ref().expect("the new table");
+        document.designer_apply(
+            dbflux_schema_viz::designer::DesignOperation::DropTable { table },
+            None,
+            cx,
+        );
+    });
+    assert_inspector_cleared(&mut harness);
+
+    press_every_table_key(&mut harness);
+    assert_eq!(harness.pending(), 0);
+}
+
+#[gpui::test]
+fn an_open_cell_never_lands_on_another_table_than_the_one_it_was_opened_on(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    harness.with(|document, _, cx| document.focus_inspector(cx));
+    harness.with(|document, _, cx| document.begin_cell_edit("id", CellField::Type, cx));
+    harness.with(|document, _, _| document.set_cell_text("integer"));
+
+    harness.select(0);
+    harness.with(|document, _, cx| document.press_enter_in_text(cx));
+
+    assert_eq!(harness.pending(), 0, "customers.id was not retyped");
+    let open = harness.read(|document| document.edit.inspector.editing.clone());
+    assert_eq!(open, None, "the stale edit is dropped");
+}
+
+#[gpui::test]
+fn ctrl_l_moves_the_keyboard_to_the_inspector_and_ctrl_h_back_keeping_the_table(
+    cx: &mut TestAppContext,
+) {
+    use dbflux_app::keymap::ContextId;
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    assert_eq!(context(&mut harness), ContextId::SchemaViz);
+
+    harness.window.simulate_keystrokes("ctrl-l");
+    assert_eq!(context(&mut harness), ContextId::SchemaInspector);
+    assert_eq!(
+        harness.read(|document| document.edit.inspector.table.clone()),
+        Some(dbflux_core::TableRef {
+            schema: None,
+            name: "orders".to_owned()
+        })
+    );
+
+    harness.window.simulate_keystrokes("ctrl-h");
+    assert_eq!(context(&mut harness), ContextId::SchemaViz);
+    assert!(
+        harness.read(|document| document.selected_node.is_some()),
+        "the table stays selected"
+    );
+}
+
+#[gpui::test]
+fn ctrl_l_without_a_selected_table_stays_on_the_canvas(cx: &mut TestAppContext) {
+    use dbflux_app::keymap::ContextId;
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    harness.with(|document, _, cx| {
+        document.selected_node = None;
+        cx.notify();
+    });
+
+    harness.window.simulate_keystrokes("ctrl-l");
+    assert_eq!(context(&mut harness), ContextId::SchemaViz);
+}
+
+/// 06 gives the picker one outcome: Enter stages the key and selects its
+/// edge. Changing a key that exists is the inspector's edit path (Enter on
+/// its row), which opens the form of 04 filled with the key.
+#[gpui::test]
+fn enter_on_an_existing_foreign_key_row_opens_the_prefilled_form_while_the_picker_stages(
+    cx: &mut TestAppContext,
+) {
+    let mut with_key = orders();
+    with_key.foreign_keys = Some(vec![dbflux_core::ForeignKeyInfo {
+        name: "orders_customer_id_fkey".to_owned(),
+        columns: vec!["customer_id".to_owned()],
+        referenced_table: "customers".to_owned(),
+        referenced_schema: None,
+        referenced_columns: vec!["id".to_owned()],
+        on_delete: Some("CASCADE".to_owned()),
+        on_update: None,
+    }]);
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), with_key]);
+
+    harness.window.simulate_keystrokes("ctrl-l");
+    let row = harness
+        .model()
+        .constraints
+        .iter()
+        .position(|row| row.class == ConstraintClass::ForeignKey)
+        .expect("the key is listed")
+        + harness.model().columns.len();
+    harness.with(move |document, _, _| document.edit.inspector.row = row);
+    harness.window.simulate_keystrokes("enter");
+
+    let (existing, columns, on_delete, pending) = harness.read(|document| {
+        let form = document.edit.inspector.form.as_ref().expect("form opens");
+        (
+            form.existing.clone(),
+            form.columns.clone(),
+            form.on_delete.clone(),
+            document.edit.summary.pending,
+        )
+    });
+    assert_eq!(existing.as_deref(), Some("orders_customer_id_fkey"));
+    assert_eq!(columns, vec!["customer_id".to_owned()]);
+    assert_eq!(on_delete.as_deref(), Some("CASCADE"));
+    assert_eq!(pending, 0, "opening the form stages nothing");
+
+    harness.window.simulate_keystrokes("escape ctrl-h");
+    harness.window.simulate_keystrokes("f down enter enter");
+    assert_eq!(
+        harness.pending(),
+        1,
+        "the picker stages the key it creates directly"
+    );
 }

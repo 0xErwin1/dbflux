@@ -40,6 +40,17 @@ impl SchemaVizDocument {
                 self.open_schema_inspector(selected, cx);
                 true
             }
+            Command::FocusRight => {
+                if self.selected_node.is_none() {
+                    return false;
+                }
+                if self.is_editing() {
+                    self.focus_inspector(cx);
+                } else if let Some(selected) = self.selected_node {
+                    self.open_schema_inspector(selected, cx);
+                }
+                true
+            }
             Command::Cancel => {
                 if self.context_menu.is_some() {
                     self.close_context_menu(cx);
