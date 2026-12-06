@@ -10,6 +10,9 @@ pub enum DesignError {
     #[error("table {} does not exist", table_label(.table))]
     TableNotFound { table: TableRef },
 
+    #[error("table {} no longer exists in the database", table_label(.table))]
+    TableVanished { table: TableRef },
+
     #[error("table {} already exists", table_label(.table))]
     DuplicateTable { table: TableRef },
 

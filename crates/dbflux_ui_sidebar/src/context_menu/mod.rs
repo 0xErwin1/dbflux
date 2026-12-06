@@ -2385,32 +2385,26 @@ pub(crate) enum SchemaEditEntry {
     Disabled(String),
 }
 
-/// Decides the designer entry points from the same inputs, in the same order,
-/// as the diagram's Edit switch (`schema_viz::edit::evaluate_edit_access` in
-/// `dbflux_ui_document`): a connection that cannot be edited there must not
-/// offer a way to open the diagram in Edit mode.
+/// Decides the designer entry points with the same function as the diagram's
+/// Edit switch (`dbflux_core::schema_edit_access`): a connection that cannot be
+/// edited there must not offer a way to open the diagram in Edit mode.
 pub(crate) fn schema_edit_entry(
     policy: dbflux_core::MutationPolicy,
     category: DatabaseCategory,
     code_gen: dbflux_core::CodeGenCapabilities,
 ) -> SchemaEditEntry {
-    use dbflux_core::CodeGenCapabilities as Gen;
+    use dbflux_core::SchemaEditUnavailable as Unavailable;
 
-    if category != DatabaseCategory::Relational {
-        return SchemaEditEntry::Hidden;
-    }
-    if policy == dbflux_core::MutationPolicy::ReadOnly {
-        return SchemaEditEntry::Disabled(dbflux_i18n::t!(
+    match dbflux_core::schema_edit_access(policy, category, code_gen) {
+        Ok(()) => SchemaEditEntry::Enabled,
+        Err(Unavailable::NotRelational) => SchemaEditEntry::Hidden,
+        Err(Unavailable::ReadOnly) => SchemaEditEntry::Disabled(dbflux_i18n::t!(
             "document.schema_viz.edit.unavailable.read_only"
-        ));
-    }
-    let any_ddl = Gen::CREATE_TABLE | Gen::ALTER_TABLE | Gen::ADD_COLUMN | Gen::ADD_FOREIGN_KEY;
-    if !code_gen.intersects(any_ddl) {
-        return SchemaEditEntry::Disabled(dbflux_i18n::t!(
+        )),
+        Err(Unavailable::NoDdl) => SchemaEditEntry::Disabled(dbflux_i18n::t!(
             "document.schema_viz.edit.unavailable.no_ddl"
-        ));
+        )),
     }
-    SchemaEditEntry::Enabled
 }
 
 fn schema_edit_menu_item(

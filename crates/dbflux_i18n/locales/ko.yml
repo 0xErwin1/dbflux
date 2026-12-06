@@ -3887,6 +3887,8 @@ document:
         details_failed: "테이블 세부 정보를 불러오지 못했습니다: %{error}"
         no_pending: "검토할 대기 중인 변경 사항이 없습니다."
         refresh_failed: "데이터베이스에서 스키마를 다시 불러오지 못했습니다: %{error}"
+        table_vanished: "%{table} 테이블이 데이터베이스에 더 이상 없습니다. 스키마를 다시 불러오거나 변경 사항을 취소하세요"
+        connection_changed: "미리보기 이후 연결이 변경되었습니다. 변경 사항을 다시 검토하세요"
       review:
         title: "검토"
         changes:

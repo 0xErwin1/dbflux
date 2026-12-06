@@ -3887,6 +3887,8 @@ document:
         details_failed: "No se pudieron cargar los detalles de las tablas: %{error}"
         no_pending: "No hay cambios pendientes para revisar."
         refresh_failed: "No se pudo recargar el esquema desde la base de datos: %{error}"
+        table_vanished: "La tabla %{table} ya no existe en la base de datos; recarga el esquema o descarta tus cambios"
+        connection_changed: "La conexión cambió desde la vista previa; revisa los cambios de nuevo"
       review:
         title: "Revisión"
         changes:

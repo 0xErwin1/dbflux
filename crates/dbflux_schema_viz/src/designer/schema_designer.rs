@@ -83,6 +83,9 @@ impl SchemaDesigner {
     ///
     /// `fresh` needs every table with its details loaded, like
     /// [`new`](Self::new); a refused snapshot leaves the session untouched.
+    /// A table that came from the database and is still desired but missing
+    /// from `fresh` is refused with [`DesignError::TableVanished`]: recreating
+    /// it would resurrect something that was dropped elsewhere.
     pub fn rebase(&mut self, fresh: Vec<TableInfo>) -> Result<(), DesignError> {
         let initial = DesignState::from_snapshot(&fresh)?;
         let known_before = |info: &TableInfo| {
@@ -98,6 +101,11 @@ impl SchemaDesigner {
                 .iter()
                 .find(|info| info.schema == wanted.schema && info.name == wanted.name);
             let Some(live) = live else {
+                if let Some(origin) = &table.origin {
+                    return Err(DesignError::TableVanished {
+                        table: origin.clone(),
+                    });
+                }
                 continue;
             };
             if table.origin.is_none() {

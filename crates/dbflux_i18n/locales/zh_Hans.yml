@@ -3887,6 +3887,8 @@ document:
         details_failed: "无法加载表详情：%{error}"
         no_pending: "没有待审阅的变更。"
         refresh_failed: "无法从数据库重新加载架构：%{error}"
+        table_vanished: "表 %{table} 在数据库中已不存在；请重新加载架构或放弃更改"
+        connection_changed: "自预览以来连接已更改；请重新检查更改"
       review:
         title: "审阅"
         changes:

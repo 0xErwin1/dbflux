@@ -3887,6 +3887,8 @@ document:
         details_failed: "Could not load table details: %{error}"
         no_pending: "There are no pending changes to review."
         refresh_failed: "Could not reload the schema from the database: %{error}"
+        table_vanished: "Table %{table} no longer exists in the database; reload the schema or discard your changes"
+        connection_changed: "The connection changed since the preview; review the changes again"
       review:
         title: "Review"
         changes:

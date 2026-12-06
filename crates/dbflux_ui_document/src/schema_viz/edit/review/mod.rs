@@ -28,6 +28,7 @@ use dbflux_core::{
     Connection, DbError, MutationPolicy, ReadOnlyReason, TableChange, TableCreationMetadata,
     TableInfo, TableRef,
 };
+use dbflux_schema_viz::designer::DesignError;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
 pub(super) use self::model::{Blocked, ReviewModel};
@@ -99,6 +100,9 @@ pub(in crate::schema_viz) struct ReviewState {
     pub(super) phase: ReviewPhase,
     pub(super) ready: Option<ReviewReady>,
     prepared: Option<PreparedApply>,
+    /// The connection the changeset was prepared against; a reconnect since
+    /// then invalidates it, as it does for the schema diff.
+    prepared_connection: Option<usize>,
     ticket: u64,
     /// What a failed apply reported, kept until the next apply.
     pub(super) failure: Option<String>,
@@ -121,6 +125,7 @@ impl ReviewState {
         self.ticket += 1;
         self.ready = None;
         self.prepared = None;
+        self.prepared_connection = None;
         self.confirming = false;
     }
 
@@ -228,6 +233,16 @@ impl SchemaVizDocument {
         cx.notify();
     }
 
+    /// Leaving Edit: closes the panel and withdraws a pending confirmation.
+    /// An apply already running is left to finish.
+    pub(super) fn close_review_for_view(&mut self, cx: &mut Context<Self>) {
+        if self.review.is_applying() {
+            return;
+        }
+        self.confirm_modal.update(cx, |modal, cx| modal.close(cx));
+        self.close_review(cx);
+    }
+
     pub(super) fn close_review(&mut self, cx: &mut Context<Self>) {
         if !self.review.open || self.review.is_applying() {
             return;
@@ -301,6 +316,7 @@ impl SchemaVizDocument {
         let deps = self.review_deps(&connection, cx);
 
         self.review.forget_prepared();
+        self.review.prepared_connection = Some(connection_identity(&connection));
         self.review.phase = ReviewPhase::Preparing;
         #[cfg(test)]
         {
@@ -392,7 +408,8 @@ impl SchemaVizDocument {
             }
         }
         // A table the user dropped, or one that is new, may well be gone or
-        // not there yet; a driver is free to say so with any error.
+        // not there yet; a driver is free to say so with any error. A desired
+        // table that came from the database must still be there.
         for table in &wanted {
             let still_desired = desired
                 .iter()
@@ -411,9 +428,10 @@ impl SchemaVizDocument {
             for table in &wanted {
                 match connection.table_details(&database, table.schema.as_deref(), &table.name) {
                     Ok(info) => fresh.push(info),
-                    Err(error)
-                        if tolerated.contains(table)
-                            || matches!(error, DbError::ObjectNotFound(_)) => {}
+                    Err(_) if tolerated.contains(table) => {}
+                    Err(DbError::ObjectNotFound(_)) => {
+                        return Err(vanished_message(table));
+                    }
                     Err(error) => return Err(format!("{}: {error}", table.name)),
                 }
             }
@@ -445,7 +463,10 @@ impl SchemaVizDocument {
         }
         let rebased = result.and_then(|fresh| {
             let designer = self.edit.designer.as_mut().ok_or_else(String::new)?;
-            designer.rebase(fresh).map_err(|error| error.to_string())
+            designer.rebase(fresh).map_err(|error| match error {
+                DesignError::TableVanished { table } => vanished_message(&table),
+                other => other.to_string(),
+            })
         });
         match rebased {
             Ok(()) => {
@@ -506,6 +527,15 @@ impl SchemaVizDocument {
             return;
         }
 
+        if !self.prepared_for_current_connection(cx) {
+            self.toast(
+                dbflux_i18n::t!("document.schema_viz.edit.toast.connection_changed"),
+                true,
+                cx,
+            );
+            self.invalidate_review(cx);
+            return;
+        }
         let Some((policy, reason)) = self.review_policy(cx) else {
             self.toast(
                 dbflux_i18n::t!("document.schema_viz.error.connection_unavailable"),
@@ -533,6 +563,13 @@ impl SchemaVizDocument {
                     .update(cx, |modal, cx| modal.open(request, window, cx));
                 cx.notify();
             }
+        }
+    }
+
+    fn prepared_for_current_connection(&self, cx: &App) -> bool {
+        match (self.review.prepared_connection, self.edit_connection(cx)) {
+            (Some(prepared), Some(current)) => prepared == connection_identity(&current),
+            _ => false,
         }
     }
 
@@ -593,6 +630,15 @@ impl SchemaVizDocument {
                     return;
                 }
             },
+        }
+        if !self.prepared_for_current_connection(cx) {
+            self.toast(
+                dbflux_i18n::t!("document.schema_viz.edit.toast.connection_changed"),
+                true,
+                cx,
+            );
+            self.invalidate_review(cx);
+            return;
         }
         let Some(prepared) = self.review.prepared.take() else {
             self.toast(
@@ -718,16 +764,20 @@ impl SchemaVizDocument {
             .then_some(true);
         }
 
+        if !self.is_editing() {
+            return None;
+        }
+
         match command {
             Command::SchemaReviewChanges => {
                 if self.review.open {
                     self.request_review_apply(window, cx);
-                } else if self.is_editing() {
+                } else {
                     self.open_review(window, cx);
                 }
                 Some(true)
             }
-            Command::SchemaReviewGroupBy if self.is_editing() => {
+            Command::SchemaReviewGroupBy => {
                 self.toggle_review_grouping(cx);
                 Some(true)
             }
@@ -757,4 +807,19 @@ impl SchemaVizDocument {
         self.review.cursor = next;
         cx.notify();
     }
+}
+
+fn connection_identity(connection: &Arc<dyn Connection>) -> usize {
+    Arc::as_ptr(connection) as *const () as usize
+}
+
+fn vanished_message(table: &TableRef) -> String {
+    let label = match &table.schema {
+        Some(schema) => format!("{schema}.{}", table.name),
+        None => table.name.clone(),
+    };
+    dbflux_i18n::t!(
+        "document.schema_viz.edit.toast.table_vanished",
+        table = label
+    )
 }

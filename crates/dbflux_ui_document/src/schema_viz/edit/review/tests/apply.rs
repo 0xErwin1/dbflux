@@ -1034,3 +1034,87 @@ fn the_apply_button_is_covered_when_the_changeset_is_coherent(cx: &mut TestAppCo
         "{checked:?}"
     );
 }
+
+#[gpui::test]
+fn a_table_dropped_elsewhere_between_attempts_blocks_the_retry(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.stage_column("customers", "tier");
+    env.state().fail_on = Some("orders".to_string());
+    env.press("ctrl-enter");
+    env.press("ctrl-enter");
+    env.confirm();
+    env.state().tables.retain(|table| table.name != "orders");
+    env.state().fail_on = None;
+    env.state().executed.clear();
+    env.h.with(|document, _, cx| {
+        document.review.before_stale = true;
+        document.refresh_before(cx);
+    });
+    env.h.window.run_until_parked();
+    assert!(env.blocked().is_some(), "rows: {:?}", env.rows());
+    env.press("ctrl-enter");
+    if env.modal_open() {
+        env.confirm();
+    }
+    assert!(
+        !env.executed()
+            .iter()
+            .any(|sql| sql.starts_with("CREATE TABLE orders"))
+    );
+}
+
+#[gpui::test]
+fn leaving_edit_closes_the_review_and_ctrl_enter_applies_nothing(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+    env.h
+        .with(|document, _, cx| document.set_edit_mode(false, cx));
+    env.h.window.run_until_parked();
+    assert!(!env.is_open());
+    env.press("ctrl-enter");
+    assert!(!env.modal_open());
+    assert!(env.executed().is_empty());
+}
+
+#[gpui::test]
+fn a_reconnect_between_preview_and_confirm_runs_nothing(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+    env.press("ctrl-enter");
+    assert!(env.modal_open());
+
+    let profile_id = env.h.profile_id;
+    let app_state = env.h.read(|document| document.app_state.clone());
+    let reconnected = Arc::new(Db {
+        meta: DriverMetadataBuilder::new(
+            "test",
+            "Test",
+            DatabaseCategory::Relational,
+            QueryLanguage::Sql,
+        )
+        .capabilities(DriverCapabilities::TRANSACTIONS | DriverCapabilities::FOREIGN_KEYS)
+        .build(),
+        state: Arc::clone(&env.db),
+        generator: Generator {
+            refuse_add_column: false,
+        },
+        transactional: false,
+    });
+    env.h.window.update(|_, cx| {
+        app_state.update(cx, |state, _| {
+            if let Some(connected) = state.connections_mut().get_mut(&profile_id) {
+                connected.connection = reconnected;
+            }
+        });
+    });
+    env.confirm();
+
+    assert!(
+        env.executed().is_empty(),
+        "nothing runs on the new connection"
+    );
+    assert_ne!(env.phase(), ReviewPhase::Applying);
+}

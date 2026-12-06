@@ -206,3 +206,17 @@ fn a_snapshot_without_details_is_refused_and_changes_nothing() {
     assert_eq!(change_names(&designer), ["users: add column nickname"]);
     assert!(designer.can_undo());
 }
+
+#[test]
+fn a_table_that_vanished_is_refused_not_recreated() {
+    let mut designer = designer();
+    add_column(&mut designer, "users", "nickname");
+    let fresh: Vec<_> = before().into_iter().filter(|t| t.name != "users").collect();
+    let result = designer.rebase(fresh);
+    assert!(
+        result.is_err(),
+        "a table that left the database must not become new"
+    );
+    assert_eq!(designer.before().len(), 2, "session untouched");
+    assert_eq!(change_names(&designer), ["users: add column nickname"]);
+}

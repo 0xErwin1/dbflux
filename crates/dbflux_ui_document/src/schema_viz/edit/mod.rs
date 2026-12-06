@@ -26,8 +26,8 @@ use petgraph::graph::NodeIndex;
 
 use dbflux_app::keymap::Command;
 use dbflux_core::{
-    CodeGenCapabilities, Connection, DatabaseCategory, MutationPolicy, TableInfo, TableRef,
-    TaskTarget,
+    CodeGenCapabilities, Connection, DatabaseCategory, MutationPolicy, SchemaEditUnavailable,
+    TableInfo, TableRef, TaskTarget, schema_edit_access,
 };
 use dbflux_schema_viz::designer::{DesignOperation, NewColumn, SchemaDesigner};
 use dbflux_schema_viz::graph::SchemaGraph;
@@ -61,6 +61,16 @@ pub(super) enum EditUnavailable {
     ReadOnly,
     NotRelational,
     NoDdl,
+}
+
+impl From<SchemaEditUnavailable> for EditUnavailable {
+    fn from(reason: SchemaEditUnavailable) -> Self {
+        match reason {
+            SchemaEditUnavailable::ReadOnly => Self::ReadOnly,
+            SchemaEditUnavailable::NotRelational => Self::NotRelational,
+            SchemaEditUnavailable::NoDdl => Self::NoDdl,
+        }
+    }
 }
 
 impl EditUnavailable {
@@ -115,19 +125,7 @@ pub(super) fn evaluate_edit_access(
     code_gen: CodeGenCapabilities,
     table_alter_planner: bool,
 ) -> Result<EditCaps, EditUnavailable> {
-    if policy == MutationPolicy::ReadOnly {
-        return Err(EditUnavailable::ReadOnly);
-    }
-    if category != DatabaseCategory::Relational {
-        return Err(EditUnavailable::NotRelational);
-    }
-    let any_ddl = CodeGenCapabilities::CREATE_TABLE
-        | CodeGenCapabilities::ALTER_TABLE
-        | CodeGenCapabilities::ADD_COLUMN
-        | CodeGenCapabilities::ADD_FOREIGN_KEY;
-    if !code_gen.intersects(any_ddl) {
-        return Err(EditUnavailable::NoDdl);
-    }
+    schema_edit_access(policy, category, code_gen)?;
     Ok(EditCaps {
         code_gen,
         table_alter_planner,
@@ -322,6 +320,7 @@ impl SchemaVizDocument {
             self.edit.generation += 1;
             self.edit.confirm_discard = false;
             self.edit.fk = None;
+            self.close_review_for_view(cx);
             self.reset_inspector();
             self.remount_inspector(cx);
             cx.notify();

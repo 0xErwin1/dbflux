@@ -3,6 +3,7 @@ mod column_type;
 pub(crate) mod dialect;
 pub(crate) mod generation;
 pub(crate) mod query_builder;
+mod schema_edit;
 mod transaction_control;
 
 pub use code_generation::{
@@ -29,4 +30,5 @@ pub use generation::{
     generate_sql, generate_truncate, generate_update_template,
 };
 pub use query_builder::SqlQueryBuilder;
+pub use schema_edit::{SchemaEditUnavailable, schema_edit_access};
 pub use transaction_control::{TransactionControl, classify_sql_transaction_control};
