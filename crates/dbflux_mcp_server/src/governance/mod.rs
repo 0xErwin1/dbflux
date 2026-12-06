@@ -630,18 +630,6 @@ impl GovernanceMiddleware {
     }
 }
 
-/// Every classification, from the least to the most privileged: what a call
-/// may be when its tool cannot tell yet.
-pub(crate) const EVERY_CLASSIFICATION: [ExecutionClassification; 7] = [
-    ExecutionClassification::Metadata,
-    ExecutionClassification::Read,
-    ExecutionClassification::Write,
-    ExecutionClassification::Destructive,
-    ExecutionClassification::AdminSafe,
-    ExecutionClassification::Admin,
-    ExecutionClassification::AdminDestructive,
-];
-
 /// The trusted clients the runtime knows, as the registry the policy engine
 /// checks identities against.
 fn trusted_client_registry(
