@@ -84,6 +84,9 @@ pub(in crate::schema_viz) struct InspectorState {
     pub(in crate::schema_viz) cell: usize,
     pub(in crate::schema_viz) editing: Option<CellEdit>,
     pub(in crate::schema_viz) confirm_drop: Option<RowTarget>,
+    /// Why the last drop was refused, under the row it was asked of. Any
+    /// other action on the inspector clears it.
+    pub(in crate::schema_viz) refusal: Option<(RowTarget, String)>,
     /// The add-constraint chooser is open on this entry.
     pub(in crate::schema_viz) chooser: Option<usize>,
     pub(in crate::schema_viz) form: Option<ConstraintForm>,

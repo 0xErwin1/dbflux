@@ -15,9 +15,12 @@ use dbflux_components::tokens::{
 };
 use dbflux_ui_base::keymap::shortcut_label;
 
+use super::failure::ApplyFailureReport;
 use super::model::{
-    Blocked, ReviewGroup, ReviewModel, ReviewRow, RowKind, WholeTable, single_line, terminated,
+    Blocked, ReviewGroup, ReviewModel, ReviewRow, RowKind, WholeTable, driver_plan_summary,
+    single_line, terminated,
 };
+use super::text::sentence;
 use super::{ReviewGrouping, ReviewPhase, ReviewReady};
 use crate::schema_diff::apply_session::split_refusal;
 use crate::schema_diff::diff_source::RiskBadge;
@@ -39,36 +42,47 @@ fn badge_tone(badge: RiskBadge) -> BadgeTone {
     }
 }
 
-/// Why Apply is unavailable, as the panel and the toast say it.
-pub(in crate::schema_viz) fn blocked_text(blocked: &Blocked) -> String {
+/// Why Apply is unavailable, as the panel and the toast say it. `display`
+/// words a reason as the diagram does (the schema left out when it has one).
+pub(in crate::schema_viz) fn blocked_text(
+    blocked: &Blocked,
+    display: &dyn Fn(&str) -> String,
+) -> String {
     match blocked {
         Blocked::Unsupported { first_reason, .. } => dbflux_i18n::t!(
             "document.schema_viz.edit.review.blocked.unsupported",
-            reason = first_reason.as_str()
+            reason = display(first_reason).as_str()
         ),
         Blocked::Changeset(reason) if reason.is_empty() => {
             dbflux_i18n::t!("document.schema_viz.edit.bar.no_pending")
         }
         Blocked::Changeset(reason) => dbflux_i18n::t!(
             "document.schema_viz.edit.review.blocked.changeset",
-            reason = split_refusal(reason).0
+            reason = display(split_refusal(reason).0).as_str()
         ),
     }
 }
 
+/// The sentence of the refusal callout: the reason as a sentence of its own,
+/// then who refused it and that nothing ran.
+fn refusal_body(reason: &str, display: &dyn Fn(&str) -> String) -> String {
+    format!(
+        "{} {}",
+        sentence(&display(reason)),
+        dbflux_i18n::t!("document.schema_viz.edit.review.blocked.summary")
+    )
+}
+
 /// The refusal that belongs to the whole changeset: what happened, the
 /// specific reason in a sentence, and the driver's own chain apart from it.
-fn render_changeset_refusal(refusal: &str) -> AnyElement {
+fn render_changeset_refusal(refusal: &str, display: &dyn Fn(&str) -> String) -> AnyElement {
     let (reason, details) = split_refusal(refusal);
     let mut banner = BannerBlock::new(
         BannerVariant::Danger,
         dbflux_i18n::t!("document.schema_viz.edit.review.blocked.title"),
     )
     .with_icon(Icon::new(AppIcon::CircleX).size(Heights::ICON_SM))
-    .with_body(format!(
-        "{reason} {}",
-        dbflux_i18n::t!("document.schema_viz.edit.review.blocked.summary")
-    ));
+    .with_body(refusal_body(reason, display));
     if let Some(details) = details {
         banner = banner.with_pre(format!(
             "{}\n{details}",
@@ -78,6 +92,62 @@ fn render_changeset_refusal(refusal: &str) -> AnyElement {
     div()
         .id("schema-review-refusal")
         .debug_selector(|| "schema-review-refusal".to_string())
+        .w_full()
+        .pb(Spacing::XS)
+        .child(banner)
+        .into_any_element()
+}
+
+/// An apply that stopped part-way, as a callout in the body like the refusal:
+/// the driver's reason in a sentence, and the tables by what happened to them.
+fn render_apply_failure(
+    report: &ApplyFailureReport,
+    display: &dyn Fn(&str) -> String,
+) -> AnyElement {
+    let mut banner = BannerBlock::new(
+        BannerVariant::Danger,
+        dbflux_i18n::t!("document.schema_viz.edit.review.failure.title"),
+    )
+    .with_icon(Icon::new(AppIcon::CircleX).size(Heights::ICON_SM))
+    .with_body(format!(
+        "{} {}",
+        sentence(&display(&report.reason)),
+        dbflux_i18n::t!("document.schema_viz.edit.review.failed_kept")
+    ));
+    banner = banner.with_pre(match &report.tables {
+        Some(tables) => {
+            let list = |names: &[String]| {
+                if names.is_empty() {
+                    dbflux_i18n::t!("document.schema_viz.edit.review.failure.none")
+                } else {
+                    names.join(", ")
+                }
+            };
+            format!(
+                "{}\n{}\n{}",
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.failure.applied",
+                    tables = list(&tables.applied)
+                ),
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.failure.failed",
+                    tables = list(&tables.failed)
+                ),
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.failure.not_attempted",
+                    tables = list(&tables.not_attempted)
+                ),
+            )
+        }
+        None => dbflux_i18n::t!(
+            "document.schema_viz.edit.review.failure.counts",
+            applied = report.tables_applied,
+            total = report.tables_total
+        ),
+    });
+    div()
+        .id("schema-review-failure")
+        .debug_selector(|| "schema-review-failure".to_string())
         .w_full()
         .pb(Spacing::XS)
         .child(banner)
@@ -294,7 +364,15 @@ impl SchemaVizDocument {
         if let Some(Blocked::Changeset(refusal)) = ready.blocked()
             && !refusal.is_empty()
         {
-            children.push(render_changeset_refusal(&refusal));
+            children.push(render_changeset_refusal(&refusal, &|text| {
+                self.diagram_text(text)
+            }));
+        }
+
+        if let Some(report) = &self.review.failure {
+            children.push(render_apply_failure(report, &|text| {
+                self.diagram_text(text)
+            }));
         }
 
         if let Some(Blocked::Unsupported { .. }) = ready.blocked() {
@@ -470,6 +548,11 @@ impl SchemaVizDocument {
                 .child(single_line(&terminated(statement)))
         });
 
+        let plan = row
+            .driver_plan
+            .as_ref()
+            .map(|steps| self.render_driver_plan(index, model, row, steps, cx));
+
         let notes = div()
             .flex()
             .flex_col()
@@ -494,7 +577,11 @@ impl SchemaVizDocument {
                     .map(|note| div().text_color(theme.muted_foreground).child(note.clone())),
             )
             .when_some(refusal.clone(), |notes, reason| {
-                notes.child(div().text_color(theme.danger).child(reason))
+                notes.child(
+                    div()
+                        .text_color(theme.danger)
+                        .child(sentence(&self.diagram_text(&reason))),
+                )
             });
 
         let hover = theme.secondary;
@@ -554,8 +641,90 @@ impl SchemaVizDocument {
                             }),
                     )
                     .children(ddl)
+                    .children(plan)
                     .child(notes),
             )
+    }
+
+    /// What a row says about a table the driver rebuilds itself: one line,
+    /// and the driver's illustrative steps behind a toggle, closed until the
+    /// user asks for them.
+    fn render_driver_plan(
+        &self,
+        index: usize,
+        model: &ReviewModel,
+        row: &ReviewRow,
+        steps: &[String],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme().clone();
+        let family = dbflux_components::fonts::editor_family(cx);
+        let open = self.review.plan_is_open(&row.table);
+        let table = row.table.clone();
+
+        let toggle = Button::new(
+            format!("schema-review-plan-{index}"),
+            if open {
+                dbflux_i18n::t!("document.schema_viz.edit.review.driver_plan.hide")
+            } else {
+                dbflux_i18n::t!("document.schema_viz.edit.review.driver_plan.show")
+            },
+        )
+        .icon(if open {
+            AppIcon::ChevronDown
+        } else {
+            AppIcon::ChevronRight
+        })
+        .tab_stop(false)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_driver_plan(&table, cx);
+        }));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(Spacing::XS)
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "schema-review-plan-line-{index}"
+                    )))
+                    .debug_selector(move || format!("schema-review-plan-line-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap(Spacing::SM)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(theme.muted_foreground)
+                            .child(driver_plan_summary(
+                                &model.table_label(&row.table),
+                                steps.len(),
+                            )),
+                    )
+                    .child(toggle),
+            )
+            .when(open, |plan| {
+                plan.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "schema-review-plan-steps-{index}"
+                        )))
+                        .debug_selector(move || format!("schema-review-plan-steps-{index}"))
+                        .flex()
+                        .flex_col()
+                        .children(steps.iter().map(|step| {
+                            div()
+                                .font_family(family.clone())
+                                .text_size(SchemaMetrics::ROW_FONT)
+                                .text_color(theme.muted_foreground)
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(single_line(step))
+                        })),
+                )
+            })
     }
 
     fn render_review_footer(&self, ready: &ReviewReady, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -568,15 +737,7 @@ impl SchemaVizDocument {
         // One line: what happens if a statement fails and, next to it, how
         // many changes ask for confirmation. The driver's own notes sit under
         // the rows they belong to.
-        let (note, color) = if let Some(failure) = &self.review.failure {
-            (
-                format!(
-                    "{failure} {}",
-                    dbflux_i18n::t!("document.schema_viz.edit.review.failed_kept")
-                ),
-                theme.danger,
-            )
-        } else if applying {
+        let (note, color) = if applying {
             (
                 dbflux_i18n::t!(
                     "document.schema_viz.edit.review.applying",
@@ -588,7 +749,9 @@ impl SchemaVizDocument {
             // The refusal is the callout in the body; the footer keeps one
             // muted line and the button's tooltip.
             let text = match blocked {
-                Blocked::Changeset(reason) if reason.is_empty() => blocked_text(blocked),
+                Blocked::Changeset(reason) if reason.is_empty() => {
+                    blocked_text(blocked, &|text| self.diagram_text(text))
+                }
                 _ => dbflux_i18n::t!("document.schema_viz.edit.review.blocked.footer"),
             };
             (text, theme.muted_foreground)
@@ -620,7 +783,9 @@ impl SchemaVizDocument {
         }
         let apply = match (&blocked, applying) {
             (_, true) => apply.disabled(true),
-            (Some(blocked), false) => apply.disabled(true).tooltip(blocked_text(blocked)),
+            (Some(blocked), false) => apply
+                .disabled(true)
+                .tooltip(blocked_text(blocked, &|text| self.diagram_text(text))),
             (None, false) => apply.on_click(cx.listener(|this, _, window, cx| {
                 this.request_review_apply(window, cx);
             })),
@@ -650,5 +815,28 @@ impl SchemaVizDocument {
                     .child(note),
             )
             .child(apply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refusal_body;
+    use crate::schema_viz::edit::review::text::without_schema_prefix;
+
+    #[test]
+    fn the_refusal_is_a_sentence_from_the_driver_without_the_schema() {
+        let body = refusal_body(
+            "main.orders can't be altered as requested: SQLite cannot rebuild a table with a CHECK on main.orders",
+            &|text| without_schema_prefix(text, "main"),
+        );
+        assert_eq!(
+            body,
+            "orders can't be altered as requested: SQLite cannot rebuild a table with a CHECK on orders. The driver refused part of this changeset. Nothing was run."
+        );
+        assert!(!body.contains("main."), "{body}");
+        assert!(
+            !body.contains("database"),
+            "the driver refused it, not the database: {body}"
+        );
     }
 }

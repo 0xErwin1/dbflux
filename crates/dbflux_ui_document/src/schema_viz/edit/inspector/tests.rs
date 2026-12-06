@@ -5,7 +5,7 @@
 
 use dbflux_core::{
     CodeGenCapabilities, ConstraintInfo, ConstraintKind, MutationPolicy, SchemaChange, TableChange,
-    TableInfo,
+    TableInfo, TableRef,
 };
 use dbflux_schema_viz::designer::PendingMarker;
 use gpui::{AppContext as _, TestAppContext};
@@ -1655,5 +1655,201 @@ fn the_edit_inspector_asks_the_rail_for_the_artboard_width(cx: &mut TestAppConte
         crate::schema_viz::inspector_min_width(&other),
         None,
         "the rails of other documents keep their width"
+    );
+}
+
+#[gpui::test]
+fn a_foreign_key_that_no_longer_holds_says_why_at_the_key_and_in_the_error_chip(
+    cx: &mut TestAppContext,
+) {
+    use dbflux_schema_viz::designer::DesignOperation;
+
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    harness.stage_foreign_key("customer_id", 0);
+    let customers_table = TableRef {
+        schema: None,
+        name: "customers".to_owned(),
+    };
+    harness.with(|document, _, cx| {
+        document.designer_apply(
+            DesignOperation::ChangeColumnType {
+                table: customers_table,
+                column: "id".to_owned(),
+                type_name: "text".to_owned(),
+            },
+            None,
+            cx,
+        );
+    });
+    harness.window.run_until_parked();
+    assert_eq!(
+        harness.read(|document| document.edit.summary.errors),
+        1,
+        "the key no longer matches its target"
+    );
+
+    // The designer is looking at customers when the chip is clicked.
+    harness.select(0);
+    mount_inspector_on_selection(&mut harness);
+    let chip = harness
+        .window
+        .debug_bounds("schema-edit-errors")
+        .expect("the edit bar says there is an error");
+    harness
+        .window
+        .simulate_click(chip.center(), gpui::Modifiers::none());
+    harness.window.run_until_parked();
+
+    assert_eq!(
+        harness.read(|document| document.selected_table().map(|table| table.name)),
+        Some("orders".to_owned()),
+        "the chip selects the table the problem is about"
+    );
+    let model = harness.model();
+    let reason = model
+        .constraints
+        .iter()
+        .find_map(|row| row.issue.clone())
+        .expect("the foreign key row carries the reason");
+    assert_eq!(
+        reason,
+        "foreign key column customer_id is bigint but referenced column id is text."
+    );
+    assert_eq!(
+        model
+            .column("customer_id")
+            .and_then(|column| column.issue.clone()),
+        Some(reason.clone()),
+        "and so does the column it is about"
+    );
+    assert_eq!(
+        harness.read(|document| document.edit.inspector.row),
+        model.columns.len()
+            + model
+                .constraints
+                .iter()
+                .position(|row| row.class == ConstraintClass::ForeignKey)
+                .expect("the foreign key is listed"),
+        "the cursor is on the foreign key"
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-inspector-constraint-issue-1")
+            .is_some(),
+        "the reason is drawn under the key"
+    );
+    assert!(
+        harness
+            .window
+            .debug_bounds("schema-inspector-column-issue-1")
+            .is_some(),
+        "and under the column"
+    );
+    let lines = harness.read(|document| document.edit.summary.error_lines());
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].starts_with("orders \u{b7} ") && lines[0].ends_with(&reason),
+        "the chip's tooltip names where and why: {lines:?}"
+    );
+}
+
+#[gpui::test]
+fn dropping_a_column_a_check_uses_is_refused_under_its_row_and_not_in_a_toast(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), with_check()]);
+    harness.select(1);
+    mount_inspector_on_selection(&mut harness);
+    harness.with(|document, _, cx| {
+        document.request_drop(RowTarget::Column("ref".to_owned()), cx);
+        document.confirm_drop_row(cx);
+    });
+    harness.window.run_until_parked();
+
+    assert_eq!(harness.pending(), 0, "nothing was dropped");
+    assert!(
+        harness.read(|document| document.pending_toast.is_none()),
+        "no toast covers the edit bar"
+    );
+    assert_eq!(
+        harness.column("ref").issue.as_deref(),
+        Some("column ref of table orders is used by constraint orders_ref_check."),
+        "a sentence, naming no schema"
+    );
+    let row = harness
+        .window
+        .debug_bounds("schema-inspector-column-issue-2")
+        .expect("the reason is drawn under the row");
+    assert!(
+        row.size.width > gpui::px(100.0),
+        "a full-width line: {row:?}"
+    );
+
+    harness.with(|document, _, cx| document.toggle_column_nullable("ref", cx));
+    assert_eq!(
+        harness.column("ref").issue,
+        None,
+        "the next thing the user does clears it"
+    );
+}
+
+#[gpui::test]
+fn the_header_and_the_badge_count_the_columns_the_table_will_have(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    harness.with(|document, _, cx| document.drop_column("ref", cx));
+    let model = harness.model();
+    assert_eq!(model.columns.len(), 3, "the dropped column stays listed");
+    assert_eq!(
+        model.live_column_count(),
+        2,
+        "but both the header and the badge count what remains"
+    );
+    assert_eq!(model.live_constraint_count(), model.constraints.len());
+}
+
+#[gpui::test]
+fn the_type_cell_holds_the_common_types_whole(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    assert!(harness.edit_cell("ref", CellField::Type, "DOUBLE PRECISION"));
+    harness.window.run_until_parked();
+
+    let cell = harness
+        .window
+        .debug_bounds("schema-inspector-edit-2-type")
+        .expect("the type cell is drawn");
+    // 16 characters of the editor's font at the row size, with the cell's
+    // padding, need about 120 px; the old 72 px cell cut TIMESTAMP.
+    assert!(
+        cell.size.width >= gpui::px(120.0),
+        "DOUBLE PRECISION fits its cell: {cell:?}"
+    );
+    let name = harness
+        .window
+        .debug_bounds("schema-inspector-edit-2-name")
+        .expect("the name cell is drawn");
+    assert!(
+        name.size.width >= gpui::px(80.0),
+        "the name keeps its minimum: {name:?}"
+    );
+}
+
+#[gpui::test]
+fn undo_closes_the_open_edit_it_undid(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    mount_inspector(&mut harness);
+    assert!(harness.edit_cell("ref", CellField::Type, "integer"));
+    assert_eq!(harness.pending(), 1);
+
+    harness.with(|document, _, cx| document.begin_cell_edit("ref", CellField::Name, cx));
+    assert!(harness.read(|document| document.edit.inspector.editing.is_some()));
+    harness.with(|document, _, cx| document.undo_edit(cx));
+    harness.window.run_until_parked();
+
+    assert_eq!(harness.pending(), 0, "the change is undone");
+    assert!(
+        harness.read(|document| document.edit.inspector.editing.is_none()),
+        "and no cell keeps its edit outline"
     );
 }

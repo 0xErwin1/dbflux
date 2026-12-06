@@ -19,7 +19,11 @@ impl SchemaVizDocument {
         }
         let designer = self.edit.designer.as_ref()?;
         let table = self.selected_table_ref()?;
-        TableModel::build(designer, &self.edit.summary, &table)
+        let mut model = TableModel::build(designer, &self.edit.summary, &table)?;
+        if let Some((target, message)) = &self.edit.inspector.refusal {
+            model.show_refusal(target, message);
+        }
+        Some(model)
     }
 
     /// Whether the cursor and open edits of the inspector belong to the table
@@ -54,6 +58,7 @@ impl SchemaVizDocument {
         if self.review.is_applying() {
             return Err(dbflux_i18n::t!("document.schema_viz.edit.review.locked"));
         }
+        self.edit.inspector.refusal = None;
         let select = select.or_else(|| self.selected_table_ref());
         let show_schema = self.shows_schema_prefix();
         let designer = self.edit.designer.as_mut().ok_or_else(String::new)?;
@@ -78,6 +83,32 @@ impl SchemaVizDocument {
                 false
             }
         }
+    }
+
+    /// Runs the drop of `target` and, when the designer or the connection
+    /// refuses it, says why under that row instead of in a toast: the toast
+    /// covers the edit bar, and the row is where the user is looking.
+    fn drop_row_op(
+        &mut self,
+        target: RowTarget,
+        operation: DesignOperation,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        match self.apply_inspector_op(operation, None, cx) {
+            Ok(()) => true,
+            Err(message) => {
+                self.refuse_row(target, &message, cx);
+                false
+            }
+        }
+    }
+
+    fn refuse_row(&mut self, target: RowTarget, reason: &str, cx: &mut gpui::Context<Self>) {
+        self.edit.inspector.refusal = Some((
+            target,
+            crate::schema_viz::edit::review::text::sentence(reason),
+        ));
+        cx.notify();
     }
 
     pub(in crate::schema_viz) fn clamp_inspector_cursor(&mut self) {
@@ -244,10 +275,19 @@ impl SchemaVizDocument {
         column: &str,
         cx: &mut gpui::Context<Self>,
     ) -> bool {
-        let Some((table, _)) = self.column_for(column, ColumnControl::Drop, cx) else {
+        let Some((table, row)) = self.selected_column(column) else {
             return false;
         };
-        self.inspector_op(
+        if row.dropped {
+            return false;
+        }
+        let target = RowTarget::Column(column.to_string());
+        if let Err(reason) = self.column_gate(&row, ColumnControl::Drop, cx) {
+            self.refuse_row(target, &reason, cx);
+            return false;
+        }
+        self.drop_row_op(
+            target,
             DesignOperation::DropColumn {
                 table,
                 column: column.to_string(),
@@ -352,7 +392,7 @@ impl SchemaVizDocument {
                 .constraint(class, name)
                 .is_some_and(|row| row.marker == Some(PendingMarker::New));
         if let Err(reason) = self.constraint_gate(class, false, true, is_new, cx) {
-            self.toast(reason, true, cx);
+            self.refuse_row(RowTarget::Constraint(class, name.to_string()), &reason, cx);
             return false;
         }
         let table = model.table;
@@ -374,7 +414,11 @@ impl SchemaVizDocument {
                 name: name.to_string(),
             },
         };
-        self.inspector_op(operation, cx)
+        self.drop_row_op(
+            RowTarget::Constraint(class, name.to_string()),
+            operation,
+            cx,
+        )
     }
 
     /// Puts a constraint back as it was before the changes.

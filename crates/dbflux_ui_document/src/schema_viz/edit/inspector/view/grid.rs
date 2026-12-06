@@ -24,8 +24,9 @@ use crate::schema_viz::inspector::SchemaInspectorEvent;
 
 /// The fixed columns of the columns grid, as the inspector pane (460 px) can
 /// hold them; the name takes what is left and ellipsizes only below its
-/// minimum, with the whole name in the tooltip.
-const COLUMN_TYPE_WIDTH: Rems = ui(72.0);
+/// minimum, with the whole name in the tooltip. The type column holds
+/// `DOUBLE PRECISION` whole; a longer type ellipsizes with its tooltip.
+const COLUMN_TYPE_WIDTH: Rems = ui(124.0);
 const COLUMN_NULL_WIDTH: Rems = ui(28.0);
 const COLUMN_DEFAULT_WIDTH: Rems = ui(60.0);
 const COLUMN_KEY_WIDTH: Rems = ui(30.0);
@@ -45,12 +46,6 @@ impl EditInspector {
             (Some(schema), true) => format!("{schema}.{}", model.table.name),
             _ => model.table.name.clone(),
         };
-        let live_columns = model
-            .columns
-            .iter()
-            .filter(|column| !column.dropped)
-            .count();
-
         div()
             .flex()
             .flex_shrink_0()
@@ -111,9 +106,11 @@ impl EditInspector {
                     .text_color(theme.muted_foreground)
                     .child(dbflux_i18n::t!(
                         "document.schema_viz.edit.inspector.summary",
-                        columns = crate::labels::schema_inspector_columns(live_columns),
-                        constraints =
-                            crate::labels::schema_inspector_constraints(model.constraints.len())
+                        columns =
+                            crate::labels::schema_inspector_columns(model.live_column_count()),
+                        constraints = crate::labels::schema_inspector_constraints(
+                            model.live_constraint_count()
+                        )
                     )),
             )
     }
@@ -279,7 +276,7 @@ impl EditInspector {
             .overflow_y_scroll()
             .child(self.section_header(
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.columns"),
-                model.columns.len(),
+                model.live_column_count(),
                 add_column,
                 theme,
             ))
@@ -287,7 +284,7 @@ impl EditInspector {
             .child(div().flex().flex_col().children(columns))
             .child(self.section_header(
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.constraints"),
-                model.constraints.len(),
+                model.live_constraint_count(),
                 add_constraint,
                 theme,
             ))
@@ -388,7 +385,10 @@ impl EditInspector {
             CellField::Type => Some(COLUMN_TYPE_WIDTH),
             _ => Some(COLUMN_DEFAULT_WIDTH),
         };
-        let cell = div().id(SharedString::from(id.clone()));
+        let selector = id.clone();
+        let cell = div()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || selector.clone());
         let cell = match width {
             Some(width) => cell.w(width).flex_shrink_0(),
             None => cell.flex_1().min_w(COLUMN_NAME_MIN_WIDTH),
@@ -656,6 +656,19 @@ impl EditInspector {
                         .children(note),
                 )
             })
+            .when_some(column.issue.clone(), |row, reason| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "schema-inspector-column-issue-{index}"
+                        )))
+                        .debug_selector(move || format!("schema-inspector-column-issue-{index}"))
+                        .w_full()
+                        .text_size(SchemaInspectorMetrics::LABEL_FONT)
+                        .text_color(theme.danger)
+                        .child(reason),
+                )
+            })
             .when_some(
                 editing
                     .filter(|edit| edit.column == column.name)
@@ -824,6 +837,8 @@ impl EditInspector {
             .border_1()
             .border_color(if selected {
                 ChromeColors::tint(theme)
+            } else if row.issue.is_some() {
+                theme.danger
             } else {
                 theme.border
             })
@@ -851,6 +866,21 @@ impl EditInspector {
                     .children(drop_button),
             )
             .child(detail)
+            .when_some(row.issue.clone(), |card, reason| {
+                card.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "schema-inspector-constraint-issue-{index}"
+                        )))
+                        .debug_selector(move || {
+                            format!("schema-inspector-constraint-issue-{index}")
+                        })
+                        .w_full()
+                        .text_size(SchemaInspectorMetrics::LABEL_FONT)
+                        .text_color(theme.danger)
+                        .child(reason),
+                )
+            })
             .when_some(row.was.clone(), |card, was| {
                 card.child(
                     div()

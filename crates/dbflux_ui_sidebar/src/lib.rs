@@ -756,7 +756,7 @@ impl ContextMenuAction {
             Self::ViewRelationships => Some(AppIcon::Link2),
             Self::ViewSchemaDiagram => Some(AppIcon::Link2),
             Self::EditTableStructure => Some(AppIcon::Table),
-            Self::DesignSchema => Some(AppIcon::Pencil),
+            Self::DesignSchema => Some(AppIcon::Layers),
             Self::GenerateCode(_) => Some(AppIcon::Code),
             Self::Connect => Some(AppIcon::Plug),
             Self::DismissConnectError => Some(AppIcon::X),
@@ -2322,6 +2322,22 @@ mod tests {
     use dbflux_core::{SchemaNodeId, SchemaNodeKind};
     use gpui_component::tree::TreeItem;
     use uuid::Uuid;
+
+    #[test]
+    fn design_schema_wears_the_diagram_icon_not_the_edit_pencil() {
+        use dbflux_components::icons::AppIcon;
+
+        // The schema diagram's own tab is drawn with this icon; "Edit" is the
+        // pencil, and Design schema opens the diagram, as artboard 01 shows.
+        assert_eq!(
+            ContextMenuAction::DesignSchema.icon(),
+            Some(AppIcon::Layers)
+        );
+        assert_ne!(
+            ContextMenuAction::DesignSchema.icon(),
+            ContextMenuAction::Edit.icon()
+        );
+    }
 
     #[test]
     fn sidebar_tab_next_cycles_forward_and_wraps() {

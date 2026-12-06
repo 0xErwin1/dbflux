@@ -3862,6 +3862,7 @@ document:
         loading: "Cargando detalles de las tablas…"
         review: "Revisar cambios"
         review_invalid: "Corrige los errores marcados antes de revisar."
+        errors_hint: "Haz clic para seleccionar la tabla afectada"
       discard:
         confirm:
           one: "¿Descartar %{count} cambio pendiente?"
@@ -3910,6 +3911,22 @@ document:
         group_unsupported: "%{changes} · %{unsupported}"
         not_planned: "Este cambio no forma parte del plan de aplicación."
         rebuild_shared: "Forma parte de la reconstrucción de tabla indicada en el primer cambio de esta tabla."
+        driver_plan:
+          summary:
+            one: "Reconstruir la tabla %{table} · %{count} sentencia (ilustrativa)"
+            many: "Reconstruir la tabla %{table} · %{count} sentencias (ilustrativas)"
+          note:
+            one: "-- %{table}: la reconstruye el controlador, %{count} paso ilustrativo (se lista en la revisión, no se ejecuta desde este script)"
+            many: "-- %{table}: la reconstruye el controlador, %{count} pasos ilustrativos (se listan en la revisión, no se ejecutan desde este script)"
+          show: "Mostrar el plan"
+          hide: "Ocultar el plan"
+        failure:
+          title: "La aplicación se detuvo a medias"
+          applied: "Aplicadas: %{tables}"
+          failed: "Con error: %{tables}"
+          not_attempted: "Sin intentar: %{tables}"
+          none: "ninguna"
+          counts: "Se aplicaron %{applied} de %{total} tablas. No se conocen los nombres de las tablas."
         dependent:
           badge: "DEPENDIENTE"
           recreate: "Recrear la clave foránea %{name}"
@@ -3922,8 +3939,8 @@ document:
           unsupported_body: "Revierte o edita los cambios no compatibles para habilitar Aplicar. El motivo está en cada fila."
           title: "Estos cambios no se pueden aplicar juntos"
           footer: "Aplicar no está disponible hasta que se resuelva el problema de arriba."
-          summary: "La base de datos rechazó una parte de este conjunto de cambios. No se ejecutó nada."
-          details: "Detalle de la base de datos"
+          summary: "El controlador rechazó una parte de este conjunto de cambios. No se ejecutó nada."
+          details: "Detalle del controlador"
           changeset: "Estos cambios no se pueden aplicar juntos: %{reason}"
         atomic: "Todas las sentencias se ejecutan en una transacción. Si una falla, no se aplica ninguna."
         not_atomic: "No es atómico: si una sentencia falla, las anteriores quedan aplicadas."

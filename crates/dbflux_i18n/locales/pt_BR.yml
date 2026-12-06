@@ -3859,6 +3859,7 @@ document:
         loading: "Carregando detalhes das tabelas…"
         review: "Revisar alterações"
         review_invalid: "Corrija os erros destacados antes de revisar."
+        errors_hint: "Clique para selecionar a tabela afetada"
       discard:
         confirm:
           one: "Descartar %{count} alteração pendente?"
@@ -3907,6 +3908,22 @@ document:
         group_unsupported: "%{changes} · %{unsupported}"
         not_planned: "Esta alteração não faz parte do plano de aplicação."
         rebuild_shared: "Faz parte da reconstrução da tabela listada na primeira alteração desta tabela."
+        driver_plan:
+          summary:
+            one: "Reconstruir a tabela %{table} · %{count} instrução (ilustrativa)"
+            many: "Reconstruir a tabela %{table} · %{count} instruções (ilustrativas)"
+          note:
+            one: "-- %{table}: reconstruída pelo driver, %{count} etapa ilustrativa (listada na revisão, não executada a partir deste script)"
+            many: "-- %{table}: reconstruída pelo driver, %{count} etapas ilustrativas (listadas na revisão, não executadas a partir deste script)"
+          show: "Mostrar o plano"
+          hide: "Ocultar o plano"
+        failure:
+          title: "A aplicação parou no meio"
+          applied: "Aplicadas: %{tables}"
+          failed: "Com falha: %{tables}"
+          not_attempted: "Não tentadas: %{tables}"
+          none: "nenhuma"
+          counts: "%{applied} de %{total} tabelas foram aplicadas. Os nomes das tabelas não estão disponíveis."
         dependent:
           badge: "DEPENDENTE"
           recreate: "Recriar a chave estrangeira %{name}"
@@ -3919,8 +3936,8 @@ document:
           unsupported_body: "Reverta ou edite as alterações sem suporte para habilitar Aplicar. O motivo está em cada linha."
           title: "Estas alterações não podem ser aplicadas juntas"
           footer: "Aplicar fica indisponível até que o problema acima seja resolvido."
-          summary: "O banco de dados recusou parte deste conjunto de alterações. Nada foi executado."
-          details: "Detalhes do banco de dados"
+          summary: "O driver recusou parte deste conjunto de alterações. Nada foi executado."
+          details: "Detalhes do driver"
           changeset: "Estas alterações não podem ser aplicadas juntas: %{reason}"
         atomic: "Todas as instruções rodam em uma transação. Se uma falhar, nenhuma é aplicada."
         not_atomic: "Não atômico: se uma instrução falhar, as anteriores permanecem aplicadas."

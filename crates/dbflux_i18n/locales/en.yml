@@ -3862,6 +3862,7 @@ document:
         loading: "Loading table details…"
         review: "Review changes"
         review_invalid: "Fix the highlighted errors before reviewing."
+        errors_hint: "Click to select the affected table"
       discard:
         confirm:
           one: "Discard %{count} pending change?"
@@ -3910,6 +3911,22 @@ document:
         group_unsupported: "%{changes} · %{unsupported}"
         not_planned: "This change is not part of the apply plan."
         rebuild_shared: "Part of the table rebuild listed on the first change of this table."
+        driver_plan:
+          summary:
+            one: "Rebuild table %{table} · %{count} statement (illustrative)"
+            many: "Rebuild table %{table} · %{count} statements (illustrative)"
+          note:
+            one: "-- %{table}: rebuilt by the driver, %{count} illustrative step (listed in the Review, not run from this script)"
+            many: "-- %{table}: rebuilt by the driver, %{count} illustrative steps (listed in the Review, not run from this script)"
+          show: "Show plan"
+          hide: "Hide plan"
+        failure:
+          title: "Apply stopped part-way"
+          applied: "Applied: %{tables}"
+          failed: "Failed: %{tables}"
+          not_attempted: "Not attempted: %{tables}"
+          none: "none"
+          counts: "Applied %{applied} of %{total} tables. The names of the tables are not available."
         dependent:
           badge: "DEPENDENT"
           recreate: "Re-create foreign key %{name}"
@@ -3922,8 +3939,8 @@ document:
           unsupported_body: "Revert or edit the unsupported changes to enable Apply. The reason is on each row."
           title: "These changes can't be applied together"
           footer: "Apply is unavailable until the problem above is resolved."
-          summary: "The database refused part of this changeset. Nothing was run."
-          details: "Details from the database"
+          summary: "The driver refused part of this changeset. Nothing was run."
+          details: "Details from the driver"
           changeset: "These changes cannot be applied together: %{reason}"
         atomic: "All statements run in one transaction. If one fails, none are applied."
         not_atomic: "Not atomic: if a statement fails, the ones before it stay applied."

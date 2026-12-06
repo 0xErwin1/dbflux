@@ -137,6 +137,36 @@ fn slash_opens_find_table_in_view_and_edit_and_lists_every_table(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn the_find_table_picker_is_drawn_inside_the_window(cx: &mut TestAppContext) {
+    let mut harness = harness(
+        cx,
+        MutationPolicy::Allowed,
+        FULL,
+        vec![customers(), orders()],
+    );
+    let _picker = open_picker(&mut harness);
+
+    let window_size = harness.window.update(|window, _| window.viewport_size());
+    let backdrop = harness
+        .window
+        .debug_bounds("schema-find-modal")
+        .expect("the picker is drawn");
+    let search = harness
+        .window
+        .debug_bounds("schema-find-search")
+        .expect("the search field is drawn");
+
+    assert!(
+        backdrop.top() >= gpui::px(0.0) && backdrop.bottom() <= window_size.height,
+        "the picker overlay stays inside the window: {backdrop:?} in {window_size:?}"
+    );
+    assert!(
+        search.bottom() <= window_size.height && search.top() >= gpui::px(0.0),
+        "the search field is visible: {search:?} in {window_size:?}"
+    );
+}
+
+#[gpui::test]
 fn typing_filters_and_enter_selects_and_centers_the_table(cx: &mut TestAppContext) {
     let mut harness = harness(
         cx,

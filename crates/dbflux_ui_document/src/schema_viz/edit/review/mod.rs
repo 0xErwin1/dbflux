@@ -12,8 +12,10 @@
 //! renamed columns). A refused change blocks Apply: the rest of the set is only
 //! coherent without it, so the user reverts or edits it first.
 
+pub(in crate::schema_viz) mod failure;
 pub(in crate::schema_viz) mod model;
 pub(in crate::schema_viz) mod panel;
+pub(in crate::schema_viz) mod text;
 
 #[cfg(test)]
 mod tests;
@@ -35,8 +37,8 @@ pub(super) use self::model::{Blocked, ReviewModel, ReviewOptions, ReviewTarget};
 use crate::schema_diff::apply::DdlApplyDeps;
 use crate::schema_diff::apply_session::{
     ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
-    apply_failure_message, error_toast, execute_prepared, highest_classification, policy_gate,
-    prepare_changeset, report_apply_failure, route_to_approval,
+    error_toast, execute_prepared, highest_classification, policy_gate, prepare_changeset,
+    report_apply_failure, route_to_approval,
 };
 use crate::schema_diff::changeset::analyze_changeset;
 use crate::schema_viz::SchemaVizDocument;
@@ -114,12 +116,17 @@ pub(in crate::schema_viz) struct ReviewState {
     prepared_connection: Option<usize>,
     ticket: u64,
     /// What a failed apply reported, kept until the next apply.
-    pub(super) failure: Option<String>,
+    pub(super) failure: Option<failure::ApplyFailureReport>,
+    /// The tables of the apply that is running, in the order it reaches them,
+    /// to name the ones a failure left unapplied.
+    apply_order: Vec<TableRef>,
     /// A partly applied changeset changed the database since the designer's
     /// `before` was read, so it has to be read again before the next Review.
     pub(super) before_stale: bool,
     confirming: bool,
     pub(super) scroll: ScrollHandle,
+    /// Tables whose driver plan is expanded in the list.
+    plans_open: Vec<TableRef>,
     #[cfg(test)]
     pub(super) prepare_count: usize,
 }
@@ -138,7 +145,12 @@ impl ReviewState {
         self.confirming = false;
     }
 
+    pub(in crate::schema_viz) fn plan_is_open(&self, table: &TableRef) -> bool {
+        self.plans_open.contains(table)
+    }
+
     fn reset(&mut self) {
+        self.plans_open.clear();
         self.forget_prepared();
         self.open = false;
         self.phase = ReviewPhase::Idle;
@@ -188,17 +200,40 @@ pub(super) fn build_review(
         prepare_error.as_ref(),
         &options,
     );
+    let preview = prepared
+        .as_ref()
+        .map(|units| model::confirm_preview(&executable_preview(units), &model))
+        .unwrap_or_default();
     let ready = ReviewReady {
         statement_count: model.statement_count(),
         atomic: prepared.as_ref().is_none_or(|units| units.atomic),
-        preview: prepared
-            .as_ref()
-            .map(|units| units.preview.clone())
-            .unwrap_or_default(),
+        preview,
         model,
         error: None,
     };
     (ready, prepared)
+}
+
+/// The part of the apply's script that runs as written. The session's preview
+/// lists the ordered statements first and then the driver's own plan of each
+/// table it rebuilds, whose steps are illustrative; the plans come off the end.
+/// The session should expose this itself (see the handoff); until it does, a
+/// preview that does not end with the plans is returned whole.
+fn executable_preview(prepared: &PreparedApply) -> String {
+    let plans = prepared
+        .managed_previews()
+        .into_iter()
+        .flat_map(|(_, statements)| statements)
+        .map(|statement| model::terminated(&statement))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if plans.is_empty() {
+        return prepared.preview.clone();
+    }
+    match prepared.preview.strip_suffix(plans.as_str()) {
+        Some(executable) => executable.trim_end().to_owned(),
+        None => prepared.preview.clone(),
+    }
 }
 
 /// What the driver says about each table it rebuilds itself, under that
@@ -295,6 +330,26 @@ impl SchemaVizDocument {
         }
         self.review.reset();
         cx.notify();
+    }
+
+    /// Opens or closes the driver's plan of `table` in the list.
+    pub(super) fn toggle_driver_plan(&mut self, table: &TableRef, cx: &mut Context<Self>) {
+        let plans = &mut self.review.plans_open;
+        match plans.iter().position(|open| open == table) {
+            Some(position) => {
+                plans.remove(position);
+            }
+            None => plans.push(table.clone()),
+        }
+        cx.notify();
+    }
+
+    /// The table under the Review cursor, when its row carries a driver plan.
+    fn cursor_plan_table(&self) -> Option<TableRef> {
+        let ready = self.review.ready.as_ref()?;
+        let order = panel::display_order(&ready.model, self.review.grouping);
+        let row = ready.model.rows().get(*order.get(self.review.cursor)?)?;
+        row.driver_plan.as_ref().map(|_| row.table.clone())
     }
 
     pub(super) fn toggle_review_grouping(&mut self, cx: &mut Context<Self>) {
@@ -579,7 +634,7 @@ impl SchemaVizDocument {
             return;
         };
         if let Some(blocked) = ready.blocked() {
-            let message = panel::blocked_text(&blocked);
+            let message = panel::blocked_text(&blocked, &|text| self.diagram_text(text));
             self.toast(message, true, cx);
             return;
         }
@@ -709,6 +764,12 @@ impl SchemaVizDocument {
             return;
         };
 
+        self.review.apply_order = self
+            .review
+            .ready
+            .as_ref()
+            .map(|ready| ready.model.apply_table_order())
+            .unwrap_or_default();
         self.review.phase = ReviewPhase::Applying;
         self.review.failure = None;
         self.review.ticket += 1;
@@ -754,7 +815,16 @@ impl SchemaVizDocument {
             }
             Err(failure) => {
                 // The toast was raised where the failure was caught.
-                self.review.failure = Some(apply_failure_message(&failure));
+                let order = std::mem::take(&mut self.review.apply_order);
+                let show_schema = self.shows_schema_prefix();
+                self.review.failure = Some(failure::ApplyFailureReport::from_run(
+                    &failure,
+                    &order,
+                    |table| match (&table.schema, show_schema) {
+                        (Some(schema), true) => format!("{schema}.{}", table.name),
+                        _ => table.name.clone(),
+                    },
+                ));
                 self.review.before_stale = true;
                 self.review.phase = ReviewPhase::Preparing;
                 self.review.forget_prepared();
@@ -768,6 +838,7 @@ impl SchemaVizDocument {
     /// rebuilds the designer from fresh details, and stays in Edit with
     /// nothing pending.
     fn reload_after_apply(&mut self, cx: &mut Context<Self>) {
+        self.save_layout_for_reload();
         self.edit.designer = None;
         self.edit.summary = Default::default();
         self.edit.fk = None;
@@ -859,6 +930,21 @@ impl SchemaVizDocument {
             Command::PanDown | Command::PanUp if self.review.open => {
                 let delta = if command == Command::PanDown { 1 } else { -1 };
                 self.move_review_cursor(delta, cx);
+                Some(true)
+            }
+            // Right opens the plan of the row under the cursor and Left closes
+            // it, as in a tree; on any other row the keys pan the canvas.
+            Command::PanRight | Command::PanLeft
+                if self.review.open
+                    && self.review.focused
+                    && self.cursor_plan_table().is_some() =>
+            {
+                if let Some(table) = self.cursor_plan_table() {
+                    let open = self.review.plan_is_open(&table);
+                    if open == (command == Command::PanLeft) {
+                        self.toggle_driver_plan(&table, cx);
+                    }
+                }
                 Some(true)
             }
             Command::Cancel if self.review.open && self.inspector_context().is_none() => {

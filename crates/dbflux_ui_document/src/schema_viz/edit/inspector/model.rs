@@ -7,6 +7,7 @@ use dbflux_core::{ColumnInfo, ConstraintKind, ForeignKeyInfo, IndexData, TableIn
 use dbflux_schema_viz::designer::{PendingMarker, SchemaDesigner};
 
 use super::super::EditSummary;
+use super::state::RowTarget;
 
 /// The kind of a row of the constraints list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,10 @@ pub(in crate::schema_viz) struct ColumnRow {
     pub(in crate::schema_viz) dropped: bool,
     /// Added in this changeset, or part of a table created in it.
     pub(in crate::schema_viz) is_new: bool,
+    /// The reason shown under the row, as a sentence: why the desired state is
+    /// invalid at this column (a foreign key over it no longer matches its
+    /// target), or why the designer refused the last drop of it.
+    pub(in crate::schema_viz) issue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +74,9 @@ pub(in crate::schema_viz) struct ConstraintRow {
     pub(in crate::schema_viz) was: Option<String>,
     /// Name before the change, for a modified one.
     pub(in crate::schema_viz) before_name: Option<String>,
+    /// The reason shown under the row, as a sentence: why the constraint no
+    /// longer holds, or why the designer refused the last drop of it.
+    pub(in crate::schema_viz) issue: Option<String>,
 }
 
 impl ConstraintRow {
@@ -95,6 +103,39 @@ pub(in crate::schema_viz) struct TableModel {
 }
 
 impl TableModel {
+    /// The columns the table has once the pending changes are applied: the
+    /// ones a change drops are still listed, struck through, but are not
+    /// counted. The header and the section badge both say this number.
+    pub(in crate::schema_viz) fn live_column_count(&self) -> usize {
+        self.columns.iter().filter(|column| !column.dropped).count()
+    }
+
+    /// The constraints the table has once the pending changes are applied.
+    pub(in crate::schema_viz) fn live_constraint_count(&self) -> usize {
+        self.constraints.iter().filter(|row| !row.dropped()).count()
+    }
+
+    /// Shows `message` under the row `target` names, in place of a problem the
+    /// row had: a refusal is the newer thing the user is looking at.
+    pub(in crate::schema_viz) fn show_refusal(&mut self, target: &RowTarget, message: &str) {
+        match target {
+            RowTarget::Column(name) => {
+                if let Some(column) = self.columns.iter_mut().find(|row| &row.name == name) {
+                    column.issue = Some(message.to_owned());
+                }
+            }
+            RowTarget::Constraint(class, name) => {
+                if let Some(row) = self
+                    .constraints
+                    .iter_mut()
+                    .find(|row| row.class == *class && &row.name == name)
+                {
+                    row.issue = Some(message.to_owned());
+                }
+            }
+        }
+    }
+
     pub(in crate::schema_viz) fn row_count(&self) -> usize {
         self.columns.len() + self.constraints.len()
     }
@@ -164,6 +205,9 @@ impl TableModel {
                         .renamed_from(table, &column.name)
                         .map(str::to_string),
                     dropped: false,
+                    issue: summary
+                        .column_issue(table, &column.name)
+                        .map(str::to_string),
                 }
             })
             .collect();
@@ -198,6 +242,7 @@ fn dropped_column(original: &ColumnInfo) -> ColumnRow {
         renamed_from: None,
         dropped: true,
         is_new: false,
+        issue: None,
     }
 }
 
@@ -276,6 +321,7 @@ fn constraint_rows(
                 .map(|_| before_key.join(", ")),
             marker: mark.map(|(marker, _)| marker),
             before_name: None,
+            issue: None,
         });
     }
 
@@ -297,6 +343,9 @@ fn constraint_rows(
             was,
             before_name: mark.as_ref().and_then(|(_, name)| name.clone()),
             marker: mark.map(|(marker, _)| marker),
+            issue: summary
+                .constraint_issue(table, &key.name)
+                .map(str::to_string),
         });
     }
 
@@ -333,6 +382,7 @@ fn constraint_rows(
                 was,
                 before_name: mark.as_ref().and_then(|(_, name)| name.clone()),
                 marker: mark.map(|(marker, _)| marker),
+                issue: None,
             });
         }
     }
@@ -364,6 +414,7 @@ fn constraint_rows(
                 marker: Some(PendingMarker::Dropped),
                 was: None,
                 before_name: None,
+                issue: None,
             });
         }
     }

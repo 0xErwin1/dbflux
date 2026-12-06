@@ -453,8 +453,17 @@ fn a_table_the_driver_rebuilds_shows_its_statements_once() {
     );
 
     assert_eq!(model.rows().len(), 2);
-    assert_eq!(model.rows()[0].statements, ["REBUILD parent"]);
-    assert!(model.rows()[1].statements.is_empty());
+    assert!(
+        model.rows()[0].statements.is_empty(),
+        "the driver's steps are not statements the apply submits"
+    );
+    assert_eq!(
+        model.rows()[0].driver_plan.as_deref(),
+        Some(&["REBUILD parent".to_string()][..]),
+        "the plan sits on the first row of the table"
+    );
+    assert!(model.rows()[1].statements.is_empty() && model.rows()[1].driver_plan.is_none());
+    assert_eq!(model.statement_count(), 1, "the plan still counts as run");
     assert_eq!(
         model.rows()[0].notes,
         ["the driver executes the prepared plan"],
@@ -739,4 +748,76 @@ fn each_rebuilt_table_shows_only_its_own_notes() {
     };
     assert_eq!(notes_of("alpha"), ["alpha note"]);
     assert_eq!(notes_of("beta"), ["beta note"]);
+}
+
+#[test]
+fn a_rebuilt_table_reads_as_one_line_and_the_confirmation_keeps_only_what_runs() {
+    use crate::schema_viz::edit::review::model::{confirm_preview, driver_plan_summary};
+
+    let before = vec![
+        table("parent", &["id", "name"], Vec::new()),
+        table("child", &["id", "name"], Vec::new()),
+    ];
+    let mut after = before.clone();
+    after[0].columns.as_mut().unwrap()[1].type_name = "bigint".to_string();
+    after[1].columns.as_mut().unwrap().remove(1);
+    let changes = diff_schema(&before, &after);
+    let analysis = analyze_changeset_with(&driver(&Recording, true), &before, &changes, &[]);
+    let parent = TableRef::with_schema("public", "parent");
+
+    let plan: Vec<String> = (0..20)
+        .map(|step| format!("INTENT: step {step} of the rebuild"))
+        .collect();
+    let model = ReviewModel::build(
+        &changes,
+        &analysis,
+        &[(parent.clone(), plan)],
+        None,
+        &ReviewOptions {
+            show_schema: false,
+            managed_notes: Vec::new(),
+        },
+    );
+
+    assert_eq!(model.driver_plans(), [(parent, 20)]);
+    assert_eq!(
+        driver_plan_summary("parent", 20),
+        "Rebuild table parent \u{b7} 20 statements (illustrative)"
+    );
+    assert_eq!(
+        driver_plan_summary("parent", 1),
+        "Rebuild table parent \u{b7} 1 statement (illustrative)"
+    );
+
+    let preview = confirm_preview("ALTER TABLE child DROP COLUMN name;", &model);
+    assert!(
+        preview.starts_with("ALTER TABLE child DROP COLUMN name;"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains("INTENT"),
+        "no planner line in the confirmation"
+    );
+    assert_eq!(
+        preview
+            .lines()
+            .filter(|line| line.starts_with("--"))
+            .count(),
+        1,
+        "one note for the rebuild: {preview}"
+    );
+    assert!(
+        preview.contains("parent") && preview.contains("20"),
+        "{preview}"
+    );
+
+    assert_eq!(
+        model
+            .apply_table_order()
+            .iter()
+            .map(|table| table.name.as_str())
+            .collect::<Vec<_>>(),
+        ["child", "parent"],
+        "the ordered statements come first, the driver's rebuilds after"
+    );
 }

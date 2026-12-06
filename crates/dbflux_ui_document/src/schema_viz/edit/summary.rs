@@ -3,9 +3,25 @@
 //! diff reports for them.
 
 use dbflux_core::{SchemaChange, TableChange, TableInfo, TableRef};
-use dbflux_schema_viz::designer::{PendingMarker, PendingMarkers, SchemaDesigner};
+use dbflux_schema_viz::designer::{DesignError, PendingMarker, PendingMarkers, SchemaDesigner};
 
 use super::inspector::ConstraintClass;
+use super::review::text::sentence;
+
+/// A problem of the desired state, worded for the user and placed: the table
+/// and the key or column it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::schema_viz) struct IssueNote {
+    pub(in crate::schema_viz) table: TableRef,
+    /// The foreign key that no longer holds.
+    pub(in crate::schema_viz) constraint: String,
+    /// The column of the table the reason is about, when it names one.
+    pub(in crate::schema_viz) column: Option<String>,
+    /// Why, as a sentence.
+    pub(in crate::schema_viz) reason: String,
+    /// Where, as the tooltip of the error chip names it.
+    pub(in crate::schema_viz) place: String,
+}
 
 /// What is pending on a foreign key edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +51,9 @@ pub(in crate::schema_viz) struct EditSummary {
     pub(in crate::schema_viz) tables_touched: usize,
     pub(in crate::schema_viz) errors: usize,
     invalid_tables: Vec<TableRef>,
+    issues: Vec<IssueNote>,
+    /// Why the renames cannot be turned into changes, when they cannot.
+    changes_error: Option<String>,
     /// `(table, new name, old name)` of every renamed column.
     renamed: Vec<(TableRef, String, String)>,
     /// Changed columns and keys per modified table.
@@ -44,7 +63,9 @@ pub(in crate::schema_viz) struct EditSummary {
 }
 
 impl EditSummary {
-    pub(in crate::schema_viz) fn compute(designer: &SchemaDesigner) -> Self {
+    /// `show_schema` is whether the diagram names the schema of its tables;
+    /// the reasons are worded the way it does.
+    pub(in crate::schema_viz) fn compute(designer: &SchemaDesigner, show_schema: bool) -> Self {
         let mut summary = Self {
             markers: designer.markers(),
             ..Self::default()
@@ -52,16 +73,77 @@ impl EditSummary {
 
         match designer.changes() {
             Ok(changes) => summary.read_changes(&changes),
-            Err(_) => summary.errors += 1,
+            Err(error) => {
+                summary.errors += 1;
+                summary.changes_error = Some(sentence(&error.to_string()));
+            }
         }
 
         for issue in designer.issues() {
             summary.errors += 1;
+            let column = match &issue.error {
+                DesignError::ForeignKeyTypeMismatch { column, .. } => Some(column.clone()),
+                _ => None,
+            };
+            let table_label = match (&issue.table.schema, show_schema) {
+                (Some(schema), true) => format!("{schema}.{}", issue.table.name),
+                _ => issue.table.name.clone(),
+            };
+            let reason = if show_schema {
+                issue.error.to_string()
+            } else {
+                issue.error.without_schema().to_string()
+            };
             if !summary.invalid_tables.contains(&issue.table) {
-                summary.invalid_tables.push(issue.table);
+                summary.invalid_tables.push(issue.table.clone());
             }
+            summary.issues.push(IssueNote {
+                place: format!("{table_label} \u{b7} {}", issue.constraint),
+                table: issue.table,
+                constraint: issue.constraint,
+                column,
+                reason: sentence(&reason),
+            });
         }
         summary
+    }
+
+    /// The reason a foreign key of `table` no longer holds.
+    pub(in crate::schema_viz) fn constraint_issue(
+        &self,
+        table: &TableRef,
+        name: &str,
+    ) -> Option<&str> {
+        self.issues
+            .iter()
+            .find(|issue| &issue.table == table && issue.constraint == name)
+            .map(|issue| issue.reason.as_str())
+    }
+
+    /// The reason a column of `table` is part of a problem.
+    pub(in crate::schema_viz) fn column_issue(&self, table: &TableRef, name: &str) -> Option<&str> {
+        self.issues
+            .iter()
+            .find(|issue| &issue.table == table && issue.column.as_deref() == Some(name))
+            .map(|issue| issue.reason.as_str())
+    }
+
+    /// The table the first problem is about, for the error chip to select.
+    pub(in crate::schema_viz) fn first_invalid_table(&self) -> Option<TableRef> {
+        self.invalid_tables.first().cloned()
+    }
+
+    /// Every problem, one per line, as the error chip's tooltip lists them.
+    pub(in crate::schema_viz) fn error_lines(&self) -> Vec<String> {
+        self.changes_error
+            .iter()
+            .cloned()
+            .chain(
+                self.issues
+                    .iter()
+                    .map(|issue| format!("{}: {}", issue.place, issue.reason)),
+            )
+            .collect()
     }
 
     fn read_changes(&mut self, changes: &[TableChange]) {

@@ -72,6 +72,7 @@ impl SchemaVizDocument {
         }
         let inspector = &mut self.edit.inspector;
         inspector.row = (inspector.row as isize + delta).clamp(0, rows as isize - 1) as usize;
+        inspector.refusal = None;
         cx.notify();
     }
 
@@ -142,6 +143,7 @@ impl SchemaVizDocument {
         cx: &mut Context<Self>,
     ) {
         self.edit.inspector.confirm_drop = Some(target);
+        self.edit.inspector.refusal = None;
         self.edit.inspector.focused = true;
         cx.notify();
     }

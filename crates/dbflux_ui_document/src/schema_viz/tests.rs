@@ -823,14 +823,21 @@ fn test_route_lane_steps_around_a_table_in_the_corridor() {
 
 #[test]
 fn test_type_names_are_truncated_to_their_row_slot() {
-    // The row reserves a fixed slot for the type, so long names are cut short
-    // rather than widening every table.
-    assert_eq!(super::truncate_type_name("text"), "text");
-    assert_eq!(super::truncate_type_name("uuid"), "uuid");
-    assert_eq!(super::truncate_type_name("timestamptz"), "timesta…");
+    // The common types show whole; only the loud ones are cut short, with the
+    // full text in the tooltip.
+    for whole in [
+        "text",
+        "uuid",
+        "TIMESTAMP",
+        "timestamptz",
+        "VARCHAR(255)",
+        "DOUBLE PRECISION",
+    ] {
+        assert_eq!(super::truncate_type_name(whole), whole);
+    }
     assert_eq!(
         super::truncate_type_name("timestamp with time zone"),
-        "timesta…"
+        "timestamp with …"
     );
     assert_eq!(
         super::truncate_type_name("timestamp with time zone")

@@ -10,9 +10,11 @@ use dbflux_core::{
     AddColumnRequest, AddForeignKeyRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator,
     ColumnInfo, Connection, DatabaseCategory, DbError, DbKind, DbSchemaInfo, DdlRejection,
     DefaultSqlDialect, DriverCapabilities, DriverMetadata, DriverMetadataBuilder,
-    DropColumnRequest, DropForeignKeyRequest, FormattedError, MutationPolicy, QueryHandle,
-    QueryLanguage, QueryRequest, QueryResult, ReadOnlyReason, RenameColumnRequest,
-    SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, TableCreationMetadata, TableInfo, TableRef,
+    DropColumnRequest, DropForeignKeyRequest, FormattedError, MutationPolicy, PreparedTableAlter,
+    QueryHandle, QueryLanguage, QueryRequest, QueryResult, ReadOnlyReason, RenameColumnRequest,
+    SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, TableAlterOutcome, TableAlterPlanner,
+    TableAlterPreview, TableAlterRequest, TableAlterRoute, TableCreationMetadata, TableInfo,
+    TableRef,
 };
 use dbflux_schema_viz::designer::{DesignOperation, NewColumn};
 use dbflux_test_support::fake_driver::FakeDriver;
@@ -97,6 +99,60 @@ impl CodeGenerator for Generator {
     }
 }
 
+/// A driver planner that rebuilds a table in many illustrative steps, as
+/// SQLite's does: the steps are lifecycle text, never SQL the apply submits.
+struct RebuildPlanner {
+    state: Arc<Mutex<DbState>>,
+}
+
+struct RebuildPlan {
+    table: String,
+    preview: TableAlterPreview,
+    state: Arc<Mutex<DbState>>,
+}
+
+const REBUILD_STEPS: usize = 12;
+
+impl TableAlterPlanner for RebuildPlanner {
+    fn prepare(&self, request: &TableAlterRequest) -> Result<Box<dyn PreparedTableAlter>, DbError> {
+        let statements = (0..REBUILD_STEPS)
+            .map(|step| format!("INTENT: planner step {step} for {}", request.table.name))
+            .collect();
+        Ok(Box::new(RebuildPlan {
+            table: request.table.name.clone(),
+            preview: TableAlterPreview {
+                route: TableAlterRoute::Rebuild,
+                statements,
+                warnings: vec![
+                    "NOT EXECUTABLE: driver-managed illustrative lifecycle intent only."
+                        .to_string(),
+                ],
+                table_atomic: true,
+                driver_managed: true,
+            },
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+impl PreparedTableAlter for RebuildPlan {
+    fn preview(&self) -> &TableAlterPreview {
+        &self.preview
+    }
+
+    fn execute(self: Box<Self>) -> Result<TableAlterOutcome, DbError> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .executed
+            .push(format!("REBUILD {}", self.table));
+        Ok(TableAlterOutcome {
+            statement_count: REBUILD_STEPS,
+            table_atomic: true,
+        })
+    }
+}
+
 /// A relational connection that records the statements it runs and applies
 /// the few it understands to its own tables, so a reload reads the result.
 struct Db {
@@ -104,6 +160,7 @@ struct Db {
     state: Arc<Mutex<DbState>>,
     generator: Generator,
     transactional: bool,
+    planner: Option<RebuildPlanner>,
 }
 
 impl Db {
@@ -198,6 +255,12 @@ impl Connection for Db {
         self.transactional
     }
 
+    fn table_alter_planner(&self) -> Option<&dyn TableAlterPlanner> {
+        self.planner
+            .as_ref()
+            .map(|planner| planner as &dyn TableAlterPlanner)
+    }
+
     fn table_details(
         &self,
         _database: &str,
@@ -254,6 +317,8 @@ struct Options {
     policy: MutationPolicy,
     transactional: bool,
     refuse_add_column: bool,
+    /// The connection has a table-alter planner that rebuilds tables itself.
+    planner: bool,
 }
 
 impl Default for Options {
@@ -262,6 +327,7 @@ impl Default for Options {
             policy: MutationPolicy::Allowed,
             transactional: false,
             refuse_add_column: false,
+            planner: false,
         }
     }
 }
@@ -276,6 +342,7 @@ fn env(cx: &mut TestAppContext, options: Options) -> Env<'_> {
         ..DbState::default()
     }));
     let shared = Arc::clone(&db);
+    let shared_for_planner = Arc::clone(&db);
     let mut h = harness_on(
         cx,
         options.policy,
@@ -297,6 +364,9 @@ fn env(cx: &mut TestAppContext, options: Options) -> Env<'_> {
                     refuse_add_column: options.refuse_add_column,
                 },
                 transactional: options.transactional,
+                planner: options.planner.then(|| RebuildPlanner {
+                    state: Arc::clone(&shared_for_planner),
+                }),
             })
         },
     );
@@ -804,6 +874,76 @@ fn a_table_created_by_apply_is_still_on_the_diagram_after_the_reload(cx: &mut Te
 }
 
 #[gpui::test]
+fn the_reload_after_apply_keeps_the_tables_where_the_user_put_them(cx: &mut TestAppContext) {
+    use gpui::Point;
+    use petgraph::graph::NodeIndex;
+
+    let mut env = env(cx, Options::default());
+    let customers_at = Point::new(900.0_f32, 700.0_f32);
+    let orders_at = Point::new(1500.0_f32, 40.0_f32);
+    env.h.with(move |document, window, cx| {
+        document
+            .node_position_overrides
+            .insert(NodeIndex::new(0), customers_at);
+        document
+            .node_position_overrides
+            .insert(NodeIndex::new(1), orders_at);
+        document.add_table(cx);
+        document.commit_cell_edit(cx);
+        document.leave_inspector(window, cx);
+    });
+    env.h.window.run_until_parked();
+
+    env.press("ctrl-enter");
+    env.press("ctrl-enter");
+    env.confirm();
+    assert_eq!(env.executed(), ["CREATE TABLE new_table"]);
+
+    let origins = env.h.read(|document| document.table_origins());
+    let origin = |name: &str| {
+        origins
+            .iter()
+            .find(|(table, _)| table.name == name)
+            .map(|(_, origin)| *origin)
+            .unwrap_or_else(|| panic!("{name} is on the diagram: {origins:?}"))
+    };
+    assert_eq!(
+        origin("customers"),
+        customers_at,
+        "kept by table, not by index"
+    );
+    assert_eq!(origin("orders"), orders_at);
+
+    let (rects, layout_nodes, graph_nodes, relations, edges) = env.h.read(|document| {
+        let graph = document.graph.as_ref().expect("graph");
+        let layout = document.layout.as_ref().expect("layout");
+        (
+            graph
+                .nodes()
+                .filter_map(|(index, _)| document.node_rect(index))
+                .collect::<Vec<_>>(),
+            layout.nodes.len(),
+            graph.node_count(),
+            layout.edges.len(),
+            graph.edge_count(),
+        )
+    });
+    assert_eq!(
+        layout_nodes, graph_nodes,
+        "the table count is the diagram's"
+    );
+    assert_eq!(graph_nodes, 3, "the new table is on it");
+    assert_eq!(relations, edges, "so is the relation count");
+    for (position, (x, y, width, height)) in rects.iter().enumerate() {
+        for (other, (ox, oy, owidth, oheight)) in rects.iter().enumerate().skip(position + 1) {
+            let apart =
+                x + width <= *ox || ox + owidth <= *x || y + height <= *oy || oy + oheight <= *y;
+            assert!(apart, "tables {position} and {other} overlap: {rects:?}");
+        }
+    }
+}
+
+#[gpui::test]
 fn apply_changes_from_the_palette_opens_the_review_and_then_asks_for_the_confirmation(
     cx: &mut TestAppContext,
 ) {
@@ -873,14 +1013,39 @@ fn a_partly_failed_apply_keeps_the_designer_refreshes_before_and_names_the_faili
         .read(|d| d.review.failure.clone())
         .expect("the failure is kept");
     assert!(
-        failure.contains("orders"),
-        "names the failing table: {failure}"
+        failure.reason.contains("simulated failure"),
+        "says why: {}",
+        failure.reason
     );
+    let tables = failure.tables.expect("the run's counts match the tables");
+    assert_eq!(tables.applied, ["customers"], "what committed");
+    assert_eq!(tables.failed, ["orders"], "where it stopped");
+    assert!(tables.not_attempted.is_empty());
+    assert_eq!((failure.tables_applied, failure.tables_total), (1, 2));
+
+    let callout = env
+        .h
+        .window
+        .debug_bounds("schema-review-failure")
+        .expect("the failure is a callout in the panel body");
+    let rows = env
+        .h
+        .window
+        .debug_bounds("schema-review-rows")
+        .expect("the body is drawn");
     assert!(
-        failure.contains("1 of 2"),
-        "names how far it got: {failure}"
+        callout.left() >= rows.left() && callout.right() <= rows.right(),
+        "the callout wraps inside the body: {callout:?} in {rows:?}"
     );
-    assert!(failure.contains("simulated failure"), "{failure}");
+    let footer = env
+        .h
+        .window
+        .debug_bounds("schema-review-footer-note")
+        .expect("the footer note is drawn");
+    assert!(
+        footer.top() > callout.bottom() || footer.top() >= rows.bottom(),
+        "the failure is not a line in the footer: {footer:?} below {callout:?}"
+    );
     let toasts_after = env.h.window.update(|_, cx| {
         let host = cx
             .global::<dbflux_ui_base::toast::ToastGlobal>()
@@ -1224,6 +1389,7 @@ fn a_reconnect_between_preview_and_confirm_runs_nothing(cx: &mut TestAppContext)
             refuse_add_column: false,
         },
         transactional: false,
+        planner: None,
     });
     env.h.window.update(|_, cx| {
         app_state.update(cx, |state, _| {
@@ -1241,7 +1407,105 @@ fn a_reconnect_between_preview_and_confirm_runs_nothing(cx: &mut TestAppContext)
     assert_ne!(env.phase(), ReviewPhase::Applying);
 }
 
+#[gpui::test]
+fn a_table_the_driver_rebuilds_is_one_line_in_the_review_and_in_the_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let mut env = env(
+        cx,
+        Options {
+            planner: true,
+            ..Options::default()
+        },
+    );
+    env.stage_type("orders", "ref", "integer");
+    env.press("ctrl-enter");
+
+    let (summary, plan_steps, preview) = env.h.read(|document| {
+        let ready = document.review.ready.as_ref().expect("the review is ready");
+        let row = ready
+            .model
+            .rows()
+            .iter()
+            .find(|row| row.driver_plan.is_some())
+            .expect("the driver rebuilds orders");
+        (
+            super::super::model::driver_plan_summary(
+                &ready.model.table_label(&row.table),
+                row.driver_plan.as_ref().map_or(0, Vec::len),
+            ),
+            row.driver_plan.clone().unwrap_or_default(),
+            ready.preview.clone(),
+        )
+    });
+    assert_eq!(
+        summary,
+        "Rebuild table orders \u{b7} 12 statements (illustrative)"
+    );
+    assert_eq!(plan_steps.len(), REBUILD_STEPS);
+
+    assert!(
+        env.bounds("schema-review-plan-line-0").is_some(),
+        "the row says what the driver does in one line"
+    );
+    assert!(
+        env.bounds("schema-review-plan-steps-0").is_none(),
+        "the steps stay behind the toggle"
+    );
+    let row = env.bounds("schema-review-row-0").expect("the row is drawn");
+    assert!(
+        row.size.height < gpui::px(140.0),
+        "a collapsed rebuild is a short row, not twenty lines: {row:?}"
+    );
+
+    env.press("right");
+    assert!(
+        env.bounds("schema-review-plan-steps-0").is_some(),
+        "Right opens the plan of the row under the cursor"
+    );
+    env.press("left");
+    assert!(
+        env.bounds("schema-review-plan-steps-0").is_none(),
+        "Left closes it"
+    );
+
+    assert!(
+        !preview.contains("INTENT") && !preview.contains("planner step"),
+        "the confirmation lists only what runs: {preview}"
+    );
+    assert!(
+        preview
+            .lines()
+            .any(|line| line.starts_with("--") && line.contains("orders")),
+        "and one line for the rebuild: {preview}"
+    );
+}
+
 impl Env<'_> {
+    fn stage_type(&mut self, table: &str, column: &str, type_name: &str) {
+        let (table, column, type_name) = (
+            TableRef {
+                schema: None,
+                name: table.to_string(),
+            },
+            column.to_string(),
+            type_name.to_string(),
+        );
+        self.h.with(move |document, _, cx| {
+            let staged = document.designer_apply(
+                DesignOperation::ChangeColumnType {
+                    table,
+                    column,
+                    type_name,
+                },
+                None,
+                cx,
+            );
+            assert!(staged);
+        });
+        self.h.window.run_until_parked();
+    }
+
     fn bounds(&mut self, selector: &'static str) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.h.window.debug_bounds(selector)
     }

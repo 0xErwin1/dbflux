@@ -21,6 +21,7 @@ use crate::schema_viz::toolbar::ToggleItem;
 const MODE_VIEW_ID: &str = "schema-viz-mode-view";
 pub(in crate::schema_viz) const MODE_EDIT_ID: &str = "schema-viz-mode-edit";
 pub(in crate::schema_viz) const REVIEW_ID: &str = "schema-edit-review";
+pub(in crate::schema_viz) const ERRORS_ID: &str = "schema-edit-errors";
 
 /// The keycap of a command: a single letter is drawn as the capital the
 /// artboards show, a chord keeps its words (`Shift D`, `Ctrl ↵`).
@@ -311,26 +312,57 @@ impl SchemaVizDocument {
                 .child(foreign_key)
                 .child(summary)
                 .when(errors > 0, |bar| {
-                    bar.child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(Spacing::XS)
-                            .text_color(theme.danger)
-                            .font_weight(FontWeight::BOLD)
-                            .child(
-                                Icon::new(AppIcon::CircleAlert)
-                                    .size(SchemaMetrics::HEADER_ICON)
-                                    .color(theme.danger),
-                            )
-                            .child(crate::labels::schema_edit_errors(errors)),
-                    )
+                    bar.child(self.render_error_chip(errors, &theme, cx))
                 })
                 .child(div().flex_1())
                 .child(discard)
                 .child(review),
         )
+    }
+
+    /// "1 error" in the edit bar: the reasons are its tooltip, one per line,
+    /// and a click selects the table the first one is about.
+    fn render_error_chip(
+        &self,
+        errors: usize,
+        theme: &gpui_component::Theme,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mut reasons = self.edit.summary.error_lines();
+        reasons.push(dbflux_i18n::t!("document.schema_viz.edit.bar.errors_hint"));
+        Button::new(ERRORS_ID, crate::labels::schema_edit_errors(errors))
+            .ghost()
+            .icon(AppIcon::CircleAlert)
+            .text_color(theme.danger)
+            .tab_stop(false)
+            .tooltip(reasons.join("\n"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.select_first_invalid_table(cx);
+            }))
+    }
+
+    /// Selects the table the first problem of the designer is about, centers
+    /// it and opens its inspector on the foreign key that no longer holds.
+    pub(in crate::schema_viz) fn select_first_invalid_table(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(table) = self.edit.summary.first_invalid_table() else {
+            return false;
+        };
+        let Some(node) = self.node_for_table(&table) else {
+            return false;
+        };
+        self.selected_node = Some(node);
+        self.center_on_node(node);
+        self.open_schema_inspector(node, cx);
+        if let Some(model) = self.inspector_model()
+            && let Some(position) = model.constraints.iter().position(|row| row.issue.is_some())
+        {
+            self.edit.inspector.row = model.columns.len() + position;
+        }
+        cx.notify();
+        true
     }
 
     /// The canvas of a schema with no tables: the one action that makes sense.

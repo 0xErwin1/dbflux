@@ -3862,6 +3862,7 @@ document:
         loading: "正在加载表详情…"
         review: "审阅变更"
         review_invalid: "请先修正标出的错误再审阅。"
+        errors_hint: "点击以选中受影响的表"
       discard:
         confirm:
           one: "放弃 %{count} 项待处理变更？"
@@ -3910,6 +3911,22 @@ document:
         group_unsupported: "%{changes} · %{unsupported}"
         not_planned: "此变更不在应用计划中。"
         rebuild_shared: "属于此表第一项变更中列出的表重建。"
+        driver_plan:
+          summary:
+            one: "重建表 %{table} · %{count} 条语句（示意）"
+            many: "重建表 %{table} · %{count} 条语句（示意）"
+          note:
+            one: "-- %{table}：由驱动重建，%{count} 个示意步骤（列在审阅中，不会从此脚本执行）"
+            many: "-- %{table}：由驱动重建，%{count} 个示意步骤（列在审阅中，不会从此脚本执行）"
+          show: "显示计划"
+          hide: "隐藏计划"
+        failure:
+          title: "应用在中途停止"
+          applied: "已应用：%{tables}"
+          failed: "失败：%{tables}"
+          not_attempted: "未尝试：%{tables}"
+          none: "无"
+          counts: "已应用 %{total} 个表中的 %{applied} 个。无法获得表名。"
         dependent:
           badge: "依赖"
           recreate: "重新创建外键 %{name}"
@@ -3922,8 +3939,8 @@ document:
           unsupported_body: "请还原或修改不受支持的更改以启用“应用”。原因显示在每一行。"
           title: "这些变更无法一起应用"
           footer: "在解决上面的问题之前，无法应用。"
-          summary: "数据库拒绝了这组变更中的一部分。未执行任何操作。"
-          details: "数据库返回的详细信息"
+          summary: "驱动拒绝了这组变更中的一部分。未执行任何操作。"
+          details: "驱动返回的详细信息"
           changeset: "这些变更无法一起应用：%{reason}"
         atomic: "所有语句在同一个事务中运行。若有一条失败，则全部不会应用。"
         not_atomic: "非原子操作：若某条语句失败，其之前的语句仍然生效。"

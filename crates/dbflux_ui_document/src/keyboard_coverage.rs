@@ -1645,6 +1645,13 @@ pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
             "schema-edit-discard-cancel",
             KeyboardPath::Command(Command::Cancel),
         ),
+        // The error chip selects the table its first problem is about. The
+        // keyboard reaches that table with Find table (/), and the reason is on
+        // the foreign key row of its inspector.
+        (
+            "schema-edit-errors",
+            KeyboardPath::MouseOnly("the table is reached with Find table (/)"),
+        ),
         // Review changes opens the panel under the canvas (Ctrl+Enter); with
         // it open Ctrl+Enter is Apply…, G switches the grouping, J / K move
         // between rows and Escape closes it.
@@ -1669,6 +1676,12 @@ pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
         (
             "schema-review-row-*",
             KeyboardPath::Command(Command::Execute),
+        ),
+        // The plan the driver runs for a table it rebuilds opens with Right on
+        // the row under the cursor and closes with Left.
+        (
+            "schema-review-plan-*",
+            KeyboardPath::Command(Command::PanRight),
         ),
         // The inspector of the selected table (Enter on the canvas moves the
         // keyboard into it): a cell is edited with Enter, a switch toggled

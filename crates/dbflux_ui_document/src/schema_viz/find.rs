@@ -219,6 +219,7 @@ impl Render for TablePicker {
             .child(
                 div()
                     .id("schema-find-search")
+                    .debug_selector(|| "schema-find-search".to_owned())
                     .p(Spacing::MD)
                     .child(Input::new(&self.input).small().w_full()),
             )
@@ -300,20 +301,28 @@ impl super::SchemaVizDocument {
     /// The picker over the canvas, with the listener for its arrow keys: they
     /// arrive as commands, and the viewport that answers the diagram's own is
     /// not above the modal.
-    pub(super) fn render_table_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn render_table_picker(&self, cx: &mut Context<Self>) -> Option<Deferred> {
         use dbflux_ui_base::keymap::{RunCommand, run_command};
 
         let open = self.table_picker.as_ref()?;
+        // The modal's backdrop is absolute and fills its parent, so the
+        // parent must itself cover the canvas: an in-flow wrapper has no
+        // height and would put the backdrop below the window.
         Some(
-            div()
-                .on_action(cx.listener(|this, action: &RunCommand, _, cx| {
-                    let handled = run_command(action)
-                        .is_some_and(|command| this.dispatch_to_table_picker(command, cx));
-                    if !handled {
-                        cx.propagate();
-                    }
-                }))
-                .child(open.picker.clone()),
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_action(cx.listener(|this, action: &RunCommand, _, cx| {
+                        let handled = run_command(action)
+                            .is_some_and(|command| this.dispatch_to_table_picker(command, cx));
+                        if !handled {
+                            cx.propagate();
+                        }
+                    }))
+                    .child(open.picker.clone()),
+            )
+            .with_priority(2),
         )
     }
 

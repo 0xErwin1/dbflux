@@ -29,6 +29,40 @@ pub(in crate::schema_viz) fn terminated(statement: &str) -> String {
     }
 }
 
+/// "Rebuild table orders · 5 statements (illustrative)": what a row says about
+/// the plan the driver runs itself, in place of the plan.
+pub(in crate::schema_viz) fn driver_plan_summary(table: &str, steps: usize) -> String {
+    let key = if steps == 1 {
+        "document.schema_viz.edit.review.driver_plan.summary.one"
+    } else {
+        "document.schema_viz.edit.review.driver_plan.summary.many"
+    };
+    dbflux_i18n::t!(key, table = table, count = steps)
+}
+
+/// The preview the confirmation shows: the statements that run as written,
+/// then one comment line for each table the driver rebuilds through its own
+/// planner, whose steps are illustrative and stay in the Review.
+pub(in crate::schema_viz) fn confirm_preview(executable: &str, model: &ReviewModel) -> String {
+    let mut text = executable.trim_end().to_owned();
+    for (table, steps) in model.driver_plans() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        let key = if steps == 1 {
+            "document.schema_viz.edit.review.driver_plan.note.one"
+        } else {
+            "document.schema_viz.edit.review.driver_plan.note.many"
+        };
+        text.push_str(&dbflux_i18n::t!(
+            key,
+            table = model.table_label(&table),
+            count = steps
+        ));
+    }
+    text
+}
+
 /// A statement for display on one line: every run of whitespace, line breaks
 /// included, becomes one space. It is for reading only; what runs is unchanged.
 pub(in crate::schema_viz) fn single_line(statement: &str) -> String {
@@ -120,9 +154,14 @@ pub(in crate::schema_viz) struct ReviewRow {
     pub(in crate::schema_viz) statements: Vec<String>,
     /// Why the driver refuses the row; such a row has no number.
     pub(in crate::schema_viz) refusal: Option<String>,
-    /// The row is part of a table rebuild the driver runs as one unit; its DDL
-    /// is on the first row of that table.
+    /// The row is part of a table rebuild the driver runs as one unit; its
+    /// plan is on the first row of that table.
     pub(in crate::schema_viz) shares_rebuild: bool,
+    /// What the driver plans to do for a table it rebuilds itself, on the
+    /// first row of that table. Its steps are illustrative lifecycle text the
+    /// driver runs through its own planner, never SQL the apply submits, so
+    /// they are not in `statements`.
+    pub(in crate::schema_viz) driver_plan: Option<Vec<String>>,
     /// What the driver says about the table this row opens, as muted notes.
     pub(in crate::schema_viz) notes: Vec<String>,
     /// Where the change is made, in the inspector of its table.
@@ -320,8 +359,51 @@ impl ReviewModel {
         self.rows.iter().filter(|row| row.refusal.is_some()).count()
     }
 
+    /// The statements the apply runs, the driver's planned steps included.
     pub(in crate::schema_viz) fn statement_count(&self) -> usize {
-        self.rows.iter().map(|row| row.statements.len()).sum()
+        self.rows
+            .iter()
+            .map(|row| {
+                row.statements.len() + row.driver_plan.as_ref().map_or(0, std::vec::Vec::len)
+            })
+            .sum()
+    }
+
+    /// The tables whose plan the driver runs itself, in apply order, each
+    /// with the number of steps it plans.
+    pub(in crate::schema_viz) fn driver_plans(&self) -> Vec<(TableRef, usize)> {
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                row.driver_plan
+                    .as_ref()
+                    .map(|plan| (row.table.clone(), plan.len()))
+            })
+            .collect()
+    }
+
+    /// The tables the apply changes, in the order it reaches them: the ones
+    /// the ordered statements change first, then the ones the driver rebuilds
+    /// itself. A table only touched by a planner-added foreign key is not one
+    /// the user changed.
+    pub(in crate::schema_viz) fn apply_table_order(&self) -> Vec<TableRef> {
+        let mut ordered: Vec<TableRef> = Vec::new();
+        let rebuilt: Vec<TableRef> = self
+            .driver_plans()
+            .into_iter()
+            .map(|(table, _)| table)
+            .collect();
+        for row in self.rows.iter().filter(|row| row.kind == RowKind::Staged) {
+            if !rebuilt.contains(&row.table) && !ordered.contains(&row.table) {
+                ordered.push(row.table.clone());
+            }
+        }
+        for table in rebuilt {
+            if !ordered.contains(&table) {
+                ordered.push(table);
+            }
+        }
+        ordered
     }
 
     pub(in crate::schema_viz) fn table_count(&self) -> usize {
@@ -459,7 +541,7 @@ impl Builder {
         }
     }
 
-    /// The DDL of a table the driver rebuilds in one unit belongs to the
+    /// The plan of a table the driver rebuilds in one unit belongs to the
     /// first of its rows; the others point at it.
     fn attach_rebuilds(
         &mut self,
@@ -472,7 +554,8 @@ impl Builder {
                 .iter_mut()
                 .filter(|row| row.kind == RowKind::Staged && &row.table == table);
             if let Some(first) = rows.next() {
-                first.statements = statements.clone();
+                first.statements.clear();
+                first.driver_plan = Some(statements.clone());
                 first.notes = notes
                     .iter()
                     .find(|(noted, _)| noted == table)
@@ -566,6 +649,7 @@ fn describe(
             statements: Vec::new(),
             refusal: None,
             shares_rebuild: false,
+            driver_plan: None,
             notes: Vec::new(),
             target: ReviewTarget::Table,
             order: None,

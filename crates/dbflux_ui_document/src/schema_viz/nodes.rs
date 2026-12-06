@@ -21,7 +21,7 @@ use petgraph::graph::NodeIndex;
 /// The row reserves a fixed slot for it, and the types that overflow it are the
 /// loud ones — `timestamp with time zone`, `character varying(255)` — whose first
 /// characters already identify them.
-pub(super) const TYPE_NAME_CHARS: usize = 8;
+pub(super) const TYPE_NAME_CHARS: usize = dbflux_schema_viz::layout::NODE_TYPE_MAX_CHARS;
 
 /// Height of a foreign key's anchor inside its table card: the centre of the
 /// column's row, or the top of the body when the column is not listed.
@@ -440,15 +440,29 @@ impl SchemaVizDocument {
                 )
             })
             .when(show_types, |row| {
-                row.child(
+                row.child({
+                    let shown = truncate_type_name(&col.type_name);
+                    let cut = shown != col.type_name;
+                    let whole = col.type_name.clone();
                     div()
+                        .id(SharedString::from(format!(
+                            "schema-type-{}-{}",
+                            node_idx.index(),
+                            col.name
+                        )))
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .pr(Spacing::XXS)
                         .text_color(muted_fg)
                         .when(dropped, |ty| ty.line_through())
-                        .child(truncate_type_name(&col.type_name)),
-                )
+                        .when(cut, |ty| {
+                            ty.tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(whole.clone())
+                                    .build(window, cx)
+                            })
+                        })
+                        .child(shown)
+                })
             })
             .when(self.is_editing(), |row| {
                 row.cursor_crosshair().on_mouse_down(

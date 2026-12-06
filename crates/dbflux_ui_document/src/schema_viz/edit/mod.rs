@@ -164,6 +164,9 @@ pub(super) struct EditState {
     /// The diagram is being read again after an apply; when it arrives the
     /// designer is rebuilt from fresh details.
     pub(super) reload_pending: bool,
+    /// Where the tables and the camera were when the diagram was read again
+    /// after an apply, so the reload puts every table back where it was.
+    saved_layout: Option<SavedLayout>,
     #[cfg(test)]
     pub(super) caps_override: Option<CodeGenCapabilities>,
     /// The opening of the diagram in Edit mode asked by an entry point that is
@@ -171,6 +174,15 @@ pub(super) struct EditState {
     pub(super) entry: Option<EditEntry>,
     #[cfg(test)]
     pub(super) planner_override: Option<bool>,
+}
+
+/// The layout the user arranged: each table's origin, by identity (the
+/// graph is rebuilt on a reload and its node indexes do not survive), and the
+/// camera.
+struct SavedLayout {
+    positions: Vec<(TableRef, Point<f32>)>,
+    zoom: f32,
+    pan: Point<Pixels>,
 }
 
 /// A request to open the diagram in Edit mode, with the table to select.
@@ -446,6 +458,7 @@ impl SchemaVizDocument {
     /// from fresh details of the tables it shows.
     pub(super) fn rebuild_designer_after_reload(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.edit.reload_pending) {
+            self.restore_saved_layout();
             self.start_detail_load(cx);
             return;
         }
@@ -456,6 +469,7 @@ impl SchemaVizDocument {
     /// user sees, so Edit simply ends.
     pub(super) fn abandon_designer_reload(&mut self) {
         self.edit.entry = None;
+        self.edit.saved_layout = None;
         if std::mem::take(&mut self.edit.reload_pending) {
             self.edit.editing = false;
             self.edit.loading = false;
@@ -497,6 +511,29 @@ impl SchemaVizDocument {
         }
     }
 
+    /// A reason or a note as the diagram words it: the schema of the tables it
+    /// names is left out when the diagram shows one schema only, as it does
+    /// for the tables themselves.
+    pub(super) fn diagram_text(&self, text: &str) -> String {
+        if self.shows_schema_prefix() {
+            return text.to_owned();
+        }
+        let Some(graph) = &self.graph else {
+            return text.to_owned();
+        };
+        let mut shown = text.to_owned();
+        let mut seen: Vec<&str> = Vec::new();
+        for (_, node) in graph.nodes() {
+            if let Some(schema) = node.id.schema.as_deref()
+                && !seen.contains(&schema)
+            {
+                seen.push(schema);
+                shown = review::text::without_schema_prefix(&shown, schema);
+            }
+        }
+        shown
+    }
+
     fn node_for_table(&self, table: &TableRef) -> Option<NodeIndex> {
         self.graph
             .as_ref()?
@@ -517,37 +554,34 @@ impl SchemaVizDocument {
             return;
         };
 
-        let previous: Vec<(NodeIndex, Point<f32>)> = match (&self.graph, &self.layout) {
-            (Some(graph), Some(layout)) => graph
-                .nodes()
-                .filter_map(|(index, _)| {
-                    let origin = self
-                        .node_position_overrides
-                        .get(&index)
-                        .copied()
-                        .or_else(|| layout.nodes.get(&index).map(|n| Point::new(n.x, n.y)))?;
-                    Some((index, origin))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let previous = self.table_origins();
         let previous_count = previous.len();
 
         let tables = summary::display_tables(designer);
-        let new_summary = EditSummary::compute(designer);
         let graph = SchemaGraph::build(&tables);
+        let new_summary = EditSummary::compute(
+            designer,
+            crate::schema_viz::nodes::graph_spans_schemas(&graph),
+        );
         let node_count = graph.node_count();
 
-        for (index, origin) in previous {
-            self.node_position_overrides.entry(index).or_insert(origin);
+        // The new graph numbers its nodes again (a dropped table shifts the
+        // rest), so what was arranged by hand is carried over by table.
+        let by_table: std::collections::HashMap<(Option<String>, String), NodeIndex> = graph
+            .nodes()
+            .map(|(index, node)| ((node.id.schema.clone(), node.id.name.clone()), index))
+            .collect();
+        self.node_position_overrides.clear();
+        for (table, origin) in previous {
+            if let Some(index) = by_table.get(&(table.schema, table.name)) {
+                self.node_position_overrides.insert(*index, origin);
+            }
         }
-        self.node_position_overrides
-            .retain(|index, _| index.index() < node_count);
 
         self.edit.summary = new_summary;
         self.graph = Some(graph);
         self.recompute_layout();
-        self.place_new_nodes(previous_count);
+        self.place_new_nodes();
 
         self.selected_node = match select {
             Some(table) => self.node_for_table(table),
@@ -565,9 +599,72 @@ impl SchemaVizDocument {
         self.invalidate_review(cx);
     }
 
-    /// Puts every node from `first_new` on, which the designer added, to the
-    /// right of everything already drawn.
-    fn place_new_nodes(&mut self, first_new: usize) {
+    /// Where every table is drawn now: its origin by identity, hand-placed or
+    /// laid out.
+    fn table_origins(&self) -> Vec<(TableRef, Point<f32>)> {
+        let (Some(graph), Some(layout)) = (&self.graph, &self.layout) else {
+            return Vec::new();
+        };
+        graph
+            .nodes()
+            .filter_map(|(index, node)| {
+                let origin = self
+                    .node_position_overrides
+                    .get(&index)
+                    .copied()
+                    .or_else(|| layout.nodes.get(&index).map(|n| Point::new(n.x, n.y)))?;
+                Some((
+                    TableRef {
+                        schema: node.id.schema.clone(),
+                        name: node.id.name.clone(),
+                    },
+                    origin,
+                ))
+            })
+            .collect()
+    }
+
+    /// Notes where the tables and the camera are, before the diagram is read
+    /// again.
+    pub(super) fn save_layout_for_reload(&mut self) {
+        self.edit.saved_layout = Some(SavedLayout {
+            positions: self.table_origins(),
+            zoom: self.zoom,
+            pan: self.pan_offset,
+        });
+    }
+
+    /// Puts the tables of a diagram read again back where the user had them;
+    /// only the tables that were not there before (the layout's own place for
+    /// them is not theirs) are placed beside the content.
+    fn restore_saved_layout(&mut self) {
+        let Some(saved) = self.edit.saved_layout.take() else {
+            return;
+        };
+        let Some(graph) = &self.graph else {
+            return;
+        };
+        self.node_position_overrides.clear();
+        for (index, node) in graph.nodes() {
+            let origin = saved
+                .positions
+                .iter()
+                .find(|(table, _)| table.schema == node.id.schema && table.name == node.id.name)
+                .map(|(_, origin)| *origin);
+            if let Some(origin) = origin {
+                self.node_position_overrides.insert(index, origin);
+            }
+        }
+        self.zoom = saved.zoom;
+        self.pan_offset = saved.pan;
+        self.pending_fit = false;
+        self.place_new_nodes();
+    }
+
+    /// Puts every table that has no place of its own (not hand-placed and not
+    /// from before a reload: one the designer added) to the right of
+    /// everything already drawn.
+    fn place_new_nodes(&mut self) {
         let (Some(graph), Some(layout)) = (&self.graph, &self.layout) else {
             return;
         };
@@ -581,22 +678,13 @@ impl SchemaVizDocument {
         let mut occupied: Vec<(f32, f32, f32, f32)> = Vec::new();
         let mut added: Vec<NodeIndex> = Vec::new();
         for (index, _) in graph.nodes() {
-            if index.index() < first_new {
-                let origin = self
-                    .node_position_overrides
-                    .get(&index)
-                    .copied()
-                    .or_else(|| {
-                        layout
-                            .nodes
-                            .get(&index)
-                            .map(|node| Point::new(node.x, node.y))
-                    });
-                if let Some(rect) = origin.and_then(|origin| rect(index, origin)) {
-                    occupied.push(rect);
+            match self.node_position_overrides.get(&index).copied() {
+                Some(origin) => {
+                    if let Some(rect) = rect(index, origin) {
+                        occupied.push(rect);
+                    }
                 }
-            } else {
-                added.push(index);
+                None => added.push(index),
             }
         }
 
@@ -790,6 +878,7 @@ impl SchemaVizDocument {
         inspector.cell = 0;
         inspector.editing = None;
         inspector.confirm_drop = None;
+        inspector.refusal = None;
         inspector.chooser = None;
         inspector.form = None;
         inspector.text_serial += 1;
@@ -875,6 +964,14 @@ impl SchemaVizDocument {
             .as_mut()
             .is_some_and(SchemaDesigner::undo);
         if undone {
+            // What the user had open was an edit of what was just undone.
+            let inspector = &mut self.edit.inspector;
+            inspector.editing = None;
+            inspector.confirm_drop = None;
+            inspector.refusal = None;
+            inspector.chooser = None;
+            inspector.form = None;
+            inspector.text_serial += 1;
             let selected = self.selected_table_ref();
             self.refresh_edit_view(selected.as_ref(), cx);
             self.clamp_inspector_cursor();
