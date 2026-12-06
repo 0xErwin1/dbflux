@@ -55,10 +55,15 @@ impl SchemaVizDocument {
             return Err(dbflux_i18n::t!("document.schema_viz.edit.review.locked"));
         }
         let select = select.or_else(|| self.selected_table_ref());
+        let show_schema = self.shows_schema_prefix();
         let designer = self.edit.designer.as_mut().ok_or_else(String::new)?;
-        designer
-            .apply(operation)
-            .map_err(|error| error.to_string())?;
+        designer.apply(operation).map_err(|error| {
+            if show_schema {
+                error.to_string()
+            } else {
+                error.without_schema().to_string()
+            }
+        })?;
         self.refresh_edit_view(select.as_ref(), cx);
         self.clamp_inspector_cursor();
         cx.notify();

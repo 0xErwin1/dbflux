@@ -22,6 +22,16 @@ use crate::schema_viz::SchemaVizDocument;
 use crate::schema_viz::edit::{marker_chip, marker_color, marker_label};
 use crate::schema_viz::inspector::SchemaInspectorEvent;
 
+/// The fixed columns of the columns grid, as the inspector pane (380 px) can
+/// hold them; the name takes what is left and ellipsizes only below its
+/// minimum, with the whole name in the tooltip.
+const COLUMN_TYPE_WIDTH: Rems = ui(72.0);
+const COLUMN_NULL_WIDTH: Rems = ui(28.0);
+const COLUMN_DEFAULT_WIDTH: Rems = ui(60.0);
+const COLUMN_KEY_WIDTH: Rems = ui(30.0);
+const COLUMN_ACTIONS_WIDTH: Rems = ui(48.0);
+const COLUMN_NAME_MIN_WIDTH: Rems = ui(80.0);
+
 impl EditInspector {
     pub(super) fn render_header(
         &self,
@@ -76,6 +86,22 @@ impl EditInspector {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(SchemaInspectorEvent::Close))),
                     ),
             )
+            .when_some(
+                editing
+                    .filter(|edit| edit.field == CellField::TableName)
+                    .and_then(|edit| edit.error.clone()),
+                |header, error| {
+                    header.child(
+                        div()
+                            .id("schema-inspector-table-name-error")
+                            .px(SchemaInspectorMetrics::HEADER_PADDING_X)
+                            .pb(Spacing::SM)
+                            .text_size(SchemaInspectorMetrics::LABEL_FONT)
+                            .text_color(theme.danger)
+                            .child(error),
+                    )
+                },
+            )
             .child(
                 div()
                     .px(SchemaInspectorMetrics::HEADER_PADDING_X)
@@ -104,8 +130,8 @@ impl EditInspector {
     ) -> Stateful<Div> {
         let cell = div().id("schema-inspector-table-name").flex_1().min_w_0();
         let open = editing.filter(|edit| edit.field == CellField::TableName);
-        if let (Some(edit), Some(input)) = (open, self.cell_input.as_ref()) {
-            return cell.child(Input::new(input).small().w_full().error(edit.error.clone()));
+        if let (Some(_), Some(input)) = (open, self.cell_input.as_ref()) {
+            return cell.child(Input::new(input).small().w_full());
         }
 
         let cell = cell
@@ -302,21 +328,21 @@ impl EditInspector {
             ))
             .child(cell(
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.col.type"),
-                Some(ui(84.0)),
+                Some(COLUMN_TYPE_WIDTH),
             ))
             .child(cell(
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.col.nullable"),
-                Some(ui(30.0)),
+                Some(COLUMN_NULL_WIDTH),
             ))
             .child(cell(
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.col.default"),
-                Some(ui(70.0)),
+                Some(COLUMN_DEFAULT_WIDTH),
             ))
             .child(cell(
                 dbflux_i18n::t!("document.schema_viz.edit.inspector.col.key"),
-                Some(ui(34.0)),
+                Some(COLUMN_KEY_WIDTH),
             ))
-            .child(div().w(ui(52.0)).flex_shrink_0())
+            .child(div().w(COLUMN_ACTIONS_WIDTH).flex_shrink_0())
     }
 
     /// A text cell: its value, or the editor while it is open. A gated cell
@@ -341,17 +367,17 @@ impl EditInspector {
         let open = editing.filter(|edit| edit.column == column.name && edit.field == field);
         let width = match field {
             CellField::Name => None,
-            CellField::Type => Some(ui(84.0)),
-            _ => Some(ui(70.0)),
+            CellField::Type => Some(COLUMN_TYPE_WIDTH),
+            _ => Some(COLUMN_DEFAULT_WIDTH),
         };
         let cell = div().id(SharedString::from(id.clone()));
         let cell = match width {
             Some(width) => cell.w(width).flex_shrink_0(),
-            None => cell.flex_1().min_w_0(),
+            None => cell.flex_1().min_w(COLUMN_NAME_MIN_WIDTH),
         };
 
-        if let (Some(edit), Some(input)) = (open, self.cell_input.as_ref()) {
-            return cell.child(Input::new(input).small().w_full().error(edit.error.clone()));
+        if let (Some(_), Some(input)) = (open, self.cell_input.as_ref()) {
+            return cell.child(Input::new(input).small().w_full());
         }
 
         let name = column.name.clone();
@@ -375,7 +401,11 @@ impl EditInspector {
             .when(under_cursor, |cell| {
                 cell.border_1().border_color(ChromeColors::tint(theme))
             })
-            .child(shown);
+            .child(shown.clone());
+        // The cell ellipsizes only when it must; the tooltip has the whole text.
+        let cell = cell.tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(shown.clone()).build(window, cx)
+        });
 
         match gate {
             Ok(()) if !column.dropped => cell
@@ -485,7 +515,7 @@ impl EditInspector {
             .unwrap_or_default();
         let key_button = div()
             .id(SharedString::from(format!("schema-inspector-key-{index}")))
-            .w(ui(34.0))
+            .w(COLUMN_KEY_WIDTH)
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -582,13 +612,13 @@ impl EditInspector {
                     .gap(Spacing::XS)
                     .child(name_cell)
                     .child(type_cell)
-                    .child(div().w(ui(30.0)).flex_shrink_0().child(null_box))
+                    .child(div().w(COLUMN_NULL_WIDTH).flex_shrink_0().child(null_box))
                     .child(default_cell)
                     .child(key_button)
                     .child(
                         div()
                             .flex()
-                            .w(ui(52.0))
+                            .w(COLUMN_ACTIONS_WIDTH)
                             .flex_shrink_0()
                             .children(revert)
                             .children(drop_button),
@@ -613,6 +643,10 @@ impl EditInspector {
                 |row, error| {
                     row.child(
                         div()
+                            .id(SharedString::from(format!(
+                                "schema-inspector-row-error-{index}"
+                            )))
+                            .w_full()
                             .text_size(SchemaInspectorMetrics::LABEL_FONT)
                             .text_color(theme.danger)
                             .child(error),

@@ -9,7 +9,7 @@ use crate::schema_diff::changeset::{ChangesetDriver, analyze_changeset_with};
 use crate::schema_diff::diff_source::RiskBadge;
 use crate::schema_viz::edit::review::ReviewGrouping;
 use crate::schema_viz::edit::review::model::{
-    Blocked, ReviewModel, RowKind, WholeTable, single_line, terminated,
+    Blocked, ReviewModel, ReviewOptions, RowKind, WholeTable, single_line, terminated,
 };
 use crate::schema_viz::edit::review::panel::display_order;
 
@@ -165,7 +165,14 @@ fn model(
     crate::schema_diff::changeset::ChangesetAnalysis,
 ) {
     let analysis = analyze_changeset_with(&driver(generator, planner), before, changes, &[]);
-    (ReviewModel::build(changes, &analysis, &[], None), analysis)
+    let options = ReviewOptions {
+        show_schema: true,
+        ..ReviewOptions::default()
+    };
+    (
+        ReviewModel::build(changes, &analysis, &[], None, &options),
+        analysis,
+    )
 }
 
 fn invoices_scenario() -> (Vec<TableInfo>, Vec<TableChange>) {
@@ -436,11 +443,21 @@ fn a_table_the_driver_rebuilds_shows_its_statements_once() {
         &analysis,
         &[(parent, vec!["REBUILD parent".to_string()])],
         None,
+        &ReviewOptions {
+            show_schema: true,
+            managed_notes: vec!["the driver executes the prepared plan".to_string()],
+        },
     );
 
     assert_eq!(model.rows().len(), 2);
     assert_eq!(model.rows()[0].statements, ["REBUILD parent"]);
     assert!(model.rows()[1].statements.is_empty());
+    assert_eq!(
+        model.rows()[0].notes,
+        ["the driver executes the prepared plan"],
+        "the driver's note is under the first row of the table it rebuilds"
+    );
+    assert!(model.rows()[1].notes.is_empty());
     assert!(model.rows()[1].shares_rebuild && !model.rows()[0].shares_rebuild);
     assert!(model.blocked().is_none());
 }
@@ -536,5 +553,120 @@ fn a_statement_is_terminated_once() {
     assert_eq!(
         single_line("CREATE TABLE \"t\" (\n    \"id\" integer,\n    \"n\" text\n);"),
         "CREATE TABLE \"t\" ( \"id\" integer, \"n\" text );"
+    );
+}
+
+fn model_with(show_schema: bool, before: &[TableInfo], changes: &[TableChange]) -> ReviewModel {
+    let analysis = analyze_changeset_with(&driver(&Inline, false), before, changes, &[]);
+    ReviewModel::build(
+        changes,
+        &analysis,
+        &[],
+        None,
+        &ReviewOptions {
+            show_schema,
+            ..ReviewOptions::default()
+        },
+    )
+}
+
+#[test]
+fn a_diagram_of_one_schema_names_its_tables_without_it() {
+    let (before, changes) = invoices_scenario();
+
+    let plain = model_with(false, &before, &changes);
+    let descriptions: Vec<&str> = plain
+        .rows()
+        .iter()
+        .map(|row| row.description.as_str())
+        .collect();
+    assert!(
+        descriptions.contains(&"Create table invoices"),
+        "{descriptions:?}"
+    );
+    assert!(
+        !descriptions.iter().any(|text| text.contains("public.")),
+        "{descriptions:?}"
+    );
+    let invoices = TableRef::with_schema("public", "invoices");
+    assert_eq!(plain.table_label(&invoices), "invoices");
+
+    let qualified = model_with(true, &before, &changes);
+    assert!(
+        qualified
+            .rows()
+            .iter()
+            .any(|row| row.description == "Create table public.invoices")
+    );
+    assert_eq!(qualified.table_label(&invoices), "public.invoices");
+}
+
+#[test]
+fn a_dropped_table_is_named_without_the_schema_too() {
+    let orders = table("orders", &["id"], Vec::new());
+    let changes = diff_schema(std::slice::from_ref(&orders), &[]);
+
+    let model = model_with(false, &[orders], &changes);
+
+    assert_eq!(model.rows()[0].description, "Drop table orders");
+}
+
+#[test]
+fn each_row_points_at_the_column_or_constraint_it_changes() {
+    use crate::schema_viz::edit::inspector::ConstraintClass;
+    use crate::schema_viz::edit::review::model::ReviewTarget;
+
+    let (before, changes) = invoices_scenario();
+    let created = model(&Recording, false, &before, &changes).0;
+    let target_of = |model: &ReviewModel, description: &str| {
+        model
+            .rows()
+            .iter()
+            .find(|row| row.description == description)
+            .map(|row| row.target.clone())
+            .unwrap_or_else(|| panic!("no row {description:?} in {:?}", model.rows()))
+    };
+    assert_eq!(
+        target_of(&created, "Create table public.invoices"),
+        ReviewTarget::Table,
+        "a new table points at its header"
+    );
+    assert_eq!(
+        target_of(&created, "Add foreign key invoices_customer_fk"),
+        ReviewTarget::Constraint(
+            ConstraintClass::ForeignKey,
+            Some("invoices_customer_fk".to_string())
+        )
+    );
+
+    let orders = table(
+        "orders",
+        &["id", "note"],
+        vec![foreign_key("fk_a", "id", "x")],
+    );
+    let mut altered = orders.clone();
+    altered.columns.as_mut().unwrap()[1].type_name = "bigint".to_string();
+    altered.columns.as_mut().unwrap().push(ColumnInfo {
+        name: "extra".to_string(),
+        type_name: "integer".to_string(),
+        nullable: true,
+        is_primary_key: false,
+        default_value: None,
+        enum_values: None,
+    });
+    altered.foreign_keys = Some(Vec::new());
+    let changes = diff_schema(std::slice::from_ref(&orders), &[altered]);
+    let model = model_with(true, std::slice::from_ref(&orders), &changes);
+    assert_eq!(
+        target_of(&model, "Add column extra integer"),
+        ReviewTarget::Column("extra".to_string())
+    );
+    assert_eq!(
+        target_of(&model, "Change note type integer → bigint"),
+        ReviewTarget::Column("note".to_string())
+    );
+    assert_eq!(
+        target_of(&model, "Drop foreign key fk_a"),
+        ReviewTarget::Constraint(ConstraintClass::ForeignKey, Some("fk_a".to_string()))
     );
 }

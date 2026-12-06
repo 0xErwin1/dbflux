@@ -43,6 +43,7 @@ impl SchemaVizDocument {
             return;
         };
         self.open_schema_inspector(node, cx);
+        self.review.focused = false;
         self.edit.inspector.focused = true;
         self.edit.inspector.pending_focus = true;
         cx.notify();

@@ -11,7 +11,7 @@ use dbflux_components::controls::Button;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Badge, BadgeTone, BannerBlock, BannerVariant, Icon, Text};
 use dbflux_components::tokens::{
-    ChromeColors, DocumentMetrics, FontSizes, Heights, SchemaMetrics, Spacing, ui,
+    ChromeColors, DocumentMetrics, FontSizes, Heights, SchemaMetrics, Spacing,
 };
 use dbflux_ui_base::keymap::shortcut_label;
 
@@ -27,8 +27,9 @@ use crate::schema_viz::toolbar::{ToggleItem, segmented_toggle};
 
 pub(in crate::schema_viz) const GROUP_TABLE_ID: &str = "schema-review-group-table";
 pub(in crate::schema_viz) const GROUP_ORDER_ID: &str = "schema-review-group-order";
-/// Height of the panel; the canvas above it keeps the rest.
-const PANEL_HEIGHT: Rems = ui(364.0);
+/// The most of the document the panel takes; it is as tall as its rows need
+/// below that and scrolls above it, so the canvas keeps the rest.
+const PANEL_MAX_HEIGHT: f32 = 0.45;
 
 fn badge_tone(badge: RiskBadge) -> BadgeTone {
     match badge {
@@ -83,6 +84,26 @@ fn render_changeset_refusal(refusal: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// The refusal of individual changes: the reason is on each row, so the
+/// callout only says what to do, in the style of the changeset's refusal.
+fn render_unsupported_callout() -> AnyElement {
+    let banner = BannerBlock::new(
+        BannerVariant::Danger,
+        dbflux_i18n::t!("document.schema_viz.edit.review.blocked.unsupported_title"),
+    )
+    .with_icon(Icon::new(AppIcon::CircleX).size(Heights::ICON_SM))
+    .with_body(dbflux_i18n::t!(
+        "document.schema_viz.edit.review.blocked.unsupported_body"
+    ));
+    div()
+        .id("schema-review-unsupported")
+        .debug_selector(|| "schema-review-unsupported".to_string())
+        .w_full()
+        .pb(Spacing::XS)
+        .child(banner)
+        .into_any_element()
+}
+
 /// The rows in the order the panel draws them, as indexes into the model.
 pub(in crate::schema_viz) fn display_order(
     model: &ReviewModel,
@@ -110,11 +131,12 @@ impl SchemaVizDocument {
 
         let panel = div()
             .id("schema-review-panel")
+            .debug_selector(|| "schema-review-panel".to_string())
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .h(PANEL_HEIGHT)
+            .max_h(relative(PANEL_MAX_HEIGHT))
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.popover)
@@ -261,7 +283,10 @@ impl SchemaVizDocument {
         let model = &ready.model;
         let grouping = self.review.grouping;
         let order = display_order(model, grouping);
-        let cursor_row = order.get(self.review.cursor).copied();
+        let cursor_row = order
+            .get(self.review.cursor)
+            .copied()
+            .filter(|_| self.review.focused);
 
         let mut children: Vec<AnyElement> = Vec::new();
         let mut cursor_child = 0;
@@ -272,16 +297,18 @@ impl SchemaVizDocument {
             children.push(render_changeset_refusal(&refusal));
         }
 
+        if let Some(Blocked::Unsupported { .. }) = ready.blocked() {
+            children.push(render_unsupported_callout());
+        }
+
         children.push(
             div()
-                .flex()
-                .flex_col()
-                .gap(Spacing::XS)
+                .id("schema-review-note")
+                .debug_selector(|| "schema-review-note".to_string())
                 .pb(Spacing::XS)
-                .child(dbflux_i18n::t!("document.schema_viz.edit.review.note_live"))
-                .child(dbflux_i18n::t!(
-                    "document.schema_viz.edit.review.note_order"
-                ))
+                .whitespace_nowrap()
+                .truncate()
+                .child(dbflux_i18n::t!("document.schema_viz.edit.review.note"))
                 .into_any_element(),
         );
 
@@ -293,26 +320,27 @@ impl SchemaVizDocument {
             );
         }
 
-        let mut push_row = |children: &mut Vec<AnyElement>, index: usize| {
-            if Some(index) == cursor_row {
-                cursor_child = children.len();
-            }
-            children.push(
-                self.render_review_row(index, model, Some(index) == cursor_row, cx)
-                    .into_any_element(),
-            );
-        };
+        let mut push_row =
+            |children: &mut Vec<AnyElement>, index: usize, cx: &mut Context<Self>| {
+                if Some(index) == cursor_row {
+                    cursor_child = children.len();
+                }
+                children.push(
+                    self.render_review_row(index, model, Some(index) == cursor_row, cx)
+                        .into_any_element(),
+                );
+            };
         match grouping {
             ReviewGrouping::ApplyOrder => {
                 for index in 0..model.rows().len() {
-                    push_row(&mut children, index);
+                    push_row(&mut children, index, cx);
                 }
             }
             ReviewGrouping::Table => {
                 for group in model.groups() {
                     children.push(self.render_review_group_header(&group, model, cx));
                     for index in group.rows {
-                        push_row(&mut children, index);
+                        push_row(&mut children, index, cx);
                     }
                 }
             }
@@ -322,7 +350,7 @@ impl SchemaVizDocument {
         div()
             .id("schema-review-rows")
             .debug_selector(|| "schema-review-rows".to_string())
-            .flex_1()
+            .flex_initial()
             .min_h_0()
             .flex()
             .flex_col()
@@ -365,10 +393,7 @@ impl SchemaVizDocument {
                 )
             )
         };
-        let name = match &group.table.schema {
-            Some(schema) => format!("{schema}.{}", group.table.name),
-            None => group.table.name.clone(),
-        };
+        let name = model.table_label(&group.table);
 
         div()
             .flex()
@@ -409,9 +434,9 @@ impl SchemaVizDocument {
         index: usize,
         model: &ReviewModel,
         at_cursor: bool,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let Some(row) = model.rows().get(index) else {
             return div().id(SharedString::from(format!("schema-review-row-{index}")));
         };
@@ -422,6 +447,7 @@ impl SchemaVizDocument {
             ..
         } = row;
 
+        let family = dbflux_components::fonts::editor_family(cx);
         let number = row
             .order
             .map_or_else(|| "—".to_string(), |order| order.to_string());
@@ -436,7 +462,7 @@ impl SchemaVizDocument {
 
         let ddl = statements.iter().map(|statement| {
             div()
-                .font_family(dbflux_components::fonts::editor_family(cx))
+                .font_family(family.clone())
                 .text_size(SchemaMetrics::ROW_FONT)
                 .text_color(theme.muted_foreground)
                 .whitespace_nowrap()
@@ -462,22 +488,45 @@ impl SchemaVizDocument {
                     "document.schema_viz.edit.review.rebuild_shared"
                 ))
             })
+            .children(
+                row.notes
+                    .iter()
+                    .map(|note| div().text_color(theme.muted_foreground).child(note.clone())),
+            )
             .when_some(refusal.clone(), |notes, reason| {
                 notes.child(div().text_color(theme.danger).child(reason))
             });
 
+        let hover = theme.secondary;
         div()
             .id(SharedString::from(format!("schema-review-row-{index}")))
+            .debug_selector(move || format!("schema-review-row-{index}"))
+            .relative()
             .flex()
             .gap(Spacing::SM)
             .py(Spacing::XS)
             .px(Spacing::XS)
-            .when(at_cursor, |row| row.bg(theme.accent))
+            .cursor_pointer()
+            .hover(move |row| row.bg(hover))
+            .when(at_cursor, |row| {
+                row.bg(theme.accent).child(
+                    div()
+                        .id("schema-review-cursor")
+                        .debug_selector(|| "schema-review-cursor".to_string())
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(Spacing::XXS)
+                        .bg(ChromeColors::tint(&theme)),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.jump_to_review_row(index, cx)))
             .child(
                 div()
                     .flex_shrink_0()
                     .w(SchemaMetrics::ZOOM_WIDTH / 2.0)
-                    .font_family(dbflux_components::fonts::editor_family(cx))
+                    .font_family(family.clone())
                     .text_color(theme.muted_foreground)
                     .child(number),
             )
@@ -509,49 +558,56 @@ impl SchemaVizDocument {
             )
     }
 
-    fn render_review_footer(&self, ready: &ReviewReady, cx: &mut Context<Self>) -> Div {
+    fn render_review_footer(&self, ready: &ReviewReady, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let model = &ready.model;
         let blocked = ready.blocked();
         let applying = self.review.is_applying();
         let destructive = model.destructive_count();
 
-        let mut notes: Vec<Div> = Vec::new();
-        if let Some(failure) = &self.review.failure {
-            notes.push(div().text_color(theme.danger).child(failure.clone()));
-            notes.push(div().child(dbflux_i18n::t!(
-                "document.schema_viz.edit.review.failed_kept"
-            )));
-        }
-        if let Some(blocked) = &blocked {
-            // A refusal of the whole changeset is the callout in the body;
-            // the footer keeps one muted line and the button's tooltip.
+        // One line: what happens if a statement fails and, next to it, how
+        // many changes ask for confirmation. The driver's own notes sit under
+        // the rows they belong to.
+        let (note, color) = if let Some(failure) = &self.review.failure {
+            (
+                format!(
+                    "{failure} {}",
+                    dbflux_i18n::t!("document.schema_viz.edit.review.failed_kept")
+                ),
+                theme.danger,
+            )
+        } else if applying {
+            (
+                dbflux_i18n::t!(
+                    "document.schema_viz.edit.review.applying",
+                    count = ready.statement_count
+                ),
+                theme.muted_foreground,
+            )
+        } else if let Some(blocked) = &blocked {
+            // The refusal is the callout in the body; the footer keeps one
+            // muted line and the button's tooltip.
             let text = match blocked {
-                Blocked::Changeset(reason) if !reason.is_empty() => {
-                    dbflux_i18n::t!("document.schema_viz.edit.review.blocked.footer")
-                }
-                other => blocked_text(other),
+                Blocked::Changeset(reason) if reason.is_empty() => blocked_text(blocked),
+                _ => dbflux_i18n::t!("document.schema_viz.edit.review.blocked.footer"),
             };
-            notes.push(div().text_color(theme.muted_foreground).child(text));
+            (text, theme.muted_foreground)
         } else {
-            notes.push(div().child(if ready.atomic {
+            let atomic = if ready.atomic {
                 dbflux_i18n::t!("document.schema_viz.edit.review.atomic")
             } else {
                 dbflux_i18n::t!("document.schema_viz.edit.review.not_atomic")
-            }));
-            for warning in &ready.warnings {
-                notes.push(div().child(warning.clone()));
-            }
-            if destructive > 0 {
-                notes.push(div().child(crate::labels::schema_review_destructive(destructive)));
-            }
-        }
-        if applying {
-            notes.push(div().child(dbflux_i18n::t!(
-                "document.schema_viz.edit.review.applying",
-                count = ready.statement_count
-            )));
-        }
+            };
+            let text = if destructive > 0 {
+                format!(
+                    "{atomic} · {}",
+                    crate::labels::schema_review_destructive(destructive)
+                )
+            } else {
+                atomic
+            };
+            (text, theme.muted_foreground)
+        };
 
         let mut apply = Button::new(
             "schema-review-apply",
@@ -571,6 +627,8 @@ impl SchemaVizDocument {
         };
 
         div()
+            .id("schema-review-footer")
+            .debug_selector(|| "schema-review-footer".to_string())
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -582,11 +640,14 @@ impl SchemaVizDocument {
             .border_color(theme.border)
             .child(
                 div()
+                    .id("schema-review-footer-note")
+                    .debug_selector(|| "schema-review-footer-note".to_string())
                     .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(Spacing::XS)
-                    .children(notes),
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_color(color)
+                    .child(note),
             )
             .child(apply)
     }

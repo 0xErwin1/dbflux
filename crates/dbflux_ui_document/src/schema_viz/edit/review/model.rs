@@ -13,9 +13,10 @@ use dbflux_core::{
     TableRef, classify_table_added, classify_table_removed,
 };
 
-use crate::schema_diff::apply::{ExecutorError, TableLevelAction};
-use crate::schema_diff::changeset::{ChangesetAnalysis, qualified};
+use crate::schema_diff::apply::ExecutorError;
+use crate::schema_diff::changeset::ChangesetAnalysis;
 use crate::schema_diff::diff_source::RiskBadge;
+use crate::schema_viz::edit::inspector::ConstraintClass;
 
 /// A statement as it is shown: terminated by exactly one `;`, whether or not
 /// the generator already ended it with one.
@@ -32,6 +33,63 @@ pub(in crate::schema_viz) fn terminated(statement: &str) -> String {
 /// included, becomes one space. It is for reading only; what runs is unchanged.
 pub(in crate::schema_viz) fn single_line(statement: &str) -> String {
     statement.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What a row points at in the inspector of its table: the change a user
+/// follows from the Review to where it was made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::schema_viz) enum ReviewTarget {
+    /// The table itself: its header and name.
+    Table,
+    Column(String),
+    /// A constraint of the class; `None` names the table's only one of that
+    /// class (a primary key has no name of its own in the diff).
+    Constraint(ConstraintClass, Option<String>),
+}
+
+impl ReviewTarget {
+    fn of(change: &SchemaChange) -> Self {
+        let constraint = |class, name: &str| Self::Constraint(class, Some(name.to_owned()));
+        match change {
+            SchemaChange::ColumnAdded(column) | SchemaChange::ColumnRemoved(column) => {
+                Self::Column(column.name.clone())
+            }
+            SchemaChange::ColumnRenamed { to, .. } => Self::Column(to.clone()),
+            SchemaChange::ColumnTypeChanged { after, .. } => Self::Column(after.name.clone()),
+            SchemaChange::NullabilityChanged { column, .. }
+            | SchemaChange::DefaultChanged { column, .. } => Self::Column(column.clone()),
+            SchemaChange::PrimaryKeyChanged { .. } => {
+                Self::Constraint(ConstraintClass::PrimaryKey, None)
+            }
+            SchemaChange::ForeignKeyAdded(key)
+            | SchemaChange::ForeignKeyRemoved(key)
+            | SchemaChange::ForeignKeyModified { after: key, .. } => {
+                constraint(ConstraintClass::ForeignKey, &key.name)
+            }
+            SchemaChange::UniqueAdded(unique)
+            | SchemaChange::UniqueRemoved(unique)
+            | SchemaChange::UniqueModified { after: unique, .. } => {
+                constraint(ConstraintClass::Unique, &unique.name)
+            }
+            SchemaChange::CheckAdded(check)
+            | SchemaChange::CheckRemoved(check)
+            | SchemaChange::CheckModified { after: check, .. } => {
+                constraint(ConstraintClass::Check, &check.name)
+            }
+            SchemaChange::IndexAdded(_) | SchemaChange::IndexRemoved(_) => Self::Table,
+        }
+    }
+}
+
+/// How the model words what it shows, and what the planner says about it.
+#[derive(Debug, Clone, Default)]
+pub(in crate::schema_viz) struct ReviewOptions {
+    /// Table names carry their schema. False for a diagram whose tables all
+    /// live in one schema, as on the canvas.
+    pub(in crate::schema_viz) show_schema: bool,
+    /// What the driver says about the tables it rebuilds itself; shown under
+    /// the first row of each of those tables.
+    pub(in crate::schema_viz) managed_notes: Vec<String>,
 }
 
 /// A whole-table action, which marks its group.
@@ -64,6 +122,10 @@ pub(in crate::schema_viz) struct ReviewRow {
     /// The row is part of a table rebuild the driver runs as one unit; its DDL
     /// is on the first row of that table.
     pub(in crate::schema_viz) shares_rebuild: bool,
+    /// What the driver says about the table this row opens, as muted notes.
+    pub(in crate::schema_viz) notes: Vec<String>,
+    /// Where the change is made, in the inspector of its table.
+    pub(in crate::schema_viz) target: ReviewTarget,
     /// Position in the apply order, from 1.
     pub(in crate::schema_viz) order: Option<usize>,
     table_change: usize,
@@ -99,6 +161,7 @@ pub(in crate::schema_viz) struct ReviewModel {
     rows: Vec<ReviewRow>,
     /// A refusal that belongs to the changeset, not to one row.
     changeset_refusal: Option<String>,
+    show_schema: bool,
 }
 
 /// The risk of adding a foreign key, and of dropping one and adding it back,
@@ -129,8 +192,12 @@ impl ReviewModel {
         analysis: &ChangesetAnalysis,
         managed_previews: &[(TableRef, Vec<String>)],
         prepare_error: Option<&ExecutorError>,
+        options: &ReviewOptions,
     ) -> Self {
-        let mut builder = Builder::default();
+        let mut builder = Builder {
+            show_schema: options.show_schema,
+            ..Builder::default()
+        };
 
         for (step, outcome) in analysis.plan.steps.iter().zip(&analysis.steps) {
             let key = match &step.source {
@@ -166,7 +233,7 @@ impl ReviewModel {
 
         builder.add_unplanned(changes, analysis.plan_refusal.is_none());
         builder.apply_table_refusals(analysis);
-        builder.attach_rebuilds(managed_previews);
+        builder.attach_rebuilds(managed_previews, &options.managed_notes);
         builder.finish_dependent_descriptions();
 
         let mut model = Self {
@@ -177,6 +244,7 @@ impl ReviewModel {
                 .or(analysis.managed_foreign_key_refusal.as_ref())
                 .or(prepare_error)
                 .map(reason),
+            show_schema: options.show_schema,
         };
         model.number_rows();
         model
@@ -207,6 +275,12 @@ impl ReviewModel {
 
     pub(in crate::schema_viz) fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// A table as the Review names it: with its schema only when the diagram
+    /// shows more than one.
+    pub(in crate::schema_viz) fn table_label(&self, table: &TableRef) -> String {
+        table_label(table, self.show_schema)
     }
 
     /// The rows grouped by table, groups ordered by their first row.
@@ -301,6 +375,7 @@ fn reason(error: &ExecutorError) -> String {
 
 #[derive(Default)]
 struct Builder {
+    show_schema: bool,
     rows: Vec<ReviewRow>,
     index: HashMap<RowKey, usize>,
     dependent_parts: HashMap<usize, (bool, bool)>,
@@ -317,7 +392,7 @@ impl Builder {
         if let Some(index) = self.index.get(&key) {
             return *index;
         }
-        let row = describe(&key, table, source, changes);
+        let row = describe(&key, table, source, changes, self.show_schema);
         self.rows.push(row);
         self.index.insert(key, self.rows.len() - 1);
         self.rows.len() - 1
@@ -385,7 +460,7 @@ impl Builder {
 
     /// The DDL of a table the driver rebuilds in one unit belongs to the
     /// first of its rows; the others point at it.
-    fn attach_rebuilds(&mut self, previews: &[(TableRef, Vec<String>)]) {
+    fn attach_rebuilds(&mut self, previews: &[(TableRef, Vec<String>)], notes: &[String]) {
         for (table, statements) in previews {
             let mut rows = self
                 .rows
@@ -393,6 +468,7 @@ impl Builder {
                 .filter(|row| row.kind == RowKind::Staged && &row.table == table);
             if let Some(first) = rows.next() {
                 first.statements = statements.clone();
+                first.notes = notes.to_vec();
             }
             for row in rows {
                 row.shares_rebuild = true;
@@ -456,12 +532,21 @@ fn table_of(change: &TableChange) -> TableRef {
     }
 }
 
+fn table_label(table: &TableRef, show_schema: bool) -> String {
+    match (&table.schema, show_schema) {
+        (Some(schema), true) => format!("{schema}.{}", table.name),
+        _ => table.name.clone(),
+    }
+}
+
 fn describe(
     key: &RowKey,
     table: &TableRef,
     source: &StepSource,
     changes: &[TableChange],
+    show_schema: bool,
 ) -> ReviewRow {
+    let qualified = |table: &TableRef| table_label(table, show_schema);
     let base =
         |description: String, risk: ExecutionClassification, table_change: usize| ReviewRow {
             table: table.clone(),
@@ -472,6 +557,8 @@ fn describe(
             statements: Vec::new(),
             refusal: None,
             shares_rebuild: false,
+            notes: Vec::new(),
+            target: ReviewTarget::Table,
             order: None,
             table_change,
         };
@@ -481,10 +568,13 @@ fn describe(
             Some(TableChange::TableAdded(info)) => ReviewRow {
                 whole_table: Some(WholeTable::Create),
                 ..base(
-                    crate::labels::table_action_description(&TableLevelAction::Create(
-                        Box::new(info.clone()),
-                        None,
-                    )),
+                    dbflux_i18n::t!(
+                        "document.schema_diff.table_action.create",
+                        table = qualified(&TableRef {
+                            schema: info.schema.clone(),
+                            name: info.name.clone(),
+                        })
+                    ),
                     classify_table_added(),
                     *table_change,
                 )
@@ -492,9 +582,10 @@ fn describe(
             Some(TableChange::TableRemoved(dropped)) => ReviewRow {
                 whole_table: Some(WholeTable::Drop),
                 ..base(
-                    crate::labels::table_action_description(&TableLevelAction::Drop(
-                        dropped.clone(),
-                    )),
+                    dbflux_i18n::t!(
+                        "document.schema_diff.table_action.drop",
+                        table = qualified(dropped)
+                    ),
                     classify_table_removed(),
                     *table_change,
                 )
@@ -511,11 +602,14 @@ fn describe(
                 _ => None,
             };
             match risked {
-                Some(risked) => base(
-                    crate::labels::schema_change_description(&risked.change),
-                    risked.risk,
-                    *table_change,
-                ),
+                Some(risked) => ReviewRow {
+                    target: ReviewTarget::of(&risked.change),
+                    ..base(
+                        crate::labels::schema_change_description(&risked.change),
+                        risked.risk,
+                        *table_change,
+                    )
+                },
                 None => base(
                     qualified(table),
                     ExecutionClassification::Metadata,
@@ -532,14 +626,21 @@ fn describe(
                     .map(ForeignKeySnapshot::from),
                 _ => None,
             };
+            let target = key.as_ref().map_or(ReviewTarget::Table, |key| {
+                ReviewTarget::of(&SchemaChange::ForeignKeyAdded(key.clone()))
+            });
             let description = key.map_or_else(
                 || qualified(table),
                 |key| crate::labels::schema_change_description(&SchemaChange::ForeignKeyAdded(key)),
             );
-            base(description, FOREIGN_KEY_ADD_RISK, *table_change)
+            ReviewRow {
+                target,
+                ..base(description, FOREIGN_KEY_ADD_RISK, *table_change)
+            }
         }
         (RowKey::Dependent { name, .. }, _) => ReviewRow {
             kind: RowKind::Dependent,
+            target: ReviewTarget::Constraint(ConstraintClass::ForeignKey, Some(name.clone())),
             ..base(name.clone(), FOREIGN_KEY_REPLACEMENT_RISK, usize::MAX)
         },
     }

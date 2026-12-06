@@ -25,16 +25,20 @@ pub enum LayoutFormat {
 pub const NODE_HEADER_PX: f32 = 30.0;
 pub const NODE_BODY_TOP_PX: f32 = 0.0;
 pub const NODE_ROW_PX: f32 = 24.0;
+/// Space under the last column row, so a tinted row (a dropped column) never
+/// touches the card's bottom border.
+pub const NODE_BODY_BOTTOM_PX: f32 = 4.0;
 pub const NODE_INDEX_HEADER_PX: f32 = 20.0;
 pub const NODE_INDEX_ROW_PX: f32 = 18.0;
 
 /// Compute the pixel height of a node given its column count and toggle state.
 ///
 /// Formula: NODE_HEADER_PX + NODE_BODY_TOP_PX + cols * NODE_ROW_PX
+///          + NODE_BODY_BOTTOM_PX
 ///          + (when show_indexes and indexes exist) NODE_INDEX_HEADER_PX + n * NODE_INDEX_ROW_PX
 fn compute_node_height(node: &crate::graph::TableNode, show_indexes: bool) -> f32 {
     let col_count = node.columns.len().max(1) as f32;
-    let base = NODE_HEADER_PX + NODE_BODY_TOP_PX + col_count * NODE_ROW_PX;
+    let base = NODE_HEADER_PX + NODE_BODY_TOP_PX + col_count * NODE_ROW_PX + NODE_BODY_BOTTOM_PX;
 
     let index_section = if show_indexes && !node.indexes.is_empty() {
         NODE_INDEX_HEADER_PX + node.indexes.len() as f32 * NODE_INDEX_ROW_PX
@@ -337,6 +341,24 @@ mod tests {
                 "compute_node_width({label}) = {w} outside [200, 520]"
             );
         }
+    }
+
+    #[test]
+    fn a_node_keeps_room_under_its_last_row() {
+        let tables = vec![table(
+            "users",
+            vec![col("id", "integer", true), col("name", "text", false)],
+            vec![],
+        )];
+        let graph = SchemaGraph::build(&tables);
+        let idx = graph.graph.node_indices().next().unwrap();
+        let layout = compute_layout(&graph, LayoutFormat::LeftRight, None, true, false);
+        let height = layout.nodes.get(&idx).map(|n| n.height).unwrap();
+
+        assert_eq!(
+            height,
+            NODE_HEADER_PX + NODE_BODY_TOP_PX + 2.0 * NODE_ROW_PX + NODE_BODY_BOTTOM_PX
+        );
     }
 
     // ── T9: compute_layout height invariants ────────────────────────────────

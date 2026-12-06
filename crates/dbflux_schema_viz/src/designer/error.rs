@@ -94,6 +94,30 @@ pub enum DesignError {
     IdentityOnExistingTable,
 }
 
+impl DesignError {
+    /// The same error with the schema left out of the tables it names, for a
+    /// diagram whose tables all live in one schema: there the schema says
+    /// nothing, and the canvas does not show it either.
+    #[must_use]
+    pub fn without_schema(mut self) -> Self {
+        match &mut self {
+            Self::DetailsNotLoaded { table }
+            | Self::TableNotFound { table }
+            | Self::TableVanished { table }
+            | Self::ExistingTableRename { table }
+            | Self::DuplicateTable { table }
+            | Self::ColumnNotFound { table, .. }
+            | Self::DuplicateColumn { table, .. }
+            | Self::ConstraintNotFound { table, .. }
+            | Self::DuplicateConstraint { table, .. }
+            | Self::ColumnInUse { table, .. }
+            | Self::TableReferenced { table, .. } => table.schema = None,
+            _ => {}
+        }
+        self
+    }
+}
+
 /// A constraint of the desired state that no longer holds, reported by
 /// [`SchemaDesigner::issues`](super::SchemaDesigner::issues).
 #[derive(Debug, Clone, PartialEq, Eq)]

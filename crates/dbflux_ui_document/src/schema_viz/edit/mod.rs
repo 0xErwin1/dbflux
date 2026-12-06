@@ -29,7 +29,7 @@ use dbflux_core::{
     CodeGenCapabilities, Connection, DatabaseCategory, MutationPolicy, SchemaEditUnavailable,
     TableInfo, TableRef, TaskTarget, schema_edit_access,
 };
-use dbflux_schema_viz::designer::{DesignOperation, NewColumn, SchemaDesigner};
+use dbflux_schema_viz::designer::{DesignError, DesignOperation, NewColumn, SchemaDesigner};
 use dbflux_schema_viz::graph::SchemaGraph;
 use dbflux_ui_base::toast::PendingToast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -470,6 +470,16 @@ impl SchemaVizDocument {
         })
     }
 
+    /// A designer refusal as the user reads it: the schema is named only when
+    /// the diagram shows more than one, as the canvas does.
+    pub(super) fn design_error_text(&self, error: DesignError) -> String {
+        if self.shows_schema_prefix() {
+            error.to_string()
+        } else {
+            error.without_schema().to_string()
+        }
+    }
+
     fn node_for_table(&self, table: &TableRef) -> Option<NodeIndex> {
         self.graph
             .as_ref()?
@@ -603,7 +613,8 @@ impl SchemaVizDocument {
             return false;
         };
         if let Err(error) = designer.apply(operation) {
-            self.toast(error.to_string(), true, cx);
+            let message = self.design_error_text(error);
+            self.toast(message, true, cx);
             return false;
         }
         self.refresh_edit_view(select.as_ref(), cx);

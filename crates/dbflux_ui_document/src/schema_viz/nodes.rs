@@ -2,8 +2,8 @@ use gpui::prelude::*;
 use gpui::*;
 
 use dbflux_schema_viz::layout::{
-    LayoutResult, NODE_BODY_TOP_PX, NODE_HEADER_PX, NODE_INDEX_HEADER_PX, NODE_INDEX_ROW_PX,
-    NODE_ROW_PX, NodeLayout,
+    LayoutResult, NODE_BODY_BOTTOM_PX, NODE_BODY_TOP_PX, NODE_HEADER_PX, NODE_INDEX_HEADER_PX,
+    NODE_INDEX_ROW_PX, NODE_ROW_PX, NodeLayout,
 };
 
 use super::SchemaVizDocument;
@@ -221,7 +221,7 @@ impl SchemaVizDocument {
             .selected(is_selected)
             .dragging(is_dragging)
             .header(node_header)
-            .body(diagram::node_body(col_rows));
+            .body(diagram::node_body(col_rows).pb(px(NODE_BODY_BOTTOM_PX)));
         if let Some(section) = indexes_section {
             card = card.footer(section);
         }
@@ -237,6 +237,7 @@ impl SchemaVizDocument {
         };
 
         card.build(theme)
+            .debug_selector(move || format!("schema-node-{}", node_idx_clone.index()))
             .when_some(ring, |card, color| {
                 card.child(
                     div()
@@ -251,6 +252,7 @@ impl SchemaVizDocument {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.review.focused = false;
                     if event.click_count >= 2 {
                         this.selected_node = Some(node_idx_clone);
                         this.open_schema_inspector(node_idx_clone, cx);
@@ -379,6 +381,10 @@ impl SchemaVizDocument {
                 node_idx.index(),
                 col.name
             )))
+            .debug_selector({
+                let selector = format!("schema-col-{}-{}", node_idx.index(), col.name);
+                move || selector.clone()
+            })
             .relative()
             .flex()
             .items_center()

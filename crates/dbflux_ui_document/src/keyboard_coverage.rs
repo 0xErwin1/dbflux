@@ -1655,6 +1655,12 @@ pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
             "schema-review-close",
             KeyboardPath::Command(Command::Cancel),
         ),
+        // A row of the list takes Enter while the panel holds the keyboard: it
+        // jumps to the table and the column or constraint the change targets.
+        (
+            "schema-review-row-*",
+            KeyboardPath::Command(Command::Execute),
+        ),
         // The inspector of the selected table (Enter on the canvas moves the
         // keyboard into it): a cell is edited with Enter, a switch toggled
         // with Space, a row dropped with D or Delete (then confirmed with

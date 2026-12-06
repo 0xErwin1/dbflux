@@ -1168,3 +1168,261 @@ fn a_reconnect_between_preview_and_confirm_runs_nothing(cx: &mut TestAppContext)
     );
     assert_ne!(env.phase(), ReviewPhase::Applying);
 }
+
+impl Env<'_> {
+    fn bounds(&mut self, selector: &'static str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.h.window.debug_bounds(selector)
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let bounds = self
+            .bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not drawn"));
+        self.h
+            .window
+            .simulate_click(bounds.center(), gpui::Modifiers::default());
+        self.h.window.run_until_parked();
+    }
+
+    fn drop_column(&mut self, table: &str, column: &str) {
+        let (table, column) = (
+            TableRef {
+                schema: None,
+                name: table.to_string(),
+            },
+            column.to_string(),
+        );
+        self.h.with(move |document, _, cx| {
+            assert!(document.designer_apply(
+                DesignOperation::DropColumn { table, column },
+                None,
+                cx
+            ));
+        });
+        self.h.window.run_until_parked();
+    }
+
+    /// Where the inspector is pointed: the selected table, the row under its
+    /// cursor and whether it holds the keyboard.
+    fn inspector_target(&mut self) -> (Option<TableRef>, usize, bool) {
+        self.h.read(|document| {
+            (
+                document.selected_table(),
+                document.edit.inspector.row,
+                document.edit.inspector.focused,
+            )
+        })
+    }
+}
+
+fn table_named(name: &str) -> TableRef {
+    TableRef {
+        schema: None,
+        name: name.to_string(),
+    }
+}
+
+#[gpui::test]
+fn clicking_a_row_selects_its_table_and_opens_the_inspector_on_the_change(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.stage_column("customers", "tier");
+    env.press("ctrl-enter");
+    env.h.select(0);
+    let panned = env.h.read(|document| document.pan_offset);
+
+    // Row 1 of the apply order is the column added to orders.
+    env.click("schema-review-row-1");
+
+    let (table, row, focused) = env.inspector_target();
+    assert_eq!(table, Some(table_named("orders")), "the table is selected");
+    assert_eq!(
+        row, 3,
+        "the cursor is on the added column: id, customer_id, ref, note"
+    );
+    assert!(focused, "the inspector holds the keyboard");
+    assert_ne!(
+        env.h.read(|document| document.pan_offset),
+        panned,
+        "the canvas is centered on the table"
+    );
+    assert!(
+        env.h
+            .read(|document| document.schema_inspector_title.clone())
+            == Some("orders".into()),
+        "the inspector of the table is open"
+    );
+    assert!(env.is_open(), "the Review stays open");
+}
+
+#[gpui::test]
+fn enter_on_the_row_under_the_cursor_does_the_same(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.stage_column("customers", "tier");
+    env.press("ctrl-enter");
+
+    env.press("enter");
+    assert_eq!(
+        env.inspector_target(),
+        (Some(table_named("customers")), 2, true),
+        "the first row is the column added to customers: id, email, tier"
+    );
+
+    env.press("escape");
+    env.press("j");
+    env.press("enter");
+    assert_eq!(
+        env.inspector_target(),
+        (Some(table_named("orders")), 3, true)
+    );
+}
+
+#[gpui::test]
+fn a_dropped_column_row_points_at_the_dropped_column(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.drop_column("orders", "ref");
+    env.press("ctrl-enter");
+
+    env.click("schema-review-row-0");
+
+    assert_eq!(
+        env.inspector_target(),
+        (Some(table_named("orders")), 2, true),
+        "a dropped column is listed after the live ones: id, customer_id, then ref"
+    );
+}
+
+#[gpui::test]
+fn the_cursor_shows_only_while_the_panel_holds_the_keyboard(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.stage_column("customers", "tier");
+    env.press("ctrl-enter");
+    assert!(
+        env.bounds("schema-review-cursor").is_some(),
+        "opening the panel gives it the keyboard"
+    );
+
+    env.press("enter");
+    assert!(
+        env.bounds("schema-review-cursor").is_none(),
+        "the keyboard went to the inspector"
+    );
+
+    env.press("escape");
+    assert!(env.is_open(), "Esc left the inspector, not the Review");
+    assert!(env.bounds("schema-review-cursor").is_none());
+
+    env.press("j");
+    assert!(
+        env.bounds("schema-review-cursor").is_some(),
+        "moving the cursor takes the keyboard back"
+    );
+
+    env.h.with(|document, _, cx| {
+        document.review.focused = false;
+        cx.notify();
+    });
+    env.h.window.run_until_parked();
+    assert!(
+        env.bounds("schema-review-cursor").is_none(),
+        "a panel without the keyboard draws no cursor"
+    );
+}
+
+#[gpui::test]
+fn the_footer_is_one_line_and_the_panel_fits_its_rows(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+    let note = env.bounds("schema-review-note").expect("the header note");
+    let footer_note = env.bounds("schema-review-footer-note").expect("footer");
+    let footer = env.bounds("schema-review-footer").expect("footer");
+    let one_row_panel = env.bounds("schema-review-panel").expect("panel");
+    let window = env.h.window.update(|window, _| window.viewport_size());
+
+    assert!(
+        one_row_panel.size.height <= window.height * 0.45,
+        "the panel stays within its maximum: {one_row_panel:?} of {window:?}"
+    );
+    assert!(
+        one_row_panel.size.height < gpui::px(260.0),
+        "one row does not keep a tall panel: {one_row_panel:?}"
+    );
+    assert!(
+        note.size.height < footer_note.size.height * 1.5,
+        "the header note is one line like the footer's: {note:?} {footer_note:?}"
+    );
+    assert!(footer.size.height < footer_note.size.height * 3.0);
+
+    env.drop_column("orders", "ref");
+    let with_destructive = env.bounds("schema-review-footer").expect("footer");
+    assert_eq!(
+        with_destructive.size.height, footer.size.height,
+        "the destructive count shares the footer's one line"
+    );
+    let footer_note = env.bounds("schema-review-footer-note").expect("footer");
+    assert!(footer_note.size.height < note.size.height);
+}
+
+#[gpui::test]
+fn a_long_changeset_scrolls_inside_the_panel_maximum(cx: &mut TestAppContext) {
+    let mut env = env(cx, Options::default());
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+        env.stage_column("orders", name);
+    }
+    env.press("ctrl-enter");
+
+    let panel = env.bounds("schema-review-panel").expect("panel");
+    let window = env.h.window.update(|window, _| window.viewport_size());
+    assert!(
+        panel.size.height <= window.height * 0.45 + gpui::px(1.0),
+        "{panel:?} of {window:?}"
+    );
+}
+
+#[gpui::test]
+fn unsupported_changes_get_the_callout_and_a_muted_one_line_footer(cx: &mut TestAppContext) {
+    let mut env = env(
+        cx,
+        Options {
+            refuse_add_column: true,
+            ..Options::default()
+        },
+    );
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+
+    assert!(matches!(env.blocked(), Some(Blocked::Unsupported { .. })));
+    assert!(
+        env.bounds("schema-review-unsupported").is_some(),
+        "the same callout as the changeset's refusal"
+    );
+    assert!(
+        env.bounds("schema-review-refusal").is_none(),
+        "that one is for a refusal of the whole changeset"
+    );
+    let note = env.bounds("schema-review-footer-note").expect("footer");
+    let note_line = env.bounds("schema-review-note").expect("header note");
+    assert!(
+        note.size.height < note_line.size.height,
+        "one line: {note:?} {note_line:?}"
+    );
+}
+
+#[gpui::test]
+fn the_rows_of_the_review_are_covered_by_the_keyboard(cx: &mut TestAppContext) {
+    use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+    let mut env = env(cx, Options::default());
+    let capture = FrameCapture::observe(env.h.window);
+    env.stage_column("orders", "note");
+    env.press("ctrl-enter");
+
+    let checked = designer_coverage().assert_covered(&capture.frame(env.h.window));
+    assert!(
+        checked.iter().any(|id| id == "schema-review-row-0"),
+        "{checked:?}"
+    );
+}

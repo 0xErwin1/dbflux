@@ -3903,8 +3903,7 @@ document:
         group_by: "Agrupar por"
         group_table: "Tabla"
         group_order: "Orden de aplicación"
-        note_live: "Comparado con el esquema actual · todavía no se ejecutó nada"
-        note_order: "Los números son el orden de aplicación: primero las tablas nuevas, luego las claves foráneas que las referencian; una clave foránea se elimina antes que la columna o tabla a la que apunta."
+        note: "Comparado con el esquema actual · los números son el orden de aplicación · todavía no se ejecutó nada"
         new_table: "TABLA NUEVA"
         drop_table: "ELIMINAR TABLA"
         group_unsupported: "%{changes} · %{unsupported}"
@@ -3918,6 +3917,8 @@ document:
           why: "La agregó el planificador, no tú: otros cambios de este conjunto romperían esta clave foránea, así que se elimina primero y se crea de nuevo después."
         blocked:
           unsupported: "Aplicar no está disponible hasta revertir o editar los cambios no compatibles: %{reason}"
+          unsupported_title: "Este controlador no puede aplicar algunos de estos cambios"
+          unsupported_body: "Revierte o edita los cambios no compatibles para habilitar Aplicar. El motivo está en cada fila."
           title: "Estos cambios no se pueden aplicar juntos"
           footer: "Aplicar no está disponible hasta que se resuelva el problema de arriba."
           summary: "La base de datos rechazó una parte de este conjunto de cambios. No se ejecutó nada."

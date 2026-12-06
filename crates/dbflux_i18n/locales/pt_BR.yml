@@ -3900,8 +3900,7 @@ document:
         group_by: "Agrupar por"
         group_table: "Tabela"
         group_order: "Ordem de aplicação"
-        note_live: "Comparado com o esquema atual · nada foi executado ainda"
-        note_order: "Os números são a ordem de aplicação: primeiro as tabelas novas, depois as chaves estrangeiras que as referenciam; uma chave estrangeira é removida antes da coluna ou tabela que ela referencia."
+        note: "Comparado com o esquema atual · os números são a ordem de aplicação · nada foi executado ainda"
         new_table: "TABELA NOVA"
         drop_table: "REMOVER TABELA"
         group_unsupported: "%{changes} · %{unsupported}"
@@ -3915,6 +3914,8 @@ document:
           why: "Adicionada pelo planejador, não por você: outras alterações deste conjunto quebrariam esta chave estrangeira, então ela é removida primeiro e criada de novo depois."
         blocked:
           unsupported: "Aplicar fica indisponível até as alterações sem suporte serem revertidas ou editadas: %{reason}"
+          unsupported_title: "Este driver não consegue aplicar algumas destas alterações"
+          unsupported_body: "Reverta ou edite as alterações sem suporte para habilitar Aplicar. O motivo está em cada linha."
           title: "Estas alterações não podem ser aplicadas juntas"
           footer: "Aplicar fica indisponível até que o problema acima seja resolvido."
           summary: "O banco de dados recusou parte deste conjunto de alterações. Nada foi executado."

@@ -440,3 +440,28 @@ fn identity_only_on_new_tables() {
         DesignError::IdentityOnExistingTable
     );
 }
+
+#[test]
+fn an_error_can_leave_the_schema_out_of_the_tables_it_names() {
+    let table = TableRef::with_schema("main", "orders");
+    let error = DesignError::DuplicateColumn {
+        table: table.clone(),
+        column: "status".into(),
+    };
+
+    assert_eq!(
+        error.clone().to_string(),
+        "column status already exists in table main.orders"
+    );
+    assert_eq!(
+        error.without_schema().to_string(),
+        "column status already exists in table orders"
+    );
+    assert_eq!(
+        DesignError::EmptyName { kind: "table" }
+            .without_schema()
+            .to_string(),
+        DesignError::EmptyName { kind: "table" }.to_string(),
+        "an error that names no table is unchanged"
+    );
+}

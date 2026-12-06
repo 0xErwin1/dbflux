@@ -311,6 +311,7 @@ impl SchemaVizDocument {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, _cx| {
+                    this.review.focused = false;
                     if event.click_count == 1 && this.dragging_node.is_none() {
                         this.is_panning = true;
                         this.pan_start = event.position;

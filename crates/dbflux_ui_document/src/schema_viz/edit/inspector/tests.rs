@@ -1426,3 +1426,84 @@ fn enter_on_an_existing_foreign_key_row_opens_the_prefilled_form_while_the_picke
         "the picker stages the key it creates directly"
     );
 }
+
+/// Every text the inspector's accessibility tree reports that holds `needle`,
+/// by the element that reports it.
+fn texts_with(frame: &gpui::AccessibilityFrame, needle: &str) -> Vec<(String, String)> {
+    frame
+        .nodes()
+        .filter(|(_, node)| node.content_text().contains(needle))
+        .map(|(_, node)| (node.path().to_string(), node.content_text().to_string()))
+        .collect()
+}
+
+#[gpui::test]
+fn a_refused_edit_shows_its_reason_once_full_width_and_without_the_schema(cx: &mut TestAppContext) {
+    use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+    let mut tables = vec![customers(), orders()];
+    for table in &mut tables {
+        table.schema = Some("main".to_owned());
+    }
+    let mut harness = editing(cx, EVERYTHING, tables);
+    mount_inspector(&mut harness);
+    let capture = FrameCapture::observe(harness.window);
+
+    assert!(!harness.edit_cell("ref", CellField::Name, "id"));
+    harness.window.run_until_parked();
+
+    let reason = "column id already exists in table orders";
+    let error = harness.read(|document| {
+        document
+            .edit
+            .inspector
+            .editing
+            .as_ref()
+            .and_then(|edit| edit.error.clone())
+    });
+    assert_eq!(
+        error.as_deref(),
+        Some(reason),
+        "a diagram of one schema does not name it"
+    );
+
+    let frame = capture.frame(harness.window);
+    let row = texts_with(&frame, "already exists")
+        .into_iter()
+        .find(|(path, _)| path.ends_with("schema-inspector-row-2"))
+        .expect("the row of the edited column reports the reason");
+    assert_eq!(
+        row.1.matches("already exists").count(),
+        1,
+        "the reason is drawn once, not again inside the name cell: {row:?}"
+    );
+    let line = frame
+        .nodes()
+        .find(|(_, node)| node.path().ends_with("schema-inspector-row-error-2"))
+        .map(|(_, node)| node.content_text().to_string());
+    assert_eq!(
+        line.as_deref(),
+        Some(reason),
+        "the full-width line under the row is where the reason is drawn"
+    );
+}
+
+#[gpui::test]
+fn a_dropped_last_row_does_not_touch_the_bottom_of_its_table(cx: &mut TestAppContext) {
+    let mut harness = editing(cx, EVERYTHING, vec![customers(), orders()]);
+    harness.with(|document, _, cx| document.drop_column("ref", cx));
+    harness.window.run_until_parked();
+
+    let node = harness
+        .window
+        .debug_bounds("schema-node-1")
+        .expect("the table is drawn");
+    let row = harness
+        .window
+        .debug_bounds("schema-col-1-ref")
+        .expect("the dropped column keeps its row");
+    assert!(
+        node.bottom() - row.bottom() >= gpui::px(2.0),
+        "the tinted row leaves room above the border: row {row:?} in node {node:?}"
+    );
+}

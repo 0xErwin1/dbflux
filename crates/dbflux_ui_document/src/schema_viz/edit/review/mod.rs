@@ -31,7 +31,7 @@ use dbflux_core::{
 use dbflux_schema_viz::designer::DesignError;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
-pub(super) use self::model::{Blocked, ReviewModel};
+pub(super) use self::model::{Blocked, ReviewModel, ReviewOptions, ReviewTarget};
 use crate::schema_diff::apply::DdlApplyDeps;
 use crate::schema_diff::apply_session::{
     ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
@@ -40,6 +40,7 @@ use crate::schema_diff::apply_session::{
 };
 use crate::schema_diff::changeset::analyze_changeset;
 use crate::schema_viz::SchemaVizDocument;
+use crate::schema_viz::edit::inspector::TableModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum ReviewGrouping {
@@ -64,7 +65,6 @@ pub(super) struct ReviewReady {
     pub(super) model: ReviewModel,
     /// A failure leaves nothing applied.
     pub(super) atomic: bool,
-    pub(super) warnings: Vec<String>,
     pub(super) statement_count: usize,
     pub(super) preview: String,
     /// The changeset cannot be built at all (a rename conflict).
@@ -76,7 +76,6 @@ impl ReviewReady {
         Self {
             model: ReviewModel::default(),
             atomic: true,
-            warnings: Vec::new(),
             statement_count: 0,
             preview: String::new(),
             error: Some(message),
@@ -103,6 +102,10 @@ pub(in crate::schema_viz) struct ReviewState {
     pub(super) grouping: ReviewGrouping,
     /// Position in the displayed rows.
     pub(super) cursor: usize,
+    /// The keyboard is in the panel: the cursor shows only then. Opening the
+    /// panel and moving the cursor give it the keyboard; the inspector and a
+    /// click on the canvas take it away.
+    pub(in crate::schema_viz) focused: bool,
     pub(super) phase: ReviewPhase,
     pub(super) ready: Option<ReviewReady>,
     prepared: Option<PreparedApply>,
@@ -140,6 +143,7 @@ impl ReviewState {
         self.open = false;
         self.phase = ReviewPhase::Idle;
         self.cursor = 0;
+        self.focused = false;
         self.failure = None;
     }
 }
@@ -152,6 +156,7 @@ pub(super) fn build_review(
     before: &[TableInfo],
     changes: Vec<TableChange>,
     creation_metadata: Vec<TableCreationMetadata>,
+    show_schema: bool,
 ) -> (ReviewReady, Option<PreparedApply>) {
     let analysis = analyze_changeset(connection.as_ref(), before, &changes, &creation_metadata);
 
@@ -172,14 +177,20 @@ pub(super) fn build_review(
         .as_ref()
         .map(PreparedApply::managed_previews)
         .unwrap_or_default();
-    let model = ReviewModel::build(&changes, &analysis, &managed, prepare_error.as_ref());
+    let options = ReviewOptions {
+        show_schema,
+        managed_notes: prepared.as_ref().map(managed_notes).unwrap_or_default(),
+    };
+    let model = ReviewModel::build(
+        &changes,
+        &analysis,
+        &managed,
+        prepare_error.as_ref(),
+        &options,
+    );
     let ready = ReviewReady {
         statement_count: model.statement_count(),
         atomic: prepared.as_ref().is_none_or(|units| units.atomic),
-        warnings: prepared
-            .as_ref()
-            .map(|units| units.warnings.clone())
-            .unwrap_or_default(),
         preview: prepared
             .as_ref()
             .map(|units| units.preview.clone())
@@ -188,6 +199,23 @@ pub(super) fn build_review(
         error: None,
     };
     (ready, prepared)
+}
+
+/// What the driver says about the tables it rebuilds itself, once each. The
+/// preparation also appends a note that the changeset is not atomic when it
+/// runs as several units; the footer says that, so it is not repeated here.
+fn managed_notes(prepared: &PreparedApply) -> Vec<String> {
+    let mut warnings = prepared.warnings.clone();
+    if prepared.unit_count() > 1 {
+        warnings.pop();
+    }
+    let mut notes: Vec<String> = Vec::new();
+    for warning in warnings {
+        if !notes.contains(&warning) {
+            notes.push(warning);
+        }
+    }
+    notes
 }
 
 impl SchemaVizDocument {
@@ -232,6 +260,7 @@ impl SchemaVizDocument {
         }
         self.review.open = true;
         self.review.cursor = 0;
+        self.review.focused = true;
         self.review.failure = None;
         self.edit.inspector.focused = false;
         self.focus_handle.focus(window, cx);
@@ -320,6 +349,7 @@ impl SchemaVizDocument {
         let creation_metadata = designer.creation_metadata();
         let changes = designer.changes();
         let deps = self.review_deps(&connection, cx);
+        let show_schema = self.shows_schema_prefix();
 
         self.review.forget_prepared();
         self.review.prepared_connection = Some(connection_identity(&connection));
@@ -341,7 +371,14 @@ impl SchemaVizDocument {
         };
 
         let task = cx.background_executor().spawn(async move {
-            build_review(&connection, deps, &before, changes, creation_metadata)
+            build_review(
+                &connection,
+                deps,
+                &before,
+                changes,
+                creation_metadata,
+                show_schema,
+            )
         });
         cx.spawn(async move |entity, cx| {
             let (ready, prepared) = task.await;
@@ -425,6 +462,7 @@ impl SchemaVizDocument {
             }
         }
 
+        let show_schema = self.shows_schema_prefix();
         self.review.forget_prepared();
         self.review.phase = ReviewPhase::Preparing;
         let ticket = self.review.ticket;
@@ -436,7 +474,7 @@ impl SchemaVizDocument {
                     Ok(info) => fresh.push(info),
                     Err(_) if tolerated.contains(table) => {}
                     Err(DbError::ObjectNotFound(_)) => {
-                        return Err(vanished_message(table));
+                        return Err(vanished_message(table, show_schema));
                     }
                     Err(error) => return Err(format!("{}: {error}", table.name)),
                 }
@@ -467,11 +505,13 @@ impl SchemaVizDocument {
         if ticket != self.review.ticket {
             return;
         }
+        let show_schema = self.shows_schema_prefix();
         let rebased = result.and_then(|fresh| {
             let designer = self.edit.designer.as_mut().ok_or_else(String::new)?;
             designer.rebase(fresh).map_err(|error| match error {
-                DesignError::TableVanished { table } => vanished_message(&table),
-                other => other.to_string(),
+                DesignError::TableVanished { table } => vanished_message(&table, show_schema),
+                other if show_schema => other.to_string(),
+                other => other.without_schema().to_string(),
             })
         });
         match rebased {
@@ -787,12 +827,21 @@ impl SchemaVizDocument {
                 self.toggle_review_grouping(cx);
                 Some(true)
             }
+            Command::Execute
+                if self.review.open
+                    && self.review.focused
+                    && !self.review.is_applying()
+                    && !self.edit.confirm_discard =>
+            {
+                self.activate_review_cursor(cx);
+                Some(true)
+            }
             Command::PanDown | Command::PanUp if self.review.open => {
                 let delta = if command == Command::PanDown { 1 } else { -1 };
                 self.move_review_cursor(delta, cx);
                 Some(true)
             }
-            Command::Cancel if self.review.open => {
+            Command::Cancel if self.review.open && self.inspector_context().is_none() => {
                 self.close_review(cx);
                 Some(true)
             }
@@ -811,7 +860,86 @@ impl SchemaVizDocument {
         }
         let next = (self.review.cursor as isize + delta).clamp(0, rows as isize - 1) as usize;
         self.review.cursor = next;
+        self.review.focused = true;
         cx.notify();
+    }
+
+    /// Enter on the row under the cursor.
+    fn activate_review_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(ready) = self.review.ready.as_ref() else {
+            return;
+        };
+        let order = panel::display_order(&ready.model, self.review.grouping);
+        if let Some(index) = order.get(self.review.cursor).copied() {
+            self.jump_to_review_row(index, cx);
+        }
+    }
+
+    /// Takes the user from a row of the Review to where the change is made:
+    /// its table is selected and centered on the canvas, and its inspector
+    /// opens on the column or constraint the change targets (the table's own
+    /// header for a new table). The keyboard goes with it, so the Review stops
+    /// showing its cursor.
+    pub(super) fn jump_to_review_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.review.is_applying() {
+            return;
+        }
+        let Some(ready) = self.review.ready.as_ref() else {
+            return;
+        };
+        let Some(row) = ready.model.rows().get(index) else {
+            return;
+        };
+        let (table, target) = (row.table.clone(), row.target.clone());
+        if let Some(position) = panel::display_order(&ready.model, self.review.grouping)
+            .iter()
+            .position(|shown| *shown == index)
+        {
+            self.review.cursor = position;
+        }
+        let Some(node) = self.node_for_table(&table) else {
+            return;
+        };
+
+        self.selected_node = Some(node);
+        self.center_on_node(node);
+        self.open_schema_inspector(node, cx);
+
+        let row = self
+            .inspector_model()
+            .map_or(0, |model| inspector_row_for(&model, &target));
+        let inspector = &mut self.edit.inspector;
+        inspector.editing = None;
+        inspector.chooser = None;
+        inspector.confirm_drop = None;
+        inspector.form = None;
+        inspector.text_serial += 1;
+        inspector.cell = 0;
+        inspector.row = row;
+        self.review.focused = false;
+        self.edit.inspector.focused = true;
+        self.edit.inspector.pending_focus = true;
+        cx.notify();
+    }
+}
+
+/// The inspector row a review target points at; the table's header (the first
+/// row) when the target is the table or is not listed.
+fn inspector_row_for(model: &TableModel, target: &ReviewTarget) -> usize {
+    match target {
+        ReviewTarget::Table => 0,
+        ReviewTarget::Column(name) => model
+            .columns
+            .iter()
+            .position(|column| &column.name == name)
+            .unwrap_or(0),
+        ReviewTarget::Constraint(class, name) => model
+            .constraints
+            .iter()
+            .position(|row| {
+                row.class == *class && name.as_ref().is_none_or(|name| &row.name == name)
+            })
+            .map_or(0, |position| model.columns.len() + position),
     }
 }
 
@@ -819,10 +947,10 @@ fn connection_identity(connection: &Arc<dyn Connection>) -> usize {
     Arc::as_ptr(connection) as *const () as usize
 }
 
-fn vanished_message(table: &TableRef) -> String {
-    let label = match &table.schema {
-        Some(schema) => format!("{schema}.{}", table.name),
-        None => table.name.clone(),
+fn vanished_message(table: &TableRef, show_schema: bool) -> String {
+    let label = match (&table.schema, show_schema) {
+        (Some(schema), true) => format!("{schema}.{}", table.name),
+        _ => table.name.clone(),
     };
     dbflux_i18n::t!(
         "document.schema_viz.edit.toast.table_vanished",

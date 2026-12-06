@@ -3903,8 +3903,7 @@ document:
         group_by: "Group by"
         group_table: "Table"
         group_order: "Apply order"
-        note_live: "Compared with the live schema · nothing has run yet"
-        note_order: "Numbers are the apply order: new tables first, then the foreign keys that reference them; a foreign key is dropped before the column or table it references."
+        note: "Compared with the live schema · numbers are the apply order · nothing has run yet"
         new_table: "NEW TABLE"
         drop_table: "DROP TABLE"
         group_unsupported: "%{changes} · %{unsupported}"
@@ -3918,6 +3917,8 @@ document:
           why: "Added by the planner, not by you: other changes in this set would break this foreign key, so it is dropped first and created again afterwards."
         blocked:
           unsupported: "Apply is unavailable until the unsupported changes are reverted or edited: %{reason}"
+          unsupported_title: "This driver can't apply some of these changes"
+          unsupported_body: "Revert or edit the unsupported changes to enable Apply. The reason is on each row."
           title: "These changes can't be applied together"
           footer: "Apply is unavailable until the problem above is resolved."
           summary: "The database refused part of this changeset. Nothing was run."

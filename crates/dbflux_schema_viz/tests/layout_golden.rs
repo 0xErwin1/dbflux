@@ -169,119 +169,119 @@ fn render(
     dump(&graph, &layout)
 }
 
-const LEFT_RIGHT_TYPES: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=102
-node employees x=0 y=166 w=218 h=102
-node isolated x=0 y=332 w=200 h=78
-node public.customers x=937 y=0 w=229 h=102
-node public.order_items x=0 y=474 w=386 h=150
-node public.orders x=616 y=0 w=225 h=102
-node public.products x=616 y=166 w=221 h=102
-node ring_a x=0 y=688 w=200 h=78
-node ring_b x=616 y=332 w=200 h=78
-node ring_c x=937 y=166 w=200 h=78
-edge employees->employees from=(218, 217) to=(0, 217)
-edge order_items->orders from=(386, 549) to=(616, 51)
-edge order_items->products from=(386, 549) to=(616, 217)
-edge orders->customers from=(841, 51) to=(937, 51)
-edge ring_a->ring_b from=(200, 727) to=(616, 371)
-edge ring_b->ring_c from=(816, 371) to=(937, 205)
-edge ring_c->ring_a from=(1137, 205) to=(0, 727)
-total w=1166 h=766"#;
+const LEFT_RIGHT_TYPES: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=106
+node employees x=0 y=170 w=218 h=106
+node isolated x=0 y=340 w=200 h=82
+node public.customers x=937 y=0 w=229 h=106
+node public.order_items x=0 y=486 w=386 h=154
+node public.orders x=616 y=0 w=225 h=106
+node public.products x=616 y=170 w=221 h=106
+node ring_a x=0 y=704 w=200 h=82
+node ring_b x=616 y=340 w=200 h=82
+node ring_c x=937 y=170 w=200 h=82
+edge employees->employees from=(218, 223) to=(0, 223)
+edge order_items->orders from=(386, 563) to=(616, 53)
+edge order_items->products from=(386, 563) to=(616, 223)
+edge orders->customers from=(841, 53) to=(937, 53)
+edge ring_a->ring_b from=(200, 745) to=(616, 381)
+edge ring_b->ring_c from=(816, 381) to=(937, 211)
+edge ring_c->ring_a from=(1137, 211) to=(0, 745)
+total w=1166 h=786"#;
 
-const LEFT_RIGHT_INDEXES: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=102
-node employees x=0 y=166 w=200 h=102
-node isolated x=0 y=332 w=200 h=78
-node public.customers x=933 y=0 w=229 h=140
-node public.order_items x=0 y=474 w=322 h=188
-node public.orders x=616 y=0 w=205 h=102
-node public.products x=616 y=166 w=221 h=102
-node ring_a x=0 y=726 w=200 h=78
-node ring_b x=616 y=332 w=200 h=78
-node ring_c x=933 y=204 w=200 h=78
-edge employees->employees from=(200, 217) to=(0, 217)
-edge order_items->orders from=(322, 568) to=(616, 51)
-edge order_items->products from=(322, 568) to=(616, 217)
-edge orders->customers from=(821, 51) to=(933, 70)
-edge ring_a->ring_b from=(200, 765) to=(616, 371)
-edge ring_b->ring_c from=(816, 371) to=(933, 243)
-edge ring_c->ring_a from=(1133, 243) to=(0, 765)
-total w=1162 h=804"#;
+const LEFT_RIGHT_INDEXES: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=106
+node employees x=0 y=170 w=200 h=106
+node isolated x=0 y=340 w=200 h=82
+node public.customers x=933 y=0 w=229 h=144
+node public.order_items x=0 y=486 w=322 h=192
+node public.orders x=616 y=0 w=205 h=106
+node public.products x=616 y=170 w=221 h=106
+node ring_a x=0 y=742 w=200 h=82
+node ring_b x=616 y=340 w=200 h=82
+node ring_c x=933 y=208 w=200 h=82
+edge employees->employees from=(200, 223) to=(0, 223)
+edge order_items->orders from=(322, 582) to=(616, 53)
+edge order_items->products from=(322, 582) to=(616, 223)
+edge orders->customers from=(821, 53) to=(933, 72)
+edge ring_a->ring_b from=(200, 783) to=(616, 381)
+edge ring_b->ring_c from=(816, 381) to=(933, 249)
+edge ring_c->ring_a from=(1133, 249) to=(0, 783)
+total w=1162 h=824"#;
 
-const COMPACT: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=102
-node employees x=1136 y=0 w=218 h=102
-node isolated x=1704 y=0 w=200 h=78
-node public.customers x=568 y=0 w=229 h=140
-node public.order_items x=0 y=188 w=386 h=188
-node public.orders x=568 y=188 w=225 h=102
-node public.products x=1136 y=188 w=221 h=102
-node ring_a x=1704 y=188 w=200 h=78
-node ring_b x=0 y=424 w=200 h=78
-node ring_c x=568 y=424 w=200 h=78
-edge employees->employees from=(1354, 51) to=(1136, 51)
-edge order_items->orders from=(386, 282) to=(568, 239)
-edge order_items->products from=(386, 282) to=(1136, 239)
-edge orders->customers from=(793, 239) to=(568, 70)
-edge ring_a->ring_b from=(1904, 227) to=(0, 463)
-edge ring_b->ring_c from=(200, 463) to=(568, 463)
-edge ring_c->ring_a from=(768, 463) to=(1704, 227)
-total w=2272 h=502"#;
+const COMPACT: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=106
+node employees x=1136 y=0 w=218 h=106
+node isolated x=1704 y=0 w=200 h=82
+node public.customers x=568 y=0 w=229 h=144
+node public.order_items x=0 y=192 w=386 h=192
+node public.orders x=568 y=192 w=225 h=106
+node public.products x=1136 y=192 w=221 h=106
+node ring_a x=1704 y=192 w=200 h=82
+node ring_b x=0 y=432 w=200 h=82
+node ring_c x=568 y=432 w=200 h=82
+edge employees->employees from=(1354, 53) to=(1136, 53)
+edge order_items->orders from=(386, 288) to=(568, 245)
+edge order_items->products from=(386, 288) to=(1136, 245)
+edge orders->customers from=(793, 245) to=(568, 72)
+edge ring_a->ring_b from=(1904, 233) to=(0, 473)
+edge ring_b->ring_c from=(200, 473) to=(568, 473)
+edge ring_c->ring_a from=(768, 473) to=(1704, 233)
+total w=2272 h=514"#;
 
-const SNOWFLAKE: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=850 w=520 h=102
-node employees x=568 y=850 w=218 h=102
-node isolated x=1136 y=850 w=200 h=78
-node public.customers x=385.5 y=49 w=229 h=102
-node public.order_items x=307 y=625 w=386 h=150
-node public.orders x=387.5 y=349 w=225 h=102
-node public.products x=1704 y=850 w=221 h=102
-node ring_a x=0 y=1000 w=200 h=78
-node ring_b x=568 y=1000 w=200 h=78
-node ring_c x=1136 y=1000 w=200 h=78
-edge employees->employees from=(786, 901) to=(568, 901)
+const SNOWFLAKE: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=850 w=520 h=106
+node employees x=568 y=850 w=218 h=106
+node isolated x=1136 y=850 w=200 h=82
+node public.customers x=385.5 y=47 w=229 h=106
+node public.order_items x=307 y=623 w=386 h=154
+node public.orders x=387.5 y=347 w=225 h=106
+node public.products x=1704 y=850 w=221 h=106
+node ring_a x=0 y=1004 w=200 h=82
+node ring_b x=568 y=1004 w=200 h=82
+node ring_c x=1136 y=1004 w=200 h=82
+edge employees->employees from=(786, 903) to=(568, 903)
 edge order_items->orders from=(693, 700) to=(387.5, 400)
-edge order_items->products from=(693, 700) to=(1704, 901)
+edge order_items->products from=(693, 700) to=(1704, 903)
 edge orders->customers from=(612.5, 400) to=(385.5, 100)
-edge ring_a->ring_b from=(200, 1039) to=(568, 1039)
-edge ring_b->ring_c from=(768, 1039) to=(1136, 1039)
-edge ring_c->ring_a from=(1336, 1039) to=(0, 1039)
-total w=2025 h=1178"#;
+edge ring_a->ring_b from=(200, 1045) to=(568, 1045)
+edge ring_b->ring_c from=(768, 1045) to=(1136, 1045)
+edge ring_c->ring_a from=(1336, 1045) to=(0, 1045)
+total w=2025 h=1186"#;
 
-const SNOWFLAKE_NO_FOCAL: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=102
-node employees x=0 y=166 w=218 h=102
-node isolated x=0 y=332 w=200 h=78
-node public.customers x=937 y=0 w=229 h=102
-node public.order_items x=0 y=474 w=386 h=150
-node public.orders x=616 y=0 w=225 h=102
-node public.products x=616 y=166 w=221 h=102
-node ring_a x=0 y=688 w=200 h=78
-node ring_b x=616 y=332 w=200 h=78
-node ring_c x=937 y=166 w=200 h=78
-edge employees->employees from=(218, 217) to=(0, 217)
-edge order_items->orders from=(386, 549) to=(616, 51)
-edge order_items->products from=(386, 549) to=(616, 217)
-edge orders->customers from=(841, 51) to=(937, 51)
-edge ring_a->ring_b from=(200, 727) to=(616, 371)
-edge ring_b->ring_c from=(816, 371) to=(937, 205)
-edge ring_c->ring_a from=(1137, 205) to=(0, 727)
-total w=1166 h=766"#;
+const SNOWFLAKE_NO_FOCAL: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=106
+node employees x=0 y=170 w=218 h=106
+node isolated x=0 y=340 w=200 h=82
+node public.customers x=937 y=0 w=229 h=106
+node public.order_items x=0 y=486 w=386 h=154
+node public.orders x=616 y=0 w=225 h=106
+node public.products x=616 y=170 w=221 h=106
+node ring_a x=0 y=704 w=200 h=82
+node ring_b x=616 y=340 w=200 h=82
+node ring_c x=937 y=170 w=200 h=82
+edge employees->employees from=(218, 223) to=(0, 223)
+edge order_items->orders from=(386, 563) to=(616, 53)
+edge order_items->products from=(386, 563) to=(616, 223)
+edge orders->customers from=(841, 53) to=(937, 53)
+edge ring_a->ring_b from=(200, 745) to=(616, 381)
+edge ring_b->ring_c from=(816, 381) to=(937, 211)
+edge ring_c->ring_a from=(1137, 211) to=(0, 745)
+total w=1166 h=786"#;
 
-const SNOWFLAKE_MISSING_FOCAL: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=102
-node employees x=0 y=166 w=218 h=102
-node isolated x=0 y=332 w=200 h=78
-node public.customers x=937 y=0 w=229 h=140
-node public.order_items x=0 y=474 w=386 h=188
-node public.orders x=616 y=0 w=225 h=102
-node public.products x=616 y=166 w=221 h=102
-node ring_a x=0 y=726 w=200 h=78
-node ring_b x=616 y=332 w=200 h=78
-node ring_c x=937 y=204 w=200 h=78
-edge employees->employees from=(218, 217) to=(0, 217)
-edge order_items->orders from=(386, 568) to=(616, 51)
-edge order_items->products from=(386, 568) to=(616, 217)
-edge orders->customers from=(841, 51) to=(937, 70)
-edge ring_a->ring_b from=(200, 765) to=(616, 371)
-edge ring_b->ring_c from=(816, 371) to=(937, 243)
-edge ring_c->ring_a from=(1137, 243) to=(0, 765)
-total w=1166 h=804"#;
+const SNOWFLAKE_MISSING_FOCAL: &str = r#"node a_table_with_an_extremely_long_name_that_needs_a_wide_card_to_read x=0 y=0 w=520 h=106
+node employees x=0 y=170 w=218 h=106
+node isolated x=0 y=340 w=200 h=82
+node public.customers x=937 y=0 w=229 h=144
+node public.order_items x=0 y=486 w=386 h=192
+node public.orders x=616 y=0 w=225 h=106
+node public.products x=616 y=170 w=221 h=106
+node ring_a x=0 y=742 w=200 h=82
+node ring_b x=616 y=340 w=200 h=82
+node ring_c x=937 y=208 w=200 h=82
+edge employees->employees from=(218, 223) to=(0, 223)
+edge order_items->orders from=(386, 582) to=(616, 53)
+edge order_items->products from=(386, 582) to=(616, 223)
+edge orders->customers from=(841, 53) to=(937, 72)
+edge ring_a->ring_b from=(200, 783) to=(616, 381)
+edge ring_b->ring_c from=(816, 381) to=(937, 249)
+edge ring_c->ring_a from=(1137, 249) to=(0, 783)
+total w=1166 h=824"#;
 
 #[test]
 fn left_right_with_types_keeps_its_positions() {
