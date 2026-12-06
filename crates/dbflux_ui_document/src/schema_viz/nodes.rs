@@ -1,0 +1,301 @@
+use gpui::prelude::*;
+use gpui::*;
+
+use dbflux_schema_viz::layout::{
+    LayoutResult, NODE_BODY_TOP_PX, NODE_HEADER_PX, NODE_INDEX_HEADER_PX, NODE_INDEX_ROW_PX,
+    NODE_ROW_PX, NodeLayout,
+};
+
+use super::SchemaVizDocument;
+use dbflux_components::diagram::{self, NodeCard};
+use dbflux_components::icons::AppIcon;
+use dbflux_components::primitives::Icon;
+use dbflux_components::tokens::{ChromeColors, SchemaMetrics, SyntaxColors};
+
+/// Longest type name shown in a column row before it is cut short.
+///
+/// The row reserves a fixed slot for it, and the types that overflow it are the
+/// loud ones — `timestamp with time zone`, `character varying(255)` — whose first
+/// characters already identify them.
+pub(super) const TYPE_NAME_CHARS: usize = 8;
+
+/// Height of a foreign key's anchor inside its table card: the centre of the
+/// column's row, or the top of the body when the column is not listed.
+pub(super) fn row_anchor_y(
+    columns: &[dbflux_schema_viz::graph::ColumnSummary],
+    column_name: Option<&String>,
+) -> f32 {
+    let body_top = NODE_HEADER_PX + NODE_BODY_TOP_PX;
+
+    column_name
+        .and_then(|name| columns.iter().position(|column| &column.name == name))
+        .map_or(body_top, |index| {
+            body_top + index as f32 * NODE_ROW_PX + NODE_ROW_PX / 2.0
+        })
+}
+
+/// Shortens a column type to fit its row slot, keeping the tail visible.
+pub(super) fn truncate_type_name(type_name: &str) -> String {
+    if type_name.chars().count() <= TYPE_NAME_CHARS {
+        return type_name.to_owned();
+    }
+    let head: String = type_name.chars().take(TYPE_NAME_CHARS - 1).collect();
+    format!("{head}…")
+}
+
+impl SchemaVizDocument {
+    pub(super) fn render_nodes(
+        &self,
+        layout: &LayoutResult,
+        theme: &gpui_component::theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let Some(graph) = &self.graph else {
+            return Vec::new();
+        };
+
+        let dragging_node = self.dragging_node;
+
+        graph
+            .nodes()
+            .filter_map(|(idx, node)| {
+                let node_layout = layout.nodes.get(&idx)?;
+                Some(self.render_node(node, node_layout, idx, theme, dragging_node, cx))
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_node(
+        &self,
+        node: &dbflux_schema_viz::graph::TableNode,
+        layout: &NodeLayout,
+        node_idx: petgraph::graph::NodeIndex,
+        theme: &gpui_component::theme::Theme,
+        dragging_node: Option<petgraph::graph::NodeIndex>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let width = layout.width;
+
+        let position_override = self.node_position_overrides.get(&node_idx);
+        let (node_left, node_top) =
+            position_override.map_or((layout.x, layout.y), |pos| (pos.x, pos.y));
+
+        let is_selected = self.selected_node.as_ref() == Some(&node_idx);
+
+        let tint = ChromeColors::tint(theme);
+        let strong = ChromeColors::strong(theme);
+        let muted_fg = theme.muted_foreground;
+
+        let is_dragging = dragging_node == Some(node_idx);
+
+        let node_idx_clone = node_idx;
+
+        let table_name = match &node.id.schema {
+            Some(s) => format!("{}.{}", s, node.id.name),
+            None => node.id.name.clone(),
+        };
+
+        let node_header = diagram::node_header(
+            AppIcon::Table,
+            table_name,
+            is_selected,
+            NODE_HEADER_PX,
+            theme,
+            cx,
+        );
+
+        let show_types = self.show_types;
+        let col_rows: Vec<_> = node
+            .columns
+            .iter()
+            .map(|col| {
+                let key_icon = if col.is_pk {
+                    Some((AppIcon::KeyRound, theme.warning))
+                } else if col.is_fk {
+                    Some((AppIcon::Link2, theme.info))
+                } else {
+                    None
+                };
+
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(NODE_ROW_PX))
+                    .gap(SchemaMetrics::ROW_GAP)
+                    .overflow_hidden()
+                    .font_family(dbflux_components::fonts::editor_family(cx))
+                    .text_size(SchemaMetrics::ROW_FONT)
+                    .child(match key_icon {
+                        Some((icon, color)) => Icon::new(icon)
+                            .size(SchemaMetrics::ROW_ICON)
+                            .color(color)
+                            .into_any_element(),
+                        None => div()
+                            .flex_shrink_0()
+                            .w(SchemaMetrics::ROW_ICON)
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(strong)
+                            .child(col.name.clone()),
+                    )
+                    .when(show_types, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(SchemaMetrics::TYPE_WIDTH)
+                                .truncate()
+                                .text_color(muted_fg)
+                                .child(truncate_type_name(&col.type_name)),
+                        )
+                    })
+            })
+            .collect();
+
+        // Indexes section (only when show_indexes is true and there are indexes)
+        let show_indexes = self.show_indexes;
+        let index_color = SyntaxColors::for_current(cx).number;
+        let indexes_section = if show_indexes && !node.indexes.is_empty() {
+            let index_rows: Vec<_> = node
+                .indexes
+                .iter()
+                .map(|idx| {
+                    let label = format!("{} ({})", idx.name, idx.columns.join(", "));
+
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(NODE_INDEX_ROW_PX))
+                        .gap(SchemaMetrics::ROW_GAP)
+                        .overflow_hidden()
+                        .font_family(dbflux_components::fonts::editor_family(cx))
+                        .text_size(SchemaMetrics::ROW_FONT)
+                        .text_color(muted_fg)
+                        .child(
+                            Icon::new(AppIcon::Hash)
+                                .size(SchemaMetrics::ROW_ICON)
+                                .color(index_color),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .when(idx.unique, |d| {
+                            d.child(
+                                Icon::new(AppIcon::KeyRound)
+                                    .size(SchemaMetrics::ROW_ICON)
+                                    .color(tint),
+                            )
+                        })
+                })
+                .collect::<Vec<_>>();
+
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(SchemaMetrics::CARD_PADDING_X)
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .h(px(NODE_INDEX_HEADER_PX))
+                            .flex()
+                            .items_center()
+                            .child(
+                                dbflux_components::primitives::Text::label(dbflux_i18n::t!(
+                                    "document.schema_viz.node.indexes"
+                                ))
+                                .font_size(SchemaMetrics::INDEX_LABEL_FONT),
+                            ),
+                    )
+                    .children(index_rows),
+            )
+        } else {
+            None
+        };
+
+        // A selected table shows selection the way the board draws it: its
+        // header takes the tinted fill and its edge the tint, with no focus
+        // ring, which stays reserved for keyboard focus.
+        let mut card = NodeCard::new(node_left, node_top, width)
+            .selected(is_selected)
+            .dragging(is_dragging)
+            .header(node_header)
+            .body(diagram::node_body(col_rows));
+        if let Some(section) = indexes_section {
+            card = card.footer(section);
+        }
+
+        card.build(theme)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if event.click_count >= 2 {
+                        this.selected_node = Some(node_idx_clone);
+                        this.open_schema_inspector(node_idx_clone, cx);
+                        return;
+                    }
+                    if event.click_count == 1 {
+                        this.selected_node = Some(node_idx_clone);
+                        this.open_schema_inspector(node_idx_clone, cx);
+                        this.dragging_node = Some(node_idx_clone);
+                        this.is_panning = false;
+                        let zoom = this.zoom;
+                        let node_x = this
+                            .node_position_overrides
+                            .get(&node_idx_clone)
+                            .map(|p| p.x)
+                            .or_else(|| {
+                                this.layout
+                                    .as_ref()
+                                    .and_then(|l| l.nodes.get(&node_idx_clone))
+                                    .map(|n| n.x)
+                            })
+                            .unwrap_or(0.0);
+                        let node_y = this
+                            .node_position_overrides
+                            .get(&node_idx_clone)
+                            .map(|p| p.y)
+                            .or_else(|| {
+                                this.layout
+                                    .as_ref()
+                                    .and_then(|l| l.nodes.get(&node_idx_clone))
+                                    .map(|n| n.y)
+                            })
+                            .unwrap_or(0.0);
+                        let pan = this.diagram_pan(window);
+                        let pan_x: f32 = pan.x.into();
+                        let pan_y: f32 = pan.y.into();
+                        let node_screen_x = px(node_x * zoom + pan_x);
+                        let node_screen_y = px(node_y * zoom + pan_y);
+                        let local_position = this.viewport_local_position(event.position);
+                        this.drag_offset = Point::new(
+                            local_position.x - node_screen_x,
+                            local_position.y - node_screen_y,
+                        );
+                        this.node_position_overrides
+                            .insert(node_idx_clone, Point::new(node_x, node_y));
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    // Always retarget the selection to the node under the cursor
+                    // before opening the menu so the menu actions apply to the
+                    // table the user actually right-clicked on (not a stale
+                    // previously-selected table).
+                    this.selected_node = Some(node_idx_clone);
+                    let local = Point::new(
+                        event.position.x - this.panel_origin.x,
+                        event.position.y - this.panel_origin.y,
+                    );
+                    this.open_context_menu(local, cx);
+                    cx.stop_propagation();
+                }),
+            )
+    }
+}
