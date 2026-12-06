@@ -20,8 +20,12 @@ use dbflux_storage::repositories::connection_profile_hooks::ConnectionProfileHoo
 use dbflux_storage::repositories::connection_profile_settings::ConnectionProfileSettingDto;
 use dbflux_storage::repositories::connection_profile_value_refs::ConnectionProfileValueRefDto;
 use dbflux_storage::repositories::connection_profiles::ConnectionProfileDto;
-use dbflux_storage::repositories::driver_overrides::DriverOverridesDto;
-use dbflux_storage::repositories::driver_setting_values::DriverSettingValueDto;
+use dbflux_storage::repositories::driver_overrides::{
+    DriverOverridesDto, DriverOverridesRepository,
+};
+use dbflux_storage::repositories::driver_setting_values::{
+    DriverSettingValueDto, DriverSettingValuesRepository,
+};
 use dbflux_storage::repositories::general_settings::{
     GeneralSettingsDto, GeneralSettingsRepository,
 };
@@ -157,9 +161,49 @@ pub fn save_driver_settings(
     overrides: &HashMap<DriverKey, GlobalOverrides>,
     settings: &HashMap<DriverKey, FormValues>,
 ) -> Result<(), dbflux_storage::error::StorageError> {
-    let overrides_repo = runtime.driver_overrides();
-    let values_repo = runtime.driver_setting_values();
+    save_driver_settings_to(
+        &runtime.driver_overrides(),
+        &runtime.driver_setting_values(),
+        overrides,
+        settings,
+    )
+}
 
+/// Saves the driver overrides and setting values through a connection of
+/// their own to the database at `db_path`. The repository connection of a
+/// [`StorageRuntime`] cannot leave the thread that owns it, so a write made on
+/// a background thread opens its own.
+pub fn save_driver_settings_at(
+    db_path: &std::path::Path,
+    overrides: &HashMap<DriverKey, GlobalOverrides>,
+    settings: &HashMap<DriverKey, FormValues>,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let (overrides_repo, values_repo) =
+        DriverOverridesRepository::open_with_setting_values_at(db_path)?;
+
+    save_driver_settings_to(&overrides_repo, &values_repo, overrides, settings)
+}
+
+/// Reads the stored rows, then upserts and deletes against them, all in one
+/// transaction: a failure part-way stores none of it, so setting values never
+/// outlive the overrides row they reference. Both repositories must share one
+/// connection.
+fn save_driver_settings_to(
+    overrides_repo: &DriverOverridesRepository,
+    values_repo: &DriverSettingValuesRepository,
+    overrides: &HashMap<DriverKey, GlobalOverrides>,
+    settings: &HashMap<DriverKey, FormValues>,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    overrides_repo
+        .in_transaction(|| write_driver_settings(overrides_repo, values_repo, overrides, settings))
+}
+
+fn write_driver_settings(
+    overrides_repo: &DriverOverridesRepository,
+    values_repo: &DriverSettingValuesRepository,
+    overrides: &HashMap<DriverKey, GlobalOverrides>,
+    settings: &HashMap<DriverKey, FormValues>,
+) -> Result<(), dbflux_storage::error::StorageError> {
     let existing_overrides = overrides_repo.all().unwrap_or_default();
     let existing_overrides_keys: std::collections::HashSet<_> = existing_overrides
         .iter()
@@ -4210,7 +4254,8 @@ mod tests {
         use super::command_hook;
         use crate::config_loader::{
             HookDefinitionSave, load_config, save_auth_profiles, save_driver_settings,
-            save_hook_definitions, save_profiles, save_proxy_profiles, save_ssh_tunnels,
+            save_driver_settings_at, save_hook_definitions, save_profiles, save_proxy_profiles,
+            save_ssh_tunnels,
         };
         use dbflux_core::{
             AccessKind, AuthProfile, ConnectionEnvironment, ConnectionHookBindings,
@@ -4377,6 +4422,121 @@ mod tests {
             let loaded = load_config(&fresh_reader(&writer)).expect("load configuration");
             assert_eq!(loaded.driver_overrides, overrides);
             assert_eq!(loaded.driver_settings, settings);
+        }
+
+        fn sample_driver_maps() -> (
+            HashMap<DriverKey, GlobalOverrides>,
+            HashMap<DriverKey, FormValues>,
+        ) {
+            let overrides = HashMap::from([(
+                DriverKey::from("postgres"),
+                GlobalOverrides {
+                    refresh_policy: Some(RefreshPolicySetting::Interval),
+                    refresh_interval_secs: Some(45),
+                    confirm_dangerous: Some(false),
+                    requires_where: Some(true),
+                    requires_preview: None,
+                },
+            )]);
+            let settings = HashMap::from([
+                (
+                    DriverKey::from("postgres"),
+                    FormValues::from([("statement_timeout".to_string(), "15s".to_string())]),
+                ),
+                (
+                    DriverKey::from("redis"),
+                    FormValues::from([("key_separator".to_string(), ":".to_string())]),
+                ),
+            ]);
+
+            (overrides, settings)
+        }
+
+        #[test]
+        fn the_path_taking_driver_save_stores_what_the_runtime_taking_one_stores() {
+            let (overrides, settings) = sample_driver_maps();
+            let by_runtime = StorageRuntime::in_memory().expect("runtime");
+            let by_path = StorageRuntime::in_memory().expect("runtime");
+
+            save_driver_settings(&by_runtime, &overrides, &settings).expect("save by runtime");
+            save_driver_settings_at(by_path.dbflux_db_path(), &overrides, &settings)
+                .expect("save by path");
+
+            let from_runtime = load_config(&fresh_reader(&by_runtime)).expect("load");
+            let from_path = load_config(&fresh_reader(&by_path)).expect("load");
+            assert_eq!(from_path.driver_overrides, overrides);
+            assert_eq!(from_path.driver_settings, settings);
+            assert_eq!(from_path.driver_overrides, from_runtime.driver_overrides);
+            assert_eq!(from_path.driver_settings, from_runtime.driver_settings);
+        }
+
+        #[test]
+        fn the_path_taking_driver_save_removes_what_the_new_maps_drop() {
+            let (overrides, settings) = sample_driver_maps();
+            let runtime = StorageRuntime::in_memory().expect("runtime");
+            save_driver_settings_at(runtime.dbflux_db_path(), &overrides, &settings)
+                .expect("first save");
+
+            let kept = HashMap::from([(
+                DriverKey::from("redis"),
+                FormValues::from([("key_separator".to_string(), "/".to_string())]),
+            )]);
+            save_driver_settings_at(runtime.dbflux_db_path(), &HashMap::new(), &kept)
+                .expect("second save");
+
+            let loaded = load_config(&fresh_reader(&runtime)).expect("load");
+            assert!(loaded.driver_overrides.is_empty());
+            assert_eq!(loaded.driver_settings, kept);
+        }
+
+        /// The state that commit 762abb306 fixed: a driver with setting values
+        /// and no overrides still needs its overrides row.
+        #[test]
+        fn a_driver_with_values_and_no_overrides_saves_by_path() {
+            let runtime = StorageRuntime::in_memory().expect("runtime");
+            let settings = HashMap::from([(
+                DriverKey::from("redis"),
+                FormValues::from([("key_separator".to_string(), ":".to_string())]),
+            )]);
+
+            save_driver_settings_at(runtime.dbflux_db_path(), &HashMap::new(), &settings)
+                .expect("save values only");
+
+            let loaded = load_config(&fresh_reader(&runtime)).expect("load");
+            assert!(loaded.driver_overrides.is_empty());
+            assert_eq!(loaded.driver_settings, settings);
+        }
+
+        /// A failure part-way stores nothing. The refused delete of a dropped
+        /// driver is the last statement of the save, so everything before it
+        /// has already been written when it fails.
+        #[test]
+        fn a_failed_driver_save_stores_nothing() {
+            let (overrides, settings) = sample_driver_maps();
+            let runtime = StorageRuntime::in_memory().expect("runtime");
+            let old_overrides = HashMap::from([(
+                DriverKey::from("mysql"),
+                GlobalOverrides {
+                    requires_where: Some(true),
+                    ..GlobalOverrides::default()
+                },
+            )]);
+            save_driver_settings_at(runtime.dbflux_db_path(), &old_overrides, &HashMap::new())
+                .expect("seed");
+
+            dbflux_storage::test_support::execute_batch(
+                &runtime,
+                "CREATE TRIGGER refuse_mysql_delete BEFORE DELETE ON cfg_driver_overrides \
+                 WHEN OLD.driver_key = 'mysql' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install trigger");
+
+            let result = save_driver_settings_at(runtime.dbflux_db_path(), &overrides, &settings);
+            assert!(result.is_err(), "the delete of the mysql row is refused");
+
+            let loaded = load_config(&fresh_reader(&runtime)).expect("load");
+            assert_eq!(loaded.driver_overrides, old_overrides);
+            assert!(loaded.driver_settings.is_empty());
         }
 
         fn full_profile(
