@@ -53,6 +53,8 @@ use postgres_native_tls::MakeTlsConnector;
 
 #[cfg(feature = "aws")]
 mod rds_iam;
+mod rds_iam_profile;
+use rds_iam_profile::{RdsIam, RdsIamEndpoint, uses_rds_iam};
 mod selected_schema;
 
 use self::selected_schema::SelectedSchemaSession;
@@ -837,13 +839,20 @@ impl DbDriver for PostgresDriver {
         "builtin:postgres".into()
     }
 
+    fn generated_password(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Option<&'static dyn dbflux_core::GeneratedPassword> {
+        uses_rds_iam(profile).then_some(&RdsIam)
+    }
+
     fn connect_with_secrets(
         &self,
         profile: &ConnectionProfile,
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        if profile.uses_rds_iam() {
+        if uses_rds_iam(profile) {
             #[cfg(feature = "aws")]
             return rds_iam::connect(profile);
             #[cfg(not(feature = "aws"))]
@@ -890,6 +899,27 @@ impl DbDriver for PostgresDriver {
         conn.ping()
     }
 
+    fn uri_only_options(&self, values: &FormValues) -> Vec<&'static str> {
+        let Some(uri) = values.get("uri") else {
+            return Vec::new();
+        };
+        if !RdsIamEndpoint::requested_in_uri(uri)
+            && values.get("rds_iam").is_none_or(|v| v != "true")
+        {
+            return Vec::new();
+        }
+        let Some((_, query)) = uri.split_once('?') else {
+            return Vec::new();
+        };
+        ["awsProfile", "awsRegion", "sslrootcert"]
+            .into_iter()
+            .filter(|option| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, _)| key.eq_ignore_ascii_case(option))
+            })
+            .collect()
+    }
+
     fn connection_form_flags(&self) -> &'static [&'static str] {
         &["rds_iam"]
     }
@@ -928,10 +958,10 @@ impl DbDriver for PostgresDriver {
             }
 
             if let Some(uri) = uri.as_deref()
-                && (dbflux_core::RdsIamEndpoint::requested_in_uri(uri)
+                && (RdsIamEndpoint::requested_in_uri(uri)
                     || values.get("rds_iam").is_some_and(|v| v == "true"))
             {
-                dbflux_core::RdsIamEndpoint::parse_uri(uri)?;
+                RdsIamEndpoint::parse_uri(uri)?;
             }
 
             return Ok(DbConfig::Postgres {
@@ -1008,11 +1038,7 @@ impl DbDriver for PostgresDriver {
                 "use_uri".to_string(),
                 if *use_uri { "true" } else { "" }.to_string(),
             );
-            if *use_uri
-                && uri
-                    .as_deref()
-                    .is_some_and(dbflux_core::RdsIamEndpoint::requested_in_uri)
-            {
+            if *use_uri && uri.as_deref().is_some_and(RdsIamEndpoint::requested_in_uri) {
                 values.insert("rds_iam".into(), "true".into());
             }
             values.insert("uri".to_string(), uri.clone().unwrap_or_default());
@@ -1095,7 +1121,7 @@ impl DbDriver for PostgresDriver {
         let mut values = HashMap::new();
         values.insert(
             "rds_iam".into(),
-            dbflux_core::RdsIamEndpoint::requested_in_uri(uri).to_string(),
+            RdsIamEndpoint::requested_in_uri(uri).to_string(),
         );
         let (credentials, host_part) = if let Some(at_pos) = stripped.rfind('@') {
             (&stripped[..at_pos], &stripped[at_pos + 1..])

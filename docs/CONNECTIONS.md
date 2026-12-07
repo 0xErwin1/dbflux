@@ -209,11 +209,11 @@ Externally registered RPC auth providers can add more entries here; see
 
 ### PostgreSQL on Amazon RDS with IAM
 
-In a build with PostgreSQL and AWS support, select **AWS RDS IAM** under **Main → Authentication**. Enter the real RDS endpoint, database port, database name and IAM-enabled database username. Leave the password empty. On **Access**, select the AWS SSO or shared credentials auth profile to use for signing. With no profile selected for a direct connection, the AWS SDK uses its default credential and region chains.
+In a build with PostgreSQL and AWS support, select **AWS RDS IAM** under **Main → Authentication**. Enter the real RDS endpoint, database port, database name and IAM-enabled database username. Leave the password empty. On **Access**, select the AWS SSO or shared credentials auth profile to use for signing. With no profile selected for a direct connection, the AWS SDK uses its default credential chain.
 
-For a private endpoint, select **AWS SSM** on **Access** and set its remote port to the database port. DBFlux dials the local forwarding port but signs the real RDS endpoint and verifies its TLS hostname. Select **verify-full** to expose the root CA field if you need to supply the RDS CA bundle. IAM always requires verified TLS. The SDK generates a fresh token for each new database connection. Starting an SSM tunnel still uses the existing Session Manager plugin and AWS CLI.
+For a private endpoint, select **AWS SSM** on **Access** and set its remote port to the database port. The SSM access profile opens the tunnel. It also signs the token unless you select a separate database auth profile or set `awsProfile` in the URI. DBFlux dials the local forwarding port but signs the real RDS endpoint and verifies its TLS hostname. Select **verify-full** to expose the root CA field if you need to supply the RDS CA bundle. IAM always requires verified TLS. The SDK generates a fresh token for each new database connection. Starting an SSM tunnel still uses the existing Session Manager plugin and AWS CLI.
 
-The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database. For standard RDS hostnames, DBFlux infers the signing region from the endpoint when this option is absent.
+The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database. Without it, DBFlux uses the region in a standard RDS hostname, then the region configured in the selected auth profile, then the AWS SDK region chain.
 
 ```text
 postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
@@ -254,7 +254,7 @@ opens a login modal:
 
 ### Selecting an Auth Profile per connection
 
-- **Direct mode** — the Auth Profile is *optional*. Use it only to resolve
+- **Direct mode** — the Auth Profile is *optional*. Use it to sign RDS IAM tokens or resolve
   Secret/Parameter/Auth value sources (next section).
 - **SSM mode** — the Auth Profile is **required**.
 - If any field uses a Secret/Parameter value source whose provider is an auth

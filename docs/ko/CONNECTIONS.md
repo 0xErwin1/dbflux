@@ -201,11 +201,11 @@ SSH 터널은 두 가지 방식으로 사용할 수 있습니다:
 
 ### Amazon RDS의 PostgreSQL에 IAM으로 연결
 
-PostgreSQL과 AWS를 지원하는 빌드에서 **Main → Authentication → AWS RDS IAM**을 선택합니다. 실제 RDS 엔드포인트, 포트, 데이터베이스 이름과 IAM 인증이 활성화된 데이터베이스 사용자 이름을 입력하고 비밀번호는 비워 둡니다. **Access**에서 서명에 사용할 AWS SSO 또는 공유 자격 증명 프로필을 선택합니다. 직접 연결에서 프로필을 선택하지 않으면 AWS SDK의 기본 자격 증명 및 리전 체인을 사용합니다.
+PostgreSQL과 AWS를 지원하는 빌드에서 **Main → Authentication → AWS RDS IAM**을 선택합니다. 실제 RDS 엔드포인트, 포트, 데이터베이스 이름과 IAM 인증이 활성화된 데이터베이스 사용자 이름을 입력하고 비밀번호는 비워 둡니다. **Access**에서 서명에 사용할 AWS SSO 또는 공유 자격 증명 프로필을 선택합니다. 직접 연결에서 프로필을 선택하지 않으면 AWS SDK의 기본 자격 증명 체인을 사용합니다.
 
-프라이빗 엔드포인트에는 **Access → AWS SSM**을 선택하고 원격 포트를 데이터베이스 포트로 설정합니다. DBFlux는 로컬 포트로 연결하고 실제 RDS 엔드포인트로 토큰을 서명하고 TLS 호스트 이름을 검증합니다. IAM은 항상 TLS 검증을 수행합니다. RDS CA 번들이 필요하면 **verify-full**을 선택하여 루트 인증서 경로를 입력합니다. SDK는 새 연결마다 토큰을 생성합니다. SSM 터널을 열려면 AWS CLI와 Session Manager 플러그인이 필요합니다.
+프라이빗 엔드포인트에는 **Access → AWS SSM**을 선택하고 원격 포트를 데이터베이스 포트로 설정합니다. SSM 액세스 프로필은 터널을 열고 토큰을 서명합니다. 별도의 데이터베이스 인증 프로필을 선택하거나 URI에 `awsProfile`을 지정하면 해당 프로필로 서명합니다. DBFlux는 로컬 포트로 연결하고 실제 RDS 엔드포인트로 토큰을 서명하고 TLS 호스트 이름을 검증합니다. IAM은 항상 TLS 검증을 수행합니다. RDS CA 번들이 필요하면 **verify-full**을 선택하여 루트 인증서 경로를 입력합니다. SDK는 새 연결마다 토큰을 생성합니다. SSM 터널을 열려면 AWS CLI와 Session Manager 플러그인이 필요합니다.
 
-URI 예시는 다음과 같습니다. DBFlux 인증 프로필을 선택했다면 `awsProfile`을 생략합니다. 선택 사항인 `awsRegion`은 데이터베이스가 있는 리전입니다. 이 값을 생략하면 표준 RDS 호스트 이름에서 서명 리전을 가져옵니다.
+URI 예시는 다음과 같습니다. DBFlux 인증 프로필을 선택했다면 `awsProfile`을 생략합니다. 선택 사항인 `awsRegion`은 데이터베이스가 있는 리전입니다. 이 값을 생략하면 표준 RDS 호스트 이름, 선택한 인증 프로필의 리전 설정, AWS SDK의 리전 체인 순서로 서명 리전을 결정합니다.
 
 ```text
 postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
@@ -245,8 +245,8 @@ URL, 리전을 입력하면 로그인을 진행한 뒤 계정과 역할을 나�
 
 ### 연결별 인증 프로필 선택
 
-- **Direct 모드** — 인증 프로필은 *선택 사항*입니다. Secret/Parameter/인증 값
-  소스를 확인할 때만 사용합니다(다음 절).
+- **Direct 모드** — 인증 프로필은 *선택 사항*입니다. RDS IAM 토큰을 서명하거나 Secret/Parameter/인증 값
+  소스를 확인할 때 사용합니다(다음 절).
 - **SSM 모드** — 인증 프로필이 **필수**입니다.
 - 어떤 필드가 공급자가 인증 공급자인 Secret/Parameter 값 소스를 사용하면
   일치하는 인증 프로필이 **필수**이며, 그렇지 않으면 연결 전에 거부됩니다.

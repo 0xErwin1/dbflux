@@ -69,7 +69,7 @@ Exposes tabular snapshots of running server state:
 
 ## Limitations
 
-- RDS IAM requires AWS build support and TLS with hostname verification. It supports direct connections and AWS SSM tunnels.
+- RDS IAM requires AWS build support and TLS with hostname verification. It supports direct connections and AWS SSM tunnels. IAM connections do not send a client certificate or key. Mutual TLS is unavailable, and IAM URIs reject `sslcert` and `sslkey`.
 - A row-limited single statement that returns rows stops reading at the limit: it runs in a transaction the driver opens and commits, and fetches one row past the limit through a portal, so the server stops producing rows there and the result is flagged as truncated only when rows remain. An error the statement would raise in a later row is not reported. Mutations with `RETURNING` still complete all effects. `CALL`, statements inside an open transaction, and row-limited batches cap retained rows only, not server work, network traffic, or execution time. To detect an open transaction the driver first runs `SELECT transaction_timestamp() = statement_timestamp()`, which raises no error.
 - Row limits on instance metrics and inspectors are rejected before dispatch. Unbounded batches retain their buffered behavior.
 - A row-limited batch refuses, before any statement runs, `PREPARE TRANSACTION`, and a `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, or chained `COMMIT`/`ROLLBACK` that follows statements outside an explicit transaction. PostgreSQL rejects those inside its implicit transaction block, while the transaction the driver opens would accept them.

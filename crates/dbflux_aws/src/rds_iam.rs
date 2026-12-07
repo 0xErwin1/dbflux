@@ -5,9 +5,18 @@
 )]
 
 use aws_sdk_rds::auth_token::{AuthTokenGenerator, Config};
-use dbflux_core::{DbError, RdsIamEndpoint, secrecy::SecretString};
+use dbflux_core::{DbError, secrecy::SecretString};
 
-pub fn generate_token(endpoint: &RdsIamEndpoint) -> Result<SecretString, DbError> {
+/// Remote database identity and optional AWS credential and region overrides.
+pub struct TokenRequest<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub user: &'a str,
+    pub profile_name: Option<&'a str>,
+    pub region: Option<&'a str>,
+}
+
+pub fn generate_token(endpoint: &TokenRequest<'_>) -> Result<SecretString, DbError> {
     // The synchronous driver is also called from MCP's Tokio runtime.
     std::thread::scope(|scope| {
         scope
@@ -25,13 +34,13 @@ pub fn generate_token(endpoint: &RdsIamEndpoint) -> Result<SecretString, DbError
     })
 }
 
-async fn load_and_sign(endpoint: &RdsIamEndpoint) -> Result<SecretString, DbError> {
+async fn load_and_sign(endpoint: &TokenRequest<'_>) -> Result<SecretString, DbError> {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-    if let Some(name) = &endpoint.profile_name {
+    if let Some(name) = endpoint.profile_name {
         loader = loader.profile_name(name);
     }
-    if let Some(region) = &endpoint.region {
-        loader = loader.region(aws_config::Region::new(region.clone()));
+    if let Some(region) = endpoint.region {
+        loader = loader.region(aws_config::Region::new(region.to_owned()));
     }
     let config = loader.load().await;
     if config.region().is_none() {
@@ -40,7 +49,7 @@ async fn load_and_sign(endpoint: &RdsIamEndpoint) -> Result<SecretString, DbErro
         ));
     }
     // A named profile must not be shadowed by credentials exported for another account.
-    let config = if let Some(name) = &endpoint.profile_name {
+    let config = if let Some(name) = endpoint.profile_name {
         let provider_config = aws_config::provider_config::ProviderConfig::default()
             .with_region(config.region().cloned());
         let provider = aws_config::profile::ProfileFileCredentialsProvider::builder()
@@ -60,14 +69,14 @@ async fn load_and_sign(endpoint: &RdsIamEndpoint) -> Result<SecretString, DbErro
 }
 
 async fn sign(
-    endpoint: &RdsIamEndpoint,
+    endpoint: &TokenRequest<'_>,
     config: &aws_config::SdkConfig,
 ) -> Result<SecretString, DbError> {
     // The SDK interpolates the username directly into the presigned URL's DBUser query parameter.
     let options = Config::builder()
-        .hostname(&endpoint.host)
+        .hostname(endpoint.host)
         .port(u64::from(endpoint.port))
-        .username(urlencoding::encode(&endpoint.user).as_ref())
+        .username(urlencoding::encode(endpoint.user).as_ref())
         .build()
         .map_err(|_| DbError::InvalidProfile("Invalid RDS IAM signing parameters.".into()))?;
     AuthTokenGenerator::new(options)
@@ -75,10 +84,7 @@ async fn sign(
         .await
         .map(|token| SecretString::from(token.to_string()))
         .map_err(|error| {
-            let profile = endpoint
-                .profile_name
-                .as_deref()
-                .unwrap_or("default credential chain");
+            let profile = endpoint.profile_name.unwrap_or("default credential chain");
             // Credential-process stderr can contain secrets. Show the SDK's error category
             // without traversing provider-specific sources.
             DbError::connection_failed(format!(
@@ -106,12 +112,10 @@ mod tests {
             .region(aws_config::Region::new("us-west-2"))
             .load()
             .await;
-        let endpoint = RdsIamEndpoint {
-            host: "private.example".into(),
+        let endpoint = TokenRequest {
+            host: "private.example",
             port: 5433,
-            user: "reader+one & two".into(),
-            database: "app".into(),
-            root_cert: None,
+            user: "reader+one & two",
             region: None,
             profile_name: None,
         };

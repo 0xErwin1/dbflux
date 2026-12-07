@@ -242,24 +242,6 @@ impl<'de> Deserialize<'de> for AuthProfile {
 }
 
 impl AuthProfile {
-    /// AWS SSO and shared credentials profiles historically use their name as the SDK
-    /// profile when the optional profile_name field is empty.
-    pub fn aws_profile_name(&self) -> Option<&str> {
-        self.fields
-            .get("profile_name")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                let name = self.name.trim();
-                (matches!(
-                    self.provider_id.as_str(),
-                    "aws-sso" | "aws-shared-credentials"
-                ) && !name.is_empty())
-                .then_some(name)
-            })
-    }
-
     pub fn new(
         name: impl Into<String>,
         provider_id: impl Into<String>,

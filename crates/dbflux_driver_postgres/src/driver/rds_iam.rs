@@ -1,10 +1,10 @@
+use super::rds_iam_profile::{RdsIamEndpoint, rds_iam_endpoint};
 use super::{
     NoticeBuffer, PgSslMode, PgTlsFiles, PostgresConnection, SelectedSchemaSession,
     build_tls_connector, format_pg_error, server_notice,
 };
 use dbflux_core::{
-    AccessKind, Connection, ConnectionProfile, DbError, OffRuntimeDrop, RdsIamEndpoint,
-    secrecy::ExposeSecret,
+    AccessKind, Connection, ConnectionProfile, DbError, OffRuntimeDrop, secrecy::ExposeSecret,
 };
 use postgres::config::SslMode;
 use postgres_native_tls::MakeTlsConnector;
@@ -32,8 +32,8 @@ fn socket_config(endpoint: &RdsIamEndpoint, local_port: Option<u16>) -> postgres
 }
 
 pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>, DbError> {
-    let endpoint = profile.rds_iam_endpoint()?;
-    let local_port = profile.rds_iam_runtime.local_port;
+    let endpoint = rds_iam_endpoint(profile)?;
+    let local_port = profile.runtime.tunnel_port;
     if matches!(profile.access_kind, Some(AccessKind::Managed { .. })) && local_port.is_none() {
         return Err(DbError::InvalidProfile(
             "Open the configured SSM tunnel before connecting to RDS.".into(),
@@ -43,7 +43,13 @@ pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>
         PgSslMode::VerifyFull.tls_verification(),
         &PgTlsFiles::new(endpoint.root_cert.as_deref(), None, None),
     )?);
-    let token = dbflux_aws::rds_iam::generate_token(&endpoint)?;
+    let token = dbflux_aws::rds_iam::generate_token(&dbflux_aws::rds_iam::TokenRequest {
+        host: &endpoint.host,
+        port: endpoint.port,
+        user: &endpoint.user,
+        profile_name: endpoint.profile_name.as_deref(),
+        region: endpoint.region.as_deref(),
+    })?;
     let notices = NoticeBuffer::default();
     let sink = notices.clone();
     let mut client = socket_config(&endpoint, local_port)

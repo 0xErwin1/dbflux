@@ -994,27 +994,7 @@ impl ConnectionManagerWindow {
                 let use_uri = selected.as_ref() == "uri";
 
                 entity.update(cx, |this, cx| {
-                    let current = this
-                        .form
-                        .checkbox_states
-                        .get("use_uri")
-                        .copied()
-                        .unwrap_or(false);
-
-                    if current == use_uri {
-                        return;
-                    }
-
-                    this.form
-                        .checkbox_states
-                        .insert("use_uri".to_string(), use_uri);
-
-                    if use_uri {
-                        this.sync_fields_to_uri(window, cx);
-                    } else {
-                        this.sync_uri_to_fields(window, cx);
-                    }
-
+                    this.set_uri_mode(use_uri, window, cx);
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 });

@@ -333,6 +333,29 @@ pub trait DbDriver: Send + Sync {
         &[]
     }
 
+    /// Authentication supplied by the driver for this specific connection.
+    fn generated_password(
+        &self,
+        _profile: &ConnectionProfile,
+    ) -> Option<&'static dyn crate::GeneratedPassword> {
+        None
+    }
+
+    /// Drivers that generate passwords retain the remote endpoint for authentication
+    /// and use the runtime tunnel port to reach it.
+    fn redirect_to_tunnel(&self, profile: &mut ConnectionProfile, port: u16) {
+        if self.generated_password(profile).is_some() {
+            profile.runtime.tunnel_port = Some(port);
+        } else {
+            profile.config.redirect_to_tunnel(port);
+        }
+    }
+
+    /// URI options that would be lost on switching this form to individual fields.
+    fn uri_only_options(&self, _values: &FormValues) -> Vec<&'static str> {
+        Vec::new()
+    }
+
     fn extract_profile_values(&self, profile: &ConnectionProfile) -> FormValues {
         let mut values = self.extract_values(&profile.config);
         if let Some(settings) = &profile.connection_settings {
@@ -356,7 +379,7 @@ pub trait DbDriver: Send + Sync {
                 settings.remove(key);
             }
         }
-        if profile.generates_database_password() {
+        if self.generated_password(profile).is_some() {
             profile.save_password = false;
             profile.value_refs.remove("password");
         }

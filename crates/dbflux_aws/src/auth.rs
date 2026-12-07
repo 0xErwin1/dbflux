@@ -985,8 +985,27 @@ fn configured_region(profile: &AuthProfile) -> Option<&str> {
         .filter(|region| !region.is_empty())
 }
 
+/// AWS SSO and shared credentials profiles historically use their name as the SDK
+/// profile when the optional profile_name field is empty.
+pub fn aws_profile_name(profile: &AuthProfile) -> Option<&str> {
+    profile
+        .fields
+        .get("profile_name")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let name = profile.name.trim();
+            (matches!(
+                profile.provider_id.as_str(),
+                "aws-sso" | "aws-shared-credentials"
+            ) && !name.is_empty())
+            .then_some(name)
+        })
+}
+
 fn profile_name_and_region(profile: &AuthProfile) -> (Option<&str>, Option<&str>) {
-    (profile.aws_profile_name(), configured_region(profile))
+    (aws_profile_name(profile), configured_region(profile))
 }
 
 fn region_provider(
@@ -1122,7 +1141,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
     }
 
     async fn validate_session(&self, profile: &AuthProfile) -> Result<AuthSessionState, DbError> {
-        let profile_name = profile.aws_profile_name().unwrap_or("");
+        let profile_name = aws_profile_name(profile).unwrap_or("");
         let sso_start_url = profile
             .fields
             .get("sso_start_url")
@@ -1145,8 +1164,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         url_callback: UrlCallback,
     ) -> Result<AuthSession, DbError> {
-        let profile_name = profile
-            .aws_profile_name()
+        let profile_name = aws_profile_name(profile)
             .map(ToOwned::to_owned)
             .unwrap_or_default();
         let raw_sso_start_url = profile
@@ -1436,7 +1454,7 @@ impl dbflux_core::auth::DynAuthProvider for AwsSsoAuthProvider {
         profile: &AuthProfile,
         request: FetchOptionsRequest,
     ) -> Result<FetchOptionsResponse, FetchOptionsError> {
-        let profile_name = profile.aws_profile_name().unwrap_or("").to_string();
+        let profile_name = aws_profile_name(profile).unwrap_or("").to_string();
         let region = profile
             .fields
             .get("region")
@@ -2126,7 +2144,7 @@ pub(crate) fn validate_sso_session(sso_start_url: &str) -> Result<AuthSessionSta
 /// is safe to call from async contexts without an active Tokio reactor
 /// (e.g. the GPUI background executor).
 async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCredentials, DbError> {
-    let profile_name = profile.aws_profile_name().map(ToOwned::to_owned);
+    let profile_name = aws_profile_name(profile).map(ToOwned::to_owned);
     let region = configured_region(profile).map(ToOwned::to_owned);
 
     log::debug!(

@@ -3391,7 +3391,6 @@ dependencies = [
  "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-sequel",
- "url",
  "urlencoding",
  "uuid",
  "windows-sys 0.61.2",
@@ -3615,6 +3614,7 @@ dependencies = [
  "ryu",
  "serde_json",
  "tokio",
+ "url",
  "urlencoding",
  "uuid",
 ]

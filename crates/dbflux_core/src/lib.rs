@@ -81,7 +81,7 @@ pub use connection::{
     ssl_mode_from_id, ssl_mode_id_is_cert_active, ssl_mode_id_requires_root_cert,
     ssl_mode_requires_root_cert,
 };
-pub use connection::{RdsIamEndpoint, RdsIamRuntime};
+pub use connection::{ConnectionRuntime, GeneratedPassword};
 
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
 

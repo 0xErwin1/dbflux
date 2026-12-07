@@ -1545,7 +1545,7 @@ impl ConnectionEnvironment {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
     #[serde(skip)]
-    pub rds_iam_runtime: super::RdsIamRuntime,
+    pub runtime: super::ConnectionRuntime,
     /// Unique identifier for this profile.
     pub id: Uuid,
 
@@ -1669,7 +1669,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
-            rds_iam_runtime: Default::default(),
+            runtime: Default::default(),
             show_all_databases: true,
         }
     }
@@ -1697,7 +1697,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
-            rds_iam_runtime: Default::default(),
+            runtime: Default::default(),
             show_all_databases: true,
             mcp_governance: None,
         }
@@ -1729,7 +1729,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
-            rds_iam_runtime: Default::default(),
+            runtime: Default::default(),
             show_all_databases: true,
         }
     }
@@ -1766,7 +1766,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
-            rds_iam_runtime: Default::default(),
+            runtime: Default::default(),
             show_all_databases: true,
         }
     }
@@ -1844,10 +1844,7 @@ impl ConnectionProfile {
     /// value source (environment, secret manager, parameter store, auth
     /// session field, stored literal) supplies it.
     pub fn requires_password_prompt(&self, driver_requires_password: bool) -> bool {
-        driver_requires_password
-            && !self.generates_database_password()
-            && !self.save_password
-            && !self.value_refs.contains_key("password")
+        driver_requires_password && !self.save_password && !self.value_refs.contains_key("password")
     }
 
     /// Returns true if this profile uses the new connect pipeline

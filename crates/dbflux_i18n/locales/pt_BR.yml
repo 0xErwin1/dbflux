@@ -4565,6 +4565,7 @@ form:
     test_cleanup_warning: "%{primary_error} (aviso de limpeza: %{cleanup_error})"
     detached_hook_cleanup_failed: "Falha ao liberar as tarefas de hook de teste desacopladas do perfil '%{profile_name}' (%{profile_id}); IDs de tarefa no escopo [%{task_ids}]: %{error}"
     aws_credentials_missing: "Não foi possível resolver as credenciais da AWS do perfil '%{name}'. Adicione as credenciais a ~/.aws/credentials (ou use variáveis de ambiente / função IAM) e tente novamente. O DBFlux não armazena chaves de acesso da AWS — as credenciais são lidas diretamente pelo SDK da AWS."
+    uri_only_options: "Para usar %{options}, mantenha o modo URI de conexão. Remova essas opções antes de mudar para Campos."
     pipeline_stage_failed: "Etapa do pipeline '%{stage}': %{source}"
   task:
     test_connection: "Testar conexão — %{name}"

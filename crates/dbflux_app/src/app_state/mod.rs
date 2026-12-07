@@ -796,9 +796,9 @@ impl AppState {
             .profiles
             .iter()
             .find(|profile| profile.id == profile_id)?;
-        let driver_requires_password = self
-            .driver_for_profile(profile)
-            .is_some_and(|driver| driver.requires_password());
+        let driver_requires_password = self.driver_for_profile(profile).is_some_and(|driver| {
+            driver.requires_password() && driver.generated_password(profile).is_none()
+        });
 
         profile
             .requires_password_prompt(driver_requires_password)
@@ -1317,6 +1317,12 @@ impl AppState {
         &self,
         profile: &ConnectionProfile,
     ) -> Result<Option<SecretString>, dbflux_core::DbError> {
+        if self
+            .driver_for_profile(profile)
+            .is_some_and(|d| d.generated_password(profile).is_some())
+        {
+            return Ok(None);
+        }
         self.facade.secrets.get_password(profile)
     }
 
@@ -3791,11 +3797,17 @@ impl AppState {
             let provider = self.auth_provider_registry.get(&auth.provider_id);
             dbflux_core::pipeline::PipelineAuth::resolve(auth, &profiles, provider)
         };
-        let database_auth = profile
-            .bind_database_auth_profile(auth_profile.as_ref(), &profiles)
-            .map_err(|error| error.to_string())?
-            .map(resolve)
-            .transpose()?;
+        let generated_password = self
+            .driver_for_profile(&profile)
+            .and_then(|driver| driver.generated_password(&profile));
+        let database_auth = if let Some(auth) = generated_password {
+            auth.bind_auth_profile(&mut profile, auth_profile.as_ref(), &profiles)
+                .map_err(|error| error.to_string())?
+                .map(resolve)
+                .transpose()?
+        } else {
+            None
+        };
         let (auth_profile, auth_provider) = auth_profile
             .map(resolve)
             .transpose()?
@@ -3811,8 +3823,7 @@ impl AppState {
         #[cfg(feature = "aws")]
         let aws_profile_name = auth_profile
             .as_ref()
-            .and_then(|profile| profile.aws_profile_name())
-            .map(str::to_owned);
+            .and_then(|profile| profile.fields.get("profile_name").cloned());
 
         let ssh_tunnels = self
             .facade
@@ -3861,6 +3872,7 @@ impl AppState {
             auth_provider,
             auth_profile,
             database_auth,
+            generated_password,
             resolver,
             access_manager,
             cancel,
