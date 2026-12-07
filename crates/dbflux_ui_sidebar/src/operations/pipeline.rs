@@ -735,9 +735,7 @@ pub(in crate::operations) fn connect_driver_blocking(
     );
 
     if access_handle.is_tunneled() {
-        profile
-            .config
-            .redirect_to_tunnel(access_handle.local_port());
+        profile.redirect_to_tunnel(access_handle.local_port());
     }
 
     let connection = driver

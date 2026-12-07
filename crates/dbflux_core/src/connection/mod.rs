@@ -14,6 +14,8 @@ pub use metric_catalog::{
     DimensionFilter, MetricCatalog, MetricCatalogPage, MetricDescriptor, MetricNamespace,
 };
 pub(crate) mod profile;
+mod rds_iam;
+pub use rds_iam::{RdsIamEndpoint, RdsIamRuntime};
 pub mod profile_manager;
 pub(crate) mod proxy;
 pub mod proxy_manager;

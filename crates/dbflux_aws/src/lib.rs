@@ -3,6 +3,8 @@ mod auth;
 mod config;
 mod edit;
 mod parameters;
+#[cfg(feature = "rds-iam")]
+pub mod rds_iam;
 mod secrets;
 
 pub use accounts::{

@@ -9,7 +9,11 @@ repository.workspace = true
 homepage.workspace = true
 license.workspace = true
 
+[features]
+aws = ["dep:dbflux_aws"]
+
 [dependencies]
+dbflux_aws = { workspace = true, optional = true, features = ["rds-iam"] }
 dbflux_core = { path = "../dbflux_core" }
 dbflux_ssh = { path = "../dbflux_ssh" }
 async-trait = { workspace = true }

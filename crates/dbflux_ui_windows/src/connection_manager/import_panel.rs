@@ -127,8 +127,10 @@ impl ImportPersistence for AppStatePersistence<'_> {
         if let dbflux_core::DbConfig::External { values, .. } = &profile.config {
             match driver.build_config(values) {
                 Ok(config) => {
+                    let values = values.clone();
                     let mut rebuilt = profile;
                     rebuilt.config = config;
+                    driver.apply_profile_flags(&mut rebuilt, &values);
                     self.state.add_profile_in_folder(rebuilt, None);
                     ConnectionInsertResult::Ok
                 }

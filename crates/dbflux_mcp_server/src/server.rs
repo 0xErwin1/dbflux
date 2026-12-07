@@ -1415,9 +1415,7 @@ impl McpConnectionFactory {
         let access_handle = pipeline_output.access_handle;
 
         if access_handle.is_tunneled() {
-            profile
-                .config
-                .redirect_to_tunnel(access_handle.local_port());
+            profile.redirect_to_tunnel(access_handle.local_port());
         }
 
         let hook_profile = profile.clone();
@@ -1547,7 +1545,7 @@ impl McpConnectionFactory {
 
     async fn build_pipeline_input(
         &self,
-        profile: dbflux_core::ConnectionProfile,
+        mut profile: dbflux_core::ConnectionProfile,
     ) -> Result<PipelineInput, String> {
         let selected_auth_profile_id = profile
             .access_kind
@@ -1562,13 +1560,14 @@ impl McpConnectionFactory {
 
         let auth_profile = {
             let auth_profiles = self.state.auth_profile_manager.read().await;
-            selected_auth_profile_id.and_then(|auth_id| {
-                auth_profiles
-                    .items
-                    .iter()
-                    .find(|profile| profile.id == auth_id && profile.enabled)
-                    .cloned()
-            })
+            let selected = selected_auth_profile_id
+                .and_then(|id| auth_profiles.items.iter().find(|p| p.id == id && p.enabled));
+            profile
+                .bind_database_auth_profile(selected, |id| {
+                    auth_profiles.items.iter().find(|p| p.id == id).cloned()
+                })
+                .map_err(|error| error.to_string())?;
+            selected.cloned()
         };
 
         let uses_managed_access = matches!(profile.access_kind, Some(AccessKind::Managed { .. }));

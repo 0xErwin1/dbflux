@@ -186,6 +186,9 @@ impl SecretManager {
         &self,
         profile: &ConnectionProfile,
     ) -> Result<Option<SecretString>, crate::DbError> {
+        if profile.generates_database_password() {
+            return Ok(None);
+        }
         let store = self.store_read();
 
         if !store.is_available() {
@@ -352,7 +355,9 @@ impl SecretManager {
 /// Whether the keyring is where `profile` keeps its password: the profile
 /// saves it and no value ref (environment, secret manager, ...) supplies it.
 pub fn password_lives_in_keyring(profile: &ConnectionProfile) -> bool {
-    profile.save_password && !profile.value_refs.contains_key("password")
+    !profile.generates_database_password()
+        && profile.save_password
+        && !profile.value_refs.contains_key("password")
 }
 
 /// The keyring password a connect hands the driver, given the keyring read.
@@ -367,6 +372,9 @@ pub fn keyring_password_for_connect(
     driver_requires_password: bool,
     read: Result<Option<SecretString>, crate::DbError>,
 ) -> Result<Option<SecretString>, String> {
+    if profile.generates_database_password() {
+        return Ok(None);
+    }
     match read {
         Ok(password) => Ok(password.filter(|_| profile.save_password)),
         Err(error) if driver_requires_password && password_lives_in_keyring(profile) => {

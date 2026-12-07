@@ -207,6 +207,18 @@ Externally registered RPC auth providers can add more entries here; see
 > **read-only** — you can select them but not edit them here; edit the AWS files
 > directly.
 
+### PostgreSQL on Amazon RDS with IAM
+
+In a build with PostgreSQL and AWS support, select **AWS RDS IAM** under **Main → Authentication**. Enter the real RDS endpoint, database port, database name and IAM-enabled database username. Leave the password empty. On **Access**, select the AWS SSO or shared credentials auth profile to use for signing. With no profile selected for a direct connection, the AWS SDK uses its default credential and region chains.
+
+For a private endpoint, select **AWS SSM** on **Access** and set its remote port to the database port. DBFlux dials the local forwarding port but signs the real RDS endpoint and verifies its TLS hostname. Select **verify-full** to expose the root CA field if you need to supply the RDS CA bundle. IAM always requires verified TLS. The SDK generates a fresh token for each new database connection. Starting an SSM tunnel still uses the existing Session Manager plugin and AWS CLI.
+
+The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
 ### Creating an AWS SSO profile
 
 The form is provider-driven. For AWS SSO you fill:

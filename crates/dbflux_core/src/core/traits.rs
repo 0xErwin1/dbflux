@@ -327,6 +327,41 @@ pub trait DbDriver: Send + Sync {
     /// hardcoding driver-specific logic.
     fn form_definition(&self) -> &DriverFormDef;
 
+    /// Main-form checkbox IDs stored per connection alongside driver settings.
+    /// These are not global driver defaults.
+    fn connection_form_flags(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn extract_profile_values(&self, profile: &ConnectionProfile) -> FormValues {
+        let mut values = self.extract_values(&profile.config);
+        if let Some(settings) = &profile.connection_settings {
+            for &key in self.connection_form_flags() {
+                if let Some(value) = settings.get(key) {
+                    values.insert(key.into(), value.clone());
+                }
+            }
+        }
+        values
+    }
+
+    fn apply_profile_flags(&self, profile: &mut ConnectionProfile, values: &FormValues) {
+        for &key in self.connection_form_flags() {
+            if values.get(key).is_some_and(|v| v == "true") {
+                profile
+                    .connection_settings
+                    .get_or_insert_with(Default::default)
+                    .insert(key.into(), "true".into());
+            } else if let Some(settings) = &mut profile.connection_settings {
+                settings.remove(key);
+            }
+        }
+        if profile.generates_database_password() {
+            profile.save_password = false;
+            profile.value_refs.remove("password");
+        }
+    }
+
     /// Stable identifier for this driver in config and settings maps.
     ///
     /// Built-in drivers return `"builtin:<name>"` (e.g. `"builtin:redis"`).

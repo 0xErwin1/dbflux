@@ -341,7 +341,11 @@ fn read_saved_secrets(
     tunnel: Option<&SshTunnelProfile>,
 ) -> SavedSecrets {
     SavedSecrets {
-        password: read_saved_secret(secret_store, &profile.secret_ref()),
+        password: if profile.generates_database_password() {
+            Ok(None)
+        } else {
+            read_saved_secret(secret_store, &profile.secret_ref())
+        },
         ssh: profile
             .config
             .ssh_tunnel()
@@ -1304,7 +1308,7 @@ impl ConnectionManagerWindow {
 
             let form = driver.form_definition();
             instance.create_driver_inputs(form, window, cx);
-            let values = driver.extract_values(&profile.config);
+            let values = driver.extract_profile_values(profile);
             instance.apply_form_values(&values, form, window, cx);
 
             // Restore SSL cert paths from saved config.
@@ -1526,6 +1530,11 @@ impl ConnectionManagerWindow {
     fn select_driver(&mut self, driver_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.app_state.read(cx).drivers().get(driver_id).cloned();
         self.saved_new_profile_id = None;
+        if let Some(driver) = &driver {
+            for &key in driver.connection_form_flags() {
+                self.form.checkbox_states.remove(key);
+            }
+        }
         self.form.selected_driver_id = Some(driver_id.to_string());
         self.form.selected_driver = driver.clone();
         self.form.form_save_password = true;

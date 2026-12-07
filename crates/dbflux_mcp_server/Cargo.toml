@@ -24,7 +24,7 @@ redshift = ["dbflux_driver_redshift"]
 clickhouse = ["dbflux_driver_clickhouse"]
 turso = ["dbflux_driver_turso"]
 duckdb = ["dbflux_driver_duckdb"]
-aws = ["dbflux_aws", "dbflux_ssm"]
+aws = ["dbflux_driver_postgres?/aws", "dbflux_aws", "dbflux_ssm"]
 
 [dependencies]
 # DBFlux core crates

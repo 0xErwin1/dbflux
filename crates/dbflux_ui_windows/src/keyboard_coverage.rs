@@ -372,6 +372,7 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
             KeyboardPath::Command(Command::Execute),
         ),
         ("cm-read-only", KeyboardPath::Command(Command::Execute)),
+        ("rds_iam", KeyboardPath::Command(Command::Execute)),
         (
             "segmented-enter-as-*",
             KeyboardPath::Command(Command::FocusRight),

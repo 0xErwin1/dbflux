@@ -476,6 +476,11 @@ impl ConnectionManagerWindow {
         profile.value_refs = self.collect_value_refs(cx);
         profile.settings_overrides = self.collect_connection_overrides(cx);
         profile.connection_settings = self.collect_connection_settings(cx);
+        let driver = self.form.selected_driver.as_ref()?;
+        driver.apply_profile_flags(
+            &mut profile,
+            &self.collect_form_values(driver.form_definition(), cx),
+        );
         profile.hook_bindings = self.collect_hook_bindings(cx);
         profile.mcp_governance = self.collect_mcp_governance(cx);
 
@@ -961,7 +966,7 @@ impl ConnectionManagerWindow {
                                 .spawn(async move {
                                     let mut profile = pipeline_output.resolved_profile;
                                     if pipeline_output.access_handle.is_tunneled() {
-                                        profile.config.redirect_to_tunnel(
+                                        profile.redirect_to_tunnel(
                                             pipeline_output.access_handle.local_port(),
                                         );
                                     }
@@ -4076,6 +4081,35 @@ mod tests {
         window
             .update(&mut cx, |_, window, _| window.remove_window())
             .log_err();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_can_be_enabled_and_reopened_in_the_postgres_form() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, _, _| {
+            let index = manager.main_extra_stops().iter().position(|stop| matches!(stop, super::super::MainExtraStop::DriverField(field) if field.id == "rds_iam")).expect("RDS IAM keyboard stop");
+            manager.form_focus = FormFocus::MainExtra(index as u8);
+        }).unwrap();
+        cx.simulate_keystrokes(form.into(), "enter");
+        let (state, profile) = form
+            .update(&mut cx, |manager, _, cx| {
+                (
+                    manager.app_state.clone(),
+                    manager.build_profile(cx).unwrap(),
+                )
+            })
+            .unwrap();
+        assert!(profile.uses_rds_iam());
+        assert!(!profile.save_password);
+        let edit = open_edit_profile_window(state, profile, &mut cx);
+        assert!(
+            edit.update(&mut cx, |manager, _, cx| manager
+                .build_profile(cx)
+                .unwrap()
+                .uses_rds_iam())
+                .unwrap()
+        );
     }
 
     /// The read-only toggle is a ring stop: Enter flips it, the saved profile

@@ -51,6 +51,8 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
+#[cfg(feature = "aws")]
+mod rds_iam;
 mod selected_schema;
 
 use self::selected_schema::SelectedSchemaSession;
@@ -784,6 +786,15 @@ pub static POSTGRES_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                             "use_uri",
                         ),
                         with_help(
+                            dbflux_core::field(
+                                "rds_iam",
+                                "AWS RDS IAM",
+                                FormFieldKind::Checkbox,
+                                "",
+                            ),
+                            "Use the AWS auth profile selected under Access, or the SDK credential chain. Requires verified TLS.",
+                        ),
+                        with_help(
                             field_password(),
                             "via Auth Profile · resolved at runtime, never persisted on disk",
                         ),
@@ -832,6 +843,14 @@ impl DbDriver for PostgresDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        if profile.uses_rds_iam() {
+            #[cfg(feature = "aws")]
+            return rds_iam::connect(profile);
+            #[cfg(not(feature = "aws"))]
+            return Err(DbError::InvalidProfile(
+                "RDS IAM requires a DBFlux build with AWS support.".into(),
+            ));
+        }
         let config = extract_postgres_config(&profile.config)?;
 
         let password = password.map(|value| value.expose_secret());
@@ -871,6 +890,10 @@ impl DbDriver for PostgresDriver {
         conn.ping()
     }
 
+    fn connection_form_flags(&self) -> &'static [&'static str] {
+        &["rds_iam"]
+    }
+
     fn form_definition(&self) -> &DriverFormDef {
         &POSTGRES_FORM
     }
@@ -902,6 +925,13 @@ impl DbDriver for PostgresDriver {
                 return Err(DbError::InvalidProfile(
                     "Connection URI is required when using URI mode".to_string(),
                 ));
+            }
+
+            if let Some(uri) = uri.as_deref()
+                && (dbflux_core::RdsIamEndpoint::requested_in_uri(uri)
+                    || values.get("rds_iam").is_some_and(|v| v == "true"))
+            {
+                dbflux_core::RdsIamEndpoint::parse_uri(uri)?;
             }
 
             return Ok(DbConfig::Postgres {

@@ -3733,7 +3733,7 @@ impl AppState {
 
     pub fn build_pipeline_input_for_profile(
         &self,
-        profile: ConnectionProfile,
+        mut profile: ConnectionProfile,
         cancel: CancelToken,
     ) -> Result<dbflux_core::PipelineInput, String> {
         let selected_auth_profile_id = profile
@@ -3755,6 +3755,12 @@ impl AppState {
 
         let auth_profile =
             selected_auth_profile.or_else(|| self.infer_auth_profile_for_connection(&profile));
+
+        profile
+            .bind_database_auth_profile(auth_profile.as_ref(), |id| {
+                self.list_auth_profiles().into_iter().find(|p| p.id == id)
+            })
+            .map_err(|error| error.to_string())?;
 
         let uses_managed_access = matches!(
             profile.access_kind,

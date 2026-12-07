@@ -271,11 +271,18 @@ pub async fn run_pipeline(
         method_label: access_kind_label(&access_kind),
     });
 
-    let (remote_host, remote_port) = resolved_profile
-        .config
-        .host_port()
-        .map(|(h, p)| (h.to_string(), p))
-        .unwrap_or_else(|| ("localhost".to_string(), 0));
+    let (remote_host, remote_port) = if resolved_profile.uses_rds_iam() {
+        let endpoint = resolved_profile
+            .rds_iam_endpoint()
+            .map_err(PipelineError::access)?;
+        (endpoint.host, endpoint.port)
+    } else {
+        resolved_profile
+            .config
+            .host_port()
+            .map(|(h, p)| (h.to_string(), p))
+            .unwrap_or_else(|| ("localhost".to_string(), 0))
+    };
 
     let access_handle = input
         .access_manager
@@ -577,6 +584,49 @@ mod tests {
     }
 
     // -- Tests ---------------------------------------------------------------
+
+    #[tokio::test]
+    async fn rds_iam_opens_ssm_for_the_uri_endpoint() {
+        struct Ssm;
+        #[async_trait::async_trait]
+        impl AccessManager for Ssm {
+            async fn open(
+                &self,
+                kind: &AccessKind,
+                host: &str,
+                port: u16,
+            ) -> Result<AccessHandle, DbError> {
+                assert!(matches!(kind, AccessKind::Managed {provider,..} if provider == "aws-ssm"));
+                assert_eq!((host, port), ("private.example", 5444));
+                Ok(AccessHandle::tunnel(49152, Box::new(())))
+            }
+        }
+
+        let mut profile = ConnectionProfile::new("private", DbConfig::default_postgres());
+        if let DbConfig::Postgres { use_uri, uri, .. } = &mut profile.config {
+            *use_uri = true;
+            *uri = Some("postgres://reader@private.example:5444/app?dbfluxAuth=rds-iam".into());
+        }
+        profile.access_kind = Some(AccessKind::Managed {
+            provider: "aws-ssm".into(),
+            params: HashMap::from([
+                ("instance_id".into(), "i-example".into()),
+                ("region".into(), "us-east-2".into()),
+                ("remote_port".into(), "5444".into()),
+            ]),
+        });
+        let input = PipelineInput {
+            profile,
+            auth_provider: None,
+            auth_profile: None,
+            resolver: test_resolver(),
+            access_manager: Arc::new(Ssm),
+            cancel: CancelToken::new(),
+        };
+        let (tx, _rx) = pipeline_state_channel();
+        let output = run_pipeline(input, &tx).await.unwrap();
+        assert_eq!(output.access_handle.local_port(), 49152);
+    }
 
     #[tokio::test]
     async fn pipeline_direct_no_auth_no_refs() {

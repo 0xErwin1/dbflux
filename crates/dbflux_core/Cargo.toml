@@ -24,6 +24,7 @@ bitflags = "2.10.0"
 tree-sitter = "0.26"
 tree-sitter-sequel = "0.3"
 sqlformat = { workspace = true }
+url = "2"
 urlencoding = "2"
 tempfile = "3"
 secrecy = "0.10"

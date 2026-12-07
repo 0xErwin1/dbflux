@@ -678,6 +678,7 @@ fn load_profiles(
             kind: dto.kind.as_deref().and_then(str_to_db_kind),
             driver_id: dto.driver_id,
             config,
+            rds_iam_runtime: Default::default(),
             save_password: dto.save_password,
             settings_overrides: None,
             connection_settings,

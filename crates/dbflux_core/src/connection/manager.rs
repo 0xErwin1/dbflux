@@ -2857,7 +2857,7 @@ impl ConnectProfileParams {
                 info!("Using proxy for connection '{}'", profile.name);
 
                 let (tunnel, local_port) = tunnel_fn(resolved, host, port)?;
-                profile.config.redirect_to_tunnel(local_port);
+                profile.redirect_to_tunnel(local_port);
                 proxy_tunnel = Some(tunnel);
             }
         }
@@ -2897,6 +2897,9 @@ impl ConnectProfileParams {
     /// password would surface as a misleading authentication error, or reach
     /// the database as another identity through a default credential chain.
     fn get_password(&self) -> Result<Option<SecretString>, String> {
+        if self.profile.generates_database_password() {
+            return Ok(None);
+        }
         if let Some(password) = &self.password_override {
             return Ok(Some(password.clone()));
         }
@@ -2956,6 +2959,9 @@ fn resolve_switch_password(
     session_password: Option<&SecretString>,
     secret_store: &Arc<RwLock<Box<dyn SecretStore>>>,
 ) -> Result<Option<SecretString>, String> {
+    if profile.generates_database_password() {
+        return Ok(None);
+    }
     match profile.value_refs.get(PASSWORD_VALUE_REF) {
         None => {
             if let Some(password) = session_password {
