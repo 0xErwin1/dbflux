@@ -4070,7 +4070,7 @@ fn parsed_default_matches_catalog(parsed: Option<&str>, catalog: Option<&str>) -
                 && parsed.ends_with(')')
                 && parsed
                     .get(1..parsed.len() - 1)
-                    .is_some_and(|inner| inner == catalog)
+                    .is_some_and(|inner| inner.trim() == catalog)
             {
                 return true;
             }

@@ -384,3 +384,142 @@ fn sqlite_rebuild_ignores_a_string_literal_that_spells_a_dropped_column() -> Res
     );
     Ok(())
 }
+
+fn drop_and_retype_pad(table: &str, dropped: &str) -> TableAlterRequest {
+    TableAlterRequest {
+        table: TableRef::new(table),
+        operations: vec![
+            TableAlterOperation::DropColumn {
+                name: dropped.to_string(),
+            },
+            TableAlterOperation::AlterColumn {
+                name: "pad".to_string(),
+                new_type: Some("VARCHAR(8)".to_string()),
+                nullable: None,
+                default: None,
+            },
+        ],
+        expected_before: Vec::new(),
+    }
+}
+
+#[test]
+fn sqlite_rebuild_keeps_tricky_check_and_default_spans_verbatim() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, \
+         j TEXT CONSTRAINT \"my check\" CHECK (j->'$.k'>0 OR j->>'$.k'<>')') NOT NULL DEFAULT (lower('A)') || ')('), \
+         junk TEXT, pad TEXT, CONSTRAINT junk CHECK (id IN (1, 2)))",
+    ))?;
+    connection.execute(&QueryRequest::new(
+        "INSERT INTO t VALUES (1, '{\"k\":2}', 'x', 'p')",
+    ))?;
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&drop_and_retype_pad("t", "junk"))?
+        .execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "t")?,
+        Value::Text(
+            "CREATE TABLE \"t\" (id INTEGER PRIMARY KEY, \
+             j TEXT CONSTRAINT \"my check\" CHECK (j->'$.k'>0 OR j->>'$.k'<>')') NOT NULL DEFAULT (lower('A)') || ')('), \
+             pad VARCHAR(8), CONSTRAINT junk CHECK (id IN (1, 2)))"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(&*connection, "SELECT id, j, pad FROM t")?,
+        vec![vec![
+            Value::Int(1),
+            Value::Text("{\"k\":2}".to_string()),
+            Value::Text("p".to_string()),
+        ]]
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_refuses_schema_qualified_and_bracketed_check_references() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (main.t.[legacy] IS NULL OR a > 0), legacy TEXT, pad TEXT); \
+         INSERT INTO t VALUES (1, 1, NULL, 'p')",
+    ))?;
+    assert_refused_and_unchanged(
+        &*connection,
+        &drop_and_retype_pad("t", "legacy"),
+        "SQLite rebuild found known dependency: CHECK constraint on main.t.a uses selected column legacy",
+    )
+}
+
+#[test]
+fn sqlite_rebuild_sets_a_literal_over_a_named_expression_default() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, d INTEGER CONSTRAINT dd DEFAULT ((1 + 2) * 3) CHECK (a < 100)); \
+         INSERT INTO t VALUES (1, 1, 3)",
+    ))?;
+    let request = TableAlterRequest {
+        table: TableRef::new("t"),
+        operations: vec![TableAlterOperation::AlterColumn {
+            name: "d".to_string(),
+            new_type: None,
+            nullable: None,
+            default: Some(OwnedDefaultSpec::Set("7".to_string())),
+        }],
+        expected_before: Vec::new(),
+    };
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&request)?
+        .execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "t")?,
+        Value::Text(
+            "CREATE TABLE \"t\" (id INTEGER PRIMARY KEY, a INTEGER, d INTEGER CONSTRAINT dd DEFAULT 7 CHECK (a < 100))"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(&*connection, "SELECT * FROM t")?,
+        vec![vec![Value::Int(1), Value::Int(1), Value::Int(3)]]
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_accepts_default_expressions_padded_inside_their_parentheses()
+-> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, d INTEGER DEFAULT ( (1) ), s TEXT DEFAULT ( ')' || '(' ), pad TEXT, junk TEXT); \
+         INSERT INTO t (id, pad, junk) VALUES (1, 'p', 'x')",
+    ))?;
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&drop_and_retype_pad("t", "junk"))?
+        .execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "t")?,
+        Value::Text(
+            "CREATE TABLE \"t\" (id INTEGER PRIMARY KEY, d INTEGER DEFAULT ( (1) ), s TEXT DEFAULT ( ')' || '(' ), pad VARCHAR(8))"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(&*connection, "SELECT id, d, s, pad FROM t")?,
+        vec![vec![
+            Value::Int(1),
+            Value::Int(1),
+            Value::Text(")(".to_string()),
+            Value::Text("p".to_string()),
+        ]]
+    );
+    Ok(())
+}
