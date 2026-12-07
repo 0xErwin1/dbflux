@@ -1285,7 +1285,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                 kind: TokenKind::Word,
                 span: start..index,
             });
-        } else if b"(),.;+-".contains(&byte) {
+        } else if b"(),.;+-".contains(&byte) && !bytes.get(index..).is_some_and(is_arrow_operator) {
             tokens.push(Token {
                 kind: TokenKind::Symbol(byte as char),
                 span: index..index + 1,
@@ -1304,7 +1304,14 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
+fn is_arrow_operator(rest: &[u8]) -> bool {
+    rest.starts_with(b"->")
+}
+
 fn operator_length(rest: &[u8]) -> Option<usize> {
+    if is_arrow_operator(rest) {
+        return Some(if rest.get(2) == Some(&b'>') { 3 } else { 2 });
+    }
     match (rest.first()?, rest.get(1)) {
         (b'<', Some(b'=' | b'>' | b'<'))
         | (b'>', Some(b'=' | b'>'))
@@ -1872,6 +1879,32 @@ mod tests {
                 "a", ">=", "b", "<=", "c", "<>", "d", "!=", "e", "==", "f", "=", "g", "<", "h",
                 ">", "i", "||", "j", "<<", "k", ">>", "l", "&", "m", "|", "n", "~", "o", "*", "p",
                 "/", "q", "%", "r"
+            ]
+        );
+    }
+
+    #[test]
+    fn tokenizes_json_arrow_operators_as_single_tokens_and_keeps_signed_numbers() {
+        let source = "a -> '$.x' ->> '$.y' - -1 + -b";
+        let tokens = super::tokenize(source).expect("arrow operators should tokenize");
+        let texts = tokens
+            .iter()
+            .map(|token| (token.text(source), token.kind.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            [
+                ("a", super::TokenKind::Word),
+                ("->", super::TokenKind::Operator),
+                ("'$.x'", super::TokenKind::String),
+                ("->>", super::TokenKind::Operator),
+                ("'$.y'", super::TokenKind::String),
+                ("-", super::TokenKind::Symbol('-')),
+                ("-", super::TokenKind::Symbol('-')),
+                ("1", super::TokenKind::Word),
+                ("+", super::TokenKind::Symbol('+')),
+                ("-", super::TokenKind::Symbol('-')),
+                ("b", super::TokenKind::Word),
             ]
         );
     }
