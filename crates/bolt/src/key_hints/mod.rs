@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    Action, AnyElement, App, Context, Div, FontWeight, Global, Keystroke, Pixels, SharedString,
-    Stateful, Subscription, Task, Window, div, px,
+    Action, AnyElement, App, Context, Div, Entity, FontWeight, Global, Keystroke, Pixels, Render,
+    SharedString, Stateful, Subscription, Task, Window, div, px,
 };
 use gpui_component::{ActiveTheme, IconName};
 
@@ -516,6 +516,60 @@ impl KeyHints {
         let entity = cx.entity();
         window.set_pending_input_timeout_paused(&entity, false, cx);
         cx.notify();
+    }
+}
+
+/// Which of the hints' two slots a [`KeyHintsView`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyHintSlot {
+    /// The Island and Corner surface, laid over the document area.
+    Document,
+    /// The Bar band, above the status bar.
+    Bar,
+}
+
+/// A view that draws one slot of a [`KeyHints`] entity.
+///
+/// It observes the hints and notifies itself, so a hint change re-renders
+/// this view alone instead of the view that hosts the slot.
+pub struct KeyHintsView {
+    hints: Entity<KeyHints>,
+    slot: KeyHintSlot,
+    _subscription: Subscription,
+}
+
+impl KeyHintsView {
+    /// Draws `slot` of `hints`, re-rendering whenever `hints` notifies.
+    pub fn new(hints: Entity<KeyHints>, slot: KeyHintSlot, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&hints, |_, _, cx| cx.notify());
+        Self {
+            hints,
+            slot,
+            _subscription: subscription,
+        }
+    }
+
+    /// The hints this view draws a slot of.
+    pub fn hints(&self) -> &Entity<KeyHints> {
+        &self.hints
+    }
+}
+
+impl Render for KeyHintsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hints = self.hints.read(cx);
+        match self.slot {
+            // The overlay stretches over its parent with `inset_0`, so it
+            // needs a sized parent of its own: the host lays this view out
+            // from a fixed box and gives it no parent to stretch to.
+            KeyHintSlot::Document => div()
+                .size_full()
+                .children(hints.document_overlay(window, cx))
+                .into_any_element(),
+            KeyHintSlot::Bar => hints
+                .bar(window, cx)
+                .unwrap_or_else(|| div().into_any_element()),
+        }
     }
 }
 

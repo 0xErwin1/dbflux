@@ -102,6 +102,10 @@ impl LoginModal {
         }));
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn apply_pipeline_state(
         &mut self,
         profile_name: &str,
