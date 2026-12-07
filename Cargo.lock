@@ -3952,6 +3952,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_sync_protocol"
+version = "0.13.0-dev.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "dbflux_telemetry"
 version = "0.13.0-dev.0"
 dependencies = [
