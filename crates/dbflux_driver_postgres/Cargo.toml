@@ -30,6 +30,7 @@ urlencoding = "2"
 uuid = { workspace = true }
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tokio.workspace = true
 dbflux_test_support.workspace = true
 

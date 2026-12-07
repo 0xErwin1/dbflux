@@ -74,10 +74,16 @@ async fn sign(
         .auth_token(config)
         .await
         .map(|token| SecretString::from(token.to_string()))
-        .map_err(|_| {
-            DbError::connection_failed(
-                "Could not sign the RDS IAM token. Check the AWS credentials, session and region.",
-            )
+        .map_err(|error| {
+            let profile = endpoint
+                .profile_name
+                .as_deref()
+                .unwrap_or("default credential chain");
+            // Credential-process stderr can contain secrets. Show the SDK's error category
+            // without traversing provider-specific sources.
+            DbError::connection_failed(format!(
+                "Could not sign the RDS IAM token ({profile}): {error}"
+            ))
         })
 }
 

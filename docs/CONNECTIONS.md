@@ -213,7 +213,7 @@ In a build with PostgreSQL and AWS support, select **AWS RDS IAM** under **Main 
 
 For a private endpoint, select **AWS SSM** on **Access** and set its remote port to the database port. DBFlux dials the local forwarding port but signs the real RDS endpoint and verifies its TLS hostname. Select **verify-full** to expose the root CA field if you need to supply the RDS CA bundle. IAM always requires verified TLS. The SDK generates a fresh token for each new database connection. Starting an SSM tunnel still uses the existing Session Manager plugin and AWS CLI.
 
-The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database.
+The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database. For standard RDS hostnames, DBFlux infers the signing region from the endpoint when this option is absent.
 
 ```text
 postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
@@ -482,9 +482,7 @@ switches between them.
   fields are ignored; with it **off**, the fields are used.
 - A password embedded in a URI is extracted and stored separately (in the
   keyring when you save it), not kept in the URI text.
-- When you connect through an SSH/proxy/SSM tunnel, DBFlux always uses the
-  field-based config (rewritten to `127.0.0.1:<local port>`), even if you typed a
-  URI.
+- SSH, proxy and SSM tunnels normally rewrite the field-based config to the local forwarding address. With RDS IAM over SSM, DBFlux retains the endpoint from the fields or URI for signing and TLS verification and uses the local port only for the socket.
 
 ---
 

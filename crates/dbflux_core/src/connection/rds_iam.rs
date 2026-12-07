@@ -40,17 +40,28 @@ impl ConnectionProfile {
     pub fn bind_database_auth_profile(
         &mut self,
         access_auth: Option<&AuthProfile>,
-        lookup: impl FnOnce(uuid::Uuid) -> Option<AuthProfile>,
-    ) -> Result<(), DbError> {
+        profiles: &[AuthProfile],
+    ) -> Result<Option<AuthProfile>, DbError> {
         if !self.uses_rds_iam() {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(id) = self.auth_profile_id
-            && !access_auth.is_some_and(|a| a.id == id)
+            && access_auth.is_none_or(|auth| auth.id != id)
         {
-            return self.bind_rds_iam_profile(lookup(id).as_ref());
+            let database_auth = profiles.iter().find(|auth| auth.id == id);
+            self.bind_rds_iam_profile(database_auth)?;
+            return Ok(database_auth.cloned());
         }
-        self.bind_rds_iam_profile(access_auth)
+        // An explicit URI identity takes precedence over an implicit SSM identity.
+        let uri_selects_profile = matches!(
+            &self.config,
+            DbConfig::Postgres { use_uri: true, uri: Some(uri), .. }
+                if RdsIamEndpoint::parse_uri(uri)?.profile_name.is_some()
+        );
+        if self.auth_profile_id.is_some() || !uri_selects_profile {
+            self.bind_rds_iam_profile(access_auth)?;
+        }
+        Ok(None)
     }
 
     fn bind_rds_iam_profile(&mut self, auth: Option<&AuthProfile>) -> Result<(), DbError> {
@@ -72,17 +83,8 @@ impl ConnectionProfile {
             ));
         }
         let name = auth
-            .fields
-            .get("profile_name")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&auth.name)
-            .trim();
-        if name.is_empty() {
-            return Err(invalid(
-                "The selected AWS auth profile has no SDK profile name.",
-            ));
-        }
+            .aws_profile_name()
+            .ok_or_else(|| invalid("The selected AWS auth profile has no SDK profile name."))?;
         self.rds_iam_runtime.profile_name = Some(name.to_owned());
         self.rds_iam_runtime.region = auth
             .fields
@@ -151,7 +153,9 @@ impl ConnectionProfile {
             endpoint.profile_name = Some(name.clone());
         }
         if endpoint.region.is_none() {
-            endpoint.region.clone_from(&self.rds_iam_runtime.region);
+            endpoint.region = rds_region(&endpoint.host)
+                .map(str::to_owned)
+                .or_else(|| self.rds_iam_runtime.region.clone());
         }
         if self.config.has_ssh_tunnel() || self.proxy_profile_id.is_some() {
             return Err(invalid("RDS IAM supports direct and AWS SSM access."));
@@ -178,6 +182,19 @@ impl ConnectionProfile {
             self.config.redirect_to_tunnel(port);
         }
     }
+}
+
+/// RDS uses region.rds in the standard partitions and rds.region in China.
+fn rds_region(host: &str) -> Option<&str> {
+    let prefix = host
+        .strip_suffix(".amazonaws.com.cn")
+        .or_else(|| host.strip_suffix(".amazonaws.com"))?;
+    let (_, region) = if let Some(prefix) = prefix.strip_suffix(".rds") {
+        prefix.rsplit_once('.')?
+    } else {
+        prefix.rsplit_once(".rds.")?
+    };
+    (!region.contains('.') && region.contains('-')).then_some(region)
 }
 
 fn invalid(message: &str) -> DbError {
@@ -310,6 +327,72 @@ mod tests {
             params.insert("remote_port".into(), "5432".into());
         }
         assert!(p.rds_iam_endpoint().is_err());
+    }
+
+    #[test]
+    fn rds_iam_region_uses_the_database_endpoint_ahead_of_credential_defaults() {
+        let mut p = profile();
+        p.rds_iam_runtime.region = Some("us-east-1".into());
+        if let DbConfig::Postgres {
+            use_uri,
+            host,
+            user,
+            ..
+        } = &mut p.config
+        {
+            *use_uri = false;
+            *host = "instance.xyz.eu-west-1.rds.amazonaws.com".into();
+            *user = "reader".into();
+        }
+        assert_eq!(
+            p.rds_iam_endpoint().unwrap().region.as_deref(),
+            Some("eu-west-1")
+        );
+        assert_eq!(
+            rds_region("instance.xyz.rds.cn-north-1.amazonaws.com.cn"),
+            Some("cn-north-1")
+        );
+        assert_eq!(rds_region("alias.internal.example"), None);
+    }
+
+    #[test]
+    fn rds_iam_authenticates_a_distinct_database_profile_once() {
+        let access = AuthProfile::new("ssm", "aws-sso", HashMap::new());
+        let database = AuthProfile::new("reader", "aws-sso", HashMap::new());
+        let mut p = profile();
+        p.auth_profile_id = Some(database.id);
+        let extra = p
+            .bind_database_auth_profile(Some(&access), std::slice::from_ref(&database))
+            .unwrap()
+            .unwrap();
+        assert_eq!(extra.id, database.id);
+        assert_eq!(
+            p.rds_iam_endpoint().unwrap().profile_name.as_deref(),
+            Some("reader")
+        );
+        assert!(
+            p.bind_database_auth_profile(Some(&database), &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rds_iam_uri_identity_takes_precedence_over_the_access_profile() {
+        let mut p = profile();
+        if let DbConfig::Postgres { uri: Some(uri), .. } = &mut p.config {
+            uri.push_str("&awsProfile=reader");
+        }
+        let access = AuthProfile::new("ssm", "aws-sso", HashMap::new());
+        assert!(
+            p.bind_database_auth_profile(Some(&access), &[])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            p.rds_iam_endpoint().unwrap().profile_name.as_deref(),
+            Some("reader")
+        );
     }
 
     #[test]

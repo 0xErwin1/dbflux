@@ -327,7 +327,7 @@ fn read_saved_secret(
 /// Everything the edit dialog reads from the keyring when it opens. Each read
 /// is independent, so one failure does not hide what the others returned.
 struct SavedSecrets {
-    password: SecretRead,
+    password: Option<SecretRead>,
     /// The profile's inline SSH secret; `None` when the profile has no inline tunnel.
     ssh: Option<SecretRead>,
     /// The bound tunnel profile's secret; `None` when no tunnel saves one.
@@ -341,11 +341,8 @@ fn read_saved_secrets(
     tunnel: Option<&SshTunnelProfile>,
 ) -> SavedSecrets {
     SavedSecrets {
-        password: if profile.generates_database_password() {
-            Ok(None)
-        } else {
-            read_saved_secret(secret_store, &profile.secret_ref())
-        },
+        password: (!profile.generates_database_password())
+            .then(|| read_saved_secret(secret_store, &profile.secret_ref())),
         ssh: profile
             .config
             .ssh_tunnel()
@@ -1787,7 +1784,8 @@ impl ConnectionManagerWindow {
         let mut failures: Vec<(&str, dbflux_core::DbError)> = Vec::new();
 
         match secrets.password {
-            Ok(password) => {
+            None => self.form.stored_password = StoredPassword::Unreadable,
+            Some(Ok(password)) => {
                 self.form.stored_password = StoredPassword::Known;
 
                 // A password that lives behind another source (env, file, ...)
@@ -1815,7 +1813,7 @@ impl ConnectionManagerWindow {
                     self.sync_fields_to_uri(window, cx);
                 }
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 // Unreadable either way, so saving cannot delete an entry the
                 // form never saw; only a profile whose password lives in the
                 // keyring has a failure worth reporting.
@@ -3535,6 +3533,12 @@ impl ConnectionManagerWindow {
         self.form.syncing_uri = true;
 
         for (field_id, value) in &parsed {
+            if driver.connection_form_flags().contains(&field_id.as_str()) {
+                self.form
+                    .checkbox_states
+                    .insert(field_id.clone(), value == "true");
+                continue;
+            }
             // `password` lives on its own InputState outside the
             // driver_inputs map (so it can flow through the secret
             // pipeline), so route it explicitly. Without this branch the

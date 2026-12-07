@@ -1008,6 +1008,13 @@ impl DbDriver for PostgresDriver {
                 "use_uri".to_string(),
                 if *use_uri { "true" } else { "" }.to_string(),
             );
+            if *use_uri
+                && uri
+                    .as_deref()
+                    .is_some_and(dbflux_core::RdsIamEndpoint::requested_in_uri)
+            {
+                values.insert("rds_iam".into(), "true".into());
+            }
             values.insert("uri".to_string(), uri.clone().unwrap_or_default());
             values.insert("host".to_string(), host.clone());
             values.insert("port".to_string(), port.to_string());
@@ -1086,6 +1093,9 @@ impl DbDriver for PostgresDriver {
             .or_else(|| uri.strip_prefix("postgres://"))?;
 
         let mut values = HashMap::new();
+        if dbflux_core::RdsIamEndpoint::requested_in_uri(uri) {
+            values.insert("rds_iam".into(), "true".into());
+        }
         let (credentials, host_part) = if let Some(at_pos) = stripped.rfind('@') {
             (&stripped[..at_pos], &stripped[at_pos + 1..])
         } else {
@@ -1337,7 +1347,7 @@ where
 fn connect_postgres(
     params: &PostgresConnectParams,
     notices: &NoticeBuffer,
-) -> Result<Client, DbError> {
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
     let ssl_mode = parse_pg_sslmode(params.ssl_mode);
 
     let conn_string = with_client_identity(&with_keyword_sslmode(
@@ -1351,24 +1361,36 @@ fn connect_postgres(
         ssl_mode,
     ));
 
+    connect_with_tls_policy(&conn_string, ssl_mode, params.tls_files, notices, |error| {
+        format_pg_error(error, params.host, params.port)
+    })
+}
+
+/// Cancellation opens a new socket. Retain the connector that established the session
+/// so the cancel packet uses the same trust roots and hostname verification.
+fn connect_with_tls_policy(
+    uri: &str,
+    ssl_mode: PgSslMode,
+    files: &PgTlsFiles,
+    notices: &NoticeBuffer,
+    map_error: impl Fn(&postgres::Error) -> DbError,
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
+    let plaintext = || {
+        connect_client(uri, NoTls, notices)
+            .map(|client| (client, None))
+            .map_err(|error| map_error(&error))
+    };
     if ssl_mode == PgSslMode::Disable {
-        return connect_client(&conn_string, NoTls, notices)
-            .map_err(|e| format_pg_error(&e, params.host, params.port));
+        return plaintext();
     }
-
-    let tls = MakeTlsConnector::new(build_tls_connector(
-        ssl_mode.tls_verification(),
-        params.tls_files,
-    )?);
-
-    match connect_client(&conn_string, tls, notices) {
-        Ok(client) => Ok(client),
-        Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
-            log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
-            connect_client(&conn_string, NoTls, notices)
-                .map_err(|e| format_pg_error(&e, params.host, params.port))
+    let tls = MakeTlsConnector::new(build_tls_connector(ssl_mode.tls_verification(), files)?);
+    match connect_client(uri, tls.clone(), notices) {
+        Ok(client) => Ok((client, Some(tls))),
+        Err(error) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&error) => {
+            log::info!("[SSL] TLS negotiation failed ({error}), retrying without TLS (prefer)");
+            plaintext()
         }
-        Err(e) => Err(format_pg_error(&e, params.host, params.port)),
+        Err(error) => Err(map_error(&error)),
     }
 }
 
@@ -1398,41 +1420,10 @@ impl PostgresDriver {
         let (uri, tls_files) = take_uri_tls_files(&uri);
         let notices = NoticeBuffer::default();
 
-        if ssl_mode == PgSslMode::Disable {
-            let mut client = connect_client(&uri, NoTls, &notices)
-                .map_err(|e| format_pg_uri_error(&e, base_uri))?;
-
-            let cancel_token = client.cancel_token();
-            log::info!("[CONNECT] PostgreSQL connection established via URI");
-
-            let selected_schema = SelectedSchemaSession::capture(&mut client);
-
-            return Ok(Box::new(PostgresConnection {
-                client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
-                notices,
-                ssh_tunnel: None,
-                cancel_token,
-                active_query: Arc::new(RwLock::new(None)),
-                cancel_state: Arc::default(),
-                selected_schema,
-            }));
-        }
-
-        let tls = MakeTlsConnector::new(build_tls_connector(
-            ssl_mode.tls_verification(),
-            &tls_files,
-        )?);
-
-        let mut client = match connect_client(&uri, tls, &notices) {
-            Ok(c) => c,
-            Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
-                log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
-                connect_client(&uri, NoTls, &notices)
-                    .map_err(|e| format_pg_uri_error(&e, base_uri))?
-            }
-            Err(e) => return Err(format_pg_uri_error(&e, base_uri)),
-        };
-
+        let (mut client, cancel_tls) =
+            connect_with_tls_policy(&uri, ssl_mode, &tls_files, &notices, |error| {
+                format_pg_uri_error(error, base_uri)
+            })?;
         let cancel_token = client.cancel_token();
         log::info!("[CONNECT] PostgreSQL connection established via URI");
 
@@ -1443,6 +1434,7 @@ impl PostgresDriver {
             notices,
             ssh_tunnel: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1462,7 +1454,7 @@ impl PostgresDriver {
         );
 
         let notices = NoticeBuffer::default();
-        let mut client = connect_postgres(params, &notices)?;
+        let (mut client, cancel_tls) = connect_postgres(params, &notices)?;
 
         let cancel_token = client.cancel_token();
         log::info!("Successfully connected to {}:{}", params.host, params.port);
@@ -1474,6 +1466,7 @@ impl PostgresDriver {
             notices,
             ssh_tunnel: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1503,7 +1496,7 @@ impl PostgresDriver {
         let phase_start = Instant::now();
 
         let notices = NoticeBuffer::default();
-        let mut client = connect_postgres(
+        let (mut client, cancel_tls) = connect_postgres(
             &PostgresConnectParams {
                 host: "127.0.0.1",
                 port: local_port,
@@ -1538,6 +1531,7 @@ impl PostgresDriver {
             notices,
             ssh_tunnel: Some(tunnel),
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1651,6 +1645,7 @@ pub struct PostgresConnection {
     #[allow(dead_code)]
     ssh_tunnel: Option<SshTunnel>,
     cancel_token: PgCancelToken,
+    cancel_tls: Option<MakeTlsConnector>,
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_state: Arc<CancelState>,
     selected_schema: SelectedSchemaSession,
@@ -1659,6 +1654,7 @@ pub struct PostgresConnection {
 struct PostgresCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_token: PgCancelToken,
+    cancel_tls: Option<MakeTlsConnector>,
     cancel_state: Arc<CancelState>,
 }
 
@@ -1672,7 +1668,12 @@ impl QueryCancelHandle for PostgresCancelHandle {
         // Checked again under the marker: the statement read above may have
         // ended, and a later one must not be cancelled in its place.
         cancel_while_running(&self.active_query, &QueryHandle { id: query_id }, || {
-            send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
+            send_cancel(
+                &self.cancel_token,
+                self.cancel_tls.as_ref(),
+                &self.cancel_state,
+                query_id,
+            )?;
             log::info!("[CANCEL] PostgreSQL cancel request sent");
             Ok(())
         })
@@ -1707,11 +1708,15 @@ fn running_query_id(active_query: &RwLock<Option<Uuid>>) -> Result<Option<Uuid>,
 /// cancel touched.
 fn send_cancel(
     cancel_token: &PgCancelToken,
+    tls: Option<&MakeTlsConnector>,
     state: &CancelState,
     query_id: Uuid,
 ) -> Result<(), DbError> {
     let send = state.begin_send(query_id);
-    let sent = cancel_token.cancel_query(NoTls);
+    let sent = match tls {
+        Some(tls) => cancel_token.cancel_query(tls.clone()),
+        None => cancel_token.cancel_query(NoTls),
+    };
     state.finish_send(send, sent.is_ok());
 
     sent.map_err(|e| {
@@ -2453,7 +2458,12 @@ impl Connection for PostgresConnection {
         cancel_while_running(&self.active_query, query, || {
             log::info!("[CANCEL] Sending cancel request for query {}", query.id);
 
-            send_cancel(&self.cancel_token, &self.cancel_state, query.id)
+            send_cancel(
+                &self.cancel_token,
+                self.cancel_tls.as_ref(),
+                &self.cancel_state,
+                query.id,
+            )
         })
     }
 
@@ -2461,6 +2471,7 @@ impl Connection for PostgresConnection {
         Arc::new(PostgresCancelHandle {
             active_query: self.active_query.clone(),
             cancel_token: self.cancel_token.clone(),
+            cancel_tls: self.cancel_tls.clone(),
             cancel_state: self.cancel_state.clone(),
         })
     }

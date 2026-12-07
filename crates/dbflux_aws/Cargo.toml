@@ -19,7 +19,7 @@ workspace = true
 rds-iam = ["dep:aws-sdk-rds", "dep:urlencoding"]
 
 [dependencies]
-urlencoding = { version = "2", optional = true }
+urlencoding = { workspace = true, optional = true }
 aws-sdk-rds = { version = "1", default-features = false, optional = true }
 dbflux_core = { path = "../dbflux_core" }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }

@@ -263,7 +263,11 @@ impl ConnectionManagerWindow {
             }
         }
 
-        let uses_dynamic_auth_sources = self.collect_value_refs(cx).values().any(|value_ref| {
+        let retained_refs = self
+            .build_profile(cx)
+            .map(|p| p.value_refs)
+            .unwrap_or_else(|| self.collect_value_refs(cx));
+        let uses_dynamic_auth_sources = retained_refs.values().any(|value_ref| {
             matches!(
                 value_ref,
                 ValueRef::Secret { .. } | ValueRef::Parameter { .. } | ValueRef::Auth { .. }
@@ -4110,6 +4114,57 @@ mod tests {
                 .uses_rds_iam())
                 .unwrap()
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_uri_edit_preserves_iam_and_an_unread_keyring_entry() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = postgres_profile("IAM reader");
+        if let DbConfig::Postgres { uri, use_uri, .. } = &mut profile.config {
+            *use_uri = true;
+            *uri = Some("postgres://reader@db.example/app?dbfluxAuth=rds-iam".into());
+        }
+        fixture.seed(&profile, "previous password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        let form = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        form.update(&mut cx, |manager, window, cx| {
+            assert_eq!(manager.form.stored_password, StoredPassword::Unreadable);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+            manager.form.checkbox_states.insert("rds_iam".into(), false);
+            manager.form.checkbox_states.insert("use_uri".into(), false);
+            manager.sync_uri_to_fields(window, cx);
+            manager
+                .form
+                .password_value_source_selector
+                .update(cx, |selector, cx| {
+                    selector.set_value_ref(
+                        Some(&ValueRef::secret("aws", "ignored", None)),
+                        window,
+                        cx,
+                    );
+                });
+            assert!(
+                manager.validate_form(true, cx),
+                "{:?}",
+                manager.validation_errors
+            );
+            let rebuilt = manager.build_profile(cx).unwrap();
+            assert!(rebuilt.uses_rds_iam());
+            assert!(!rebuilt.value_refs.contains_key("password"));
+            manager.save_profile(window, cx);
+        })
+        .unwrap();
+        assert_eq!(
+            fixture.saved(&profile).as_deref(),
+            Some("previous password")
+        );
+        assert!(window_is_closed(&form, &mut cx));
     }
 
     /// The read-only toggle is a ring stop: Enter flips it, the saved profile

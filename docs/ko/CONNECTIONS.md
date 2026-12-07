@@ -199,6 +199,18 @@ SSH 터널은 두 가지 방식으로 사용할 수 있습니다:
 > 전용**으로 표시됩니다 — 여기서는 선택만 할 수 있고 편집할 수 없으므로 AWS
 > 파일을 직접 편집하세요.
 
+### Amazon RDS의 PostgreSQL에 IAM으로 연결
+
+PostgreSQL과 AWS를 지원하는 빌드에서 **Main → Authentication → AWS RDS IAM**을 선택합니다. 실제 RDS 엔드포인트, 포트, 데이터베이스 이름과 IAM 인증이 활성화된 데이터베이스 사용자 이름을 입력하고 비밀번호는 비워 둡니다. **Access**에서 서명에 사용할 AWS SSO 또는 공유 자격 증명 프로필을 선택합니다. 직접 연결에서 프로필을 선택하지 않으면 AWS SDK의 기본 자격 증명 및 리전 체인을 사용합니다.
+
+프라이빗 엔드포인트에는 **Access → AWS SSM**을 선택하고 원격 포트를 데이터베이스 포트로 설정합니다. DBFlux는 로컬 포트로 연결하고 실제 RDS 엔드포인트로 토큰을 서명하고 TLS 호스트 이름을 검증합니다. IAM은 항상 TLS 검증을 수행합니다. RDS CA 번들이 필요하면 **verify-full**을 선택하여 루트 인증서 경로를 입력합니다. SDK는 새 연결마다 토큰을 생성합니다. SSM 터널을 열려면 AWS CLI와 Session Manager 플러그인이 필요합니다.
+
+URI 예시는 다음과 같습니다. DBFlux 인증 프로필을 선택했다면 `awsProfile`을 생략합니다. 선택 사항인 `awsRegion`은 데이터베이스가 있는 리전입니다. 이 값을 생략하면 표준 RDS 호스트 이름에서 서명 리전을 가져옵니다.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
 ### AWS SSO 프로필 만들기
 
 폼은 공급자가 주도합니다. AWS SSO에서는 다음을 입력합니다:
@@ -451,8 +463,7 @@ Connection Manager의 **Import connections**는 연결 번들 파일을 읽습�
   무시됩니다; **꺼져** 있으면 필드가 사용됩니다.
 - URI에 포함된 비밀번호는 추출되어 별도로 저장되며(저장하면 키링에 저장됨)
   URI 텍스트에는 유지되지 않습니다.
-- SSH/프록시/SSM 터널을 통해 연결하면 URI를 입력했더라도 DBFlux는 항상 필드
-  기반 설정(`127.0.0.1:<local port>`로 재작성됨)을 사용합니다.
+- SSH, 프록시 또는 SSM 터널에서는 로컬 주소로 바꾼 필드 기반 설정을 사용합니다. RDS IAM과 SSM을 함께 쓰면 URI 또는 필드의 실제 엔드포인트로 토큰을 서명하고 TLS를 검증하며, 소켓 연결에만 로컬 포트를 사용합니다.
 
 ---
 

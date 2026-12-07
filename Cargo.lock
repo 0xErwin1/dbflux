@@ -3611,6 +3611,7 @@ dependencies = [
  "native-tls",
  "postgres",
  "postgres-native-tls",
+ "rustls",
  "ryu",
  "serde_json",
  "tokio",

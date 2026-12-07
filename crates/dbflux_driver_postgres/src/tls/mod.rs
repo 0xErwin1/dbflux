@@ -6,6 +6,8 @@ use dbflux_core::DbError;
 use native_tls::{Certificate, Identity, TlsConnector};
 
 #[cfg(test)]
+pub(crate) mod test_identity;
+#[cfg(test)]
 mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

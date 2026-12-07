@@ -11,6 +11,7 @@ Advanced open-source relational database.
 
 ## Features
 
+- Amazon RDS IAM authentication generates a fresh AWS SDK token for each connection.
 - PostgreSQL relational driver with SQL query execution and schema discovery.
 - Native console (`NATIVE_CONSOLE`): tables dock a console, and a database's sidebar menu opens one in its own tab, that runs one SQL statement line at a time through `Connection::execute` with the editor's validation, dangerous-query confirmation, audit rows and query history. The driver enforces `QueryRequest::limit` (`REQUEST_ROW_LIMIT`), so console commands carry the editor row limit.
 - Supports schemas, tables, views, indexes, foreign keys, check constraints, unique constraints, and custom types.
@@ -68,6 +69,7 @@ Exposes tabular snapshots of running server state:
 
 ## Limitations
 
+- RDS IAM requires AWS build support and TLS with hostname verification. It supports direct connections and AWS SSM tunnels.
 - A row-limited single statement that returns rows stops reading at the limit: it runs in a transaction the driver opens and commits, and fetches one row past the limit through a portal, so the server stops producing rows there and the result is flagged as truncated only when rows remain. An error the statement would raise in a later row is not reported. Mutations with `RETURNING` still complete all effects. `CALL`, statements inside an open transaction, and row-limited batches cap retained rows only, not server work, network traffic, or execution time. To detect an open transaction the driver first runs `SELECT transaction_timestamp() = statement_timestamp()`, which raises no error.
 - Row limits on instance metrics and inspectors are rejected before dispatch. Unbounded batches retain their buffered behavior.
 - A row-limited batch refuses, before any statement runs, `PREPARE TRANSACTION`, and a `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, or chained `COMMIT`/`ROLLBACK` that follows statements outside an explicit transaction. PostgreSQL rejects those inside its implicit transaction block, while the transaction the driver opens would accept them.

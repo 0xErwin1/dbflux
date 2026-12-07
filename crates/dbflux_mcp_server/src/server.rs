@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use dbflux_core::access::{AccessHandle, AccessKind, AccessManager};
-use dbflux_core::auth::SharedDynAuthProvider;
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::values::{CompositeValueResolver, ValueCache, ValueRef};
 use dbflux_core::{
@@ -1558,18 +1557,10 @@ impl McpConnectionFactory {
             })
             .or(profile.auth_profile_id);
 
-        let auth_profile = {
-            let auth_profiles = self.state.auth_profile_manager.read().await;
-            let selected = selected_auth_profile_id
-                .and_then(|id| auth_profiles.items.iter().find(|p| p.id == id && p.enabled));
-            profile
-                .bind_database_auth_profile(selected, |id| {
-                    auth_profiles.items.iter().find(|p| p.id == id).cloned()
-                })
-                .map_err(|error| error.to_string())?;
-            selected.cloned()
-        };
-
+        let profiles = self.state.auth_profile_manager.read().await.items.clone();
+        let auth_profile = selected_auth_profile_id
+            .and_then(|id| profiles.iter().find(|p| p.id == id && p.enabled))
+            .cloned();
         let uses_managed_access = matches!(profile.access_kind, Some(AccessKind::Managed { .. }));
         if uses_managed_access && auth_profile.is_none() {
             return Err(
@@ -1600,35 +1591,24 @@ impl McpConnectionFactory {
             );
         }
 
-        let (auth_profile, auth_provider) = if let Some(profile) = auth_profile {
+        let resolve = |auth: dbflux_core::AuthProfile| {
             let provider = self
                 .state
                 .auth_provider_registry
-                .get(&profile.provider_id)
-                .cloned()
-                .ok_or_else(|| {
-                    format!("Auth provider '{}' is not available", profile.provider_id)
-                })?;
-
-            let profile_registry_snapshot: Vec<dbflux_core::auth::AuthProfile> = {
-                let manager = self.state.auth_profile_manager.read().await;
-                manager.items.clone()
-            };
-            let expanded = dbflux_core::auth::expand_auth_profile_refs(
-                &profile,
-                provider.form_def(),
-                &|target_id| {
-                    profile_registry_snapshot
-                        .iter()
-                        .find(|p| p.id == *target_id)
-                        .cloned()
-                },
-            );
-
-            (Some(expanded), Some(SharedDynAuthProvider::boxed(provider)))
-        } else {
-            (None, None)
+                .get(&auth.provider_id)
+                .cloned();
+            dbflux_core::pipeline::PipelineAuth::resolve(auth, &profiles, provider)
         };
+        let database_auth = profile
+            .bind_database_auth_profile(auth_profile.as_ref(), &profiles)
+            .map_err(|error| error.to_string())?
+            .map(resolve)
+            .transpose()?;
+        let (auth_profile, auth_provider) = auth_profile
+            .map(resolve)
+            .transpose()?
+            .map(|auth| (auth.profile, auth.provider))
+            .unzip();
 
         let mut resolver = CompositeValueResolver::new(Arc::new(ValueCache::new(
             std::time::Duration::from_secs(300),
@@ -1640,7 +1620,8 @@ impl McpConnectionFactory {
         #[cfg(feature = "aws")]
         let aws_profile_name = auth_profile
             .as_ref()
-            .and_then(|profile| profile.fields.get("profile_name").cloned());
+            .and_then(|profile| profile.aws_profile_name())
+            .map(str::to_owned);
 
         let access_manager: Arc<dyn AccessManager> = Arc::new(McpAccessManager::new(
             #[cfg(feature = "aws")]
@@ -1653,6 +1634,7 @@ impl McpConnectionFactory {
             profile,
             auth_provider,
             auth_profile,
+            database_auth,
             resolver,
             access_manager,
             cancel: CancelToken::new(),

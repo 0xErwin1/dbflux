@@ -159,6 +159,30 @@ impl std::error::Error for PipelineError {
 // PipelineInput / PipelineOutput
 // ---------------------------------------------------------------------------
 
+/// A provider paired with the profile it authenticates, with profile references expanded.
+pub struct PipelineAuth {
+    pub profile: AuthProfile,
+    pub provider: Box<dyn DynAuthProvider>,
+}
+
+impl PipelineAuth {
+    pub fn resolve(
+        profile: AuthProfile,
+        profiles: &[AuthProfile],
+        provider: Option<Arc<dyn DynAuthProvider>>,
+    ) -> Result<Self, String> {
+        let provider = provider
+            .ok_or_else(|| format!("Auth provider '{}' is not available", profile.provider_id))?;
+        let profile = crate::auth::expand_auth_profile_refs(&profile, provider.form_def(), &|id| {
+            profiles.iter().find(|p| p.id == *id).cloned()
+        });
+        Ok(Self {
+            profile,
+            provider: crate::auth::SharedDynAuthProvider::boxed(provider),
+        })
+    }
+}
+
 /// Everything the pipeline needs to run the pre-connect stages.
 ///
 /// The actual driver connect and schema fetch happen in the caller
@@ -168,6 +192,8 @@ pub struct PipelineInput {
     pub profile: ConnectionProfile,
     pub auth_provider: Option<Box<dyn DynAuthProvider>>,
     pub auth_profile: Option<AuthProfile>,
+    /// Present only when database signing requires a different identity from access.
+    pub database_auth: Option<PipelineAuth>,
     pub resolver: CompositeValueResolver,
     pub access_manager: Arc<dyn AccessManager>,
     pub cancel: CancelToken,
@@ -226,6 +252,17 @@ pub async fn run_pipeline(
     .await?;
 
     cancel.check_pipeline()?;
+    if let Some(auth) = &input.database_auth {
+        run_auth_stage(
+            Some(&*auth.provider),
+            Some(&auth.profile),
+            false,
+            cancel,
+            state_tx,
+        )
+        .await?;
+        cancel.check_pipeline()?;
+    }
 
     if let Some(provider) = input.auth_provider.as_deref()
         && let Some(profile) = input.auth_profile.as_ref()
@@ -618,6 +655,7 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: None,
+            database_auth: None,
             auth_profile: None,
             resolver: test_resolver(),
             access_manager: Arc::new(Ssm),
@@ -636,6 +674,7 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: None,
+            database_auth: None,
             auth_profile: None,
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -679,6 +718,7 @@ mod tests {
                 login_delay_ms: 0,
                 resolve_should_fail: false,
             })),
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -713,6 +753,7 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: None,
+            database_auth: None,
             auth_profile: None,
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -732,6 +773,15 @@ mod tests {
     /// same SSO session) and connecting a cancelled connection.
     #[tokio::test]
     async fn cancelling_during_login_stops_the_pipeline() {
+        assert_cancellation_during_login(false).await;
+    }
+
+    #[tokio::test]
+    async fn rds_iam_authenticates_the_second_profile_and_honors_cancellation() {
+        assert_cancellation_during_login(true).await;
+    }
+
+    async fn assert_cancellation_during_login(separate_database_login: bool) {
         let profile = ConnectionProfile::new("test-pg", DbConfig::default_postgres());
         let (state_tx, mut state_rx) = pipeline_state_channel();
         let cancel = CancelToken::new();
@@ -739,10 +789,18 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: Some(Box::new(MockAuthProvider {
-                should_require_login: true,
+                should_require_login: !separate_database_login,
                 login_delay_ms: 60_000,
                 resolve_should_fail: false,
             })),
+            database_auth: separate_database_login.then(|| PipelineAuth {
+                profile: test_auth_profile(),
+                provider: Box::new(MockAuthProvider {
+                    should_require_login: true,
+                    login_delay_ms: 60_000,
+                    resolve_should_fail: false,
+                }),
+            }),
             auth_profile: Some(test_auth_profile()),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -846,6 +904,7 @@ mod tests {
                 }),
                 url_delay,
             })),
+            database_auth: None,
             auth_profile: Some(test_auth_profile()),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -910,6 +969,7 @@ mod tests {
                 login_delay_ms: 0,
                 resolve_should_fail: false,
             })),
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -942,6 +1002,7 @@ mod tests {
                 login_delay_ms: 100,
                 resolve_should_fail: false,
             })),
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -978,6 +1039,7 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: None,
+            database_auth: None,
             auth_profile: None,
             resolver: test_resolver(),
             access_manager: Arc::new(FailingAccessManager),
@@ -1008,6 +1070,7 @@ mod tests {
                 login_delay_ms: 0,
                 resolve_should_fail: true,
             })),
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),

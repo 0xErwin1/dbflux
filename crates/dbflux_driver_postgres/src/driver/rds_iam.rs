@@ -49,7 +49,7 @@ pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>
     let mut client = socket_config(&endpoint, local_port)
         .password(token.expose_secret())
         .notice_callback(move |notice| sink.push(server_notice(&notice)))
-        .connect(tls)
+        .connect(tls.clone())
         .map_err(|e| format_pg_error(&e, &endpoint.host, endpoint.port))?;
     let cancel_token = client.cancel_token();
     let selected_schema = SelectedSchemaSession::capture(&mut client);
@@ -58,6 +58,7 @@ pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>
         notices,
         ssh_tunnel: None,
         cancel_token,
+        cancel_tls: Some(tls),
         active_query: Arc::new(RwLock::new(None)),
         cancel_state: Arc::default(),
         selected_schema,
