@@ -1093,9 +1093,10 @@ impl DbDriver for PostgresDriver {
             .or_else(|| uri.strip_prefix("postgres://"))?;
 
         let mut values = HashMap::new();
-        if dbflux_core::RdsIamEndpoint::requested_in_uri(uri) {
-            values.insert("rds_iam".into(), "true".into());
-        }
+        values.insert(
+            "rds_iam".into(),
+            dbflux_core::RdsIamEndpoint::requested_in_uri(uri).to_string(),
+        );
         let (credentials, host_part) = if let Some(at_pos) = stripped.rfind('@') {
             (&stripped[..at_pos], &stripped[at_pos + 1..])
         } else {

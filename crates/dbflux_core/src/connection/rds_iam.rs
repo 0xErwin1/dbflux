@@ -53,12 +53,13 @@ impl ConnectionProfile {
             return Ok(database_auth.cloned());
         }
         // An explicit URI identity takes precedence over an implicit SSM identity.
-        let uri_selects_profile = matches!(
-            &self.config,
-            DbConfig::Postgres { use_uri: true, uri: Some(uri), .. }
-                if RdsIamEndpoint::parse_uri(uri)?.profile_name.is_some()
-        );
-        if self.auth_profile_id.is_some() || !uri_selects_profile {
+        if self.auth_profile_id.is_some()
+            || !matches!(
+                &self.config,
+                DbConfig::Postgres { use_uri: true, uri: Some(uri), .. }
+                    if RdsIamEndpoint::parse_uri(uri)?.profile_name.is_some()
+            )
+        {
             self.bind_rds_iam_profile(access_auth)?;
         }
         Ok(None)
@@ -153,7 +154,7 @@ impl ConnectionProfile {
             endpoint.profile_name = Some(name.clone());
         }
         if endpoint.region.is_none() {
-            endpoint.region = rds_region(&endpoint.host)
+            endpoint.region = rds_region(&endpoint.host.to_ascii_lowercase())
                 .map(str::to_owned)
                 .or_else(|| self.rds_iam_runtime.region.clone());
         }
@@ -341,7 +342,7 @@ mod tests {
         } = &mut p.config
         {
             *use_uri = false;
-            *host = "instance.xyz.eu-west-1.rds.amazonaws.com".into();
+            *host = "Instance.xyz.EU-WEST-1.RDS.AMAZONAWS.COM".into();
             *user = "reader".into();
         }
         assert_eq!(

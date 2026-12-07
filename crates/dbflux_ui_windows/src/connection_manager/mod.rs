@@ -3534,9 +3534,13 @@ impl ConnectionManagerWindow {
 
         for (field_id, value) in &parsed {
             if driver.connection_form_flags().contains(&field_id.as_str()) {
-                self.form
-                    .checkbox_states
-                    .insert(field_id.clone(), value == "true");
+                // Editing the URI replaces its flags. When switching to Fields, keep any
+                // checkbox the user explicitly selected in addition to the URI.
+                if value == "true" || self.form.checkbox_states.get("use_uri") == Some(&true) {
+                    self.form
+                        .checkbox_states
+                        .insert(field_id.clone(), value == "true");
+                }
                 continue;
             }
             // `password` lives on its own InputState outside the

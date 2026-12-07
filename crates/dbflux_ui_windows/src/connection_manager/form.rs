@@ -4136,7 +4136,19 @@ mod tests {
         form.update(&mut cx, |manager, window, cx| {
             assert_eq!(manager.form.stored_password, StoredPassword::Unreadable);
             assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
-            manager.form.checkbox_states.insert("rds_iam".into(), false);
+            let uri_input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            uri_input.update(cx, |input, cx| {
+                input.set_value("postgres://reader@db.example/app", window, cx)
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+            uri_input.update(cx, |input, cx| {
+                input.set_value(
+                    "postgres://reader@db.example/app?dbfluxAuth=rds-iam",
+                    window,
+                    cx,
+                )
+            });
             manager.form.checkbox_states.insert("use_uri".into(), false);
             manager.sync_uri_to_fields(window, cx);
             manager
