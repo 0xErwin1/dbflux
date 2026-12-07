@@ -20,6 +20,7 @@ pub(super) struct ColumnFacts {
     pub primary_key_descending: bool,
     pub unique: bool,
     pub foreign_key: Option<ForeignKeyFacts>,
+    pub checks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +55,13 @@ pub(super) enum TableConstraint {
     PrimaryKey(Vec<KeyTerm>),
     Unique(Vec<KeyTerm>),
     ForeignKey(ForeignKeyFacts),
+    Check(CheckConstraint),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CheckConstraint {
+    pub text: String,
+    pub identifiers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +95,7 @@ struct Column {
     definition_span: Range<usize>,
     removal_span: Range<usize>,
     facts: ColumnFacts,
+    check_identifiers: Vec<String>,
     key_declarations: Vec<KeyDeclaration>,
 }
 
@@ -104,9 +113,7 @@ pub(super) struct ColumnChange {
     pub default: Option<DefaultChange>,
 }
 
-const REFUSE_CHECK: &str = "SQLite tables with CHECK constraints cannot be rebuilt yet";
-const REFUSE_DEFAULT_EXPRESSION: &str =
-    "SQLite tables with a DEFAULT expression cannot be rebuilt yet";
+const REFUSE_DEFAULT_SHAPE: &str = "DEFAULT must be a literal or a parenthesized expression";
 const REFUSE_GENERATED: &str = "SQLite tables with generated columns cannot be rebuilt yet";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +223,7 @@ pub(super) fn parse_create_table(source: &str) -> Result<CreateTable, String> {
                     terms: terms.clone(),
                     source_order,
                 }),
-                TableConstraint::ForeignKey(_) => {}
+                TableConstraint::ForeignKey(_) | TableConstraint::Check(_) => {}
             }
             constraints.push(constraint);
         } else {
@@ -555,6 +562,16 @@ impl CreateTable {
         &self.constraints
     }
 
+    pub(super) fn table_check_clauses(&self) -> Vec<&str> {
+        self.constraints
+            .iter()
+            .filter_map(|constraint| match constraint {
+                TableConstraint::Check(check) => Some(check.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn key_declarations(&self) -> Vec<KeyDeclaration> {
         let mut declarations = self.key_declarations.clone();
         declarations.sort_by_key(|declaration| declaration.source_order);
@@ -598,6 +615,8 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
     let mut unique = false;
     let mut key_declarations = Vec::new();
     let mut foreign_key = None;
+    let mut checks = Vec::new();
+    let mut check_identifiers = Vec::new();
 
     if !cursor.is_finished() && !is_clause_start(source, cursor.peek()) {
         let start = cursor
@@ -650,12 +669,21 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
                 .ok_or_else(|| "DEFAULT requires an atom".to_string())?
                 .span
                 .start;
-            parse_default_atom(&mut cursor).map_err(|_| REFUSE_DEFAULT_EXPRESSION.to_string())?;
+            let checkpoint = cursor.index;
+            if parse_default_atom(&mut cursor).is_err() {
+                cursor.index = checkpoint;
+                if !cursor.symbol('(') {
+                    return Err(REFUSE_DEFAULT_SHAPE.to_string());
+                }
+                parse_parenthesized_expression(&mut cursor, "DEFAULT")?;
+            }
             let default_end = cursor.previous_end()?;
             default_atom_span = Some(atom_start..default_end);
             default_span = Some(named_start..default_end);
         } else if cursor.peek_keyword("CHECK") {
-            return Err(REFUSE_CHECK.to_string());
+            let expression = parse_check_expression(&mut cursor)?;
+            checks.push(source[named_start..cursor.previous_end()?].to_string());
+            check_identifiers.extend(expression_identifiers(source, tokens, expression)?);
         } else if cursor.peek_keyword("GENERATED") || cursor.peek_keyword("AS") {
             return Err(REFUSE_GENERATED.to_string());
         } else if cursor.peek_keyword("COLLATE") {
@@ -732,6 +760,7 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
             foreign_key.columns.push(name.clone());
             foreign_key
         }),
+        checks,
     };
     Ok(Column {
         name,
@@ -748,6 +777,7 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
         definition_span: definition_span.clone(),
         removal_span: definition_span,
         facts,
+        check_identifiers,
         key_declarations,
     })
 }
@@ -795,6 +825,41 @@ fn validate_type_fragment(value: &str) -> Result<(), String> {
         return Err("declared type must consume the complete fragment".to_string());
     }
     Ok(())
+}
+
+fn parse_check_expression(cursor: &mut Cursor<'_>) -> Result<Range<usize>, String> {
+    cursor.keyword("CHECK")?;
+    parse_parenthesized_expression(cursor, "CHECK")
+}
+
+fn parse_parenthesized_expression(
+    cursor: &mut Cursor<'_>,
+    clause: &str,
+) -> Result<Range<usize>, String> {
+    cursor.punctuation('(')?;
+    let inner_start = cursor.index;
+    let close = find_matching_parenthesis(cursor.tokens, inner_start)?;
+    if close == inner_start {
+        return Err(format!("{clause} expression must not be empty"));
+    }
+    cursor.index = close
+        .checked_add(1)
+        .ok_or_else(|| "expression position overflowed".to_string())?;
+    Ok(inner_start..close)
+}
+
+fn expression_identifiers(
+    source: &str,
+    tokens: &[Token],
+    range: Range<usize>,
+) -> Result<Vec<String>, String> {
+    let mut identifiers = Vec::new();
+    for token in tokens.get(range).unwrap_or_default() {
+        if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+            identifiers.push(unquote_identifier(token.text(source))?);
+        }
+    }
+    Ok(identifiers)
 }
 
 fn parse_default_atom(cursor: &mut Cursor<'_>) -> Result<(), String> {
@@ -1148,10 +1213,19 @@ fn parse_table_constraint(source: &str, tokens: &[Token]) -> Result<TableConstra
         foreign_key.columns = columns;
         TableConstraint::ForeignKey(foreign_key)
     } else {
-        if cursor.peek_keyword("CHECK") {
-            return Err(REFUSE_CHECK.to_string());
+        if !cursor.peek_keyword("CHECK") {
+            return Err("table constraint is outside the bounded rebuild grammar".to_string());
         }
-        return Err("table constraint is outside the bounded rebuild grammar".to_string());
+        let expression = parse_check_expression(&mut cursor)?;
+        let start = tokens
+            .first()
+            .ok_or_else(|| "table constraint requires a token".to_string())?
+            .span
+            .start;
+        TableConstraint::Check(CheckConstraint {
+            text: source[start..cursor.previous_end()?].to_string(),
+            identifiers: expression_identifiers(source, tokens, expression)?,
+        })
     };
     if !cursor.is_finished() {
         return Err("table constraint contains an unsupported tail".to_string());
@@ -1813,7 +1887,9 @@ mod tests {
             "CREATE TABLE child (id INTEGER, FOREIGN KEY (id) REFERENCES parent(id) INITIALLY DEFERRED)",
             "CREATE TABLE child (id INTEGER, FOREIGN KEY () REFERENCES parent(id))",
             "CREATE TABLE child (id INTEGER, UNIQUE (id) COLLATE NOCASE)",
-            "CREATE TABLE child (id INTEGER, CONSTRAINT named CHECK (id > 0))",
+            "CREATE TABLE child (id INTEGER, CHECK (id > 0) COLLATE NOCASE)",
+            "CREATE TABLE child (id INTEGER, CHECK ())",
+            "CREATE TABLE child (id INTEGER, CHECK id > 0)",
         ] {
             assert!(
                 parse_create_table(source).is_err(),
@@ -1835,7 +1911,6 @@ mod tests {
             "CREATE TABLE sample (value TEXT DEFAULT +NULL)",
             "CREATE TABLE sample (value TEXT DEFAULT 1e)",
             "CREATE TABLE sample (value TEXT DEFAULT \"string\")",
-            "CREATE TABLE sample (value TEXT CHECK (value <> ''))",
             "CREATE TABLE sample (value TEXT GENERATED ALWAYS AS (1))",
             "CREATE TABLE sample (value TEXT) STRICT",
             "CREATE TABLE sample (value TEXT) WITHOUT ROWID",
@@ -1920,34 +1995,106 @@ mod tests {
     }
 
     #[test]
-    fn refuses_check_constraints_with_a_clear_reason() {
-        for source in [
-            "CREATE TABLE t (id INTEGER, total_cents INTEGER CHECK (total_cents >= 0))",
-            "CREATE TABLE t (a INTEGER, b INTEGER, CHECK (a <> b))",
-            "CREATE TABLE t (a INTEGER, b INTEGER, CONSTRAINT named CHECK (a <> b))",
-            "CREATE TABLE t (name TEXT CONSTRAINT short CHECK (length(name) <= 10))",
+    fn parses_column_and_table_check_constraints_as_verbatim_spans() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (id INTEGER, total_cents INTEGER CONSTRAINT non_negative CHECK (total_cents >= 0) CHECK (total_cents < 9), name TEXT CHECK (name <> ')'), CHECK (id <> total_cents), CONSTRAINT named CHECK (length(\"name\") <= 10))",
+        )
+        .expect("CHECK constraints must parse");
+
+        let checks = parsed
+            .column_facts()
+            .map(|facts| facts.checks.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            checks,
+            vec![
+                Vec::<String>::new(),
+                vec![
+                    "CONSTRAINT non_negative CHECK (total_cents >= 0)".to_string(),
+                    "CHECK (total_cents < 9)".to_string()
+                ],
+                vec!["CHECK (name <> ')')".to_string()],
+            ]
+        );
+        assert_eq!(
+            parsed.table_check_clauses(),
+            vec![
+                "CHECK (id <> total_cents)",
+                "CONSTRAINT named CHECK (length(\"name\") <= 10)"
+            ]
+        );
+        let identifiers = parsed
+            .constraints()
+            .iter()
+            .filter_map(|constraint| match constraint {
+                super::TableConstraint::Check(check) => Some(check.identifiers.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            identifiers,
+            vec![
+                vec!["id".to_string(), "total_cents".to_string()],
+                vec!["length".to_string(), "name".to_string(), "10".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_parenthesized_default_expressions_as_verbatim_spans() {
+        for (source, expected) in [
+            ("CREATE TABLE t (n INTEGER DEFAULT (1 * 2))", "(1 * 2)"),
+            (
+                "CREATE TABLE t (s TEXT DEFAULT ('a' || 'b'))",
+                "('a' || 'b')",
+            ),
+            (
+                "CREATE TABLE t (n INTEGER DEFAULT ((1 + 2) * 3))",
+                "((1 + 2) * 3)",
+            ),
+            (
+                "CREATE TABLE t (s TEXT DEFAULT ( lower( ')' ) ) NOT NULL)",
+                "( lower( ')' ) )",
+            ),
         ] {
-            let error = parse_create_table(source).expect_err("CHECK must be refused");
-            assert_eq!(
-                error, "SQLite tables with CHECK constraints cannot be rebuilt yet",
-                "{source}"
-            );
+            let parsed = parse_create_table(source).expect(source);
+            let facts = parsed.column_facts().collect::<Vec<_>>();
+            assert_eq!(facts[0].default.as_deref(), Some(expected), "{source}");
         }
     }
 
     #[test]
-    fn refuses_default_expressions_with_a_clear_reason() {
+    fn refuses_a_default_that_is_neither_a_literal_nor_a_parenthesized_expression() {
         for source in [
-            "CREATE TABLE t (n INTEGER DEFAULT (1 * 2))",
-            "CREATE TABLE t (s TEXT DEFAULT ('a' || 'b'))",
             "CREATE TABLE t (s TEXT DEFAULT random())",
+            "CREATE TABLE t (s TEXT DEFAULT lower('A'))",
         ] {
-            let error = parse_create_table(source).expect_err("expression DEFAULT must be refused");
+            let error = parse_create_table(source).expect_err("bare call must be refused");
             assert_eq!(
-                error, "SQLite tables with a DEFAULT expression cannot be rebuilt yet",
+                error, "DEFAULT must be a literal or a parenthesized expression",
                 "{source}"
             );
         }
+        assert_eq!(
+            parse_create_table("CREATE TABLE t (n INTEGER DEFAULT ())")
+                .expect_err("empty expression must be refused"),
+            "DEFAULT expression must not be empty"
+        );
+    }
+
+    #[test]
+    fn dropping_a_column_keeps_column_and_table_check_text_verbatim() {
+        let source = "CREATE TABLE t (id INTEGER PRIMARY KEY, total INTEGER CONSTRAINT non_negative CHECK (total >= 0), legacy TEXT, CONSTRAINT bounded CHECK (total < 100 OR id = ')'))";
+        let parsed = parse_create_table(source).expect("source should parse");
+
+        let rewritten = parsed
+            .rewrite_rebuild(&[], &["legacy".to_string()], "t_new")
+            .expect("drop should rewrite");
+
+        assert_eq!(
+            rewritten,
+            "CREATE TABLE main.\"t_new\" (id INTEGER PRIMARY KEY, total INTEGER CONSTRAINT non_negative CHECK (total >= 0), CONSTRAINT bounded CHECK (total < 100 OR id = ')'))"
+        );
     }
 
     #[test]

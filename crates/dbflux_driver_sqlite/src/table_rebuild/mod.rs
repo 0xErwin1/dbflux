@@ -1322,6 +1322,11 @@ fn validate_rebuild_semantic_delta(
             "SQLite rebuild semantic proof changed retained column order or names for main.{table}"
         )));
     }
+    if source.table_check_clauses() != rewritten.table_check_clauses() {
+        return Err(DbError::NotSupported(format!(
+            "SQLite rebuild semantic proof changed the table-level CHECK constraints for main.{table}"
+        )));
+    }
     for (before, after) in retained_source.iter().zip(&rewritten_columns) {
         let change = changes
             .alterations
@@ -1365,6 +1370,7 @@ fn column_facts_match(left: &self::syntax::ColumnFacts, right: &self::syntax::Co
         && left.primary_key_order == right.primary_key_order
         && left.primary_key_descending == right.primary_key_descending
         && left.unique == right.unique
+        && left.checks == right.checks
         && match (&left.foreign_key, &right.foreign_key) {
             (Some(left), Some(right)) => {
                 left.columns == right.columns
@@ -4030,6 +4036,15 @@ fn parsed_default_matches_catalog(parsed: Option<&str>, catalog: Option<&str>) -
         (Some(parsed), Some(catalog)) if parsed == catalog => true,
         (Some(parsed), Some(catalog)) => {
             let mut parsed = parsed.trim();
+            if parsed.len() >= 2
+                && parsed.starts_with('(')
+                && parsed.ends_with(')')
+                && parsed
+                    .get(1..parsed.len() - 1)
+                    .is_some_and(|inner| inner == catalog)
+            {
+                return true;
+            }
             while let Some(inner) = outer_parenthesized(parsed) {
                 parsed = inner.trim();
             }
@@ -4345,8 +4360,19 @@ mod tests {
         AFTER_REBUILD_OBSERVATION_CAPTURE, BEFORE_NATIVE_CAPTURE_SECOND_READ,
         BEFORE_NATIVE_DROP_BEGIN, BEFORE_REBUILD_CAPTURE_SECOND_READ, BEFORE_REBUILD_WRITE_LOCK,
         ForeignKeyCapture, REBUILD_TEST_HOOK_LOCK, SQLITE_ENGINE_VERSION_OVERRIDE,
-        TableColumnCapture, TableMetadataCapture, resolve_foreign_key_relationships,
+        TableColumnCapture, TableMetadataCapture, parsed_default_matches_catalog,
+        resolve_foreign_key_relationships,
     };
+
+    #[test]
+    fn expression_default_proof_strips_exactly_one_outer_parenthesis_layer() {
+        assert!(parsed_default_matches_catalog(
+            Some("((1 + 2) * 3)"),
+            Some("(1 + 2) * 3")
+        ));
+        assert!(parsed_default_matches_catalog(Some("(')')"), Some("')'")));
+        assert!(!parsed_default_matches_catalog(Some("(1)"), Some("2")));
+    }
     use crate::driver::{SqliteConnection, SqliteConnectionState};
     use dbflux_core::{
         Connection, DbError, PreparedTableAlter, TableAlterExpectedColumn, TableAlterOperation,
