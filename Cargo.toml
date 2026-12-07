@@ -297,8 +297,13 @@ debug = "line-tables-only"
 
 # Dependencies rarely need debugging; dropping their debug info entirely is a
 # large reduction in target/ size and link-time memory.
+# They are optimized because GPUI, wgpu and the text stack draw every frame:
+# at opt-level 0 a debug build draws each frame about four times slower and
+# drops most frames of a 220 ms slide.
+# Workspace crates stay unoptimized, so incremental rebuilds keep their speed.
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
 # xcap 0.9.10 linux/impl_window.rs:92 subtracts i16 window coordinates and wraps for windows on hidden Hyprland workspaces; the wrapped value is correct.
 [profile.dev.package.xcap]
