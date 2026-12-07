@@ -3746,6 +3746,8 @@ document:
         one: "%{count} 个聚合行不完整，将被排除在查询之外"
         many: "%{count} 个聚合行不完整，将被排除在查询之外"
   schema_diff:
+    refusal:
+      table_alter: "无法按要求修改 %{table}：%{cause}"
     action:
       apply: 应用…
       compute_diff: 计算差异
@@ -3757,9 +3759,18 @@ document:
     change:
       column_added: "添加列 %{name} %{type_name}"
       column_removed: "删除列 %{name}"
+      column_renamed: "将列 %{from} 重命名为 %{to}"
       default_dropped: "删除 %{column} 上的默认值"
       default_set: "将 %{column} 的默认值设为 %{value}"
-      foreign_key_changed: 更改外键
+      check_added: "添加 CHECK 约束 %{name}"
+      check_modified: "更改 CHECK 约束 %{name}"
+      check_removed: "删除 CHECK 约束 %{name}"
+      foreign_key_added: "添加外键 %{name}"
+      foreign_key_modified: "更改外键 %{name}"
+      foreign_key_removed: "删除外键 %{name}"
+      unique_added: "添加 UNIQUE 约束 %{name}"
+      unique_modified: "更改 UNIQUE 约束 %{name}"
+      unique_removed: "删除 UNIQUE 约束 %{name}"
       index_added: "添加索引 %{name}"
       index_removed: "删除索引 %{name}"
       not_null: "将 %{column} 设为 NOT NULL"
@@ -3819,6 +3830,190 @@ document:
         create: 创建表
         drop: 删除表
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "此连接为只读，不允许更改架构。"
+        not_relational: "架构编辑仅适用于关系型数据库。"
+        no_ddl: "此驱动无法生成架构变更。"
+        constraints_existing: "此驱动无法更改现有表的约束。新表仍可声明其约束。"
+        focused: "表在整个数据库的架构图中编辑。请使用“设计 Schema…”或“编辑结构…”打开它。"
+        columns_existing: "此驱动无法向现有表添加列。"
+        create_table: "此驱动无法创建表。"
+        select_table: "请先选择一个表。"
+        rename_existing: "此驱动无法重命名现有表的列。"
+        alter_existing: "此驱动无法更改现有表中列的类型、可空性或默认值。"
+        drop_column_existing: "此驱动无法删除现有表的列。"
+      bar:
+        add_table: "添加表"
+        add_column: "添加列"
+        foreign_key: "外键…"
+        discard: "放弃"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} 项待处理变更"
+          many: "%{count} 项待处理变更"
+        tables:
+          one: "%{count} 个表"
+          many: "%{count} 个表"
+        no_pending: "没有待处理的变更"
+        errors:
+          one: "%{count} 个错误"
+          many: "%{count} 个错误"
+        loading: "正在加载表详情…"
+        review: "审阅变更"
+        review_invalid: "请先修正标出的错误再审阅。"
+        errors_hint: "点击以选中受影响的表"
+      discard:
+        confirm:
+          one: "放弃 %{count} 项待处理变更？"
+          many: "放弃 %{count} 项待处理变更？"
+        cancel: "取消"
+        confirm_button: "放弃"
+      empty:
+        title: "此架构中没有表"
+        create_first: "创建第一个表"
+      fk:
+        hint_drag: "在某一列上松开以创建外键 · Esc 取消"
+        hint_source: "选择源列 · ↑↓ 选择 · Enter 确认 · Esc 取消"
+        hint_target: "选择目标列 · ↑↓ 选择 · Enter 创建 · Esc 取消"
+        ok_primary_key: "%{from} = %{to} · %{column} 是主键"
+        ok_unique: "%{from} = %{to} · %{column} 是唯一列"
+        err_type: "%{from} 与 %{to} 不匹配。请更改列类型或选择其他列。"
+        err_not_unique: "%{table}.%{column} 不唯一。外键必须引用主键或唯一列。"
+        err_no_columns: "请至少选择一列。"
+        err_count_mismatch: "外键有 %{local},但引用了 %{referenced}。"
+        count_columns_one: "1 列"
+        count_columns_many: "%{count} 列"
+      marker:
+        new: "新建"
+        dropped: "删除"
+        changed: "已更改"
+        renamed: "已重命名"
+        was: "原为 %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "无法加载表详情：%{error}"
+        no_pending: "没有待审阅的变更。"
+        refresh_failed: "无法从数据库重新加载架构：%{error}"
+        table_vanished: "表 %{table} 在数据库中已不存在；请重新加载架构或放弃更改"
+        connection_changed: "自预览以来连接已更改；请重新检查更改"
+      review:
+        title: "审阅"
+        changes:
+          one: "%{count} 项变更"
+          many: "%{count} 项变更"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} 项待应用"
+        unsupported: "%{count} 项不支持"
+        group_by: "分组方式"
+        group_table: "表"
+        group_order: "应用顺序"
+        note: "已与当前架构比较 · 数字为应用顺序 · 尚未执行任何操作"
+        new_table: "新表"
+        drop_table: "删除表"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "此变更不在应用计划中。"
+        rebuild_shared: "属于此表第一项变更中列出的表重建。"
+        driver_plan:
+          summary:
+            one: "重建表 %{table} · %{count} 个步骤"
+            many: "重建表 %{table} · %{count} 个步骤"
+          note:
+            one: "-- %{table}：由驱动重建，%{count} 个示意步骤（列在审阅中，不会从此脚本执行）"
+            many: "-- %{table}：由驱动重建，%{count} 个示意步骤（列在审阅中，不会从此脚本执行）"
+          rebuilt: "驱动会重建此表：先创建副本，移动行，再替换原表。"
+          show: "显示计划"
+          hide: "隐藏计划"
+        failure:
+          title: "应用在中途停止"
+          applied: "已应用：%{tables}"
+          failed: "失败：%{tables}"
+          not_attempted: "未尝试：%{tables}"
+          none: "无"
+          counts: "已应用 %{total} 个表中的 %{applied} 个。无法获得表名。"
+        dependent:
+          badge: "依赖"
+          recreate: "重新创建外键 %{name}"
+          drop: "删除外键 %{name}"
+          add: "添加外键 %{name}"
+          why: "由规划器添加，并非你的编辑：这组变更中的其他变更会破坏此外键，因此先删除它，之后再重新创建。"
+        blocked:
+          unsupported: "在还原或编辑不支持的变更之前无法应用：%{reason}"
+          unsupported_title: "此驱动无法应用其中一些更改"
+          unsupported_body: "请还原或修改不受支持的更改以启用“应用”。原因显示在每一行。"
+          title: "这些变更无法一起应用"
+          footer: "在解决上面的问题之前，无法应用。"
+          summary: "驱动拒绝了这组变更中的一部分。未执行任何操作。"
+          details: "驱动返回的详细信息"
+          changeset: "这些变更无法一起应用：%{reason}"
+        atomic: "所有语句在同一个事务中运行。若有一条失败，则全部不会应用。"
+        not_atomic: "非原子操作：若某条语句失败，其之前的语句仍然生效。"
+        destructive:
+          one: "%{count} 项破坏性变更在运行前需要确认。"
+          many: "%{count} 项破坏性变更在运行前需要确认。"
+        apply: "应用…"
+        close: "关闭"
+        preparing: "正在准备变更…"
+        applying: "正在应用 %{count} 条 DDL 语句…"
+        refreshing: "正在从数据库重新加载架构…"
+        failed_kept: "已执行的语句已保留。其余的变更会在下方再次列出。"
+        locked: "语句运行期间图表已锁定。"
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "列"
+        constraints: "约束"
+        add_constraint: "添加约束"
+        locked:
+          cannot: "%{driver} 暂不支持更改现有表的约束。"
+          can: "列仍可以%{actions}。"
+          added: "添加"
+          renamed: "重命名"
+          dropped: "删除"
+          join: "%{list}、%{last}"
+        footer: "编辑会暂存在图表上。在应用之前不会执行任何操作。"
+        footer_canvas: "画布"
+        none: "无"
+        revert: "还原"
+        drop: "删除"
+        drop_note: "此列中的数据将被删除"
+        drop_confirm: "删除此行？"
+        col:
+          name: "名称"
+          type: "类型"
+          nullable: "可空"
+          default: "默认值"
+          key: "键"
+        kind:
+          primary_key: "主键"
+          foreign_key: "外键"
+          unique: "唯一"
+          check: "CHECK"
+        placeholder:
+          value: "值"
+        changes:
+          one: "%{count} 项变更"
+          many: "%{count} 项变更"
+        constraints_count:
+          one: "%{count} 个约束"
+          many: "%{count} 个约束"
+        form:
+          name: "名称"
+          columns: "列"
+          ref_table: "引用表"
+          ref_columns: "引用列"
+          on_delete: "删除时"
+          on_update: "更新时"
+          expression: "表达式"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "外键"
+          title_unique: "唯一约束"
+          title_check: "Check 约束"
+          hint_constraint: "约束"
+          hint_this_table: "本表"
+          hint_schema_table: "模式.表"
+          stage_add: "添加约束"
+          stage_change: "暂存变更"
     error:
       connection_unavailable: 连接不存在或未激活
       fetch_table_details_failed: "获取表详情失败：%{error}"
@@ -3845,6 +4040,10 @@ document:
       compact: 紧凑
       left_right: 从左到右
       snowflake: 雪花
+    find:
+      title: "查找表"
+      placeholder: "按名称查找表…"
+      no_match: "没有与“%{query}”匹配的表"
     menu:
       copy_as: 复制为
       copy_as_dbml: 复制为 DBML
@@ -3875,6 +4074,8 @@ document:
       sql_copied: Schema 已导出为 SQL（已复制到剪贴板）
       sql_failed: "SQL 导出失败：%{error}"
     toolbar:
+      mode_view: "查看"
+      mode_edit: "编辑"
       arrange: 排列
       counter: "%{tables} 个表 · %{relations} 个关系"
       export: 导出
@@ -4556,8 +4757,8 @@ modals:
   mutation_confirm:
     title: 确认变更
     sample_unavailable: 示例预览不可用
-    type_to_confirm_label: 输入表名以确认：
-    type_to_confirm_placeholder: 输入表名以确认
+    type_to_confirm_label: "输入 %{text} 以确认："
+    type_to_confirm_placeholder: "输入以确认"
     opt_in_label: 我了解此操作将修改数据
     cancel: 取消
     confirm: 确认
@@ -4577,10 +4778,19 @@ modals:
     change:
       new_column: 新列
       removed: 已移除
+      renamed: 已重命名
       type_changed: 类型已更改
       nullability_changed: 可空性已更改
       pk_changed: 主键已更改
-      fk_changed: 外键已更改
+      fk_added: "外键已添加"
+      fk_modified: "外键已更改"
+      fk_removed: "外键已移除"
+      unique_added: "UNIQUE 已添加"
+      unique_modified: "UNIQUE 已更改"
+      unique_removed: "UNIQUE 已移除"
+      check_added: "CHECK 已添加"
+      check_modified: "CHECK 已更改"
+      check_removed: "CHECK 已移除"
       default_changed: 默认值已更改
       index_added: 已添加索引
       index_removed: 已移除索引
@@ -4771,8 +4981,29 @@ palette:
       name: 打开面板操作…
     analyze_dump_file:
       name: 分析数据库转储…
+    schema_toggle_edit:
+      name: "架构: 在查看和编辑之间切换"
+    schema_add_table:
+      name: "架构: 添加表"
+    schema_add_column:
+      name: "架构: 添加列"
+    schema_foreign_key:
+      name: "架构: 创建外键"
+    schema_rename_table:
+      name: "架构: 重命名表"
+    schema_review_changes:
+      name: "架构: 查看更改"
+    schema_discard_changes:
+      name: "架构: 放弃更改"
+    schema_design:
+      name: "架构: 设计 Schema…"
+    schema_find_table:
+      name: "架构: 查找表…"
+    schema_apply_changes:
+      name: "架构: 应用更改…"
   category:
     editor: 编辑器
+    schema: 架构
     tabs: 标签页
     results: 结果
     connections: 连接
@@ -5238,6 +5469,19 @@ settings:
       layout_left_right: 左右布局
       layout_snowflake: 雪花布局
       layout_compact: 紧凑布局
+      schema_toggle_edit: 在查看与编辑之间切换
+      schema_add_table: 添加表
+      schema_add_column: 添加列
+      schema_foreign_key: 创建外键
+      schema_discard_changes: 放弃架构变更
+      schema_design: "设计 Schema"
+      schema_find_table: "查找表"
+      schema_apply_changes: "应用架构更改"
+      schema_add_constraint: "添加约束"
+      schema_rename_table: "重命名表"
+      schema_revert_row: "还原行"
+      schema_review_changes: "审阅架构更改"
+      schema_review_group_by: "按表或应用顺序分组审阅"
       extend_select_left: 向左扩展选区
       extend_select_right: 向右扩展选区
       move_to_row_start: 移到行首
@@ -5310,6 +5554,7 @@ settings:
       notifications: 通知
       query_builder: "查询构建器"
       document_builder: "文档构建器"
+      schema_inspector: "架构检查器"
       chart: "图表"
       dashboard: "仪表板"
       add_panel_picker: "添加面板选择器"
@@ -6022,6 +6267,8 @@ sidebar:
     browse_event_streams: 浏览事件流
     view_schema: 查看 Schema
     view_schema_diagram: 查看 Schema 关系图
+    edit_structure: "编辑结构…"
+    design_schema: "设计 Schema…"
     view_relationships: 查看关系
     refresh: 刷新
     generate_sql: 生成 SQL

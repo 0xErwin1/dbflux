@@ -488,7 +488,27 @@ Apply still asks for the same confirmation as the button.
 | `Alt` + `h` / `j` / `k` / `l` (or arrow keys) | Move the selected table |
 | `r` / `s` / `c` | Left to right / Snowflake / Compact layout |
 | `m` | Open context menu: zoom in / out, reset the view to 100%, fit to view, layout, arrange the tables, copy as DBML or SQL, show column types, show indexes, and for a selected table inspect and focus |
+| `/` | Find a table by name: type to filter, `Up` / `Down` to choose, `Enter` selects it, centers it and zooms in when the view is zoomed out, `Escape` cancels |
 | `Escape` | Clear the selection |
+
+In Edit mode (see [Edit mode](SCHEMA_BROWSER.md#edit-mode-the-schema-designer)) the diagram also takes these keys. Each one explains why when the connection cannot do it.
+
+| Keys | Action |
+|------|--------|
+| `e` | Switch between View and Edit |
+| `n` / `a` | Add a table / add a column to the selected table |
+| `f` | Create a foreign key: choose the source column, then the target column |
+| `Ctrl+z` | Undo the last change |
+| `Shift+d` | Discard every pending change (asks first) |
+| `Ctrl+Enter` | Open Review changes; with Review open, apply them |
+| `g` | In Review, group by table or by apply order |
+| `j` / `k` (Review open) | Move between the rows of Review |
+| `Enter` (Review row) | Jump to the change: select the table, center it and open the inspector on the column or constraint |
+| `Right` / `Left` (Review row) | Show / hide the driver's plan of a rebuilt table |
+| `Escape` (Review open) | Close Review |
+| Command palette | **Schema:** Design schema…, Switch between View and Edit, Add table, Add column, Create foreign key, Rename table, Find table…, Review changes, Apply changes… and Discard changes. An entry is listed only when it applies: the edit entries only in Edit mode, and the ones that need a selected table or pending changes only then |
+| `Ctrl+l` / `Ctrl+h` | Move from the diagram into the table inspector / back |
+| `a` / `c` / `d` / `u` (inspector) | Add a column / add a constraint / drop the row / revert the row |
 
 ## Charts
 

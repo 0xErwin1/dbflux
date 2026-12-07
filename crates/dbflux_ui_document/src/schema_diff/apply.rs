@@ -3,10 +3,11 @@ use std::sync::Arc;
 use dbflux_core::{
     AddColumnRequest, AlterColumnRequest, CodeGenerator, Connection, DdlRejection, DefaultSpec,
     DropColumnRequest, EventCategory, EventOutcome, EventRecord, EventSeverity, EventSink,
-    MutationPolicy, QueryRequest, ReadOnlyReason, RiskedChange, SchemaChange,
+    MutationPolicy, QueryRequest, ReadOnlyReason, RenameColumnRequest, RiskedChange, SchemaChange,
     TableCreationMetadata, TableInfo, TableRef, TransactionVocab,
 };
 
+use super::constraint_statements::{ConstraintStatements, constraint_statements};
 use super::diff_source::{SelectedTableAlterRoute, select_table_alter_route};
 
 /// Text explaining why DDL apply is refused for a read-only connection,
@@ -93,11 +94,11 @@ impl std::fmt::Display for ExecutorError {
 impl std::error::Error for ExecutorError {}
 
 /// Maps a single schema change onto driver-owned DDL via the `CodeGenerator`
-/// column and index seams. Constraint changes (`PrimaryKeyChanged`,
-/// `ForeignKeyChanged`) are not yet expressible through this seam and are
-/// rejected rather than silently skipped — callers are expected to filter
-/// these out of the changes passed to the executor and surface them
-/// separately. Index changes go through `generate_create_index` /
+/// column and index seams. Constraint changes (primary key, foreign key,
+/// unique, check) go through the constraint generators in
+/// `constraint_statements`; a driver without them rejects the change rather
+/// than skipping it, and a replaced constraint yields its drop then its add.
+/// Index changes go through `generate_create_index` /
 /// `generate_drop_index`; a driver returning `None` (meaning it cannot
 /// express the operation) is likewise surfaced as a named rejection rather
 /// than silently skipped.
@@ -124,11 +125,21 @@ pub(crate) fn build_statements_for_change(
                 column_name: &column.name,
             })
         }
-        SchemaChange::ColumnTypeChanged { before, after } => {
+        SchemaChange::ColumnRenamed { from, to } => {
+            code_generator.generate_rename_column(&RenameColumnRequest {
+                table_name: &table.name,
+                schema_name: table.schema.as_deref(),
+                from_column: from,
+                to_column: to,
+            })
+        }
+        // Statements run in change order, so a column renamed earlier in the
+        // same apply is addressed by its new name.
+        SchemaChange::ColumnTypeChanged { after, .. } => {
             code_generator.generate_alter_column(&AlterColumnRequest {
                 table_name: &table.name,
                 schema_name: table.schema.as_deref(),
-                column_name: &before.name,
+                column_name: &after.name,
                 new_type: Some(after.type_name.as_str()),
                 nullable: None,
                 default: None,
@@ -181,13 +192,8 @@ pub(crate) fn build_statements_for_change(
                 reason: format!("driver cannot generate DROP INDEX for {}", index.name),
                 followup: None,
             }),
-        SchemaChange::PrimaryKeyChanged { .. } | SchemaChange::ForeignKeyChanged => {
-            Err(DdlRejection {
-                reason: "constraint changes are not yet supported by automatic DDL apply"
-                    .to_string(),
-                followup: None,
-            })
-        }
+        constraint => constraint_statements(table, constraint, code_generator)
+            .map(ConstraintStatements::into_statements),
     }
 }
 
@@ -281,17 +287,36 @@ fn build_all_statements(
     }
 
     let code_generator = connection.code_generator();
+    let mut constraint_drops = Vec::new();
+    let mut column_and_index_statements = Vec::new();
+    let mut constraint_adds = Vec::new();
+
     for (index, risked) in changes.iter().enumerate() {
-        let stmts = build_statements_for_change(table, &risked.change, code_generator).map_err(
-            |rejection| {
-                ExecutorError::Generation(format!(
-                    "change {} rejected: {}",
-                    index, rejection.reason
-                ))
-            },
-        )?;
-        statements.extend(stmts);
+        let generation_failed = |rejection: DdlRejection| {
+            ExecutorError::Generation(format!("change {} rejected: {}", index, rejection.reason))
+        };
+
+        if risked.change.is_constraint_change() {
+            let split = constraint_statements(table, &risked.change, code_generator)
+                .map_err(generation_failed)?;
+            constraint_drops.push((split.group.drop_rank(), split.drop));
+            constraint_adds.push((split.group.add_rank(), split.add));
+        } else {
+            let stmts = build_statements_for_change(table, &risked.change, code_generator)
+                .map_err(generation_failed)?;
+            column_and_index_statements.extend(stmts);
+        }
     }
+
+    // Within one table a constraint must never outlive a column it uses and
+    // must never reference a column that does not exist yet, so every drop
+    // runs before the column work and every add after it. The sort is stable,
+    // so changes of the same kind keep their diff order.
+    constraint_drops.sort_by_key(|(rank, _)| *rank);
+    constraint_adds.sort_by_key(|(rank, _)| *rank);
+    statements.extend(constraint_drops.into_iter().flat_map(|(_, drops)| drops));
+    statements.extend(column_and_index_statements);
+    statements.extend(constraint_adds.into_iter().flat_map(|(_, adds)| adds));
 
     Ok(statements)
 }
@@ -320,6 +345,9 @@ pub struct FrozenDdlApply {
     table: TableRef,
     deps: DdlApplyDeps,
     execution: FrozenTableExecution,
+    /// What a managed plan was prepared from, so `execute_all` can prepare it
+    /// again right before it runs once earlier units changed the database.
+    request: Option<dbflux_core::TableAlterRequest>,
 }
 
 enum FrozenTableExecution {
@@ -342,6 +370,69 @@ pub struct FrozenApplyFailure {
 }
 
 impl FrozenDdlApply {
+    /// One unit of already-ordered statements, possibly spanning several
+    /// tables. `table` only labels the unit in audit events and failures.
+    pub fn legacy_unit(table: TableRef, deps: DdlApplyDeps, statements: Vec<String>) -> Self {
+        Self {
+            table,
+            deps,
+            execution: FrozenTableExecution::Legacy(statements),
+            request: None,
+        }
+    }
+
+    /// A driver-prepared table alteration, executed by the driver itself.
+    /// `request` is what `plan` was prepared from.
+    pub fn managed_unit(
+        table: TableRef,
+        deps: DdlApplyDeps,
+        request: dbflux_core::TableAlterRequest,
+        plan: Box<dyn dbflux_core::PreparedTableAlter>,
+    ) -> Self {
+        Self {
+            table,
+            deps,
+            execution: FrozenTableExecution::Managed(plan),
+            request: Some(request),
+        }
+    }
+
+    /// Prepares a managed unit again from its own request, for use right
+    /// before it runs. A driver's plan describes the database as it was when
+    /// it was prepared, so a unit that ran earlier in the same apply makes the
+    /// plan prepared up front stale. The fresh plan runs only when it shows
+    /// exactly what the user confirmed (route, statements, warnings, atomicity);
+    /// anything else is refused before touching the database. The driver still
+    /// proves the fresh plan against the live catalog when it executes.
+    /// Legacy units, which hold frozen statements, are returned unchanged.
+    fn reprepare_managed(self) -> Result<Self, ExecutorError> {
+        let (Some(request), FrozenTableExecution::Managed(confirmed)) =
+            (&self.request, &self.execution)
+        else {
+            return Ok(self);
+        };
+        let name = self.table.name.clone();
+        let planner = self.deps.connection.table_alter_planner().ok_or_else(|| {
+            ExecutorError::Generation(
+                "managed table alteration planner disappeared before the unit ran".to_string(),
+            )
+        })?;
+        let fresh = planner.prepare(request).map_err(|error| {
+            ExecutorError::Generation(format!(
+                "the plan for {name} could not be prepared again when its turn came, so it was not executed: {error}. The earlier steps stay applied; refresh the preview and apply the rest"
+            ))
+        })?;
+        if fresh.preview() != confirmed.preview() {
+            return Err(ExecutorError::Generation(format!(
+                "the plan for {name} changed since it was confirmed (by the earlier steps of this apply or by another session), so it was not executed because it no longer matches what was confirmed. The earlier steps stay applied; refresh the preview and apply the rest"
+            )));
+        }
+        Ok(Self {
+            execution: FrozenTableExecution::Managed(fresh),
+            ..self
+        })
+    }
+
     pub fn table(&self) -> &TableRef {
         &self.table
     }
@@ -357,6 +448,23 @@ impl FrozenDdlApply {
         match &self.execution {
             FrozenTableExecution::Managed(plan) => plan.preview().statements.clone(),
             FrozenTableExecution::Legacy(statements) => statements.clone(),
+        }
+    }
+
+    /// Whether the preview statements are the driver's illustrative plan
+    /// rather than SQL the apply submits as written.
+    pub fn preview_is_driver_managed(&self) -> bool {
+        match &self.execution {
+            FrozenTableExecution::Managed(plan) => plan.preview().driver_managed,
+            FrozenTableExecution::Legacy(_) => false,
+        }
+    }
+
+    /// The driver-owned path the table takes: a statements-only unit is native.
+    pub fn preview_route(&self) -> dbflux_core::TableAlterRoute {
+        match &self.execution {
+            FrozenTableExecution::Managed(plan) => plan.preview().route,
+            FrozenTableExecution::Legacy(_) => dbflux_core::TableAlterRoute::Native,
         }
     }
 
@@ -395,6 +503,21 @@ impl FrozenDdlApply {
 
         for table in tables {
             let table_ref = table.table.clone();
+            let table = if tables_applied > 0 {
+                match table.reprepare_managed() {
+                    Ok(table) => table,
+                    Err(error) => {
+                        return Err(FrozenApplyFailure {
+                            failed_table: table_ref,
+                            tables_applied,
+                            statements_applied,
+                            error: Box::new(error),
+                        });
+                    }
+                }
+            } else {
+                table
+            };
             match table.execute() {
                 Ok(DdlApplyOutcome::Success {
                     statements_executed,
@@ -488,6 +611,7 @@ impl DdlApplyExecutor {
         )
         .map_err(ExecutorError::Generation)?;
 
+        let mut managed_request = None;
         let execution = match route {
             SelectedTableAlterRoute::Managed(request) => {
                 if self.table_action.is_some() {
@@ -505,6 +629,7 @@ impl DdlApplyExecutor {
                 let prepared = planner.prepare(&request).map_err(|error| {
                     ExecutorError::Generation(format!("managed table alteration rejected: {error}"))
                 })?;
+                managed_request = Some(request);
                 FrozenTableExecution::Managed(prepared)
             }
             SelectedTableAlterRoute::Legacy => FrozenTableExecution::Legacy(build_all_statements(
@@ -519,6 +644,7 @@ impl DdlApplyExecutor {
             table: self.table.clone(),
             deps: self.deps.clone(),
             execution,
+            request: managed_request,
         })
     }
 
@@ -946,6 +1072,16 @@ mod tests {
                 )])
             }
 
+            fn generate_rename_column(
+                &self,
+                request: &dbflux_core::RenameColumnRequest,
+            ) -> Result<Vec<String>, DdlRejection> {
+                Ok(vec![format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                    request.table_name, request.from_column, request.to_column
+                )])
+            }
+
             fn generate_alter_column(
                 &self,
                 request: &AlterColumnRequest,
@@ -980,6 +1116,41 @@ mod tests {
             let change = SchemaChange::ColumnRemoved(column("email", "text", true, None));
             let stmts = build_statements_for_change(&table(), &change, &StubCodeGenerator).unwrap();
             assert_eq!(stmts, vec!["ALTER TABLE users DROP COLUMN email"]);
+        }
+
+        #[test]
+        fn column_renamed_maps_to_generate_rename_column() {
+            let change = SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            };
+            let stmts = build_statements_for_change(&table(), &change, &StubCodeGenerator).unwrap();
+            assert_eq!(
+                stmts,
+                vec!["ALTER TABLE users RENAME COLUMN name TO full_name"]
+            );
+        }
+
+        #[test]
+        fn type_change_on_a_renamed_column_addresses_the_new_name() {
+            let change = SchemaChange::ColumnTypeChanged {
+                before: column("name", "text", true, None),
+                after: column("full_name", "varchar(80)", true, None),
+            };
+            let stmts = build_statements_for_change(&table(), &change, &StubCodeGenerator).unwrap();
+            assert!(stmts[0].starts_with("ALTER TABLE users ALTER COLUMN full_name "));
+        }
+
+        #[test]
+        fn column_renamed_without_a_driver_generator_is_a_named_rejection() {
+            let change = SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            };
+            let rejection =
+                build_statements_for_change(&table(), &change, &dbflux_core::NoOpCodeGenerator)
+                    .unwrap_err();
+            assert_eq!(rejection, DdlRejection::unsupported());
         }
 
         #[test]
@@ -1028,23 +1199,94 @@ mod tests {
         }
 
         #[test]
-        fn constraint_changes_are_rejected() {
+        fn constraint_changes_a_driver_cannot_express_are_rejected() {
+            let foreign_key = dbflux_core::ForeignKeySnapshot {
+                name: "fk_org".to_string(),
+                columns: vec!["org_id".to_string()],
+                referenced_schema: None,
+                referenced_table: "orgs".to_string(),
+                referenced_columns: vec!["id".to_string()],
+                on_delete: None,
+                on_update: None,
+            };
             let changes = vec![
                 SchemaChange::PrimaryKeyChanged {
                     before: vec!["id".to_string()],
                     after: vec!["uuid".to_string()],
+                    constraint_name: None,
                 },
-                SchemaChange::ForeignKeyChanged,
+                SchemaChange::ForeignKeyAdded(foreign_key.clone()),
+                SchemaChange::ForeignKeyRemoved(foreign_key.clone()),
+                SchemaChange::ForeignKeyModified {
+                    before: foreign_key.clone(),
+                    after: foreign_key,
+                },
+                SchemaChange::UniqueAdded(dbflux_core::UniqueSnapshot {
+                    name: "u".to_string(),
+                    columns: vec!["a".to_string()],
+                }),
+                SchemaChange::CheckRemoved(dbflux_core::CheckSnapshot {
+                    name: "c".to_string(),
+                    expression: Some("a > 0".to_string()),
+                }),
             ];
 
             for change in changes {
-                let result = build_statements_for_change(&table(), &change, &StubCodeGenerator);
+                let result =
+                    build_statements_for_change(&table(), &change, &dbflux_core::NoOpCodeGenerator);
                 assert!(
                     result.is_err(),
                     "expected {:?} to be rejected, got {:?}",
                     change,
                     result
                 );
+            }
+        }
+
+        #[test]
+        fn modified_constraint_maps_to_drop_then_add_through_build_statements_for_change() {
+            let before = dbflux_core::UniqueSnapshot {
+                name: "u".to_string(),
+                columns: vec!["a".to_string()],
+            };
+            let after = dbflux_core::UniqueSnapshot {
+                name: "u".to_string(),
+                columns: vec!["a".to_string(), "b".to_string()],
+            };
+
+            let stmts = build_statements_for_change(
+                &table(),
+                &SchemaChange::UniqueModified { before, after },
+                &UniqueGenerator,
+            )
+            .unwrap();
+
+            assert_eq!(stmts, vec!["DROP u", "ADD u (a,b)"]);
+        }
+
+        struct UniqueGenerator;
+
+        impl CodeGenerator for UniqueGenerator {
+            fn capabilities(&self) -> dbflux_core::CodeGenCapabilities {
+                dbflux_core::CodeGenCapabilities::CONSTRAINTS
+            }
+
+            fn generate_add_unique(
+                &self,
+                request: &dbflux_core::AddUniqueRequest,
+            ) -> Result<Vec<String>, DdlRejection> {
+                Ok(vec![format!(
+                    "ADD {} ({})",
+                    request.constraint_name,
+                    request.columns.join(",")
+                )])
+            }
+
+            fn generate_drop_unique(
+                &self,
+                request: &dbflux_core::DropNamedConstraintRequest,
+            ) -> Result<Vec<String>, DdlRejection> {
+                Ok(vec![format!("DROP {}", request.constraint_name)])
             }
         }
 
@@ -1281,6 +1523,41 @@ mod tests {
                 "ALTER TABLE {} ADD COLUMN {} {}",
                 request.table_name, request.column_name, request.type_name
             )])
+        }
+
+        fn generate_drop_column(
+            &self,
+            request: &DropColumnRequest,
+        ) -> Result<Vec<String>, DdlRejection> {
+            Ok(vec![format!("DROP COLUMN {}", request.column_name)])
+        }
+
+        fn generate_add_primary_key(
+            &self,
+            request: &dbflux_core::AddPrimaryKeyRequest,
+        ) -> Result<Vec<String>, DdlRejection> {
+            Ok(vec![format!("ADD PK ({})", request.columns.join(","))])
+        }
+
+        fn generate_drop_primary_key(
+            &self,
+            _request: &dbflux_core::DropPrimaryKeyRequest,
+        ) -> Result<Vec<String>, DdlRejection> {
+            Ok(vec!["DROP PK".to_string()])
+        }
+
+        fn generate_add_unique(
+            &self,
+            request: &dbflux_core::AddUniqueRequest,
+        ) -> Result<Vec<String>, DdlRejection> {
+            Ok(vec![format!("ADD UNIQUE {}", request.constraint_name)])
+        }
+
+        fn generate_drop_unique(
+            &self,
+            request: &dbflux_core::DropNamedConstraintRequest,
+        ) -> Result<Vec<String>, DdlRejection> {
+            Ok(vec![format!("DROP UNIQUE {}", request.constraint_name)])
         }
     }
 
@@ -1630,7 +1907,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_and_legacy_selection_rejects_before_prepare_or_execute() {
+    fn managed_and_add_selection_prepares_one_managed_request() {
         let conn = FakeConnection::with_managed_planner(DbKind::SQLite, true);
         let conn_ref = Arc::clone(&conn);
         let changes = vec![
@@ -1645,8 +1922,39 @@ mod tests {
         ];
         let executor = DdlApplyExecutor::new(users_table(), changes, deps(conn, None));
 
+        assert!(executor.prepare().is_ok());
+        assert_eq!(
+            conn_ref.recorded_calls(),
+            vec!["PREPARE users"],
+            "the add must travel inside the single managed request"
+        );
+    }
+
+    #[test]
+    fn managed_and_index_selection_rejects_before_prepare_or_execute() {
+        let conn = FakeConnection::with_managed_planner(DbKind::SQLite, true);
+        let conn_ref = Arc::clone(&conn);
+        let changes = vec![
+            risked(
+                SchemaChange::ColumnTypeChanged {
+                    before: column("id", "integer", false, None),
+                    after: column("id", "bigint", false, None),
+                },
+                ExecutionClassification::Admin,
+            ),
+            risked(
+                SchemaChange::IndexAdded(dbflux_core::IndexSnapshot {
+                    name: "idx_email".to_string(),
+                    columns: vec!["email".to_string()],
+                    is_unique: false,
+                }),
+                ExecutionClassification::AdminSafe,
+            ),
+        ];
+        let executor = DdlApplyExecutor::new(users_table(), changes, deps(conn, None));
+
         match executor.prepare() {
-            Err(ExecutorError::Generation(error)) => assert!(error.contains("adding column")),
+            Err(ExecutorError::Generation(error)) => assert!(error.contains("index or constraint")),
             _ => panic!("expected whole-table mixed-selection rejection"),
         }
         assert!(conn_ref.recorded_calls().is_empty());
@@ -1754,8 +2062,10 @@ mod tests {
                 "PREPARE users",
                 "PREPARE orders",
                 "MANAGED EXECUTE",
+                "PREPARE orders",
                 "MANAGED EXECUTE",
-            ]
+            ],
+            "a unit after an executed one is prepared again right before it runs"
         );
     }
 
@@ -2263,13 +2573,95 @@ mod tests {
         assert!(conn_ref.recorded_calls().is_empty());
     }
 
+    #[test]
+    fn constraint_drops_run_before_column_work_and_constraint_adds_after_it() {
+        let conn = FakeConnection::new(DbKind::Postgres, true);
+        let unique = |name: &str| dbflux_core::UniqueSnapshot {
+            name: name.to_string(),
+            columns: vec!["a".to_string()],
+        };
+        let changes = vec![
+            risked(
+                SchemaChange::UniqueAdded(unique("u_new")),
+                ExecutionClassification::Admin,
+            ),
+            risked(
+                SchemaChange::ColumnRemoved(column("old", "text", true, None)),
+                ExecutionClassification::AdminDestructive,
+            ),
+            add_column_change("fresh"),
+            risked(
+                SchemaChange::UniqueRemoved(unique("u_old")),
+                ExecutionClassification::AdminDestructive,
+            ),
+            risked(
+                SchemaChange::PrimaryKeyChanged {
+                    before: vec!["id".to_string()],
+                    after: vec!["fresh".to_string()],
+                    constraint_name: Some("users_pkey".to_string()),
+                },
+                ExecutionClassification::AdminDestructive,
+            ),
+        ];
+
+        let statements = build_all_statements(&users_table(), &changes, None, conn.as_ref())
+            .expect("every change is expressible");
+
+        assert_eq!(
+            statements,
+            vec![
+                "DROP UNIQUE u_old",
+                "DROP PK",
+                "DROP COLUMN old",
+                "ALTER TABLE users ADD COLUMN fresh text",
+                "ADD PK (fresh)",
+                "ADD UNIQUE u_new",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_modified_constraint_drops_before_column_work_and_adds_after_it() {
+        let conn = FakeConnection::new(DbKind::Postgres, true);
+        let before = dbflux_core::UniqueSnapshot {
+            name: "u".to_string(),
+            columns: vec!["a".to_string()],
+        };
+        let after = dbflux_core::UniqueSnapshot {
+            name: "u".to_string(),
+            columns: vec!["fresh".to_string()],
+        };
+        let changes = vec![
+            add_column_change("fresh"),
+            risked(
+                SchemaChange::UniqueModified { before, after },
+                ExecutionClassification::AdminDestructive,
+            ),
+        ];
+
+        let statements = build_all_statements(&users_table(), &changes, None, conn.as_ref())
+            .expect("every change is expressible");
+
+        assert_eq!(
+            statements,
+            vec![
+                "DROP UNIQUE u",
+                "ALTER TABLE users ADD COLUMN fresh text",
+                "ADD UNIQUE u",
+            ]
+        );
+    }
+
     // A rejected change fails generation before any statement executes.
     #[test]
     fn unsupported_change_fails_generation_before_touching_connection() {
         let conn = FakeConnection::new(DbKind::Postgres, true);
         let conn_ref = Arc::clone(&conn);
         let changes = vec![risked(
-            SchemaChange::ForeignKeyChanged,
+            SchemaChange::CheckAdded(dbflux_core::CheckSnapshot {
+                name: "qty_positive".to_string(),
+                expression: Some("qty > 0".to_string()),
+            }),
             ExecutionClassification::Admin,
         )];
         let executor = DdlApplyExecutor::new(users_table(), changes, deps(conn, None));

@@ -3746,6 +3746,8 @@ document:
         one: "%{count} aggregate row is incomplete and will be excluded from the query"
         many: "%{count} aggregate rows are incomplete and will be excluded from the query"
   schema_diff:
+    refusal:
+      table_alter: "%{table} can't be altered as requested: %{cause}"
     action:
       apply: "Apply…"
       compute_diff: Compute Diff
@@ -3757,9 +3759,18 @@ document:
     change:
       column_added: "Add column %{name} %{type_name}"
       column_removed: "Drop column %{name}"
+      column_renamed: "Rename column %{from} to %{to}"
       default_dropped: "Drop default on %{column}"
       default_set: "Set default on %{column} to %{value}"
-      foreign_key_changed: Change foreign keys
+      check_added: "Add check constraint %{name}"
+      check_modified: "Change check constraint %{name}"
+      check_removed: "Drop check constraint %{name}"
+      foreign_key_added: "Add foreign key %{name}"
+      foreign_key_modified: "Change foreign key %{name}"
+      foreign_key_removed: "Drop foreign key %{name}"
+      unique_added: "Add unique constraint %{name}"
+      unique_modified: "Change unique constraint %{name}"
+      unique_removed: "Drop unique constraint %{name}"
       index_added: "Add index %{name}"
       index_removed: "Drop index %{name}"
       not_null: "Make %{column} NOT NULL"
@@ -3819,6 +3830,190 @@ document:
         create: Create table
         drop: Drop table
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "This connection is read-only. Schema changes are not allowed."
+        not_relational: "Schema editing is available for relational databases only."
+        no_ddl: "This driver cannot generate schema changes."
+        constraints_existing: "This driver cannot change constraints on an existing table. New tables can still declare their constraints."
+        focused: "Tables are edited in the schema diagram of the whole database. Use Design schema… or Edit structure… to open it."
+        columns_existing: "This driver cannot add columns to an existing table."
+        create_table: "This driver cannot create tables."
+        select_table: "Select a table first."
+        rename_existing: "This driver cannot rename a column of an existing table."
+        alter_existing: "This driver cannot change the type, nullability or default of a column of an existing table."
+        drop_column_existing: "This driver cannot drop a column of an existing table."
+      bar:
+        add_table: "Add table"
+        add_column: "Add column"
+        foreign_key: "Foreign key…"
+        discard: "Discard"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} pending change"
+          many: "%{count} pending changes"
+        tables:
+          one: "%{count} table"
+          many: "%{count} tables"
+        no_pending: "No pending changes"
+        errors:
+          one: "%{count} error"
+          many: "%{count} errors"
+        loading: "Loading table details…"
+        review: "Review changes"
+        review_invalid: "Fix the highlighted errors before reviewing."
+        errors_hint: "Click to select the affected table"
+      discard:
+        confirm:
+          one: "Discard %{count} pending change?"
+          many: "Discard %{count} pending changes?"
+        cancel: "Cancel"
+        confirm_button: "Discard"
+      empty:
+        title: "This schema has no tables"
+        create_first: "Create the first table"
+      fk:
+        hint_drag: "Release on a column to create the foreign key · Esc cancels"
+        hint_source: "Choose the source column · ↑↓ choose · Enter confirm · Esc cancel"
+        hint_target: "Choose the target column · ↑↓ choose · Enter create · Esc cancel"
+        ok_primary_key: "%{from} = %{to} · %{column} is the primary key"
+        ok_unique: "%{from} = %{to} · %{column} is unique"
+        err_type: "%{from} does not match %{to}. Change the column type or pick another column."
+        err_not_unique: "%{table}.%{column} is not unique. A foreign key must reference the primary key or a unique column."
+        err_no_columns: "Pick at least one column."
+        err_count_mismatch: "The foreign key has %{local} but references %{referenced}."
+        count_columns_one: "1 column"
+        count_columns_many: "%{count} columns"
+      marker:
+        new: "NEW"
+        dropped: "DROP"
+        changed: "CHANGED"
+        renamed: "RENAMED"
+        was: "was %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "Could not load table details: %{error}"
+        no_pending: "There are no pending changes to review."
+        refresh_failed: "Could not reload the schema from the database: %{error}"
+        table_vanished: "Table %{table} no longer exists in the database; reload the schema or discard your changes"
+        connection_changed: "The connection changed since the preview; review the changes again"
+      review:
+        title: "Review"
+        changes:
+          one: "%{count} change"
+          many: "%{count} changes"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} to apply"
+        unsupported: "%{count} unsupported"
+        group_by: "Group by"
+        group_table: "Table"
+        group_order: "Apply order"
+        note: "Compared with the live schema · numbers are the apply order · nothing has run yet"
+        new_table: "NEW TABLE"
+        drop_table: "DROP TABLE"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "This change is not part of the apply plan."
+        rebuild_shared: "Part of the table rebuild listed on the first change of this table."
+        driver_plan:
+          summary:
+            one: "Rebuild table %{table} · %{count} step"
+            many: "Rebuild table %{table} · %{count} steps"
+          note:
+            one: "-- %{table}: rebuilt by the driver, %{count} illustrative step (listed in the Review, not run from this script)"
+            many: "-- %{table}: rebuilt by the driver, %{count} illustrative steps (listed in the Review, not run from this script)"
+          rebuilt: "The driver rebuilds this table: it creates a copy, moves the rows and swaps it in."
+          show: "Show plan"
+          hide: "Hide plan"
+        failure:
+          title: "Apply stopped part-way"
+          applied: "Applied: %{tables}"
+          failed: "Failed: %{tables}"
+          not_attempted: "Not attempted: %{tables}"
+          none: "none"
+          counts: "Applied %{applied} of %{total} tables. The names of the tables are not available."
+        dependent:
+          badge: "DEPENDENT"
+          recreate: "Re-create foreign key %{name}"
+          drop: "Drop foreign key %{name}"
+          add: "Add foreign key %{name}"
+          why: "Added by the planner, not by you: other changes in this set would break this foreign key, so it is dropped first and created again afterwards."
+        blocked:
+          unsupported: "Apply is unavailable until the unsupported changes are reverted or edited: %{reason}"
+          unsupported_title: "This driver can't apply some of these changes"
+          unsupported_body: "Revert or edit the unsupported changes to enable Apply. The reason is on each row."
+          title: "These changes can't be applied together"
+          footer: "Apply is unavailable until the problem above is resolved."
+          summary: "The driver refused part of this changeset. Nothing was run."
+          details: "Details from the driver"
+          changeset: "These changes cannot be applied together: %{reason}"
+        atomic: "All statements run in one transaction. If one fails, none are applied."
+        not_atomic: "Not atomic: if a statement fails, the ones before it stay applied."
+        destructive:
+          one: "%{count} destructive change asks for confirmation before it runs."
+          many: "%{count} destructive changes ask for confirmation before they run."
+        apply: "Apply…"
+        close: "Close"
+        preparing: "Preparing the changes…"
+        applying: "Applying %{count} DDL statements…"
+        refreshing: "Reloading the schema from the database…"
+        failed_kept: "The statements that ran were kept. The changes that remain are listed again below."
+        locked: "The diagram is locked while statements run."
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "Columns"
+        constraints: "Constraints"
+        add_constraint: "Add constraint"
+        locked:
+          cannot: "Constraints on an existing table cannot be changed on %{driver} yet."
+          can: "Columns can still be %{actions}."
+          added: "added"
+          renamed: "renamed"
+          dropped: "dropped"
+          join: "%{list} and %{last}"
+        footer: "Edits stage on the diagram. Nothing runs until Apply."
+        footer_canvas: "canvas"
+        none: "none"
+        revert: "Revert"
+        drop: "Drop"
+        drop_note: "data in this column is deleted"
+        drop_confirm: "Drop this row?"
+        col:
+          name: "Name"
+          type: "Type"
+          nullable: "Null"
+          default: "Default"
+          key: "Key"
+        kind:
+          primary_key: "PRIMARY KEY"
+          foreign_key: "FOREIGN KEY"
+          unique: "UNIQUE"
+          check: "CHECK"
+        placeholder:
+          value: "Value"
+        changes:
+          one: "%{count} change"
+          many: "%{count} changes"
+        constraints_count:
+          one: "%{count} constraint"
+          many: "%{count} constraints"
+        form:
+          name: "Name"
+          columns: "Columns"
+          ref_table: "Referenced table"
+          ref_columns: "Referenced columns"
+          on_delete: "On delete"
+          on_update: "On update"
+          expression: "Expression"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "Foreign key"
+          title_unique: "Unique constraint"
+          title_check: "Check constraint"
+          hint_constraint: "constraint"
+          hint_this_table: "this table"
+          hint_schema_table: "schema.table"
+          stage_add: "Add constraint"
+          stage_change: "Stage change"
     error:
       connection_unavailable: Connection not found or not active
       fetch_table_details_failed: "Failed to fetch table details: %{error}"
@@ -3845,6 +4040,10 @@ document:
       compact: Compact
       left_right: Left to right
       snowflake: Snowflake
+    find:
+      title: "Find table"
+      placeholder: "Find a table by name…"
+      no_match: "No table matches \"%{query}\""
     menu:
       copy_as: Copy as
       copy_as_dbml: Copy as DBML
@@ -3875,6 +4074,8 @@ document:
       sql_copied: Schema exported as SQL (copied to clipboard)
       sql_failed: "SQL export failed: %{error}"
     toolbar:
+      mode_view: "View"
+      mode_edit: "Edit"
       arrange: Arrange
       counter: "%{tables} tables · %{relations} relations"
       export: Export
@@ -4556,8 +4757,8 @@ modals:
   mutation_confirm:
     title: Confirm mutation
     sample_unavailable: Sample preview unavailable
-    type_to_confirm_label: "Type the table name to confirm:"
-    type_to_confirm_placeholder: Type table name to confirm
+    type_to_confirm_label: "Type %{text} to confirm:"
+    type_to_confirm_placeholder: "Type to confirm"
     opt_in_label: I understand this operation will modify data
     cancel: Cancel
     confirm: Confirm
@@ -4577,10 +4778,19 @@ modals:
     change:
       new_column: new column
       removed: removed
+      renamed: renamed
       type_changed: type changed
       nullability_changed: nullability changed
       pk_changed: PK changed
-      fk_changed: FK changed
+      fk_added: "FK added"
+      fk_modified: "FK modified"
+      fk_removed: "FK removed"
+      unique_added: "unique added"
+      unique_modified: "unique modified"
+      unique_removed: "unique removed"
+      check_added: "check added"
+      check_modified: "check modified"
+      check_removed: "check removed"
       default_changed: default changed
       index_added: index added
       index_removed: index removed
@@ -4771,8 +4981,29 @@ palette:
       name: "Open pane actions…"
     analyze_dump_file:
       name: "Analyze database dump…"
+    schema_toggle_edit:
+      name: "Schema: Switch between View and Edit"
+    schema_add_table:
+      name: "Schema: Add table"
+    schema_add_column:
+      name: "Schema: Add column"
+    schema_foreign_key:
+      name: "Schema: Create foreign key"
+    schema_rename_table:
+      name: "Schema: Rename table"
+    schema_review_changes:
+      name: "Schema: Review changes"
+    schema_discard_changes:
+      name: "Schema: Discard changes"
+    schema_design:
+      name: "Schema: Design schema…"
+    schema_find_table:
+      name: "Schema: Find table…"
+    schema_apply_changes:
+      name: "Schema: Apply changes…"
   category:
     editor: Editor
+    schema: Schema
     tabs: Tabs
     results: Results
     connections: Connections
@@ -5238,6 +5469,19 @@ settings:
       layout_left_right: Left-right layout
       layout_snowflake: Snowflake layout
       layout_compact: Compact layout
+      schema_toggle_edit: Switch between View and Edit
+      schema_add_table: Add table
+      schema_add_column: Add column
+      schema_foreign_key: Create foreign key
+      schema_discard_changes: Discard schema changes
+      schema_design: "Design schema"
+      schema_find_table: "Find table"
+      schema_apply_changes: "Apply schema changes"
+      schema_add_constraint: "Add constraint"
+      schema_rename_table: "Rename table"
+      schema_revert_row: "Revert row"
+      schema_review_changes: "Review schema changes"
+      schema_review_group_by: "Group the review by table or apply order"
       extend_select_left: Extend selection left
       extend_select_right: Extend selection right
       move_to_row_start: Move to row start
@@ -5310,6 +5554,7 @@ settings:
       notifications: Notifications
       query_builder: "Query Builder"
       document_builder: "Document Builder"
+      schema_inspector: "Schema Inspector"
       chart: "Chart"
       dashboard: "Dashboard"
       add_panel_picker: "Add Panel Picker"
@@ -6024,6 +6269,8 @@ sidebar:
     browse_event_streams: Browse event streams
     view_schema: View schema
     view_schema_diagram: View schema diagram
+    edit_structure: "Edit structure…"
+    design_schema: "Design schema…"
     view_relationships: View relationships
     refresh: Refresh
     generate_sql: Generate SQL

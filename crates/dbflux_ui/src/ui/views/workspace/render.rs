@@ -45,7 +45,7 @@ fn palette_command_focuses_a_popover(command_id: &str) -> bool {
 /// command, leaving the closed palette's input, but must not take it again
 /// afterwards: that refocus would pull the keys away from the picker.
 fn palette_command_opens_a_picker(command_id: &str) -> bool {
-    command_id == "insert_snippet"
+    matches!(command_id, "insert_snippet" | "schema_find_table")
 }
 
 impl Workspace {

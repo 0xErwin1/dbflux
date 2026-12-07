@@ -1261,6 +1261,113 @@ impl Workspace {
         );
     }
 
+    /// Opens the schema diagram in Edit mode with `table`, when given,
+    /// selected, centered and its inspector open. A schema has one designer
+    /// and one changeset: this always goes to the diagram of the whole
+    /// database that Design schema… opens, reusing its tab, never to a
+    /// focused diagram of the table. A table without a database name (a
+    /// single-database connection) uses its schema as the database.
+    pub(in crate::ui::views::workspace) fn open_schema_designer(
+        &mut self,
+        profile_id: uuid::Uuid,
+        database: Option<String>,
+        schema: Option<String>,
+        table: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::document::DocumentKey;
+        use dbflux_core::TableRef;
+        use dbflux_ui_document::schema_viz::schema_viz_document;
+
+        let Some(database) = database
+            .or_else(|| schema.clone())
+            .filter(|database| !database.is_empty())
+        else {
+            return;
+        };
+        let table_ref = table.map(|name| TableRef { schema, name });
+
+        self.open_global_schema_viz_document(profile_id, database.clone(), window, cx);
+
+        let key = DocumentKey::SchemaViz {
+            profile_id,
+            database: Some(database),
+            schema: None,
+            table: None,
+        };
+        let opened = self
+            .tab_manager
+            .read(cx)
+            .find_by_key(&key, cx)
+            .and_then(|id| schema_viz_document(id, cx));
+        if let Some(document) = opened {
+            document.update(cx, |document, cx| document.open_in_edit(table_ref, cx));
+        }
+    }
+
+    /// The connection and database "Design schema…" acts on from the palette:
+    /// the one the active schema diagram shows, else the active connection's
+    /// current database. `None` when there is none, or when the connection
+    /// cannot be edited (the same rule as the sidebar entry).
+    pub(in crate::ui::views::workspace) fn schema_design_target(
+        &self,
+        cx: &App,
+    ) -> Option<(uuid::Uuid, String)> {
+        let (profile_id, database) = self.schema_design_candidate(cx)?;
+        let connected = self.app_state.read(cx).connections().get(&profile_id)?;
+        dbflux_core::schema_edit_access(
+            connected.mutation_policy,
+            connected.connection.metadata().category,
+            connected.connection.code_gen_capabilities(),
+        )
+        .ok()?;
+        Some((profile_id, database))
+    }
+
+    /// The connection and database "Design schema…" would act on, before
+    /// asking whether the connection can be edited.
+    pub(in crate::ui::views::workspace) fn schema_design_candidate(
+        &self,
+        cx: &App,
+    ) -> Option<(uuid::Uuid, String)> {
+        use dbflux_ui_document::schema_viz::schema_viz_document;
+
+        let from_diagram = self
+            .tab_manager
+            .read(cx)
+            .active_id()
+            .and_then(|id| schema_viz_document(id, cx))
+            .and_then(|document| {
+                let document = document.read(cx);
+                Some((document.profile_id, document.database.clone()?))
+            });
+
+        let state = self.app_state.read(cx);
+        let profile_id = match &from_diagram {
+            Some((profile_id, _)) => *profile_id,
+            None => state.active_connection_id()?,
+        };
+        let connected = state.connections().get(&profile_id)?;
+
+        let database = match from_diagram {
+            Some((_, database)) => database,
+            None => {
+                let schema = connected.schema.as_ref()?;
+                connected
+                    .active_database
+                    .clone()
+                    .or_else(|| schema.current_database().map(str::to_owned))
+                    .or_else(|| {
+                        (schema.is_relational() && schema.databases().is_empty())
+                            .then(|| schema.schemas().first().map(|schema| schema.name.clone()))
+                            .flatten()
+                    })?
+            }
+        };
+        Some((profile_id, database))
+    }
+
     /// Opens a global schema visualization document for a database.
     pub(in crate::ui::views::workspace) fn open_global_schema_viz_document(
         &mut self,

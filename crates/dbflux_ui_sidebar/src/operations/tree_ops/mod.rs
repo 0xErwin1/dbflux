@@ -1007,6 +1007,30 @@ impl Sidebar {
         .detach();
     }
 
+    /// Reloads one database's tables and views in the tree, as the Refresh
+    /// action of its row does. Returns `false` when the connection's driver
+    /// has no per-database refresh (the caller reloads the connection schema).
+    pub fn refresh_database_schema(
+        &mut self,
+        profile_id: Uuid,
+        database: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .resolve_database_refresh_mode(profile_id, database, cx)
+            .is_none()
+        {
+            return false;
+        }
+        let item_id = SchemaNodeId::Database {
+            profile_id,
+            name: database.to_string(),
+        }
+        .to_string();
+        self.refresh_schema_database(&item_id, cx);
+        true
+    }
+
     pub(crate) fn refresh_schema_database(&mut self, item_id: &str, cx: &mut Context<Self>) {
         let Some(SchemaNodeId::Database {
             profile_id,

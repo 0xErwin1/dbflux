@@ -34,6 +34,8 @@
 - `infinity`와 `-infinity` 날짜와 타임스탬프, 그리고 그 1차원 배열을 PostgreSQL 자체의 텍스트로 표시합니다.
 - 연결 문자열이 이미 `application_name`을 설정하고 있지 않은 한, 클라이언트 신원을 서버에 `application_name=dbflux/<version>`으로 보고합니다. 설정되어 있다면 사용자가 지정한 값을 유지합니다.
 - 연결 후 쓰기 권한을 프로브합니다: 복제본이거나 읽기 전용 트랜잭션 모드라면 권한과 무관하게 읽기 전용으로 확인되고, 그렇지 않으면 인증된 역할이 보이는 기본 테이블에 가진 `INSERT`/`UPDATE`/`DELETE` 권한이 결정합니다. 데이터베이스가 비어 있거나 프로브가 실패하면 판정 불가로 처리되어 프로필 자체의 변경 정책은 그대로 유지됩니다.
+- 스키마 diff를 통한 컬럼 이름 변경: `ALTER TABLE ... RENAME COLUMN ... TO ...`(`CodeGenerator::generate_rename_column`), `Admin`으로 분류됩니다.
+- 스키마 diff를 통한 제약 조건 변경: 기본 키, 고유 제약 조건, 체크 제약 조건의 추가 또는 삭제(`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`, `generate_add_unique`, `generate_drop_unique`, `generate_add_check`, `generate_drop_check`)를 지원하며, 외래 키 추가 및 삭제와 함께 동작합니다. 수정된 외래 키나 제약 조건은 drop 후 add로 적용됩니다. 기본 키 삭제는 인트로스펙션으로 읽은 기본 인덱스의 이름을 사용하며, 이름이 없으면 변경은 사유와 함께 거부됩니다. 체크 표현식은 문에 반영되기 전에 검증되고, 고유 제약 조건의 지원 인덱스는 제약 조건으로서 한 번만 보고됩니다.
 
 ### 인스턴스 지표
 

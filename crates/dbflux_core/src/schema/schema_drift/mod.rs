@@ -1,6 +1,16 @@
+mod constraints;
+mod ordering;
+
+pub use ordering::{
+    ApplyOrderError, ApplyPhase, ApplyPlan, ApplyStep, ReviewRow, StepPart, StepSource,
+    plan_apply_order,
+};
+
+pub use constraints::{CheckSnapshot, ForeignKeySnapshot, UniqueSnapshot};
+
 use crate::{
-    ForeignKeyInfo, IndexData, IndexInfo, OwnedDefaultSpec, TableAlterExpectedColumn,
-    TableAlterOperation, TableAlterRequest, TableInfo, TableRef,
+    IndexData, IndexInfo, OwnedDefaultSpec, TableAlterExpectedColumn, TableAlterOperation,
+    TableAlterRequest, TableInfo, TableRef,
 };
 
 /// Snapshot of a column's schema-relevant properties.
@@ -45,6 +55,13 @@ impl From<&IndexInfo> for IndexSnapshot {
 pub enum SchemaChange {
     ColumnAdded(ColumnSnapshot),
     ColumnRemoved(ColumnSnapshot),
+    /// A column renamed in place. Only produced when the caller supplies an
+    /// explicit rename map; any type, nullability or default change on the
+    /// same column is reported separately under the new name.
+    ColumnRenamed {
+        from: String,
+        to: String,
+    },
     ColumnTypeChanged {
         before: ColumnSnapshot,
         after: ColumnSnapshot,
@@ -59,17 +76,102 @@ pub enum SchemaChange {
         before: Option<String>,
         after: Option<String>,
     },
+    /// The primary key columns changed. `constraint_name` is the name of the
+    /// key before the change, taken from the primary index the driver
+    /// introspected; `None` when the driver did not report one, in which case
+    /// a generator that must name the key to drop it refuses.
     PrimaryKeyChanged {
         before: Vec<String>,
         after: Vec<String>,
+        constraint_name: Option<String>,
     },
-    /// Simplified FK change — reports any FK set mutation without per-key detail.
-    ForeignKeyChanged,
+    /// A foreign key present only after the change. Foreign keys are matched
+    /// by relationship (columns and referenced table/columns), never by name.
+    ForeignKeyAdded(ForeignKeySnapshot),
+    /// A foreign key present only before the change.
+    ForeignKeyRemoved(ForeignKeySnapshot),
+    /// The same relationship with a different `ON DELETE` / `ON UPDATE`
+    /// action. Applied as one change: drop the old key, then add the new one.
+    ForeignKeyModified {
+        before: ForeignKeySnapshot,
+        after: ForeignKeySnapshot,
+    },
+    /// A unique constraint present only after the change, identified by name.
+    UniqueAdded(UniqueSnapshot),
+    UniqueRemoved(UniqueSnapshot),
+    /// A unique constraint of the same name over different columns.
+    UniqueModified {
+        before: UniqueSnapshot,
+        after: UniqueSnapshot,
+    },
+    /// A check constraint present only after the change, identified by name.
+    CheckAdded(CheckSnapshot),
+    CheckRemoved(CheckSnapshot),
+    /// A check constraint of the same name whose expression text differs. The
+    /// expression is compared as opaque text.
+    CheckModified {
+        before: CheckSnapshot,
+        after: CheckSnapshot,
+    },
     /// Non-primary-key index added. Primary key indexes are tracked separately
     /// via `PrimaryKeyChanged`.
     IndexAdded(IndexSnapshot),
     /// Non-primary-key index removed. See `IndexAdded`.
     IndexRemoved(IndexSnapshot),
+}
+
+impl SchemaChange {
+    /// Whether this is a primary key, foreign key, unique or check change.
+    pub fn is_constraint_change(&self) -> bool {
+        constraints::is_constraint_change(self)
+    }
+
+    /// The column names this change addresses as they must exist when it runs.
+    ///
+    /// With a rename map, a type, nullability or default change and every
+    /// unique, key or index added or modified by the desired schema use the NEW
+    /// name of a renamed column, so they only apply once its `ColumnRenamed`
+    /// has. Removals and the `before` side of a modification keep the old name
+    /// and are not listed. A check expression is opaque text, so it names no
+    /// column. A foreign key into `owner` itself also lists its referenced
+    /// columns, which are columns of the same table; a key into another table
+    /// does not.
+    pub fn columns_after_change(&self, owner: &TableRef) -> Vec<&str> {
+        fn names(columns: &[String]) -> Vec<&str> {
+            columns.iter().map(String::as_str).collect()
+        }
+        match self {
+            SchemaChange::ColumnTypeChanged { after, .. } => vec![after.name.as_str()],
+            SchemaChange::NullabilityChanged { column, .. }
+            | SchemaChange::DefaultChanged { column, .. } => vec![column.as_str()],
+            SchemaChange::PrimaryKeyChanged { after, .. } => names(after),
+            SchemaChange::ForeignKeyAdded(key)
+            | SchemaChange::ForeignKeyModified { after: key, .. } => {
+                let mut columns = names(&key.columns);
+                let self_referencing = key.referenced_table == owner.name
+                    && key
+                        .referenced_schema
+                        .as_ref()
+                        .is_none_or(|schema| owner.schema.as_ref() == Some(schema));
+                if self_referencing {
+                    columns.extend(names(&key.referenced_columns));
+                }
+                columns
+            }
+            SchemaChange::UniqueAdded(unique)
+            | SchemaChange::UniqueModified { after: unique, .. } => names(&unique.columns),
+            SchemaChange::IndexAdded(index) => names(&index.columns),
+            SchemaChange::ColumnAdded(_)
+            | SchemaChange::ColumnRemoved(_)
+            | SchemaChange::ColumnRenamed { .. }
+            | SchemaChange::ForeignKeyRemoved(_)
+            | SchemaChange::UniqueRemoved(_)
+            | SchemaChange::CheckAdded(_)
+            | SchemaChange::CheckRemoved(_)
+            | SchemaChange::CheckModified { .. }
+            | SchemaChange::IndexRemoved(_) => Vec::new(),
+        }
+    }
 }
 
 /// A schema change annotated with its governance risk level.
@@ -161,16 +263,43 @@ pub fn normalize_selected_table_alter(
     }
 
     let mut columns = Vec::<SelectedColumnAlter>::new();
+    let mut added = Vec::<&ColumnSnapshot>::new();
+    let mut renamed = Vec::<(&String, &String)>::new();
     for change in selected {
         match change {
             SchemaChange::ColumnAdded(column) => {
-                return unsupported_selected_change(format!(
-                    "adding column {} cannot be mixed into a table alteration request",
-                    column.name
-                ));
+                validate_identifier(&column.name, "column")?;
+                if added.iter().any(|existing| existing.name == column.name) {
+                    return Err(TableAlterNormalizationError::new(format!(
+                        "column {} is selected for addition more than once",
+                        column.name
+                    )));
+                }
+                added.push(column);
+            }
+            SchemaChange::ColumnRenamed { from, to } => {
+                validate_identifier(from, "column")?;
+                validate_identifier(to, "column")?;
+                if renamed
+                    .iter()
+                    .any(|(source, target)| *source == from || *target == to)
+                {
+                    return Err(TableAlterNormalizationError::new(format!(
+                        "renaming column {from} to {to} duplicates another selected rename"
+                    )));
+                }
+                renamed.push((from, to));
             }
             SchemaChange::PrimaryKeyChanged { .. }
-            | SchemaChange::ForeignKeyChanged
+            | SchemaChange::ForeignKeyAdded(_)
+            | SchemaChange::ForeignKeyRemoved(_)
+            | SchemaChange::ForeignKeyModified { .. }
+            | SchemaChange::UniqueAdded(_)
+            | SchemaChange::UniqueRemoved(_)
+            | SchemaChange::UniqueModified { .. }
+            | SchemaChange::CheckAdded(_)
+            | SchemaChange::CheckRemoved(_)
+            | SchemaChange::CheckModified { .. }
             | SchemaChange::IndexAdded(_)
             | SchemaChange::IndexRemoved(_) => {
                 return unsupported_selected_change(
@@ -247,8 +376,12 @@ pub fn normalize_selected_table_alter(
         }
     }
 
-    let mut operations = Vec::with_capacity(columns.len());
+    let mut operations = Vec::with_capacity(columns.len() + added.len() + renamed.len());
     let mut expected_before = Vec::with_capacity(columns.len());
+    let selected_names = columns
+        .iter()
+        .map(|column| (column.name.clone(), column.dropped))
+        .collect::<Vec<_>>();
     for column in columns {
         let name = column.name.clone();
         if column.dropped {
@@ -266,6 +399,48 @@ pub fn normalize_selected_table_alter(
             type_name: column.expected_type,
             nullable: column.expected_nullable,
             default: column.expected_default,
+        });
+    }
+
+    for (from, to) in renamed {
+        if selected_names
+            .iter()
+            .any(|(name, dropped)| *dropped && name == from)
+        {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {from} is selected for removal and renaming"
+            )));
+        }
+        if selected_names
+            .iter()
+            .any(|(name, dropped)| *dropped && name == to)
+        {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {to} is selected for removal and is the target of renaming column {from}"
+            )));
+        }
+        if added.iter().any(|column| &column.name == to) {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {to} is both added and the target of renaming column {from}"
+            )));
+        }
+        operations.push(TableAlterOperation::RenameColumn {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    }
+    for column in added {
+        if selected_names.iter().any(|(name, _)| name == &column.name) {
+            return Err(TableAlterNormalizationError::new(format!(
+                "column {} is selected for addition and for alteration or removal",
+                column.name
+            )));
+        }
+        operations.push(TableAlterOperation::AddColumn {
+            name: column.name.clone(),
+            type_name: column.type_name.clone(),
+            nullable: column.nullable,
+            default: column.default_value.clone(),
         });
     }
 
@@ -322,47 +497,220 @@ fn validate_identifier(value: &str, kind: &str) -> Result<(), TableAlterNormaliz
     Ok(())
 }
 
+/// Explicit column rename intent for one table: original column name -> new name.
+///
+/// A rename is never inferred from the two snapshots; the caller states it.
+/// An entry whose source and target are equal is ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnRenames {
+    renames: std::collections::BTreeMap<String, String>,
+}
+
+impl ColumnRenames {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that `from` (a column of the before snapshot) becomes `to`.
+    /// Recording the same `from` again replaces its target.
+    pub fn insert(&mut self, from: impl Into<String>, to: impl Into<String>) {
+        self.renames.insert(from.into(), to.into());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.renames.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.renames
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+    }
+
+    fn target_of<'a>(&'a self, name: &'a str) -> &'a str {
+        self.renames.get(name).map_or(name, String::as_str)
+    }
+}
+
+/// Column renames for several tables, keyed by the table's `(schema, name)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaRenames {
+    tables: Vec<(TableRef, ColumnRenames)>,
+}
+
+impl SchemaRenames {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the renames for `table`, replacing any previously recorded for it.
+    pub fn insert(&mut self, table: TableRef, renames: ColumnRenames) {
+        match self
+            .tables
+            .iter_mut()
+            .find(|(existing, _)| *existing == table)
+        {
+            Some(entry) => entry.1 = renames,
+            None => self.tables.push((table, renames)),
+        }
+    }
+
+    fn for_table(&self, schema: Option<&str>, name: &str) -> Option<&ColumnRenames> {
+        self.tables
+            .iter()
+            .find(|(table, _)| table.schema.as_deref() == schema && table.name == name)
+            .map(|(_, renames)| renames)
+    }
+}
+
+/// Why a rename map cannot be applied to a pair of snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnRenameError {
+    /// The original column does not exist in the before snapshot.
+    SourceColumnMissing { from: String },
+    /// The new column does not exist in the after snapshot.
+    TargetColumnMissing { from: String, to: String },
+    /// Two before columns would end up with the same name in the after snapshot.
+    DuplicateTarget { to: String },
+    /// Renames were given for a table that is not present in both snapshots.
+    UnknownTable { table: String },
+}
+
+impl std::fmt::Display for ColumnRenameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SourceColumnMissing { from } => {
+                write!(
+                    f,
+                    "cannot rename column {from}: it does not exist before the change"
+                )
+            }
+            Self::TargetColumnMissing { from, to } => write!(
+                f,
+                "cannot rename column {from} to {to}: {to} does not exist after the change"
+            ),
+            Self::DuplicateTarget { to } => write!(
+                f,
+                "more than one column would be named {to}: a rename target must be unique"
+            ),
+            Self::UnknownTable { table } => write!(
+                f,
+                "renames were given for table {table}, which is not present before and after"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ColumnRenameError {}
+
+fn column_snapshots(table: &TableInfo) -> Vec<ColumnSnapshot> {
+    table
+        .columns
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|c| ColumnSnapshot {
+            name: c.name.clone(),
+            type_name: c.type_name.clone(),
+            nullable: c.nullable,
+            is_primary_key: c.is_primary_key,
+            default_value: c.default_value.clone(),
+        })
+        .collect()
+}
+
+fn validate_renames(
+    before_cols: &[ColumnSnapshot],
+    after_cols: &[ColumnSnapshot],
+    renames: &ColumnRenames,
+) -> Result<(), ColumnRenameError> {
+    for (from, to) in renames.iter() {
+        if !before_cols.iter().any(|c| c.name == from) {
+            return Err(ColumnRenameError::SourceColumnMissing {
+                from: from.to_string(),
+            });
+        }
+        if !after_cols.iter().any(|c| c.name == to) {
+            return Err(ColumnRenameError::TargetColumnMissing {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
+        }
+    }
+
+    let mut targets = std::collections::BTreeSet::new();
+    for column in before_cols {
+        let target = renames.target_of(&column.name);
+        if !targets.insert(target) {
+            return Err(ColumnRenameError::DuplicateTarget {
+                to: target.to_string(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 /// Compute the list of schema changes between `before` and `after` for one table.
 ///
-/// Both arguments are expected to have their `columns` and `foreign_keys` fields
-/// populated (`Some`). If either is `None`, that aspect is treated as an empty
-/// set and any difference relative to the other snapshot is reported accordingly.
+/// Both arguments are expected to have their `columns`, `foreign_keys` and
+/// `constraints` fields populated (`Some`). A `None` `columns` is treated as an
+/// empty set. A `None` `foreign_keys` or `constraints` on exactly one side means
+/// "not loaded": that aspect is not compared, so it is never reported as added
+/// or removed.
+///
+/// Columns are matched by name, so a renamed column is reported as a removal
+/// plus an addition. Use [`diff_table_info_with_renames`] to state a rename.
 pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChange> {
+    // An empty rename map names no column, so validation cannot fail.
+    diff_table_info_with_renames(before, after, &ColumnRenames::new()).unwrap_or_default()
+}
+
+/// Like [`diff_table_info`], with explicit column renames.
+///
+/// A column listed in `renames` is matched to its new name, emits
+/// [`SchemaChange::ColumnRenamed`] and has its type, nullability and default
+/// compared against the new column; those changes carry the new name. A primary
+/// key change caused only by renaming a key column is not reported.
+///
+/// The map is rejected when a source column is absent from `before`, a target
+/// column is absent from `after`, or two columns would share a target name.
+pub fn diff_table_info_with_renames(
+    before: &TableInfo,
+    after: &TableInfo,
+    renames: &ColumnRenames,
+) -> Result<Vec<SchemaChange>, ColumnRenameError> {
+    diff_table_info_in_schema(before, after, renames, &SchemaRenames::new())
+}
+
+/// [`diff_table_info_with_renames`] for a table that is part of a schema whose
+/// other tables may rename columns this table's foreign keys reference.
+fn diff_table_info_in_schema(
+    before: &TableInfo,
+    after: &TableInfo,
+    renames: &ColumnRenames,
+    schema_renames: &SchemaRenames,
+) -> Result<Vec<SchemaChange>, ColumnRenameError> {
     let mut changes = Vec::new();
 
-    let before_cols: Vec<ColumnSnapshot> = before
-        .columns
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| ColumnSnapshot {
-            name: c.name.clone(),
-            type_name: c.type_name.clone(),
-            nullable: c.nullable,
-            is_primary_key: c.is_primary_key,
-            default_value: c.default_value.clone(),
-        })
-        .collect();
+    let before_cols = column_snapshots(before);
+    let after_cols = column_snapshots(after);
 
-    let after_cols: Vec<ColumnSnapshot> = after
-        .columns
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|c| ColumnSnapshot {
-            name: c.name.clone(),
-            type_name: c.type_name.clone(),
-            nullable: c.nullable,
-            is_primary_key: c.is_primary_key,
-            default_value: c.default_value.clone(),
-        })
-        .collect();
+    validate_renames(&before_cols, &after_cols, renames)?;
 
-    // Detect removed and changed columns (iterate before).
+    // Detect removed, renamed and changed columns (iterate before).
     for bc in &before_cols {
-        match after_cols.iter().find(|ac| ac.name == bc.name) {
+        let target = renames.target_of(&bc.name);
+        match after_cols.iter().find(|ac| ac.name == target) {
             None => changes.push(SchemaChange::ColumnRemoved(bc.clone())),
             Some(ac) => {
+                if target != bc.name {
+                    changes.push(SchemaChange::ColumnRenamed {
+                        from: bc.name.clone(),
+                        to: ac.name.clone(),
+                    });
+                }
+
                 if ac.type_name != bc.type_name {
                     changes.push(SchemaChange::ColumnTypeChanged {
                         before: bc.clone(),
@@ -377,7 +725,7 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
                 // apply plan would silently keep the column nullable.
                 if ac.nullable != bc.nullable {
                     changes.push(SchemaChange::NullabilityChanged {
-                        column: bc.name.clone(),
+                        column: ac.name.clone(),
                         before: bc.nullable,
                         after: ac.nullable,
                     });
@@ -385,7 +733,7 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
 
                 if ac.default_value != bc.default_value {
                     changes.push(SchemaChange::DefaultChanged {
-                        column: bc.name.clone(),
+                        column: ac.name.clone(),
                         before: bc.default_value.clone(),
                         after: ac.default_value.clone(),
                     });
@@ -394,18 +742,26 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
         }
     }
 
-    // Detect added columns (in after but not in before).
+    // Detect added columns (in after but not the target of a before column).
     for ac in &after_cols {
-        if !before_cols.iter().any(|bc| bc.name == ac.name) {
+        if !before_cols
+            .iter()
+            .any(|bc| renames.target_of(&bc.name) == ac.name)
+        {
             changes.push(SchemaChange::ColumnAdded(ac.clone()));
         }
     }
 
-    // Detect primary key set changes.
+    // Detect primary key set changes, comparing before's key columns under
+    // their new names so a rename alone never reads as a key change.
     let before_pks: Vec<String> = before_cols
         .iter()
         .filter(|c| c.is_primary_key)
         .map(|c| c.name.clone())
+        .collect();
+    let before_pks_renamed: Vec<&str> = before_pks
+        .iter()
+        .map(|name| renames.target_of(name))
         .collect();
 
     let after_pks: Vec<String> = after_cols
@@ -414,34 +770,30 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
         .map(|c| c.name.clone())
         .collect();
 
-    if before_pks != after_pks {
+    if !before_pks_renamed.iter().eq(after_pks.iter()) {
         changes.push(SchemaChange::PrimaryKeyChanged {
             before: before_pks,
             after: after_pks,
+            constraint_name: constraints::primary_key_name(before),
         });
     }
 
-    // Detect foreign key set changes (simplified: any difference triggers the
-    // variant). Compared as a SET rather than positionally: drivers are not
-    // guaranteed to return foreign keys in a stable order, so a positional
-    // zip would report a false change whenever the same FK set comes back in
-    // a different order.
-    let before_fks = before.foreign_keys.as_deref().unwrap_or(&[]);
-    let after_fks = after.foreign_keys.as_deref().unwrap_or(&[]);
-
-    let mut before_fk_signatures: Vec<_> = before_fks.iter().map(foreign_key_signature).collect();
-    let mut after_fk_signatures: Vec<_> = after_fks.iter().map(foreign_key_signature).collect();
-    before_fk_signatures.sort();
-    after_fk_signatures.sort();
-
-    if before_fk_signatures != after_fk_signatures {
-        changes.push(SchemaChange::ForeignKeyChanged);
-    }
+    changes.extend(constraints::diff_foreign_keys(
+        before,
+        after,
+        renames,
+        schema_renames,
+    ));
+    changes.extend(constraints::diff_unique_constraints(before, after, renames));
+    changes.extend(constraints::diff_check_constraints(before, after));
 
     // Detect non-primary-key index add/remove by name identity. Primary key
-    // indexes are excluded since `PrimaryKeyChanged` already covers them.
-    let before_indexes = relational_indexes(before);
-    let after_indexes = relational_indexes(after);
+    // indexes are excluded since `PrimaryKeyChanged` already covers them, and
+    // so are indexes that merely back a unique constraint, which
+    // `UniqueAdded` / `UniqueRemoved` already cover.
+    let backing = constraints::unique_constraint_names(before, after);
+    let before_indexes = relational_indexes(before, &backing);
+    let after_indexes = relational_indexes(after, &backing);
 
     for bi in &before_indexes {
         if !after_indexes.iter().any(|ai| ai.name == bi.name) {
@@ -455,40 +807,27 @@ pub fn diff_table_info(before: &TableInfo, after: &TableInfo) -> Vec<SchemaChang
         }
     }
 
-    changes
+    Ok(changes)
 }
 
-/// Comparable, order-independent identity for a foreign key: the fields that
-/// determine whether two FKs describe the same relationship. `name`,
-/// `on_delete`, and `on_update` are intentionally excluded, matching the
-/// fields the previous positional comparison inspected.
-fn foreign_key_signature(
-    fk: &ForeignKeyInfo,
-) -> (Vec<String>, String, Option<String>, Vec<String>) {
-    (
-        fk.columns.clone(),
-        fk.referenced_table.clone(),
-        fk.referenced_schema.clone(),
-        fk.referenced_columns.clone(),
-    )
-}
-
-/// Non-primary-key indexes declared on `table`, treating a missing/lazy or
+/// Indexes declared on `table` that are neither its primary key nor the index
+/// backing one of its unique constraints, treating a missing/lazy or
 /// document-shaped `indexes` field as an empty set (mirrors the columns and
 /// foreign-key handling above).
-fn relational_indexes(table: &TableInfo) -> Vec<&IndexInfo> {
+fn relational_indexes<'a>(table: &'a TableInfo, backing: &[String]) -> Vec<&'a IndexInfo> {
     match table.indexes.as_ref() {
-        Some(IndexData::Relational(indexes)) => {
-            indexes.iter().filter(|idx| !idx.is_primary).collect()
-        }
+        Some(IndexData::Relational(indexes)) => indexes
+            .iter()
+            .filter(|idx| !idx.is_primary && !constraints::backs_unique_constraint(backing, idx))
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 /// Map a single detected `SchemaChange` onto the shared governance ladder in
-/// `dbflux_policy`. `PrimaryKeyChanged` and `ForeignKeyChanged` are constraint
-/// mutations under the hood (DROP/ADD CONSTRAINT), so both classify as
-/// `AddConstraint`.
+/// `dbflux_policy`. A constraint is added with `AddConstraint` and removed with
+/// `DropConstraint`; a change that does both (a modified constraint, or a
+/// primary key replaced by another) classifies as the higher of the two.
 fn classify_schema_change(change: &SchemaChange) -> dbflux_policy::ExecutionClassification {
     use dbflux_policy::{SchemaAlterKind, classify_schema_alter};
 
@@ -497,16 +836,39 @@ fn classify_schema_change(change: &SchemaChange) -> dbflux_policy::ExecutionClas
             safe: column.nullable || column.default_value.is_some(),
         },
         SchemaChange::ColumnRemoved(_) => SchemaAlterKind::DropColumn,
+        SchemaChange::ColumnRenamed { .. } => SchemaAlterKind::RenameColumn,
         SchemaChange::ColumnTypeChanged { .. } => SchemaAlterKind::AlterColumn,
         SchemaChange::NullabilityChanged { .. } => SchemaAlterKind::AlterColumn,
         SchemaChange::DefaultChanged { .. } => SchemaAlterKind::AlterColumn,
-        SchemaChange::PrimaryKeyChanged { .. } => SchemaAlterKind::AddConstraint,
-        SchemaChange::ForeignKeyChanged => SchemaAlterKind::AddConstraint,
+        SchemaChange::PrimaryKeyChanged { before, after, .. } => {
+            return match (before.is_empty(), after.is_empty()) {
+                (true, _) => classify_schema_alter(SchemaAlterKind::AddConstraint),
+                (false, true) => classify_schema_alter(SchemaAlterKind::DropConstraint),
+                (false, false) => replacement_risk(),
+            };
+        }
+        SchemaChange::ForeignKeyAdded(_)
+        | SchemaChange::UniqueAdded(_)
+        | SchemaChange::CheckAdded(_) => SchemaAlterKind::AddConstraint,
+        SchemaChange::ForeignKeyRemoved(_)
+        | SchemaChange::UniqueRemoved(_)
+        | SchemaChange::CheckRemoved(_) => SchemaAlterKind::DropConstraint,
+        SchemaChange::ForeignKeyModified { .. }
+        | SchemaChange::UniqueModified { .. }
+        | SchemaChange::CheckModified { .. } => return replacement_risk(),
         SchemaChange::IndexAdded(_) => SchemaAlterKind::AddIndex,
         SchemaChange::IndexRemoved(_) => SchemaAlterKind::DropIndex,
     };
 
     classify_schema_alter(kind)
+}
+
+/// Risk of dropping a constraint and adding its replacement: the higher of the two.
+fn replacement_risk() -> dbflux_policy::ExecutionClassification {
+    use dbflux_policy::{SchemaAlterKind, classify_schema_alter};
+
+    classify_schema_alter(SchemaAlterKind::DropConstraint)
+        .max(classify_schema_alter(SchemaAlterKind::AddConstraint))
 }
 
 /// Risk classification for a whole-table `CREATE`, using the same
@@ -543,6 +905,35 @@ fn table_identity(table: &TableInfo) -> (Option<&str>, &str) {
 /// classified into a `RiskedChange` via `classify_schema_change`. Identical
 /// schemas yield an empty diff.
 pub fn diff_schema(before: &[TableInfo], after: &[TableInfo]) -> Vec<TableChange> {
+    // An empty rename set names no table or column, so validation cannot fail.
+    diff_schema_with_renames(before, after, &SchemaRenames::new()).unwrap_or_default()
+}
+
+/// Like [`diff_schema`], with explicit per-table column renames.
+///
+/// Renames given for a table that is not present in both snapshots, or an
+/// invalid map for a matched table, reject the whole diff. A foreign key of any
+/// table that references a renamed column of another table follows the rename,
+/// so it is not reported as removed and added. Only column renames exist: a
+/// renamed referenced table is still a removal plus an addition.
+pub fn diff_schema_with_renames(
+    before: &[TableInfo],
+    after: &[TableInfo],
+    renames: &SchemaRenames,
+) -> Result<Vec<TableChange>, ColumnRenameError> {
+    for (table, _) in &renames.tables {
+        let in_both = [before, after].iter().all(|side| {
+            side.iter()
+                .any(|info| table_identity(info) == (table.schema.as_deref(), table.name.as_str()))
+        });
+        if !in_both {
+            return Err(ColumnRenameError::UnknownTable {
+                table: table.name.clone(),
+            });
+        }
+    }
+
+    let no_renames = ColumnRenames::new();
     let mut table_changes = Vec::new();
 
     for before_table in before {
@@ -558,7 +949,11 @@ pub fn diff_schema(before: &[TableInfo], after: &[TableInfo]) -> Vec<TableChange
                 }));
             }
             Some(after_table) => {
-                let raw_changes = diff_table_info(before_table, after_table);
+                let table_renames = renames
+                    .for_table(before_table.schema.as_deref(), &before_table.name)
+                    .unwrap_or(&no_renames);
+                let raw_changes =
+                    diff_table_info_in_schema(before_table, after_table, table_renames, renames)?;
                 if raw_changes.is_empty() {
                     continue;
                 }
@@ -593,7 +988,7 @@ pub fn diff_schema(before: &[TableInfo], after: &[TableInfo]) -> Vec<TableChange
         }
     }
 
-    table_changes
+    Ok(table_changes)
 }
 
 #[cfg(test)]
@@ -840,13 +1235,63 @@ mod tests {
                 vec![type_change, SchemaChange::ColumnRemoved(column.clone())],
             ),
             (
-                "mixed add",
+                "add colliding with a drop of the same name",
                 vec![
                     SchemaChange::ColumnRemoved(column.clone()),
-                    SchemaChange::ColumnAdded(ColumnSnapshot {
-                        name: "new_status".to_string(),
+                    SchemaChange::ColumnAdded(column.clone()),
+                ],
+            ),
+            (
+                "duplicate add",
+                vec![
+                    SchemaChange::ColumnAdded(column.clone()),
+                    SchemaChange::ColumnAdded(column.clone()),
+                ],
+            ),
+            (
+                "rename of a dropped column",
+                vec![
+                    SchemaChange::ColumnRemoved(column.clone()),
+                    SchemaChange::ColumnRenamed {
+                        from: "status".to_string(),
+                        to: "state".to_string(),
+                    },
+                ],
+            ),
+            (
+                "rename onto an added column",
+                vec![
+                    SchemaChange::ColumnRenamed {
+                        from: "old".to_string(),
+                        to: "status".to_string(),
+                    },
+                    SchemaChange::ColumnAdded(column.clone()),
+                ],
+            ),
+            (
+                "drop of a rename target",
+                vec![
+                    SchemaChange::ColumnRemoved(ColumnSnapshot {
+                        name: "full_name".to_string(),
                         ..column.clone()
                     }),
+                    SchemaChange::ColumnRenamed {
+                        from: "name".to_string(),
+                        to: "full_name".to_string(),
+                    },
+                ],
+            ),
+            (
+                "duplicate rename source",
+                vec![
+                    SchemaChange::ColumnRenamed {
+                        from: "old".to_string(),
+                        to: "a".to_string(),
+                    },
+                    SchemaChange::ColumnRenamed {
+                        from: "old".to_string(),
+                        to: "b".to_string(),
+                    },
                 ],
             ),
             (
@@ -863,6 +1308,7 @@ mod tests {
                     SchemaChange::PrimaryKeyChanged {
                         before: vec!["id".to_string()],
                         after: vec!["status".to_string()],
+                        constraint_name: None,
                     },
                 ],
             ),
@@ -870,7 +1316,15 @@ mod tests {
                 "mixed foreign key constraint",
                 vec![
                     SchemaChange::ColumnRemoved(column.clone()),
-                    SchemaChange::ForeignKeyChanged,
+                    SchemaChange::ForeignKeyAdded(ForeignKeySnapshot {
+                        name: "fk_org".to_string(),
+                        columns: vec!["org_id".to_string()],
+                        referenced_schema: None,
+                        referenced_table: "orgs".to_string(),
+                        referenced_columns: vec!["id".to_string()],
+                        on_delete: None,
+                        on_update: None,
+                    }),
                 ],
             ),
             ("missing column identifier", vec![missing_identifier]),
@@ -894,6 +1348,110 @@ mod tests {
             .is_err(),
             "an empty table identifier must reject"
         );
+    }
+
+    #[test]
+    fn columns_after_change_include_the_referenced_columns_of_a_self_referencing_key_only() {
+        let key = |referenced_table: &str| {
+            SchemaChange::ForeignKeyAdded(ForeignKeySnapshot {
+                name: "fk_parent".to_string(),
+                columns: vec!["parent_id".to_string()],
+                referenced_schema: None,
+                referenced_table: referenced_table.to_string(),
+                referenced_columns: vec!["node_id".to_string()],
+                on_delete: None,
+                on_update: None,
+            })
+        };
+        let owner = TableRef::new("nodes");
+
+        assert_eq!(
+            key("nodes").columns_after_change(&owner),
+            vec!["parent_id", "node_id"]
+        );
+        assert_eq!(key("other").columns_after_change(&owner), vec!["parent_id"]);
+    }
+
+    #[test]
+    fn selected_delta_normalizer_carries_an_add_next_to_a_managed_change() {
+        let request = normalize_selected_table_alter(
+            TableRef::new("users"),
+            &[
+                SchemaChange::ColumnAdded(ColumnSnapshot {
+                    name: "nickname".to_string(),
+                    type_name: "TEXT".to_string(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: Some("'n/a'".to_string()),
+                }),
+                SchemaChange::NullabilityChanged {
+                    column: "status".to_string(),
+                    before: true,
+                    after: false,
+                },
+            ],
+        )
+        .expect("an add next to an alteration must normalize");
+
+        assert_eq!(
+            request.operations,
+            vec![
+                TableAlterOperation::AlterColumn {
+                    name: "status".to_string(),
+                    new_type: None,
+                    nullable: Some(false),
+                    default: None,
+                },
+                TableAlterOperation::AddColumn {
+                    name: "nickname".to_string(),
+                    type_name: "TEXT".to_string(),
+                    nullable: false,
+                    default: Some("'n/a'".to_string()),
+                },
+            ]
+        );
+        assert_eq!(
+            request.expected_before.len(),
+            1,
+            "an added column has no source values to expect"
+        );
+        assert_eq!(request.expected_before[0].name, "status");
+    }
+
+    #[test]
+    fn selected_delta_normalizer_carries_a_rename_and_keeps_new_name_alterations() {
+        let request = normalize_selected_table_alter(
+            TableRef::new("users"),
+            &[
+                SchemaChange::ColumnRenamed {
+                    from: "name".to_string(),
+                    to: "full_name".to_string(),
+                },
+                SchemaChange::NullabilityChanged {
+                    column: "full_name".to_string(),
+                    before: true,
+                    after: false,
+                },
+            ],
+        )
+        .expect("a rename next to an alteration of the renamed column must normalize");
+
+        assert_eq!(
+            request.operations,
+            vec![
+                TableAlterOperation::AlterColumn {
+                    name: "full_name".to_string(),
+                    new_type: None,
+                    nullable: Some(false),
+                    default: None,
+                },
+                TableAlterOperation::RenameColumn {
+                    from: "name".to_string(),
+                    to: "full_name".to_string(),
+                },
+            ]
+        );
+        assert_eq!(request.expected_before[0].name, "full_name");
     }
 
     #[test]
@@ -1101,8 +1659,9 @@ mod tests {
     }
 
     #[test]
-    fn foreign_key_changed_detected() {
-        let before = make_table(vec![col("id", "integer", false, true)]);
+    fn foreign_key_added_detected() {
+        let mut before = make_table(vec![col("id", "integer", false, true)]);
+        before.foreign_keys = Some(Vec::new());
         let mut after = before.clone();
         after.foreign_keys = Some(vec![ForeignKeyInfo {
             name: "fk_org".to_string(),
@@ -1117,7 +1676,7 @@ mod tests {
         assert!(
             changes
                 .iter()
-                .any(|c| matches!(c, SchemaChange::ForeignKeyChanged))
+                .any(|c| matches!(c, SchemaChange::ForeignKeyAdded(_)))
         );
     }
 
@@ -1150,10 +1709,13 @@ mod tests {
 
         let changes = diff_table_info(&before, &after);
         assert!(
-            !changes
-                .iter()
-                .any(|c| matches!(c, SchemaChange::ForeignKeyChanged)),
-            "same FK set in a different order must not report ForeignKeyChanged, got {changes:?}"
+            !changes.iter().any(|c| matches!(
+                c,
+                SchemaChange::ForeignKeyAdded(_)
+                    | SchemaChange::ForeignKeyRemoved(_)
+                    | SchemaChange::ForeignKeyModified { .. }
+            )),
+            "same FK set in a different order must not report a foreign key change, got {changes:?}"
         );
     }
 
@@ -1342,5 +1904,233 @@ mod tests {
             classify_table_removed(),
             ExecutionClassification::AdminDestructive
         );
+    }
+
+    fn renames(pairs: &[(&str, &str)]) -> ColumnRenames {
+        let mut map = ColumnRenames::new();
+        for (from, to) in pairs {
+            map.insert(*from, *to);
+        }
+        map
+    }
+
+    #[test]
+    fn rename_emits_column_renamed_not_drop_plus_add() {
+        let before = make_table(vec![
+            col("id", "integer", false, true),
+            col("name", "text", true, false),
+        ]);
+        let after = make_table(vec![
+            col("id", "integer", false, true),
+            col("full_name", "text", true, false),
+        ]);
+
+        let changes =
+            diff_table_info_with_renames(&before, &after, &renames(&[("name", "full_name")]))
+                .expect("a valid rename map should diff");
+
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(
+            &changes[0],
+            SchemaChange::ColumnRenamed { from, to } if from == "name" && to == "full_name"
+        ));
+    }
+
+    #[test]
+    fn rename_with_type_change_reports_type_change_under_new_name() {
+        let before = make_table(vec![col("name", "text", true, false)]);
+        let after = make_table(vec![col("full_name", "varchar(80)", false, false)]);
+
+        let changes =
+            diff_table_info_with_renames(&before, &after, &renames(&[("name", "full_name")]))
+                .expect("a valid rename map should diff");
+
+        assert!(matches!(&changes[0], SchemaChange::ColumnRenamed { .. }));
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::ColumnTypeChanged { before, after }
+                if before.name == "name" && after.name == "full_name"
+        )));
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::NullabilityChanged { column, .. } if column == "full_name"
+        )));
+        assert!(!changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::ColumnAdded(_) | SchemaChange::ColumnRemoved(_)
+        )));
+    }
+
+    #[test]
+    fn rename_with_default_change_reports_default_under_new_name() {
+        let before = make_table(vec![col("name", "text", true, false)]);
+        let after = make_table(vec![col_with_default(
+            "full_name",
+            "text",
+            true,
+            false,
+            Some("'x'"),
+        )]);
+
+        let changes =
+            diff_table_info_with_renames(&before, &after, &renames(&[("name", "full_name")]))
+                .expect("a valid rename map should diff");
+
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::DefaultChanged { column, .. } if column == "full_name"
+        )));
+    }
+
+    #[test]
+    fn renaming_a_primary_key_column_is_not_a_primary_key_change() {
+        let before = make_table(vec![
+            col("id", "integer", false, true),
+            col("a", "text", true, false),
+        ]);
+        let after = make_table(vec![
+            col("user_id", "integer", false, true),
+            col("a", "text", true, false),
+        ]);
+
+        let changes = diff_table_info_with_renames(&before, &after, &renames(&[("id", "user_id")]))
+            .expect("a valid rename map should diff");
+
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(&changes[0], SchemaChange::ColumnRenamed { .. }));
+    }
+
+    #[test]
+    fn real_primary_key_change_is_still_reported_with_a_rename() {
+        let before = make_table(vec![
+            col("id", "integer", false, true),
+            col("a", "text", false, false),
+        ]);
+        let after = make_table(vec![
+            col("user_id", "integer", false, false),
+            col("a", "text", false, true),
+        ]);
+
+        let changes = diff_table_info_with_renames(&before, &after, &renames(&[("id", "user_id")]))
+            .expect("a valid rename map should diff");
+
+        assert!(changes.iter().any(|c| matches!(
+            c,
+            SchemaChange::PrimaryKeyChanged { before, after, .. }
+                if before == &["id".to_string()] && after == &["a".to_string()]
+        )));
+    }
+
+    #[test]
+    fn invalid_rename_maps_are_rejected_with_a_reason() {
+        let before = make_table(vec![
+            col("a", "text", true, false),
+            col("b", "text", true, false),
+        ]);
+        let after = make_table(vec![
+            col("c", "text", true, false),
+            col("b", "text", true, false),
+        ]);
+
+        let missing_source =
+            diff_table_info_with_renames(&before, &after, &renames(&[("zzz", "c")]))
+                .expect_err("unknown source column must be rejected");
+        assert_eq!(
+            missing_source,
+            ColumnRenameError::SourceColumnMissing { from: "zzz".into() }
+        );
+        assert!(missing_source.to_string().contains("zzz"));
+
+        let missing_target =
+            diff_table_info_with_renames(&before, &after, &renames(&[("a", "nope")]))
+                .expect_err("unknown target column must be rejected");
+        assert_eq!(
+            missing_target,
+            ColumnRenameError::TargetColumnMissing {
+                from: "a".into(),
+                to: "nope".into()
+            }
+        );
+
+        let collides = diff_table_info_with_renames(&before, &after, &renames(&[("a", "b")]))
+            .expect_err("renaming onto an existing column must be rejected");
+        assert_eq!(
+            collides,
+            ColumnRenameError::DuplicateTarget { to: "b".into() }
+        );
+
+        let duplicate = diff_table_info_with_renames(
+            &before,
+            &make_table(vec![col("c", "text", true, false)]),
+            &renames(&[("a", "c"), ("b", "c")]),
+        )
+        .expect_err("two columns renamed to one target must be rejected");
+        assert_eq!(
+            duplicate,
+            ColumnRenameError::DuplicateTarget { to: "c".into() }
+        );
+    }
+
+    #[test]
+    fn empty_rename_map_matches_the_name_based_diff() {
+        let before = make_table(vec![col("name", "text", true, false)]);
+        let after = make_table(vec![col("full_name", "text", true, false)]);
+
+        let changes = diff_table_info_with_renames(&before, &after, &ColumnRenames::new())
+            .expect("an empty map is always valid");
+
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, SchemaChange::ColumnRemoved(_)))
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, SchemaChange::ColumnAdded(_)))
+        );
+        assert_eq!(changes.len(), diff_table_info(&before, &after).len());
+    }
+
+    #[test]
+    fn diff_schema_with_renames_classifies_rename_as_admin() {
+        use dbflux_policy::ExecutionClassification;
+
+        let before = vec![make_table(vec![col("name", "text", true, false)])];
+        let after = vec![make_table(vec![col("full_name", "text", true, false)])];
+        let mut schema_renames = SchemaRenames::new();
+        schema_renames.insert(
+            TableRef {
+                schema: Some("public".to_string()),
+                name: "users".to_string(),
+            },
+            renames(&[("name", "full_name")]),
+        );
+
+        let changes = diff_schema_with_renames(&before, &after, &schema_renames)
+            .expect("a valid rename map should diff");
+
+        let [TableChange::TableModified { changes, .. }] = changes.as_slice() else {
+            panic!("expected one modified table");
+        };
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(
+            changes[0].change,
+            SchemaChange::ColumnRenamed { .. }
+        ));
+        assert_eq!(changes[0].risk, ExecutionClassification::Admin);
+    }
+
+    #[test]
+    fn diff_schema_with_renames_rejects_renames_for_an_unknown_table() {
+        let before = vec![make_table(vec![col("name", "text", true, false)])];
+        let after = before.clone();
+        let mut schema_renames = SchemaRenames::new();
+        schema_renames.insert(TableRef::new("ghost"), renames(&[("a", "b")]));
+
+        let error = diff_schema_with_renames(&before, &after, &schema_renames)
+            .expect_err("renames for a table absent from the diff must be rejected");
+
+        assert!(error.to_string().contains("ghost"));
     }
 }

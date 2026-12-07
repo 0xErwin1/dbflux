@@ -18,6 +18,7 @@ dbflux_diagram = { path = "../dbflux_diagram" }
 dbml-rs = "1.0"
 log.workspace = true
 petgraph.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

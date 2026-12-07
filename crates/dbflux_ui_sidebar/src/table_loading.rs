@@ -1088,7 +1088,7 @@ pub(crate) mod object_tree_adapter_tests {
         AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window, div,
     };
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use uuid::Uuid;
 
@@ -1130,6 +1130,7 @@ pub(crate) mod object_tree_adapter_tests {
         primary_schema_failures: AtomicUsize,
         primary_snapshot: Mutex<Option<dbflux_core::SchemaSnapshot>>,
         authoritative_primary: AtomicBool,
+        code_gen: AtomicU32,
     }
 
     impl AdapterFakeConnection {
@@ -1149,6 +1150,7 @@ pub(crate) mod object_tree_adapter_tests {
                 primary_schema_failures: AtomicUsize::new(0),
                 primary_snapshot: Mutex::new(None),
                 authoritative_primary: AtomicBool::new(false),
+                code_gen: AtomicU32::new(0),
             })
         }
 
@@ -1167,6 +1169,12 @@ pub(crate) mod object_tree_adapter_tests {
                     is_current: true,
                 }]));
             self.set_schema(database, fake_db_schema(database, Vec::new()));
+        }
+
+        /// Makes the connection advertise `capabilities` as what it can
+        /// generate.
+        pub(crate) fn set_code_gen(&self, capabilities: dbflux_core::CodeGenCapabilities) {
+            self.code_gen.store(capabilities.bits(), Ordering::SeqCst);
         }
 
         /// Makes the next `schema()` fail.
@@ -1469,6 +1477,12 @@ pub(crate) mod object_tree_adapter_tests {
 
         fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
             &dbflux_core::DefaultSqlDialect
+        }
+
+        fn code_gen_capabilities(&self) -> dbflux_core::CodeGenCapabilities {
+            dbflux_core::CodeGenCapabilities::from_bits_truncate(
+                self.code_gen.load(Ordering::SeqCst),
+            )
         }
 
         fn list_databases(&self) -> Result<Vec<dbflux_core::DatabaseInfo>, dbflux_core::DbError> {
@@ -4891,6 +4905,52 @@ pub(crate) mod object_tree_adapter_tests {
             !build_items(&window, cx)
                 .iter()
                 .any(|(id, _, _)| id == &retry_id)
+        );
+    }
+
+    #[gpui::test]
+    async fn the_public_database_refresh_reloads_a_lazy_database(cx: &mut TestAppContext) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let fake = AdapterFakeConnection::lazy();
+        fake.set_schema(
+            "app",
+            fake_db_schema("app", vec![fake_table("public", "created_elsewhere")]),
+        );
+        connect_profile(
+            &state,
+            cx,
+            profile_id,
+            fake.clone(),
+            Some(snapshot_naming(vec![dbflux_core::DatabaseInfo {
+                name: "app".into(),
+                is_current: true,
+            }])),
+        );
+        let window = cx.add_window(|window, cx| crate::Sidebar::new(state.clone(), window, cx));
+
+        let refreshed = window
+            .update(cx, |sidebar, _, cx| {
+                sidebar.refresh_database_schema(profile_id, "app", cx)
+            })
+            .expect("sidebar alive");
+        cx.run_until_parked();
+
+        assert!(refreshed, "a lazy database refreshes through the sidebar");
+        assert!(
+            state.read_with(cx, |state, _| {
+                state
+                    .connections()
+                    .get(&profile_id)
+                    .and_then(|connected| connected.database_schemas.get("app"))
+                    .is_some_and(|schema| {
+                        schema
+                            .tables
+                            .iter()
+                            .any(|table| table.name == "created_elsewhere")
+                    })
+            }),
+            "the tables created by the designer show without a manual refresh"
         );
     }
 

@@ -3743,6 +3743,8 @@ document:
         one: "%{count} linha de agregação está incompleta e será excluída da consulta"
         many: "%{count} linhas de agregação estão incompletas e serão excluídas da consulta"
   schema_diff:
+    refusal:
+      table_alter: "%{table} não pode ser alterada como solicitado: %{cause}"
     action:
       apply: "Aplicar…"
       compute_diff: Calcular diferenças
@@ -3754,9 +3756,18 @@ document:
     change:
       column_added: "Adicionar coluna %{name} %{type_name}"
       column_removed: "Remover coluna %{name}"
+      column_renamed: "Renomear coluna %{from} para %{to}"
       default_dropped: "Remover o valor padrão de %{column}"
       default_set: "Definir o valor padrão de %{column} como %{value}"
-      foreign_key_changed: Alterar chaves estrangeiras
+      check_added: "Adicionar restrição check %{name}"
+      check_modified: "Alterar restrição check %{name}"
+      check_removed: "Remover restrição check %{name}"
+      foreign_key_added: "Adicionar chave estrangeira %{name}"
+      foreign_key_modified: "Alterar chave estrangeira %{name}"
+      foreign_key_removed: "Remover chave estrangeira %{name}"
+      unique_added: "Adicionar restrição unique %{name}"
+      unique_modified: "Alterar restrição unique %{name}"
+      unique_removed: "Remover restrição unique %{name}"
       index_added: "Adicionar índice %{name}"
       index_removed: "Remover índice %{name}"
       not_null: "Tornar %{column} NOT NULL"
@@ -3816,6 +3827,190 @@ document:
         create: Criar tabela
         drop: Remover tabela
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "Esta conexão é somente leitura. Alterações de esquema não são permitidas."
+        not_relational: "A edição de esquema só está disponível para bancos relacionais."
+        no_ddl: "Este driver não consegue gerar alterações de esquema."
+        constraints_existing: "Este driver não consegue alterar restrições de uma tabela existente. Tabelas novas ainda podem declarar as suas."
+        focused: "As tabelas são editadas no diagrama de esquema de todo o banco de dados. Use Projetar schema… ou Editar estrutura… para abri-lo."
+        columns_existing: "Este driver não consegue adicionar colunas a uma tabela existente."
+        create_table: "Este driver não consegue criar tabelas."
+        select_table: "Selecione uma tabela primeiro."
+        rename_existing: "Este driver não consegue renomear uma coluna de uma tabela existente."
+        alter_existing: "Este driver não consegue alterar o tipo, a anulabilidade ou o valor padrão de uma coluna de uma tabela existente."
+        drop_column_existing: "Este driver não consegue remover uma coluna de uma tabela existente."
+      bar:
+        add_table: "Adicionar tabela"
+        add_column: "Adicionar coluna"
+        foreign_key: "Chave estrangeira…"
+        discard: "Descartar"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "%{count} alteração pendente"
+          many: "%{count} alterações pendentes"
+        tables:
+          one: "%{count} tabela"
+          many: "%{count} tabelas"
+        no_pending: "Sem alterações pendentes"
+        errors:
+          one: "%{count} erro"
+          many: "%{count} erros"
+        loading: "Carregando detalhes das tabelas…"
+        review: "Revisar alterações"
+        review_invalid: "Corrija os erros destacados antes de revisar."
+        errors_hint: "Clique para selecionar a tabela afetada"
+      discard:
+        confirm:
+          one: "Descartar %{count} alteração pendente?"
+          many: "Descartar %{count} alterações pendentes?"
+        cancel: "Cancelar"
+        confirm_button: "Descartar"
+      empty:
+        title: "Este esquema não tem tabelas"
+        create_first: "Criar a primeira tabela"
+      fk:
+        hint_drag: "Solte sobre uma coluna para criar a chave estrangeira · Esc cancela"
+        hint_source: "Escolha a coluna de origem · ↑↓ escolher · Enter confirmar · Esc cancelar"
+        hint_target: "Escolha a coluna de destino · ↑↓ escolher · Enter criar · Esc cancelar"
+        ok_primary_key: "%{from} = %{to} · %{column} é a chave primária"
+        ok_unique: "%{from} = %{to} · %{column} é única"
+        err_type: "%{from} não corresponde a %{to}. Altere o tipo da coluna ou escolha outra."
+        err_not_unique: "%{table}.%{column} não é única. Uma chave estrangeira deve referenciar a chave primária ou uma coluna única."
+        err_no_columns: "Escolha pelo menos uma coluna."
+        err_count_mismatch: "A chave estrangeira tem %{local}, mas referencia %{referenced}."
+        count_columns_one: "1 coluna"
+        count_columns_many: "%{count} colunas"
+      marker:
+        new: "NOVA"
+        dropped: "REMOVER"
+        changed: "ALTERADA"
+        renamed: "RENOMEADA"
+        was: "era %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "Não foi possível carregar os detalhes das tabelas: %{error}"
+        no_pending: "Não há alterações pendentes para revisar."
+        refresh_failed: "Não foi possível recarregar o esquema do banco de dados: %{error}"
+        table_vanished: "A tabela %{table} não existe mais no banco de dados; recarregue o esquema ou descarte suas alterações"
+        connection_changed: "A conexão mudou desde a pré-visualização; revise as alterações novamente"
+      review:
+        title: "Revisão"
+        changes:
+          one: "%{count} alteração"
+          many: "%{count} alterações"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "%{count} a aplicar"
+        unsupported: "%{count} sem suporte"
+        group_by: "Agrupar por"
+        group_table: "Tabela"
+        group_order: "Ordem de aplicação"
+        note: "Comparado com o esquema atual · os números são a ordem de aplicação · nada foi executado ainda"
+        new_table: "TABELA NOVA"
+        drop_table: "REMOVER TABELA"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "Esta alteração não faz parte do plano de aplicação."
+        rebuild_shared: "Faz parte da reconstrução da tabela listada na primeira alteração desta tabela."
+        driver_plan:
+          summary:
+            one: "Reconstruir a tabela %{table} · %{count} etapa"
+            many: "Reconstruir a tabela %{table} · %{count} etapas"
+          note:
+            one: "-- %{table}: reconstruída pelo driver, %{count} etapa ilustrativa (listada na revisão, não executada a partir deste script)"
+            many: "-- %{table}: reconstruída pelo driver, %{count} etapas ilustrativas (listadas na revisão, não executadas a partir deste script)"
+          rebuilt: "O driver reconstrói esta tabela: cria uma cópia, move as linhas e a substitui."
+          show: "Mostrar o plano"
+          hide: "Ocultar o plano"
+        failure:
+          title: "A aplicação parou no meio"
+          applied: "Aplicadas: %{tables}"
+          failed: "Com falha: %{tables}"
+          not_attempted: "Não tentadas: %{tables}"
+          none: "nenhuma"
+          counts: "%{applied} de %{total} tabelas foram aplicadas. Os nomes das tabelas não estão disponíveis."
+        dependent:
+          badge: "DEPENDENTE"
+          recreate: "Recriar a chave estrangeira %{name}"
+          drop: "Remover a chave estrangeira %{name}"
+          add: "Adicionar a chave estrangeira %{name}"
+          why: "Adicionada pelo planejador, não por você: outras alterações deste conjunto quebrariam esta chave estrangeira, então ela é removida primeiro e criada de novo depois."
+        blocked:
+          unsupported: "Aplicar fica indisponível até as alterações sem suporte serem revertidas ou editadas: %{reason}"
+          unsupported_title: "Este driver não consegue aplicar algumas destas alterações"
+          unsupported_body: "Reverta ou edite as alterações sem suporte para habilitar Aplicar. O motivo está em cada linha."
+          title: "Estas alterações não podem ser aplicadas juntas"
+          footer: "Aplicar fica indisponível até que o problema acima seja resolvido."
+          summary: "O driver recusou parte deste conjunto de alterações. Nada foi executado."
+          details: "Detalhes do driver"
+          changeset: "Estas alterações não podem ser aplicadas juntas: %{reason}"
+        atomic: "Todas as instruções rodam em uma transação. Se uma falhar, nenhuma é aplicada."
+        not_atomic: "Não atômico: se uma instrução falhar, as anteriores permanecem aplicadas."
+        destructive:
+          one: "%{count} alteração destrutiva pede confirmação antes de executar."
+          many: "%{count} alterações destrutivas pedem confirmação antes de executar."
+        apply: "Aplicar…"
+        close: "Fechar"
+        preparing: "Preparando as alterações…"
+        applying: "Aplicando %{count} instruções DDL…"
+        refreshing: "Recarregando o esquema do banco de dados…"
+        failed_kept: "As instruções que rodaram foram mantidas. As alterações restantes são listadas de novo abaixo."
+        locked: "O diagrama fica bloqueado enquanto as instruções rodam."
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "Colunas"
+        constraints: "Restrições"
+        add_constraint: "Adicionar restrição"
+        locked:
+          cannot: "As restrições de uma tabela existente ainda não podem ser alteradas em %{driver}."
+          can: "As colunas ainda podem ser %{actions}."
+          added: "adicionadas"
+          renamed: "renomeadas"
+          dropped: "removidas"
+          join: "%{list} e %{last}"
+        footer: "As edições ficam preparadas no diagrama. Nada é executado até Aplicar."
+        footer_canvas: "canvas"
+        none: "nenhum"
+        revert: "Reverter"
+        drop: "Remover"
+        drop_note: "os dados desta coluna são excluídos"
+        drop_confirm: "Remover esta linha?"
+        col:
+          name: "Nome"
+          type: "Tipo"
+          nullable: "Nulo"
+          default: "Padrão"
+          key: "Chave"
+        kind:
+          primary_key: "CHAVE PRIMÁRIA"
+          foreign_key: "CHAVE ESTRANGEIRA"
+          unique: "ÚNICA"
+          check: "CHECK"
+        placeholder:
+          value: "Valor"
+        changes:
+          one: "%{count} alteração"
+          many: "%{count} alterações"
+        constraints_count:
+          one: "%{count} restrição"
+          many: "%{count} restrições"
+        form:
+          name: "Nome"
+          columns: "Colunas"
+          ref_table: "Tabela referenciada"
+          ref_columns: "Colunas referenciadas"
+          on_delete: "Ao excluir"
+          on_update: "Ao atualizar"
+          expression: "Expressão"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "Chave estrangeira"
+          title_unique: "Restrição única"
+          title_check: "Restrição check"
+          hint_constraint: "restrição"
+          hint_this_table: "esta tabela"
+          hint_schema_table: "esquema.tabela"
+          stage_add: "Adicionar restrição"
+          stage_change: "Preparar alteração"
     error:
       connection_unavailable: Conexão não encontrada ou inativa
       fetch_table_details_failed: "Falha ao buscar os detalhes da tabela: %{error}"
@@ -3842,6 +4037,10 @@ document:
       compact: Compacto
       left_right: Da esquerda para a direita
       snowflake: Floco de neve
+    find:
+      title: "Localizar tabela"
+      placeholder: "Localize uma tabela pelo nome…"
+      no_match: "Nenhuma tabela corresponde a \"%{query}\""
     menu:
       copy_as: Copiar como
       copy_as_dbml: Copiar como DBML
@@ -3872,6 +4071,8 @@ document:
       sql_copied: Schema exportado como SQL (copiado para a área de transferência)
       sql_failed: "Falha na exportação para SQL: %{error}"
     toolbar:
+      mode_view: "Ver"
+      mode_edit: "Editar"
       arrange: Organizar
       counter: "%{tables} tabelas · %{relations} relações"
       export: Exportar
@@ -4550,8 +4751,8 @@ modals:
   mutation_confirm:
     title: Confirmar alteração
     sample_unavailable: Pré-visualização de amostra indisponível
-    type_to_confirm_label: "Digite o nome da tabela para confirmar:"
-    type_to_confirm_placeholder: Digite o nome da tabela para confirmar
+    type_to_confirm_label: "Digite %{text} para confirmar:"
+    type_to_confirm_placeholder: "Digite para confirmar"
     opt_in_label: Entendo que esta operação modificará dados
     cancel: Cancelar
     confirm: Confirmar
@@ -4571,10 +4772,19 @@ modals:
     change:
       new_column: nova coluna
       removed: removida
+      renamed: renomeada
       type_changed: tipo alterado
       nullability_changed: anulabilidade alterada
       pk_changed: PK alterada
-      fk_changed: FK alterada
+      fk_added: "FK adicionada"
+      fk_modified: "FK alterada"
+      fk_removed: "FK removida"
+      unique_added: "unique adicionada"
+      unique_modified: "unique alterada"
+      unique_removed: "unique removida"
+      check_added: "check adicionada"
+      check_modified: "check alterada"
+      check_removed: "check removida"
       default_changed: valor padrão alterado
       index_added: índice adicionado
       index_removed: índice removido
@@ -4765,8 +4975,29 @@ palette:
       name: "Abrir ações do painel…"
     analyze_dump_file:
       name: "Analisar dump de banco de dados…"
+    schema_toggle_edit:
+      name: "Esquema: Alternar entre Ver e Editar"
+    schema_add_table:
+      name: "Esquema: Adicionar tabela"
+    schema_add_column:
+      name: "Esquema: Adicionar coluna"
+    schema_foreign_key:
+      name: "Esquema: Criar chave estrangeira"
+    schema_rename_table:
+      name: "Esquema: Renomear tabela"
+    schema_review_changes:
+      name: "Esquema: Revisar alterações"
+    schema_discard_changes:
+      name: "Esquema: Descartar alterações"
+    schema_design:
+      name: "Esquema: Projetar schema…"
+    schema_find_table:
+      name: "Esquema: Localizar tabela…"
+    schema_apply_changes:
+      name: "Esquema: Aplicar alterações…"
   category:
     editor: Editor
+    schema: Esquema
     tabs: Abas
     results: Resultados
     connections: Conexões
@@ -5231,6 +5462,19 @@ settings:
       layout_left_right: Layout da esquerda para a direita
       layout_snowflake: Layout floco de neve
       layout_compact: Layout compacto
+      schema_toggle_edit: Alternar entre Ver e Editar
+      schema_add_table: Adicionar tabela
+      schema_add_column: Adicionar coluna
+      schema_foreign_key: Criar chave estrangeira
+      schema_discard_changes: Descartar alterações de esquema
+      schema_design: "Projetar schema"
+      schema_find_table: "Localizar tabela"
+      schema_apply_changes: "Aplicar alterações do esquema"
+      schema_add_constraint: "Adicionar restrição"
+      schema_rename_table: "Renomear tabela"
+      schema_revert_row: "Reverter linha"
+      schema_review_changes: "Revisar alterações do esquema"
+      schema_review_group_by: "Agrupar a revisão por tabela ou ordem de aplicação"
       extend_select_left: Estender seleção para a esquerda
       extend_select_right: Estender seleção para a direita
       move_to_row_start: Ir para o início da linha
@@ -5303,6 +5547,7 @@ settings:
       notifications: Notificações
       query_builder: "Construtor de consultas"
       document_builder: "Construtor de documentos"
+      schema_inspector: "Inspetor de esquema"
       chart: "Gráfico"
       dashboard: "Dashboard"
       add_panel_picker: "Seletor de painéis"
@@ -6017,6 +6262,8 @@ sidebar:
     browse_event_streams: Navegar pelos fluxos de eventos
     view_schema: Ver schema
     view_schema_diagram: Ver diagrama do schema
+    edit_structure: "Editar estrutura…"
+    design_schema: "Projetar schema…"
     view_relationships: Ver relacionamentos
     refresh: Atualizar
     generate_sql: Gerar SQL

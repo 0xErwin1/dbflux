@@ -1,3 +1,4 @@
+mod column_steps;
 #[allow(dead_code)]
 mod syntax;
 
@@ -34,6 +35,37 @@ impl SqliteTableAlterPlanner {
     }
 }
 
+impl SqliteTableAlterPlanner {
+    fn prepare_with_column_steps(
+        &self,
+        request: &TableAlterRequest,
+        split: column_steps::SplitRequest,
+    ) -> Result<Box<dyn PreparedTableAlter>, DbError> {
+        let table = &request.table.name;
+        {
+            let state = SqliteConnectionState::lock_checked(&self.state)?;
+            if !state.is_autocommit() {
+                return Err(DbError::NotSupported(
+                    "SQLite table alteration planning requires an autocommit connection"
+                        .to_string(),
+                ));
+            }
+            split.steps.validate(&state, table)?;
+        }
+        let statements = split.steps.statements(table)?;
+        let managed = split
+            .managed
+            .map(|managed_request| self.prepare(&managed_request))
+            .transpose()?;
+        Ok(Box::new(column_steps::ColumnStepsPlan::new(
+            self.state.clone(),
+            table.clone(),
+            managed,
+            statements,
+        )))
+    }
+}
+
 impl TableAlterPlanner for SqliteTableAlterPlanner {
     fn prepare(&self, request: &TableAlterRequest) -> Result<Box<dyn PreparedTableAlter>, DbError> {
         if request.table.name.is_empty() {
@@ -50,6 +82,9 @@ impl TableAlterPlanner for SqliteTableAlterPlanner {
             return Err(DbError::NotSupported(
                 "SQLite table alteration planning supports the main schema only".to_string(),
             ));
+        }
+        if let Some(split) = column_steps::split_request(request)? {
+            return self.prepare_with_column_steps(request, split);
         }
         if let Some(rebuild_changes) = selected_rebuild_changes(&request.operations)? {
             let state = SqliteConnectionState::lock_checked(&self.state)?;
@@ -1143,6 +1178,12 @@ fn selected_rebuild_changes(
                 return Err(DbError::NotSupported(format!(
                     "SQLite table alteration request contains an unsupported selected change: {description}"
                 )));
+            }
+            TableAlterOperation::AddColumn { .. } | TableAlterOperation::RenameColumn { .. } => {
+                return Err(DbError::NotSupported(
+                    "SQLite rebuild planning does not accept add or rename operations directly"
+                        .to_string(),
+                ));
             }
         }
     }

@@ -3,16 +3,19 @@ mod column_type;
 pub(crate) mod dialect;
 pub(crate) mod generation;
 pub(crate) mod query_builder;
+mod schema_edit;
 mod transaction_control;
 
 pub use code_generation::{
-    AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest, AlterColumnRequest,
-    CodeGenCapabilities, CodeGenerator, CreateIndexRequest, CreateTypeRequest, DdlRejection,
-    DefaultSpec, DropColumnRequest, DropForeignKeyRequest, DropIndexRequest, DropTypeRequest,
-    NoOpCodeGenerator, OwnedDefaultSpec, PreparedTableAlter, ReindexRequest,
-    TableAlterExpectedColumn, TableAlterOperation, TableAlterOutcome, TableAlterPlanner,
-    TableAlterPreview, TableAlterRequest, TableAlterRoute, TypeAttributeDefinition, TypeDefinition,
-    validate_ddl_fragment,
+    AddCheckRequest, AddColumnRequest, AddEnumValueRequest, AddForeignKeyRequest,
+    AddPrimaryKeyRequest, AddUniqueRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenerator,
+    CreateIndexRequest, CreateTypeRequest, DdlRejection, DefaultSpec, DropColumnRequest,
+    DropForeignKeyRequest, DropIndexRequest, DropNamedConstraintRequest, DropPrimaryKeyRequest,
+    DropTypeRequest, NoOpCodeGenerator, OwnedDefaultSpec, PreparedTableAlter, ReindexRequest,
+    RenameColumnRequest, TableAlterExpectedColumn, TableAlterOperation, TableAlterOutcome,
+    TableAlterPlanner, TableAlterPreview, TableAlterRequest, TableAlterRoute,
+    TypeAttributeDefinition, TypeDefinition, validate_constraint_columns, validate_ddl_fragment,
+    validated_referential_action,
 };
 pub use column_type::{
     validate_check_condition, validate_column_type, validate_dialect_column_type,
@@ -27,4 +30,5 @@ pub use generation::{
     generate_sql, generate_truncate, generate_update_template,
 };
 pub use query_builder::SqlQueryBuilder;
+pub use schema_edit::{SchemaEditUnavailable, schema_edit_access};
 pub use transaction_control::{TransactionControl, classify_sql_transaction_control};

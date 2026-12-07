@@ -95,6 +95,19 @@ Base de datos relacional open-source avanzada.
   un selector de columnas que nombra en la query solo las columnas elegidas y
   mantiene la clave primaria en una tabla editable. Ver [Columnas y
   particiones](../TABLE_VIEWS.md).
+- Renombrado de columna mediante el schema diff: `ALTER TABLE ... RENAME COLUMN
+  ... TO ...` (`CodeGenerator::generate_rename_column`), clasificado como
+  `Admin`.
+- Cambios de constraints mediante el schema diff: agregar o eliminar una clave
+  primaria, una constraint unique o una constraint check
+  (`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`,
+  `generate_add_unique`, `generate_drop_unique`, `generate_add_check`,
+  `generate_drop_check`), junto con el alta y la baja de claves foráneas. Una
+  clave foránea o constraint modificada se aplica como un drop seguido de un
+  add. Eliminar una clave primaria usa el nombre del índice primario
+  introspeccionado; sin él, el cambio se rechaza con un motivo. Las expresiones
+  check se validan antes de llegar al statement, y el índice de respaldo de una
+  constraint unique se reporta una sola vez, como la constraint.
 
 ### Instance Metrics
 

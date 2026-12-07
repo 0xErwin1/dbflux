@@ -22,17 +22,21 @@ use dbflux_core::{
     IndexData, IndexInfo, InstanceCatalog, IsolationLevel, KeyValueConnection,
     MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
     QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
-    ReindexRequest, RelationalConnection, RelationalSchema, RoutineInfo, RoutineKind, Row,
-    RowDelete, RowInsert, RowPatch, SchemaColumnInfo, SchemaFeatures, SchemaForeignKeyBuilder,
-    SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan,
-    SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator,
-    SqlQueryBuilder, SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities,
-    TransactionStateNote, TransferFamily, TypeDefinition, Value, ViewInfo, WhereOperator,
-    field_password, field_required, field_use_uri, generate_create_table, generate_delete_template,
-    generate_drop_table, generate_insert_template, generate_select_star, generate_truncate,
-    generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
+    ReindexRequest, RelationalConnection, RelationalSchema, RenameColumnRequest, RoutineInfo,
+    RoutineKind, Row, RowDelete, RowInsert, RowPatch, SchemaColumnInfo, SchemaFeatures,
+    SchemaForeignKeyBuilder, SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy,
+    SchemaSnapshot, SemanticPlan, SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect,
+    SqlMutationGenerator, SqlQueryBuilder, SshTunnelConfig, SyntaxInfo, TableInfo,
+    TransactionCapabilities, TransactionStateNote, TransferFamily, TypeDefinition, Value, ViewInfo,
+    WhereOperator, field_password, field_required, field_use_uri, generate_create_table,
+    generate_delete_template, generate_drop_table, generate_insert_template, generate_select_star,
+    generate_truncate, generate_update_template, render_semantic_filter_sql, sanitize_uri, ssh_tab,
     strip_leading_comments, validate_column_type, validate_ddl_fragment, when_checked,
     when_unchecked, with_default, with_help,
+};
+use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, validate_check_condition, validate_constraint_columns,
 };
 use dbflux_core::{
     StatementLocator, char_position_to_byte_offset, decode_uri_component, split_uri_host_port,
@@ -378,6 +382,14 @@ impl PostgresCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         POSTGRES_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl CodeGenerator for PostgresCodeGenerator {
@@ -386,6 +398,8 @@ impl CodeGenerator for PostgresCodeGenerator {
             | CodeGenCapabilities::ADD_COLUMN
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
+            | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::CONSTRAINTS
     }
 
     fn generate_create_index(&self, req: &CreateIndexRequest) -> Option<String> {
@@ -558,6 +572,94 @@ impl CodeGenerator for PostgresCodeGenerator {
             "ALTER TABLE {} DROP COLUMN {};",
             table,
             self.quote(req.column_name)
+        )])
+    }
+
+    fn generate_rename_column(
+        &self,
+        req: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {};",
+            table,
+            self.quote(req.from_column),
+            self.quote(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let name = req.constraint_name.ok_or_else(|| DdlRejection {
+            reason: "cannot drop the primary key: its constraint name was not introspected, and this driver must name the constraint to drop it".to_string(),
+            followup: None,
+        })?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(name)
+        )])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", false)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
         )])
     }
 
@@ -8966,6 +9068,55 @@ mod tests {
     }
 
     #[test]
+    fn postgres_codegen_generates_rename_column() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = PostgresCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "users",
+            schema_name: Some("public"),
+            from_column: "name",
+            to_column: "full_name",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("postgres should generate rename column sql");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE \"public\".\"users\" RENAME COLUMN \"name\" TO \"full_name\";"]
+        );
+        assert!(
+            generator
+                .capabilities()
+                .contains(dbflux_core::CodeGenCapabilities::RENAME_COLUMN)
+        );
+    }
+
+    #[test]
+    fn postgres_codegen_rename_column_quotes_hostile_identifiers() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = PostgresCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "us\"ers",
+            schema_name: None,
+            from_column: "a\"b",
+            to_column: "c d",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("postgres should quote identifiers");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE \"us\"\"ers\" RENAME COLUMN \"a\"\"b\" TO \"c d\";"]
+        );
+    }
+
+    #[test]
     fn postgres_codegen_generates_drop_column() {
         let generator = PostgresCodeGenerator;
         let request = DropColumnRequest {
@@ -9994,3 +10145,6 @@ mod notice_buffer_tests {
 
 #[cfg(test)]
 mod prefer_fallback_tests;
+
+#[cfg(test)]
+mod constraint_codegen_tests;

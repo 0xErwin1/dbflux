@@ -25,16 +25,39 @@ pub enum LayoutFormat {
 pub const NODE_HEADER_PX: f32 = 30.0;
 pub const NODE_BODY_TOP_PX: f32 = 0.0;
 pub const NODE_ROW_PX: f32 = 24.0;
+/// Space under the last column row, so a tinted row (a dropped column) never
+/// touches the card's bottom border.
+pub const NODE_BODY_BOTTOM_PX: f32 = 4.0;
 pub const NODE_INDEX_HEADER_PX: f32 = 20.0;
 pub const NODE_INDEX_ROW_PX: f32 = 18.0;
+
+/// The longest type name a column row shows whole; a longer one is cut short
+/// with an ellipsis (the full text is in its tooltip). It is long enough for
+/// `TIMESTAMP`, `VARCHAR(255)` and `DOUBLE PRECISION`.
+pub const NODE_TYPE_MAX_CHARS: usize = 16;
+/// The type slot of a row always has room for this many characters.
+const NODE_TYPE_MIN_CHARS: usize = 8;
+
+/// Width of the type slot of `node`'s rows: the longest type it lists, from
+/// the minimum slot up to the characters a row shows.
+fn type_slot_width(node: &crate::graph::TableNode) -> f32 {
+    let longest = node
+        .columns
+        .iter()
+        .map(|column| column.type_name.chars().count())
+        .max()
+        .unwrap_or(0);
+    longest.clamp(NODE_TYPE_MIN_CHARS, NODE_TYPE_MAX_CHARS) as f32 * 7.0
+}
 
 /// Compute the pixel height of a node given its column count and toggle state.
 ///
 /// Formula: NODE_HEADER_PX + NODE_BODY_TOP_PX + cols * NODE_ROW_PX
+///          + NODE_BODY_BOTTOM_PX
 ///          + (when show_indexes and indexes exist) NODE_INDEX_HEADER_PX + n * NODE_INDEX_ROW_PX
 fn compute_node_height(node: &crate::graph::TableNode, show_indexes: bool) -> f32 {
     let col_count = node.columns.len().max(1) as f32;
-    let base = NODE_HEADER_PX + NODE_BODY_TOP_PX + col_count * NODE_ROW_PX;
+    let base = NODE_HEADER_PX + NODE_BODY_TOP_PX + col_count * NODE_ROW_PX + NODE_BODY_BOTTOM_PX;
 
     let index_section = if show_indexes && !node.indexes.is_empty() {
         NODE_INDEX_HEADER_PX + node.indexes.len() as f32 * NODE_INDEX_ROW_PX
@@ -70,11 +93,11 @@ pub fn compute_node_width(
     let header_width = header_text.len() as f32 * bold_chars_per_px + header_chrome;
 
     // Body width must mirror the actual rendered row layout:
-    // [container px(10)] [name flex_1] [gap 8] [badge slot 56] {[gap 8] [type slot 56]} [container px(10)]
+    // [container px(10)] [name flex_1] [gap 8] [badge slot 56] {[gap 8] [type slot]} [container px(10)]
     let body_padding = 10.0 + 10.0;
     let badge_slot_w = 56.0;
     let row_chrome = if show_types {
-        body_padding + 8.0 + badge_slot_w + 8.0 + 56.0
+        body_padding + 8.0 + badge_slot_w + 8.0 + type_slot_width(node)
     } else {
         body_padding + 8.0 + badge_slot_w
     };
@@ -320,6 +343,43 @@ mod tests {
         (g, idx)
     }
 
+    fn width_with_type(type_name: &str) -> f32 {
+        let graph = SchemaGraph::build(&[table(
+            "orders",
+            vec![
+                col("id", "integer", true),
+                col("placed_at", type_name, false),
+            ],
+            vec![],
+        )]);
+        let idx = graph.graph.node_indices().next().expect("one node");
+        compute_node_width(graph.graph.node_weight(idx).unwrap(), true, false)
+    }
+
+    #[test]
+    fn a_node_makes_room_for_the_types_it_lists_whole() {
+        let short = width_with_type("int");
+        let timestamp = width_with_type("TIMESTAMP");
+        let precision = width_with_type("DOUBLE PRECISION");
+        let beyond = width_with_type("timestamp with time zone and more");
+
+        assert_eq!(
+            short,
+            width_with_type("integer"),
+            "the minimum slot is kept"
+        );
+        assert!(
+            timestamp > short,
+            "TIMESTAMP needs more than the 8-character slot"
+        );
+        assert!(precision > timestamp, "DOUBLE PRECISION needs more still");
+        assert_eq!(
+            beyond,
+            width_with_type("0123456789abcdef"),
+            "a type past {NODE_TYPE_MAX_CHARS} characters is cut, so it adds nothing"
+        );
+    }
+
     #[test]
     fn test_compute_node_width_matrix() {
         let (graph, idx) = fixture_node_with_index();
@@ -337,6 +397,24 @@ mod tests {
                 "compute_node_width({label}) = {w} outside [200, 520]"
             );
         }
+    }
+
+    #[test]
+    fn a_node_keeps_room_under_its_last_row() {
+        let tables = vec![table(
+            "users",
+            vec![col("id", "integer", true), col("name", "text", false)],
+            vec![],
+        )];
+        let graph = SchemaGraph::build(&tables);
+        let idx = graph.graph.node_indices().next().unwrap();
+        let layout = compute_layout(&graph, LayoutFormat::LeftRight, None, true, false);
+        let height = layout.nodes.get(&idx).map(|n| n.height).unwrap();
+
+        assert_eq!(
+            height,
+            NODE_HEADER_PX + NODE_BODY_TOP_PX + 2.0 * NODE_ROW_PX + NODE_BODY_BOTTOM_PX
+        );
     }
 
     // ── T9: compute_layout height invariants ────────────────────────────────

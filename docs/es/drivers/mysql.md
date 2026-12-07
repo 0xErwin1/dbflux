@@ -52,6 +52,7 @@ Base de datos relacional open-source popular.
   de una tabla origen, soporte de `TRUNCATE TABLE`, y un toggle de integridad
   referencial (`SET FOREIGN_KEY_CHECKS`) para migraciones seguras con FK. Tanto
   MySQL como MariaDB comparten este soporte.
+- Tablas declaradas: cuando el editor de tablas aporta metadatos de creación completos (identidad, orden de la clave primaria, sin bloqueos), `CREATE TABLE` se genera a partir de las columnas declaradas (`AUTO_INCREMENT`, validación de tipo y valor por defecto con el nombre de la columna) en lugar de `SHOW CREATE TABLE`, porque la tabla aún no existe. Sin metadatos, «Generate SQL», la comparación de esquemas y la transferencia siguen copiando la definición real con `SHOW CREATE TABLE`.
 - Las inserciones y actualizaciones de filas aceptan expresiones SQL (`NOW()`, `UUID()`, `DEFAULT`) en una celda, escritas tal cual en lugar de como un literal entre comillas.
 - Envía el atributo de conexión `program_name` como `dbflux/<version>`, visible
   en `performance_schema.session_connect_attrs`.
@@ -61,6 +62,20 @@ Base de datos relacional open-source popular.
   ajustando la política de mutación resuelta a solo lectura cuando el servidor
   igual rechazaría escrituras (sin efectos secundarios; en MariaDB, que no
   tiene `@@super_read_only`, recae solo en `@@read_only`).
+- Renombrado de columna mediante el schema diff: `ALTER TABLE ... RENAME COLUMN
+  ... TO ...` (`CodeGenerator::generate_rename_column`), clasificado como
+  `Admin`. Requiere MySQL 8.0+ o MariaDB 10.5.2+.
+- Cambios de constraints mediante el schema diff: agregar o eliminar una clave
+  primaria, una constraint unique o una constraint check
+  (`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`,
+  `generate_add_unique`, `generate_drop_unique`, `generate_add_check`,
+  `generate_drop_check`), junto con el alta y la baja de claves foráneas. Una
+  clave foránea o constraint modificada se aplica como un drop seguido de un
+  add. `DROP PRIMARY KEY` no recibe nombre; una constraint unique se elimina con
+  `DROP INDEX`. Las constraints check requieren MySQL 8.0.16+ para agregarse y
+  8.0.19+ para eliminarse (`DROP CONSTRAINT`), o MariaDB 10.2.1+; un servidor
+  más antiguo devuelve su propio error. El índice de respaldo de una constraint
+  unique se reporta una sola vez, como la constraint.
 
 ### Instance Metrics
 

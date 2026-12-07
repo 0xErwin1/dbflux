@@ -39,14 +39,17 @@ pub struct SchemaInspectorSnapshot {
     /// Columns of other tables whose foreign keys point at this table, as
     /// `table.column`.
     pub referenced_by: Vec<String>,
+    /// The diagram spans several schemas, so a table is named with its own.
+    /// A diagram of one schema does not say which one on every table.
+    pub with_schema: bool,
 }
 
 impl SchemaInspectorSnapshot {
-    /// The table name, schema-qualified when the schema is known.
+    /// The table name, schema-qualified when the diagram has several schemas.
     pub fn qualified_name(&self) -> String {
-        match &self.node.id.schema {
-            Some(schema) => format!("{}.{}", schema, self.node.id.name),
-            None => self.node.id.name.clone(),
+        match (&self.node.id.schema, self.with_schema) {
+            (Some(schema), true) => format!("{}.{}", schema, self.node.id.name),
+            _ => self.node.id.name.clone(),
         }
     }
 
@@ -351,6 +354,7 @@ pub fn snapshot_for_node(
         node,
         outgoing_fks,
         referenced_by,
+        with_schema: super::nodes::graph_spans_schemas(graph),
     })
 }
 
@@ -404,6 +408,7 @@ mod tests {
                 "order_items.order_id".to_owned(),
                 "payments.order_id".to_owned(),
             ],
+            with_schema: true,
         }
     }
 
@@ -416,8 +421,17 @@ mod tests {
     }
 
     #[test]
-    fn qualified_name_prefixes_the_schema() {
+    fn qualified_name_prefixes_the_schema_across_schemas() {
         assert_eq!(orders_snapshot().qualified_name(), "public.orders");
+    }
+
+    #[test]
+    fn a_diagram_of_one_schema_does_not_prefix_its_tables() {
+        let snapshot = SchemaInspectorSnapshot {
+            with_schema: false,
+            ..orders_snapshot()
+        };
+        assert_eq!(snapshot.qualified_name(), "orders");
     }
 
     #[test]

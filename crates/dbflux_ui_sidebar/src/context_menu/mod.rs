@@ -241,7 +241,7 @@ impl Sidebar {
     ) {
         let mut section_items: Vec<ContextMenuItem> = section
             .into_iter()
-            .filter(ContextMenuItem::is_selectable)
+            .filter(|item| !item.is_separator && !item.is_header)
             .collect();
 
         if section_items.is_empty() {
@@ -493,6 +493,13 @@ impl Sidebar {
                     dbflux_i18n::t!("sidebar.menu.view_schema"),
                     ContextMenuAction::ViewSchema,
                 ));
+                if node_kind == SchemaNodeKind::Table {
+                    open_section.extend(schema_edit_menu_item(
+                        dbflux_i18n::t!("sidebar.menu.edit_structure"),
+                        ContextMenuAction::EditTableStructure,
+                        self.schema_edit_entry(item_id, cx),
+                    ));
+                }
                 open_section.push(ContextMenuItem::item(
                     dbflux_i18n::t!("sidebar.menu.refresh"),
                     ContextMenuAction::RefreshObject,
@@ -724,6 +731,16 @@ impl Sidebar {
                             ),
                         ],
                     );
+                    if self.single_database_name(item_id, cx).is_some() {
+                        Self::append_menu_section(
+                            &mut items,
+                            schema_edit_menu_item(
+                                dbflux_i18n::t!("sidebar.menu.design_schema"),
+                                ContextMenuAction::DesignSchema,
+                                self.schema_edit_entry(item_id, cx),
+                            ),
+                        );
+                    }
                 } else {
                     let connect_label = if connect_failed {
                         dbflux_i18n::t!("sidebar.menu.retry_connect")
@@ -871,6 +888,15 @@ impl Sidebar {
                             )],
                         );
                     }
+
+                    Self::append_menu_section(
+                        &mut items,
+                        schema_edit_menu_item(
+                            dbflux_i18n::t!("sidebar.menu.design_schema"),
+                            ContextMenuAction::DesignSchema,
+                            self.schema_edit_entry(item_id, cx),
+                        ),
+                    );
 
                     // "New Query" opens an empty code document with this bucket/database
                     // pre-selected in the source-context dropdown. Available for any
@@ -1957,6 +1983,12 @@ impl Sidebar {
             ContextMenuAction::ViewSchemaDiagram => {
                 self.open_schema_diagram(&item_id, cx);
             }
+            ContextMenuAction::EditTableStructure => {
+                self.edit_table_structure(&item_id, cx);
+            }
+            ContextMenuAction::DesignSchema => {
+                self.design_schema(&item_id, cx);
+            }
             ContextMenuAction::GenerateCode(generator_id) => {
                 self.generate_code(&item_id, &generator_id, cx);
             }
@@ -2322,6 +2354,41 @@ impl Sidebar {
 
     /// Returns true if the profile supports FK metadata for schema visualization.
     /// Checks that the driver is Relational and has FOREIGN_KEYS capability.
+    /// Whether the schema designer is offered for the connection of
+    /// `item_id`, and why not when it is shown but inert.
+    pub(super) fn schema_edit_entry(&self, item_id: &str, cx: &App) -> SchemaEditEntry {
+        let Some(profile_id) = Self::extract_profile_id_from_item(item_id) else {
+            return SchemaEditEntry::Hidden;
+        };
+        let state = self.app_state.read(cx);
+        let Some(connected) = state.connections().get(&profile_id) else {
+            return SchemaEditEntry::Hidden;
+        };
+        schema_edit_entry(
+            connected.mutation_policy,
+            connected.connection.metadata().category,
+            connected.connection.code_gen_capabilities(),
+        )
+    }
+
+    /// The name a connection's only database goes by, for a connection whose
+    /// tree has no Database node (a single-file database): its schema tree
+    /// hangs directly from the connection, so the connection is where its
+    /// whole-schema entries belong. `None` when the connection lists databases
+    /// (those entries live on the Database nodes) or its schema is not loaded.
+    pub(super) fn single_database_name(&self, item_id: &str, cx: &App) -> Option<String> {
+        let profile_id = Self::extract_profile_id_from_item(item_id)?;
+        let state = self.app_state.read(cx);
+        let schema = state.connections().get(&profile_id)?.schema.as_ref()?;
+        if !schema.is_relational() || !schema.databases().is_empty() {
+            return None;
+        }
+        schema
+            .current_database()
+            .map(str::to_owned)
+            .or_else(|| schema.schemas().first().map(|schema| schema.name.clone()))
+    }
+
     pub(super) fn is_relational_with_fk_support(&self, item_id: &str, cx: &App) -> bool {
         let Some(profile_id) = Self::extract_profile_id_from_item(item_id) else {
             return false;
@@ -2335,6 +2402,50 @@ impl Sidebar {
             && metadata
                 .capabilities
                 .contains(DriverCapabilities::FOREIGN_KEYS)
+    }
+}
+
+/// How the schema designer entry points show on a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SchemaEditEntry {
+    Hidden,
+    Enabled,
+    Disabled(String),
+}
+
+/// Decides the designer entry points with the same function as the diagram's
+/// Edit switch (`dbflux_core::schema_edit_access`): a connection that cannot be
+/// edited there must not offer a way to open the diagram in Edit mode.
+pub(crate) fn schema_edit_entry(
+    policy: dbflux_core::MutationPolicy,
+    category: DatabaseCategory,
+    code_gen: dbflux_core::CodeGenCapabilities,
+) -> SchemaEditEntry {
+    use dbflux_core::SchemaEditUnavailable as Unavailable;
+
+    match dbflux_core::schema_edit_access(policy, category, code_gen) {
+        Ok(()) => SchemaEditEntry::Enabled,
+        Err(Unavailable::NotRelational) => SchemaEditEntry::Hidden,
+        Err(Unavailable::ReadOnly) => SchemaEditEntry::Disabled(dbflux_i18n::t!(
+            "document.schema_viz.edit.unavailable.read_only"
+        )),
+        Err(Unavailable::NoDdl) => SchemaEditEntry::Disabled(dbflux_i18n::t!(
+            "document.schema_viz.edit.unavailable.no_ddl"
+        )),
+    }
+}
+
+fn schema_edit_menu_item(
+    label: String,
+    action: ContextMenuAction,
+    entry: SchemaEditEntry,
+) -> Option<ContextMenuItem> {
+    match entry {
+        SchemaEditEntry::Hidden => None,
+        SchemaEditEntry::Enabled => Some(ContextMenuItem::item(label, action)),
+        SchemaEditEntry::Disabled(reason) => {
+            Some(ContextMenuItem::item(label, action).disabled(reason))
+        }
     }
 }
 
@@ -2524,10 +2635,12 @@ mod hover_tests {
 
 #[cfg(test)]
 mod menu_i18n_tests {
-    const B1_KEYS: [&str; 14] = [
+    const B1_KEYS: [&str; 16] = [
         "sidebar.menu.open",
         "sidebar.menu.browse_event_streams",
         "sidebar.menu.view_schema",
+        "sidebar.menu.edit_structure",
+        "sidebar.menu.design_schema",
         "sidebar.menu.refresh",
         "sidebar.menu.generate_sql",
         "sidebar.menu.export_table",
@@ -3192,6 +3305,374 @@ mod menu_availability_tests {
                 }
             })
             .expect("sidebar alive");
+    }
+
+    fn menu_row<'a>(
+        items: &'a [crate::ContextMenuItem],
+        label: &str,
+    ) -> Option<&'a crate::ContextMenuItem> {
+        items.iter().find(|item| item.label == label)
+    }
+
+    fn table_item(profile_id: Uuid) -> String {
+        SchemaNodeId::Table {
+            profile_id,
+            database: Some("main".into()),
+            schema: "public".into(),
+            name: "orders".into(),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn the_designer_entries_follow_the_diagrams_edit_gate() {
+        use super::{SchemaEditEntry, schema_edit_entry};
+        use dbflux_core::{DatabaseCategory, MutationPolicy};
+
+        let ddl = CodeGenCapabilities::CREATE_TABLE;
+        let read_only = dbflux_i18n::t!("document.schema_viz.edit.unavailable.read_only");
+        let no_ddl = dbflux_i18n::t!("document.schema_viz.edit.unavailable.no_ddl");
+
+        assert_eq!(
+            schema_edit_entry(MutationPolicy::Allowed, DatabaseCategory::Relational, ddl),
+            SchemaEditEntry::Enabled
+        );
+        assert_eq!(
+            schema_edit_entry(MutationPolicy::ReadOnly, DatabaseCategory::Relational, ddl),
+            SchemaEditEntry::Disabled(read_only)
+        );
+        assert_eq!(
+            schema_edit_entry(
+                MutationPolicy::Allowed,
+                DatabaseCategory::Relational,
+                CodeGenCapabilities::empty()
+            ),
+            SchemaEditEntry::Disabled(no_ddl)
+        );
+        for category in [
+            DatabaseCategory::Document,
+            DatabaseCategory::KeyValue,
+            DatabaseCategory::TimeSeries,
+        ] {
+            assert_eq!(
+                schema_edit_entry(MutationPolicy::Allowed, category, ddl),
+                SchemaEditEntry::Hidden,
+                "{category:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn the_table_menu_offers_edit_structure_after_view_schema(cx: &mut TestAppContext) {
+        let (state, profile_id) = connected_profile(cx);
+        let window = cx.add_window(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let item_id = table_item(profile_id);
+
+        window
+            .update(cx, |sidebar, _, cx| {
+                let items = sidebar.build_context_menu_items(SchemaNodeKind::Table, &item_id, cx);
+                let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+                let view = labels
+                    .iter()
+                    .position(|l| *l == "View schema")
+                    .expect("view");
+                let edit = labels
+                    .iter()
+                    .position(|l| *l == "Edit structure…")
+                    .expect("edit structure row");
+                assert_eq!(edit, view + 1, "{labels:?}");
+
+                let row = menu_row(&items, "Edit structure…").expect("row");
+                assert!(!row.is_selectable(), "no DDL generated: inert");
+                assert_eq!(
+                    row.disabled_reason.as_deref(),
+                    Some("This driver cannot generate schema changes.")
+                );
+
+                let view_item = SchemaNodeId::View {
+                    profile_id,
+                    database: Some("main".into()),
+                    schema: "public".into(),
+                    name: "orders_view".into(),
+                }
+                .to_string();
+                let views = sidebar.build_context_menu_items(SchemaNodeKind::View, &view_item, cx);
+                assert!(menu_row(&views, "Edit structure…").is_none());
+            })
+            .expect("sidebar alive");
+    }
+
+    #[gpui::test]
+    async fn edit_structure_is_enabled_for_ddl_and_inert_on_read_only(cx: &mut TestAppContext) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let connection = AdapterFakeConnection::lazy();
+        connection.set_code_gen(CodeGenCapabilities::CREATE_TABLE);
+        connect_profile(&state, cx, profile_id, connection, None);
+        let window = cx.add_window(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let item_id = table_item(profile_id);
+
+        window
+            .update(cx, |sidebar, _, cx| {
+                let items = sidebar.build_context_menu_items(SchemaNodeKind::Table, &item_id, cx);
+                let row = menu_row(&items, "Edit structure…").expect("row");
+                assert!(row.is_selectable());
+                assert!(matches!(row.action, ContextMenuAction::EditTableStructure));
+                assert!(row.to_menu_node().is_selectable());
+            })
+            .expect("sidebar alive");
+
+        state.update(cx, |state, _| {
+            state
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connected")
+                .mutation_policy = dbflux_core::MutationPolicy::ReadOnly;
+        });
+
+        window
+            .update(cx, |sidebar, _, cx| {
+                let items = sidebar.build_context_menu_items(SchemaNodeKind::Table, &item_id, cx);
+                let row = menu_row(&items, "Edit structure…").expect("row stays visible");
+                assert!(!row.is_selectable());
+                assert!(!row.to_menu_node().is_selectable());
+                assert_eq!(
+                    row.disabled_reason.as_deref(),
+                    Some("This connection is read-only. Schema changes are not allowed.")
+                );
+            })
+            .expect("sidebar alive");
+    }
+
+    #[gpui::test]
+    async fn the_database_menu_offers_design_schema_and_both_entries_emit_events(
+        cx: &mut TestAppContext,
+    ) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let connection = AdapterFakeConnection::lazy();
+        connection.set_code_gen(CodeGenCapabilities::CREATE_TABLE);
+        connect_profile(&state, cx, profile_id, connection, None);
+        state.update(cx, |state, _| {
+            state.set_database_schema(
+                profile_id,
+                "main".into(),
+                dbflux_core::DbSchemaInfo {
+                    name: "main".into(),
+                    tables: Vec::new(),
+                    views: Vec::new(),
+                    custom_types: None,
+                },
+            );
+        });
+        let sidebar = cx.add_window(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let sidebar_entity = sidebar.root(cx).expect("sidebar root");
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let _recorder = cx.update(|cx| {
+            cx.new(|cx| {
+                let events = events.clone();
+                cx.subscribe(&sidebar_entity, move |_, _, event: &SidebarEvent, _| {
+                    let recorded = match event {
+                        SidebarEvent::EditTableStructure { schema, table, .. } => {
+                            format!("edit:{schema}.{table}")
+                        }
+                        SidebarEvent::DesignSchema { database, .. } => {
+                            format!("design:{database}")
+                        }
+                        _ => return,
+                    };
+                    events.lock().expect("events").push(recorded);
+                })
+                .detach();
+                RecorderView
+            })
+        });
+
+        let database_item = SchemaNodeId::Database {
+            profile_id,
+            name: "main".into(),
+        }
+        .to_string();
+        let table_item = table_item(profile_id);
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                let items =
+                    sidebar.build_context_menu_items(SchemaNodeKind::Database, &database_item, cx);
+                let row = menu_row(&items, "Design schema…").expect("design schema row");
+                assert!(row.is_selectable());
+
+                sidebar.run_menu_action(ContextMenuAction::DesignSchema, database_item.clone(), cx);
+                sidebar.run_menu_action(
+                    ContextMenuAction::EditTableStructure,
+                    table_item.clone(),
+                    cx,
+                );
+            })
+            .expect("sidebar alive");
+        cx.run_until_parked();
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["design:main".to_string(), "edit:public.orders".to_string()]
+        );
+    }
+
+    #[gpui::test]
+    async fn edit_structure_on_a_table_without_a_database_node_names_the_connections_database(
+        cx: &mut TestAppContext,
+    ) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let connection = AdapterFakeConnection::lazy();
+        connection.set_code_gen(CodeGenCapabilities::CREATE_TABLE);
+        connect_profile(&state, cx, profile_id, connection, None);
+        state.update(cx, |state, _| {
+            state
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connected")
+                .schema = Some(dbflux_core::SchemaSnapshot::relational(
+                dbflux_core::RelationalSchema {
+                    databases: Vec::new(),
+                    current_database: Some("main".into()),
+                    schemas: Vec::new(),
+                    tables: Vec::new(),
+                    views: Vec::new(),
+                },
+            ));
+        });
+        let sidebar = cx.add_window(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let sidebar_entity = sidebar.root(cx).expect("sidebar root");
+        let events = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let _recorder = cx.update(|cx| {
+            cx.new(|cx| {
+                let events = events.clone();
+                cx.subscribe(&sidebar_entity, move |_, _, event: &SidebarEvent, _| {
+                    if let SidebarEvent::EditTableStructure { database, .. } = event {
+                        events.lock().expect("events").push(database.clone());
+                    }
+                })
+                .detach();
+                RecorderView
+            })
+        });
+        let table_item = SchemaNodeId::Table {
+            profile_id,
+            database: None,
+            schema: "main".into(),
+            name: "orders".into(),
+        }
+        .to_string();
+
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                sidebar.run_menu_action(ContextMenuAction::EditTableStructure, table_item, cx);
+            })
+            .expect("sidebar alive");
+        cx.run_until_parked();
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec![Some("main".to_string())]
+        );
+    }
+
+    #[gpui::test]
+    async fn a_connection_without_database_nodes_offers_design_schema_on_its_own_node(
+        cx: &mut TestAppContext,
+    ) {
+        let state = test_app_state(cx);
+        let profile_id = Uuid::new_v4();
+        let connection = AdapterFakeConnection::lazy();
+        connection.set_code_gen(CodeGenCapabilities::CREATE_TABLE);
+        connect_profile(&state, cx, profile_id, connection, None);
+        let sidebar = cx.add_window(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let sidebar_entity = sidebar.root(cx).expect("sidebar root");
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let _recorder = cx.update(|cx| {
+            cx.new(|cx| {
+                let events = events.clone();
+                cx.subscribe(&sidebar_entity, move |_, _, event: &SidebarEvent, _| {
+                    if let SidebarEvent::DesignSchema { database, .. } = event {
+                        events.lock().expect("events").push(database.clone());
+                    }
+                })
+                .detach();
+                RecorderView
+            })
+        });
+        let profile_item = SchemaNodeId::Profile { profile_id }.to_string();
+
+        let without_schema = |sidebar: &mut Sidebar, cx: &mut Context<Sidebar>| {
+            let items =
+                sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx);
+            menu_row(&items, "Design schema…").is_some()
+        };
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                assert!(!without_schema(sidebar, cx), "nothing loaded yet");
+            })
+            .expect("sidebar alive");
+
+        state.update(cx, |state, _| {
+            state
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connected")
+                .schema = Some(dbflux_core::SchemaSnapshot::relational(
+                dbflux_core::RelationalSchema {
+                    databases: Vec::new(),
+                    current_database: Some("main".into()),
+                    schemas: Vec::new(),
+                    tables: Vec::new(),
+                    views: Vec::new(),
+                },
+            ));
+        });
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                let items =
+                    sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx);
+                let row = menu_row(&items, "Design schema…").expect("design schema row");
+                assert!(row.is_selectable());
+                sidebar.run_menu_action(ContextMenuAction::DesignSchema, profile_item.clone(), cx);
+            })
+            .expect("sidebar alive");
+        cx.run_until_parked();
+        assert_eq!(*events.lock().expect("events"), vec!["main".to_string()]);
+
+        state.update(cx, |state, _| {
+            let connected = state
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connected");
+            if let Some(dbflux_core::DataStructure::Relational(schema)) = connected
+                .schema
+                .as_mut()
+                .map(|schema| &mut schema.structure)
+            {
+                schema.databases = vec![dbflux_core::DatabaseInfo {
+                    name: "main".into(),
+                    is_current: true,
+                }];
+            }
+        });
+        sidebar
+            .update(cx, |sidebar, _, cx| {
+                assert!(
+                    !without_schema(sidebar, cx),
+                    "a connection that lists databases keeps the entry on them"
+                );
+            })
+            .expect("sidebar alive");
+    }
+
+    struct RecorderView;
+
+    impl Render for RecorderView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
     }
 
     /// The column, collection field, table, view and collection menus copy

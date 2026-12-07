@@ -1302,6 +1302,11 @@ pub(crate) fn schema_change_description(change: &dbflux_core::SchemaChange) -> S
             "document.schema_diff.change.column_removed",
             name = column.name.as_str()
         ),
+        SchemaChange::ColumnRenamed { from, to } => dbflux_i18n::t!(
+            "document.schema_diff.change.column_renamed",
+            from = from.as_str(),
+            to = to.as_str()
+        ),
         SchemaChange::ColumnTypeChanged { before, after } => dbflux_i18n::t!(
             "document.schema_diff.change.type_changed",
             column = before.name.as_str(),
@@ -1335,9 +1340,42 @@ pub(crate) fn schema_change_description(change: &dbflux_core::SchemaChange) -> S
         SchemaChange::PrimaryKeyChanged { .. } => {
             dbflux_i18n::t!("document.schema_diff.change.primary_key_changed")
         }
-        SchemaChange::ForeignKeyChanged => {
-            dbflux_i18n::t!("document.schema_diff.change.foreign_key_changed")
-        }
+        SchemaChange::ForeignKeyAdded(fk) => dbflux_i18n::t!(
+            "document.schema_diff.change.foreign_key_added",
+            name = fk.name.as_str()
+        ),
+        SchemaChange::ForeignKeyRemoved(fk) => dbflux_i18n::t!(
+            "document.schema_diff.change.foreign_key_removed",
+            name = fk.name.as_str()
+        ),
+        SchemaChange::ForeignKeyModified { after, .. } => dbflux_i18n::t!(
+            "document.schema_diff.change.foreign_key_modified",
+            name = after.name.as_str()
+        ),
+        SchemaChange::UniqueAdded(unique) => dbflux_i18n::t!(
+            "document.schema_diff.change.unique_added",
+            name = unique.name.as_str()
+        ),
+        SchemaChange::UniqueRemoved(unique) => dbflux_i18n::t!(
+            "document.schema_diff.change.unique_removed",
+            name = unique.name.as_str()
+        ),
+        SchemaChange::UniqueModified { after, .. } => dbflux_i18n::t!(
+            "document.schema_diff.change.unique_modified",
+            name = after.name.as_str()
+        ),
+        SchemaChange::CheckAdded(check) => dbflux_i18n::t!(
+            "document.schema_diff.change.check_added",
+            name = check.name.as_str()
+        ),
+        SchemaChange::CheckRemoved(check) => dbflux_i18n::t!(
+            "document.schema_diff.change.check_removed",
+            name = check.name.as_str()
+        ),
+        SchemaChange::CheckModified { after, .. } => dbflux_i18n::t!(
+            "document.schema_diff.change.check_modified",
+            name = after.name.as_str()
+        ),
         SchemaChange::IndexAdded(index) => dbflux_i18n::t!(
             "document.schema_diff.change.index_added",
             name = index.name.as_str()
@@ -3013,6 +3051,108 @@ pub(crate) fn schema_inspector_foreign_keys(count: usize) -> String {
     } else {
         dbflux_i18n::t!(
             "document.schema_viz.inspector.count.foreign_keys.many",
+            count = count
+        )
+    }
+}
+
+/// "3 pending changes" / "1 pending change" in the edit bar of the schema
+/// designer.
+pub(crate) fn schema_edit_pending_changes(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.changes.one", count = count)
+    } else {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.changes.many", count = count)
+    }
+}
+
+/// "3 tables" / "1 table" in the edit bar of the schema designer.
+pub(crate) fn schema_edit_tables(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.tables.one", count = count)
+    } else {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.tables.many", count = count)
+    }
+}
+
+/// "2 errors" / "1 error" in the edit bar of the schema designer.
+pub(crate) fn schema_edit_errors(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.errors.one", count = count)
+    } else {
+        dbflux_i18n::t!("document.schema_viz.edit.bar.errors.many", count = count)
+    }
+}
+
+/// "Discard 3 pending changes?" / "Discard 1 pending change?".
+pub(crate) fn schema_edit_discard_confirm(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.discard.confirm.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.discard.confirm.many",
+            count = count
+        )
+    }
+}
+
+/// "4 changes" / "1 change" on the header of the designer's inspector.
+pub(crate) fn schema_edit_changes(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.changes.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.changes.many",
+            count = count
+        )
+    }
+}
+
+/// "8 changes" / "1 change" on the header of the designer's Review panel and
+/// its table groups.
+pub(crate) fn schema_review_changes(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!("document.schema_viz.edit.review.changes.one", count = count)
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.changes.many",
+            count = count
+        )
+    }
+}
+
+/// "2 destructive changes ask for confirmation before they run." in the
+/// footer of the designer's Review panel.
+pub(crate) fn schema_review_destructive(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.destructive.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.review.destructive.many",
+            count = count
+        )
+    }
+}
+
+/// "5 constraints" / "1 constraint" on the header of the designer's inspector.
+pub(crate) fn schema_inspector_constraints(count: usize) -> String {
+    if count == 1 {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.constraints_count.one",
+            count = count
+        )
+    } else {
+        dbflux_i18n::t!(
+            "document.schema_viz.edit.inspector.constraints_count.many",
             count = count
         )
     }
@@ -5418,6 +5558,32 @@ mod tests {
         }
     }
 
+    fn foreign_key(name: &str) -> dbflux_core::ForeignKeySnapshot {
+        dbflux_core::ForeignKeySnapshot {
+            name: name.to_string(),
+            columns: vec!["org_id".to_string()],
+            referenced_schema: None,
+            referenced_table: "orgs".to_string(),
+            referenced_columns: vec!["id".to_string()],
+            on_delete: None,
+            on_update: None,
+        }
+    }
+
+    fn unique(name: &str) -> dbflux_core::UniqueSnapshot {
+        dbflux_core::UniqueSnapshot {
+            name: name.to_string(),
+            columns: vec!["email".to_string()],
+        }
+    }
+
+    fn check(name: &str) -> dbflux_core::CheckSnapshot {
+        dbflux_core::CheckSnapshot {
+            name: name.to_string(),
+            expression: Some("qty > 0".to_string()),
+        }
+    }
+
     fn index(name: &str) -> IndexSnapshot {
         IndexSnapshot {
             name: name.to_string(),
@@ -5432,6 +5598,10 @@ mod tests {
         vec![
             SchemaChange::ColumnAdded(column("email", "text")),
             SchemaChange::ColumnRemoved(column("legacy", "text")),
+            SchemaChange::ColumnRenamed {
+                from: "name".to_string(),
+                to: "full_name".to_string(),
+            },
             SchemaChange::ColumnTypeChanged {
                 before: column("id", "integer"),
                 after: column("id", "bigint"),
@@ -5459,8 +5629,26 @@ mod tests {
             SchemaChange::PrimaryKeyChanged {
                 before: vec!["id".to_string()],
                 after: vec!["uuid".to_string()],
+                constraint_name: None,
             },
-            SchemaChange::ForeignKeyChanged,
+            SchemaChange::ForeignKeyAdded(foreign_key("fk_org")),
+            SchemaChange::ForeignKeyRemoved(foreign_key("fk_org")),
+            SchemaChange::ForeignKeyModified {
+                before: foreign_key("fk_org"),
+                after: foreign_key("fk_org"),
+            },
+            SchemaChange::UniqueAdded(unique("uq_email")),
+            SchemaChange::UniqueRemoved(unique("uq_email")),
+            SchemaChange::UniqueModified {
+                before: unique("uq_email"),
+                after: unique("uq_email"),
+            },
+            SchemaChange::CheckAdded(check("ck_qty")),
+            SchemaChange::CheckRemoved(check("ck_qty")),
+            SchemaChange::CheckModified {
+                before: check("ck_qty"),
+                after: check("ck_qty"),
+            },
             SchemaChange::IndexAdded(index("idx_email")),
             SchemaChange::IndexRemoved(index("idx_email")),
         ]
@@ -5471,13 +5659,22 @@ mod tests {
         let expected = [
             "Add column email text",
             "Drop column legacy",
+            "Rename column name to full_name",
             "Change id type integer → bigint",
             "Make email nullable",
             "Make email NOT NULL",
             "Set default on status to 'active'",
             "Drop default on status",
             "Change primary key",
-            "Change foreign keys",
+            "Add foreign key fk_org",
+            "Drop foreign key fk_org",
+            "Change foreign key fk_org",
+            "Add unique constraint uq_email",
+            "Drop unique constraint uq_email",
+            "Change unique constraint uq_email",
+            "Add check constraint ck_qty",
+            "Drop check constraint ck_qty",
+            "Change check constraint ck_qty",
             "Add index idx_email",
             "Drop index idx_email",
         ];
@@ -5496,9 +5693,18 @@ mod tests {
         const SCHEMA_CHANGE_KEYS: &[&str] = &[
             "document.schema_diff.change.column_added",
             "document.schema_diff.change.column_removed",
+            "document.schema_diff.change.column_renamed",
             "document.schema_diff.change.default_dropped",
             "document.schema_diff.change.default_set",
-            "document.schema_diff.change.foreign_key_changed",
+            "document.schema_diff.change.foreign_key_added",
+            "document.schema_diff.change.foreign_key_modified",
+            "document.schema_diff.change.foreign_key_removed",
+            "document.schema_diff.change.unique_added",
+            "document.schema_diff.change.unique_modified",
+            "document.schema_diff.change.unique_removed",
+            "document.schema_diff.change.check_added",
+            "document.schema_diff.change.check_modified",
+            "document.schema_diff.change.check_removed",
             "document.schema_diff.change.index_added",
             "document.schema_diff.change.index_removed",
             "document.schema_diff.change.not_null",

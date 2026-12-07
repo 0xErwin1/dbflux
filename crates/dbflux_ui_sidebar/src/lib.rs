@@ -167,6 +167,19 @@ pub enum SidebarEvent {
         profile_id: Uuid,
         database: String,
     },
+    /// Open the schema diagram on a table in Edit mode, with the table
+    /// selected and its inspector open.
+    EditTableStructure {
+        profile_id: Uuid,
+        database: Option<String>,
+        schema: String,
+        table: String,
+    },
+    /// Open the global schema diagram of a database in Edit mode.
+    DesignSchema {
+        profile_id: Uuid,
+        database: String,
+    },
     /// Open the native console of a database in its own tab.
     OpenConsole {
         profile_id: Uuid,
@@ -435,6 +448,9 @@ pub struct ContextMenuItem {
     /// The mono caption at the top of a menu naming what it acts on.
     pub is_header: bool,
     pub is_danger: bool,
+    /// Why the row cannot run. The row stays visible and inert, with the
+    /// reason on a detail line.
+    pub disabled_reason: Option<String>,
 }
 
 impl ContextMenuItem {
@@ -446,6 +462,7 @@ impl ContextMenuItem {
             is_separator: false,
             is_header: false,
             is_danger: false,
+            disabled_reason: None,
         }
     }
 
@@ -457,6 +474,7 @@ impl ContextMenuItem {
             is_separator: false,
             is_header: false,
             is_danger: true,
+            disabled_reason: None,
         }
     }
 
@@ -470,6 +488,7 @@ impl ContextMenuItem {
             is_separator: false,
             is_header: true,
             is_danger: false,
+            disabled_reason: None,
         }
     }
 
@@ -486,11 +505,19 @@ impl ContextMenuItem {
             is_separator: true,
             is_header: false,
             is_danger: false,
+            disabled_reason: None,
         }
     }
 
+    /// Keeps the row in the menu but makes it inert, with `reason` shown
+    /// under its label.
+    pub fn disabled(mut self, reason: impl Into<String>) -> Self {
+        self.disabled_reason = Some(reason.into());
+        self
+    }
+
     pub fn is_selectable(&self) -> bool {
-        !self.is_separator && !self.is_header
+        !self.is_separator && !self.is_header && self.disabled_reason.is_none()
     }
 
     /// The cascade row this menu row renders as: the same label, icon,
@@ -527,6 +554,10 @@ impl ContextMenuItem {
             node = node.danger();
         }
 
+        if let Some(reason) = &self.disabled_reason {
+            node = node.disabled().detail(reason.clone());
+        }
+
         node
     }
 
@@ -544,6 +575,8 @@ pub enum ContextMenuAction {
     ViewSchema,
     ViewRelationships,
     ViewSchemaDiagram,
+    EditTableStructure,
+    DesignSchema,
     GenerateCode(String),
     Connect,
     DismissConnectError,
@@ -722,6 +755,8 @@ impl ContextMenuAction {
             Self::ViewSchema => Some(AppIcon::Table),
             Self::ViewRelationships => Some(AppIcon::Link2),
             Self::ViewSchemaDiagram => Some(AppIcon::Link2),
+            Self::EditTableStructure => Some(AppIcon::Table),
+            Self::DesignSchema => Some(AppIcon::Workflow),
             Self::GenerateCode(_) => Some(AppIcon::Code),
             Self::Connect => Some(AppIcon::Plug),
             Self::DismissConnectError => Some(AppIcon::X),
@@ -2192,6 +2227,44 @@ impl Sidebar {
         }
     }
 
+    fn edit_table_structure(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let Some(SchemaNodeId::Table {
+            profile_id,
+            database,
+            schema,
+            name,
+        }) = parse_node_id(item_id)
+        else {
+            return;
+        };
+        // A connection with one database lists no database node, so its
+        // tables carry none: the designer is opened on the connection's own.
+        let database = database.or_else(|| self.single_database_name(item_id, cx));
+        cx.emit(SidebarEvent::EditTableStructure {
+            profile_id,
+            database,
+            schema,
+            table: name,
+        });
+    }
+
+    fn design_schema(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let (profile_id, name) = match parse_node_id(item_id) {
+            Some(SchemaNodeId::Database { profile_id, name }) => (profile_id, name),
+            Some(SchemaNodeId::Profile { profile_id }) => {
+                let Some(name) = self.single_database_name(item_id, cx) else {
+                    return;
+                };
+                (profile_id, name)
+            }
+            _ => return,
+        };
+        cx.emit(SidebarEvent::DesignSchema {
+            profile_id,
+            database: name,
+        });
+    }
+
     fn open_schema_diagram(&mut self, item_id: &str, cx: &mut Context<Self>) {
         let Some(SchemaNodeId::Database { profile_id, name }) = parse_node_id(item_id) else {
             return;
@@ -2249,6 +2322,22 @@ mod tests {
     use dbflux_core::{SchemaNodeId, SchemaNodeKind};
     use gpui_component::tree::TreeItem;
     use uuid::Uuid;
+
+    #[test]
+    fn design_schema_wears_the_diagram_icon_not_the_edit_pencil() {
+        use dbflux_components::icons::AppIcon;
+
+        // The schema diagram's own tab is drawn with this icon; "Edit" is the
+        // pencil, and Design schema opens the diagram, as artboard 01 shows.
+        assert_eq!(
+            ContextMenuAction::DesignSchema.icon(),
+            Some(AppIcon::Workflow)
+        );
+        assert_ne!(
+            ContextMenuAction::DesignSchema.icon(),
+            ContextMenuAction::Edit.icon()
+        );
+    }
 
     #[test]
     fn sidebar_tab_next_cycles_forward_and_wraps() {

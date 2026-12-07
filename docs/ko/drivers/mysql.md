@@ -22,9 +22,12 @@
 - 루틴 정의: `SHOW CREATE FUNCTION`/`SHOW CREATE PROCEDURE`로 전체 `CREATE FUNCTION` 또는 `CREATE PROCEDURE` 본문을 가져옵니다(읽기 전용. 뷰어에서 정의를 편집하거나 실행할 수 없습니다).
 - 다중 문 스크립트(여러 개의 `;`로 구분된 문)는 문별로 분할 실행되며, 각 문은 타입이 지정된 prepared 경로로 실행되어 문마다 하나의 결과 집합을 반환합니다. 서버가 prepare를 거부하는 문(예: MySQL의 `START TRANSACTION`, `BEGIN`)은 텍스트 프로토콜로 실행됩니다. 명시적 행 제한은 스크립트와 서버 결과 집합 전체에서 최대 N행만 보관하며, N이 0이어도 실제로 생략된 행을 표시합니다. 이후 변경 작업은 끝까지 실행되고 오류는 전파됩니다.
 - 데이터 전송 엔진: 네이티브 다중 행 `INSERT` 대량 적재(`BULK_INSERT`), 원본 테이블의 열을 기반으로 한 드라이버 네이티브 `CREATE TABLE` DDL, `TRUNCATE TABLE` 지원, FK 안전 마이그레이션을 위한 참조 무결성 토글(`SET FOREIGN_KEY_CHECKS`). MySQL과 MariaDB 모두 이 기능을 지원합니다.
+- 선언된 테이블: 테이블 편집기가 완전한 생성 메타데이터(ID 열, 기본 키 순서, 차단 요소 없음)를 제공하면, 테이블이 아직 존재하지 않으므로 `SHOW CREATE TABLE` 대신 선언된 열로 `CREATE TABLE`을 생성합니다(`AUTO_INCREMENT`, 열 이름을 알려 주는 타입·기본값 검증). 메타데이터가 없으면 "Generate SQL", 스키마 비교, 전송은 이전처럼 `SHOW CREATE TABLE`로 실제 정의를 복사합니다.
 - 행 삽입과 갱신은 셀에 SQL 표현식(`NOW()`, `UUID()`, `DEFAULT`)을 받으며, 따옴표가 붙은 리터럴 대신 그대로 씁니다.
 - `program_name` 연결 속성을 `dbflux/<version>`으로 전송하며, `performance_schema.session_connect_attrs`에서 확인할 수 있습니다.
 - 쓰기 권한 프로브: 연결 후 현재 사용자에 대해 `@@read_only`/`@@super_read_only`와 `SHOW GRANTS`를 확인하여 읽기 전용 복제본 또는 `INSERT`/`UPDATE`/`DELETE` 권한이 없는 역할을 감지하고, 서버가 어차피 쓰기를 거부할 상황이라면 확인된 변경 정책을 읽기 전용으로 강화합니다(부작용 없음. `@@super_read_only`가 없는 MariaDB에서는 `@@read_only`만 확인합니다).
+- 스키마 diff를 통한 컬럼 이름 변경: `ALTER TABLE ... RENAME COLUMN ... TO ...`(`CodeGenerator::generate_rename_column`), `Admin`으로 분류됩니다. MySQL 8.0 이상 또는 MariaDB 10.5.2 이상이 필요합니다.
+- 스키마 diff를 통한 제약 조건 변경: 기본 키, 고유 제약 조건, 체크 제약 조건의 추가 또는 삭제(`CodeGenerator::generate_add_primary_key`, `generate_drop_primary_key`, `generate_add_unique`, `generate_drop_unique`, `generate_add_check`, `generate_drop_check`)를 지원하며, 외래 키 추가 및 삭제와 함께 동작합니다. 수정된 외래 키나 제약 조건은 drop 후 add로 적용됩니다. `DROP PRIMARY KEY`는 이름을 받지 않으며, 고유 제약 조건은 `DROP INDEX`로 삭제합니다. 체크 제약 조건은 추가에 MySQL 8.0.16 이상, 삭제(`DROP CONSTRAINT`)에 8.0.19 이상 또는 MariaDB 10.2.1 이상이 필요하며, 더 오래된 서버는 자체 오류를 반환합니다. 고유 제약 조건의 지원 인덱스는 제약 조건으로서 한 번만 보고됩니다.
 
 ### 인스턴스 지표
 

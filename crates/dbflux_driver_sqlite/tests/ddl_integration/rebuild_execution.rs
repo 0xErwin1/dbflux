@@ -1165,3 +1165,68 @@ fn sqlite_rebuild_executes_payload_alter_and_independent_drop_preserving_data_in
     );
     Ok(())
 }
+
+fn retype_total_request() -> TableAlterRequest {
+    TableAlterRequest {
+        table: TableRef::new("rebuild_a"),
+        operations: vec![TableAlterOperation::AlterColumn {
+            name: "total".to_string(),
+            new_type: Some("BIGINT".to_string()),
+            nullable: None,
+            default: None,
+        }],
+        expected_before: vec![TableAlterExpectedColumn {
+            name: "total".to_string(),
+            type_name: Some("INTEGER".to_string()),
+            nullable: Some(false),
+            default: Some(None),
+        }],
+    }
+}
+
+#[test]
+fn sqlite_rebuild_plan_prepared_before_an_unrelated_create_table_is_refused_and_a_fresh_plan_applies()
+-> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE rebuild_a (id INTEGER PRIMARY KEY, total INTEGER NOT NULL); \
+         INSERT INTO rebuild_a (id, total) VALUES (1, 10), (2, 20)",
+    ))?;
+    let planner = connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning");
+    let stale = planner.prepare(&retype_total_request())?;
+    let confirmed = stale.preview().clone();
+
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE rebuild_b (id INTEGER PRIMARY KEY)",
+    ))?;
+
+    // The driver's proof is not narrowed: a plan prepared before any catalog
+    // change is still refused.
+    let error = stale
+        .execute()
+        .expect_err("a plan prepared before another catalog change must stay refused");
+    assert!(
+        error.to_string().contains("stale"),
+        "unexpected refusal: {error}"
+    );
+
+    let fresh = planner.prepare(&retype_total_request())?;
+    assert_eq!(
+        fresh.preview(),
+        &confirmed,
+        "an unrelated table must not change what the rebuild shows"
+    );
+    fresh.execute()?;
+
+    let rows = connection.execute(&QueryRequest::new(
+        "SELECT id, total FROM main.rebuild_a ORDER BY id",
+    ))?;
+    assert_eq!(rows.rows.len(), 2);
+    let ddl = connection.execute(&QueryRequest::new(
+        "SELECT sql FROM main.sqlite_master WHERE name = 'rebuild_a'",
+    ))?;
+    assert!(format!("{:?}", ddl.rows).contains("BIGINT"));
+    Ok(())
+}

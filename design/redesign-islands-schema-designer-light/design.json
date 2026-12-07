@@ -1,0 +1,56 @@
+{
+  "title": "DBFlux redesign: Schema designer (#1497) · light",
+  "brief": "Editable schema diagram for issue #1497: the existing schema diagram gets an Edit mode, a multi-table changeset with pending markers, an inspector for the selected table (columns, constraints, foreign key form), a Review bottom panel ordered for apply, a keyboard map and a states sheet. The canvas is drawn so a future visual query builder can reuse it; nothing of that builder is drawn. One direction, drawn dark and light.",
+  "feature": "odd/tasks/table-constraint-editor.md",
+  "artboards": [
+    {
+      "file": "01-isl-light-entry-points.html",
+      "title": "Entry points: sidebar menus and the Edit switch",
+      "tradeoff": "Schema designer, light: Edit structure… and Design schema… sit in the sidebar menus; the diagram toolbar gets a View / Edit switch, and the edit bar exists only in Edit mode.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "02-isl-light-canvas.html",
+      "title": "Designer canvas: multi-table changeset",
+      "tradeoff": "Schema designer, light: The diagram is the editor: pending markers sit on nodes, columns and edges, so the changeset is visible where the schema is. Cost: a second toolbar row appears in Edit mode.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "03-isl-light-inspector.html",
+      "title": "Inspector: columns and constraints of the selected table",
+      "tradeoff": "Schema designer, light: Reuses the row-inspector island for the table. Columns and constraints keep the approved grids; the wide island trades canvas width for a readable grid.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "04-isl-light-foreign-key.html",
+      "title": "Inspector: foreign key form",
+      "tradeoff": "Schema designer, light: The constraint form is the same island content as the row inspector; the edge it edits is highlighted on the canvas.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "05-isl-light-review.html",
+      "title": "Review and apply: changes grouped by table, in apply order",
+      "tradeoff": "Schema designer, light: Review is the bottom panel from the earlier drafts, now across tables. The diagram stays visible above it at fit zoom; the panel can be maximized.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "06-isl-light-keyboard.html",
+      "title": "Keyboard map",
+      "tradeoff": "Schema designer, light: Every designer action has a key, a menu or a palette entry; the foreign key picker makes the drag optional.",
+      "width": 1920,
+      "height": 900
+    },
+    {
+      "file": "07-isl-light-states.html",
+      "title": "States sheet",
+      "tradeoff": "Schema designer, light: Every state on one sheet so refusals and failures are reviewed as carefully as the happy path.",
+      "width": 1920,
+      "height": 1500
+    }
+  ]
+}

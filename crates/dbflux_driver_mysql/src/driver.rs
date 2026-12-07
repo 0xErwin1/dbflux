@@ -7,6 +7,10 @@ use std::time::Instant;
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{
+    AddCheckRequest, AddPrimaryKeyRequest, AddUniqueRequest, DropNamedConstraintRequest,
+    DropPrimaryKeyRequest, validate_check_condition, validate_constraint_columns,
+};
+use dbflux_core::{
     AddColumnRequest, AddForeignKeyRequest, AlterColumnRequest, CodeGenCapabilities, CodeGenScope,
     CodeGenerator, CodeGeneratorInfo, ColumnInfo, ColumnKind, ColumnMeta, Connection,
     ConnectionErrorFormatter, ConnectionExt, ConnectionProfile, ConstraintInfo, ConstraintKind,
@@ -19,16 +23,16 @@ use dbflux_core::{
     IndexData, IndexInfo, InstanceCatalog, IsolationLevel, KeyValueConnection,
     MutationCapabilities, PaginationStyle, PlaceholderStyle, QueryCancelHandle, QueryCapabilities,
     QueryErrorFormatter, QueryGenerator, QueryHandle, QueryLanguage, QueryRequest, QueryResult,
-    RecordIdentity, RelationalConnection, RelationalSchema, RoutineInfo, RoutineKind, Row,
-    RowDelete, RowInsert, RowPatch, SchemaFeatures, SchemaForeignKeyBuilder, SchemaForeignKeyInfo,
-    SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan, SemanticPlanKind,
-    SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator, SqlQueryBuilder,
-    SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities, TransactionStateNote,
-    TransferFamily, Value, ViewInfo, WhereOperator, field, field_password, field_required,
-    field_use_uri, generate_delete_template, generate_drop_table, generate_insert_template,
-    generate_select_star, generate_truncate, generate_update_template, render_semantic_filter_sql,
-    sanitize_uri, ssh_tab, validate_column_type, validate_ddl_fragment, when_checked,
-    when_unchecked, with_default,
+    RecordIdentity, RelationalConnection, RelationalSchema, RenameColumnRequest, RoutineInfo,
+    RoutineKind, Row, RowDelete, RowInsert, RowPatch, SchemaFeatures, SchemaForeignKeyBuilder,
+    SchemaForeignKeyInfo, SchemaIndexInfo, SchemaLoadingStrategy, SchemaSnapshot, SemanticPlan,
+    SemanticPlanKind, SemanticRequest, SortDirection, SqlDialect, SqlMutationGenerator,
+    SqlQueryBuilder, SshTunnelConfig, SyntaxInfo, TableInfo, TransactionCapabilities,
+    TransactionStateNote, TransferFamily, Value, ViewInfo, WhereOperator, field, field_password,
+    field_required, field_use_uri, generate_delete_template, generate_drop_table,
+    generate_insert_template, generate_select_star, generate_truncate, generate_update_template,
+    render_semantic_filter_sql, sanitize_uri, ssh_tab, validate_column_type, validate_ddl_fragment,
+    when_checked, when_unchecked, with_default,
 };
 use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
@@ -495,6 +499,14 @@ impl MysqlCodeGenerator {
     fn qualified(&self, schema: Option<&str>, name: &str) -> String {
         MYSQL_DIALECT.qualified_table(schema, name)
     }
+
+    fn quote_list(&self, columns: &[String]) -> String {
+        columns
+            .iter()
+            .map(|column| self.quote(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl CodeGenerator for MysqlCodeGenerator {
@@ -508,6 +520,8 @@ impl CodeGenerator for MysqlCodeGenerator {
             | CodeGenCapabilities::ADD_COLUMN
             | CodeGenCapabilities::DROP_COLUMN
             | CodeGenCapabilities::ALTER_COLUMN
+            | CodeGenCapabilities::RENAME_COLUMN
+            | CodeGenCapabilities::CONSTRAINTS
     }
 
     fn generate_create_index(&self, req: &CreateIndexRequest) -> Option<String> {
@@ -618,6 +632,91 @@ impl CodeGenerator for MysqlCodeGenerator {
             "ALTER TABLE {} DROP COLUMN {};",
             table,
             self.quote(req.column_name)
+        )])
+    }
+
+    fn generate_rename_column(
+        &self,
+        req: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {};",
+            table,
+            self.quote(req.from_column),
+            self.quote(req.to_column)
+        )])
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        req: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "primary key")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD PRIMARY KEY ({});",
+            table,
+            self.quote_list(req.columns)
+        )])
+    }
+
+    /// MySQL has one primary key per table and drops it without a name, so the
+    /// introspected name (`PRIMARY`) is not needed.
+    fn generate_drop_primary_key(
+        &self,
+        req: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!("ALTER TABLE {} DROP PRIMARY KEY;", table)])
+    }
+
+    fn generate_add_unique(&self, req: &AddUniqueRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_constraint_columns(req.columns, "unique constraint")?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({});",
+            table,
+            self.quote(req.constraint_name),
+            self.quote_list(req.columns)
+        )])
+    }
+
+    fn generate_drop_unique(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP INDEX {};",
+            table,
+            self.quote(req.constraint_name)
+        )])
+    }
+
+    /// Needs MySQL 8.0.16+ or MariaDB 10.2.1+; older servers parse and ignore
+    /// the clause or fail, and the apply surfaces the server's own error.
+    fn generate_add_check(&self, req: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        validate_check_condition(req.expression, "check condition", false)?;
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+            table,
+            self.quote(req.constraint_name),
+            req.expression
+        )])
+    }
+
+    /// `DROP CONSTRAINT` needs MySQL 8.0.19+ or MariaDB 10.2.1+.
+    fn generate_drop_check(
+        &self,
+        req: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        let table = self.qualified(req.schema_name, req.table_name);
+        Ok(vec![format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            table,
+            self.quote(req.constraint_name)
         )])
     }
 
@@ -2586,6 +2685,23 @@ impl Connection for MysqlConnection {
                 "Unknown generator: {}",
                 generator_id
             ))),
+        }
+    }
+
+    fn generate_code_with_creation_metadata(
+        &self,
+        generator_id: &str,
+        table: &TableInfo,
+        creation_metadata: Option<&dbflux_core::TableCreationMetadata>,
+    ) -> Result<String, DbError> {
+        match (
+            generator_id,
+            declared_table::CreateTableSource::from_metadata(creation_metadata),
+        ) {
+            ("create_table", declared_table::CreateTableSource::Declared(metadata)) => {
+                declared_table::declared_create_table_ddl(table, metadata)
+            }
+            _ => self.generate_code(generator_id, table),
         }
     }
 
@@ -4706,8 +4822,10 @@ fn fetch_foreign_keys(
             row.get_opt("REFERENCED_TABLE_SCHEMA").and_then(|r| r.ok());
         let ref_table: String = row.get("REFERENCED_TABLE_NAME").unwrap_or_default();
         let ref_column: String = row.get("REFERENCED_COLUMN_NAME").unwrap_or_default();
-        let on_delete: Option<String> = row.get_opt("DELETE_RULE").and_then(|r| r.ok());
-        let on_update: Option<String> = row.get_opt("UPDATE_RULE").and_then(|r| r.ok());
+        let on_delete: Option<String> =
+            default_referential_action_as_none(row.get_opt("DELETE_RULE").and_then(|r| r.ok()));
+        let on_update: Option<String> =
+            default_referential_action_as_none(row.get_opt("UPDATE_RULE").and_then(|r| r.ok()));
 
         builder.add_column(
             constraint_name,
@@ -4765,6 +4883,16 @@ const CONSTRAINTS_WITHOUT_CHECK_CLAUSE_QUERY: &str = r"
     GROUP BY tc.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE
     ORDER BY tc.CONSTRAINT_NAME
 ";
+
+/// InnoDB treats `RESTRICT` and `NO ACTION` identically, but MySQL 8 reports
+/// `NO ACTION` while MariaDB and 5.7 report `RESTRICT`; both become `None`, the
+/// default other drivers report, so a diff across servers sees no change.
+fn default_referential_action_as_none(action: Option<String>) -> Option<String> {
+    action.filter(|value| {
+        let value = value.trim();
+        !value.eq_ignore_ascii_case("RESTRICT") && !value.eq_ignore_ascii_case("NO ACTION")
+    })
+}
 
 fn fetch_constraints(
     conn: &mut Conn,
@@ -4890,8 +5018,10 @@ fn fetch_schema_foreign_keys(
             row.get_opt("REFERENCED_TABLE_SCHEMA").and_then(|r| r.ok());
         let ref_table: String = row.get("REFERENCED_TABLE_NAME").unwrap_or_default();
         let ref_column: String = row.get("REFERENCED_COLUMN_NAME").unwrap_or_default();
-        let on_delete: Option<String> = row.get_opt("DELETE_RULE").and_then(|r| r.ok());
-        let on_update: Option<String> = row.get_opt("UPDATE_RULE").and_then(|r| r.ok());
+        let on_delete: Option<String> =
+            default_referential_action_as_none(row.get_opt("DELETE_RULE").and_then(|r| r.ok()));
+        let on_update: Option<String> =
+            default_referential_action_as_none(row.get_opt("UPDATE_RULE").and_then(|r| r.ok()));
 
         builder.add_column(
             table_name,
@@ -6206,6 +6336,55 @@ mod tests {
     }
 
     #[test]
+    fn mysql_codegen_generates_rename_column() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = MysqlCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            from_column: "name",
+            to_column: "full_name",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("mysql should generate rename column sql");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE `users` RENAME COLUMN `name` TO `full_name`;"]
+        );
+        assert!(
+            generator
+                .capabilities()
+                .contains(dbflux_core::CodeGenCapabilities::RENAME_COLUMN)
+        );
+    }
+
+    #[test]
+    fn mysql_codegen_rename_column_quotes_hostile_identifiers() {
+        use dbflux_core::{CodeGenerator as _, RenameColumnRequest};
+
+        let generator = MysqlCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "us`ers",
+            schema_name: None,
+            from_column: "a`b",
+            to_column: "c d",
+        };
+
+        let statements = generator
+            .generate_rename_column(&request)
+            .expect("mysql should quote identifiers");
+
+        assert_eq!(
+            statements,
+            vec!["ALTER TABLE `us``ers` RENAME COLUMN `a``b` TO `c d`;"]
+        );
+    }
+
+    #[test]
     fn mysql_codegen_rejects_clause_smuggling_column_types() {
         let generator = MysqlCodeGenerator;
 
@@ -6894,3 +7073,10 @@ mod preferred_fallback_tests;
 
 #[cfg(test)]
 mod identifier_quoting_tests;
+
+#[cfg(test)]
+mod constraint_codegen_tests;
+
+mod declared_table;
+#[cfg(test)]
+mod declared_table_tests;

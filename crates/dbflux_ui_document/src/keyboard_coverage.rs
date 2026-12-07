@@ -130,6 +130,15 @@ pub(crate) const SNIPPET_PICKER: SurfaceRegistry = SurfaceRegistry {
     )],
 };
 
+/// The Find table picker of the schema diagram. It answers the history
+/// modal's keys: Up and Down move through the rows and Enter selects the
+/// highlighted table, as a click on a row does.
+pub(crate) const SCHEMA_TABLE_FINDER: SurfaceRegistry = SurfaceRegistry {
+    name: "schema table finder",
+    contexts: &[ContextId::HistoryModal],
+    entries: &[("schema-find-row-*", KeyboardPath::Command(Command::Execute))],
+};
+
 /// The data grid: the table, its toolbar and footer, its menus and its side
 /// islands. The table menu (`m`) ends with a Toolbar submenu that lists the
 /// toolbar buttons shown (`DataGridPanel::toolbar_actions`).
@@ -1575,6 +1584,196 @@ pub(crate) const IMPORT_WIZARD: SurfaceRegistry = SurfaceRegistry {
         (
             "segmented-import-script-on-error-*",
             KeyboardPath::Command(Command::ColumnRight),
+        ),
+    ],
+};
+
+/// The schema diagram and its Edit mode. The toolbar's view controls are
+/// entries of the `m` menu (zoom and layout also have their own keys); the
+/// View / Edit switch is `e`, and the edit bar's buttons are `n`, `a`, `f`
+/// and Shift+D. The discard confirmation answers Enter and Escape. Dragging
+/// from a column is the pointer path of `f`, which picks the columns with the
+/// keyboard, so column rows carry no click of their own.
+pub(crate) const SCHEMA_DESIGNER: SurfaceRegistry = SurfaceRegistry {
+    name: "schema designer",
+    contexts: &[ContextId::SchemaViz, ContextId::SchemaInspector],
+    entries: &[
+        ("schema-zoom-out", KeyboardPath::Command(Command::ZoomOut)),
+        ("schema-zoom-in", KeyboardPath::Command(Command::ZoomIn)),
+        ("schema-zoom-reset", KeyboardPath::Menu("reset-view")),
+        ("schema-fit", KeyboardPath::Menu("fit")),
+        ("schema-arrange", KeyboardPath::Menu("arrange")),
+        (
+            "schema-layout-select",
+            KeyboardPath::Command(Command::LayoutLeftRight),
+        ),
+        ("schema-export", KeyboardPath::Menu("copy-as")),
+        ("schema-viz-show-types", KeyboardPath::Menu("show-types")),
+        (
+            "schema-viz-show-indexes",
+            KeyboardPath::Menu("show-indexes"),
+        ),
+        (
+            "schema-viz-mode-*",
+            KeyboardPath::Command(Command::SchemaToggleEdit),
+        ),
+        (
+            "schema-edit-add-table",
+            KeyboardPath::Command(Command::SchemaAddTable),
+        ),
+        (
+            "schema-edit-create-first-table",
+            KeyboardPath::Command(Command::SchemaAddTable),
+        ),
+        (
+            "schema-edit-add-column",
+            KeyboardPath::Command(Command::SchemaAddColumn),
+        ),
+        // The dashed row at the end of the selected table's node is the
+        // pointer's `a`.
+        (
+            "schema-node-add-column-*",
+            KeyboardPath::Command(Command::SchemaAddColumn),
+        ),
+        (
+            "schema-edit-foreign-key",
+            KeyboardPath::Command(Command::SchemaForeignKey),
+        ),
+        (
+            "schema-edit-discard",
+            KeyboardPath::Command(Command::SchemaDiscardChanges),
+        ),
+        (
+            "schema-edit-discard-confirm",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-edit-discard-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        // The error chip selects the table its first problem is about. The
+        // keyboard reaches that table with Find table (/), and the reason is on
+        // the foreign key row of its inspector.
+        (
+            "schema-edit-errors",
+            KeyboardPath::MouseOnly("the table is reached with Find table (/)"),
+        ),
+        // Review changes opens the panel under the canvas (Ctrl+Enter); with
+        // it open Ctrl+Enter is Apply…, G switches the grouping, J / K move
+        // between rows and Escape closes it.
+        (
+            "schema-edit-review",
+            KeyboardPath::Command(Command::SchemaReviewChanges),
+        ),
+        (
+            "schema-review-apply",
+            KeyboardPath::Command(Command::SchemaReviewChanges),
+        ),
+        (
+            "schema-review-group-*",
+            KeyboardPath::Command(Command::SchemaReviewGroupBy),
+        ),
+        (
+            "schema-review-close",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        // A row of the list takes Enter while the panel holds the keyboard: it
+        // jumps to the table and the column or constraint the change targets.
+        (
+            "schema-review-row-*",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        // The plan the driver runs for a table it rebuilds opens with Right on
+        // the row under the cursor and closes with Left.
+        (
+            "schema-review-plan-*",
+            KeyboardPath::Command(Command::PanRight),
+        ),
+        // The inspector of the selected table (Enter on the canvas moves the
+        // keyboard into it): a cell is edited with Enter, a switch toggled
+        // with Space, a row dropped with D or Delete (then confirmed with
+        // Enter) or reverted with U, a column added with A and a constraint
+        // with C, whose chooser and form answer J / K, Tab, Space, Enter and
+        // Escape.
+        (
+            "schema-inspector-close",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "schema-inspector-add-column",
+            KeyboardPath::Command(Command::SchemaAddColumn),
+        ),
+        (
+            "schema-inspector-add-constraint",
+            KeyboardPath::Command(Command::SchemaAddConstraint),
+        ),
+        (
+            "schema-inspector-table-name",
+            KeyboardPath::Command(Command::SchemaRenameTable),
+        ),
+        (
+            "schema-inspector-choose-*",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-edit-*",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-null-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-key-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-revert-*",
+            KeyboardPath::Command(Command::SchemaRevertRow),
+        ),
+        (
+            "schema-inspector-drop-confirm",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-drop-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "schema-inspector-drop-*",
+            KeyboardPath::Command(Command::Delete),
+        ),
+        (
+            "schema-inspector-form-column-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-form-ref-column-*",
+            KeyboardPath::Command(Command::ExpandCollapse),
+        ),
+        (
+            "schema-inspector-form-table.*",
+            KeyboardPath::Command(Command::SelectNext),
+        ),
+        (
+            "schema-inspector-form-on-delete.*",
+            KeyboardPath::Command(Command::SelectNext),
+        ),
+        (
+            "schema-inspector-form-on-update.*",
+            KeyboardPath::Command(Command::SelectNext),
+        ),
+        (
+            "schema-inspector-form-stage",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "schema-inspector-form-cancel",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "schema-inspector-form-drop",
+            KeyboardPath::Command(Command::Delete),
         ),
     ],
 };

@@ -265,6 +265,19 @@ pub enum Command {
     LayoutLeftRight,
     LayoutSnowflake,
     LayoutCompact,
+    SchemaToggleEdit,
+    SchemaAddTable,
+    SchemaAddColumn,
+    SchemaForeignKey,
+    SchemaDiscardChanges,
+    SchemaAddConstraint,
+    SchemaRenameTable,
+    SchemaRevertRow,
+    SchemaReviewChanges,
+    SchemaReviewGroupBy,
+    SchemaDesign,
+    SchemaFindTable,
+    SchemaApplyChanges,
 
     // === Grids, inputs and windows ===
     ExtendSelectLeft,
@@ -322,6 +335,16 @@ impl Command {
             "open_script_file" => Some(Command::OpenScriptFile),
             "toggle_comment" => Some(Command::ToggleComment),
             "format_query" => Some(Command::FormatQuery),
+            "schema_toggle_edit" => Some(Command::SchemaToggleEdit),
+            "schema_add_table" => Some(Command::SchemaAddTable),
+            "schema_add_column" => Some(Command::SchemaAddColumn),
+            "schema_foreign_key" => Some(Command::SchemaForeignKey),
+            "schema_rename_table" => Some(Command::SchemaRenameTable),
+            "schema_review_changes" => Some(Command::SchemaReviewChanges),
+            "schema_discard_changes" => Some(Command::SchemaDiscardChanges),
+            "schema_design" => Some(Command::SchemaDesign),
+            "schema_find_table" => Some(Command::SchemaFindTable),
+            "schema_apply_changes" => Some(Command::SchemaApplyChanges),
             "insert_snippet" => Some(Command::InsertSnippet),
             "go_to_query_error" => Some(Command::GoToQueryError),
             "open_history" => Some(Command::ToggleHistoryDropdown),
@@ -553,6 +576,19 @@ impl Command {
             Command::LayoutLeftRight => "Left-right layout",
             Command::LayoutSnowflake => "Snowflake layout",
             Command::LayoutCompact => "Compact layout",
+            Command::SchemaToggleEdit => "Switch between View and Edit",
+            Command::SchemaAddTable => "Add table",
+            Command::SchemaAddColumn => "Add column",
+            Command::SchemaForeignKey => "Create foreign key",
+            Command::SchemaDiscardChanges => "Discard schema changes",
+            Command::SchemaAddConstraint => "Add constraint",
+            Command::SchemaRenameTable => "Rename table",
+            Command::SchemaRevertRow => "Revert row",
+            Command::SchemaReviewChanges => "Review schema changes",
+            Command::SchemaReviewGroupBy => "Group the review by table or apply order",
+            Command::SchemaDesign => "Design schema",
+            Command::SchemaFindTable => "Find table",
+            Command::SchemaApplyChanges => "Apply schema changes",
             Command::ExtendSelectLeft => "Extend selection left",
             Command::ExtendSelectRight => "Extend selection right",
             Command::MoveToRowStart => "Move to row start",
@@ -767,6 +803,19 @@ impl Command {
             Command::LayoutLeftRight => "layout_left_right",
             Command::LayoutSnowflake => "layout_snowflake",
             Command::LayoutCompact => "layout_compact",
+            Command::SchemaToggleEdit => "schema_toggle_edit",
+            Command::SchemaAddTable => "schema_add_table",
+            Command::SchemaAddColumn => "schema_add_column",
+            Command::SchemaForeignKey => "schema_foreign_key",
+            Command::SchemaDiscardChanges => "schema_discard_changes",
+            Command::SchemaAddConstraint => "schema_add_constraint",
+            Command::SchemaRenameTable => "schema_rename_table",
+            Command::SchemaRevertRow => "schema_revert_row",
+            Command::SchemaReviewChanges => "schema_review_changes",
+            Command::SchemaReviewGroupBy => "schema_review_group_by",
+            Command::SchemaDesign => "schema_design",
+            Command::SchemaFindTable => "schema_find_table",
+            Command::SchemaApplyChanges => "schema_apply_changes",
             Command::ExtendSelectLeft => "extend_select_left",
             Command::ExtendSelectRight => "extend_select_right",
             Command::MoveToRowStart => "move_to_row_start",
@@ -985,6 +1034,19 @@ impl Command {
             Command::LayoutLeftRight,
             Command::LayoutSnowflake,
             Command::LayoutCompact,
+            Command::SchemaToggleEdit,
+            Command::SchemaAddTable,
+            Command::SchemaAddColumn,
+            Command::SchemaForeignKey,
+            Command::SchemaDiscardChanges,
+            Command::SchemaAddConstraint,
+            Command::SchemaRenameTable,
+            Command::SchemaRevertRow,
+            Command::SchemaReviewChanges,
+            Command::SchemaReviewGroupBy,
+            Command::SchemaDesign,
+            Command::SchemaFindTable,
+            Command::SchemaApplyChanges,
             Command::ExtendSelectLeft,
             Command::ExtendSelectRight,
             Command::MoveToRowStart,
@@ -1190,6 +1252,20 @@ impl Command {
             | Command::LayoutLeftRight
             | Command::LayoutSnowflake
             | Command::LayoutCompact => "View",
+
+            Command::SchemaToggleEdit
+            | Command::SchemaAddTable
+            | Command::SchemaAddColumn
+            | Command::SchemaForeignKey
+            | Command::SchemaDiscardChanges
+            | Command::SchemaAddConstraint
+            | Command::SchemaRenameTable
+            | Command::SchemaRevertRow
+            | Command::SchemaReviewChanges
+            | Command::SchemaReviewGroupBy
+            | Command::SchemaDesign
+            | Command::SchemaFindTable
+            | Command::SchemaApplyChanges => "Actions",
 
             Command::PanLeft
             | Command::PanRight
@@ -1413,6 +1489,10 @@ pub enum ContextId {
     /// The document query builder rail, once the keyboard moved into it.
     DocumentBuilder,
 
+    /// The table inspector of the schema designer, once the keyboard moved
+    /// into it.
+    SchemaInspector,
+
     /// A chart document, or a chart panel a dashboard has entered.
     Chart,
 
@@ -1474,6 +1554,7 @@ impl ContextId {
             ContextId::Notifications => None,
             ContextId::QueryBuilder => Some(ContextId::Global),
             ContextId::DocumentBuilder => Some(ContextId::Global),
+            ContextId::SchemaInspector => Some(ContextId::Global),
             ContextId::Chart => Some(ContextId::Global),
             ContextId::Dashboard => Some(ContextId::Global),
             ContextId::AddPanelPicker => None,
@@ -1568,6 +1649,7 @@ impl ContextId {
             ContextId::Notifications => "Notifications",
             ContextId::QueryBuilder => "Query Builder",
             ContextId::DocumentBuilder => "Document Builder",
+            ContextId::SchemaInspector => "Schema Inspector",
             ContextId::Chart => "Chart",
             ContextId::Dashboard => "Dashboard",
             ContextId::AddPanelPicker => "Add Panel Picker",
@@ -1611,6 +1693,7 @@ impl ContextId {
             ContextId::Notifications => "notifications",
             ContextId::QueryBuilder => "query_builder",
             ContextId::DocumentBuilder => "document_builder",
+            ContextId::SchemaInspector => "schema_inspector",
             ContextId::Chart => "chart",
             ContextId::Dashboard => "dashboard",
             ContextId::AddPanelPicker => "add_panel_picker",
@@ -1654,6 +1737,7 @@ impl ContextId {
             ContextId::Notifications,
             ContextId::QueryBuilder,
             ContextId::DocumentBuilder,
+            ContextId::SchemaInspector,
             ContextId::Chart,
             ContextId::Dashboard,
             ContextId::AddPanelPicker,
@@ -1697,6 +1781,7 @@ impl ContextId {
             ContextId::Notifications => "Notifications",
             ContextId::QueryBuilder => "QueryBuilder",
             ContextId::DocumentBuilder => "DocumentBuilder",
+            ContextId::SchemaInspector => "SchemaInspector",
             ContextId::Chart => "Chart",
             ContextId::Dashboard => "Dashboard",
             ContextId::AddPanelPicker => "AddPanelPicker",
@@ -1730,6 +1815,7 @@ impl ContextId {
             ContextId::Inspector => "Inspector && !Modal",
             ContextId::QueryBuilder => "QueryBuilder && !Input && !Dropdown && !Modal",
             ContextId::DocumentBuilder => "DocumentBuilder && !Input && !Dropdown && !Modal",
+            ContextId::SchemaInspector => "SchemaInspector && !Input && !Dropdown && !Modal",
             // A dialog can carry the Chart context (a dashboard panel's
             // Configure popover) to take the chart keys.
             ContextId::Chart => "Chart && !Input && !Dropdown",
@@ -1843,6 +1929,16 @@ mod tests {
             "save_query",
             "toggle_comment",
             "format_query",
+            "schema_toggle_edit",
+            "schema_add_table",
+            "schema_add_column",
+            "schema_foreign_key",
+            "schema_rename_table",
+            "schema_review_changes",
+            "schema_discard_changes",
+            "schema_design",
+            "schema_find_table",
+            "schema_apply_changes",
             "go_to_query_error",
             "open_history",
             "cancel_query",

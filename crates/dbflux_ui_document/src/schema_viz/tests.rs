@@ -823,14 +823,21 @@ fn test_route_lane_steps_around_a_table_in_the_corridor() {
 
 #[test]
 fn test_type_names_are_truncated_to_their_row_slot() {
-    // The row reserves a fixed slot for the type, so long names are cut short
-    // rather than widening every table.
-    assert_eq!(super::truncate_type_name("text"), "text");
-    assert_eq!(super::truncate_type_name("uuid"), "uuid");
-    assert_eq!(super::truncate_type_name("timestamptz"), "timesta…");
+    // The common types show whole; only the loud ones are cut short, with the
+    // full text in the tooltip.
+    for whole in [
+        "text",
+        "uuid",
+        "TIMESTAMP",
+        "timestamptz",
+        "VARCHAR(255)",
+        "DOUBLE PRECISION",
+    ] {
+        assert_eq!(super::truncate_type_name(whole), whole);
+    }
     assert_eq!(
         super::truncate_type_name("timestamp with time zone"),
-        "timesta…"
+        "timestamp with …"
     );
     assert_eq!(
         super::truncate_type_name("timestamp with time zone")
@@ -1267,6 +1274,85 @@ fn loader_uses_the_schema_when_no_database_was_passed() {
         source.calls().bulk_databases,
         vec!["main".to_owned(); 3],
         "every bulk call must carry the schema as the database"
+    );
+}
+
+/// A driver with an implicit schema reports `None` on its table details while
+/// the sidebar names the same tables with the default schema: both must land on
+/// one identity, or the focused graph has no node for the requested table.
+#[test]
+fn loader_unifies_an_implicit_schema_with_the_requested_one() {
+    let mut source = FakeSource::new();
+    source.tables.insert(
+        (Some("main".to_owned()), "orders".to_owned()),
+        per_table_response(
+            "orders",
+            None,
+            vec![
+                plain_column("id", true),
+                plain_column("customers_id", false),
+            ],
+            vec![],
+            vec![ForeignKeyInfo {
+                name: "fk_orders_customers".to_owned(),
+                columns: vec!["customers_id".to_owned()],
+                referenced_table: "customers".to_owned(),
+                referenced_schema: None,
+                referenced_columns: vec!["id".to_owned()],
+                on_delete: None,
+                on_update: None,
+            }],
+        ),
+    );
+    source.tables.insert(
+        (None, "customers".to_owned()),
+        per_table_response(
+            "customers",
+            None,
+            vec![plain_column("id", true)],
+            vec![],
+            vec![],
+        ),
+    );
+    source.tables.insert(
+        (Some("main".to_owned()), "customers".to_owned()),
+        per_table_response(
+            "customers",
+            None,
+            vec![plain_column("id", true)],
+            vec![],
+            vec![],
+        ),
+    );
+
+    let result = SchemaVizDocument::load_focused_schema_blocking(
+        None,
+        SchemaVizMode::Focused {
+            table: "orders".to_owned(),
+            schema: Some("main".to_owned()),
+        },
+        &source,
+        Arc::new(CancelToken::new()),
+    )
+    .expect("the focused load succeeds");
+
+    assert!(
+        result
+            .tables
+            .iter()
+            .all(|table| table.schema.as_deref() == Some("main")),
+        "every table carries the requested schema: {:?}",
+        result
+            .tables
+            .iter()
+            .map(|table| (&table.name, &table.schema))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(result.graph.node_count(), 2, "focal table and its neighbor");
+    assert_eq!(
+        result.graph.edge_count(),
+        1,
+        "the implicit-schema key still links them"
     );
 }
 
@@ -2173,20 +2259,61 @@ fn fit_shrinks_a_wide_diagram_to_the_viewport() {
 }
 
 #[test]
+fn fit_centers_a_diagram_smaller_than_the_view() {
+    let viewport = Size::new(px(1200.0), px(800.0));
+    let (zoom, pan) = super::view::centered_fit((100.0, 50.0, 1000.0, 450.0), viewport, 1.0)
+        .expect("a measured viewport fits");
+
+    assert_eq!(zoom, 1.0);
+    let left = f32::from(pan.x) + 100.0 * zoom;
+    let right = 1200.0 - (f32::from(pan.x) + 1000.0 * zoom);
+    let top = f32::from(pan.y) + 50.0 * zoom;
+    let bottom = 800.0 - (f32::from(pan.y) + 450.0 * zoom);
+    assert!((left - right).abs() < 0.01, "left {left} right {right}");
+    assert!((top - bottom).abs() < 0.01, "top {top} bottom {bottom}");
+    assert!(top > 48.0, "not pinned to the top: {top}");
+}
+
+#[test]
+fn fit_keeps_the_margin_when_the_diagram_is_larger_than_the_view() {
+    let viewport = Size::new(px(1000.0), px(800.0));
+    let (zoom, pan) =
+        super::view::centered_fit((-200.0, 0.0, 1800.0, 400.0), viewport, 1.0).expect("fits");
+
+    let left = f32::from(pan.x) - 200.0 * zoom;
+    let right = 1000.0 - (f32::from(pan.x) + 1800.0 * zoom);
+    assert!(left >= 47.9 && right >= 47.9, "margins {left} / {right}");
+}
+
+#[test]
 fn fit_waits_for_a_measured_viewport() {
     let unmeasured = Size::new(px(0.0), px(0.0));
     assert!(fit_diagram((0.0, 0.0, 100.0, 100.0), unmeasured, 1.0).is_none());
 }
 
 #[test]
-fn tab_title_names_the_database_then_schema() {
+fn tab_title_names_the_connection_then_schema() {
     assert_eq!(
-        SchemaVizDocument::tab_title(None, Some("shop")),
+        SchemaVizDocument::tab_title(None, Some("shop"), Some("shop")),
+        "shop \u{b7} schema",
+        "a database named like its connection is said once"
+    );
+    assert_eq!(
+        SchemaVizDocument::tab_title(None, Some("shop"), None),
         "shop \u{b7} schema"
     );
     assert_eq!(
-        SchemaVizDocument::tab_title(Some("orders"), Some("shop")),
-        "orders \u{b7} schema"
+        SchemaVizDocument::tab_title(None, Some("shop-db"), Some("analytics")),
+        "shop-db \u{b7} analytics \u{b7} schema",
+        "diagrams of two databases of one connection keep distinct titles"
+    );
+    assert_eq!(
+        SchemaVizDocument::tab_title(Some("orders"), Some("shop"), Some("main")),
+        "orders \u{b7} shop \u{b7} main \u{b7} schema"
+    );
+    assert_eq!(
+        SchemaVizDocument::tab_title(None, None, None),
+        "database \u{b7} schema"
     );
 }
 
@@ -2257,4 +2384,96 @@ fn a_foreign_key_anchors_on_its_column_row_or_the_body_top() {
         body_top
     );
     assert_eq!(row_anchor_y(&columns, None), body_top);
+}
+
+#[test]
+fn a_focused_diagram_without_a_database_is_not_called_global_in_the_task_row() {
+    let focused = SchemaVizMode::Focused {
+        table: "orders".to_owned(),
+        schema: None,
+    };
+    assert_eq!(
+        SchemaVizDocument::task_scope_label(&None, &focused),
+        "orders"
+    );
+    assert_eq!(
+        SchemaVizDocument::task_scope_label(&Some("shop".to_owned()), &focused),
+        "shop"
+    );
+    assert_eq!(
+        SchemaVizDocument::task_scope_label(&None, &SchemaVizMode::Global),
+        "global"
+    );
+}
+
+mod edge_labels {
+    use super::super::edges::place_edge_label;
+    use super::{NodeBounds, RoutePoint};
+
+    fn route(points: &[(f32, f32)]) -> Vec<RoutePoint> {
+        points.iter().map(|&(x, y)| RoutePoint { x, y }).collect()
+    }
+
+    fn node(x: f32, y: f32, width: f32, height: f32) -> NodeBounds {
+        NodeBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn overlaps(left: f32, top: f32, width: f32, height: f32, node: &NodeBounds) -> bool {
+        left < node.x + node.width
+            && left + width > node.x
+            && top < node.y + node.height
+            && top + height > node.y
+    }
+
+    #[test]
+    fn a_label_in_a_wide_gap_sits_on_the_middle_of_the_edge() {
+        let nodes = [node(0.0, 0.0, 100.0, 80.0), node(400.0, 0.0, 100.0, 80.0)];
+        let (left, top) = place_edge_label(&route(&[(100.0, 40.0), (400.0, 40.0)]), 40.0, &nodes)
+            .expect("there is room");
+        assert_eq!((left + 20.0, top + 7.0), (250.0, 40.0));
+    }
+
+    #[test]
+    fn a_label_never_overlaps_a_node() {
+        // 30 px between the tables: a 60 px label centred on the edge would
+        // cover both.
+        let nodes = [node(0.0, 0.0, 100.0, 80.0), node(130.0, 0.0, 100.0, 80.0)];
+        let route = route(&[(100.0, 40.0), (130.0, 40.0)]);
+        if let Some((left, top)) = place_edge_label(&route, 60.0, &nodes) {
+            for table in &nodes {
+                assert!(
+                    !overlaps(left, top, 60.0, 14.0, table),
+                    "the label at ({left}, {top}) covers {table:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_goes_beside_the_edge_when_only_the_side_is_free() {
+        // The edge runs down a 30 px gap but there is room above the tables.
+        let nodes = [
+            node(0.0, 100.0, 100.0, 80.0),
+            node(130.0, 100.0, 100.0, 80.0),
+        ];
+        let route = route(&[(115.0, 0.0), (115.0, 300.0)]);
+        let (left, top) = place_edge_label(&route, 40.0, &nodes).expect("a free spot exists");
+        for table in &nodes {
+            assert!(!overlaps(left, top, 40.0, 14.0, table), "{left} {top}");
+        }
+    }
+
+    #[test]
+    fn a_label_with_no_free_spot_is_hidden() {
+        let nodes = [node(0.0, 0.0, 400.0, 400.0)];
+        assert_eq!(
+            place_edge_label(&route(&[(100.0, 100.0), (130.0, 100.0)]), 60.0, &nodes),
+            None
+        );
+    }
 }

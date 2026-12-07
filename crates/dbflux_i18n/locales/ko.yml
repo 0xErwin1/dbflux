@@ -3746,6 +3746,8 @@ document:
         one: "불완전한 집계 행 %{count}개가 있어 쿼리에서 제외됩니다"
         many: "불완전한 집계 행 %{count}개가 있어 쿼리에서 제외됩니다"
   schema_diff:
+    refusal:
+      table_alter: "%{table}을(를) 요청한 대로 변경할 수 없습니다: %{cause}"
     action:
       apply: "적용…"
       compute_diff: 차이 계산
@@ -3757,9 +3759,18 @@ document:
     change:
       column_added: "열 추가: %{name} %{type_name}"
       column_removed: "열 삭제: %{name}"
+      column_renamed: "열 이름 변경: %{from} → %{to}"
       default_dropped: "%{column}의 기본값 삭제"
       default_set: "%{column}의 기본값을 %{value}(으)로 설정"
-      foreign_key_changed: 외래 키 변경
+      check_added: "CHECK 제약 조건 %{name} 추가"
+      check_modified: "CHECK 제약 조건 %{name} 변경"
+      check_removed: "CHECK 제약 조건 %{name} 삭제"
+      foreign_key_added: "외래 키 %{name} 추가"
+      foreign_key_modified: "외래 키 %{name} 변경"
+      foreign_key_removed: "외래 키 %{name} 삭제"
+      unique_added: "UNIQUE 제약 조건 %{name} 추가"
+      unique_modified: "UNIQUE 제약 조건 %{name} 변경"
+      unique_removed: "UNIQUE 제약 조건 %{name} 삭제"
       index_added: "인덱스 추가: %{name}"
       index_removed: "인덱스 삭제: %{name}"
       not_null: "%{column}을(를) NOT NULL로 설정"
@@ -3819,6 +3830,190 @@ document:
         create: 테이블 만들기
         drop: 테이블 삭제
   schema_viz:
+    edit:
+      unavailable:
+        read_only: "이 연결은 읽기 전용입니다. 스키마를 변경할 수 없습니다."
+        not_relational: "스키마 편집은 관계형 데이터베이스에서만 사용할 수 있습니다."
+        no_ddl: "이 드라이버는 스키마 변경을 생성할 수 없습니다."
+        constraints_existing: "이 드라이버는 기존 테이블의 제약 조건을 변경할 수 없습니다. 새 테이블은 제약 조건을 선언할 수 있습니다."
+        focused: "테이블은 전체 데이터베이스의 스키마 다이어그램에서 편집합니다. 스키마 설계… 또는 구조 편집…으로 여세요."
+        columns_existing: "이 드라이버는 기존 테이블에 열을 추가할 수 없습니다."
+        create_table: "이 드라이버는 테이블을 만들 수 없습니다."
+        select_table: "먼저 테이블을 선택하세요."
+        rename_existing: "이 드라이버는 기존 테이블의 열 이름을 바꿀 수 없습니다."
+        alter_existing: "이 드라이버는 기존 테이블 열의 형식, NULL 허용 여부, 기본값을 변경할 수 없습니다."
+        drop_column_existing: "이 드라이버는 기존 테이블의 열을 삭제할 수 없습니다."
+      bar:
+        add_table: "테이블 추가"
+        add_column: "열 추가"
+        foreign_key: "외래 키…"
+        discard: "취소"
+        pending: "%{changes} · %{tables}"
+        changes:
+          one: "대기 중인 변경 %{count}개"
+          many: "대기 중인 변경 %{count}개"
+        tables:
+          one: "테이블 %{count}개"
+          many: "테이블 %{count}개"
+        no_pending: "대기 중인 변경 없음"
+        errors:
+          one: "오류 %{count}개"
+          many: "오류 %{count}개"
+        loading: "테이블 세부 정보 불러오는 중…"
+        review: "변경 사항 검토"
+        review_invalid: "검토하기 전에 표시된 오류를 수정하세요."
+        errors_hint: "클릭하면 해당 테이블이 선택됩니다"
+      discard:
+        confirm:
+          one: "대기 중인 변경 %{count}개를 취소할까요?"
+          many: "대기 중인 변경 %{count}개를 취소할까요?"
+        cancel: "닫기"
+        confirm_button: "변경 취소"
+      empty:
+        title: "이 스키마에는 테이블이 없습니다"
+        create_first: "첫 번째 테이블 만들기"
+      fk:
+        hint_drag: "열 위에서 놓으면 외래 키가 만들어집니다 · Esc로 취소"
+        hint_source: "원본 열 선택 · ↑↓ 선택 · Enter 확인 · Esc 취소"
+        hint_target: "대상 열 선택 · ↑↓ 선택 · Enter 생성 · Esc 취소"
+        ok_primary_key: "%{from} = %{to} · %{column}은(는) 기본 키입니다"
+        ok_unique: "%{from} = %{to} · %{column}은(는) 고유합니다"
+        err_type: "%{from}은(는) %{to}와(과) 일치하지 않습니다. 열 형식을 바꾸거나 다른 열을 선택하세요."
+        err_not_unique: "%{table}.%{column}은(는) 고유하지 않습니다. 외래 키는 기본 키 또는 고유 열을 참조해야 합니다."
+        err_no_columns: "열을 하나 이상 선택하세요."
+        err_count_mismatch: "외래 키는 %{local}이지만 %{referenced}을 참조합니다."
+        count_columns_one: "열 1개"
+        count_columns_many: "열 %{count}개"
+      marker:
+        new: "신규"
+        dropped: "삭제"
+        changed: "변경됨"
+        renamed: "이름 변경"
+        was: "이전: %{value}"
+        renamed_from: "← %{from}"
+      toast:
+        details_failed: "테이블 세부 정보를 불러오지 못했습니다: %{error}"
+        no_pending: "검토할 대기 중인 변경 사항이 없습니다."
+        refresh_failed: "데이터베이스에서 스키마를 다시 불러오지 못했습니다: %{error}"
+        table_vanished: "%{table} 테이블이 데이터베이스에 더 이상 없습니다. 스키마를 다시 불러오거나 변경 사항을 취소하세요"
+        connection_changed: "미리보기 이후 연결이 변경되었습니다. 변경 사항을 다시 검토하세요"
+      review:
+        title: "검토"
+        changes:
+          one: "변경 %{count}개"
+          many: "변경 %{count}개"
+        summary: "%{tables} · %{apply}"
+        summary_unsupported: "%{tables} · %{apply} · %{unsupported}"
+        to_apply: "적용 %{count}개"
+        unsupported: "지원 안 됨 %{count}개"
+        group_by: "그룹 기준"
+        group_table: "테이블"
+        group_order: "적용 순서"
+        note: "현재 스키마와 비교 · 번호는 적용 순서 · 아직 아무것도 실행되지 않았습니다"
+        new_table: "새 테이블"
+        drop_table: "테이블 삭제"
+        group_unsupported: "%{changes} · %{unsupported}"
+        not_planned: "이 변경은 적용 계획에 포함되어 있지 않습니다."
+        rebuild_shared: "이 테이블의 첫 번째 변경에 표시된 테이블 재구성의 일부입니다."
+        driver_plan:
+          summary:
+            one: "테이블 %{table} 재구성 · %{count}단계"
+            many: "테이블 %{table} 재구성 · %{count}단계"
+          note:
+            one: "-- %{table}: 드라이버가 재구성합니다. 예시 단계 %{count}개는 검토 화면에 있으며 이 스크립트에서 실행되지 않습니다"
+            many: "-- %{table}: 드라이버가 재구성합니다. 예시 단계 %{count}개는 검토 화면에 있으며 이 스크립트에서 실행되지 않습니다"
+          rebuilt: "드라이버가 이 테이블을 재구성합니다. 복사본을 만들고 행을 옮긴 다음 교체합니다."
+          show: "계획 보기"
+          hide: "계획 숨기기"
+        failure:
+          title: "적용이 중간에 멈췄습니다"
+          applied: "적용됨: %{tables}"
+          failed: "실패: %{tables}"
+          not_attempted: "시도하지 않음: %{tables}"
+          none: "없음"
+          counts: "테이블 %{total}개 중 %{applied}개를 적용했습니다. 테이블 이름은 알 수 없습니다."
+        dependent:
+          badge: "종속"
+          recreate: "외래 키 %{name} 다시 만들기"
+          drop: "외래 키 %{name} 삭제"
+          add: "외래 키 %{name} 추가"
+          why: "사용자가 아닌 플래너가 추가했습니다: 이 변경 집합의 다른 변경이 이 외래 키를 깨뜨리므로 먼저 삭제하고 나중에 다시 만듭니다."
+        blocked:
+          unsupported: "지원되지 않는 변경을 되돌리거나 수정할 때까지 적용할 수 없습니다: %{reason}"
+          unsupported_title: "이 드라이버는 일부 변경 사항을 적용할 수 없습니다"
+          unsupported_body: "지원되지 않는 변경 사항을 되돌리거나 수정해야 적용할 수 있습니다. 사유는 각 행에 표시됩니다."
+          title: "이 변경 사항들은 함께 적용할 수 없습니다"
+          footer: "위의 문제를 해결하기 전에는 적용할 수 없습니다."
+          summary: "드라이버가 이 변경 묶음의 일부를 거부했습니다. 아무것도 실행되지 않았습니다."
+          details: "드라이버가 알려 준 세부 정보"
+          changeset: "이 변경 사항들은 함께 적용할 수 없습니다: %{reason}"
+        atomic: "모든 문이 하나의 트랜잭션으로 실행됩니다. 하나라도 실패하면 아무것도 적용되지 않습니다."
+        not_atomic: "원자적이지 않음: 문이 실패하면 그 이전 문은 적용된 채로 남습니다."
+        destructive:
+          one: "파괴적인 변경 %{count}개는 실행 전에 확인을 요청합니다."
+          many: "파괴적인 변경 %{count}개는 실행 전에 확인을 요청합니다."
+        apply: "적용…"
+        close: "닫기"
+        preparing: "변경 사항을 준비하는 중…"
+        applying: "DDL 문 %{count}개 적용 중…"
+        refreshing: "데이터베이스에서 스키마를 다시 불러오는 중…"
+        failed_kept: "실행된 문은 유지되었습니다. 남은 변경 사항이 아래에 다시 표시됩니다."
+        locked: "문이 실행되는 동안 다이어그램이 잠깁니다."
+      inspector:
+        summary: "%{columns} · %{constraints}"
+        columns: "열"
+        constraints: "제약 조건"
+        add_constraint: "제약 조건 추가"
+        locked:
+          cannot: "%{driver}에서는 기존 테이블의 제약 조건을 아직 변경할 수 없습니다."
+          can: "열은 계속 %{actions} 수 있습니다."
+          added: "추가할"
+          renamed: "이름을 바꿀"
+          dropped: "삭제할"
+          join: "%{list}, %{last}"
+        footer: "변경 내용은 다이어그램에 준비됩니다. 적용하기 전에는 아무것도 실행되지 않습니다."
+        footer_canvas: "캔버스"
+        none: "없음"
+        revert: "되돌리기"
+        drop: "삭제"
+        drop_note: "이 열의 데이터가 삭제됩니다"
+        drop_confirm: "이 행을 삭제할까요?"
+        col:
+          name: "이름"
+          type: "형식"
+          nullable: "Null"
+          default: "기본값"
+          key: "키"
+        kind:
+          primary_key: "기본 키"
+          foreign_key: "외래 키"
+          unique: "고유"
+          check: "CHECK"
+        placeholder:
+          value: "값"
+        changes:
+          one: "변경 %{count}개"
+          many: "변경 %{count}개"
+        constraints_count:
+          one: "제약 조건 %{count}개"
+          many: "제약 조건 %{count}개"
+        form:
+          name: "이름"
+          columns: "열"
+          ref_table: "참조 테이블"
+          ref_columns: "참조 열"
+          on_delete: "삭제 시"
+          on_update: "업데이트 시"
+          expression: "식"
+          expression_placeholder: "amount >= 0"
+          title_foreign_key: "외래 키"
+          title_unique: "고유 제약 조건"
+          title_check: "Check 제약 조건"
+          hint_constraint: "제약 조건"
+          hint_this_table: "현재 테이블"
+          hint_schema_table: "스키마.테이블"
+          stage_add: "제약 조건 추가"
+          stage_change: "변경 준비"
     error:
       connection_unavailable: 연결을 찾을 수 없거나 활성 상태가 아닙니다
       fetch_table_details_failed: "테이블 세부 정보를 가져오지 못했습니다: %{error}"
@@ -3845,6 +4040,10 @@ document:
       compact: 컴팩트
       left_right: 왼쪽에서 오른쪽
       snowflake: 스노우플레이크
+    find:
+      title: "테이블 찾기"
+      placeholder: "이름으로 테이블 찾기…"
+      no_match: "\"%{query}\"와(과) 일치하는 테이블이 없습니다"
     menu:
       copy_as: 다른 형식으로 복사
       copy_as_dbml: DBML로 복사
@@ -3875,6 +4074,8 @@ document:
       sql_copied: 스키마를 SQL로 내보냈습니다 (클립보드에 복사됨)
       sql_failed: "SQL 내보내기 실패: %{error}"
     toolbar:
+      mode_view: "보기"
+      mode_edit: "편집"
       arrange: 정렬
       counter: "테이블 %{tables}개 · 관계 %{relations}개"
       export: 내보내기
@@ -4556,8 +4757,8 @@ modals:
   mutation_confirm:
     title: 변경 확인
     sample_unavailable: 샘플 미리보기를 사용할 수 없습니다
-    type_to_confirm_label: "확인하려면 테이블 이름을 입력하세요:"
-    type_to_confirm_placeholder: 확인하려면 테이블 이름을 입력하세요
+    type_to_confirm_label: "확인하려면 %{text}을(를) 입력하세요:"
+    type_to_confirm_placeholder: "확인하려면 입력하세요"
     opt_in_label: 이 작업이 데이터를 변경한다는 것을 이해했습니다
     cancel: 취소
     confirm: 확인
@@ -4577,10 +4778,19 @@ modals:
     change:
       new_column: 새 컬럼
       removed: 삭제됨
+      renamed: 이름 변경됨
       type_changed: 타입 변경
       nullability_changed: NULL 허용 여부 변경
       pk_changed: PK 변경
-      fk_changed: FK 변경
+      fk_added: "FK 추가됨"
+      fk_modified: "FK 변경"
+      fk_removed: "FK 삭제됨"
+      unique_added: "UNIQUE 추가됨"
+      unique_modified: "UNIQUE 변경"
+      unique_removed: "UNIQUE 삭제됨"
+      check_added: "CHECK 추가됨"
+      check_modified: "CHECK 변경"
+      check_removed: "CHECK 삭제됨"
       default_changed: 기본값 변경
       index_added: 인덱스 추가
       index_removed: 인덱스 삭제
@@ -4771,8 +4981,29 @@ palette:
       name: "패널 작업 열기…"
     analyze_dump_file:
       name: "데이터베이스 덤프 분석…"
+    schema_toggle_edit:
+      name: "스키마: 보기와 편집 전환"
+    schema_add_table:
+      name: "스키마: 테이블 추가"
+    schema_add_column:
+      name: "스키마: 열 추가"
+    schema_foreign_key:
+      name: "스키마: 외래 키 만들기"
+    schema_rename_table:
+      name: "스키마: 테이블 이름 바꾸기"
+    schema_review_changes:
+      name: "스키마: 변경 사항 검토"
+    schema_discard_changes:
+      name: "스키마: 변경 사항 버리기"
+    schema_design:
+      name: "스키마: 스키마 설계…"
+    schema_find_table:
+      name: "스키마: 테이블 찾기…"
+    schema_apply_changes:
+      name: "스키마: 변경 사항 적용…"
   category:
     editor: 편집기
+    schema: 스키마
     tabs: 탭
     results: 결과
     connections: 연결
@@ -5238,6 +5469,19 @@ settings:
       layout_left_right: 왼쪽-오른쪽 레이아웃
       layout_snowflake: 스노우플레이크 레이아웃
       layout_compact: 컴팩트 레이아웃
+      schema_toggle_edit: 보기와 편집 전환
+      schema_add_table: 테이블 추가
+      schema_add_column: 열 추가
+      schema_foreign_key: 외래 키 만들기
+      schema_discard_changes: 스키마 변경 취소
+      schema_design: "스키마 설계"
+      schema_find_table: "테이블 찾기"
+      schema_apply_changes: "스키마 변경 사항 적용"
+      schema_add_constraint: "제약 조건 추가"
+      schema_rename_table: "테이블 이름 바꾸기"
+      schema_revert_row: "행 되돌리기"
+      schema_review_changes: "스키마 변경 사항 검토"
+      schema_review_group_by: "검토를 테이블 또는 적용 순서로 묶기"
       extend_select_left: 왼쪽으로 선택 확장
       extend_select_right: 오른쪽으로 선택 확장
       move_to_row_start: 행 시작으로 이동
@@ -5309,6 +5553,7 @@ settings:
       notifications: 알림
       query_builder: "쿼리 빌더"
       document_builder: "문서 빌더"
+      schema_inspector: "스키마 인스펙터"
       chart: "차트"
       dashboard: "대시보드"
       add_panel_picker: "패널 추가 선택기"
@@ -6023,6 +6268,8 @@ sidebar:
     browse_event_streams: 이벤트 스트림 탐색
     view_schema: 스키마 보기
     view_schema_diagram: 스키마 다이어그램 보기
+    edit_structure: "구조 편집…"
+    design_schema: "스키마 설계…"
     view_relationships: 관계 보기
     refresh: 새로고침
     generate_sql: SQL 생성

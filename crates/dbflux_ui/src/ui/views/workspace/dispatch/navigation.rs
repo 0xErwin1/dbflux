@@ -466,17 +466,11 @@ impl Workspace {
             .read(cx)
             .active_tab()
             .map(|tab| tab.active_context(cx));
-        if matches!(
-            active_ctx,
-            Some(
-                ContextId::ContextBar
-                    | ContextId::Inspector
-                    | ContextId::QueryBuilder
-                    | ContextId::DocumentBuilder
-            )
-        ) && self.tab_manager.update(cx, |mgr, cx| {
-            mgr.dispatch_active(Command::FocusLeft, window, cx)
-        }) {
+        if active_ctx.is_some_and(document_owns_focus_left)
+            && self.tab_manager.update(cx, |mgr, cx| {
+                mgr.dispatch_active(Command::FocusLeft, window, cx)
+            })
+        {
             return true;
         }
 
@@ -513,18 +507,11 @@ impl Workspace {
             .read(cx)
             .active_tab()
             .map(|tab| tab.active_context(cx));
-        if matches!(
-            active_ctx,
-            Some(
-                ContextId::ContextBar
-                    | ContextId::Results
-                    | ContextId::Inspector
-                    | ContextId::QueryBuilder
-                    | ContextId::DocumentBuilder
-            )
-        ) && self.tab_manager.update(cx, |mgr, cx| {
-            mgr.dispatch_active(Command::FocusRight, window, cx)
-        }) {
+        if active_ctx.is_some_and(document_owns_focus_right)
+            && self.tab_manager.update(cx, |mgr, cx| {
+                mgr.dispatch_active(Command::FocusRight, window, cx)
+            })
+        {
             return true;
         }
 
@@ -573,6 +560,62 @@ impl Workspace {
         };
         self.set_focus(prev, window, cx);
         true
+    }
+}
+
+/// Contexts in which Ctrl+H is the document's own: the context bar, and a side
+/// panel the document owns (Ctrl+H goes back to the document).
+fn document_owns_focus_left(context: ContextId) -> bool {
+    matches!(
+        context,
+        ContextId::ContextBar
+            | ContextId::Inspector
+            | ContextId::QueryBuilder
+            | ContextId::DocumentBuilder
+            | ContextId::SchemaInspector
+    )
+}
+
+/// Contexts in which Ctrl+L is the document's own: the context bar, a result
+/// grid moving into its side panel, and the schema diagram moving into the
+/// inspector of the selected table.
+fn document_owns_focus_right(context: ContextId) -> bool {
+    matches!(
+        context,
+        ContextId::ContextBar
+            | ContextId::Results
+            | ContextId::Inspector
+            | ContextId::QueryBuilder
+            | ContextId::DocumentBuilder
+            | ContextId::SchemaViz
+    )
+}
+
+#[cfg(test)]
+mod schema_designer_focus_tests {
+    use super::{document_owns_focus_left, document_owns_focus_right};
+    use crate::keymap::ContextId;
+
+    #[test]
+    fn the_schema_diagram_and_its_inspector_own_the_horizontal_focus_keys() {
+        assert!(document_owns_focus_right(ContextId::SchemaViz));
+        assert!(document_owns_focus_left(ContextId::SchemaInspector));
+    }
+
+    #[test]
+    fn the_schema_diagram_still_hands_ctrl_h_to_the_sidebar() {
+        assert!(!document_owns_focus_left(ContextId::SchemaViz));
+        assert!(!document_owns_focus_right(ContextId::SchemaInspector));
+    }
+
+    #[test]
+    fn the_existing_document_contexts_keep_their_routing() {
+        for context in [ContextId::ContextBar, ContextId::Inspector] {
+            assert!(document_owns_focus_left(context));
+            assert!(document_owns_focus_right(context));
+        }
+        assert!(document_owns_focus_right(ContextId::Results));
+        assert!(!document_owns_focus_left(ContextId::Results));
     }
 }
 

@@ -36,10 +36,31 @@ bitflags! {
         const ADD_COLUMN = 1 << 15;
         const DROP_COLUMN = 1 << 16;
         const ALTER_COLUMN = 1 << 17;
+        const RENAME_COLUMN = 1 << 18;
+
+        // Primary key, unique and check constraint operations
+        const ADD_PRIMARY_KEY = 1 << 19;
+        const DROP_PRIMARY_KEY = 1 << 20;
+        const ADD_UNIQUE = 1 << 21;
+        const DROP_UNIQUE = 1 << 22;
+        const ADD_CHECK = 1 << 23;
+        const DROP_CHECK = 1 << 24;
+
+        /// The driver's `CREATE TABLE` generator writes the table's foreign
+        /// keys inline, for a driver that cannot `ALTER TABLE ... ADD FOREIGN
+        /// KEY`. A changeset then creates a new table with its keys instead of
+        /// adding them afterwards.
+        const INLINE_FOREIGN_KEYS_ON_CREATE = 1 << 25;
 
         // Common combinations
         const INDEXES = Self::CREATE_INDEX.bits() | Self::DROP_INDEX.bits();
         const FOREIGN_KEYS = Self::ADD_FOREIGN_KEY.bits() | Self::DROP_FOREIGN_KEY.bits();
+        const CONSTRAINTS = Self::ADD_PRIMARY_KEY.bits()
+            | Self::DROP_PRIMARY_KEY.bits()
+            | Self::ADD_UNIQUE.bits()
+            | Self::DROP_UNIQUE.bits()
+            | Self::ADD_CHECK.bits()
+            | Self::DROP_CHECK.bits();
         const CRUD = Self::SELECT.bits() | Self::INSERT.bits() | Self::UPDATE.bits() | Self::DELETE.bits();
 
         // SQL databases typically support all of these
@@ -124,6 +145,47 @@ pub struct DropForeignKeyRequest<'a> {
     pub schema_name: Option<&'a str>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AddPrimaryKeyRequest<'a> {
+    pub table_name: &'a str,
+    pub schema_name: Option<&'a str>,
+    pub columns: &'a [String],
+}
+
+#[derive(Debug, Clone)]
+pub struct DropPrimaryKeyRequest<'a> {
+    pub table_name: &'a str,
+    pub schema_name: Option<&'a str>,
+    /// Name of the existing key, when the driver introspected one. Drivers
+    /// that must name the constraint to drop it refuse when it is `None`.
+    pub constraint_name: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddUniqueRequest<'a> {
+    pub constraint_name: &'a str,
+    pub table_name: &'a str,
+    pub schema_name: Option<&'a str>,
+    pub columns: &'a [String],
+}
+
+#[derive(Debug, Clone)]
+pub struct AddCheckRequest<'a> {
+    pub constraint_name: &'a str,
+    pub table_name: &'a str,
+    pub schema_name: Option<&'a str>,
+    /// Raw SQL condition, validated by the driver before it is interpolated.
+    pub expression: &'a str,
+}
+
+/// Drops a unique or check constraint by name.
+#[derive(Debug, Clone)]
+pub struct DropNamedConstraintRequest<'a> {
+    pub constraint_name: &'a str,
+    pub table_name: &'a str,
+    pub schema_name: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeAttributeDefinition {
     pub name: String,
@@ -185,6 +247,14 @@ pub struct DropColumnRequest<'a> {
     pub column_name: &'a str,
 }
 
+#[derive(Debug, Clone)]
+pub struct RenameColumnRequest<'a> {
+    pub table_name: &'a str,
+    pub schema_name: Option<&'a str>,
+    pub from_column: &'a str,
+    pub to_column: &'a str,
+}
+
 /// The desired state of a column's default when altering it.
 ///
 /// Distinct from a plain `Option<&str>` because a column-default alter has
@@ -219,6 +289,19 @@ pub enum TableAlterOperation {
     },
     DropColumn {
         name: String,
+    },
+    /// A column that does not exist yet. `default` is a raw SQL expression.
+    AddColumn {
+        name: String,
+        type_name: String,
+        nullable: bool,
+        default: Option<String>,
+    },
+    /// A rename in place. Any `AlterColumn` or `DropColumn` in the same request
+    /// that targets the renamed column uses the new name `to`.
+    RenameColumn {
+        from: String,
+        to: String,
     },
     /// A selected change that cannot use the bounded table-alter contract.
     ///
@@ -342,6 +425,51 @@ pub fn validate_ddl_fragment(value: &str, field: &str) -> Result<(), DdlRejectio
     Ok(())
 }
 
+/// A key or unique constraint needs at least one column.
+pub fn validate_constraint_columns(columns: &[String], what: &str) -> Result<(), DdlRejection> {
+    if columns.is_empty() {
+        return Err(DdlRejection {
+            reason: format!("{what} needs at least one column"),
+            followup: None,
+        });
+    }
+
+    Ok(())
+}
+
+/// `ON DELETE` / `ON UPDATE` text is interpolated verbatim by the foreign key
+/// generators, so only the five standard referential actions pass. Returns the
+/// trimmed action.
+pub fn validated_referential_action<'a>(
+    action: Option<&'a str>,
+    clause: &str,
+) -> Result<Option<&'a str>, DdlRejection> {
+    const ACTIONS: [&str; 5] = [
+        "NO ACTION",
+        "RESTRICT",
+        "CASCADE",
+        "SET NULL",
+        "SET DEFAULT",
+    ];
+
+    match action {
+        None => Ok(None),
+        Some(value)
+            if ACTIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(value.trim())) =>
+        {
+            Ok(Some(value.trim()))
+        }
+        Some(value) => Err(DdlRejection {
+            reason: format!(
+                "{clause} action {value:?} is not one of NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT"
+            ),
+            followup: None,
+        }),
+    }
+}
+
 // =============================================================================
 // CodeGenerator Trait
 // =============================================================================
@@ -419,6 +547,64 @@ pub trait CodeGenerator: Send + Sync {
     fn generate_alter_column(
         &self,
         _request: &AlterColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    fn generate_rename_column(
+        &self,
+        _request: &RenameColumnRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    // =========================================================================
+    // Primary Key, Unique and Check Constraint Operations
+    // =========================================================================
+
+    /// Why this driver cannot change any constraint, when that is a property of
+    /// the whole driver rather than of one request. Callers that also need a
+    /// foreign key generator (which only returns an `Option`) check this first
+    /// so the user sees the reason instead of a generic "cannot generate".
+    fn constraint_changes_rejection(&self) -> Option<DdlRejection> {
+        None
+    }
+
+    fn generate_add_primary_key(
+        &self,
+        _request: &AddPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    fn generate_drop_primary_key(
+        &self,
+        _request: &DropPrimaryKeyRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    fn generate_add_unique(
+        &self,
+        _request: &AddUniqueRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    fn generate_drop_unique(
+        &self,
+        _request: &DropNamedConstraintRequest,
+    ) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    fn generate_add_check(&self, _request: &AddCheckRequest) -> Result<Vec<String>, DdlRejection> {
+        Err(DdlRejection::unsupported())
+    }
+
+    fn generate_drop_check(
+        &self,
+        _request: &DropNamedConstraintRequest,
     ) -> Result<Vec<String>, DdlRejection> {
         Err(DdlRejection::unsupported())
     }
@@ -684,5 +870,84 @@ mod tests {
         let result = generator.generate_alter_column(&request);
 
         assert_eq!(result, Err(DdlRejection::unsupported()));
+    }
+
+    #[test]
+    fn default_generate_rename_column_rejects_as_unsupported() {
+        let generator = NoOpCodeGenerator;
+        let request = RenameColumnRequest {
+            table_name: "users",
+            schema_name: None,
+            from_column: "age",
+            to_column: "years",
+        };
+
+        let result = generator.generate_rename_column(&request);
+
+        assert_eq!(result, Err(DdlRejection::unsupported()));
+    }
+
+    #[test]
+    fn default_constraint_generators_reject_as_unsupported() {
+        let generator = NoOpCodeGenerator;
+        let columns = vec!["id".to_string()];
+        let named = DropNamedConstraintRequest {
+            constraint_name: "c",
+            table_name: "users",
+            schema_name: None,
+        };
+
+        assert_eq!(generator.constraint_changes_rejection(), None);
+        assert_eq!(
+            generator.generate_add_primary_key(&AddPrimaryKeyRequest {
+                table_name: "users",
+                schema_name: None,
+                columns: &columns,
+            }),
+            Err(DdlRejection::unsupported())
+        );
+        assert_eq!(
+            generator.generate_drop_primary_key(&DropPrimaryKeyRequest {
+                table_name: "users",
+                schema_name: None,
+                constraint_name: Some("pk"),
+            }),
+            Err(DdlRejection::unsupported())
+        );
+        assert_eq!(
+            generator.generate_add_unique(&AddUniqueRequest {
+                constraint_name: "u",
+                table_name: "users",
+                schema_name: None,
+                columns: &columns,
+            }),
+            Err(DdlRejection::unsupported())
+        );
+        assert_eq!(
+            generator.generate_drop_unique(&named),
+            Err(DdlRejection::unsupported())
+        );
+        assert_eq!(
+            generator.generate_add_check(&AddCheckRequest {
+                constraint_name: "c",
+                table_name: "users",
+                schema_name: None,
+                expression: "id > 0",
+            }),
+            Err(DdlRejection::unsupported())
+        );
+        assert_eq!(
+            generator.generate_drop_check(&named),
+            Err(DdlRejection::unsupported())
+        );
+    }
+
+    #[test]
+    fn constraint_capability_bits_are_distinct_and_not_in_sql_full() {
+        let all = CodeGenCapabilities::CONSTRAINTS;
+
+        assert_eq!(all.bits().count_ones(), 6);
+        assert!(!CodeGenCapabilities::SQL_FULL.intersects(all));
+        assert!(!all.intersects(CodeGenCapabilities::RENAME_COLUMN));
     }
 }

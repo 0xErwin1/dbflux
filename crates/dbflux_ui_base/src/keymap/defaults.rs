@@ -38,6 +38,7 @@ pub(super) static DEFAULT_KEYMAP: LazyLock<KeymapStack> = LazyLock::new(|| {
     stack.add_layer(notifications_layer());
     stack.add_layer(builder_rail_layer(ContextId::QueryBuilder));
     stack.add_layer(builder_rail_layer(ContextId::DocumentBuilder));
+    stack.add_layer(schema_inspector_layer());
     stack.add_layer(chart_layer());
     stack.add_layer(dashboard_layer());
     stack.add_layer(add_panel_picker_layer());
@@ -1369,6 +1370,27 @@ fn schema_viz_layer() -> KeymapLayer {
         }
     }
 
+    // Edit mode of the schema designer. `e` switches between View and Edit;
+    // the rest only act in Edit mode and say why when they cannot.
+    for (key, modifiers, command) in [
+        ("e", Modifiers::none(), Command::SchemaToggleEdit),
+        ("n", Modifiers::none(), Command::SchemaAddTable),
+        ("a", Modifiers::none(), Command::SchemaAddColumn),
+        ("f", Modifiers::none(), Command::SchemaForeignKey),
+        ("d", Modifiers::shift(), Command::SchemaDiscardChanges),
+        ("z", Modifiers::ctrl(), Command::Undo),
+        // Opens the Review panel; with it open, applies what it lists.
+        ("enter", Modifiers::ctrl(), Command::SchemaReviewChanges),
+        ("g", Modifiers::none(), Command::SchemaReviewGroupBy),
+        // Find a table by name and focus it, in View and Edit.
+        ("/", Modifiers::none(), Command::SchemaFindTable),
+        ("enter", Modifiers::none(), Command::Execute),
+        // Into the inspector of the selected table; Ctrl+H comes back.
+        ("l", Modifiers::ctrl(), Command::FocusRight),
+    ] {
+        layer.bind(KeyChord::new(key, modifiers), command);
+    }
+
     // Context menu
     layer.bind(
         KeyChord::new("m", Modifiers::none()),
@@ -1796,6 +1818,41 @@ fn inspector_layer() -> KeymapLayer {
         KeyChord::new("f10", Modifiers::shift()),
         Command::OpenContextMenu,
     );
+
+    layer
+}
+
+/// Keys of the schema designer's table inspector once the keyboard moved into
+/// it: J / K move between rows, Tab and Shift+Tab between the cells of a row,
+/// Enter edits the cell (and stages it), Space toggles the cell's switch, A
+/// adds a column, C a constraint, D or Delete drops the row and U reverts it.
+/// The default predicate keeps these letters out of a text field or a
+/// dropdown; Escape ends an edit or leaves the inspector.
+fn schema_inspector_layer() -> KeymapLayer {
+    let mut layer = KeymapLayer::new(ContextId::SchemaInspector);
+
+    for (key, modifiers, command) in [
+        ("h", Modifiers::ctrl(), Command::FocusLeft),
+        ("escape", Modifiers::none(), Command::Cancel),
+        ("enter", Modifiers::none(), Command::Execute),
+        ("j", Modifiers::none(), Command::SelectNext),
+        ("down", Modifiers::none(), Command::SelectNext),
+        ("k", Modifiers::none(), Command::SelectPrev),
+        ("up", Modifiers::none(), Command::SelectPrev),
+        ("tab", Modifiers::none(), Command::ColumnRight),
+        ("tab", Modifiers::shift(), Command::ColumnLeft),
+        ("space", Modifiers::none(), Command::ExpandCollapse),
+        ("a", Modifiers::none(), Command::SchemaAddColumn),
+        ("c", Modifiers::none(), Command::SchemaAddConstraint),
+        ("r", Modifiers::none(), Command::SchemaRenameTable),
+        ("d", Modifiers::none(), Command::Delete),
+        ("delete", Modifiers::none(), Command::Delete),
+        ("u", Modifiers::none(), Command::SchemaRevertRow),
+        ("z", Modifiers::ctrl(), Command::Undo),
+        ("enter", Modifiers::ctrl(), Command::SchemaReviewChanges),
+    ] {
+        layer.bind(KeyChord::new(key, modifiers), command);
+    }
 
     layer
 }

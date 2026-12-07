@@ -1,0 +1,178 @@
+use dbflux_core::{
+    ColumnInfo, CreationBlocker, DbError, IdentitySpec, MetadataCompleteness,
+    MissingCreationMetadata, PrimaryKeySpec, TableCreationMetadata, TableInfo,
+};
+
+use super::declared_table::{CreateTableSource, declared_create_table_ddl};
+
+fn column(name: &str, type_name: &str, nullable: bool) -> ColumnInfo {
+    ColumnInfo {
+        name: name.to_string(),
+        type_name: type_name.to_string(),
+        nullable,
+        is_primary_key: false,
+        default_value: None,
+        enum_values: None,
+    }
+}
+
+fn declared_table() -> TableInfo {
+    TableInfo {
+        name: "orders".to_string(),
+        schema: Some("shop".to_string()),
+        columns: Some(vec![
+            column("id", "bigint", false),
+            column("region", "varchar(8)", false),
+            column("note", "text", true),
+            column("status", "varchar(16)", false),
+        ]),
+        indexes: None,
+        foreign_keys: None,
+        constraints: None,
+        sample_fields: None,
+        presentation: Default::default(),
+        child_items: None,
+        storage_hints: None,
+        pseudo_columns: Box::default(),
+    }
+}
+
+fn metadata() -> TableCreationMetadata {
+    TableCreationMetadata {
+        schema: Some("shop".to_string()),
+        table: "orders".to_string(),
+        completeness: MetadataCompleteness::Complete,
+        identity: Some(IdentitySpec {
+            column: "id".to_string(),
+            seed: "1".to_string(),
+            increment: "1".to_string(),
+        }),
+        primary_key: Some(PrimaryKeySpec {
+            columns: vec!["region".to_string(), "id".to_string()],
+        }),
+        blockers: Vec::new(),
+    }
+}
+
+fn refusal(table: &TableInfo, metadata: &TableCreationMetadata) -> String {
+    let error = declared_create_table_ddl(table, metadata).expect_err("must refuse");
+    assert!(matches!(error, DbError::NotSupported(_)), "got: {error:?}");
+    error.to_string()
+}
+
+#[test]
+fn renders_declared_table_with_identity_default_and_declared_key_order() {
+    let mut table = declared_table();
+    table.columns.as_mut().expect("columns")[3].default_value = Some("'open'".to_string());
+
+    let ddl = declared_create_table_ddl(&table, &metadata()).expect("render");
+
+    assert_eq!(
+        ddl,
+        "CREATE TABLE `shop`.`orders` (\n\
+         \x20   `id` bigint NOT NULL AUTO_INCREMENT,\n\
+         \x20   `region` varchar(8) NOT NULL,\n\
+         \x20   `note` text NULL,\n\
+         \x20   `status` varchar(16) NOT NULL DEFAULT 'open',\n\
+         \x20   PRIMARY KEY (`region`, `id`)\n\
+         );\n"
+    );
+}
+
+#[test]
+fn renders_unqualified_table_without_key_or_identity() {
+    let mut table = declared_table();
+    table.schema = None;
+    let mut declared = metadata();
+    declared.schema = None;
+    declared.identity = None;
+    declared.primary_key = None;
+
+    let ddl = declared_create_table_ddl(&table, &declared).expect("render");
+
+    assert!(ddl.starts_with("CREATE TABLE `orders` ("), "got: {ddl}");
+    assert!(!ddl.contains("PRIMARY KEY"), "got: {ddl}");
+    assert!(!ddl.contains("AUTO_INCREMENT"), "got: {ddl}");
+}
+
+#[test]
+fn refuses_type_with_statement_terminator_naming_the_column() {
+    let mut table = declared_table();
+    table.columns.as_mut().expect("columns")[1].type_name = "int; DROP TABLE x".to_string();
+
+    let message = refusal(&table, &metadata());
+
+    assert!(
+        message.contains("type of column 'region'"),
+        "got: {message}"
+    );
+}
+
+#[test]
+fn refuses_default_with_statement_terminator_naming_the_column() {
+    let mut table = declared_table();
+    table.columns.as_mut().expect("columns")[3].default_value = Some("1; DROP TABLE x".to_string());
+
+    let message = refusal(&table, &metadata());
+
+    assert!(
+        message.contains("default of column 'status'"),
+        "got: {message}"
+    );
+}
+
+#[test]
+fn refuses_incomplete_blocked_or_mismatched_metadata() {
+    let table = declared_table();
+
+    let mut partial = metadata();
+    partial.completeness = MetadataCompleteness::Partial {
+        missing: vec![MissingCreationMetadata::PrimaryKeyOrder],
+    };
+    assert!(refusal(&table, &partial).contains("incomplete"));
+
+    let mut blocked = metadata();
+    blocked.blockers = vec![CreationBlocker {
+        code: "partitioned".to_string(),
+        message: "partitioned".to_string(),
+        column: None,
+    }];
+    assert!(refusal(&table, &blocked).contains("partitioned"));
+
+    let mut other = metadata();
+    other.table = "other".to_string();
+    assert!(refusal(&table, &other).contains("bound to"));
+}
+
+#[test]
+fn refuses_identity_and_key_columns_missing_from_the_table() {
+    let table = declared_table();
+
+    let mut identity = metadata();
+    identity.identity.as_mut().expect("identity").column = "ghost".to_string();
+    assert!(refusal(&table, &identity).contains("'ghost'"));
+
+    let mut key = metadata();
+    key.primary_key.as_mut().expect("key").columns = vec!["ghost".to_string()];
+    assert!(refusal(&table, &key).contains("'ghost'"));
+}
+
+#[test]
+fn refuses_identity_seed_or_increment_other_than_one() {
+    let mut declared = metadata();
+    declared.identity.as_mut().expect("identity").increment = "5".to_string();
+
+    assert!(refusal(&declared_table(), &declared).contains("increment"));
+}
+
+#[test]
+fn metadata_alone_selects_the_declared_path() {
+    assert!(matches!(
+        CreateTableSource::from_metadata(None),
+        CreateTableSource::LiveShowCreateTable
+    ));
+    assert!(matches!(
+        CreateTableSource::from_metadata(Some(&metadata())),
+        CreateTableSource::Declared(_)
+    ));
+}
