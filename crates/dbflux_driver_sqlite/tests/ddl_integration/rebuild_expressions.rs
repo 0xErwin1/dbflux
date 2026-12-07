@@ -441,7 +441,7 @@ fn sqlite_rebuild_keeps_tricky_check_and_default_spans_verbatim() -> Result<(), 
 }
 
 #[test]
-fn sqlite_rebuild_refuses_schema_qualified_and_bracketed_check_references() -> Result<(), DbError> {
+fn sqlite_rebuild_refuses_schema_qualified_bracketed_check_references() -> Result<(), DbError> {
     let (connection, _, _db_path) = connect_sqlite()?;
     connection.execute(&QueryRequest::new(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK (main.t.[legacy] IS NULL OR a > 0), legacy TEXT, pad TEXT); \
@@ -450,8 +450,60 @@ fn sqlite_rebuild_refuses_schema_qualified_and_bracketed_check_references() -> R
     assert_refused_and_unchanged(
         &*connection,
         &drop_and_retype_pad("t", "legacy"),
+        "SQLite rebuild cannot safely reconstruct main.t: cannot carry a CHECK constraint that qualifies a column with a table name: CHECK (main.t.[legacy] IS NULL OR a > 0)",
+    )
+}
+
+#[test]
+fn sqlite_rebuild_refuses_unqualified_bracketed_check_references() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER CHECK ([legacy] IS NULL OR a > 0), legacy TEXT, pad TEXT); \
+         INSERT INTO t VALUES (1, 1, NULL, 'p')",
+    ))?;
+    assert_refused_and_unchanged(
+        &*connection,
+        &drop_and_retype_pad("t", "legacy"),
         "SQLite rebuild found known dependency: CHECK constraint on main.t.a uses selected column legacy",
     )
+}
+
+#[test]
+fn sqlite_rebuild_refuses_a_check_that_qualifies_its_own_column() -> Result<(), DbError> {
+    for (clause, table) in [("main.t.a > 0", "t"), ("t.a > 0", "t")] {
+        let (connection, _, _db_path) = connect_sqlite()?;
+        connection.execute(&QueryRequest::new(format!(
+            "CREATE TABLE {table} (a INTEGER CHECK ({clause}), b TEXT); INSERT INTO {table} VALUES (1, 'x')"
+        )))?;
+        assert_refused_and_unchanged(
+            &*connection,
+            &retype_column(table, "b", "VARCHAR(8)"),
+            &format!(
+                "SQLite rebuild cannot safely reconstruct main.t: cannot carry a CHECK constraint that qualifies a column with a table name: CHECK ({clause})"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_carries_a_check_with_decimal_and_exponent_literals() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE t (a REAL CHECK (a > 1.5 AND a < .5e3), b TEXT); INSERT INTO t VALUES (2.0, 'x')",
+    ))?;
+    connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&retype_column("t", "b", "VARCHAR(8)"))?
+        .execute()?;
+    assert_eq!(
+        table_sql(&*connection, "t")?,
+        Value::Text(
+            "CREATE TABLE \"t\" (a REAL CHECK (a > 1.5 AND a < .5e3), b VARCHAR(8))".to_string()
+        )
+    );
+    Ok(())
 }
 
 #[test]

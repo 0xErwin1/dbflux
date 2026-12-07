@@ -219,8 +219,11 @@ NULL 허용 여부, 기본값, 키로 이루어진 그리드이고, **제약 조
   ("SQLite rebuild found known dependency: CHECK constraint on main.{table}.{owner} uses
   selected column {column}", 테이블 수준 제약 조건이면 "table CHECK constraint {clause} on
   main.{table}"). 생성 열이 있는 테이블은 여전히 거부됩니다("SQLite tables with generated
-  columns cannot be rebuilt yet"). 아무것도
-  실행되지 않으며, 지원은 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)에서 추적합니다.
+  columns cannot be rebuilt yet"). 테이블 이름으로 열을 한정하는 CHECK도
+  거부됩니다("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"). 이러한 거부는 아무것도 실행되기 전에
+  일어납니다. 단순 열 삭제는 다시 만들기 대신 SQLite의 네이티브 `DROP COLUMN`을 사용하며,
+  CHECK가 그 열을 사용하면 SQLite가 실행 시점에 삭제를 거부("no such column")하고 변경은
+  롤백됩니다. 지원은 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)에서 추적합니다.
 - **MySQL과 MariaDB**는 `RENAME COLUMN`으로 열 이름을 바꾸며, MySQL 8.0 또는 MariaDB
   10.5.2가 필요합니다. 체크 제약 조건은 추가에 MySQL 8.0.16, 삭제에 8.0.19 또는
   MariaDB 10.2.1이 필요하며, 더 오래된 서버는 자체 오류를 반환합니다. 이들의 DDL은

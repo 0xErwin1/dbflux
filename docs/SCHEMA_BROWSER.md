@@ -273,7 +273,11 @@ Driver limits to know about:
   on main.{table}.{owner} uses selected column {column}", or "table CHECK
   constraint {clause} on main.{table}" for a table-level one). Tables with
   generated columns are still refused ("SQLite tables with generated columns
-  cannot be rebuilt yet"). Nothing runs; support is tracked in
+  cannot be rebuilt yet"), and a CHECK that qualifies a column with a table
+  name is refused ("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"). These refusals happen before anything
+  runs. A plain column drop uses SQLite's native `DROP COLUMN` instead of the
+  rebuild; when a CHECK uses that column, SQLite rejects the drop when it runs
+  ("no such column") and the change is rolled back. Support is tracked in
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL and MariaDB** rename a column with `RENAME COLUMN`, which needs MySQL
   8.0 or MariaDB 10.5.2. Check constraints need MySQL 8.0.16 to add and 8.0.19

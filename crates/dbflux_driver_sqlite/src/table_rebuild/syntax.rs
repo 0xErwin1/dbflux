@@ -719,8 +719,9 @@ fn parse_column(source: &str, tokens: &[Token]) -> Result<Column, String> {
             default_span = Some(named_start..default_end);
         } else if cursor.peek_keyword("CHECK") {
             let expression = parse_check_expression(&mut cursor)?;
-            checks.push(source[named_start..cursor.previous_end()?].to_string());
-            check_identifiers.extend(expression_identifiers(source, tokens, expression)?);
+            let clause = source[named_start..cursor.previous_end()?].to_string();
+            check_identifiers.extend(expression_identifiers(source, tokens, expression, &clause)?);
+            checks.push(clause);
         } else if cursor.peek_keyword("GENERATED") || cursor.peek_keyword("AS") {
             return Err(REFUSE_GENERATED.to_string());
         } else if cursor.peek_keyword("COLLATE") {
@@ -889,12 +890,28 @@ fn expression_identifiers(
     source: &str,
     tokens: &[Token],
     range: Range<usize>,
+    clause: &str,
 ) -> Result<Vec<String>, String> {
     let mut identifiers = Vec::new();
-    for token in tokens.get(range).unwrap_or_default() {
-        if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
-            identifiers.push(unquote_identifier(token.text(source))?);
+    let expression = tokens.get(range).unwrap_or_default();
+    for (index, token) in expression.iter().enumerate() {
+        let is_identifier = match token.kind {
+            TokenKind::QuotedIdentifier => true,
+            TokenKind::Word => !token.text(source).starts_with(|c: char| c.is_ascii_digit()),
+            _ => false,
+        };
+        if !is_identifier {
+            continue;
         }
+        if expression
+            .get(index + 1)
+            .is_some_and(|next| next.symbol('.'))
+        {
+            return Err(format!(
+                "cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"
+            ));
+        }
+        identifiers.push(unquote_identifier(token.text(source))?);
     }
     Ok(identifiers)
 }
@@ -1259,9 +1276,10 @@ fn parse_table_constraint(source: &str, tokens: &[Token]) -> Result<TableConstra
             .ok_or_else(|| "table constraint requires a token".to_string())?
             .span
             .start;
+        let text = source[start..cursor.previous_end()?].to_string();
         TableConstraint::Check(CheckConstraint {
-            text: source[start..cursor.previous_end()?].to_string(),
-            identifiers: expression_identifiers(source, tokens, expression)?,
+            identifiers: expression_identifiers(source, tokens, expression, &text)?,
+            text,
         })
     };
     if !cursor.is_finished() {
@@ -2072,7 +2090,7 @@ mod tests {
             identifiers,
             vec![
                 vec!["id".to_string(), "total_cents".to_string()],
-                vec!["length".to_string(), "name".to_string(), "10".to_string()],
+                vec!["length".to_string(), "name".to_string()],
             ]
         );
     }
@@ -2108,6 +2126,25 @@ mod tests {
             None
         );
         assert_eq!(parsed.retained_check_using("missing", none), None);
+    }
+
+    #[test]
+    fn refuses_check_expressions_that_qualify_a_column_but_accepts_numeric_literals() {
+        for source in [
+            "CREATE TABLE t (a INTEGER CHECK (t.a > 0))",
+            "CREATE TABLE t (a INTEGER, CHECK (main.t.a > 0))",
+            "CREATE TABLE t (a INTEGER, CONSTRAINT c CHECK (\"t\".a > 0))",
+        ] {
+            let error = parse_create_table(source).expect_err(source);
+            assert!(
+                error.starts_with(
+                    "cannot carry a CHECK constraint that qualifies a column with a table name: "
+                ),
+                "{source}: {error}"
+            );
+        }
+        parse_create_table("CREATE TABLE t (a REAL CHECK (a > 1.5 AND a < .5e3 AND a <> 2.))")
+            .expect("numeric literals are not qualifiers");
     }
 
     #[test]

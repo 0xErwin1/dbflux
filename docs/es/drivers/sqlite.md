@@ -167,7 +167,10 @@ atomicidad entre tablas.
 #### Alcance de la reconstrucción
 
 La ruta de reconstrucción solo acepta formas de tabla que puede demostrar seguras
-en el esquema `main`. Rechaza, por ejemplo, constraints CHECK, columnas
+en el esquema `main`. Conserva literalmente las constraints CHECK de columna y
+de tabla y las expresiones DEFAULT entre paréntesis, y rechaza un cambio cuando
+una CHECK conservada usa una columna eliminada o cambiada, o califica una
+columna con el nombre de la tabla. Rechaza, por ejemplo, columnas
 generadas, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, vistas o triggers,
 índices de expresión o parciales, esquemas adjuntos y transacciones activas del
 llamador. Estos límites solo se aplican a las reconstrucciones: un drop nativo
