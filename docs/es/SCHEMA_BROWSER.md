@@ -288,12 +288,14 @@ Límites de los drivers que conviene conocer:
   editar o eliminar las restricciones de esa tabla quedan desactivados, y no se
   abre ningún selector para fallar después. Los cambios de tipo,
   nulabilidad y valor por defecto de una tabla existente se aplican
-  reconstruyendo la tabla. La reconstrucción aún no puede conservar algunas
-  cláusulas, así que una tabla con restricciones CHECK, una expresión DEFAULT o
-  columnas generadas se rechaza con ese motivo («SQLite tables with CHECK
-  constraints cannot be rebuilt yet», «SQLite tables with a DEFAULT expression
-  cannot be rebuilt yet», «SQLite tables with generated columns cannot be
-  rebuilt yet»). No se ejecuta nada; el soporte se sigue en
+  reconstruyendo la tabla. La reconstrucción conserva literalmente las
+  restricciones CHECK y las expresiones DEFAULT. Rechaza un cambio cuando una
+  restricción CHECK conservada usa la columna que se elimina o se cambia
+  («SQLite rebuild found known dependency: CHECK constraint on
+  main.{table}.{owner} uses selected column {column}», o «table CHECK
+  constraint {clause} on main.{table}» si es una restricción de tabla). Las
+  tablas con columnas generadas se siguen rechazando («SQLite tables with
+  generated columns cannot be rebuilt yet»). No se ejecuta nada; el soporte se sigue en
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL y MariaDB** renombran una columna con `RENAME COLUMN`, que necesita
   MySQL 8.0 o MariaDB 10.5.2. Las restricciones check necesitan MySQL 8.0.16

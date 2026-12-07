@@ -267,11 +267,13 @@ Driver limits to know about:
   that table's constraints are disabled, and no chooser opens only to fail.
   Column type, nullability and
   default changes on an existing table are applied by rebuilding the table.
-  The rebuild cannot carry some clauses yet, so a table that has CHECK
-  constraints, a DEFAULT expression or generated columns is refused with that
-  reason ("SQLite tables with CHECK constraints cannot be rebuilt yet", "SQLite
-  tables with a DEFAULT expression cannot be rebuilt yet", "SQLite tables with
-  generated columns cannot be rebuilt yet"). Nothing runs; support is tracked in
+  The rebuild carries CHECK constraints and DEFAULT expressions verbatim. It
+  refuses a change when a retained CHECK constraint uses the column being
+  dropped or changed ("SQLite rebuild found known dependency: CHECK constraint
+  on main.{table}.{owner} uses selected column {column}", or "table CHECK
+  constraint {clause} on main.{table}" for a table-level one). Tables with
+  generated columns are still refused ("SQLite tables with generated columns
+  cannot be rebuilt yet"). Nothing runs; support is tracked in
   [#1506](https://github.com/0xErwin1/dbflux/issues/1506).
 - **MySQL and MariaDB** rename a column with `RENAME COLUMN`, which needs MySQL
   8.0 or MariaDB 10.5.2. Check constraints need MySQL 8.0.16 to add and 8.0.19

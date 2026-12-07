@@ -59,6 +59,12 @@ pub(super) enum TableConstraint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CheckOwner {
+    Column(String),
+    Table(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CheckConstraint {
     pub text: String,
     pub identifiers: Vec<String>,
@@ -560,6 +566,37 @@ impl CreateTable {
 
     pub(super) fn constraints(&self) -> &[TableConstraint] {
         &self.constraints
+    }
+
+    pub(super) fn retained_check_using(
+        &self,
+        column: &str,
+        dropped: &[String],
+    ) -> Option<CheckOwner> {
+        let references = |identifiers: &[String]| {
+            identifiers
+                .iter()
+                .any(|identifier| identifier.eq_ignore_ascii_case(column))
+        };
+        self.columns
+            .iter()
+            .filter(|owner| {
+                !dropped
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&owner.name))
+            })
+            .find(|owner| references(&owner.check_identifiers))
+            .map(|owner| CheckOwner::Column(owner.name.clone()))
+            .or_else(|| {
+                self.constraints
+                    .iter()
+                    .find_map(|constraint| match constraint {
+                        TableConstraint::Check(check) if references(&check.identifiers) => {
+                            Some(CheckOwner::Table(check.text.clone()))
+                        }
+                        _ => None,
+                    })
+            })
     }
 
     pub(super) fn table_check_clauses(&self) -> Vec<&str> {
@@ -2038,6 +2075,39 @@ mod tests {
                 vec!["length".to_string(), "name".to_string(), "10".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn finds_the_first_retained_check_that_uses_a_column() {
+        let parsed = parse_create_table(
+            "CREATE TABLE t (a INTEGER CHECK (a > 0), b INTEGER CHECK (B > a), c TEXT CHECK (c <> 'b'), CONSTRAINT both CHECK (a < \"c\"))",
+        )
+        .expect("source should parse");
+        let none: &[String] = &[];
+
+        assert_eq!(
+            parsed.retained_check_using("a", none),
+            Some(super::CheckOwner::Column("a".to_string()))
+        );
+        assert_eq!(
+            parsed.retained_check_using("A", &["a".to_string()]),
+            Some(super::CheckOwner::Column("b".to_string()))
+        );
+        assert_eq!(
+            parsed.retained_check_using("a", &["a".to_string(), "b".to_string()]),
+            Some(super::CheckOwner::Table(
+                "CONSTRAINT both CHECK (a < \"c\")".to_string()
+            ))
+        );
+        assert_eq!(
+            parsed.retained_check_using("c", none),
+            Some(super::CheckOwner::Column("c".to_string()))
+        );
+        assert_eq!(
+            parsed.retained_check_using("b", &["b".to_string(), "c".to_string()]),
+            None
+        );
+        assert_eq!(parsed.retained_check_using("missing", none), None);
     }
 
     #[test]

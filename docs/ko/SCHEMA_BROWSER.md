@@ -214,10 +214,12 @@ NULL 허용 여부, 기본값, 키로 이루어진 그리드이고, **제약 조
   선언할 수 있습니다.")를 보여 주고, **제약 조건 추가**와 그 테이블 제약 조건의 편집·삭제
   컨트롤은 비활성화되며, 실패할 선택기는 열리지 않습니다. 기존
   테이블의 열 타입, NULL 허용 여부, 기본값 변경은 테이블을 다시 만드는 방식으로
-  적용됩니다. 다시 만들기는 아직 일부 절을 옮기지 못하므로 CHECK 제약 조건, DEFAULT
-  식 또는 생성 열이 있는 테이블은 그 이유와 함께 거부됩니다("SQLite tables with CHECK
-  constraints cannot be rebuilt yet", "SQLite tables with a DEFAULT expression cannot be
-  rebuilt yet", "SQLite tables with generated columns cannot be rebuilt yet"). 아무것도
+  적용됩니다. 다시 만들기는 CHECK 제약 조건과 DEFAULT 식을 그대로
+  옮깁니다. 유지되는 CHECK 제약 조건이 삭제하거나 변경하는 열을 사용하면 변경을 거부합니다
+  ("SQLite rebuild found known dependency: CHECK constraint on main.{table}.{owner} uses
+  selected column {column}", 테이블 수준 제약 조건이면 "table CHECK constraint {clause} on
+  main.{table}"). 생성 열이 있는 테이블은 여전히 거부됩니다("SQLite tables with generated
+  columns cannot be rebuilt yet"). 아무것도
   실행되지 않으며, 지원은 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)에서 추적합니다.
 - **MySQL과 MariaDB**는 `RENAME COLUMN`으로 열 이름을 바꾸며, MySQL 8.0 또는 MariaDB
   10.5.2가 필요합니다. 체크 제약 조건은 추가에 MySQL 8.0.16, 삭제에 8.0.19 또는

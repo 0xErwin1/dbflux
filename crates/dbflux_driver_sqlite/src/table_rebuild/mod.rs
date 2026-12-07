@@ -13,8 +13,8 @@ use dbflux_core::{
 };
 
 use self::syntax::{
-    ColumnChange, CreateTable, DefaultChange, KeyDeclaration, KeyDeclarationOrigin, KeyKind,
-    KeyTerm, TableConstraint, parse_create_index, parse_create_table,
+    CheckOwner, ColumnChange, CreateTable, DefaultChange, KeyDeclaration, KeyDeclarationOrigin,
+    KeyKind, KeyTerm, TableConstraint, parse_create_index, parse_create_table,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection as RusqliteConnection, OptionalExtension};
@@ -397,6 +397,7 @@ fn prepare_rebuild_plan_typed(
         &observation.indexes,
         &resolved_foreign_keys,
     )?;
+    reject_rebuild_check_dependencies(table, &parsed, &changes)?;
     let table_metadata = observation
         .table_metadata
         .iter()
@@ -3239,6 +3240,34 @@ fn reject_rebuild_dependencies(
             return Err(DbError::NotSupported(format!(
                 "SQLite rebuild found known dependency: foreign key {dependency}"
             )));
+        }
+    }
+    Ok(())
+}
+
+fn reject_rebuild_check_dependencies(
+    table: &str,
+    parsed: &CreateTable,
+    changes: &RebuildChanges,
+) -> Result<(), DbError> {
+    let selected = changes
+        .alterations
+        .iter()
+        .map(|change| change.name.as_str())
+        .chain(changes.drops.iter().map(String::as_str));
+    for column in selected {
+        match parsed.retained_check_using(column, &changes.drops) {
+            Some(CheckOwner::Column(owner)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite rebuild found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}"
+                )));
+            }
+            Some(CheckOwner::Table(clause)) => {
+                return Err(DbError::NotSupported(format!(
+                    "SQLite rebuild found known dependency: table CHECK constraint {clause} on main.{table} uses selected column {column}"
+                )));
+            }
+            None => {}
         }
     }
     Ok(())

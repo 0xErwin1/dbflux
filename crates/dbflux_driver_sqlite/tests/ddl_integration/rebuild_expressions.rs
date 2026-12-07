@@ -239,3 +239,148 @@ fn sqlite_rebuild_route_drops_a_column_beside_column_and_table_checks() -> Resul
     );
     Ok(())
 }
+
+fn drop_and_retype(table: &str, dropped: &str, retyped: &str) -> TableAlterRequest {
+    TableAlterRequest {
+        table: TableRef::new(table),
+        operations: vec![
+            TableAlterOperation::DropColumn {
+                name: dropped.to_string(),
+            },
+            TableAlterOperation::AlterColumn {
+                name: retyped.to_string(),
+                new_type: Some("VARCHAR(8)".to_string()),
+                nullable: None,
+                default: None,
+            },
+        ],
+        expected_before: Vec::new(),
+    }
+}
+
+fn assert_refused_and_unchanged(
+    connection: &dyn dbflux_core::Connection,
+    request: &TableAlterRequest,
+    expected_message: &str,
+) -> Result<(), DbError> {
+    let table = request.table.name.as_str();
+    let sql_before = table_sql(connection, table)?;
+    let rows_before = all_rows(connection, &format!("SELECT * FROM {table} ORDER BY 1"))?;
+
+    let outcome = connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(request);
+    match outcome {
+        Err(DbError::NotSupported(message)) => assert_eq!(message, expected_message),
+        Err(other) => panic!("expected NotSupported, got {other:?}"),
+        Ok(_) => panic!("the rebuild must be refused before anything runs"),
+    }
+
+    assert_eq!(table_sql(connection, table)?, sql_before);
+    assert_eq!(
+        all_rows(connection, &format!("SELECT * FROM {table} ORDER BY 1"))?,
+        rows_before
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_refuses_to_drop_a_column_used_by_a_table_check() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total_cents INTEGER, legacy_ref TEXT, note TEXT, \
+         CONSTRAINT ref_known CHECK (legacy_ref IS NULL OR total_cents >= 0)); \
+         INSERT INTO orders VALUES (1, 5, 'a', 'n')",
+    ))?;
+
+    assert_refused_and_unchanged(
+        &*connection,
+        &drop_and_retype("orders", "legacy_ref", "note"),
+        "SQLite rebuild found known dependency: table CHECK constraint CONSTRAINT ref_known CHECK (legacy_ref IS NULL OR total_cents >= 0) on main.orders uses selected column legacy_ref",
+    )
+}
+
+#[test]
+fn sqlite_rebuild_refuses_to_retype_a_column_named_by_its_own_check() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total_cents INTEGER CHECK (total_cents >= 0)); \
+         INSERT INTO orders VALUES (1, 5)",
+    ))?;
+
+    assert_refused_and_unchanged(
+        &*connection,
+        &retype_column("orders", "total_cents", "BIGINT"),
+        "SQLite rebuild found known dependency: CHECK constraint on main.orders.total_cents uses selected column total_cents",
+    )
+}
+
+#[test]
+fn sqlite_rebuild_refuses_to_retype_a_column_named_by_another_columns_check() -> Result<(), DbError>
+{
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE ranges (id INTEGER PRIMARY KEY, low INTEGER, high INTEGER CHECK (high >= LOW)); \
+         INSERT INTO ranges VALUES (1, 1, 2)",
+    ))?;
+
+    assert_refused_and_unchanged(
+        &*connection,
+        &retype_column("ranges", "low", "BIGINT"),
+        "SQLite rebuild found known dependency: CHECK constraint on main.ranges.high uses selected column low",
+    )
+}
+
+#[test]
+fn sqlite_rebuild_drops_a_column_whose_only_check_is_its_own() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, legacy_ref TEXT CHECK (legacy_ref <> ''), note TEXT); \
+         INSERT INTO orders VALUES (1, 'a', 'n')",
+    ))?;
+
+    let plan = connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&drop_and_retype("orders", "legacy_ref", "note"))?;
+    assert_eq!(plan.preview().route, TableAlterRoute::Rebuild);
+    plan.execute()?;
+
+    assert_eq!(
+        table_sql(&*connection, "orders")?,
+        Value::Text(
+            "CREATE TABLE \"orders\" (id INTEGER PRIMARY KEY, note VARCHAR(8))".to_string()
+        )
+    );
+    assert_eq!(
+        all_rows(&*connection, "SELECT id, note FROM orders")?,
+        vec![vec![Value::Int(1), Value::Text("n".to_string())]]
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_rebuild_ignores_a_string_literal_that_spells_a_dropped_column() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT CHECK (status <> 'legacy_ref'), legacy_ref TEXT, note TEXT); \
+         INSERT INTO orders VALUES (1, 'new', 'a', 'n')",
+    ))?;
+
+    let plan = connection
+        .table_alter_planner()
+        .expect("SQLite must opt into table alteration planning")
+        .prepare(&drop_and_retype("orders", "legacy_ref", "note"))?;
+    plan.execute()?;
+
+    assert_eq!(
+        all_rows(&*connection, "SELECT id, status, note FROM orders")?,
+        vec![vec![
+            Value::Int(1),
+            Value::Text("new".to_string()),
+            Value::Text("n".to_string())
+        ]]
+    );
+    Ok(())
+}
