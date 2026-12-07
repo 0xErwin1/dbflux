@@ -25,6 +25,7 @@ mod drop;
 mod error_scenarios;
 mod rebuild_catalog;
 mod rebuild_execution;
+mod rebuild_expressions;
 
 fn connect_sqlite() -> Result<(Box<dyn dbflux_core::Connection>, SqliteDriver, PathBuf), DbError> {
     let driver = SqliteDriver::new();

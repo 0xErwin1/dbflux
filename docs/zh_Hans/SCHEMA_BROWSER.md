@@ -113,6 +113,6 @@ Schema 采用延迟加载。连接时，DBFlux 仅获取名称等浅层元数据
 
 需要了解的驱动限制：
 
-- **SQLite** 拒绝在已有的表上添加、更改或删除约束（主键、外键、唯一、检查），检查器会提前说明：约束部分有一条内联提示给出原因（“此驱动无法更改现有表的约束。新表仍可声明其约束。”），**添加约束** 以及该表约束的编辑和删除控件会置灰，也不会先打开选择器再失败。已有表上列的类型、可空性和默认值更改通过重建表来应用。重建目前还无法保留某些子句，因此带有检查约束、DEFAULT 表达式或生成列的表会带着该原因被拒绝（“SQLite tables with CHECK constraints cannot be rebuilt yet”、“SQLite tables with a DEFAULT expression cannot be rebuilt yet”、“SQLite tables with generated columns cannot be rebuilt yet”）。不会执行任何操作；支持情况见 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)。
+- **SQLite** 拒绝在已有的表上添加、更改或删除约束（主键、外键、唯一、检查），检查器会提前说明：约束部分有一条内联提示给出原因（“此驱动无法更改现有表的约束。新表仍可声明其约束。”），**添加约束** 以及该表约束的编辑和删除控件会置灰，也不会先打开选择器再失败。已有表上列的类型、可空性和默认值更改通过重建表来应用。重建会原样保留检查约束和 DEFAULT 表达式。当保留下来的检查约束使用了被删除或被更改的列时，更改会被拒绝（“SQLite rebuild found known dependency: CHECK constraint on main.{table}.{owner} uses selected column {column}”，表级约束则为“table CHECK constraint {clause} on main.{table}”）。带有生成列的表仍会被拒绝（“SQLite tables with generated columns cannot be rebuilt yet”），用表名限定列的检查约束也会被拒绝（“SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}”）。这些拒绝都发生在执行任何操作之前。单纯的删除列使用 SQLite 原生的 `DROP COLUMN` 而不是重建；若有检查约束使用该列，SQLite 会在执行时拒绝删除（“no such column”），更改随即回滚。不会执行任何操作；支持情况见 [#1506](https://github.com/0xErwin1/dbflux/issues/1506)。
 - **MySQL 和 MariaDB** 用 `RENAME COLUMN` 重命名列，需要 MySQL 8.0 或 MariaDB 10.5.2。检查约束添加需要 MySQL 8.0.16，删除需要 8.0.19，或使用 MariaDB 10.2.1；更旧的服务器会返回自己的错误。它们的 DDL 不是事务性的，因此应用不是原子的。
 - **PostgreSQL** 在事务中运行其 DDL。

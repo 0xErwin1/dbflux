@@ -89,8 +89,10 @@ connection until reconnection. There is no cross-table atomicity.
 #### Rebuild scope
 
 The rebuild route accepts only table shapes it can prove safe in the `main`
-schema. It rejects, for example, CHECK constraints, generated columns,
-`AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, views or triggers, expression or
+schema. It carries column and table CHECK constraints and parenthesized
+DEFAULT expressions verbatim, and refuses a change when a retained CHECK uses a
+dropped or changed column or qualifies a column with a table name. It rejects,
+for example, generated columns, `AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, views or triggers, expression or
 partial indexes, attached schemas, and active caller-owned transactions. These
 limits apply to rebuilds only: an otherwise applicable native pure drop is not
 rejected merely because it is outside the rebuild grammar.
