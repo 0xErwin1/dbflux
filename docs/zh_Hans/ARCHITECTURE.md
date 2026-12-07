@@ -572,6 +572,7 @@ crates/
     src/layout.rs           # 表格尺寸计算 + LeftRight、Snowflake、Compact，由 dbflux_diagram 负责摆放
     src/dbml.rs             # DBML 导出（3 种范围：FocalTable、Subgraph、FullSchema）
     src/sql.rs              # SQL DDL 导出：CREATE TABLE + ALTER TABLE ADD CONSTRAINT（同样 3 种范围）
+  dbflux_sync_protocol/      # 实验性同步功能的线路契约（消息、规范编码、测试向量）；应用程序暂未使用
   dbflux_test_support/       # 用于集成测试的 Docker 容器与固件（Fixture）
     src/containers.rs       # Docker 容器生命周期（Postgres、MySQL、MongoDB、Redis、DynamoDB Local）
     src/fixtures.rs         # 固件辅助函数
