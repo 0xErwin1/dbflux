@@ -2857,7 +2857,7 @@ impl ConnectProfileParams {
                 info!("Using proxy for connection '{}'", profile.name);
 
                 let (tunnel, local_port) = tunnel_fn(resolved, host, port)?;
-                profile.config.redirect_to_tunnel(local_port);
+                self.driver.redirect_to_tunnel(&mut profile, local_port);
                 proxy_tunnel = Some(tunnel);
             }
         }
@@ -2897,6 +2897,9 @@ impl ConnectProfileParams {
     /// password would surface as a misleading authentication error, or reach
     /// the database as another identity through a default credential chain.
     fn get_password(&self) -> Result<Option<SecretString>, String> {
+        if self.driver.generated_password(&self.profile).is_some() {
+            return Ok(None);
+        }
         if let Some(password) = &self.password_override {
             return Ok(Some(password.clone()));
         }
@@ -2951,11 +2954,15 @@ const PASSWORD_VALUE_REF: &str = "password";
 /// reconnect goes (for example `database 'analytics'`), for the error
 /// messages.
 fn resolve_switch_password(
+    driver: &dyn DbDriver,
     profile: &ConnectionProfile,
     destination: &str,
     session_password: Option<&SecretString>,
     secret_store: &Arc<RwLock<Box<dyn SecretStore>>>,
 ) -> Result<Option<SecretString>, String> {
+    if driver.generated_password(profile).is_some() {
+        return Ok(None);
+    }
     match profile.value_refs.get(PASSWORD_VALUE_REF) {
         None => {
             if let Some(password) = session_password {
@@ -3032,6 +3039,7 @@ impl SwitchDatabaseParams {
         info!("Switching to database: {}", self.database);
 
         let password = resolve_switch_password(
+            self.driver.as_ref(),
             &self.original_profile,
             &format!("database '{}'", self.database),
             self.session_password.as_ref(),
@@ -3097,6 +3105,7 @@ impl SwitchRegionParams {
         info!("Switching to region: {}", self.region);
 
         let password = resolve_switch_password(
+            self.driver.as_ref(),
             &self.original_profile,
             &format!("region '{}'", self.region),
             self.session_password.as_ref(),

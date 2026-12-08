@@ -4568,6 +4568,7 @@ form:
     test_cleanup_warning: "%{primary_error} (cleanup warning: %{cleanup_error})"
     detached_hook_cleanup_failed: "Failed to release detached test hook tasks for profile '%{profile_name}' (%{profile_id}); scoped task IDs [%{task_ids}]: %{error}"
     aws_credentials_missing: "AWS credentials for profile '%{name}' could not be resolved. Add the credentials to ~/.aws/credentials (or use environment variables / IAM role) and retry. DBFlux does not store AWS access keys — credentials are read directly by the AWS SDK."
+    uri_only_options: "Keep Connection URI mode to use %{options}, or remove these options before switching to Fields."
     pipeline_stage_failed: "Pipeline stage '%{stage}': %{source}"
   task:
     test_connection: "Test connection — %{name}"

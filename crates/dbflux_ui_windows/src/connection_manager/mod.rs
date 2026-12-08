@@ -327,7 +327,7 @@ fn read_saved_secret(
 /// Everything the edit dialog reads from the keyring when it opens. Each read
 /// is independent, so one failure does not hide what the others returned.
 struct SavedSecrets {
-    password: SecretRead,
+    password: Option<SecretRead>,
     /// The profile's inline SSH secret; `None` when the profile has no inline tunnel.
     ssh: Option<SecretRead>,
     /// The bound tunnel profile's secret; `None` when no tunnel saves one.
@@ -339,9 +339,10 @@ fn read_saved_secrets(
     secret_store: &std::sync::RwLock<Box<dyn dbflux_core::SecretStore>>,
     profile: &dbflux_core::ConnectionProfile,
     tunnel: Option<&SshTunnelProfile>,
+    read_password: bool,
 ) -> SavedSecrets {
     SavedSecrets {
-        password: read_saved_secret(secret_store, &profile.secret_ref()),
+        password: read_password.then(|| read_saved_secret(secret_store, &profile.secret_ref())),
         ssh: profile
             .config
             .ssh_tunnel()
@@ -384,6 +385,8 @@ enum StoredPassword {
     /// An empty field says nothing about the entry, and saving must not
     /// delete it.
     Unreadable,
+    /// The driver supplies the password, so the form left the keyring entry untouched.
+    Skipped,
 }
 
 /// Driver and credential input widgets for the connection form's main tab.
@@ -440,6 +443,8 @@ struct FormState {
     show_ssh_passphrase: bool,
     show_ssh_password: bool,
     syncing_uri: bool,
+    /// Flags supplied by the last parsed URI, independent of manual checkbox selections.
+    uri_flags: HashSet<String>,
 }
 
 /// Manual host/port/user typed into the inline SSH form before an SSH
@@ -1152,6 +1157,7 @@ impl ConnectionManagerWindow {
                 show_ssh_passphrase: false,
                 show_ssh_password: false,
                 syncing_uri: false,
+                uri_flags: HashSet::new(),
             },
             access: AccessState {
                 ssh_enabled: false,
@@ -1304,8 +1310,9 @@ impl ConnectionManagerWindow {
 
             let form = driver.form_definition();
             instance.create_driver_inputs(form, window, cx);
-            let values = driver.extract_values(&profile.config);
+            let values = driver.extract_profile_values(profile);
             instance.apply_form_values(&values, form, window, cx);
+            instance.remember_uri_flags(cx);
 
             // Restore SSL cert paths from saved config.
             let (root_cert, client_cert, client_key) = match &profile.config {
@@ -1470,7 +1477,11 @@ impl ConnectionManagerWindow {
                     state.set_value(remote_port, window, cx);
                 });
             instance.access.selected_ssm_auth_profile_id = auth_profile_id;
-            if instance.auth_profile.selected_auth_profile_id.is_none() {
+            if instance.auth_profile.selected_auth_profile_id.is_none()
+                && driver
+                    .as_ref()
+                    .is_none_or(|d| d.generated_password(profile).is_none())
+            {
                 instance.auth_profile.selected_auth_profile_id = auth_profile_id;
             }
         }
@@ -1526,6 +1537,12 @@ impl ConnectionManagerWindow {
     fn select_driver(&mut self, driver_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.app_state.read(cx).drivers().get(driver_id).cloned();
         self.saved_new_profile_id = None;
+        if let Some(driver) = &driver {
+            for &key in driver.connection_form_flags() {
+                self.form.checkbox_states.remove(key);
+            }
+        }
+        self.form.uri_flags.clear();
         self.form.selected_driver_id = Some(driver_id.to_string());
         self.form.selected_driver = driver.clone();
         self.form.form_save_password = true;
@@ -1738,14 +1755,22 @@ impl ConnectionManagerWindow {
             self.form.stored_ssh_secret = StoredPassword::Loading;
         }
 
+        let read_password = self
+            .form
+            .selected_driver
+            .as_ref()
+            .is_none_or(|driver| driver.generated_password(profile).is_none());
         let secret_store = self.app_state.read(cx).secret_store();
         let profile = profile.clone();
 
-        let read = cx.background_executor().spawn({
-            let profile = profile.clone();
-            let tunnel = tunnel.clone();
-            async move { read_saved_secrets(&secret_store, &profile, tunnel.as_ref()) }
-        });
+        let read =
+            cx.background_executor().spawn({
+                let profile = profile.clone();
+                let tunnel = tunnel.clone();
+                async move {
+                    read_saved_secrets(&secret_store, &profile, tunnel.as_ref(), read_password)
+                }
+            });
 
         self.secrets_read_task = Some(cx.spawn_in(window, async move |this, cx| {
             let secrets = read.await;
@@ -1778,7 +1803,8 @@ impl ConnectionManagerWindow {
         let mut failures: Vec<(&str, dbflux_core::DbError)> = Vec::new();
 
         match secrets.password {
-            Ok(password) => {
+            None => self.form.stored_password = StoredPassword::Skipped,
+            Some(Ok(password)) => {
                 self.form.stored_password = StoredPassword::Known;
 
                 // A password that lives behind another source (env, file, ...)
@@ -1806,7 +1832,7 @@ impl ConnectionManagerWindow {
                     self.sync_fields_to_uri(window, cx);
                 }
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 // Unreadable either way, so saving cannot delete an entry the
                 // form never saw; only a profile whose password lives in the
                 // keyring has a failure worth reporting.
@@ -3428,6 +3454,35 @@ impl ConnectionManagerWindow {
             .cloned()
     }
 
+    fn set_driver_checkbox(
+        &mut self,
+        id: &str,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.form.checkbox_states.insert(id.to_owned(), checked);
+        let Some(driver) = &self.form.selected_driver else {
+            return;
+        };
+        if !driver.connection_form_flags().contains(&id) {
+            return;
+        }
+        if self.form.checkbox_states.get("use_uri") == Some(&true) {
+            let updated = self
+                .form
+                .driver_inputs
+                .get("uri")
+                .and_then(|input| driver.update_uri_flag(&input.read(cx).value(), id, checked));
+            if let Some(uri) = updated {
+                self.set_uri_input(&uri, window, cx);
+                self.remember_uri_flags(cx);
+            }
+        } else {
+            self.sync_fields_to_uri(window, cx);
+        }
+    }
+
     fn handle_field_change(&mut self, field_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.syncing_uri {
             return;
@@ -3472,16 +3527,7 @@ impl ConnectionManagerWindow {
             || self.has_dynamic_value_ref_for_field("password", cx);
 
         if has_dynamic_refs {
-            if let Some(uri_input) = self.form.driver_inputs.get("uri") {
-                let current = uri_input.read(cx).value().to_string();
-                if !current.is_empty() {
-                    self.form.syncing_uri = true;
-                    uri_input.update(cx, |state, cx| {
-                        state.set_value("", window, cx);
-                    });
-                    self.form.syncing_uri = false;
-                }
-            }
+            self.set_uri_input("", window, cx);
             return;
         }
 
@@ -3493,16 +3539,96 @@ impl ConnectionManagerWindow {
             return;
         };
 
-        if let Some(uri_input) = self.form.driver_inputs.get("uri") {
-            let current = uri_input.read(cx).value().to_string();
-            if current != uri {
-                self.form.syncing_uri = true;
-                uri_input.update(cx, |state, cx| {
-                    state.set_value(&uri, window, cx);
-                });
-                self.form.syncing_uri = false;
+        // Keep the original spelling and any URI-only options when its editable
+        // fields already produce the same URI (for example a custom TLS setting).
+        if let Some(input) = self.form.driver_inputs.get("uri") {
+            let current = input.read(cx).value();
+            if current.as_ref() == uri {
+                return;
+            }
+            if let Some(parsed) = driver.parse_uri(&current) {
+                let password = parsed
+                    .get("password")
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                // A driver can deliberately omit an old password when authentication changes.
+                let retains_password = password.is_empty()
+                    || driver.parse_uri(&uri).is_some_and(|generated| {
+                        generated.get("password") == parsed.get("password")
+                    });
+                if retains_password && driver.build_uri(&parsed, password).as_ref() == Some(&uri) {
+                    return;
+                }
             }
         }
+        self.set_uri_input(&uri, window, cx);
+    }
+
+    fn set_uri_input(&mut self, uri: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.form.driver_inputs.get("uri")
+            && input.read(cx).value().as_ref() != uri
+        {
+            self.form.syncing_uri = true;
+            input.update(cx, |state, cx| state.set_value(uri.to_owned(), window, cx));
+            self.form.syncing_uri = false;
+        }
+    }
+
+    /// Capture the markers the user can now edit, including those generated from Fields.
+    fn remember_uri_flags(&mut self, cx: &Context<Self>) {
+        self.form.uri_flags.clear();
+        let Some(driver) = &self.form.selected_driver else {
+            return;
+        };
+        let flags = driver.connection_form_flags();
+        if flags.is_empty() {
+            return;
+        }
+        if let Some(parsed) = self
+            .form
+            .driver_inputs
+            .get("uri")
+            .and_then(|input| driver.parse_uri(&input.read(cx).value()))
+        {
+            self.form.uri_flags.extend(
+                flags
+                    .iter()
+                    .filter(|key| parsed.get(**key).is_some_and(|v| v == "true"))
+                    .map(|key| (*key).to_owned()),
+            );
+        }
+    }
+
+    fn set_uri_mode(&mut self, use_uri: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .form
+            .checkbox_states
+            .get("use_uri")
+            .copied()
+            .unwrap_or(false)
+            == use_uri
+        {
+            return;
+        }
+        if use_uri {
+            self.sync_fields_to_uri(window, cx);
+            self.remember_uri_flags(cx);
+        } else if let Some(driver) = self.form.selected_driver.as_ref() {
+            let values = self.collect_form_values(driver.form_definition(), cx);
+            let options = driver.uri_only_options(&values);
+            if !options.is_empty() {
+                self.validation_errors = vec![dbflux_i18n::t!(
+                    "form.error.uri_only_options",
+                    options = options.join(", ")
+                )];
+                cx.notify();
+                return;
+            }
+            self.sync_uri_to_fields(window, cx);
+        }
+        self.form.checkbox_states.insert("use_uri".into(), use_uri);
+        self.validation_errors.clear();
+        cx.notify();
     }
 
     pub(super) fn sync_uri_to_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3526,6 +3652,15 @@ impl ConnectionManagerWindow {
         self.form.syncing_uri = true;
 
         for (field_id, value) in &parsed {
+            if driver.connection_form_flags().contains(&field_id.as_str()) {
+                if value == "true" {
+                    self.form.uri_flags.insert(field_id.clone());
+                    self.form.checkbox_states.insert(field_id.clone(), true);
+                } else if self.form.uri_flags.remove(field_id) {
+                    self.form.checkbox_states.insert(field_id.clone(), false);
+                }
+                continue;
+            }
             // `password` lives on its own InputState outside the
             // driver_inputs map (so it can flow through the secret
             // pipeline), so route it explicitly. Without this branch the

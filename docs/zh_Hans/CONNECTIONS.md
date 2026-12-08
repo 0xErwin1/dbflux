@@ -134,6 +134,18 @@ SSH 隧道有两种用法：
 
 > DBFlux 会从你的 `~/.aws/config` 实时同步 AWS 配置文件，这些条目显示为**只读**：你可以在这里选择，但不能编辑；如需修改，请直接编辑 AWS 配置文件。
 
+### 使用 IAM 连接 Amazon RDS 上的 PostgreSQL
+
+在支持 PostgreSQL 和 AWS 的构建中，选择 **Main → Authentication → AWS RDS IAM**。输入真实的 RDS 端点、数据库端口、数据库名称和已启用 IAM 认证的数据库用户名，密码留空。在 **Access** 中选择用于签名的 AWS SSO 或共享凭据配置文件。直连且未选择配置文件时，AWS SDK 使用默认凭据链。
+
+对于私有端点，请在 **Access** 中选择 **AWS SSM**，将远程端口设为数据库端口。SSM 访问配置文件负责建立隧道，默认也用于签署令牌。如果单独选择数据库认证配置文件或在 URI 中设置 `awsProfile`，则使用指定的配置文件签名。DBFlux 连接本地转发端口，使用真实的 RDS 端点签名并验证 TLS 主机名。IAM 始终要求验证 TLS。如需指定 RDS CA 证书包，请选择 **verify-full** 并填写根证书路径。SDK 会为每个新连接生成令牌。建立 SSM 隧道仍需 AWS CLI 和 Session Manager 插件。
+
+也可以使用以下 URI。选择 DBFlux 认证配置文件时请省略 `awsProfile`。可选参数 `awsRegion` 指定数据库所在的区域。未指定时，DBFlux 依次从标准 RDS 主机名、所选认证配置文件的区域设置和 AWS SDK 区域链确定签名区域。
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
 ### 创建 AWS SSO 配置文件
 
 表单由提供程序驱动。创建 AWS SSO 配置文件需要填写：
@@ -163,7 +175,7 @@ SSH 隧道有两种用法：
 
 ### 按连接选择认证配置文件
 
-- **直连模式** —— 认证配置文件*可选*。仅在需要解析 AWS 云密钥管理 / AWS 参数存储 / 认证会话字段取值来源时才用到（见下一节）。
+- **直连模式** —— 认证配置文件*可选*。可用于签署 RDS IAM 令牌，也可用于解析 AWS 云密钥管理 / AWS 参数存储 / 认证会话字段取值来源（见下一节）。
 - **SSM 模式** —— 认证配置文件**必填**。
 - 如果任何字段使用了由认证提供程序支持的 AWS 云密钥管理 / AWS 参数存储取值来源，则**必须**指定匹配的认证配置文件，否则连接会在建立之前被拒绝。
 
@@ -322,7 +334,7 @@ DBFlux 只读取文件。这些工具拥有并解密这些文件；DBFlux 从不
 - URI 模式适用于 **PostgreSQL、MySQL/MariaDB、SQL Server、MongoDB 和 Redis**；SQLite、DynamoDB、CloudWatch 和 InfluxDB 则使用各自基于字段的表单。
 - **开启** URI 模式时，以单个 URI 字段为准，其他字段会被忽略；**关闭**时则使用各个字段。
 - URI 中内嵌的密码会被提取出来单独保存（保存时存入密钥环），不会留在 URI 文本里。
-- 通过 SSH/代理/SSM 隧道连接时，即使你填写的是 URI，DBFlux 也始终使用基于字段的配置（重写为 `127.0.0.1:<本地端口>`）。
+- 使用 SSH、代理或 SSM 隧道时，DBFlux 通常将连接字段改写为本地转发地址。通过 SSM 使用 RDS IAM 时，DBFlux 保留 URI 或字段中的原始端点，用于签名和 TLS 验证，仅在建立套接字连接时使用本地端口。
 
 ---
 

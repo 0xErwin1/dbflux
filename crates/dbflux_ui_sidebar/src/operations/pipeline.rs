@@ -359,6 +359,9 @@ fn resolve_connect_password(
     driver: &dyn dbflux_core::DbDriver,
     typed: Option<dbflux_core::secrecy::SecretString>,
 ) -> Result<Option<dbflux_core::secrecy::SecretString>, String> {
+    if driver.generated_password(&input.profile).is_some() {
+        return Ok(None);
+    }
     match typed {
         Some(password) => Ok(Some(password)),
         None => dbflux_core::keyring_password_for_connect(
@@ -735,9 +738,7 @@ pub(in crate::operations) fn connect_driver_blocking(
     );
 
     if access_handle.is_tunneled() {
-        profile
-            .config
-            .redirect_to_tunnel(access_handle.local_port());
+        driver.redirect_to_tunnel(&mut profile, access_handle.local_port());
     }
 
     let connection = driver

@@ -1544,6 +1544,8 @@ impl ConnectionEnvironment {
 /// system keyring (if available) and referenced via `secret_ref()`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
+    #[serde(skip)]
+    pub runtime: super::ConnectionRuntime,
     /// Unique identifier for this profile.
     pub id: Uuid,
 
@@ -1667,6 +1669,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
         }
     }
@@ -1694,6 +1697,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
             mcp_governance: None,
         }
@@ -1725,6 +1729,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
         }
     }
@@ -1761,6 +1766,7 @@ impl ConnectionProfile {
             read_only_flag: false,
             environment: None,
             navigator_view: NavigatorView::Advanced,
+            runtime: Default::default(),
             show_all_databases: true,
         }
     }

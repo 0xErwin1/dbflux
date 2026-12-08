@@ -159,6 +159,30 @@ impl std::error::Error for PipelineError {
 // PipelineInput / PipelineOutput
 // ---------------------------------------------------------------------------
 
+/// A provider paired with the profile it authenticates, with profile references expanded.
+pub struct PipelineAuth {
+    pub profile: AuthProfile,
+    pub provider: Box<dyn DynAuthProvider>,
+}
+
+impl PipelineAuth {
+    pub fn resolve(
+        profile: AuthProfile,
+        profiles: &[AuthProfile],
+        provider: Option<Arc<dyn DynAuthProvider>>,
+    ) -> Result<Self, String> {
+        let provider = provider
+            .ok_or_else(|| format!("Auth provider '{}' is not available", profile.provider_id))?;
+        let profile = crate::auth::expand_auth_profile_refs(&profile, provider.form_def(), &|id| {
+            profiles.iter().find(|p| p.id == *id).cloned()
+        });
+        Ok(Self {
+            profile,
+            provider: crate::auth::SharedDynAuthProvider::boxed(provider),
+        })
+    }
+}
+
 /// Everything the pipeline needs to run the pre-connect stages.
 ///
 /// The actual driver connect and schema fetch happen in the caller
@@ -168,6 +192,9 @@ pub struct PipelineInput {
     pub profile: ConnectionProfile,
     pub auth_provider: Option<Box<dyn DynAuthProvider>>,
     pub auth_profile: Option<AuthProfile>,
+    /// Present only when database signing requires a different identity from access.
+    pub database_auth: Option<PipelineAuth>,
+    pub generated_password: Option<&'static dyn crate::GeneratedPassword>,
     pub resolver: CompositeValueResolver,
     pub access_manager: Arc<dyn AccessManager>,
     pub cancel: CancelToken,
@@ -212,6 +239,9 @@ pub async fn run_pipeline(
     state_tx: &StateSender,
 ) -> Result<PipelineOutput, PipelineError> {
     let cancel = &input.cancel;
+    if input.generated_password.is_some() {
+        input.profile.value_refs.remove("password");
+    }
     let needs_auth_credentials = !input.profile.value_refs.is_empty();
 
     // --- Stage 1: Authentication ---
@@ -226,6 +256,17 @@ pub async fn run_pipeline(
     .await?;
 
     cancel.check_pipeline()?;
+    if let Some(auth) = &input.database_auth {
+        run_auth_stage(
+            Some(&*auth.provider),
+            Some(&auth.profile),
+            false,
+            cancel,
+            state_tx,
+        )
+        .await?;
+        cancel.check_pipeline()?;
+    }
 
     if let Some(provider) = input.auth_provider.as_deref()
         && let Some(profile) = input.auth_profile.as_ref()
@@ -271,11 +312,16 @@ pub async fn run_pipeline(
         method_label: access_kind_label(&access_kind),
     });
 
-    let (remote_host, remote_port) = resolved_profile
-        .config
-        .host_port()
-        .map(|(h, p)| (h.to_string(), p))
-        .unwrap_or_else(|| ("localhost".to_string(), 0));
+    let (remote_host, remote_port) = if let Some(auth) = input.generated_password {
+        auth.remote_endpoint(&resolved_profile)
+            .map_err(PipelineError::access)?
+    } else {
+        resolved_profile
+            .config
+            .host_port()
+            .map(|(h, p)| (h.to_string(), p))
+            .unwrap_or_else(|| ("localhost".to_string(), 0))
+    };
 
     let access_handle = input
         .access_manager
@@ -579,6 +625,61 @@ mod tests {
     // -- Tests ---------------------------------------------------------------
 
     #[tokio::test]
+    async fn pipeline_opens_access_for_the_driver_endpoint() {
+        struct TestAuth;
+        impl crate::GeneratedPassword for TestAuth {
+            fn bind_auth_profile(
+                &self,
+                _: &mut ConnectionProfile,
+                _: Option<&AuthProfile>,
+                _: &[AuthProfile],
+            ) -> Result<Option<AuthProfile>, DbError> {
+                Ok(None)
+            }
+            fn remote_endpoint(&self, _: &ConnectionProfile) -> Result<(String, u16), DbError> {
+                Ok(("private.example".into(), 5444))
+            }
+        }
+        struct Ssm;
+        #[async_trait::async_trait]
+        impl AccessManager for Ssm {
+            async fn open(
+                &self,
+                kind: &AccessKind,
+                host: &str,
+                port: u16,
+            ) -> Result<AccessHandle, DbError> {
+                assert!(matches!(kind, AccessKind::Managed {provider,..} if provider == "aws-ssm"));
+                assert_eq!((host, port), ("private.example", 5444));
+                Ok(AccessHandle::tunnel(49152, Box::new(())))
+            }
+        }
+
+        let mut profile = ConnectionProfile::new("private", DbConfig::default_postgres());
+        profile.access_kind = Some(AccessKind::Managed {
+            provider: "aws-ssm".into(),
+            params: HashMap::from([
+                ("instance_id".into(), "i-example".into()),
+                ("region".into(), "us-east-2".into()),
+                ("remote_port".into(), "5444".into()),
+            ]),
+        });
+        let input = PipelineInput {
+            profile,
+            auth_provider: None,
+            generated_password: Some(&TestAuth),
+            database_auth: None,
+            auth_profile: None,
+            resolver: test_resolver(),
+            access_manager: Arc::new(Ssm),
+            cancel: CancelToken::new(),
+        };
+        let (tx, _rx) = pipeline_state_channel();
+        let output = run_pipeline(input, &tx).await.unwrap();
+        assert_eq!(output.access_handle.local_port(), 49152);
+    }
+
+    #[tokio::test]
     async fn pipeline_direct_no_auth_no_refs() {
         let profile = ConnectionProfile::new("test-pg", DbConfig::default_postgres());
         let (state_tx, mut state_rx) = pipeline_state_channel();
@@ -586,6 +687,8 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: None,
+            generated_password: None,
+            database_auth: None,
             auth_profile: None,
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -629,6 +732,8 @@ mod tests {
                 login_delay_ms: 0,
                 resolve_should_fail: false,
             })),
+            generated_password: None,
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -663,6 +768,8 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: None,
+            generated_password: None,
+            database_auth: None,
             auth_profile: None,
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -682,6 +789,15 @@ mod tests {
     /// same SSO session) and connecting a cancelled connection.
     #[tokio::test]
     async fn cancelling_during_login_stops_the_pipeline() {
+        assert_cancellation_during_login(false).await;
+    }
+
+    #[tokio::test]
+    async fn pipeline_authenticates_the_second_profile_and_honors_cancellation() {
+        assert_cancellation_during_login(true).await;
+    }
+
+    async fn assert_cancellation_during_login(separate_database_login: bool) {
         let profile = ConnectionProfile::new("test-pg", DbConfig::default_postgres());
         let (state_tx, mut state_rx) = pipeline_state_channel();
         let cancel = CancelToken::new();
@@ -689,10 +805,19 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: Some(Box::new(MockAuthProvider {
-                should_require_login: true,
+                should_require_login: !separate_database_login,
                 login_delay_ms: 60_000,
                 resolve_should_fail: false,
             })),
+            generated_password: None,
+            database_auth: separate_database_login.then(|| PipelineAuth {
+                profile: test_auth_profile(),
+                provider: Box::new(MockAuthProvider {
+                    should_require_login: true,
+                    login_delay_ms: 60_000,
+                    resolve_should_fail: false,
+                }),
+            }),
             auth_profile: Some(test_auth_profile()),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -796,6 +921,8 @@ mod tests {
                 }),
                 url_delay,
             })),
+            generated_password: None,
+            database_auth: None,
             auth_profile: Some(test_auth_profile()),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -860,6 +987,8 @@ mod tests {
                 login_delay_ms: 0,
                 resolve_should_fail: false,
             })),
+            generated_password: None,
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -892,6 +1021,8 @@ mod tests {
                 login_delay_ms: 100,
                 resolve_should_fail: false,
             })),
+            generated_password: None,
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),
@@ -928,6 +1059,8 @@ mod tests {
         let input = PipelineInput {
             profile,
             auth_provider: None,
+            generated_password: None,
+            database_auth: None,
             auth_profile: None,
             resolver: test_resolver(),
             access_manager: Arc::new(FailingAccessManager),
@@ -958,6 +1091,8 @@ mod tests {
                 login_delay_ms: 0,
                 resolve_should_fail: true,
             })),
+            generated_password: None,
+            database_auth: None,
             auth_profile: Some(auth_profile),
             resolver: test_resolver(),
             access_manager: Arc::new(MockAccessManager),

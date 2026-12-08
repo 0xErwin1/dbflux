@@ -51,6 +51,10 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
+#[cfg(feature = "aws")]
+mod rds_iam;
+mod rds_iam_profile;
+use rds_iam_profile::{RdsIam, RdsIamEndpoint, uses_rds_iam};
 mod selected_schema;
 
 use self::selected_schema::SelectedSchemaSession;
@@ -784,6 +788,15 @@ pub static POSTGRES_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                             "use_uri",
                         ),
                         with_help(
+                            dbflux_core::field(
+                                "rds_iam",
+                                "AWS RDS IAM",
+                                FormFieldKind::Checkbox,
+                                "",
+                            ),
+                            "Use the AWS auth profile selected under Access, or the SDK credential chain. Requires verified TLS.",
+                        ),
+                        with_help(
                             field_password(),
                             "via Auth Profile · resolved at runtime, never persisted on disk",
                         ),
@@ -826,12 +839,27 @@ impl DbDriver for PostgresDriver {
         "builtin:postgres".into()
     }
 
+    fn generated_password(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Option<&'static dyn dbflux_core::GeneratedPassword> {
+        uses_rds_iam(profile).then_some(&RdsIam)
+    }
+
     fn connect_with_secrets(
         &self,
         profile: &ConnectionProfile,
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        if uses_rds_iam(profile) {
+            #[cfg(feature = "aws")]
+            return rds_iam::connect(profile);
+            #[cfg(not(feature = "aws"))]
+            return Err(DbError::InvalidProfile(
+                "RDS IAM requires a DBFlux build with AWS support.".into(),
+            ));
+        }
         let config = extract_postgres_config(&profile.config)?;
 
         let password = password.map(|value| value.expose_secret());
@@ -871,6 +899,38 @@ impl DbDriver for PostgresDriver {
         conn.ping()
     }
 
+    fn uri_only_options(&self, values: &FormValues) -> Vec<&'static str> {
+        let Some(uri) = values.get("uri") else {
+            return Vec::new();
+        };
+        if !RdsIamEndpoint::requested_in_uri(uri)
+            && values.get("rds_iam").is_none_or(|v| v != "true")
+        {
+            return Vec::new();
+        }
+        let Some((_, query)) = uri.split_once('?') else {
+            return Vec::new();
+        };
+        ["awsProfile", "awsRegion", "sslrootcert"]
+            .into_iter()
+            .filter(|option| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, _)| key.eq_ignore_ascii_case(option))
+            })
+            .collect()
+    }
+
+    fn connection_form_flags(&self) -> &'static [&'static str] {
+        &["rds_iam"]
+    }
+
+    fn update_uri_flag(&self, uri: &str, flag: &str, checked: bool) -> Option<String> {
+        if flag != "rds_iam" {
+            return None;
+        }
+        RdsIamEndpoint::update_uri_marker(uri, checked)
+    }
+
     fn form_definition(&self) -> &DriverFormDef {
         &POSTGRES_FORM
     }
@@ -902,6 +962,13 @@ impl DbDriver for PostgresDriver {
                 return Err(DbError::InvalidProfile(
                     "Connection URI is required when using URI mode".to_string(),
                 ));
+            }
+
+            if let Some(uri) = uri.as_deref()
+                && (RdsIamEndpoint::requested_in_uri(uri)
+                    || values.get("rds_iam").is_some_and(|v| v == "true"))
+            {
+                RdsIamEndpoint::parse_uri(uri)?;
             }
 
             return Ok(DbConfig::Postgres {
@@ -978,6 +1045,9 @@ impl DbDriver for PostgresDriver {
                 "use_uri".to_string(),
                 if *use_uri { "true" } else { "" }.to_string(),
             );
+            if *use_uri && uri.as_deref().is_some_and(RdsIamEndpoint::requested_in_uri) {
+                values.insert("rds_iam".into(), "true".into());
+            }
             values.insert("uri".to_string(), uri.clone().unwrap_or_default());
             values.insert("host".to_string(), host.clone());
             values.insert("port".to_string(), port.to_string());
@@ -993,9 +1063,10 @@ impl DbDriver for PostgresDriver {
         let port = values.get("port").map(|s| s.as_str()).unwrap_or("5432");
         let user = values.get("user").map(|s| s.as_str()).unwrap_or("");
         let database = values.get("database").map(|s| s.as_str()).unwrap_or("");
+        let rds_iam = values.get("rds_iam").is_some_and(|v| v == "true");
 
         let credentials = if !user.is_empty() {
-            if !password.is_empty() {
+            if !rds_iam && !password.is_empty() {
                 format!(
                     "{}:{}@",
                     urlencoding::encode(user),
@@ -1008,13 +1079,18 @@ impl DbDriver for PostgresDriver {
             String::new()
         };
 
-        Some(format!(
+        let mut uri = format!(
             "postgresql://{}{}:{}/{}",
             credentials,
             uri_host(host),
             port,
             urlencoding::encode(database)
-        ))
+        );
+        if rds_iam {
+            uri.push('?');
+            uri.push_str(RdsIamEndpoint::URI_MARKER);
+        }
+        Some(uri)
     }
 
     fn with_database(&self, config: &DbConfig, database: &str) -> Option<DbConfig> {
@@ -1056,6 +1132,10 @@ impl DbDriver for PostgresDriver {
             .or_else(|| uri.strip_prefix("postgres://"))?;
 
         let mut values = HashMap::new();
+        values.insert(
+            "rds_iam".into(),
+            RdsIamEndpoint::requested_in_uri(uri).to_string(),
+        );
         let (credentials, host_part) = if let Some(at_pos) = stripped.rfind('@') {
             (&stripped[..at_pos], &stripped[at_pos + 1..])
         } else {
@@ -1307,7 +1387,7 @@ where
 fn connect_postgres(
     params: &PostgresConnectParams,
     notices: &NoticeBuffer,
-) -> Result<Client, DbError> {
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
     let ssl_mode = parse_pg_sslmode(params.ssl_mode);
 
     let conn_string = with_client_identity(&with_keyword_sslmode(
@@ -1321,24 +1401,36 @@ fn connect_postgres(
         ssl_mode,
     ));
 
+    connect_with_tls_policy(&conn_string, ssl_mode, params.tls_files, notices, |error| {
+        format_pg_error(error, params.host, params.port)
+    })
+}
+
+/// Cancellation opens a new socket. Retain the connector that established the session
+/// so the cancel packet uses the same trust roots and hostname verification.
+fn connect_with_tls_policy(
+    uri: &str,
+    ssl_mode: PgSslMode,
+    files: &PgTlsFiles,
+    notices: &NoticeBuffer,
+    map_error: impl Fn(&postgres::Error) -> DbError,
+) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
+    let plaintext = || {
+        connect_client(uri, NoTls, notices)
+            .map(|client| (client, None))
+            .map_err(|error| map_error(&error))
+    };
     if ssl_mode == PgSslMode::Disable {
-        return connect_client(&conn_string, NoTls, notices)
-            .map_err(|e| format_pg_error(&e, params.host, params.port));
+        return plaintext();
     }
-
-    let tls = MakeTlsConnector::new(build_tls_connector(
-        ssl_mode.tls_verification(),
-        params.tls_files,
-    )?);
-
-    match connect_client(&conn_string, tls, notices) {
-        Ok(client) => Ok(client),
-        Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
-            log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
-            connect_client(&conn_string, NoTls, notices)
-                .map_err(|e| format_pg_error(&e, params.host, params.port))
+    let tls = MakeTlsConnector::new(build_tls_connector(ssl_mode.tls_verification(), files)?);
+    match connect_client(uri, tls.clone(), notices) {
+        Ok(client) => Ok((client, Some(tls))),
+        Err(error) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&error) => {
+            log::info!("[SSL] TLS negotiation failed ({error}), retrying without TLS (prefer)");
+            plaintext()
         }
-        Err(e) => Err(format_pg_error(&e, params.host, params.port)),
+        Err(error) => Err(map_error(&error)),
     }
 }
 
@@ -1368,41 +1460,10 @@ impl PostgresDriver {
         let (uri, tls_files) = take_uri_tls_files(&uri);
         let notices = NoticeBuffer::default();
 
-        if ssl_mode == PgSslMode::Disable {
-            let mut client = connect_client(&uri, NoTls, &notices)
-                .map_err(|e| format_pg_uri_error(&e, base_uri))?;
-
-            let cancel_token = client.cancel_token();
-            log::info!("[CONNECT] PostgreSQL connection established via URI");
-
-            let selected_schema = SelectedSchemaSession::capture(&mut client);
-
-            return Ok(Box::new(PostgresConnection {
-                client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
-                notices,
-                ssh_tunnel: None,
-                cancel_token,
-                active_query: Arc::new(RwLock::new(None)),
-                cancel_state: Arc::default(),
-                selected_schema,
-            }));
-        }
-
-        let tls = MakeTlsConnector::new(build_tls_connector(
-            ssl_mode.tls_verification(),
-            &tls_files,
-        )?);
-
-        let mut client = match connect_client(&uri, tls, &notices) {
-            Ok(c) => c,
-            Err(e) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&e) => {
-                log::info!("[SSL] TLS negotiation failed ({e}), retrying without TLS (prefer)");
-                connect_client(&uri, NoTls, &notices)
-                    .map_err(|e| format_pg_uri_error(&e, base_uri))?
-            }
-            Err(e) => return Err(format_pg_uri_error(&e, base_uri)),
-        };
-
+        let (mut client, cancel_tls) =
+            connect_with_tls_policy(&uri, ssl_mode, &tls_files, &notices, |error| {
+                format_pg_uri_error(error, base_uri)
+            })?;
         let cancel_token = client.cancel_token();
         log::info!("[CONNECT] PostgreSQL connection established via URI");
 
@@ -1413,6 +1474,7 @@ impl PostgresDriver {
             notices,
             ssh_tunnel: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1432,7 +1494,7 @@ impl PostgresDriver {
         );
 
         let notices = NoticeBuffer::default();
-        let mut client = connect_postgres(params, &notices)?;
+        let (mut client, cancel_tls) = connect_postgres(params, &notices)?;
 
         let cancel_token = client.cancel_token();
         log::info!("Successfully connected to {}:{}", params.host, params.port);
@@ -1444,6 +1506,7 @@ impl PostgresDriver {
             notices,
             ssh_tunnel: None,
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1473,7 +1536,7 @@ impl PostgresDriver {
         let phase_start = Instant::now();
 
         let notices = NoticeBuffer::default();
-        let mut client = connect_postgres(
+        let (mut client, cancel_tls) = connect_postgres(
             &PostgresConnectParams {
                 host: "127.0.0.1",
                 port: local_port,
@@ -1508,6 +1571,7 @@ impl PostgresDriver {
             notices,
             ssh_tunnel: Some(tunnel),
             cancel_token,
+            cancel_tls,
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
@@ -1621,6 +1685,7 @@ pub struct PostgresConnection {
     #[allow(dead_code)]
     ssh_tunnel: Option<SshTunnel>,
     cancel_token: PgCancelToken,
+    cancel_tls: Option<MakeTlsConnector>,
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_state: Arc<CancelState>,
     selected_schema: SelectedSchemaSession,
@@ -1629,6 +1694,7 @@ pub struct PostgresConnection {
 struct PostgresCancelHandle {
     active_query: Arc<RwLock<Option<Uuid>>>,
     cancel_token: PgCancelToken,
+    cancel_tls: Option<MakeTlsConnector>,
     cancel_state: Arc<CancelState>,
 }
 
@@ -1642,7 +1708,12 @@ impl QueryCancelHandle for PostgresCancelHandle {
         // Checked again under the marker: the statement read above may have
         // ended, and a later one must not be cancelled in its place.
         cancel_while_running(&self.active_query, &QueryHandle { id: query_id }, || {
-            send_cancel(&self.cancel_token, &self.cancel_state, query_id)?;
+            send_cancel(
+                &self.cancel_token,
+                self.cancel_tls.as_ref(),
+                &self.cancel_state,
+                query_id,
+            )?;
             log::info!("[CANCEL] PostgreSQL cancel request sent");
             Ok(())
         })
@@ -1677,11 +1748,15 @@ fn running_query_id(active_query: &RwLock<Option<Uuid>>) -> Result<Option<Uuid>,
 /// cancel touched.
 fn send_cancel(
     cancel_token: &PgCancelToken,
+    tls: Option<&MakeTlsConnector>,
     state: &CancelState,
     query_id: Uuid,
 ) -> Result<(), DbError> {
     let send = state.begin_send(query_id);
-    let sent = cancel_token.cancel_query(NoTls);
+    let sent = match tls {
+        Some(tls) => cancel_token.cancel_query(tls.clone()),
+        None => cancel_token.cancel_query(NoTls),
+    };
     state.finish_send(send, sent.is_ok());
 
     sent.map_err(|e| {
@@ -2423,7 +2498,12 @@ impl Connection for PostgresConnection {
         cancel_while_running(&self.active_query, query, || {
             log::info!("[CANCEL] Sending cancel request for query {}", query.id);
 
-            send_cancel(&self.cancel_token, &self.cancel_state, query.id)
+            send_cancel(
+                &self.cancel_token,
+                self.cancel_tls.as_ref(),
+                &self.cancel_state,
+                query.id,
+            )
         })
     }
 
@@ -2431,6 +2511,7 @@ impl Connection for PostgresConnection {
         Arc::new(PostgresCancelHandle {
             active_query: self.active_query.clone(),
             cancel_token: self.cancel_token.clone(),
+            cancel_tls: self.cancel_tls.clone(),
             cancel_state: self.cancel_state.clone(),
         })
     }
@@ -8250,6 +8331,26 @@ mod tests {
             uri,
             "postgresql://test%20user:p%40ss%3Aword@localhost:5432/dbflux"
         );
+    }
+
+    #[test]
+    fn build_uri_preserves_rds_iam_without_copying_a_password() {
+        let driver = PostgresDriver::new();
+        let values = FormValues::from([
+            ("host".into(), "db.example".into()),
+            ("port".into(), "5433".into()),
+            ("database".into(), "app db".into()),
+            ("user".into(), "db reader".into()),
+            ("rds_iam".into(), "true".into()),
+        ]);
+        let uri = driver.build_uri(&values, "previous password").unwrap();
+        assert_eq!(
+            uri,
+            "postgresql://db%20reader@db.example:5433/app%20db?dbfluxAuth=rds-iam"
+        );
+        let fields = driver.parse_uri(&uri).unwrap();
+        assert_eq!(fields.get("rds_iam").map(String::as_str), Some("true"));
+        assert!(super::RdsIamEndpoint::parse_uri(&uri).is_ok());
     }
 
     #[test]

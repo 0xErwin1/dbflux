@@ -11,6 +11,7 @@ Base de datos relacional open-source avanzada.
 
 ## Funcionalidades
 
+- Autenticación IAM de Amazon RDS con tokens generados por el SDK de AWS para cada conexión.
 - Driver relacional de PostgreSQL con ejecución de queries SQL y descubrimiento
   de schema.
 - Consola nativa (`NATIVE_CONSOLE`): las tablas acoplan una consola, y el menú
@@ -142,6 +143,7 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 
 ## Limitaciones
 
+- RDS IAM requiere una compilación con soporte de AWS y TLS con verificación del nombre de host. Admite acceso directo o mediante un túnel AWS SSM. Las conexiones IAM no envían certificado ni clave de cliente. No admiten TLS mutuo y sus URI rechazan `sslcert` y `sslkey`.
 - Una sentencia única con límite de filas que devuelve filas deja de leer al alcanzar el límite: se ejecuta en una transacción que el driver abre y confirma, y obtiene una fila más que el límite mediante un portal, así que el servidor deja de producir filas ahí y el resultado se marca como truncado solo cuando quedan filas. No se informa un error que la sentencia produciría en una fila posterior. Las mutaciones con `RETURNING` completan todos sus efectos. `CALL`, las sentencias dentro de una transacción abierta y los lotes con límite restringen solo la retención, no el trabajo del servidor, el tráfico ni el tiempo. Para detectar una transacción abierta, el driver ejecuta primero `SELECT transaction_timestamp() = statement_timestamp()`, que no produce ningún error.
 - Los límites de filas en métricas e inspectores de instancia se rechazan antes del despacho. Los lotes sin límite conservan su comportamiento previo.
 - Un lote con límite de filas rechaza, antes de ejecutar cualquier sentencia, `PREPARE TRANSACTION`, y un `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` o `COMMIT`/`ROLLBACK` encadenado que sigue a sentencias fuera de una transacción explícita. PostgreSQL los rechaza dentro de su bloque de transacción implícito, mientras que la transacción que abre el driver los aceptaría.

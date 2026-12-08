@@ -1214,6 +1214,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-rds"
+version = "1.148.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f60e1a55ca71b2bcdb0f123c78e28e589e79f882a1fd0f37fac60b362213f564"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-sigv4",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-query",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-smithy-xml",
+ "aws-types",
+ "fastrand",
+ "http 0.2.12",
+ "http 1.4.0",
+ "regex-lite",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "aws-sdk-s3"
 version = "1.146.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3264,6 +3293,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-runtime",
+ "aws-sdk-rds",
  "aws-sdk-secretsmanager",
  "aws-sdk-ssm",
  "aws-sdk-sso",
@@ -3281,6 +3311,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "urlencoding",
  "uuid",
 ]
 
@@ -3569,6 +3600,7 @@ version = "0.13.0-dev.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "dbflux_aws",
  "dbflux_core",
  "dbflux_ssh",
  "dbflux_test_support",
@@ -3578,9 +3610,11 @@ dependencies = [
  "native-tls",
  "postgres",
  "postgres-native-tls",
+ "rustls",
  "ryu",
  "serde_json",
  "tokio",
+ "url",
  "urlencoding",
  "uuid",
 ]

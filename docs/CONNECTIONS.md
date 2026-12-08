@@ -207,6 +207,18 @@ Externally registered RPC auth providers can add more entries here; see
 > **read-only** — you can select them but not edit them here; edit the AWS files
 > directly.
 
+### PostgreSQL on Amazon RDS with IAM
+
+In a build with PostgreSQL and AWS support, select **AWS RDS IAM** under **Main → Authentication**. Enter the real RDS endpoint, database port, database name and IAM-enabled database username. Leave the password empty. On **Access**, select the AWS SSO or shared credentials auth profile to use for signing. With no profile selected for a direct connection, the AWS SDK uses its default credential chain.
+
+For a private endpoint, select **AWS SSM** on **Access** and set its remote port to the database port. The SSM access profile opens the tunnel. It also signs the token unless you select a separate database auth profile or set `awsProfile` in the URI. DBFlux dials the local forwarding port but signs the real RDS endpoint and verifies its TLS hostname. Select **verify-full** to expose the root CA field if you need to supply the RDS CA bundle. IAM always requires verified TLS. The SDK generates a fresh token for each new database connection. Starting an SSM tunnel still uses the existing Session Manager plugin and AWS CLI.
+
+The URI form also accepts the following. Omit `awsProfile` when selecting a DBFlux auth profile. The optional `awsRegion` identifies the region containing the database. Without it, DBFlux uses the region in a standard RDS hostname, then the region configured in the selected auth profile, then the AWS SDK region chain.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
 ### Creating an AWS SSO profile
 
 The form is provider-driven. For AWS SSO you fill:
@@ -242,7 +254,7 @@ opens a login modal:
 
 ### Selecting an Auth Profile per connection
 
-- **Direct mode** — the Auth Profile is *optional*. Use it only to resolve
+- **Direct mode** — the Auth Profile is *optional*. Use it to sign RDS IAM tokens or resolve
   Secret/Parameter/Auth value sources (next section).
 - **SSM mode** — the Auth Profile is **required**.
 - If any field uses a Secret/Parameter value source whose provider is an auth
@@ -470,9 +482,7 @@ switches between them.
   fields are ignored; with it **off**, the fields are used.
 - A password embedded in a URI is extracted and stored separately (in the
   keyring when you save it), not kept in the URI text.
-- When you connect through an SSH/proxy/SSM tunnel, DBFlux always uses the
-  field-based config (rewritten to `127.0.0.1:<local port>`), even if you typed a
-  URI.
+- SSH, proxy and SSM tunnels normally rewrite the field-based config to the local forwarding address. With RDS IAM over SSM, DBFlux retains the endpoint from the fields or URI for signing and TLS verification and uses the local port only for the socket.
 
 ---
 

@@ -220,6 +220,18 @@ aquí; ver [RPC Services](RPC_SERVICES_CONFIG.md).
 > como **de solo lectura** — puedes seleccionarlos pero no editarlos aquí; edita
 > los archivos de AWS directamente.
 
+### PostgreSQL en Amazon RDS con IAM
+
+En una compilación con PostgreSQL y AWS, activa **AWS RDS IAM** en **Main → Authentication**. Introduce el endpoint real de RDS, el puerto, la base de datos y el usuario de PostgreSQL habilitado para IAM. Deja la contraseña vacía. En **Access**, selecciona el perfil de AWS SSO o de credenciales compartidas para firmar el token. En una conexión directa sin perfil, el SDK de AWS usa su cadena predeterminada de credenciales.
+
+Para un endpoint privado, selecciona **AWS SSM** en **Access** y usa el puerto de la base de datos como puerto remoto. El perfil de acceso SSM abre el túnel y firma el token, salvo que selecciones otro perfil para la base de datos o indiques `awsProfile` en la URI. DBFlux conecta al puerto local del túnel y usa el endpoint real para firmar el token y verificar el nombre de host TLS. IAM siempre verifica TLS. Selecciona **verify-full** para especificar el archivo de CA de RDS si lo necesitas. El SDK genera un token para cada conexión nueva. El túnel SSM sigue requiriendo la CLI de AWS y el complemento Session Manager.
+
+En modo URI puedes usar el siguiente ejemplo. Omite `awsProfile` si seleccionas un perfil de autenticación de DBFlux. El parámetro opcional `awsRegion` indica la región de la base de datos. Si se omite, DBFlux busca la región en el nombre de host estándar de RDS, después en el perfil de autenticación seleccionado y, por último, en la cadena de regiones del SDK de AWS.
+
+```text
+postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
+```
+
 ### Crear un perfil AWS SSO
 
 El formulario está guiado por el provider. Para AWS SSO rellenas:
@@ -256,7 +268,7 @@ DBFlux abre un modal de login:
 
 ### Seleccionar un Auth Profile por conexión
 
-- **Modo Direct** — el Auth Profile es *opcional*. Se usa solo para resolver
+- **Modo Direct** — el Auth Profile es *opcional*. Se usa para firmar tokens de RDS IAM o resolver
   fuentes de valores Secret/Parameter/Auth (siguiente sección).
 - **Modo SSM** — el Auth Profile es **obligatorio**.
 - Si algún campo usa una fuente de valores Secret/Parameter cuyo provider es un
@@ -496,9 +508,7 @@ interruptor **Use URI** en la pestaña Main alterna entre ambos.
   campos.
 - Una contraseña embebida en una URI se extrae y se guarda por separado (en el
   keyring al guardarla), no se conserva en el texto de la URI.
-- Al conectar a través de un túnel SSH/proxy/SSM, DBFlux siempre usa la
-  configuración basada en campos (reescrita a `127.0.0.1:<local port>`), incluso
-  si escribiste una URI.
+- En conexiones por túnel SSH, proxy o SSM, DBFlux usa los campos con el destino local del túnel. Con RDS IAM por SSM conserva el endpoint original de la URI o los campos para firmar el token y verificar TLS, y usa el puerto local solo para abrir el socket.
 
 ---
 

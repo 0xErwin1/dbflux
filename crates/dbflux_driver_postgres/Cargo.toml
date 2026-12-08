@@ -9,7 +9,11 @@ repository.workspace = true
 homepage.workspace = true
 license.workspace = true
 
+[features]
+aws = ["dep:dbflux_aws"]
+
 [dependencies]
+dbflux_aws = { workspace = true, optional = true, features = ["rds-iam"] }
 dbflux_core = { path = "../dbflux_core" }
 dbflux_ssh = { path = "../dbflux_ssh" }
 async-trait = { workspace = true }
@@ -22,10 +26,12 @@ postgres = { version = "0.19", features = ["with-chrono-0_4", "with-serde_json-1
 postgres-native-tls = "0.5"
 ryu = "1"
 serde_json = { workspace = true }
-urlencoding = "2"
+url.workspace = true
+urlencoding.workspace = true
 uuid = { workspace = true }
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tokio.workspace = true
 dbflux_test_support.workspace = true
 

@@ -1555,24 +1555,7 @@ impl ConnectionManagerWindow {
     ) -> bool {
         match self.form_focus {
             FormFocus::UseUri => {
-                let use_uri = self
-                    .form
-                    .checkbox_states
-                    .get("use_uri")
-                    .copied()
-                    .unwrap_or(false);
-
-                if use_uri != forward {
-                    self.form
-                        .checkbox_states
-                        .insert("use_uri".to_string(), forward);
-
-                    if forward {
-                        self.sync_fields_to_uri(window, cx);
-                    } else {
-                        self.sync_uri_to_fields(window, cx);
-                    }
-                }
+                self.set_uri_mode(forward, window, cx);
                 true
             }
             FormFocus::MainExtra(index) => self.step_main_extra_choice(index, forward),
@@ -2422,16 +2405,7 @@ impl ConnectionManagerWindow {
                     .get("use_uri")
                     .copied()
                     .unwrap_or(false);
-                let new_value = !current;
-                self.form
-                    .checkbox_states
-                    .insert("use_uri".to_string(), new_value);
-
-                if new_value {
-                    self.sync_fields_to_uri(window, cx);
-                } else {
-                    self.sync_uri_to_fields(window, cx);
-                }
+                self.set_uri_mode(!current, window, cx);
             }
             FormFocus::PasswordSave => {
                 if self
@@ -2651,7 +2625,7 @@ impl ConnectionManagerWindow {
                             .get(&field.id)
                             .copied()
                             .unwrap_or(false);
-                        self.form.checkbox_states.insert(field.id.clone(), !checked);
+                        self.set_driver_checkbox(&field.id, !checked, window, cx);
                     }
                     FormFieldKind::Select { .. } => {
                         self.step_main_extra_choice(index, true);

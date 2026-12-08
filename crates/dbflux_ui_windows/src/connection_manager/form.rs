@@ -29,6 +29,7 @@ const PRIMARY_PASSWORD_SAVE_ERROR: &str =
 fn may_delete_unseen(stored: StoredPassword, what: &str, profile: &ConnectionProfile) -> bool {
     match stored {
         StoredPassword::Known => true,
+        StoredPassword::Skipped => false,
         StoredPassword::Loading | StoredPassword::Unreadable => {
             log::warn!(
                 "Keeping the saved {what} for profile {}: the keyring had not been read when \
@@ -263,7 +264,11 @@ impl ConnectionManagerWindow {
             }
         }
 
-        let uses_dynamic_auth_sources = self.collect_value_refs(cx).values().any(|value_ref| {
+        let retained_refs = self
+            .build_profile(cx)
+            .map(|p| p.value_refs)
+            .unwrap_or_else(|| self.collect_value_refs(cx));
+        let uses_dynamic_auth_sources = retained_refs.values().any(|value_ref| {
             matches!(
                 value_ref,
                 ValueRef::Secret { .. } | ValueRef::Parameter { .. } | ValueRef::Auth { .. }
@@ -476,6 +481,11 @@ impl ConnectionManagerWindow {
         profile.value_refs = self.collect_value_refs(cx);
         profile.settings_overrides = self.collect_connection_overrides(cx);
         profile.connection_settings = self.collect_connection_settings(cx);
+        let driver = self.form.selected_driver.as_ref()?;
+        driver.apply_profile_flags(
+            &mut profile,
+            &self.collect_form_values(driver.form_definition(), cx),
+        );
         profile.hook_bindings = self.collect_hook_bindings(cx);
         profile.mcp_governance = self.collect_mcp_governance(cx);
 
@@ -961,7 +971,8 @@ impl ConnectionManagerWindow {
                                 .spawn(async move {
                                     let mut profile = pipeline_output.resolved_profile;
                                     if pipeline_output.access_handle.is_tunneled() {
-                                        profile.config.redirect_to_tunnel(
+                                        driver.redirect_to_tunnel(
+                                            &mut profile,
                                             pipeline_output.access_handle.local_port(),
                                         );
                                     }
@@ -3814,6 +3825,21 @@ mod tests {
 
         cx.simulate_keystrokes(window.into(), "right");
         assert!(uses_uri(&mut cx), "Right picks Connection URI");
+        window
+            .update(&mut cx, |manager, _, cx| {
+                let uri = manager
+                    .form
+                    .driver_inputs
+                    .get("uri")
+                    .unwrap()
+                    .read(cx)
+                    .value();
+                assert_eq!(
+                    uri.as_ref(),
+                    "postgresql://postgres@localhost:5432/postgres"
+                );
+            })
+            .unwrap();
         assert_eq!(
             window
                 .update(&mut cx, |manager, _, _| manager.form_focus)
@@ -4076,6 +4102,260 @@ mod tests {
         window
             .update(&mut cx, |_, window, _| window.remove_window())
             .log_err();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_can_be_enabled_and_reopened_in_the_postgres_form() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, _, _| {
+            let index = manager.main_extra_stops().iter().position(|stop| matches!(stop, super::super::MainExtraStop::DriverField(field) if field.id == "rds_iam")).expect("RDS IAM keyboard stop");
+            manager.form_focus = FormFocus::MainExtra(index as u8);
+        }).unwrap();
+        cx.simulate_keystrokes(form.into(), "enter");
+        let (state, profile) = form
+            .update(&mut cx, |manager, window, cx| {
+                manager.set_uri_mode(true, window, cx);
+                let uri = manager
+                    .form
+                    .driver_inputs
+                    .get("uri")
+                    .unwrap()
+                    .read(cx)
+                    .value();
+                assert!(uri.ends_with("?dbfluxAuth=rds-iam"));
+                manager.set_uri_mode(false, window, cx);
+                (
+                    manager.app_state.clone(),
+                    manager.build_profile(cx).unwrap(),
+                )
+            })
+            .unwrap();
+
+        assert!(!profile.save_password);
+        let edit = open_edit_profile_window(state, profile, &mut cx);
+        edit.update(&mut cx, |manager, window, cx| {
+            let profile = manager.build_profile(cx).unwrap();
+            assert!(
+                manager
+                    .form
+                    .selected_driver
+                    .as_ref()
+                    .unwrap()
+                    .generated_password(&profile)
+                    .is_some()
+            );
+            manager.set_uri_mode(true, window, cx);
+            let uri_input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            uri_input.update(cx, |input, cx| {
+                let uri = input.value();
+                input.set_value(
+                    uri.strip_suffix("?dbfluxAuth=rds-iam").unwrap().to_owned(),
+                    window,
+                    cx,
+                );
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn switching_to_uri_preserves_tls_options_when_the_fields_match() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, window, cx| {
+            manager.set_uri_mode(true, window, cx);
+            let input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            let uri =
+                "postgres://reader@db.example/app?sslmode=verify-full&application_name=reports";
+            input.update(cx, |state, cx| state.set_value(uri, window, cx));
+            manager.set_uri_mode(false, window, cx);
+            manager.set_uri_mode(true, window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), uri);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_checkbox_edits_only_its_uri_option() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, window, cx| {
+            manager.set_uri_mode(true, window, cx);
+            let input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            let uri = "postgres://db%20reader@db.example:5433/app?awsRegion=us-east-1&DBFLUX%41uth=RDS-IAM&sslrootcert=%2Ftmp%2Fca.pem";
+            input.update(cx, |state, cx| state.set_value(uri, window, cx));
+            manager.sync_uri_to_fields(window, cx);
+            manager.set_driver_checkbox("rds_iam", false, window, cx);
+            let plain = "postgres://db%20reader@db.example:5433/app?awsRegion=us-east-1&sslrootcert=%2Ftmp%2Fca.pem";
+            assert_eq!(input.read(cx).value().as_ref(), plain);
+            let edited = plain.replace("/app?", "/other?");
+            input.update(cx, |state, cx| state.set_value(edited.clone(), window, cx));
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+            manager.set_driver_checkbox("rds_iam", true, window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), format!("{edited}&dbfluxAuth=rds-iam"));
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_uri_only_options_survive_fields_switch_and_reopening_with_ssm() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let app_state = test_app_state(
+            &mut cx,
+            SecretStoreFixture::new(PasswordSaveOutcome::Success),
+        );
+        let ssm_id = uuid::Uuid::new_v4();
+        let mut profile = postgres_profile("IAM reader");
+        let original_uri = "postgres://reader@db.example/app?dbfluxAuth=rds-iam&awsProfile=reader&awsRegion=eu-west-1";
+        if let DbConfig::Postgres { uri, use_uri, .. } = &mut profile.config {
+            *use_uri = true;
+            *uri = Some(original_uri.into());
+        }
+        profile.access_kind = Some(dbflux_core::AccessKind::Managed {
+            provider: "aws-ssm".into(),
+            params: [
+                ("instance_id".into(), "i-test".into()),
+                ("region".into(), "eu-west-1".into()),
+                ("remote_port".into(), "5432".into()),
+                ("auth_profile_id".into(), ssm_id.to_string()),
+            ]
+            .into(),
+        });
+        cx.update(dbflux_ui_base::keymap::init_keymap);
+        let form = open_untouched_edit_window(app_state, profile, &mut cx);
+        let mut visual = gpui::VisualTestContext::from_window(form.into(), &cx);
+        visual.run_until_parked();
+        let fields = visual
+            .debug_bounds("segmented-enter-as-fields")
+            .expect("Fields segment");
+        visual.simulate_click(fields.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        form.update(&mut cx, |manager, window, cx| {
+            assert!(
+                manager
+                    .validation_errors
+                    .iter()
+                    .any(|error| error.contains("awsRegion"))
+            );
+            manager.validation_errors.clear();
+            manager.form_focus = FormFocus::UseUri;
+            manager.edit_state = EditState::Navigating;
+            window.focus(&manager.focus_handle, cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(form.into(), "left");
+        form.update(&mut cx, |manager, _, cx| {
+            assert_eq!(manager.access.selected_ssm_auth_profile_id, Some(ssm_id));
+            assert!(manager.validation_errors.iter().any(|e| e.contains("awsProfile") && e.contains("awsRegion")));
+            let rebuilt = manager.build_profile(cx).unwrap();
+            assert_eq!(rebuilt.auth_profile_id, None);
+            assert!(matches!(rebuilt.config, DbConfig::Postgres { use_uri: true, uri: Some(uri), .. } if uri == original_uri));
+            assert!(matches!(rebuilt.access_kind, Some(dbflux_core::AccessKind::Managed { params, .. }) if params.get("auth_profile_id") == Some(&ssm_id.to_string())));
+        }).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_uri_edit_preserves_iam_and_an_unread_keyring_entry() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = postgres_profile("IAM reader");
+        if let DbConfig::Postgres { uri, use_uri, .. } = &mut profile.config {
+            *use_uri = true;
+            *uri = Some("postgres://reader@db.example/app?dbfluxAuth=rds-iam".into());
+        }
+        fixture.seed(&profile, "previous password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        let form = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        form.update(&mut cx, |manager, window, cx| {
+            assert_eq!(manager.form.stored_password, StoredPassword::Skipped);
+            assert_eq!(
+                manager.password_placeholder(true, cx),
+                manager.secret_field_label(cx)
+            );
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+            let uri_input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            uri_input.update(cx, |input, cx| {
+                input.set_value("postgres://reader@db.example/app", window, cx)
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+            manager.form.checkbox_states.insert("rds_iam".into(), true);
+            uri_input.update(cx, |input, cx| {
+                input.set_value("postgres://reader@db.example/other", window, cx)
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+            uri_input.update(cx, |input, cx| {
+                input.set_value(
+                    "postgres://reader@db.example/app?dbfluxAuth=rds-iam",
+                    window,
+                    cx,
+                )
+            });
+            manager.set_uri_mode(false, window, cx);
+            manager
+                .form
+                .driver_inputs
+                .get("database")
+                .unwrap()
+                .update(cx, |input, cx| {
+                    input.set_value("renamed", window, cx);
+                });
+            manager.sync_fields_to_uri(window, cx);
+            manager.set_uri_mode(true, window, cx);
+            assert!(
+                uri_input
+                    .read(cx)
+                    .value()
+                    .ends_with("/renamed?dbfluxAuth=rds-iam")
+            );
+            manager.set_uri_mode(false, window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+            manager
+                .form
+                .password_value_source_selector
+                .update(cx, |selector, cx| {
+                    selector.set_value_ref(
+                        Some(&ValueRef::secret("aws", "ignored", None)),
+                        window,
+                        cx,
+                    );
+                });
+            assert!(
+                manager.validate_form(true, cx),
+                "{:?}",
+                manager.validation_errors
+            );
+            let rebuilt = manager.build_profile(cx).unwrap();
+            assert!(
+                manager
+                    .form
+                    .selected_driver
+                    .as_ref()
+                    .unwrap()
+                    .generated_password(&rebuilt)
+                    .is_some()
+            );
+            assert!(!rebuilt.value_refs.contains_key("password"));
+            manager.save_profile(window, cx);
+        })
+        .unwrap();
+        assert_eq!(
+            fixture.saved(&profile).as_deref(),
+            Some("previous password")
+        );
+        assert!(window_is_closed(&form, &mut cx));
     }
 
     /// The read-only toggle is a ring stop: Enter flips it, the saved profile

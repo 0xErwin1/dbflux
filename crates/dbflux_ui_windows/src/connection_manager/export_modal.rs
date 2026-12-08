@@ -842,7 +842,7 @@ impl ExportBundleModal {
             .find(|p| p.id == profile_id)?
             .clone();
         let driver = state.driver_for_profile(&profile)?;
-        let values = driver.extract_values(&profile.config);
+        let values = driver.extract_profile_values(&profile);
 
         let mut auth_profiles: Vec<dbflux_core::AuthProfile> = Vec::new();
         let mut aws_references: Vec<AwsRef> = Vec::new();

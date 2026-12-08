@@ -49,7 +49,7 @@ use crate::access_write::{
     AuthWriteOutcome, AuthWriteTicket, PendingAuthWrite, ProfileAudit, ProfileRow, ProfileSave,
     ProfileWriteOutcome, ProfileWriteTicket,
 };
-use crate::auth_provider_registry::{AuthProviderRegistry, RegistryAuthProviderWrapper};
+use crate::auth_provider_registry::AuthProviderRegistry;
 use crate::config_loader::AuthProfileRow;
 use crate::config_loader::EditableGlobalHook;
 use crate::rpc_services::ExternalDriverDiagnostic;
@@ -796,9 +796,9 @@ impl AppState {
             .profiles
             .iter()
             .find(|profile| profile.id == profile_id)?;
-        let driver_requires_password = self
-            .driver_for_profile(profile)
-            .is_some_and(|driver| driver.requires_password());
+        let driver_requires_password = self.driver_for_profile(profile).is_some_and(|driver| {
+            driver.requires_password() && driver.generated_password(profile).is_none()
+        });
 
         profile
             .requires_password_prompt(driver_requires_password)
@@ -1317,6 +1317,12 @@ impl AppState {
         &self,
         profile: &ConnectionProfile,
     ) -> Result<Option<SecretString>, dbflux_core::DbError> {
+        if self
+            .driver_for_profile(profile)
+            .is_some_and(|d| d.generated_password(profile).is_some())
+        {
+            return Ok(None);
+        }
         self.facade.secrets.get_password(profile)
     }
 
@@ -3733,7 +3739,7 @@ impl AppState {
 
     pub fn build_pipeline_input_for_profile(
         &self,
-        profile: ConnectionProfile,
+        mut profile: ConnectionProfile,
         cancel: CancelToken,
     ) -> Result<dbflux_core::PipelineInput, String> {
         let selected_auth_profile_id = profile
@@ -3747,15 +3753,10 @@ impl AppState {
             })
             .or(profile.auth_profile_id);
 
-        let selected_auth_profile = selected_auth_profile_id.and_then(|auth_id| {
-            self.list_auth_profiles()
-                .into_iter()
-                .find(|p| p.id == auth_id && p.enabled)
-        });
-
-        let auth_profile =
-            selected_auth_profile.or_else(|| self.infer_auth_profile_for_connection(&profile));
-
+        let profiles = self.list_auth_profiles();
+        let auth_profile = selected_auth_profile_id
+            .and_then(|id| profiles.iter().find(|p| p.id == id && p.enabled).cloned())
+            .or_else(|| self.infer_auth_profile_for_connection(&profile));
         let uses_managed_access = matches!(
             profile.access_kind,
             Some(dbflux_core::access::AccessKind::Managed { .. })
@@ -3792,37 +3793,26 @@ impl AppState {
             );
         }
 
-        let (auth_profile, auth_provider): (
-            Option<dbflux_core::auth::AuthProfile>,
-            Option<Box<dyn dbflux_core::auth::DynAuthProvider>>,
-        ) = if let Some(profile) = auth_profile {
-            let provider = self
-                .auth_provider_registry
-                .get(&profile.provider_id)
-                .ok_or_else(|| {
-                    format!("Auth provider '{}' is not available", profile.provider_id)
-                })?;
-
-            let profile_registry_snapshot: Vec<dbflux_core::auth::AuthProfile> =
-                self.list_auth_profiles();
-            let expanded = dbflux_core::auth::expand_auth_profile_refs(
-                &profile,
-                provider.form_def(),
-                &|target_id| {
-                    profile_registry_snapshot
-                        .iter()
-                        .find(|p| p.id == *target_id)
-                        .cloned()
-                },
-            );
-
-            (
-                Some(expanded),
-                Some(RegistryAuthProviderWrapper::boxed(provider)),
-            )
-        } else {
-            (None, None)
+        let resolve = |auth: dbflux_core::AuthProfile| {
+            let provider = self.auth_provider_registry.get(&auth.provider_id);
+            dbflux_core::pipeline::PipelineAuth::resolve(auth, &profiles, provider)
         };
+        let generated_password = self
+            .driver_for_profile(&profile)
+            .and_then(|driver| driver.generated_password(&profile));
+        let database_auth = if let Some(auth) = generated_password {
+            auth.bind_auth_profile(&mut profile, auth_profile.as_ref(), &profiles)
+                .map_err(|error| error.to_string())?
+                .map(resolve)
+                .transpose()?
+        } else {
+            None
+        };
+        let (auth_profile, auth_provider) = auth_profile
+            .map(resolve)
+            .transpose()?
+            .map(|auth| (auth.profile, auth.provider))
+            .unzip();
 
         let cache = Arc::new(dbflux_core::values::ValueCache::new(
             std::time::Duration::from_secs(300),
@@ -3833,7 +3823,7 @@ impl AppState {
         #[cfg(feature = "aws")]
         let aws_profile_name = auth_profile
             .as_ref()
-            .and_then(|p| p.fields.get("profile_name").cloned());
+            .and_then(|profile| profile.fields.get("profile_name").cloned());
 
         let ssh_tunnels = self
             .facade
@@ -3881,6 +3871,8 @@ impl AppState {
             profile,
             auth_provider,
             auth_profile,
+            database_auth,
+            generated_password,
             resolver,
             access_manager,
             cancel,

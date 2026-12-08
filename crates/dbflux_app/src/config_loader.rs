@@ -2131,6 +2131,7 @@ fn load_profile(
         kind: dto.kind.as_ref().and_then(|k| str_to_db_kind(k)),
         driver_id: dto.driver_id,
         config,
+        runtime: Default::default(),
         save_password: dto.save_password,
         settings_overrides,
         connection_settings,

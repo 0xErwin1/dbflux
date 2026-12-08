@@ -24,7 +24,7 @@ bitflags = "2.10.0"
 tree-sitter = "0.26"
 tree-sitter-sequel = "0.3"
 sqlformat = { workspace = true }
-urlencoding = "2"
+urlencoding.workspace = true
 tempfile = "3"
 secrecy = "0.10"
 async-trait = { workspace = true }

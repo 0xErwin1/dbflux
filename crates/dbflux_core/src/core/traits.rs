@@ -327,6 +327,70 @@ pub trait DbDriver: Send + Sync {
     /// hardcoding driver-specific logic.
     fn form_definition(&self) -> &DriverFormDef;
 
+    /// Main-form checkbox IDs stored per connection alongside driver settings.
+    /// These are not global driver defaults.
+    fn connection_form_flags(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Edit one checkbox's marker in a user-entered URI. Return the updated URI
+    /// only when the driver recognizes the flag and the text needs to change.
+    fn update_uri_flag(&self, _uri: &str, _flag: &str, _checked: bool) -> Option<String> {
+        None
+    }
+
+    /// Authentication supplied by the driver for this specific connection.
+    fn generated_password(
+        &self,
+        _profile: &ConnectionProfile,
+    ) -> Option<&'static dyn crate::GeneratedPassword> {
+        None
+    }
+
+    /// Drivers that generate passwords retain the remote endpoint for authentication
+    /// and use the runtime tunnel port to reach it.
+    fn redirect_to_tunnel(&self, profile: &mut ConnectionProfile, port: u16) {
+        if self.generated_password(profile).is_some() {
+            profile.runtime.tunnel_port = Some(port);
+        } else {
+            profile.config.redirect_to_tunnel(port);
+        }
+    }
+
+    /// URI options that would be lost on switching this form to individual fields.
+    fn uri_only_options(&self, _values: &FormValues) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    fn extract_profile_values(&self, profile: &ConnectionProfile) -> FormValues {
+        let mut values = self.extract_values(&profile.config);
+        if let Some(settings) = &profile.connection_settings {
+            for &key in self.connection_form_flags() {
+                if let Some(value) = settings.get(key) {
+                    values.insert(key.into(), value.clone());
+                }
+            }
+        }
+        values
+    }
+
+    fn apply_profile_flags(&self, profile: &mut ConnectionProfile, values: &FormValues) {
+        for &key in self.connection_form_flags() {
+            if values.get(key).is_some_and(|v| v == "true") {
+                profile
+                    .connection_settings
+                    .get_or_insert_with(Default::default)
+                    .insert(key.into(), "true".into());
+            } else if let Some(settings) = &mut profile.connection_settings {
+                settings.remove(key);
+            }
+        }
+        if self.generated_password(profile).is_some() {
+            profile.save_password = false;
+            profile.value_refs.remove("password");
+        }
+    }
+
     /// Stable identifier for this driver in config and settings maps.
     ///
     /// Built-in drivers return `"builtin:<name>"` (e.g. `"builtin:redis"`).

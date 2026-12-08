@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use dbflux_core::access::{AccessHandle, AccessKind, AccessManager};
-use dbflux_core::auth::SharedDynAuthProvider;
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::values::{CompositeValueResolver, ValueCache, ValueRef};
 use dbflux_core::{
@@ -1393,13 +1392,9 @@ impl McpConnectionFactory {
         // profile that routes through the pipeline (auth profile, access kind, value
         // refs) but stores its password in the OS keyring would otherwise connect
         // with no password at all. The GUI applies the same fallback.
-        let keyring_password = DbFluxServer::resolve_profile_secrets(
-            &self.state,
-            &profile,
-            driver.requires_password(),
-        )?
-        .password;
-        let pipeline_input = self.build_pipeline_input(profile).await?;
+        let keyring_password =
+            DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?.password;
+        let pipeline_input = self.build_pipeline_input(profile, driver.as_ref()).await?;
         let cancel = pipeline_input.cancel.clone();
         let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
         let pipeline_output = run_with_stage_deadline(
@@ -1415,9 +1410,7 @@ impl McpConnectionFactory {
         let access_handle = pipeline_output.access_handle;
 
         if access_handle.is_tunneled() {
-            profile
-                .config
-                .redirect_to_tunnel(access_handle.local_port());
+            driver.redirect_to_tunnel(&mut profile, access_handle.local_port());
         }
 
         let hook_profile = profile.clone();
@@ -1486,11 +1479,8 @@ impl McpConnectionFactory {
         driver: Arc<dyn dbflux_core::DbDriver>,
         profile: dbflux_core::ConnectionProfile,
     ) -> Result<Arc<CachedConnection>, String> {
-        let resolved_secrets = DbFluxServer::resolve_profile_secrets(
-            &self.state,
-            &profile,
-            driver.requires_password(),
-        )?;
+        let resolved_secrets =
+            DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?;
         let password = resolved_secrets.password;
         let ssh_secret = resolved_secrets.ssh_secret;
         let connection_key_for_error = connection_key.clone();
@@ -1547,7 +1537,8 @@ impl McpConnectionFactory {
 
     async fn build_pipeline_input(
         &self,
-        profile: dbflux_core::ConnectionProfile,
+        mut profile: dbflux_core::ConnectionProfile,
+        driver: &dyn dbflux_core::DbDriver,
     ) -> Result<PipelineInput, String> {
         let selected_auth_profile_id = profile
             .access_kind
@@ -1560,17 +1551,10 @@ impl McpConnectionFactory {
             })
             .or(profile.auth_profile_id);
 
-        let auth_profile = {
-            let auth_profiles = self.state.auth_profile_manager.read().await;
-            selected_auth_profile_id.and_then(|auth_id| {
-                auth_profiles
-                    .items
-                    .iter()
-                    .find(|profile| profile.id == auth_id && profile.enabled)
-                    .cloned()
-            })
-        };
-
+        let profiles = self.state.auth_profile_manager.read().await.items.clone();
+        let auth_profile = selected_auth_profile_id
+            .and_then(|id| profiles.iter().find(|p| p.id == id && p.enabled))
+            .cloned();
         let uses_managed_access = matches!(profile.access_kind, Some(AccessKind::Managed { .. }));
         if uses_managed_access && auth_profile.is_none() {
             return Err(
@@ -1601,35 +1585,28 @@ impl McpConnectionFactory {
             );
         }
 
-        let (auth_profile, auth_provider) = if let Some(profile) = auth_profile {
+        let resolve = |auth: dbflux_core::AuthProfile| {
             let provider = self
                 .state
                 .auth_provider_registry
-                .get(&profile.provider_id)
-                .cloned()
-                .ok_or_else(|| {
-                    format!("Auth provider '{}' is not available", profile.provider_id)
-                })?;
-
-            let profile_registry_snapshot: Vec<dbflux_core::auth::AuthProfile> = {
-                let manager = self.state.auth_profile_manager.read().await;
-                manager.items.clone()
-            };
-            let expanded = dbflux_core::auth::expand_auth_profile_refs(
-                &profile,
-                provider.form_def(),
-                &|target_id| {
-                    profile_registry_snapshot
-                        .iter()
-                        .find(|p| p.id == *target_id)
-                        .cloned()
-                },
-            );
-
-            (Some(expanded), Some(SharedDynAuthProvider::boxed(provider)))
-        } else {
-            (None, None)
+                .get(&auth.provider_id)
+                .cloned();
+            dbflux_core::pipeline::PipelineAuth::resolve(auth, &profiles, provider)
         };
+        let generated_password = driver.generated_password(&profile);
+        let database_auth = if let Some(auth) = generated_password {
+            auth.bind_auth_profile(&mut profile, auth_profile.as_ref(), &profiles)
+                .map_err(|error| error.to_string())?
+                .map(resolve)
+                .transpose()?
+        } else {
+            None
+        };
+        let (auth_profile, auth_provider) = auth_profile
+            .map(resolve)
+            .transpose()?
+            .map(|auth| (auth.profile, auth.provider))
+            .unzip();
 
         let mut resolver = CompositeValueResolver::new(Arc::new(ValueCache::new(
             std::time::Duration::from_secs(300),
@@ -1654,6 +1631,8 @@ impl McpConnectionFactory {
             profile,
             auth_provider,
             auth_profile,
+            database_auth,
+            generated_password,
             resolver,
             access_manager,
             cancel: CancelToken::new(),
@@ -1856,12 +1835,12 @@ impl DbFluxServer {
     fn resolve_profile_secrets(
         state: &ServerState,
         profile: &dbflux_core::ConnectionProfile,
-        driver_requires_password: bool,
+        driver: &dyn dbflux_core::DbDriver,
     ) -> Result<ResolvedSecrets, String> {
-        let password = if profile.save_password {
+        let password = if profile.save_password && driver.generated_password(profile).is_none() {
             let stored = dbflux_core::keyring_password_for_connect(
                 profile,
-                driver_requires_password,
+                driver.requires_password(),
                 state.secret_manager.get_password(profile),
             )
             .map_err(|error| format!("Profile '{}': {error}", profile.name))?;

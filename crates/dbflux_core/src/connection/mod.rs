@@ -13,7 +13,9 @@ pub(crate) mod metric_catalog;
 pub use metric_catalog::{
     DimensionFilter, MetricCatalog, MetricCatalogPage, MetricDescriptor, MetricNamespace,
 };
+mod generated_password;
 pub(crate) mod profile;
+pub use generated_password::{ConnectionRuntime, GeneratedPassword};
 pub mod profile_manager;
 pub(crate) mod proxy;
 pub mod proxy_manager;

@@ -3,6 +3,8 @@ mod auth;
 mod config;
 mod edit;
 mod parameters;
+#[cfg(feature = "rds-iam")]
+pub mod rds_iam;
 mod secrets;
 
 pub use accounts::{
@@ -11,8 +13,8 @@ pub use accounts::{
 };
 pub use auth::{
     AwsSharedCredentialsAuthProvider, AwsSsoAuthProvider, AwsSsoSessionAuthProvider,
-    SsoLoginHandle, abort_sso_login, login_sso_blocking, start_sso_login_blocking,
-    wait_for_sso_session_blocking,
+    SsoLoginHandle, abort_sso_login, aws_profile_name, login_sso_blocking,
+    start_sso_login_blocking, wait_for_sso_session_blocking,
 };
 pub use config::{
     AwsProfileInfo, CachedAwsConfig, append_aws_shared_credentials_profile, append_aws_sso_profile,

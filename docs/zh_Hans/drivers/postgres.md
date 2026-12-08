@@ -11,6 +11,7 @@
 
 ## 功能
 
+- 支持 Amazon RDS IAM 认证，由 AWS SDK 为每个新连接生成令牌。
 - PostgreSQL 关系型驱动程序，支持 SQL 查询执行与 Schema 发现。
 - 原生控制台（`NATIVE_CONSOLE`）：表会停靠一个控制台，数据库在侧边栏中的菜单也可以在单独的标签页中打开一个控制台；它通过 `Connection::execute` 一次运行一行 SQL 语句，并使用编辑器的校验、危险查询确认、审计记录和查询历史。该驱动会执行 `QueryRequest::limit`（`REQUEST_ROW_LIMIT`），因此控制台命令会带上编辑器的行数上限。
 - 支持 schema、表、视图、索引、外键、CHECK 约束、唯一约束与自定义类型。
@@ -66,6 +67,7 @@
 
 ## 限制
 
+- RDS IAM 需要支持 AWS 的构建以及验证主机名的 TLS，仅支持直连或通过 AWS SSM 隧道连接。IAM 连接不发送客户端证书或密钥，不支持双向 TLS，且 IAM URI 不接受 `sslcert` 和 `sslkey`。
 - 带行数限制且返回行的单条语句会在达到上限时停止读取：它在驱动自行开启并提交的事务中运行，通过 portal 多获取一行，因此服务器在此停止生成行，且只有确实还有剩余行时结果才会被标记为已截断。语句在后续行中才会产生的错误不会被报告。带 `RETURNING` 的变更操作仍会完成所有效果。`CALL`、已打开事务中的语句以及带行数限制的批次只限制保留的数据，不限制服务器工作量、网络流量或执行时间。为检测已打开的事务，驱动会先运行 `SELECT transaction_timestamp() = statement_timestamp()`，该查询不会产生错误。
 - 实例指标和检查器不支持行数限制，请求会在分派前被拒绝。无限制批次保留原有行为。
 - 带行数限制的批次会在执行任何语句之前拒绝 `PREPARE TRANSACTION`，以及位于显式事务之外的语句之后的 `SAVEPOINT`、`RELEASE`、`ROLLBACK TO` 或带链的 `COMMIT`/`ROLLBACK`。PostgreSQL 会在其隐式事务块中拒绝这些语句，而驱动程序开启的事务会接受它们。
