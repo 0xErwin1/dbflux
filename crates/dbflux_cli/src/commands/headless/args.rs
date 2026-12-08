@@ -23,9 +23,11 @@ Exit codes:
   3  refused by policy (read-only profile, approval required, or a dangerous
      statement without --confirm-dangerous)
 
-Nothing is ever prompted for and stdin is not read. Messages go to stderr as
-one line, \"error: <message>\", with secrets and URI credentials removed;
-result values are printed as the database returned them.";
+Nothing is ever prompted for and stdin is not read. Errors go to stderr as one
+line, \"error: <message>\", with every secret the connection used (password,
+SSH and proxy secrets, resolved values) and URI credentials removed. Other
+stderr lines (\"<n> rows affected\", warnings) have no prefix. Result values
+are printed as the database returned them.";
 
 pub(in crate::commands) const RUN_HELP: &str = "\
 The file is split into statements with the profile's query language and they
@@ -44,9 +46,11 @@ Exit codes:
   3  refused by policy (read-only profile, approval required, or a dangerous
      statement without --confirm-dangerous)
 
-Nothing is ever prompted for and stdin is not read. Messages go to stderr as
-one line, \"error: <message>\", with secrets and URI credentials removed;
-result values are printed as the database returned them.";
+Nothing is ever prompted for and stdin is not read. Errors go to stderr as one
+line, \"error: <message>\", with every secret the connection used (password,
+SSH and proxy secrets, resolved values) and URI credentials removed. Other
+stderr lines (\"<n> rows affected\", warnings) have no prefix. Result values
+are printed as the database returned them.";
 
 pub(in crate::commands) const EXPORT_HELP: &str = "\
 Runs one statement and writes its result to --output. Without --format the
@@ -66,9 +70,11 @@ Exit codes:
   3  refused by policy (read-only profile, approval required, or a dangerous
      statement without --confirm-dangerous)
 
-Nothing is ever prompted for and stdin is not read. Messages go to stderr as
-one line, \"error: <message>\", with secrets and URI credentials removed;
-result values are printed as the database returned them.";
+Nothing is ever prompted for and stdin is not read. Errors go to stderr as one
+line, \"error: <message>\", with every secret the connection used (password,
+SSH and proxy secrets, resolved values) and URI credentials removed. Other
+stderr lines (\"<n> rows affected\", warnings) have no prefix. Result values
+are printed as the database returned them.";
 
 /// Options every headless command shares.
 #[derive(Debug, Args)]

@@ -14,6 +14,7 @@ license.workspace = true
 clap.workspace = true
 dbflux_app.workspace = true
 dbflux_core.workspace = true
+dbflux_driver_ipc.workspace = true
 dbflux_export.workspace = true
 log.workspace = true
 uuid.workspace = true

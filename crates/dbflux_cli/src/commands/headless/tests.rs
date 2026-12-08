@@ -3,12 +3,14 @@ use std::path::PathBuf;
 use clap::Parser;
 use dbflux_app::AppState;
 use dbflux_app::headless::{HeadlessConnectOptions, connect, open_app_state_with_runtime};
-use dbflux_core::{ConnectionProfile, DbConfig, QueryRequest, Value};
+use dbflux_core::secrecy::SecretString;
+use dbflux_core::values::ValueRef;
+use dbflux_core::{ConnectionProfile, DbConfig, DbError, QueryRequest, SecretStore, Value};
 use dbflux_storage::bootstrap::StorageRuntime;
 use uuid::Uuid;
 
 use super::job::Job;
-use super::run::run_job;
+use super::run::{StopOnDrop, run_job};
 use crate::Cli;
 use crate::commands::Command;
 
@@ -121,6 +123,20 @@ impl Fixture {
             stdout: String::from_utf8(stdout).expect("utf-8 stdout"),
             stderr: String::from_utf8(stderr).expect("utf-8 stderr"),
         }
+    }
+
+    /// Runs with `stdout` supplied by the caller; returns the exit code and
+    /// what reached stderr.
+    fn run_into(&mut self, args: &[&str], stdout: &mut dyn std::io::Write) -> (i32, String) {
+        let mut stderr = Vec::new();
+        let code = run_job(
+            job(args),
+            || Ok(&mut self.state),
+            &|_: &str| None,
+            stdout,
+            &mut stderr,
+        );
+        (code, String::from_utf8(stderr).expect("utf-8 stderr"))
     }
 
     fn count(&self) -> i64 {
@@ -553,4 +569,251 @@ fn result_cell_values_are_printed_as_they_are() {
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert_eq!(output.stdout, "value\nhunter2secret\n");
+}
+
+#[cfg(unix)]
+fn write_secret_file(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, content).expect("write secret file");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict secret file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_ref_password_echoed_in_a_query_error_is_printed_redacted() {
+    let mut fixture = fixture(false);
+    let secret_file = fixture.root.join("secret.txt");
+    write_secret_file(&secret_file, "vrefpw4242\n");
+    let mut profile = ConnectionProfile::new(
+        "valued",
+        DbConfig::SQLite {
+            path: fixture.root.join("cli.sqlite"),
+            connection_id: None,
+        },
+    );
+    profile.value_refs.insert(
+        "password".to_string(),
+        ValueRef::file(secret_file.to_string_lossy(), None),
+    );
+    fixture.state.add_profile_in_folder(profile, None);
+
+    let output = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "valued",
+            "--execute",
+            "SELECT * FROM vrefpw4242",
+        ],
+        &[],
+    );
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(!output.stderr.contains("vrefpw4242"), "{}", output.stderr);
+    assert!(output.stderr.contains("[redacted]"), "{}", output.stderr);
+}
+
+struct FixedKeyring(&'static str);
+
+impl SecretStore for FixedKeyring {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn get(&self, _secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+        Ok(Some(SecretString::from(self.0.to_string())))
+    }
+
+    fn set(&self, _secret_ref: &str, _value: &SecretString) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn delete(&self, _secret_ref: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_connect_failure_echoing_the_keyring_password_is_printed_redacted() {
+    let mut fixture = fixture(false);
+    *fixture.state.secret_store().write().expect("secret store") =
+        Box::new(FixedKeyring("keyringpw31"));
+    let mut profile = ConnectionProfile::new(
+        "keyed",
+        DbConfig::SQLite {
+            path: fixture.root.join("keyringpw31").join("x.sqlite"),
+            connection_id: None,
+        },
+    );
+    profile.save_password = true;
+    fixture.state.add_profile_in_folder(profile, None);
+
+    let output = fixture.run(
+        &["query", "--profile", "keyed", "--execute", "SELECT 1"],
+        &[],
+    );
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(!output.stderr.contains("keyringpw31"), "{}", output.stderr);
+    assert!(output.stderr.contains("error: "), "{}", output.stderr);
+}
+
+#[test]
+fn credentials_in_a_uri_echoed_in_an_error_are_printed_redacted() {
+    let mut fixture = fixture(false);
+
+    let output = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--execute",
+            "SELECT * FROM \"postgres://bob:uripw77@db.example/app\"",
+        ],
+        &[],
+    );
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(!output.stderr.contains("uripw77"), "{}", output.stderr);
+}
+
+#[test]
+fn a_one_letter_password_never_mangles_the_error_prefix() {
+    let mut fixture = fixture(false);
+
+    let output = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--execute",
+            "SELEC nothing",
+            "--password-env",
+            "DBFLUX_TEST_PASSWORD",
+        ],
+        &[("DBFLUX_TEST_PASSWORD", "e")],
+    );
+
+    assert_eq!(output.code, 1);
+    assert!(output.stderr.starts_with("error: "), "{}", output.stderr);
+}
+
+struct BrokenPipe;
+
+impl std::io::Write for BrokenPipe {
+    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[test]
+fn a_closed_stdout_ends_the_command_quietly_with_exit_zero() {
+    let mut fixture = fixture(false);
+
+    let (code, stderr) = fixture.run_into(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--execute",
+            "SELECT name FROM t",
+        ],
+        &mut BrokenPipe,
+    );
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn a_script_with_a_dangerous_later_statement_runs_nothing_and_exits_three() {
+    let mut fixture = fixture(false);
+    let file = fixture.root.join("script.sql");
+    std::fs::write(
+        &file,
+        "UPDATE t SET name = 'z' WHERE id = 1;\nDELETE FROM t;\n",
+    )
+    .expect("write script");
+
+    let output = fixture.run(&["run", "--profile", "local", &file.to_string_lossy()], &[]);
+
+    assert_eq!(output.code, 3, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert_eq!(fixture.count(), 3);
+    let renamed = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--execute",
+            "SELECT COUNT(*) FROM t WHERE name = 'z'",
+        ],
+        &[],
+    );
+    assert_eq!(renamed.stdout, "COUNT(*)\n0\n", "{}", renamed.stderr);
+}
+
+#[test]
+fn an_empty_statement_is_a_configuration_error() {
+    let mut fixture = fixture(false);
+
+    let output = fixture.run(&["query", "--profile", "local", "--execute", "   "], &[]);
+
+    assert_eq!(output.code, 2);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, "error: there is no statement to run\n");
+
+    let file = fixture.root.join("empty.sql");
+    std::fs::write(&file, "  ;  \n").expect("write script");
+    let script = fixture.run(&["run", "--profile", "local", &file.to_string_lossy()], &[]);
+    assert_eq!(script.code, 2);
+    assert_eq!(script.stderr, "error: there is no statement to run\n");
+}
+
+fn confirm_scripts_as_a_whole(fixture: &mut Fixture) {
+    let mut settings = fixture.state.general_settings().clone();
+    settings.confirm_dangerous_queries = true;
+    settings.dangerous_requires_where = false;
+    settings.dangerous_requires_preview = false;
+    fixture.state.update_general_settings(settings);
+}
+
+#[test]
+fn a_script_dangerous_only_as_a_whole_needs_confirm_dangerous() {
+    let mut fixture = fixture(false);
+    confirm_scripts_as_a_whole(&mut fixture);
+    let file = fixture.root.join("script.sql");
+    std::fs::write(&file, "DELETE FROM t; SELECT 1").expect("write script");
+    let path = file.to_string_lossy().to_string();
+
+    let refused = fixture.run(&["run", "--profile", "local", &path], &[]);
+    assert_eq!(refused.code, 3, "stderr: {}", refused.stderr);
+    assert_eq!(fixture.count(), 3);
+
+    let confirmed = fixture.run(
+        &["run", "--profile", "local", &path, "--confirm-dangerous"],
+        &[],
+    );
+    assert_eq!(confirmed.code, 0, "stderr: {}", confirmed.stderr);
+    assert_eq!(fixture.count(), 0);
+}
+
+#[test]
+fn managed_hosts_are_stopped_on_a_normal_exit_and_on_a_panic() {
+    let stops = std::cell::Cell::new(0);
+    drop(StopOnDrop(|| stops.set(stops.get() + 1)));
+    assert_eq!(stops.get(), 1);
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = StopOnDrop(|| stops.set(stops.get() + 1));
+        panic!("a command panicked");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(stops.get(), 2);
 }

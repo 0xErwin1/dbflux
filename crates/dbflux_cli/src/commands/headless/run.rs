@@ -10,7 +10,6 @@ use dbflux_app::headless::{
 use dbflux_core::QueryResult;
 use dbflux_core::secrecy::SecretString;
 use dbflux_export::{ExportFormat, export};
-use uuid::Uuid;
 
 use super::format::{self, FormatName};
 use super::job::{Delivery, Job, Source};
@@ -24,6 +23,9 @@ const EXIT_POLICY: i32 = 3;
 struct Fail {
     code: i32,
     message: String,
+    /// The reader of stdout went away: nothing is printed and the exit code
+    /// stays 0, because the command did what was asked.
+    quiet: bool,
 }
 
 impl Fail {
@@ -31,6 +33,7 @@ impl Fail {
         Self {
             code: EXIT_CONFIGURATION,
             message: message.into(),
+            quiet: false,
         }
     }
 
@@ -38,6 +41,15 @@ impl Fail {
         Self {
             code: EXIT_QUERY_FAILURE,
             message: message.into(),
+            quiet: false,
+        }
+    }
+
+    fn reader_gone() -> Self {
+        Self {
+            code: 0,
+            message: String::new(),
+            quiet: true,
         }
     }
 }
@@ -52,6 +64,7 @@ impl From<HeadlessError> for Fail {
         Self {
             code,
             message: error.to_string(),
+            quiet: false,
         }
     }
 }
@@ -68,6 +81,7 @@ impl From<&ExecuteError> for Fail {
         Self {
             code,
             message: error.to_string(),
+            quiet: false,
         }
     }
 }
@@ -82,16 +96,23 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
-    fn message(&mut self, line: &str) {
-        let redacted = self.redactor.redact(line);
-        let single_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-        if let Err(error) = writeln!(self.stderr, "{single_line}") {
-            log::debug!("could not write to stderr: {error}");
-        }
+    /// A line the command itself words ("3 rows affected", a warning). It
+    /// carries no text from a driver, so nothing in it is redacted.
+    fn notice(&mut self, line: &str) {
+        self.write_line(line);
     }
 
+    /// An error line. The message is redacted before the `error: ` prefix is
+    /// added, so no secret, however short, can alter the prefix.
     fn error(&mut self, message: &str) {
-        self.message(&format!("error: {message}"));
+        let redacted = self.redactor.redact(message);
+        self.write_line(&format!("error: {}", single_line(&redacted)));
+    }
+
+    fn write_line(&mut self, line: &str) {
+        if let Err(error) = writeln!(self.stderr, "{}", single_line(line)) {
+            log::debug!("could not write to stderr: {error}");
+        }
     }
 
     fn print_result_set(
@@ -100,7 +121,7 @@ impl Output<'_> {
         requested: Option<ExportFormat>,
     ) -> Result<(), Fail> {
         if let Some(affected) = affected_only(result) {
-            self.message(&format!("{affected} rows affected"));
+            self.notice(&format!("{affected} rows affected"));
             return Ok(());
         }
 
@@ -129,8 +150,30 @@ impl Output<'_> {
     }
 }
 
-fn write_failure(error: &dyn std::fmt::Display) -> Fail {
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A failed write to stdout. A closed pipe means the reader left (`| head`),
+/// which is not a failure of the statement.
+fn write_failure(error: &(dyn std::error::Error + 'static)) -> Fail {
+    if is_broken_pipe(error) {
+        return Fail::reader_gone();
+    }
     Fail::failure(format!("could not write the result: {error}"))
+}
+
+fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(io_error) = error.downcast_ref::<std::io::Error>()
+            && io_error.kind() == std::io::ErrorKind::BrokenPipe
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
 }
 
 /// A result that only reports how many rows a statement changed.
@@ -162,7 +205,9 @@ pub(super) fn run_job<S: BorrowMut<AppState>>(
     match run_inner(job, open, env, &mut output) {
         Ok(()) => 0,
         Err(fail) => {
-            output.error(&fail.message);
+            if !fail.quiet {
+                output.error(&fail.message);
+            }
             fail.code
         }
     }
@@ -171,6 +216,9 @@ pub(super) fn run_job<S: BorrowMut<AppState>>(
 /// The real entry point: the user's own storage, the process environment and
 /// the process streams.
 pub(crate) fn run_job_on_process(job: Job) -> i32 {
+    // Building the app state may start managed provider hosts, which the
+    // process must stop before it exits, whatever the outcome.
+    let _hosts = StopOnDrop(stop_managed_hosts);
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     run_job(
@@ -180,6 +228,27 @@ pub(crate) fn run_job_on_process(job: Job) -> i32 {
         &mut stdout,
         &mut stderr,
     )
+}
+
+/// Runs its function when dropped, on every way out of the scope including a
+/// panic.
+pub(super) struct StopOnDrop<F: FnMut()>(pub(super) F);
+
+impl<F: FnMut()> Drop for StopOnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Stops the host processes the app state started, as the desktop app does
+/// when it exits.
+fn stop_managed_hosts() {
+    let stopped = dbflux_driver_ipc::shutdown_managed_hosts()
+        + dbflux_ipc::shutdown_managed_auth_provider_hosts()
+        + dbflux_ipc::shutdown_managed_secret_provider_hosts();
+    if stopped > 0 {
+        log::info!("Stopped {stopped} managed host process(es)");
+    }
 }
 
 fn run_inner<S: BorrowMut<AppState>>(
@@ -204,10 +273,10 @@ fn run_inner<S: BorrowMut<AppState>>(
     let profile_id = resolve_profile(state, &connection.profile)?;
     let options = HeadlessConnectOptions {
         password,
+        secrets: output.redactor.registry(),
         ..HeadlessConnectOptions::default()
     };
     connect(state, profile_id, &options)?;
-    collect_saved_password(state, profile_id, output);
 
     let request = ExecuteRequest {
         text,
@@ -219,6 +288,7 @@ fn run_inner<S: BorrowMut<AppState>>(
         Err(error) => {
             if let ExecuteError::Query { completed, .. } = &error
                 && let Err(print_failure) = delivery.deliver_partial(completed, output)
+                && !print_failure.quiet
             {
                 output.error(&print_failure.message);
             }
@@ -254,24 +324,6 @@ fn read_password(
         _ => Err(Fail::configuration(format!(
             "environment variable {variable} is not set or is empty"
         ))),
-    }
-}
-
-/// Adds the profile's saved password to the redactor. Read only after a
-/// successful connect, when the keyring has already answered, so this never
-/// waits on a locked keyring.
-fn collect_saved_password(state: &AppState, profile_id: Uuid, output: &mut Output<'_>) {
-    let Some(profile) = state
-        .profiles()
-        .iter()
-        .find(|profile| profile.id == profile_id)
-    else {
-        return;
-    };
-    if let Ok(Some(password)) = state.get_password(profile) {
-        output
-            .redactor
-            .add_secret(dbflux_core::secrecy::ExposeSecret::expose_secret(&password));
     }
 }
 
@@ -336,7 +388,7 @@ fn write_file(
     let result = &statement.result;
 
     if let Some(affected) = affected_only(result) {
-        output.message(&format!("{affected} rows affected"));
+        output.notice(&format!("{affected} rows affected"));
         return Ok(());
     }
 
@@ -348,7 +400,7 @@ fn write_file(
     })?;
 
     if !result.additional_results.is_empty() {
-        output.message(&format!(
+        output.notice(&format!(
             "warning: the statement returned {} more result sets; only the first was written",
             result.additional_results.len()
         ));

@@ -94,8 +94,18 @@ the app writes, including refusals and confirmed dangerous statements. See
 
 ## What is redacted
 
-Error messages and every other message the commands print go to standard error
-as one line, `error: <message>`, after redaction: the password given with
-`--password-env`, the profile's saved password and credentials embedded in
-connection URIs are replaced with `[redacted]`. The values in your query results
+Error messages go to standard error as one line, `error: <message>`. Before the
+prefix is added, the message is cleaned of every secret the connection used:
+the password, whether it came from `--password-env`, the profile, the keyring,
+a value source or a remembered prompt, the SSH and proxy secrets, and values a
+value source resolved. The values are also removed when a server echoes them
+JSON-escaped, and credentials embedded in connection URIs are removed too. Each
+is replaced with `[redacted]`.
+
+Only error lines carry the `error:` prefix. Other lines on standard error, such
+as `3 rows affected` or a warning, are written by the command itself, contain no
+text from the database and are not redacted. The values in your query results
 are printed as the database returned them.
+
+Writing to a closed standard output, as in `dbflux query ... | head`, ends the
+command quietly with exit code `0`.
