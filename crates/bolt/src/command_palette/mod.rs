@@ -379,6 +379,10 @@ pub struct CommandPalette<T: PaletteEntry, H: PaletteHost> {
     scroll_offset: usize,
     input_state: Entity<InputState>,
     matcher: SkimMatcherV2,
+    /// Keycaps of each item, resolved the first time the item is drawn after
+    /// the palette opens: resolving them reads the keymap, which costs far
+    /// more than a frame can spare when repeated for every visible row.
+    keycap_cache: Vec<Option<Vec<SharedString>>>,
     /// The typed query without its scope prefix, for the match highlight.
     match_query: String,
     host: PhantomData<fn() -> H>,
@@ -426,6 +430,7 @@ where
             scroll_offset: 0,
             input_state,
             matcher: SkimMatcherV2::default(),
+            keycap_cache: Vec::new(),
             match_query: String::new(),
             host: PhantomData,
         }
@@ -434,6 +439,7 @@ where
     /// Set items and reset filter state. Called on each toggle.
     pub fn open_with_items(&mut self, items: Vec<T>, window: &mut Window, cx: &mut Context<Self>) {
         self.items = items;
+        self.keycap_cache = vec![None; self.items.len()];
         self.filtered = self
             .items
             .iter()
@@ -459,6 +465,7 @@ where
         self.visible = !self.visible;
 
         if self.visible {
+            self.keycap_cache = vec![None; self.items.len()];
             self.input_state.update(cx, |state, cx| {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
@@ -598,6 +605,7 @@ where
         &self,
         display_idx: usize,
         item: &T,
+        keycaps: &[SharedString],
         is_selected: bool,
         cx: &App,
     ) -> Stateful<Div> {
@@ -633,10 +641,9 @@ where
                 })
                 .collect();
 
-        let keycaps: Vec<AnyElement> = item
-            .keycaps()
-            .into_iter()
-            .map(|part| Kbd::new(part).into_any_element())
+        let keycaps: Vec<AnyElement> = keycaps
+            .iter()
+            .map(|part| Kbd::new(part.clone()).into_any_element())
             .collect();
 
         let wash = tint.opacity(PaletteMetrics::SELECTED_ALPHA);
@@ -699,6 +706,22 @@ where
                 )
             })
             .children(keycaps)
+    }
+
+    /// Resolves the keycaps of the items the window shows that are not cached
+    /// yet.
+    fn cache_keycaps(&mut self, palette_indices: &[usize]) {
+        for &palette_idx in palette_indices {
+            let Some(slot) = self.keycap_cache.get_mut(palette_idx) else {
+                continue;
+            };
+
+            if slot.is_none()
+                && let Some(item) = self.items.get(palette_idx)
+            {
+                *slot = Some(item.keycaps());
+            }
+        }
     }
 
     fn render_search_row(&self, cx: &App) -> Div {
@@ -945,10 +968,22 @@ mod tests {
             }
         }
 
+        fn keycaps(&self) -> Vec<gpui::SharedString> {
+            if self.name == "Counted" {
+                KEYCAP_RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            Vec::new()
+        }
+
         fn select(&self, new_tab: bool) -> (TestKind, bool) {
             (self.kind, new_tab)
         }
     }
+
+    /// How many times the palette asked the item named `Counted` for its keycaps.
+    static KEYCAP_RESOLUTIONS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     /// The test palette's closed event, as a product would own one.
     #[derive(Default)]
@@ -1192,6 +1227,46 @@ mod tests {
         finish_entrance(window, Motion::POP);
 
         assert_eq!(container_bounds(window), resting);
+    }
+
+    /// Resolving keycaps reads the keymap, so a row asks once per opening and
+    /// every later frame reuses the answer.
+    #[gpui::test]
+    fn keycaps_are_resolved_once_per_opening_not_once_per_frame(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update(gpui_component::init);
+        let (palette, window) = cx.add_window_view(CommandPalette::<TestItem, TestHost>::new);
+        window.run_until_parked();
+        KEYCAP_RESOLUTIONS.store(0, Ordering::SeqCst);
+
+        window.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_with_items(vec![TestItem::command("Counted")], window, cx);
+            });
+        });
+        window.run_until_parked();
+
+        for _ in 0..3 {
+            window.update(|_, cx| palette.update(cx, |_, cx| cx.notify()));
+            window.run_until_parked();
+        }
+
+        assert_eq!(KEYCAP_RESOLUTIONS.load(Ordering::SeqCst), 1);
+
+        window.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_with_items(vec![TestItem::command("Counted")], window, cx);
+            });
+        });
+        window.run_until_parked();
+
+        assert_eq!(
+            KEYCAP_RESOLUTIONS.load(Ordering::SeqCst),
+            2,
+            "a new opening resolves again, so a rebinding shows"
+        );
     }
 
     /// A host view standing in for the workspace: it renders the palette
