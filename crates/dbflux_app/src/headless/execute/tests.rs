@@ -1,8 +1,11 @@
-use dbflux_core::{ConnectionProfile, DbConfig, MutationPolicy, QueryRequest, Value};
+use dbflux_core::{
+    ConnectionProfile, DbConfig, MutationPolicy, QueryRequest, ReadOnlyEnforcement, Value,
+};
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::audit::{AuditEventDto, AuditQueryFilter};
 use uuid::Uuid;
 
+use super::gate::gate_statement;
 use super::{ExecuteError, ExecuteMode, ExecuteRequest, PolicyRefusal, execute};
 use crate::AppState;
 use crate::headless::{HeadlessConnectOptions, connect, open_app_state_with_runtime};
@@ -372,4 +375,66 @@ fn a_single_statement_script_is_gated_like_a_statement() {
 
     assert_eq!(outcome.results.len(), 1);
     assert_eq!(actions(&state), vec!["query_execute".to_string()]);
+}
+
+#[test]
+fn a_semicolon_inside_a_comment_does_not_make_a_script_dangerous() {
+    let (state, id) = connected_state(false);
+
+    let outcome = execute(
+        &state,
+        id,
+        &script("SELECT 1; SELECT 2 /* ; DROP TABLE t; */"),
+    )
+    .expect("the comment hides no statement");
+
+    assert_eq!(outcome.results.len(), 2);
+    assert_eq!(row_count(&state, id), 2);
+}
+
+fn restrict(state: &mut AppState, id: Uuid, policy: MutationPolicy) {
+    let connected = state.connections_mut().get_mut(&id).expect("connected");
+    connected.mutation_policy = policy;
+    connected.read_only_reason = Some(dbflux_core::ReadOnlyReason::ProfileSetting);
+}
+
+fn gate_enforcement(state: &AppState, id: Uuid, sql: &str) -> ReadOnlyEnforcement {
+    let connected = state.connections().get(&id).expect("connected");
+    let Ok(cleared) = gate_statement(state, id, connected, sql, false) else {
+        panic!("{sql} should pass the gate");
+    };
+    cleared.read_only
+}
+
+#[test]
+fn a_read_admitted_under_a_restricting_policy_requires_read_only_enforcement() {
+    for policy in [MutationPolicy::ReadOnly, MutationPolicy::ApprovalRequired] {
+        let (mut state, id) = connected_state(false);
+        restrict(&mut state, id, policy);
+
+        assert_eq!(
+            gate_enforcement(&state, id, "SELECT * FROM t"),
+            ReadOnlyEnforcement::Required,
+            "{policy:?}"
+        );
+    }
+}
+
+#[test]
+fn a_read_on_an_unrestricted_profile_is_sent_without_enforcement() {
+    let (state, id) = connected_state(false);
+
+    assert_eq!(
+        gate_enforcement(&state, id, "SELECT * FROM t"),
+        ReadOnlyEnforcement::None
+    );
+}
+
+#[test]
+fn an_ordinary_read_on_a_read_only_profile_still_runs() {
+    let (state, id) = connected_state(true);
+
+    let outcome = execute(&state, id, &statement("SELECT 1")).expect("the read runs");
+
+    assert_eq!(outcome.results[0].result.rows, vec![vec![Value::Int(1)]]);
 }

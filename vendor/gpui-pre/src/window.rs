@@ -1167,6 +1167,7 @@ pub(crate) struct PrepaintStateIndex {
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
     observed: FrameCheckpoint,
+    a11y_nodes_index: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1180,6 +1181,7 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
+    a11y_listeners_index: usize,
 }
 
 impl Frame {
@@ -4484,6 +4486,7 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
             observed: self.next_frame.observed.checkpoint(),
+            a11y_nodes_index: self.a11y.node_mark(),
         }
     }
 
@@ -4493,6 +4496,12 @@ impl Window {
             &range.start.observed,
             &range.end.observed,
         );
+        if self.a11y.is_active() {
+            self.a11y.reuse_nodes(
+                range.start.a11y_nodes_index..range.end.a11y_nodes_index,
+                self.focus,
+            );
+        }
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4564,10 +4573,15 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
+            a11y_listeners_index: self.a11y.listener_log.len(),
         }
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        if self.a11y.is_active() {
+            self.a11y
+                .reuse_listeners(range.start.a11y_listeners_index..range.end.a11y_listeners_index);
+        }
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -7774,6 +7788,7 @@ impl Window {
             .entry(node_id)
             .or_default()
             .push((action, Box::new(listener)));
+        self.a11y.listener_log.push((node_id, action));
     }
 
     /// Mark the first accessibility node that `f` builds as read-only.

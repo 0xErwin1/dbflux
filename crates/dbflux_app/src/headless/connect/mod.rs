@@ -10,7 +10,9 @@ mod pipeline;
 use std::sync::Arc;
 
 use dbflux_core::secrecy::SecretString;
-use dbflux_core::{Connection, ConnectionProfile, SchemaSnapshot, WritePrivilege};
+use dbflux_core::{
+    ConnectProfileParams, Connection, ConnectionProfile, SchemaSnapshot, WritePrivilege,
+};
 use uuid::Uuid;
 
 use super::{HeadlessError, PromptKind, SecretRegistry};
@@ -76,7 +78,6 @@ pub fn connect(
     );
     let secrets = &options.secrets;
     secrets.record_optional(password.as_ref());
-    collect_stored_secrets(state, &profile, secrets);
     let attempt = if state.profile_uses_connect_pipeline(&profile) {
         pipeline::connect_via_pipeline(state, profile_id, password.clone(), secrets)
     } else {
@@ -117,22 +118,16 @@ pub fn connect(
     Ok(())
 }
 
-/// Records the secrets the connect reads from storage: the keyring
-/// password and the SSH and proxy secrets. Runs inside the keyring guard, so
-/// a locked keyring answers within the deadline.
-fn collect_stored_secrets(state: &AppState, profile: &ConnectionProfile, secrets: &SecretRegistry) {
-    if let Ok(password) = state.get_password(profile) {
-        secrets.record_optional(password.as_ref());
-    }
-    if let Ok(params) = state.prepare_connect_profile_with_secrets(profile.id, None, None) {
-        secrets.record_optional(params.ssh_secret.as_ref());
-        secrets.record_optional(
-            params
-                .proxy
-                .as_ref()
-                .and_then(|proxy| proxy.secret.as_ref()),
-        );
-    }
+/// Records the SSH and proxy secrets of `params`, the preparation a connect
+/// executes, so the values recorded are the values used.
+fn record_transport_secrets(params: &ConnectProfileParams, secrets: &SecretRegistry) {
+    secrets.record_optional(params.ssh_secret.as_ref());
+    secrets.record_optional(
+        params
+            .proxy
+            .as_ref()
+            .and_then(|proxy| proxy.secret.as_ref()),
+    );
 }
 
 /// Driver and hook messages come from outside DBFlux: remove every secret the

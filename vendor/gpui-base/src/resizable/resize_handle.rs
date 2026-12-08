@@ -381,6 +381,9 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
         // handle, so a divider under a sheet lit up as the pointer crossed
         // where it lay; the hitbox is occluded by that sheet and says no.
         let hitbox = hitbox.clone();
+        // The handle's state is painted by the view that holds it, so only
+        // that view re-renders; `window.refresh()` would drop every cached view.
+        let view = window.current_view();
 
         window.with_element_state(id.unwrap(), |state: Option<SharedHandleState>, window| {
             let state = state.unwrap_or_default();
@@ -388,12 +391,12 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
             window.on_mouse_event({
                 let state = state.clone();
                 let hitbox = hitbox.clone();
-                move |ev: &MouseDownEvent, phase, window, _| {
+                move |ev: &MouseDownEvent, phase, window, cx| {
                     if phase.bubble()
                         && hitbox.is_hovered_at(ev.position, window)
                         && state.set(ResizeHandleState::Pressed)
                     {
-                        window.refresh();
+                        cx.notify(view);
                     }
                 }
             });
@@ -401,7 +404,7 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
             window.on_mouse_event({
                 let state = state.clone();
                 let hitbox = hitbox.clone();
-                move |ev: &MouseMoveEvent, phase, window, _| {
+                move |ev: &MouseMoveEvent, phase, window, cx| {
                     if !phase.bubble() {
                         return;
                     }
@@ -418,7 +421,7 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
                         _ => ResizeHandleState::Idle,
                     };
                     if state.set(next) {
-                        window.refresh();
+                        cx.notify(view);
                     }
                 }
             });
@@ -426,7 +429,7 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
             window.on_mouse_event({
                 let state = state.clone();
                 let hitbox = hitbox.clone();
-                move |ev: &MouseUpEvent, _, window, _| {
+                move |ev: &MouseUpEvent, _, window, cx| {
                     if !state.get().is_active() {
                         return;
                     }
@@ -440,7 +443,7 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
                         ResizeHandleState::Idle
                     };
                     if state.set(next) {
-                        window.refresh();
+                        cx.notify(view);
                     }
                 }
             });

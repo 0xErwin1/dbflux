@@ -15,7 +15,7 @@ use actions::TabPlacement;
 pub use inspector::{WorkspaceInspector, WorkspaceInspectorEvent};
 
 use crate::app::{AppStateChanged, AppStateEntity};
-use bolt::key_hints::KeyHints;
+use bolt::key_hints::{KeyHintSlot, KeyHints, KeyHintsView};
 use dbflux_components;
 use dbflux_core::observability::actions::CONFIG_CHANGE;
 use dbflux_ui_base::app_state_entity::{
@@ -373,8 +373,8 @@ pub struct Workspace {
 
     /// The window's key hints (which-key), observed so every visibility
     /// change re-renders the workspace.
-    key_hints: Entity<KeyHints>,
-    _key_hints_subscription: Subscription,
+    key_hints_document_slot: Entity<KeyHintsView>,
+    key_hints_bar_slot: Entity<KeyHintsView>,
 
     /// S8 modals — rendered as full-screen overlays via `Modal`.
     modal_delete_connection: Entity<crate::ui::overlays::modals::ModalDeleteConnection>,
@@ -601,7 +601,14 @@ impl Workspace {
             cx.new(|cx| crate::ui::overlays::updates::WelcomeDialog::new(app_state.clone(), cx));
 
         let key_hints = cx.new(|cx| KeyHints::new(window, cx));
-        let key_hints_subscription = cx.observe(&key_hints, |_, _, cx| cx.notify());
+        let key_hints_document_slot = {
+            let hints = key_hints.clone();
+            cx.new(|cx| KeyHintsView::new(hints, KeyHintSlot::Document, cx))
+        };
+        let key_hints_bar_slot = {
+            let hints = key_hints.clone();
+            cx.new(|cx| KeyHintsView::new(hints, KeyHintSlot::Bar, cx))
+        };
 
         #[cfg(feature = "telemetry")]
         cx.subscribe(
@@ -1905,8 +1912,8 @@ impl Workspace {
             tab_bar,
             workspace_inspector,
             _workspace_inspector_subscription: workspace_inspector_subscription,
-            key_hints,
-            _key_hints_subscription: key_hints_subscription,
+            key_hints_document_slot,
+            key_hints_bar_slot,
             modal_delete_connection,
             modal_active_query,
             pending_active_query: None,

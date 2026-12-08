@@ -377,6 +377,8 @@ struct ViewElementState {
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
     accessed_entities: FxHashSet<EntityId>,
+    /// Whether the accessibility nodes of this output were recorded, which a replay needs.
+    a11y_recorded: bool,
 }
 
 #[derive(PartialEq)]
@@ -386,6 +388,9 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     transform: TransformationMatrix,
     text_redacted: bool,
+    /// Whether a read-only mark was pending when the output was drawn: a replay cannot
+    /// change the read-only state of the nodes it carries over.
+    a11y_read_only: bool,
 }
 
 impl<V: View> Element for ViewElement<V> {
@@ -583,11 +588,18 @@ fn view_cache_miss(
     if window.dirty_views.contains(&entity_id) {
         return Some(ViewRenderCause::Notified);
     }
+    // Output drawn while accessibility was inactive has no nodes to replay.
+    if window.a11y.is_active() && !element_state.a11y_recorded {
+        return Some(ViewRenderCause::ObservationChanged);
+    }
     if window.refreshing {
         return Some(ViewRenderCause::AncestorRendered);
     }
     // Rebuild observation checkpoints when the surrounding redaction boundary
     // changes: replaying withheld text cannot restore it after unredaction.
+    if element_state.cache_key.a11y_read_only != window.a11y.read_only_next {
+        return Some(ViewRenderCause::ObservationChanged);
+    }
     if element_state.cache_key.text_redacted != window.next_frame.observed.text_is_redacted() {
         return Some(ViewRenderCause::ObservationChanged);
     }
@@ -639,6 +651,8 @@ fn prepaint_view(
                 let text_style = window.text_style();
                 let transform = window.current_transform();
 
+                // Read before the render below hands the mark to the first node it builds.
+                let a11y_read_only = window.a11y.read_only_next;
                 let miss = view_cache_miss(
                     entity_id,
                     element_state.as_ref(),
@@ -660,6 +674,7 @@ fn prepaint_view(
                         .extend_accessed(&element_state.accessed_entities);
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.a11y_recorded &= window.a11y.is_active();
 
                     return (None, element_state);
                 }
@@ -685,6 +700,7 @@ fn prepaint_view(
                     Some(element),
                     ViewElementState {
                         accessed_entities,
+                        a11y_recorded: window.a11y.is_active(),
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key: ViewElementCacheKey {
@@ -693,6 +709,7 @@ fn prepaint_view(
                             text_style,
                             transform,
                             text_redacted: window.next_frame.observed.text_is_redacted(),
+                            a11y_read_only,
                         },
                     },
                 )

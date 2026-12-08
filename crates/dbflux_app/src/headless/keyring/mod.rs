@@ -18,8 +18,9 @@ pub(super) const KEYRING_READ_DEADLINE: Duration = Duration::from_secs(10);
 
 type SharedStore = Arc<RwLock<Box<dyn SecretStore>>>;
 
-/// Wraps the original store. Without a deadline it only forwards, which is how
-/// the original store stays reachable after a guard is dropped.
+/// Wraps the original store. Without a deadline it only forwards, which keeps
+/// the original reachable when a worker still blocked in a read holds it and
+/// a guard cannot give it back.
 struct DeadlineSecretStore {
     inner: Arc<Box<dyn SecretStore>>,
     deadline: Option<Duration>,
@@ -44,8 +45,12 @@ impl SecretStore for DeadlineSecretStore {
         std::thread::Builder::new()
             .name("dbflux-headless-keyring".to_string())
             .spawn(move || {
+                let result = inner.get(&secret_ref);
+                // Release the store before answering, so a guard dropped right
+                // after this read can put the original store back.
+                drop(inner);
                 // The receiver is gone when the read overran its deadline.
-                let _sent = sender.send(inner.get(&secret_ref));
+                let _sent = sender.send(result);
             })
             .map_err(|error| {
                 DbError::IoError(std::io::Error::other(format!(
@@ -85,10 +90,13 @@ impl SecretStore for DeadlineSecretStore {
 }
 
 /// Keeps the keyring reads of one headless operation bounded and records
-/// whether one of them went unanswered. Reads are unbounded again on drop.
+/// whether one of them went unanswered. Reads are unbounded again on drop,
+/// and the original store goes back into the slot, so repeated connects never
+/// stack wrappers. Only a worker still blocked in a read keeps the original
+/// alive; then a forwarding wrapper takes its place, one per such connect.
 pub(super) struct KeyringReadGuard {
     slot: SharedStore,
-    inner: Arc<Box<dyn SecretStore>>,
+    inner: Option<Arc<Box<dyn SecretStore>>>,
     unanswered: Arc<AtomicBool>,
 }
 
@@ -106,7 +114,7 @@ impl KeyringReadGuard {
 
         Self {
             slot,
-            inner,
+            inner: Some(inner),
             unanswered,
         }
     }
@@ -120,10 +128,22 @@ impl KeyringReadGuard {
 impl Drop for KeyringReadGuard {
     fn drop(&mut self) {
         let mut store = self.slot.write().unwrap_or_else(PoisonError::into_inner);
-        *store = Box::new(DeadlineSecretStore {
-            inner: self.inner.clone(),
-            deadline: None,
-            unanswered: self.unanswered.clone(),
-        });
+        // Drops the deadline wrapper, and with it its share of the original.
+        drop(std::mem::replace(&mut *store, Box::new(NoopSecretStore)));
+
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        *store = match Arc::try_unwrap(inner) {
+            Ok(original) => original,
+            Err(shared) => Box::new(DeadlineSecretStore {
+                inner: shared,
+                deadline: None,
+                unanswered: self.unanswered.clone(),
+            }),
+        };
     }
 }
+
+#[cfg(test)]
+mod tests;

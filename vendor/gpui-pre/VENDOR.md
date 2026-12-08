@@ -1,6 +1,6 @@
 # Vendored `gpui-pre`
 
-This directory is the published `gpui-pre` crate source plus nine patches. It exists so the
+This directory is the published `gpui-pre` crate source plus ten patches. It exists so the
 schema visualizer can pan and zoom, and so agents can drive a running DBFlux window, without
 DBFlux depending on a fork of Zed. The third patch makes a dropped window-bound subscription
 delivery visible in the log. The fourth lets the automation bridge fill a text input by its
@@ -9,7 +9,8 @@ The sixth adds letter spacing to text styles. The seventh adjusts key dispatch a
 visibility for the app keymap. The eighth reports to the platform whether a dragged file would
 be taken where the pointer is. The ninth lets a platform install its system fonts after the
 first window, without that window waiting for them, and keeps the text drawn before they
-arrive from aborting the process.
+arrive from aborting the process. The tenth makes a cached view that replays its previous
+output keep the accessibility nodes it recorded.
 
 ## Why
 
@@ -284,6 +285,56 @@ reason as the patch above: this crate's own test suite needs assets that are not
 `gpui-pre-linux` cannot take a dev-dependency on `gpui-pre` with `test-support` because cargo
 refuses to test a non-member package that has dev-dependencies.
 
+### Replayed view accessibility
+
+A view embedded with `cached(...)` that has not changed replays its previous prepaint and
+paint ranges instead of rendering. Upstream reuses hitboxes, the dispatch tree, mouse
+listeners and the scene that way, but the accessibility tree is rebuilt from scratch every
+frame during prepaint, so a replayed view left no AccessKit nodes in it: its roles, labels,
+states and `Click` actions disappeared from screen readers and from the automation bridge's
+`AccessibilityFrame::accessibility_node`, while the observed `FrameNode`s (which already had
+their own replay) were still there. A tree row replayed from the cache reported only `drag`,
+and a fresh automation session could not click the sidebar chevron of an idle app.
+
+The patch treats the accessibility record like the other per-frame ranges:
+
+- `A11y` keeps the previous frame's record (`A11yPrevious`: finished nodes, bounds, focus
+  handles, read-only marks, action listeners and the listener registration log) and takes it
+  at `begin_frame` / `end_frame`. The copy of the finished nodes is made only while
+  accessibility is active for the frame.
+- `PrepaintStateIndex` gains `a11y_nodes_index`, the count of finished nodes, so a view's
+  prepaint range names the nodes it recorded. `Window::reuse_prepaint` calls
+  `A11y::reuse_nodes`, which copies those nodes into the current frame. A node whose parent
+  is outside the range is attached, in order, to the node that is open at the replay, so the
+  parent link and child order are rebuilt from the tree as it is now; node ids come from the
+  element path and do not change. Bounds, focus handle and read-only mark travel with the
+  node, and the node that held focus (or the active descendant) keeps it. A node whose id
+  is already in the frame is dropped with its whole subtree and removed from its parent's
+  child list, as a discarded fresh node is, so no node is listed twice and none is orphaned.
+  The first node a replay carries over consumes the pending
+  `with_accessibility_read_only` mark, as the first node of a fresh render does, and the
+  view's cache key holds whether a mark was pending when it was drawn: a view embedded
+  under a different read-only state renders again, so a replayed node never reports a
+  stale read-only state. Debug builds assert that a replayed node or listener range lies
+  inside the previous frame's record.
+- Action listeners are registered during paint and cannot be cloned, so `PaintIndex` gains
+  `a11y_listeners_index`, the length of the frame's listener log, and `Window::reuse_paint`
+  moves the listeners that range registered out of the previous frame, in registration order.
+- A view whose output was drawn while accessibility was inactive has no nodes to replay, so
+  `view_cache_miss` renders it again (reported as `ViewRenderCause::ObservationChanged`) the
+  first time accessibility is active. `ViewElementState::a11y_recorded` tracks it.
+
+A view that renders again (its own notify, a moved bounds or transform, a refresh) records
+its nodes anew, so no stale node survives, and a view that leaves the tree is no longer
+replayed, so no orphan remains. Debug builds do not carry the per-node provenance
+(`NodeDebugInfo`) of a replayed node into `debug_a11y_tree_json`.
+
+Covered by `tests/replayed_view_accessibility.rs`, the one test target of this crate that
+builds outside Zed's tree, because the library's own test targets need assets that are not
+vendored: `cargo test --manifest-path vendor/gpui-pre/Cargo.toml --features test-support
+--test replayed_view_accessibility`. It needs the `[[test]]` table that `refresh.sh` appends
+to the manifest.
+
 ### Why vendor
 
 Depending on either fork would put `main` back on a personal git source for the whole
@@ -328,12 +379,15 @@ delta to this directory.
   family set the text system now shapes with: both probes that ride `App::on_fonts_changed`
   stay silent when they have nothing to correct, so without it a cold-start log cannot tell a
   finished install from one that never ran.
+- Patch 10: `replayed-view-accessibility.patch`, written for DBFlux against this directory
+  with patches 1 to 9 applied — three files (`src/window.rs`, `src/window/a11y.rs`,
+  `src/view.rs`), 191 added and 5 removed lines. It has no upstream counterpart.
 - `[workspace]` is appended to `Cargo.toml` so Cargo does not expect this crate in the
   parent workspace's member list.
 
 The patches are applied in that order, and each one is written against the tree the
 previous ones produce. They were regenerated against 0.3.9 when the base moved from 0.3.5, so
-`refresh.sh 0.3.9` applies all nine without a reject and reproduces `src/` exactly. All use the same path layout (`a/crates/gpui/src/...`, applied with
+`refresh.sh 0.3.9` applies all ten without a reject and reproduces `src/` exactly. All use the same path layout (`a/crates/gpui/src/...`, applied with
 `-p3`).
 
 ### Manual merges
@@ -364,6 +418,10 @@ next refresh starts clean again.
    `finish_dispatch_key_event`, whose signature follows upstream: 0.3.9 added
    `recognized_keystroke` and `input_preference`, which the branch passes as the other
    early returns there do.
+6. `Window::reuse_prepaint` and `Window::reuse_paint`, where patch 10 replays a cached
+   view's AccessKit nodes and action listeners next to the hitboxes and scene ranges, and the
+   `view_cache_miss` check in `src/view.rs`, which patch 10 extends with `a11y_recorded`.
+   Upstream edits both reuse paths whenever it adds a new per-frame range.
 
 ### Deliberate deviations
 
@@ -407,8 +465,8 @@ vendor/gpui-pre/refresh.sh 0.3.6   # new upstream version
 The script downloads the published crate, rebuilds this directory from it and re-applies
 `element-transform.patch`, `frame-observer.patch`, `subscription-drop-log.patch`,
 `text-input-automation.patch`, `read-only-accessibility.patch`, `letter-spacing.patch`,
-`keyboard-dispatch.patch`, `external-drop-acceptance.patch` and
-`background-system-fonts.patch`. It leaves a
+`keyboard-dispatch.patch`, `external-drop-acceptance.patch`,
+`background-system-fonts.patch` and `replayed-view-accessibility.patch`. It leaves a
 `<file>.<patch>.rej` file behind for any hunk that no longer applies, for example
 `src/window.rs.frame-observer.rej`; resolve them by reading the rejected hunk and porting
 it (see [Manual merges](#manual-merges)), then delete the `.rej`.

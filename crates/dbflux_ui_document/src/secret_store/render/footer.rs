@@ -148,12 +148,15 @@ impl SecretStoreDocument {
             )
             .child(
                 canvas(
-                    move |bounds, window, _| {
+                    move |bounds, window, cx| {
                         let previous = fit.hint_width(name);
                         fit.remember_hint(name, bounds.size.width);
 
                         if previous != Some(bounds.size.width) {
-                            window.refresh();
+                            // A notify during the draw is dropped, so it
+                            // waits until the draw ends.
+                            let view = window.current_view();
+                            window.defer(cx, move |_, cx| cx.notify(view));
                         }
                     },
                     |_, _, _, _| {},
@@ -185,9 +188,10 @@ impl SecretStoreDocument {
                 canvas(
                     {
                         let fit = fit.clone();
-                        move |bounds, window, _| {
+                        move |bounds, window, cx| {
                             if fit.width.replace(bounds.size.width) != bounds.size.width {
-                                window.refresh();
+                                let view = window.current_view();
+                                window.defer(cx, move |_, cx| cx.notify(view));
                             }
                         }
                     },

@@ -1,12 +1,11 @@
-use super::render_tree::{TreeRenderParams, render_tree_item};
+use super::render_tree::{RowEntry, TreeRenderParams, render_tree_item};
+use super::tree_rows::row_element;
 use super::*;
 use crate::connection_failure::ConnectionFailure;
 use dbflux_components::controls::Button;
 use dbflux_components::icons::DriverIconTone;
 use dbflux_components::primitives::{Chamfer, ChamferRing, Icon, Kbd, Text};
-use dbflux_components::tokens::{
-    ChamferCut, ChromeColors, Fields, HeaderMetrics, ShellMetrics, SyntaxColors,
-};
+use dbflux_components::tokens::{ChamferCut, ChromeColors, Fields, HeaderMetrics, ShellMetrics};
 
 /// Section label of the sidebar header for `tab`, tinted while the sidebar
 /// has keyboard focus.
@@ -23,6 +22,111 @@ fn sidebar_header_label(tab: SidebarTab, focused: bool, tint: Hsla) -> Text {
 }
 
 impl Sidebar {
+    /// Everything the connections tree's rows draw from, read from the
+    /// sidebar and app state. Rows take theme colors at render time, so a
+    /// theme change does not invalidate these params.
+    pub(super) fn connections_tree_params(
+        &self,
+        sidebar_entity: Entity<Self>,
+        cx: &App,
+    ) -> TreeRenderParams {
+        let state = self.app_state.read(cx);
+        let active_id = state.active_connection_id();
+        let connections = state.connections().keys().copied().collect::<Vec<_>>();
+
+        let profile_icons: HashMap<Uuid, AppIcon> = state
+            .profiles()
+            .iter()
+            .filter_map(|p| {
+                state.drivers().get(&p.driver_id()).map(|driver| {
+                    let metadata = driver.metadata();
+                    (p.id, AppIcon::for_driver(metadata.icon, metadata.category))
+                })
+            })
+            .collect();
+
+        let profile_icon_tones: HashMap<Uuid, DriverIconTone> = state
+            .profiles()
+            .iter()
+            .filter_map(|p| {
+                state.drivers().get(&p.driver_id()).map(|driver| {
+                    let metadata = driver.metadata();
+                    (
+                        p.id,
+                        DriverIconTone::for_driver(metadata.icon, metadata.category),
+                    )
+                })
+            })
+            .collect();
+
+        let connect_failures: HashMap<Uuid, SharedString> = state
+            .profiles()
+            .iter()
+            .filter_map(|profile| {
+                state.connect_failure(profile.id).map(|error| {
+                    (
+                        profile.id,
+                        SharedString::from(crate::labels::connect_failed_tooltip_label(error)),
+                    )
+                })
+            })
+            .collect();
+
+        let failure_details: HashMap<Uuid, ConnectionFailure> = state
+            .profiles()
+            .iter()
+            .filter_map(|profile| {
+                state
+                    .connect_failure(profile.id)
+                    .map(|error| (profile.id, ConnectionFailure::from_error(error)))
+            })
+            .collect();
+
+        let connecting: HashSet<Uuid> = state
+            .profiles()
+            .iter()
+            .map(|profile| profile.id)
+            .filter(|profile_id| {
+                state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(*profile_id))
+            })
+            .collect();
+
+        let code_gen_capabilities: HashMap<Uuid, CodeGenCapabilities> = state
+            .connections()
+            .iter()
+            .map(|(profile_id, connected)| {
+                (*profile_id, connected.connection.code_gen_capabilities())
+            })
+            .collect();
+
+        let active_databases = self.active_databases.clone();
+        let multi_selection = self.multi_selection.clone();
+        let pending_delete = self.pending_delete_item.clone();
+
+        TreeRenderParams {
+            connections,
+            connect_failures,
+            failure_details,
+            connecting,
+            code_gen_capabilities,
+            active_id,
+            profile_icons,
+            profile_icon_tones,
+            connection_latencies: measured_latencies(&self.connection_latencies),
+            active_databases,
+            sidebar_entity: sidebar_entity.clone(),
+            multi_selection,
+            pending_delete,
+            drop_target: self.drop_target.clone(),
+            scripts_drop_target: None,
+            editing_id: self.editing_id,
+            editing_script_path: None,
+            rename_input: self.rename_input.clone(),
+            gutter_metadata: self.gutter_metadata.clone(),
+            key_counts: crate::tree_builder::keyspace_key_counts(state),
+            hovered_item_id: self.hovered_item_id.clone(),
+        }
+    }
     /// Header of the active view (AppByzTable): its section label, then the
     /// add menu and the filter buttons.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -166,7 +270,6 @@ impl Sidebar {
 
     fn render_connections_content(
         &self,
-        tree_params: TreeRenderParams,
         sidebar_entity: &Entity<Self>,
         filter_field: AnyElement,
     ) -> impl IntoElement {
@@ -174,6 +277,7 @@ impl Sidebar {
         let sidebar_for_root_drop = sidebar_entity.clone();
         let sidebar_for_clear_drop = sidebar_entity.clone();
         let sidebar_for_hover_clear = sidebar_entity.clone();
+        let sidebar_for_rows = sidebar_entity.clone();
 
         div()
             .flex_1()
@@ -214,10 +318,10 @@ impl Sidebar {
                                 this.clear_drag_hover_folder(cx);
                             });
                         })
-                        .child(tree(
+                        .child(Tree::with_rows(
                             &self.tree_state,
-                            move |ix, entry, selected, _window, cx| {
-                                render_tree_item(&tree_params, ix, entry, selected, cx)
+                            move |ix, entry, state, _window, cx| {
+                                row_element(&sidebar_for_rows, ix, entry, state, cx)
                             },
                         )),
                 )
@@ -249,8 +353,6 @@ impl Sidebar {
         filter_field: AnyElement,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
-        let syntax_colors = SyntaxColors::for_current(cx);
         let sidebar_entity = cx.entity().clone();
         let sidebar_for_root_drop = sidebar_entity.clone();
         let sidebar_for_clear_drop = sidebar_entity.clone();
@@ -272,7 +374,7 @@ impl Sidebar {
             code_gen_capabilities: HashMap::new(),
             active_id: None,
             profile_icons: HashMap::new(),
-            profile_icon_colors: HashMap::new(),
+            profile_icon_tones: HashMap::new(),
             connection_latencies: HashMap::new(),
             active_databases: HashMap::new(),
             sidebar_entity: sidebar_entity.clone(),
@@ -285,16 +387,7 @@ impl Sidebar {
             rename_input: self.rename_input.clone(),
             gutter_metadata: self.scripts_gutter_metadata.clone(),
             key_counts: HashMap::new(),
-            line_color: tree_nav::tree_line_color(theme),
             hovered_item_id: self.hovered_item_id.clone(),
-            color_teal: syntax_colors.table(),
-            color_yellow: syntax_colors.view(),
-            color_blue: syntax_colors.column(),
-            color_purple: syntax_colors.type_item(),
-            color_gray: syntax_colors.folder_dim(),
-            color_orange: syntax_colors.database(),
-            color_schema: syntax_colors.schema(),
-            color_green: theme.success,
         };
 
         div()
@@ -324,7 +417,13 @@ impl Sidebar {
                         .child(tree(
                             &self.scripts_tree_state,
                             move |ix, entry, selected, _window, cx| {
-                                render_tree_item(&tree_params, ix, entry, selected, cx)
+                                render_tree_item(
+                                    &tree_params,
+                                    ix,
+                                    &RowEntry::from_tree_entry(entry),
+                                    selected,
+                                    cx,
+                                )
                             },
                         )),
                 )
@@ -383,115 +482,7 @@ impl Render for Sidebar {
             .render_filter_field(&search_input, query_is_empty, search_focused, cx)
             .into_any_element();
 
-        let theme = cx.theme();
-        let syntax_colors = SyntaxColors::for_current(cx);
-        let state = self.app_state.read(cx);
-        let active_id = state.active_connection_id();
-        let connections = state.connections().keys().copied().collect::<Vec<_>>();
-
-        let profile_icons: HashMap<Uuid, AppIcon> = state
-            .profiles()
-            .iter()
-            .filter_map(|p| {
-                state.drivers().get(&p.driver_id()).map(|driver| {
-                    let metadata = driver.metadata();
-                    (p.id, AppIcon::for_driver(metadata.icon, metadata.category))
-                })
-            })
-            .collect();
-
-        let profile_icon_colors: HashMap<Uuid, Hsla> = state
-            .profiles()
-            .iter()
-            .filter_map(|p| {
-                state.drivers().get(&p.driver_id()).map(|driver| {
-                    let metadata = driver.metadata();
-                    (
-                        p.id,
-                        DriverIconTone::for_driver(metadata.icon, metadata.category).resolve(cx),
-                    )
-                })
-            })
-            .collect();
-
-        let connect_failures: HashMap<Uuid, SharedString> = state
-            .profiles()
-            .iter()
-            .filter_map(|profile| {
-                state.connect_failure(profile.id).map(|error| {
-                    (
-                        profile.id,
-                        SharedString::from(crate::labels::connect_failed_tooltip_label(error)),
-                    )
-                })
-            })
-            .collect();
-
-        let failure_details: HashMap<Uuid, ConnectionFailure> = state
-            .profiles()
-            .iter()
-            .filter_map(|profile| {
-                state
-                    .connect_failure(profile.id)
-                    .map(|error| (profile.id, ConnectionFailure::from_error(error)))
-            })
-            .collect();
-
-        let connecting: HashSet<Uuid> = state
-            .profiles()
-            .iter()
-            .map(|profile| profile.id)
-            .filter(|profile_id| {
-                state.is_task_target_claimed(&dbflux_core::TaskTarget::connection(*profile_id))
-            })
-            .collect();
-
-        let code_gen_capabilities: HashMap<Uuid, CodeGenCapabilities> = state
-            .connections()
-            .iter()
-            .map(|(profile_id, connected)| {
-                (*profile_id, connected.connection.code_gen_capabilities())
-            })
-            .collect();
-
-        let active_databases = self.active_databases.clone();
         let sidebar_entity = cx.entity().clone();
-        let multi_selection = self.multi_selection.clone();
-        let pending_delete = self.pending_delete_item.clone();
-
-        let tree_params = TreeRenderParams {
-            connections,
-            connect_failures,
-            failure_details,
-            connecting,
-            code_gen_capabilities,
-            active_id,
-            profile_icons,
-            profile_icon_colors,
-            connection_latencies: measured_latencies(&self.connection_latencies),
-            active_databases,
-            sidebar_entity: sidebar_entity.clone(),
-            multi_selection,
-            pending_delete,
-            drop_target: self.drop_target.clone(),
-            scripts_drop_target: None,
-            editing_id: self.editing_id,
-            editing_script_path: None,
-            rename_input: self.rename_input.clone(),
-            gutter_metadata: self.gutter_metadata.clone(),
-            key_counts: crate::tree_builder::keyspace_key_counts(state),
-            line_color: tree_nav::tree_line_color(theme),
-            hovered_item_id: self.hovered_item_id.clone(),
-            color_teal: syntax_colors.table(),
-            color_yellow: syntax_colors.view(),
-            color_blue: syntax_colors.column(),
-            color_purple: syntax_colors.type_item(),
-            color_gray: syntax_colors.folder_dim(),
-            color_orange: syntax_colors.database(),
-            color_schema: syntax_colors.schema(),
-            color_green: theme.success,
-        };
-
         let active_tab = self.active_tab;
 
         let sidebar_for_footer_hover = sidebar_entity.clone();
@@ -499,7 +490,7 @@ impl Render for Sidebar {
 
         let content = match active_tab {
             SidebarTab::Connections => self
-                .render_connections_content(tree_params, &sidebar_entity, filter_field)
+                .render_connections_content(&sidebar_entity, filter_field)
                 .into_any_element(),
             SidebarTab::Scripts => self
                 .render_scripts_content(filter_field, cx)
@@ -576,6 +567,7 @@ fn measured_latencies(
 #[cfg(test)]
 mod tests {
     use super::{measured_latencies, sidebar_header_label};
+    use crate::Sidebar;
     use crate::SidebarTab;
     use dbflux_components::primitives::TextVariant;
     use dbflux_components::tokens::ShellMetrics;
@@ -604,6 +596,86 @@ mod tests {
         let focused = sidebar_header_label(SidebarTab::Connections, true, gpui::red()).inspect();
 
         assert!(focused.has_custom_color_override);
+    }
+
+    const TREE_ROWS: usize = 500;
+
+    /// Indexes of the tree rows the frame draws (`entries.<index>` nodes).
+    fn drawn_row_indexes(frame: &gpui::AccessibilityFrame) -> Vec<usize> {
+        let mut indexes: Vec<usize> = frame
+            .nodes()
+            .filter_map(|(_, node)| node.id().strip_prefix("entries.")?.parse().ok())
+            .collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        indexes
+    }
+
+    fn sidebar_with_many_rows(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<Sidebar>, &mut gpui::VisualTestContext) {
+        use crate::table_loading::object_tree_adapter_tests::test_app_state;
+
+        let state = test_app_state(cx);
+        state.update(cx, |state, _| {
+            for index in 0..TREE_ROWS {
+                let profile = dbflux_core::ConnectionProfile::new(
+                    format!("profile-{index:03}"),
+                    dbflux_core::DbConfig::default_postgres(),
+                );
+                state.connection_tree_mut().add_node(
+                    dbflux_core::ConnectionTreeNode::new_connection_ref(
+                        profile.id,
+                        None,
+                        index as i32,
+                    ),
+                );
+                state.profiles_mut().push(profile);
+            }
+        });
+
+        cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx))
+    }
+
+    /// Guard for S10: the tree is a `uniform_list`, so a tall tree draws one
+    /// window of rows, not all of them.
+    #[gpui::test]
+    async fn a_tall_tree_draws_only_a_windows_worth_of_rows(cx: &mut gpui::TestAppContext) {
+        use dbflux_components::accessibility::FrameCapture;
+
+        let (_sidebar, cx) = sidebar_with_many_rows(cx);
+        let capture = FrameCapture::observe(cx);
+        let drawn = drawn_row_indexes(&capture.frame(cx));
+
+        assert!(!drawn.is_empty(), "the tree draws its first rows");
+        assert_eq!(drawn.first(), Some(&0));
+        assert!(
+            drawn.len() < TREE_ROWS / 5,
+            "drew {} of {TREE_ROWS} rows",
+            drawn.len()
+        );
+    }
+
+    #[gpui::test]
+    async fn selecting_the_last_row_scrolls_it_into_view(cx: &mut gpui::TestAppContext) {
+        use dbflux_components::accessibility::FrameCapture;
+
+        let (sidebar, cx) = sidebar_with_many_rows(cx);
+        let capture = FrameCapture::observe(cx);
+        assert!(!drawn_row_indexes(&capture.frame(cx)).contains(&(TREE_ROWS - 1)));
+
+        sidebar.update(cx, |sidebar, cx| sidebar.select_last(cx));
+        let drawn = drawn_row_indexes(&capture.frame(cx));
+
+        assert!(
+            drawn.contains(&(TREE_ROWS - 1)),
+            "the selected row is drawn after the scroll"
+        );
+        assert!(
+            drawn.len() < TREE_ROWS / 5,
+            "drew {} of {TREE_ROWS} rows",
+            drawn.len()
+        );
     }
 
     #[test]

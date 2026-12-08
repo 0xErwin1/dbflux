@@ -188,6 +188,7 @@ impl Sidebar {
                 message: dbflux_i18n::t!("sidebar.overlay.child_picker.unsupported"),
                 is_error: true,
             });
+            cx.notify();
             return;
         };
 

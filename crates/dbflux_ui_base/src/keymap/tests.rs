@@ -3544,3 +3544,27 @@ fn the_expression_toggle_stays_active_inside_the_cell_input() {
     );
     assert_eq!(layer.predicate_for(&keys), "DataTable");
 }
+
+/// A surface that caches what it read from the keymap compares this number to
+/// know the keymap changed under it: every applied change moves it, and
+/// re-applying nothing new (an unchanged leader) does not.
+#[gpui::test]
+fn the_keymap_revision_moves_when_the_keymap_changes(cx: &mut gpui::TestAppContext) {
+    let _keymap_state = keymap_state_test_guard();
+    cx.update(init_keymap);
+
+    let start = keymap_revision();
+
+    cx.update(|cx| set_vim_leader(default_vim_leader(), cx));
+    assert_eq!(keymap_revision(), start, "an unchanged leader is no change");
+
+    cx.update(|cx| apply_keymap_overrides(KeymapOverrides::new(), cx));
+    let after_overrides = keymap_revision();
+    assert_ne!(after_overrides, start, "applying overrides is a change");
+
+    cx.update(|cx| set_vim_leader(KeyChord::new(",", Modifiers::none()), cx));
+    let after_leader = keymap_revision();
+    assert_ne!(after_leader, after_overrides, "a new leader is a change");
+
+    cx.update(|cx| set_vim_leader(default_vim_leader(), cx));
+}

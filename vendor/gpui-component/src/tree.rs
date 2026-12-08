@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     RenderOnce, StyleRefinement, Styled, Window, div,
 };
 
@@ -12,7 +12,7 @@ use crate::{
     scroll::ScrollableElement,
 };
 
-pub use gpui_base::{TreeEntry, TreeEvent, TreeItem, TreeState};
+pub use gpui_base::{TreeEntry, TreeEntryState, TreeEvent, TreeItem, TreeState};
 
 /// Create a [`Tree`].
 pub fn tree<R>(state: &Entity<TreeState>, render_item: R) -> Tree
@@ -23,6 +23,18 @@ where
 }
 
 type RenderItem = dyn Fn(usize, &TreeEntry, bool, &mut Window, &mut App) -> ListItem;
+type RenderRow = dyn Fn(usize, &TreeEntry, TreeEntryState, &mut Window, &mut App) -> AnyElement;
+
+/// How each visible entry becomes an element.
+#[derive(Clone)]
+enum RowSource {
+    /// The legacy path: the caller builds a [`ListItem`] on every render and
+    /// the tree decorates it.
+    Item(Rc<RenderItem>),
+    /// Opt-in: the caller returns the finished row, normally a cached view
+    /// that owns its own selection, disabled and context-menu presentation.
+    Row(Rc<RenderRow>),
+}
 type ContextMenuBuilder =
     dyn Fn(usize, &TreeEntry, PopupMenu, &mut Window, &mut Context<TreeState>) -> PopupMenu;
 
@@ -33,7 +45,7 @@ pub struct Tree {
     id: ElementId,
     state: Entity<TreeState>,
     style: StyleRefinement,
-    render_item: Rc<RenderItem>,
+    render_item: RowSource,
     context_menu_builder: Option<Rc<ContextMenuBuilder>>,
 }
 
@@ -46,7 +58,28 @@ impl Tree {
             id: ElementId::Name(format!("tree-{}", state.entity_id()).into()),
             state: state.clone(),
             style: StyleRefinement::default(),
-            render_item: Rc::new(render_item),
+            render_item: RowSource::Item(Rc::new(render_item)),
+            context_menu_builder: None,
+        }
+    }
+
+    /// Create a tree whose rows are built by `render_row`, which receives the
+    /// entry's interaction state and returns the finished row element.
+    ///
+    /// The tree adds nothing to the row, so `render_row` may return a cached
+    /// view: a row whose inputs did not change then replays instead of
+    /// rebuilding, laying out and painting again. The row owns its selected,
+    /// disabled and secondary-selected presentation, and the tree's own
+    /// context-menu builder does not apply.
+    pub fn with_rows<R>(state: &Entity<TreeState>, render_row: R) -> Self
+    where
+        R: Fn(usize, &TreeEntry, TreeEntryState, &mut Window, &mut App) -> AnyElement + 'static,
+    {
+        Self {
+            id: ElementId::Name(format!("tree-{}", state.entity_id()).into()),
+            state: state.clone(),
+            style: StyleRefinement::default(),
+            render_item: RowSource::Row(Rc::new(render_row)),
             context_menu_builder: None,
         }
     }
@@ -81,6 +114,12 @@ impl RenderOnce for Tree {
             .child(
                 gpui_base::Tree::new(&self.state)
                     .item(move |ix, entry, entry_state, window, cx| {
+                        let render_item = match &render_item {
+                            RowSource::Row(render_row) => {
+                                return render_row(ix, entry, entry_state, window, cx);
+                            }
+                            RowSource::Item(render_item) => render_item,
+                        };
                         // Capture only the id: cloning the entry would deep-clone
                         // its whole subtree for every visible row on every frame.
                         let id = entry.item().id.clone();
