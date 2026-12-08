@@ -395,6 +395,33 @@ fn appended_panels_are_stored_when_the_executor_runs_and_the_dashboard_is_told_t
     assert_eq!(*changes.borrow(), 1);
 }
 
+/// The sidebar shows each dashboard's panel count and replays from the view
+/// cache until the app state notifies, so a removal that lands must notify.
+#[gpui::test]
+fn a_removed_panel_notifies_the_app_state_once_it_is_stored(cx: &mut TestAppContext) {
+    let (fixture, window) = fixture(cx);
+    let changes = Rc::new(RefCell::new(0));
+    let counter = changes.clone();
+    let _observation = window.update(|_, cx| {
+        cx.observe(&fixture.app_state, move |_, _| {
+            *counter.borrow_mut() += 1;
+        })
+    });
+
+    window.update(|_, cx| {
+        fixture
+            .document
+            .update(cx, |document, cx| document.remove_panel(0, cx));
+    });
+
+    assert_eq!(*changes.borrow(), 0, "nobody is told before it landed");
+
+    window.run_until_parked();
+
+    assert_eq!(stored_panels(window, &fixture).len(), 2);
+    assert_eq!(*changes.borrow(), 1);
+}
+
 // ---- requirement 2 and 4: order, and a second request before the first lands -
 
 #[gpui::test]

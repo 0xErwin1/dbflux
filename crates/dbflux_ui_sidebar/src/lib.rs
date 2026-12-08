@@ -1329,6 +1329,10 @@ impl Sidebar {
 
         let rename_input = cx.new(|cx| InputState::new(window, cx));
 
+        // The sidebar is drawn from the view cache, and its rows read app
+        // state (such as each dashboard's panel count) while rendering.
+        let app_state_observation = cx.observe(&app_state, |_, _, cx| cx.notify());
+
         let app_state_subscription = cx.subscribe(
             &app_state,
             |this, app_state, _event: &AppStateChanged, cx| {
@@ -1531,6 +1535,7 @@ impl Sidebar {
             syncing_expansion: false,
             tracked_operation_tasks: HashMap::new(),
             _subscriptions: vec![
+                app_state_observation,
                 app_state_subscription,
                 object_tree_subscription,
                 rename_subscription,

@@ -1219,6 +1219,7 @@ impl DashboardDocument {
         let removed = self.panel_slots.get(panel_index as usize).cloned();
         let document = cx.weak_entity();
         let name = self.title.clone();
+        let app_state = self.app_state.clone();
         let requested =
             dashboard_writes::remove_panel(&self.app_state, self.dashboard_id, panel_index, cx, {
                 move |result, cx| {
@@ -1230,8 +1231,14 @@ impl DashboardDocument {
                         })
                         .ok();
 
-                    if let Some(error) = error {
-                        report_save_failure(&name, error, cx);
+                    match error {
+                        // The sidebar shows the panel count and replays from
+                        // the view cache until the app state notifies. This
+                        // notifies rather than emitting `AppStateChanged`,
+                        // which would make this document reconcile its slots
+                        // against the manager while its own order differs.
+                        None => app_state.update(cx, |_state, cx| cx.notify()),
+                        Some(error) => report_save_failure(&name, error, cx),
                     }
                 }
             });
