@@ -10,7 +10,10 @@ pub mod protocol;
 pub mod secret_provider;
 pub mod socket;
 
-pub use app_control_client::{send_app_control_request, send_focus_request};
+pub use app_control_client::{
+    APP_CONTROL_STARTUP_TIMEOUT, APP_CONTROL_TIMEOUT, send_app_control_request,
+    send_app_control_request_within, send_focus_request,
+};
 
 pub use audit::{
     AuditEventEmitDto, EventCategoryDto, EventOutcomeDto, EventSeverityDto, ExternalAuditEmitter,

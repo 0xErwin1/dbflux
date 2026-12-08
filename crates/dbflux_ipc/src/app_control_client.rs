@@ -2,24 +2,85 @@ use crate::APP_CONTROL_VERSION;
 use crate::framing;
 use crate::protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse};
 use crate::{read_app_control_token, socket_name};
-use interprocess::local_socket::{Stream as IpcStream, prelude::*};
+use interprocess::local_socket::{Name, Stream as IpcStream, prelude::*};
 use std::io;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Longest time a single app-control request may take, from connecting to the
+/// last byte of the reply.
+pub const APP_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest time to wait for an instance this process has just started. It binds
+/// its socket before it starts answering, so a connection can sit unread while
+/// the instance loads its storage and opens its window.
+pub const APP_CONTROL_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Sends `msg` to the running instance and waits for its reply.
 ///
 /// Fails if no instance is listening, the auth token is unreadable, the
 /// protocol version is incompatible, or the instance answers with an error.
+/// An instance that accepts the connection but does not answer within
+/// [`APP_CONTROL_TIMEOUT`] fails with [`io::ErrorKind::TimedOut`], which tells
+/// a stalled instance apart from a missing one.
 pub fn send_app_control_request(msg: IpcMessage) -> io::Result<()> {
-    let name = socket_name()?;
-    let mut stream = IpcStream::connect(name)?;
-    let auth_token = read_app_control_token()?;
+    send_app_control_request_within(msg, APP_CONTROL_TIMEOUT)
+}
+
+/// Like [`send_app_control_request`], with an explicit deadline.
+pub fn send_app_control_request_within(msg: IpcMessage, timeout: Duration) -> io::Result<()> {
+    request_with(socket_name()?, read_app_control_token, msg, timeout)
+}
+
+fn request_with(
+    name: Name<'static>,
+    auth_token: impl FnOnce() -> io::Result<String> + Send + 'static,
+    msg: IpcMessage,
+    timeout: Duration,
+) -> io::Result<()> {
     let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
 
-    exchange(&mut stream, request_id, auth_token, msg)
+    with_deadline(timeout, move || {
+        let mut stream = IpcStream::connect(name)?;
+        exchange(&mut stream, request_id, auth_token()?, msg)
+    })
+}
+
+/// Runs `work` on its own thread and gives up after `timeout`.
+///
+/// Socket timeouts cannot provide this bound: Windows named pipes reject
+/// them, and on Unix they apply per read, so a peer that trickles a frame
+/// could stretch one request indefinitely. A worker that outlives the deadline
+/// stays blocked on the stalled peer until it answers or the process exits.
+fn with_deadline<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+
+    thread::Builder::new()
+        .name("app-control-request".into())
+        .spawn(move || {
+            if sender.send(work()).is_err() {
+                log::debug!("app-control reply arrived after the request timed out");
+            }
+        })?;
+
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no app-control reply within {} ms", timeout.as_millis()),
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(
+            "app-control request worker stopped without a reply",
+        )),
+    }
 }
 
 /// Asks the running instance to bring its window to the front.
@@ -61,7 +122,9 @@ fn exchange<S: Read + Write>(
 mod tests {
     use super::*;
     use crate::envelope::ProtocolVersion;
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
     use std::io::Cursor;
+    use std::time::Instant;
 
     /// In-memory peer: replays a canned reply and records what was written.
     struct FakeStream {
@@ -125,6 +188,108 @@ mod tests {
     fn mismatched_request_id_is_rejected() {
         let (result, _) = run(AppControlResponse::ok(2, IpcResponse::Ok), 1);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn deadline_returns_the_result_of_work_that_finishes_in_time() {
+        let value = with_deadline(Duration::from_secs(5), || Ok(42)).expect("in time");
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn deadline_passes_through_the_error_of_work_that_fails_in_time() {
+        let error = with_deadline::<()>(Duration::from_secs(5), || {
+            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+        })
+        .expect_err("work failed");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn deadline_times_out_work_that_never_finishes() {
+        let started = Instant::now();
+        let error = with_deadline::<()>(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(())
+        })
+        .expect_err("stalled work");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    fn test_socket_name(label: &str) -> Name<'static> {
+        format!(
+            "dbflux-app-control-test-{}-{label}-{}.sock",
+            std::process::id(),
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        )
+        .to_ns_name::<GenericNamespaced>()
+        .expect("test socket name")
+    }
+
+    #[test]
+    fn instance_that_accepts_but_never_answers_times_out() {
+        let name = test_socket_name("stalled");
+        let listener = ListenerOptions::new()
+            .name(name.clone())
+            .create_sync()
+            .expect("bind test listener");
+        let held = std::thread::spawn(move || {
+            let connection = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_secs(10));
+            drop(connection);
+        });
+
+        let started = Instant::now();
+        let error = request_with(
+            name,
+            || Ok("test-token".into()),
+            IpcMessage::Focus,
+            Duration::from_millis(300),
+        )
+        .expect_err("stalled instance");
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(held);
+    }
+
+    #[test]
+    fn instance_that_accepts_late_is_answered_within_a_longer_deadline() {
+        let name = test_socket_name("late");
+        let listener = ListenerOptions::new()
+            .name(name.clone())
+            .create_sync()
+            .expect("bind test listener");
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let mut connection = listener.accept().expect("accept");
+            let request: AppControlRequest =
+                framing::recv_msg(&mut connection).expect("read request");
+            let reply = AppControlResponse::ok(request.request_id, IpcResponse::Ok);
+            framing::send_msg(&mut connection, &reply).expect("write reply");
+        });
+
+        request_with(
+            name,
+            || Ok("test-token".into()),
+            IpcMessage::Focus,
+            Duration::from_secs(5),
+        )
+        .expect("late instance answers");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn missing_instance_fails_without_timing_out() {
+        let error = request_with(
+            test_socket_name("missing"),
+            || Ok("test-token".into()),
+            IpcMessage::Focus,
+            Duration::from_secs(5),
+        )
+        .expect_err("no listener");
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
