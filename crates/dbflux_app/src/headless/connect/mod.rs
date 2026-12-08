@@ -22,6 +22,8 @@ pub struct HeadlessConnectOptions {
     /// Password for a profile that does not save one. Used for this connect
     /// and its live session only; never persisted.
     pub password: Option<SecretString>,
+    /// How long one keyring read may take; `None` uses the 10 second default.
+    pub keyring_deadline: Option<std::time::Duration>,
 }
 
 /// A connection the driver opened, ready to register.
@@ -63,11 +65,24 @@ pub fn connect(
         .clone()
         .or_else(|| state.remembered_connection_password(profile_id));
 
+    let keyring_reads = super::keyring::KeyringReadGuard::install(
+        state.secret_store(),
+        options
+            .keyring_deadline
+            .unwrap_or(super::keyring::KEYRING_READ_DEADLINE),
+    );
     let attempt = if state.profile_uses_connect_pipeline(&profile) {
         pipeline::connect_via_pipeline(state, profile_id, password.clone())
     } else {
         direct::connect_directly(state, profile_id, password.clone())
     };
+    // SSH and proxy secret reads treat a failed read as an absent secret, so
+    // an unanswered read decides the outcome whatever the attempt returned.
+    let keyring_unanswered = keyring_reads.unanswered();
+    drop(keyring_reads);
+    if keyring_unanswered {
+        return Err(HeadlessError::KeyringUnavailable);
+    }
 
     let connected = match attempt {
         Ok(connected) => connected,

@@ -27,6 +27,7 @@ pub enum HeadlessError {
     AmbiguousProfile { query: String, ids: Vec<Uuid> },
     PromptRequired(PromptKind),
     Prepare(String),
+    KeyringUnavailable,
     Runtime(String),
     Connect(String),
     HookAborted(String),
@@ -43,6 +44,7 @@ impl HeadlessError {
                 | Self::AmbiguousProfile { .. }
                 | Self::PromptRequired(_)
                 | Self::Prepare(_)
+                | Self::KeyringUnavailable
         )
     }
 
@@ -80,6 +82,11 @@ impl std::fmt::Display for HeadlessError {
                 "The connection needs {kind}, which a non-interactive run cannot ask for"
             ),
             Self::Prepare(message) => write!(f, "Could not prepare the connection: {message}"),
+            Self::KeyringUnavailable => write!(
+                f,
+                "The OS keyring did not answer in time (it is probably locked), and a \
+                 non-interactive run cannot unlock it"
+            ),
             Self::Runtime(message) => write!(f, "Could not start the async runtime: {message}"),
             Self::Connect(message) => write!(f, "Connection failed: {message}"),
             Self::HookAborted(message) => write!(f, "Connection aborted by a hook: {message}"),

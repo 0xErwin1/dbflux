@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dbflux_core::auth::UrlCallback;
-use dbflux_core::secrecy::SecretString;
+use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::values::ValueRef;
 use dbflux_core::{
     AuthFormDef, AuthProfile, AuthSession, AuthSessionState, CompositeValueResolver,
-    ConnectionProfile, DbConfig, DbError, DynAuthProvider, ResolvedCredentials,
+    ConnectionProfile, DbConfig, DbError, DynAuthProvider, ResolvedCredentials, SecretStore,
 };
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::audit::AuditQueryFilter;
@@ -217,6 +217,7 @@ fn supplied_password_is_scrubbed_from_connect_errors() {
     let id = add_profile(&mut state, sqlite_profile("leaky", path));
     let options = HeadlessConnectOptions {
         password: Some(SecretString::from(secret.to_string())),
+        ..HeadlessConnectOptions::default()
     };
 
     let error = connect(&mut state, id, &options).expect_err("the directory is missing");
@@ -232,6 +233,7 @@ fn supplied_password_is_scrubbed_from_connect_errors() {
 fn only_connect_and_hook_failures_are_not_configuration_errors() {
     assert!(HeadlessError::Prepare("x".into()).is_configuration_error());
     assert!(HeadlessError::PromptRequired(PromptKind::Login).is_configuration_error());
+    assert!(HeadlessError::KeyringUnavailable.is_configuration_error());
     assert!(!HeadlessError::Connect("x".into()).is_configuration_error());
     assert!(!HeadlessError::HookAborted("x".into()).is_configuration_error());
 }
@@ -442,4 +444,120 @@ fn scrub_text_removes_the_password_but_never_an_empty_one() {
         "a b"
     );
     assert_eq!(super::connect::scrub_text("a b".to_string(), None), "a b");
+}
+
+/// A keyring whose reads take `read_takes`, then answer `answer`.
+struct SlowKeyring {
+    read_takes: Duration,
+    answer: Result<Option<&'static str>, ()>,
+}
+
+impl SecretStore for SlowKeyring {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn get(&self, _secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+        std::thread::sleep(self.read_takes);
+        match self.answer {
+            Ok(value) => Ok(value.map(|value| SecretString::from(value.to_string()))),
+            Err(()) => Err(DbError::Timeout),
+        }
+    }
+
+    fn set(&self, _secret_ref: &str, _value: &SecretString) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn delete(&self, _secret_ref: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+fn state_with_keyring(keyring: SlowKeyring) -> AppState {
+    let state = new_state();
+    *state.secret_store().write().expect("secret store lock") = Box::new(keyring);
+    state
+}
+
+fn saved_password_postgres(state: &mut AppState) -> Uuid {
+    let mut profile = ConnectionProfile::new("pg", DbConfig::default_postgres());
+    profile.save_password = true;
+    add_profile(state, profile)
+}
+
+fn short_deadline() -> HeadlessConnectOptions {
+    HeadlessConnectOptions {
+        keyring_deadline: Some(Duration::from_millis(200)),
+        ..HeadlessConnectOptions::default()
+    }
+}
+
+#[test]
+fn a_keyring_read_that_never_answers_is_a_configuration_error() {
+    let mut state = state_with_keyring(SlowKeyring {
+        read_takes: Duration::from_secs(5),
+        answer: Ok(Some("late")),
+    });
+    let id = saved_password_postgres(&mut state);
+
+    let started = Instant::now();
+    let error = connect(&mut state, id, &short_deadline()).expect_err("the keyring is silent");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "waited for the keyring"
+    );
+    assert!(
+        matches!(error, HeadlessError::KeyringUnavailable),
+        "{error:?}"
+    );
+    assert!(error.is_configuration_error());
+    let message = error.to_string();
+    assert!(
+        message.contains("keyring") && message.contains("locked"),
+        "{message}"
+    );
+    assert!(message.contains("non-interactive"), "{message}");
+    assert!(state.connections().is_empty());
+    assert!(audit_actions(&state).is_empty());
+}
+
+#[test]
+fn a_keyring_that_reports_its_own_timeout_is_the_same_configuration_error() {
+    let mut state = state_with_keyring(SlowKeyring {
+        read_takes: Duration::ZERO,
+        answer: Err(()),
+    });
+    let id = saved_password_postgres(&mut state);
+
+    let error = connect(&mut state, id, &short_deadline()).expect_err("the keyring timed out");
+
+    assert!(
+        matches!(error, HeadlessError::KeyringUnavailable),
+        "{error:?}"
+    );
+    assert!(state.connections().is_empty());
+    assert!(audit_actions(&state).is_empty());
+}
+
+#[test]
+fn a_keyring_that_answers_in_time_is_left_as_it_was() {
+    let mut state = state_with_keyring(SlowKeyring {
+        read_takes: Duration::ZERO,
+        answer: Ok(Some("stored")),
+    });
+    let path = scratch_dir(&state).join("keyring.sqlite");
+    let id = add_profile(&mut state, sqlite_profile("local", path));
+
+    connect(&mut state, id, &short_deadline()).expect("sqlite connects");
+
+    let read = state
+        .secret_store()
+        .read()
+        .expect("secret store lock")
+        .get("anything")
+        .expect("the original keyring is back")
+        .expect("it holds a value");
+    assert_eq!(read.expose_secret(), "stored");
 }

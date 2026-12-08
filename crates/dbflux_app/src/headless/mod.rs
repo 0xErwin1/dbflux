@@ -6,6 +6,7 @@
 
 mod connect;
 mod error;
+mod keyring;
 mod open;
 mod profile;
 
