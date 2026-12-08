@@ -45,8 +45,12 @@ impl SecretStore for DeadlineSecretStore {
         std::thread::Builder::new()
             .name("dbflux-headless-keyring".to_string())
             .spawn(move || {
+                let result = inner.get(&secret_ref);
+                // Release the store before answering, so a guard dropped right
+                // after this read can put the original store back.
+                drop(inner);
                 // The receiver is gone when the read overran its deadline.
-                let _sent = sender.send(inner.get(&secret_ref));
+                let _sent = sender.send(result);
             })
             .map_err(|error| {
                 DbError::IoError(std::io::Error::other(format!(
