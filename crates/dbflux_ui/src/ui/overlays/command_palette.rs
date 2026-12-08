@@ -11,7 +11,7 @@
 //! the item kind words and the palette command copy are translated here,
 //! through `dbflux_i18n` directly.
 
-use crate::keymap::{Command, ContextId};
+use crate::keymap::{Command, ContextId, KeymapStack};
 use crate::ui::icons::AppIcon;
 use dbflux_app::keymap::default_slots;
 use dbflux_components::command_palette::{
@@ -25,6 +25,7 @@ use dbflux_ui_base::keymap::{
 };
 use gpui::{App, Div, EventEmitter, InteractiveElement as _, SharedString, Stateful};
 use std::path::PathBuf;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub type CommandPalette =
@@ -514,10 +515,19 @@ impl PaletteEntry for PaletteItem {
     }
 
     fn keycaps(&self) -> Vec<SharedString> {
-        match self {
-            PaletteItem::Action { id, shortcut, .. } => palette_command_keycaps(id, *shortcut),
-            _ => Vec::new(),
-        }
+        Self::keycaps_batch(&[self]).remove(0)
+    }
+
+    fn keycaps_batch(items: &[&Self]) -> Vec<Vec<SharedString>> {
+        let resolver = KeycapResolver::new();
+
+        items
+            .iter()
+            .map(|item| match item {
+                PaletteItem::Action { id, shortcut, .. } => resolver.keycaps(id, *shortcut),
+                _ => Vec::new(),
+            })
+            .collect()
     }
 
     fn select(&self, new_tab: bool) -> PaletteSelection {
@@ -602,33 +612,47 @@ const PALETTE_SHORTCUT_CONTEXTS: [ContextId; 5] = [
     ContextId::BackgroundTasks,
 ];
 
-/// Keycaps of a palette command.
+/// Resolves the keycaps of palette commands against one snapshot of the
+/// keymaps, so a batch of rows builds them once instead of once per row.
 ///
 /// A command the default keymap binds shows the keys the effective keymap
 /// gives it, so a rebinding shows at once and a removed shortcut shows
 /// none: one keycap per key of a single chord, one keycap per chord of a
 /// key sequence. Any other command shows its explicit `shortcut`, if it has
 /// one.
-fn palette_command_keycaps(id: &str, shortcut: Option<&str>) -> Vec<SharedString> {
-    let command = Command::from_palette_id(id).or_else(|| {
-        Command::all_variants()
-            .into_iter()
-            .find(|command| command.id() == id)
-    });
+struct KeycapResolver {
+    default_bound: Vec<Command>,
+    variants: Vec<Command>,
+    keymap: Arc<KeymapStack>,
+}
 
-    let keymap_binds_command = command.is_some_and(|command| {
-        default_slots(default_keymap())
-            .iter()
-            .any(|slot| slot.command == command)
-    });
+impl KeycapResolver {
+    fn new() -> Self {
+        #[cfg(test)]
+        tests::RESOLVERS_BUILT.with(|built| built.set(built.get() + 1));
 
-    match command {
-        Some(command) if keymap_binds_command => {
-            let keymap = effective_keymap();
-
-            PALETTE_SHORTCUT_CONTEXTS
+        Self {
+            default_bound: default_slots(default_keymap())
                 .iter()
-                .find_map(|context| keymap.keys_for_command(*context, command))
+                .map(|slot| slot.command)
+                .collect(),
+            variants: Command::all_variants(),
+            keymap: effective_keymap(),
+        }
+    }
+
+    fn keycaps(&self, id: &str, shortcut: Option<&str>) -> Vec<SharedString> {
+        let command = Command::from_palette_id(id).or_else(|| {
+            self.variants
+                .iter()
+                .copied()
+                .find(|command| command.id() == id)
+        });
+
+        match command {
+            Some(command) if self.default_bound.contains(&command) => PALETTE_SHORTCUT_CONTEXTS
+                .iter()
+                .find_map(|context| self.keymap.keys_for_command(*context, command))
                 .map(|keys| {
                     if keys.is_single() {
                         chord_display_parts(keys.first())
@@ -639,9 +663,9 @@ fn palette_command_keycaps(id: &str, shortcut: Option<&str>) -> Vec<SharedString
                             .collect()
                     }
                 })
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            _ => shortcut.map(palette_shortcut_parts).unwrap_or_default(),
         }
-        _ => shortcut.map(palette_shortcut_parts).unwrap_or_default(),
     }
 }
 
@@ -692,7 +716,65 @@ mod tests {
     use super::{
         PaletteCommand, PaletteEntry, PaletteItem, PaletteSection, PaletteSelection, ResourceItem,
     };
+    use std::cell::Cell;
     use uuid::Uuid;
+
+    thread_local! {
+        /// How many keymap snapshots the current test's thread has built.
+        pub(super) static RESOLVERS_BUILT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn action_with_shortcut(id: &'static str, shortcut: Option<&'static str>) -> PaletteItem {
+        PaletteItem::Action {
+            id,
+            name: id.to_string().into(),
+            category: "Results".into(),
+            shortcut,
+        }
+    }
+
+    /// A command the default keymap binds shows the keymap's keys and ignores
+    /// the explicit shortcut; an unbound one shows its explicit shortcut; a
+    /// batch answers each row exactly as the row would alone.
+    #[test]
+    fn keycaps_of_bound_and_unbound_commands_are_unchanged_by_batching() {
+        let bound = action_with_shortcut("toggle_command_palette", Some("ctrl-9"));
+        let unbound = action_with_shortcut("not_a_bound_command", Some("ctrl-shift-k"));
+        let plain = action_with_shortcut("not_a_bound_command", None);
+
+        let bound_alone = bound.keycaps();
+        let unbound_alone = unbound.keycaps();
+
+        assert!(!bound_alone.is_empty(), "the default keymap binds it");
+        assert!(!bound_alone.iter().any(|cap| cap.as_ref() == "9"));
+        assert_eq!(
+            unbound_alone,
+            vec!["Ctrl".into(), "Shift".into(), "K".into()] as Vec<gpui::SharedString>
+        );
+        assert!(plain.keycaps().is_empty());
+
+        let batch = PaletteItem::keycaps_batch(&[&bound, &unbound, &plain, &table("t")]);
+
+        assert_eq!(batch[0], bound_alone);
+        assert_eq!(batch[1], unbound_alone);
+        assert!(batch[2].is_empty());
+        assert!(batch[3].is_empty());
+    }
+
+    /// The keymaps are built once for a whole batch, not once per row.
+    #[test]
+    fn a_batch_builds_the_keymaps_once() {
+        let items: Vec<PaletteItem> = (0..8)
+            .map(|_| action_with_shortcut("toggle_command_palette", None))
+            .collect();
+        let refs: Vec<&PaletteItem> = items.iter().collect();
+        RESOLVERS_BUILT.with(|built| built.set(0));
+
+        let batch = PaletteItem::keycaps_batch(&refs);
+
+        assert_eq!(batch.len(), 8);
+        assert_eq!(RESOLVERS_BUILT.with(Cell::get), 1);
+    }
 
     fn action(id: &'static str, name: &str) -> PaletteItem {
         PaletteItem::Action {

@@ -148,6 +148,16 @@ pub trait PaletteEntry: 'static {
     fn keycaps(&self) -> Vec<SharedString> {
         Vec::new()
     }
+    /// The keycaps of every item in `items`, in order, resolved in one pass.
+    /// The palette resolves the rows of a frame through this, so a product
+    /// whose lookup has a fixed setup cost pays it once per batch instead of
+    /// once per row. The default asks each item.
+    fn keycaps_batch(items: &[&Self]) -> Vec<Vec<SharedString>>
+    where
+        Self: Sized,
+    {
+        items.iter().map(|item| item.keycaps()).collect()
+    }
     /// The selection the item yields when confirmed. `new_tab` is `true`
     /// when the user asked for another tab even if one already shows it.
     fn select(&self, new_tab: bool) -> Self::Selection;
@@ -711,15 +721,30 @@ where
     /// Resolves the keycaps of the items the window shows that are not cached
     /// yet.
     fn cache_keycaps(&mut self, palette_indices: &[usize]) {
-        for &palette_idx in palette_indices {
-            let Some(slot) = self.keycap_cache.get_mut(palette_idx) else {
-                continue;
-            };
+        let pending: Vec<(usize, &T)> = palette_indices
+            .iter()
+            .filter_map(|&palette_idx| {
+                let cached = self.keycap_cache.get(palette_idx)?;
 
-            if slot.is_none()
-                && let Some(item) = self.items.get(palette_idx)
-            {
-                *slot = Some(item.keycaps());
+                if cached.is_some() {
+                    return None;
+                }
+
+                Some((palette_idx, self.items.get(palette_idx)?))
+            })
+            .collect();
+
+        if pending.is_empty() {
+            return;
+        }
+
+        let items: Vec<&T> = pending.iter().map(|&(_, item)| item).collect();
+        let resolved = T::keycaps_batch(&items);
+        let indices: Vec<usize> = pending.iter().map(|&(index, _)| index).collect();
+
+        for (palette_idx, keycaps) in indices.into_iter().zip(resolved) {
+            if let Some(slot) = self.keycap_cache.get_mut(palette_idx) {
+                *slot = Some(keycaps);
             }
         }
     }
