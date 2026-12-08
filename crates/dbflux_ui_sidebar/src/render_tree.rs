@@ -172,16 +172,44 @@ pub(super) fn is_row_renamed(params: &TreeRenderParams, parsed_id: &Option<Schem
     }
 }
 
+/// What [`render_tree_item`] reads from a tree entry, without the entry's
+/// subtree: a cached row keeps one of these, and cloning the `TreeEntry`
+/// would copy every descendant of a folder.
+#[derive(Clone)]
+pub(crate) struct RowEntry {
+    pub(crate) id: SharedString,
+    pub(crate) label: SharedString,
+    pub(crate) depth: usize,
+    /// Derived from the item having children, which the snapshot drops.
+    pub(crate) is_folder: bool,
+    pub(crate) is_expanded: bool,
+    pub(crate) is_disabled: bool,
+}
+
+impl RowEntry {
+    pub(crate) fn from_tree_entry(entry: &gpui_component::tree::TreeEntry) -> Self {
+        let item = entry.item();
+
+        Self {
+            id: item.id.clone(),
+            label: item.label.clone(),
+            depth: entry.depth(),
+            is_folder: entry.is_folder(),
+            is_expanded: entry.is_expanded(),
+            is_disabled: entry.is_disabled(),
+        }
+    }
+}
+
 pub(super) fn render_tree_item(
     params: &TreeRenderParams,
     ix: usize,
-    entry: &gpui_component::tree::TreeEntry,
+    entry: &RowEntry,
     selected: bool,
     cx: &App,
 ) -> ListItem {
-    let item = entry.item();
-    let item_id = item.id.clone();
-    let depth = entry.depth();
+    let item_id = entry.id.clone();
+    let depth = entry.depth;
 
     // Loading placeholder rows. Two encodings exist:
     //   - new pattern: id ends with `_loading`
@@ -219,7 +247,7 @@ pub(super) fn render_tree_item(
     }
 
     if let Some((profile_id, slice)) = parse_failure_row_id(&item_id) {
-        return render_failure_slice(params, ix, profile_id, slice, entry.depth(), cx);
+        return render_failure_slice(params, ix, profile_id, slice, entry.depth, cx);
     }
 
     let node_kind = parse_node_kind(&item_id);
@@ -249,8 +277,8 @@ pub(super) fn render_tree_item(
     let theme = cx.theme();
     let colors = TreeColors::for_current(cx);
     let indent_per_level = f32::from(dbflux_components::fonts::ui_px(cx, TreeMetrics::INDENT));
-    let is_folder = entry.is_folder();
-    let is_expanded = reads_expanded(node_kind, entry.is_expanded(), is_folder);
+    let is_folder = entry.is_folder;
+    let is_expanded = reads_expanded(node_kind, entry.is_expanded, is_folder);
 
     let needs_chevron = matches!(
         node_kind,
@@ -319,7 +347,7 @@ pub(super) fn render_tree_item(
         is_connected,
         theme,
         &colors,
-        &item.label,
+        &entry.label,
     );
     let profile_id = match &parsed_id {
         Some(SchemaNodeId::Profile { profile_id }) => Some(*profile_id),
@@ -353,7 +381,7 @@ pub(super) fn render_tree_item(
 
     let (label_text, folder_count): (SharedString, Option<SharedString>) =
         if is_counted_folder(node_kind) {
-            let (name, count) = split_folder_count(&item.label);
+            let (name, count) = split_folder_count(&entry.label);
             (
                 SharedString::from(name.to_string()),
                 count.map(|count| SharedString::from(count.to_string())),
@@ -363,14 +391,14 @@ pub(super) fn render_tree_item(
                 .key_counts
                 .get(item_id.as_ref())
                 .map(|count| SharedString::from(crate::labels::compact_key_count(*count)));
-            (item.label.clone(), count)
+            (entry.label.clone(), count)
         } else {
-            (item.label.clone(), None)
+            (entry.label.clone(), None)
         };
 
     let is_connecting = profile_id.is_some_and(|id| params.connecting.contains(&id));
     let connecting_tooltip: Option<SharedString> = is_connecting
-        .then(|| SharedString::from(crate::labels::profile_connecting_label(&item.label)));
+        .then(|| SharedString::from(crate::labels::profile_connecting_label(&entry.label)));
 
     let connection_status: Option<(Status, Option<Duration>)> =
         profile_id.filter(|_| is_connected).map(|id| {
@@ -722,7 +750,7 @@ pub(super) fn render_tree_item(
                         };
 
                         if let Some(node_id) = drag_node_id {
-                            let drag_label = item.label.to_string();
+                            let drag_label = entry.label.to_string();
                             let is_folder = node_kind == SchemaNodeKind::ConnectionFolder;
 
                             // Drag from selected item => drag whole selected set.
@@ -958,7 +986,7 @@ pub(super) fn render_tree_item(
                         };
 
                         if let Some(path) = drag_path {
-                            let label = item.label.to_string();
+                            let label = entry.label.to_string();
                             let current_item_id = item_id.to_string();
                             let include_selected_set =
                                 params.multi_selection.contains(&current_item_id);

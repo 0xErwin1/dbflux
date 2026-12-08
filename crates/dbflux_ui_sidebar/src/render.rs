@@ -1,4 +1,4 @@
-use super::render_tree::{TreeRenderParams, render_tree_item};
+use super::render_tree::{RowEntry, TreeRenderParams, render_tree_item};
 use super::tree_rows::row_element;
 use super::*;
 use crate::connection_failure::ConnectionFailure;
@@ -417,7 +417,13 @@ impl Sidebar {
                         .child(tree(
                             &self.scripts_tree_state,
                             move |ix, entry, selected, _window, cx| {
-                                render_tree_item(&tree_params, ix, entry, selected, cx)
+                                render_tree_item(
+                                    &tree_params,
+                                    ix,
+                                    &RowEntry::from_tree_entry(entry),
+                                    selected,
+                                    cx,
+                                )
                             },
                         )),
                 )

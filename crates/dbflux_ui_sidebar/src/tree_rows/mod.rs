@@ -28,7 +28,7 @@ use gpui_component::tree::{TreeEntry, TreeEntryState};
 use crate::Sidebar;
 use crate::connection_failure::parse_failure_row_id;
 use crate::parse_node_id;
-use crate::render_tree::{TreeRenderParams, is_row_renamed, render_tree_item};
+use crate::render_tree::{RowEntry, TreeRenderParams, is_row_renamed, render_tree_item};
 
 #[cfg(test)]
 mod tests;
@@ -36,7 +36,7 @@ mod tests;
 /// One tree row: the data [`render_tree_item`] draws from, as plain fields.
 pub(crate) struct SidebarTreeRow {
     ix: usize,
-    entry: TreeEntry,
+    entry: RowEntry,
     state: TreeEntryState,
     params: Rc<TreeRenderParams>,
     fingerprint: u64,
@@ -51,7 +51,7 @@ impl Render for SidebarTreeRow {
             self.state.is_selected(),
             cx,
         )
-        .disabled(self.entry.is_disabled())
+        .disabled(self.entry.is_disabled)
         .selected(self.state.is_selected())
         .secondary_selected(self.state.is_right_clicked());
 
@@ -106,10 +106,11 @@ pub(crate) fn row_element(
                 rows.borrow_mut().params = Some(params.clone());
                 params
             });
-            let fingerprint = row_fingerprint(&params, ix, entry, state);
+            let entry = RowEntry::from_tree_entry(entry);
+            let fingerprint = row_fingerprint(&params, ix, &entry, state);
             let view = cx.new(|_| SidebarTreeRow {
                 ix,
-                entry: entry.clone(),
+                entry,
                 state,
                 params,
                 fingerprint,
@@ -155,10 +156,15 @@ impl Sidebar {
                         tree.selected_index() == Some(ix),
                         tree.right_clicked_index() == Some(ix),
                     );
-                    let fingerprint = row_fingerprint(&params, ix, entry, state);
+                    let entry = RowEntry::from_tree_entry(entry);
+                    let fingerprint = row_fingerprint(&params, ix, &entry, state);
 
-                    (view.read(cx).fingerprint != fingerprint)
-                        .then(|| (ix, entry.clone(), state, fingerprint))
+                    (view.read(cx).fingerprint != fingerprint).then_some((
+                        ix,
+                        entry,
+                        state,
+                        fingerprint,
+                    ))
                 })
             };
 
@@ -186,7 +192,7 @@ impl Sidebar {
 pub(crate) fn row_fingerprint(
     params: &TreeRenderParams,
     ix: usize,
-    entry: &TreeEntry,
+    entry: &RowEntry,
     state: TreeEntryState,
 ) -> u64 {
     let TreeRenderParams {
@@ -216,17 +222,26 @@ pub(crate) fn row_fingerprint(
     } = params;
 
     let mut hasher = DefaultHasher::new();
-    let item = entry.item();
-    let id: &str = item.id.as_ref();
+    // Exhaustive: a field added to the snapshot fails to compile here until
+    // it is hashed.
+    let RowEntry {
+        id,
+        label,
+        depth,
+        is_folder,
+        is_expanded,
+        is_disabled,
+    } = entry;
+    let id: &str = id.as_ref();
 
     (
         ix,
-        entry.depth(),
+        depth,
         id,
-        item.label.as_ref(),
-        entry.is_folder(),
-        entry.is_expanded(),
-        entry.is_disabled(),
+        label.as_ref(),
+        is_folder,
+        is_expanded,
+        is_disabled,
         state.is_selected(),
         state.is_right_clicked(),
     )

@@ -273,3 +273,35 @@ async fn a_replayed_row_keeps_its_click_action(cx: &mut gpui::TestAppContext) {
         "row 0 replayed"
     );
 }
+
+/// A row keeps what it renders, not the subtree under it: the snapshot of a
+/// folder carries the facts the row draws from, with `is_folder` explicit
+/// because it is derived from the children the snapshot drops. That the
+/// snapshot holds no descendants is the type's shape (`RowEntry` has no
+/// children field, and the fingerprint destructures it exhaustively).
+#[test]
+fn a_row_snapshot_keeps_what_the_row_renders_without_the_descendants() {
+    use crate::render_tree::RowEntry;
+    use gpui_component::tree::{TreeEntry, TreeItem};
+
+    let children = (0..200).map(|index| TreeItem::new(format!("child-{index}"), "Child"));
+    let folder = TreeItem::new("folder", "Folder")
+        .children(children)
+        .expanded(true);
+
+    let row = RowEntry::from_tree_entry(&TreeEntry::new(folder, 2));
+
+    assert_eq!(row.id.as_ref(), "folder");
+    assert_eq!(row.label.as_ref(), "Folder");
+    assert_eq!(row.depth, 2);
+    assert!(
+        row.is_folder,
+        "a folder stays a folder without its children"
+    );
+    assert!(row.is_expanded);
+    assert!(!row.is_disabled);
+
+    let leaf = RowEntry::from_tree_entry(&TreeEntry::new(TreeItem::new("leaf", "Leaf"), 0));
+    assert!(!leaf.is_folder);
+    assert!(!leaf.is_expanded);
+}
