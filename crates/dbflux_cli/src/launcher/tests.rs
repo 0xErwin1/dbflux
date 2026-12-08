@@ -25,7 +25,7 @@ fn every_path_is_opened_in_the_running_instance() {
 
     let code = open_all(
         &paths,
-        |message| {
+        |message, _timeout| {
             sent.borrow_mut().push(opened_path(&message));
             Ok(())
         },
@@ -51,7 +51,7 @@ fn spawns_gui_when_no_instance_answers_then_opens_every_path() {
 
     let code = open_all(
         &paths,
-        |message| {
+        |message, _timeout| {
             if !spawned.get() {
                 return Err(io::Error::other("no instance"));
             }
@@ -80,7 +80,7 @@ fn failed_open_of_one_path_still_opens_the_rest() {
 
     let code = open_all(
         &paths,
-        |message| {
+        |message, _timeout| {
             let path = opened_path(&message);
             if path.ends_with("second.sql") {
                 return Err(io::Error::other("denied"));
@@ -109,7 +109,7 @@ fn unresponsive_instance_is_reported_without_spawning_another_gui() {
 
     let code = open_all(
         &paths,
-        |_| {
+        |_, _timeout| {
             sends.set(sends.get() + 1);
             Err(timed_out())
         },
@@ -131,7 +131,7 @@ fn retries_stop_when_the_spawned_instance_does_not_answer() {
 
     let code = open_all(
         &[PathBuf::from("first.sql")],
-        |_| {
+        |_, _timeout| {
             sends.set(sends.get() + 1);
             if spawned.get() {
                 Err(timed_out())
@@ -161,7 +161,7 @@ fn instance_that_stops_answering_midway_skips_the_remaining_paths() {
 
     let code = open_all(
         &paths,
-        |_| {
+        |_, _timeout| {
             sends.set(sends.get() + 1);
             if sends.get() == 1 {
                 Ok(())
@@ -190,4 +190,37 @@ fn missing_instance_starts_the_gui() {
 #[test]
 fn unresponsive_instance_is_not_replaced_by_a_new_gui() {
     assert_eq!(focus_or_start_with(|| Err(timed_out())), Dispatch::Exit(1));
+}
+
+#[test]
+fn request_after_spawn_waits_for_the_new_instance_to_start() {
+    let timeouts = RefCell::new(Vec::new());
+    let spawned = Cell::new(false);
+    let paths = [PathBuf::from("first.sql"), PathBuf::from("second.sql")];
+
+    let code = open_all(
+        &paths,
+        |_, timeout| {
+            timeouts.borrow_mut().push(timeout);
+            if spawned.get() {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "none"))
+            }
+        },
+        || {
+            spawned.set(true);
+            Ok(())
+        },
+    );
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        timeouts.into_inner(),
+        [
+            APP_CONTROL_TIMEOUT,
+            APP_CONTROL_STARTUP_TIMEOUT,
+            APP_CONTROL_TIMEOUT
+        ]
+    );
 }

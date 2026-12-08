@@ -68,6 +68,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **`dbflux` no longer hangs on an unresponsive instance** — `dbflux <path>` and `dbflux` waited forever when a running DBFlux accepted the request but never answered. Each request to the running instance now gives up after 5 seconds, reports that DBFlux is running but not responding, and exits with code 1 without starting a second window. The first request to a window DBFlux has just started waits up to 60 seconds, so a slow start still opens the script, and only once (#1307).
 * **SQLite tables show in the focused schema diagram** — **View relationships** on a SQLite table showed an empty diagram because the table was loaded without its implicit `main` schema; the focused diagram now shows the table and its neighbours (#1497).
 * **Dashboards keep their panels after a rename** — Renaming a dashboard, or changing its shared time range or refresh policy, deleted its stored panels. The dashboard still looked complete until DBFlux was restarted, and then opened empty. The panels are now kept.
 * **Driver settings save for a driver without overrides** — Changing a driver-specific setting in Settings → Drivers failed with a storage error when that driver had no behavior override set. The setting is now saved.

@@ -16,6 +16,11 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 /// last byte of the reply.
 pub const APP_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Longest time to wait for an instance this process has just started. It binds
+/// its socket before it starts answering, so a connection can sit unread while
+/// the instance loads its storage and opens its window.
+pub const APP_CONTROL_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Sends `msg` to the running instance and waits for its reply.
 ///
 /// Fails if no instance is listening, the auth token is unreadable, the
@@ -24,16 +29,25 @@ pub const APP_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`APP_CONTROL_TIMEOUT`] fails with [`io::ErrorKind::TimedOut`], which tells
 /// a stalled instance apart from a missing one.
 pub fn send_app_control_request(msg: IpcMessage) -> io::Result<()> {
-    request(socket_name()?, msg, APP_CONTROL_TIMEOUT)
+    send_app_control_request_within(msg, APP_CONTROL_TIMEOUT)
 }
 
-fn request(name: Name<'static>, msg: IpcMessage, timeout: Duration) -> io::Result<()> {
+/// Like [`send_app_control_request`], with an explicit deadline.
+pub fn send_app_control_request_within(msg: IpcMessage, timeout: Duration) -> io::Result<()> {
+    request_with(socket_name()?, read_app_control_token, msg, timeout)
+}
+
+fn request_with(
+    name: Name<'static>,
+    auth_token: impl FnOnce() -> io::Result<String> + Send + 'static,
+    msg: IpcMessage,
+    timeout: Duration,
+) -> io::Result<()> {
     let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
 
     with_deadline(timeout, move || {
         let mut stream = IpcStream::connect(name)?;
-        let auth_token = read_app_control_token()?;
-        exchange(&mut stream, request_id, auth_token, msg)
+        exchange(&mut stream, request_id, auth_token()?, msg)
     })
 }
 
@@ -227,8 +241,13 @@ mod tests {
         });
 
         let started = Instant::now();
-        let error = request(name, IpcMessage::Focus, Duration::from_millis(300))
-            .expect_err("stalled instance");
+        let error = request_with(
+            name,
+            || Ok("test-token".into()),
+            IpcMessage::Focus,
+            Duration::from_millis(300),
+        )
+        .expect_err("stalled instance");
 
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -236,9 +255,36 @@ mod tests {
     }
 
     #[test]
+    fn instance_that_accepts_late_is_answered_within_a_longer_deadline() {
+        let name = test_socket_name("late");
+        let listener = ListenerOptions::new()
+            .name(name.clone())
+            .create_sync()
+            .expect("bind test listener");
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let mut connection = listener.accept().expect("accept");
+            let request: AppControlRequest =
+                framing::recv_msg(&mut connection).expect("read request");
+            let reply = AppControlResponse::ok(request.request_id, IpcResponse::Ok);
+            framing::send_msg(&mut connection, &reply).expect("write reply");
+        });
+
+        request_with(
+            name,
+            || Ok("test-token".into()),
+            IpcMessage::Focus,
+            Duration::from_secs(5),
+        )
+        .expect("late instance answers");
+        server.join().expect("server thread");
+    }
+
+    #[test]
     fn missing_instance_fails_without_timing_out() {
-        let error = request(
+        let error = request_with(
             test_socket_name("missing"),
+            || Ok("test-token".into()),
             IpcMessage::Focus,
             Duration::from_secs(5),
         )
