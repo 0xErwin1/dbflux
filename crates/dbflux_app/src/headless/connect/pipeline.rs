@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use futures::future::Either;
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
-    AccessHandle, CancelToken, ConnectionOverrides, ConnectionProfile, DbDriver, HookContext,
-    HookPhase, PipelineOutput, PipelineState, StateWatcher, run_pipeline,
+    AccessHandle, CancelToken, CompositeValueResolver, ConnectionOverrides, ConnectionProfile,
+    DbDriver, HookContext, HookPhase, PipelineOutput, PipelineState, ResolveContext, StateWatcher,
+    ValueCache, ValueRef, run_pipeline,
 };
 use uuid::Uuid;
 
@@ -14,7 +17,7 @@ use super::hooks::run_hook_phase;
 use super::login_guard::NoLoginProvider;
 use super::{Connected, classify_pipeline_error};
 use crate::AppState;
-use crate::headless::{HeadlessError, PromptKind};
+use crate::headless::{HeadlessError, PromptKind, SecretRegistry};
 
 /// Connects a profile that goes through authentication, value resolution and
 /// access. An interactive login cancels the attempt instead of waiting.
@@ -22,6 +25,7 @@ pub(super) fn connect_via_pipeline(
     state: &AppState,
     profile_id: Uuid,
     password: Option<SecretString>,
+    secrets: &SecretRegistry,
 ) -> Result<Connected, HeadlessError> {
     let cancel = CancelToken::new();
     let (input, _profile_name, driver) = state
@@ -29,6 +33,7 @@ pub(super) fn connect_via_pipeline(
         .map_err(HeadlessError::Prepare)?;
 
     let keyring_password = connect_password(state, &input.profile, &*driver, password.clone())?;
+    secrets.record_optional(keyring_password.as_ref());
     let hooks = state.resolve_profile_hooks(&input.profile);
     let context = HookContext::from_profile(&input.profile);
 
@@ -37,10 +42,14 @@ pub(super) fn connect_via_pipeline(
         &hooks.pre_connect,
         &context,
         &cancel,
-        password.as_ref(),
+        secrets,
     )?;
 
-    let output = run_pipeline_headless(input, &cancel)?;
+    let value_refs = input.profile.value_refs.clone();
+    let output = run_pipeline_headless(input, &cancel).inspect_err(|_| {
+        record_local_value_refs(&value_refs, secrets);
+    })?;
+    secrets.record_optional(output.resolved_password.as_ref());
     let PipelineOutput {
         resolved_profile,
         resolved_password,
@@ -62,7 +71,7 @@ pub(super) fn connect_via_pipeline(
         &hooks.post_connect,
         &context,
         &cancel,
-        password.as_ref(),
+        secrets,
     )?;
 
     Ok(connected)
@@ -214,4 +223,30 @@ fn connect_driver_blocking(
         tunnel,
         probe,
     })
+}
+
+/// After a pipeline failure the resolved values are gone with the pipeline.
+/// The refs that read the environment or a local file are read again, which
+/// has no side effect; a value a provider fetched is only known when the
+/// pipeline succeeds.
+fn record_local_value_refs(refs: &HashMap<String, ValueRef>, secrets: &SecretRegistry) {
+    let resolver = CompositeValueResolver::new(Arc::new(ValueCache::new(Duration::ZERO)));
+    let context = ResolveContext {
+        credentials: None,
+        auth_session: None,
+        profile_name: "",
+    };
+    for value_ref in refs.values().filter(|value_ref| {
+        matches!(
+            value_ref,
+            ValueRef::Literal { .. }
+                | ValueRef::Env { .. }
+                | ValueRef::Dotenv { .. }
+                | ValueRef::File { .. }
+        )
+    }) {
+        if let Ok(value) = futures::executor::block_on(resolver.resolve(value_ref, &context)) {
+            secrets.record_str(value.expose_secret());
+        }
+    }
 }

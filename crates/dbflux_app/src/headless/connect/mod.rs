@@ -9,11 +9,11 @@ mod pipeline;
 
 use std::sync::Arc;
 
-use dbflux_core::secrecy::{ExposeSecret, SecretString};
+use dbflux_core::secrecy::SecretString;
 use dbflux_core::{Connection, ConnectionProfile, SchemaSnapshot, WritePrivilege};
 use uuid::Uuid;
 
-use super::{HeadlessError, PromptKind};
+use super::{HeadlessError, PromptKind, SecretRegistry};
 use crate::AppState;
 
 /// What the caller supplies in place of the prompts the GUI would show.
@@ -24,6 +24,9 @@ pub struct HeadlessConnectOptions {
     pub password: Option<SecretString>,
     /// How long one keyring read may take; `None` uses the 10 second default.
     pub keyring_deadline: Option<std::time::Duration>,
+    /// Receives every secret value the connect resolves, on success and on
+    /// failure. Keep a clone to scrub what the command prints.
+    pub secrets: SecretRegistry,
 }
 
 /// A connection the driver opened, ready to register.
@@ -71,10 +74,13 @@ pub fn connect(
             .keyring_deadline
             .unwrap_or(super::keyring::KEYRING_READ_DEADLINE),
     );
+    let secrets = &options.secrets;
+    secrets.record_optional(password.as_ref());
+    collect_stored_secrets(state, &profile, secrets);
     let attempt = if state.profile_uses_connect_pipeline(&profile) {
-        pipeline::connect_via_pipeline(state, profile_id, password.clone())
+        pipeline::connect_via_pipeline(state, profile_id, password.clone(), secrets)
     } else {
-        direct::connect_directly(state, profile_id, password.clone())
+        direct::connect_directly(state, profile_id, password.clone(), secrets)
     };
     // SSH and proxy secret reads treat a failed read as an absent secret, so
     // an unanswered read decides the outcome whatever the attempt returned.
@@ -87,7 +93,7 @@ pub fn connect(
     let connected = match attempt {
         Ok(connected) => connected,
         Err(error) => {
-            let error = scrub(error, password.as_ref());
+            let error = scrub(error, secrets);
             if error.is_audited_connect_failure() {
                 audit::record_connect_failure(state, &profile, &error.to_string());
             }
@@ -111,23 +117,32 @@ pub fn connect(
     Ok(())
 }
 
-/// Driver and hook messages come from outside DBFlux: remove the password the
-/// caller supplied in case one echoes it back.
-fn scrub(error: HeadlessError, password: Option<&SecretString>) -> HeadlessError {
-    match error {
-        HeadlessError::Connect(message) => HeadlessError::Connect(scrub_text(message, password)),
-        HeadlessError::HookAborted(message) => {
-            HeadlessError::HookAborted(scrub_text(message, password))
-        }
-        HeadlessError::Prepare(message) => HeadlessError::Prepare(scrub_text(message, password)),
-        other => other,
+/// Records the secrets the connect reads from storage: the keyring
+/// password and the SSH and proxy secrets. Runs inside the keyring guard, so
+/// a locked keyring answers within the deadline.
+fn collect_stored_secrets(state: &AppState, profile: &ConnectionProfile, secrets: &SecretRegistry) {
+    if let Ok(password) = state.get_password(profile) {
+        secrets.record_optional(password.as_ref());
+    }
+    if let Ok(params) = state.prepare_connect_profile_with_secrets(profile.id, None, None) {
+        secrets.record_optional(params.ssh_secret.as_ref());
+        secrets.record_optional(
+            params
+                .proxy
+                .as_ref()
+                .and_then(|proxy| proxy.secret.as_ref()),
+        );
     }
 }
 
-pub(super) fn scrub_text(message: String, password: Option<&SecretString>) -> String {
-    match password.map(ExposeSecret::expose_secret) {
-        Some(password) if !password.is_empty() => message.replace(password, "[redacted]"),
-        _ => message,
+/// Driver and hook messages come from outside DBFlux: remove every secret the
+/// connect resolved in case one echoes it back.
+fn scrub(error: HeadlessError, secrets: &SecretRegistry) -> HeadlessError {
+    match error {
+        HeadlessError::Connect(message) => HeadlessError::Connect(secrets.scrub(&message)),
+        HeadlessError::HookAborted(message) => HeadlessError::HookAborted(secrets.scrub(&message)),
+        HeadlessError::Prepare(message) => HeadlessError::Prepare(secrets.scrub(&message)),
+        other => other,
     }
 }
 
