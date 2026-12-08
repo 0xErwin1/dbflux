@@ -1032,8 +1032,8 @@ mod tests {
     static KEYCAP_RESOLUTIONS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
-    /// The keymap revision the test host reports.
     thread_local! {
+        /// The keymap revision the test host reports.
         static KEYMAP_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static REBOUND_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
