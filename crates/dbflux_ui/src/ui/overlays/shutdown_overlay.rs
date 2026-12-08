@@ -19,8 +19,12 @@ impl ShutdownOverlay {
     pub fn new(
         app_state: Entity<AppStateEntity>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
+        // `render` reads the shutdown phase, and a cached view only draws
+        // again when it is notified.
+        cx.observe(&app_state, |_, _, cx| cx.notify()).detach();
+
         Self { app_state }
     }
 

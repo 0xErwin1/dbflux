@@ -22,6 +22,7 @@ mod table_loading;
 #[cfg(test)]
 mod test_claims;
 mod tree_builder;
+mod tree_rows;
 
 use dbflux_app::AppState;
 use dbflux_components::components::tree_nav::{self, GutterInfo};
@@ -48,7 +49,7 @@ use gpui::*;
 use gpui_component::ActiveTheme;
 use gpui_component::Sizable;
 use gpui_component::list::ListItem;
-use gpui_component::tree::{TreeItem, TreeState, tree};
+use gpui_component::tree::{Tree, TreeItem, TreeState, tree};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -1102,6 +1103,8 @@ type KnownInvalidatedDatabase = (std::sync::Weak<dyn dbflux_core::Connection>, u
 pub struct Sidebar {
     app_state: Entity<AppStateEntity>,
     tree_state: Entity<TreeState>,
+    /// Cached views of the connections tree's visible rows.
+    tree_rows: std::rc::Rc<std::cell::RefCell<tree_rows::TreeRows>>,
     connections_search_input: Entity<InputState>,
     connections_search_query: String,
     active_tab: SidebarTab,
@@ -1329,6 +1332,10 @@ impl Sidebar {
 
         let rename_input = cx.new(|cx| InputState::new(window, cx));
 
+        // The sidebar is drawn from the view cache, and its rows read app
+        // state (such as each dashboard's panel count) while rendering.
+        let app_state_observation = cx.observe(&app_state, |_, _, cx| cx.notify());
+
         let app_state_subscription = cx.subscribe(
             &app_state,
             |this, app_state, _event: &AppStateChanged, cx| {
@@ -1495,9 +1502,19 @@ impl Sidebar {
                 this.syncing_expansion = false;
             });
 
+        // Rows are cached views, which GPUI cannot invalidate during a draw:
+        // keep them in step whenever the sidebar or its tree notifies.
+        let sidebar_rows_subscription = cx.observe(&cx.entity(), |this: &mut Self, _, cx| {
+            this.sync_tree_rows(cx)
+        });
+        let tree_rows_subscription = cx.observe(&tree_state, |this: &mut Self, _, cx| {
+            this.sync_tree_rows(cx)
+        });
+
         Self {
             app_state,
             tree_state,
+            tree_rows: Default::default(),
             connections_search_input,
             connections_search_query: String::new(),
             active_tab: SidebarTab::Connections,
@@ -1531,6 +1548,7 @@ impl Sidebar {
             syncing_expansion: false,
             tracked_operation_tasks: HashMap::new(),
             _subscriptions: vec![
+                app_state_observation,
                 app_state_subscription,
                 object_tree_subscription,
                 rename_subscription,
@@ -1538,6 +1556,8 @@ impl Sidebar {
                 scripts_search_subscription,
                 dashboards_search_subscription,
                 tree_expansion_subscription,
+                sidebar_rows_subscription,
+                tree_rows_subscription,
             ],
             editing_id: None,
             editing_is_folder: false,

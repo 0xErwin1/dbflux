@@ -107,6 +107,8 @@ use accesskit::{Action, NodeId, TreeUpdate};
 use collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
+use std::mem;
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -149,6 +151,11 @@ pub(crate) struct A11y {
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// Every listener registered this frame, in order, so a replayed view can name the
+    /// ones its paint registered.
+    pub(crate) listener_log: Vec<(NodeId, Action)>,
+    /// What the previous frame recorded, for views that replay their output.
+    previous: A11yPrevious,
     /// Whether the next node built is marked read-only, set by
     /// [`crate::Window::with_accessibility_read_only`].
     pub(crate) read_only_next: bool,
@@ -182,6 +189,8 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
+            listener_log: Vec::new(),
+            previous: A11yPrevious::default(),
             read_only_next: false,
             read_only_nodes: FxHashSet::default(),
             window_title,
@@ -285,16 +294,18 @@ impl A11y {
 
     /// Clear per-frame state and push the root node to start a new frame.
     pub(crate) fn begin_frame(&mut self) {
-        self.focus_ids.clear();
-        self.node_bounds.clear();
-        self.action_listeners.clear();
+        self.previous.focus_ids = mem::take(&mut self.focus_ids);
+        self.previous.node_bounds = mem::take(&mut self.node_bounds);
+        self.previous.action_listeners = mem::take(&mut self.action_listeners);
+        self.previous.listener_log = mem::take(&mut self.listener_log);
+        self.previous.read_only_nodes = mem::take(&mut self.read_only_nodes);
         self.read_only_next = false;
-        self.read_only_nodes.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+        self.nodes.keep_for_replay(&mut self.previous);
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
@@ -308,9 +319,140 @@ impl A11y {
         update
     }
 
+    /// How many nodes this frame has finished so far.
+    pub(crate) fn node_mark(&self) -> usize {
+        self.nodes.all_nodes.len()
+    }
+
+    /// Carry over the nodes the previous frame finished in `range`, which a replayed
+    /// view recorded when it last rendered, as children of the node that is open now.
+    ///
+    /// A node whose parent is outside the range is attached to the open node, in the
+    /// order it was built. Each node brings its bounds, focus handle and read-only
+    /// mark, and keeps the focus or active descendant it held.
+    pub(crate) fn reuse_nodes(&mut self, range: Range<usize>, focus: Option<FocusId>) {
+        debug_assert!(
+            range.start <= range.end && range.end <= self.previous.nodes.len(),
+            "replayed a11y node range {range:?} is outside the previous frame's {} nodes",
+            self.previous.nodes.len()
+        );
+        let Some(nodes) = self.previous.nodes.get(range) else {
+            return;
+        };
+        let inner: FxHashSet<NodeId> = nodes
+            .iter()
+            .flat_map(|(_, node)| node.children().iter().copied())
+            .collect();
+
+        // A node that repeats an id already in the frame is dropped together with its
+        // subtree, and its parent stops listing it, as when a fresh node is discarded.
+        let mut skipped: FxHashSet<NodeId> = FxHashSet::default();
+        let mut claimed: FxHashSet<NodeId> = FxHashSet::default();
+        for (id, _) in nodes {
+            if self.nodes.seen_ids.contains(id) || !claimed.insert(*id) {
+                skipped.insert(*id);
+            }
+        }
+        if !skipped.is_empty() {
+            let children: FxHashMap<NodeId, &[NodeId]> = nodes
+                .iter()
+                .map(|(id, node)| (*id, node.children()))
+                .collect();
+            let mut pending: Vec<NodeId> = skipped.iter().copied().collect();
+            while let Some(id) = pending.pop() {
+                for child in children.get(&id).copied().unwrap_or_default() {
+                    if skipped.insert(*child) {
+                        pending.push(*child);
+                    }
+                }
+            }
+        }
+
+        let mut replayed_any = false;
+        for (id, node) in nodes {
+            if skipped.contains(id) {
+                continue;
+            }
+            let mut node = node.clone();
+            if node.children().iter().any(|child| skipped.contains(child)) {
+                let kept: Vec<NodeId> = node
+                    .children()
+                    .iter()
+                    .copied()
+                    .filter(|child| !skipped.contains(child))
+                    .collect();
+                node.set_children(kept);
+            }
+            if !self.nodes.push_replayed(*id, node, !inner.contains(id)) {
+                continue;
+            }
+            replayed_any = true;
+            if let Some(bounds) = self.previous.node_bounds.get(id) {
+                self.node_bounds.insert(*id, *bounds);
+            }
+            if let Some(focus_id) = self.previous.focus_ids.get(id).copied() {
+                self.focus_ids.insert(*id, focus_id);
+                if focus == Some(focus_id) && self.nodes.focus.is_none() {
+                    self.nodes.focus = Some(*id);
+                }
+            }
+            if self.previous.read_only_nodes.contains(id) {
+                self.read_only_nodes.insert(*id);
+            }
+            if self.previous.active_descendant == Some(*id) {
+                self.nodes.active_descendant = Some(*id);
+            }
+        }
+        // The first node a fresh render builds takes the pending read-only mark, so the
+        // first node a replay carries over does too. The view's cache key holds the mark
+        // it was drawn under, so the node already carries the matching state.
+        if replayed_any {
+            self.read_only_next = false;
+        }
+    }
+
+    /// Move the listeners the previous frame registered in `range` of its listener log
+    /// to this frame, in registration order.
+    pub(crate) fn reuse_listeners(&mut self, range: Range<usize>) {
+        debug_assert!(
+            range.start <= range.end && range.end <= self.previous.listener_log.len(),
+            "replayed a11y listener range {range:?} is outside the previous frame's {} listeners",
+            self.previous.listener_log.len()
+        );
+        let Some(registered) = self.previous.listener_log.get(range) else {
+            return;
+        };
+        for (id, action) in registered.to_vec() {
+            let Some(listeners) = self.previous.action_listeners.get_mut(&id) else {
+                continue;
+            };
+            let Some(position) = listeners.iter().position(|(kind, _)| *kind == action) else {
+                continue;
+            };
+            let (action, listener) = listeners.remove(position);
+            self.action_listeners
+                .entry(id)
+                .or_default()
+                .push((action, listener));
+            self.listener_log.push((id, action));
+        }
+    }
+
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
     }
+}
+
+/// The previous frame's accessibility record, which a replayed view copies from.
+#[derive(Default)]
+struct A11yPrevious {
+    nodes: Vec<(NodeId, accesskit::Node)>,
+    focus_ids: FxHashMap<NodeId, FocusId>,
+    node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
+    action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    listener_log: Vec<(NodeId, Action)>,
+    read_only_nodes: FxHashSet<NodeId>,
+    active_descendant: Option<NodeId>,
 }
 
 /// Builder API for synthetic children. See the docs for
@@ -388,7 +530,7 @@ pub(crate) struct A11yNodeBuilder {
     /// This is the exact type required by accesskit, so we can't just make it a
     /// `HashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
-    seen_ids: FxHashSet<NodeId>,
+    pub(super) seen_ids: FxHashSet<NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -468,6 +610,26 @@ impl A11yNodeBuilder {
         }
         self.all_nodes.push((id, node));
         true
+    }
+
+    /// Add a node a replayed view carried over from the previous frame. Unlike
+    /// [`Self::push_leaf`], a repeated id is dropped quietly: the node it repeats was
+    /// validated when it was built.
+    fn push_replayed(&mut self, id: NodeId, node: accesskit::Node, top_level: bool) -> bool {
+        if !self.seen_ids.insert(id) {
+            return false;
+        }
+        if top_level && let Some(parent) = self.nodes_stack.last_mut() {
+            parent.push_child(id);
+        }
+        self.all_nodes.push((id, node));
+        true
+    }
+
+    /// Keep the finished nodes and the active descendant for the next frame's replays.
+    fn keep_for_replay(&self, previous: &mut A11yPrevious) {
+        previous.nodes.clone_from(&self.all_nodes);
+        previous.active_descendant = self.active_descendant;
     }
 
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {
