@@ -8,8 +8,8 @@
 # Downloads the crate, keeps the parts the patches need, re-applies
 # element-transform.patch, frame-observer.patch, subscription-drop-log.patch,
 # text-input-automation.patch, read-only-accessibility.patch, letter-spacing.patch,
-# keyboard-dispatch.patch, external-drop-acceptance.patch and
-# background-system-fonts.patch in that order and leaves
+# keyboard-dispatch.patch, external-drop-acceptance.patch, background-system-fonts.patch
+# and replayed-view-accessibility.patch in that order and leaves
 # .rej files for hunks that no longer apply. See VENDOR.md for what to check afterwards.
 
 set -euo pipefail
@@ -64,6 +64,12 @@ cat >> "$here/Cargo.toml" <<'MANIFEST'
 # reason.
 [package.metadata.cargo-machete]
 ignored = ["tracing"]
+
+# The one integration test that builds outside Zed's tree (see VENDOR.md).
+[[test]]
+name = "replayed_view_accessibility"
+path = "tests/replayed_view_accessibility.rs"
+required-features = ["test-support"]
 MANIFEST
 
 # Each patch is written against the tree the previous ones produce, so the order matters.
@@ -77,6 +83,7 @@ patches=(
     keyboard-dispatch.patch
     external-drop-acceptance.patch
     background-system-fonts.patch
+    replayed-view-accessibility.patch
 )
 
 cd "$repo_root"
