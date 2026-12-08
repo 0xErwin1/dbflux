@@ -259,8 +259,8 @@ impl RdsIamEndpoint {
         let user = urlencoding::decode(url.username())
             .map_err(|_| bad_uri())?
             .into_owned();
-        let database =
-            urlencoding::decode(url.path().trim_start_matches('/')).map_err(|_| bad_uri())?;
+        let database_path = url.path().strip_prefix('/').unwrap_or_default();
+        let database = urlencoding::decode(database_path).map_err(|_| bad_uri())?;
         let mut endpoint = Self {
             host: url.domain().ok_or_else(bad_uri)?.to_owned(),
             port: url.port().unwrap_or(5432),
@@ -322,6 +322,20 @@ mod tests {
             database.clear();
         }
         ConnectionProfile::new("db", config)
+    }
+
+    #[test]
+    fn rds_iam_preserves_the_database_selected_by_the_postgres_uri() {
+        for path in ["/app", "//app", "///app", "/%2Fapp", "//", "/", ""] {
+            let uri = format!("postgres://reader@db.example{path}");
+            let postgres = uri.parse::<postgres::Config>().unwrap();
+            let iam = RdsIamEndpoint::parse_uri(&format!("{uri}?dbfluxAuth=rds-iam")).unwrap();
+            assert_eq!(
+                Some(iam.database.as_str()),
+                postgres.get_dbname().or_else(|| postgres.get_user()),
+                "database selected for {uri}"
+            );
+        }
     }
 
     #[test]
