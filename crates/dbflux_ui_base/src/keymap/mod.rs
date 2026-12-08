@@ -38,7 +38,7 @@ use gpui::{
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 
 pub use dbflux_components::actions::RunCommand;
@@ -246,6 +246,15 @@ static EFFECTIVE_KEYMAP: LazyLock<RwLock<EffectiveKeymap>> = LazyLock::new(|| {
     })
 });
 
+static KEYMAP_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// A number that changes every time the effective keymap does. A surface that
+/// caches something it read from the keymap compares it to know the cache is
+/// stale, instead of resolving again on every frame.
+pub fn keymap_revision() -> u64 {
+    KEYMAP_REVISION.load(Ordering::Acquire)
+}
+
 /// The keymap in force: the defaults with the user's overrides applied and
 /// the leader placeholder resolved to the configured leader key.
 ///
@@ -301,6 +310,7 @@ fn install_keymap_overrides(overrides: KeymapOverrides) {
             .with_leader(&effective.leader),
     );
     effective.overrides = overrides;
+    KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Makes `leader` the key Vim leader bindings start with, and regenerates the
@@ -325,6 +335,7 @@ pub fn set_vim_leader(leader: KeyChord, cx: &mut App) {
                 .with_leader(&leader),
         );
         effective.leader = leader;
+        KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 
     refresh_derived_keybindings(cx);
@@ -376,6 +387,7 @@ impl Drop for KeymapStateTestGuard {
         effective.keymap = Arc::new(default_keymap().with_leader(&leader));
         effective.overrides = KeymapOverrides::new();
         effective.leader = leader;
+        KEYMAP_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 }
 

@@ -84,6 +84,11 @@ x11 = ["scap?/x11"]
 name = "gpui"
 path = "src/gpui.rs"
 
+[[test]]
+name = "replayed_view_accessibility"
+path = "tests/replayed_view_accessibility.rs"
+required-features = ["test-support"]
+
 [dependencies.accesskit]
 version = "0.24.0"
 features = ["enumn"]

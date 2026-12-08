@@ -16,7 +16,12 @@ fn the_workspace_owns_key_hints_with_nothing_to_show(cx: &mut TestAppContext) {
     let (workspace, _, window) = new_workspace(cx);
 
     window.update(|window, cx| {
-        let hints = workspace.read(cx).key_hints.clone();
+        let hints = workspace
+            .read(cx)
+            .key_hints_document_slot
+            .read(cx)
+            .hints()
+            .clone();
 
         assert!(
             hints.read(cx).document_overlay(window, cx).is_none(),

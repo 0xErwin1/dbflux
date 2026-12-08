@@ -1052,6 +1052,7 @@ impl Sidebar {
             }
             PendingAction::OpenChildPicker { item_id } => {
                 self.pending_child_picker_item = Some(item_id);
+                cx.notify();
             }
         }
     }
