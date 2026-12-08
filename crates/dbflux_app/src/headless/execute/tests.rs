@@ -1,0 +1,317 @@
+use dbflux_core::{ConnectionProfile, DbConfig, MutationPolicy, QueryRequest, Value};
+use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::repositories::audit::{AuditEventDto, AuditQueryFilter};
+use uuid::Uuid;
+
+use super::{ExecuteError, ExecuteMode, ExecuteRequest, PolicyRefusal, execute};
+use crate::AppState;
+use crate::headless::{HeadlessConnectOptions, connect, open_app_state_with_runtime};
+
+fn connected_state(read_only: bool) -> (AppState, Uuid) {
+    let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+    let mut state = open_app_state_with_runtime(runtime).expect("headless app state");
+    state.audit_service().set_enabled(true);
+
+    let path = state
+        .storage_runtime()
+        .temp_root()
+        .expect("in-memory runtime owns a temp root")
+        .join("execute.sqlite");
+    let mut profile = ConnectionProfile::new(
+        "local",
+        DbConfig::SQLite {
+            path,
+            connection_id: None,
+        },
+    );
+    profile.read_only_flag = read_only;
+    let id = profile.id;
+    state.add_profile_in_folder(profile, None);
+    connect(&mut state, id, &HeadlessConnectOptions::default()).expect("sqlite connects");
+
+    if !read_only {
+        run_directly(
+            &state,
+            id,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+        );
+        run_directly(&state, id, "INSERT INTO t (name) VALUES ('a'), ('b')");
+    }
+
+    (state, id)
+}
+
+fn run_directly(state: &AppState, id: Uuid, sql: &str) -> dbflux_core::QueryResult {
+    state
+        .connections()
+        .get(&id)
+        .expect("connected")
+        .connection
+        .execute(&QueryRequest::new(sql))
+        .expect("direct statement runs")
+}
+
+fn row_count(state: &AppState, id: Uuid) -> i64 {
+    let result = run_directly(state, id, "SELECT COUNT(*) FROM t");
+    match result.rows[0][0] {
+        Value::Int(count) => count,
+        ref other => panic!("unexpected count value {other:?}"),
+    }
+}
+
+fn query_events(state: &AppState) -> Vec<AuditEventDto> {
+    let mut events: Vec<_> = state
+        .storage_runtime()
+        .audit()
+        .expect("audit repository")
+        .query(&AuditQueryFilter::default())
+        .expect("query audit")
+        .into_iter()
+        .filter(|event| event.category.as_deref() == Some("query"))
+        .collect();
+    events.sort_by_key(|event| event.id);
+    events
+}
+
+fn actions(state: &AppState) -> Vec<String> {
+    query_events(state)
+        .into_iter()
+        .filter_map(|event| event.action)
+        .collect()
+}
+
+fn statement(text: &str) -> ExecuteRequest {
+    ExecuteRequest {
+        text: text.to_string(),
+        mode: ExecuteMode::Statement,
+        confirm_dangerous: false,
+    }
+}
+
+fn script(text: &str) -> ExecuteRequest {
+    ExecuteRequest {
+        text: text.to_string(),
+        mode: ExecuteMode::Script,
+        confirm_dangerous: false,
+    }
+}
+
+#[test]
+fn read_query_returns_rows_and_records_one_audit_event() {
+    let (state, id) = connected_state(false);
+
+    let outcome =
+        execute(&state, id, &statement("SELECT name FROM t ORDER BY id")).expect("read runs");
+
+    assert_eq!(outcome.results.len(), 1);
+    assert_eq!(outcome.results[0].text, "SELECT name FROM t ORDER BY id");
+    assert_eq!(outcome.results[0].result.rows.len(), 2);
+
+    let events = query_events(&state);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.action.as_deref(), Some("query_execute"));
+    assert_eq!(event.outcome.as_deref(), Some("success"));
+    assert_eq!(
+        event.connection_id.as_deref(),
+        Some(id.to_string().as_str())
+    );
+    assert_eq!(event.driver_id.as_deref(), Some("sqlite"));
+    assert_eq!(event.actor_type.as_deref(), Some("user"));
+    assert_eq!(event.source_id.as_deref(), Some("local"));
+    assert!(event.duration_ms.is_some());
+    assert!(
+        event
+            .details_json
+            .as_deref()
+            .is_some_and(|details| details.contains("[FINGERPRINT:"))
+    );
+}
+
+#[test]
+fn write_on_a_read_only_profile_is_refused_and_audited() {
+    let (state, id) = connected_state(true);
+
+    let error = execute(&state, id, &statement("CREATE TABLE t (id INTEGER)"))
+        .expect_err("read-only refuses writes");
+
+    assert!(error.is_policy_refusal());
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            statement_index: 0,
+            refusal: PolicyRefusal::ReadOnly
+        }
+    ));
+    let tables = run_directly(
+        &state,
+        id,
+        "SELECT name FROM sqlite_master WHERE name = 't'",
+    );
+    assert!(tables.rows.is_empty());
+
+    let events = query_events(&state);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action.as_deref(), Some("query_execute_failed"));
+    assert_eq!(events[0].outcome.as_deref(), Some("failure"));
+    assert!(
+        events[0]
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("read-only"))
+    );
+}
+
+#[test]
+fn approval_required_profile_refuses_a_write_but_allows_a_read() {
+    let (mut state, id) = connected_state(false);
+    state
+        .connections_mut()
+        .get_mut(&id)
+        .expect("connected")
+        .mutation_policy = MutationPolicy::ApprovalRequired;
+
+    let error = execute(
+        &state,
+        id,
+        &statement("UPDATE t SET name = 'x' WHERE id = 1"),
+    )
+    .expect_err("approval is required");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            refusal: PolicyRefusal::ApprovalRequired,
+            ..
+        }
+    ));
+    assert_eq!(actions(&state), vec!["query_execute_failed".to_string()]);
+
+    execute(&state, id, &statement("SELECT * FROM t")).expect("reads stay allowed");
+}
+
+#[test]
+fn delete_without_where_needs_confirmation() {
+    let (state, id) = connected_state(false);
+
+    let error = execute(&state, id, &statement("DELETE FROM t")).expect_err("not confirmed");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            refusal: PolicyRefusal::DangerousNotConfirmed { .. },
+            ..
+        }
+    ));
+    assert_eq!(row_count(&state, id), 2);
+    assert_eq!(actions(&state), vec!["query_execute_failed".to_string()]);
+}
+
+#[test]
+fn confirmed_dangerous_statement_runs_and_audits_the_confirmation() {
+    let (state, id) = connected_state(false);
+    let request = ExecuteRequest {
+        confirm_dangerous: true,
+        ..statement("DELETE FROM t")
+    };
+
+    execute(&state, id, &request).expect("confirmed delete runs");
+
+    assert_eq!(row_count(&state, id), 0);
+    assert_eq!(
+        actions(&state),
+        vec![
+            "dangerous_query_confirmed".to_string(),
+            "query_execute".to_string()
+        ]
+    );
+}
+
+#[test]
+fn script_with_a_refused_statement_runs_nothing() {
+    let (state, id) = connected_state(false);
+
+    let error = execute(
+        &state,
+        id,
+        &script(
+            "INSERT INTO t (name) VALUES ('c'); DELETE FROM t; INSERT INTO t (name) VALUES ('d')",
+        ),
+    )
+    .expect_err("the middle statement is refused");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            statement_index: 1,
+            ..
+        }
+    ));
+    assert_eq!(row_count(&state, id), 2);
+    assert_eq!(actions(&state), vec!["query_execute_failed".to_string()]);
+}
+
+#[test]
+fn script_stops_at_the_first_failing_statement() {
+    let (state, id) = connected_state(false);
+
+    let error = execute(
+        &state,
+        id,
+        &script(
+            "INSERT INTO t (name) VALUES ('c'); INSERT INTO missing VALUES (1); INSERT INTO t (name) VALUES ('d')",
+        ),
+    )
+    .expect_err("the second statement fails");
+
+    assert!(error.is_query_failure());
+    assert_eq!(error.statement_index(), Some(1));
+    match &error {
+        ExecuteError::Query { completed, .. } => assert_eq!(completed.len(), 1),
+        other => panic!("unexpected error {other:?}"),
+    }
+    assert_eq!(row_count(&state, id), 3);
+    assert_eq!(
+        actions(&state),
+        vec![
+            "query_execute".to_string(),
+            "query_execute_failed".to_string()
+        ]
+    );
+}
+
+#[test]
+fn script_runs_every_statement_in_order() {
+    let (state, id) = connected_state(false);
+
+    let outcome = execute(
+        &state,
+        id,
+        &script("INSERT INTO t (name) VALUES ('c'); SELECT COUNT(*) FROM t;"),
+    )
+    .expect("script runs");
+
+    assert_eq!(outcome.results.len(), 2);
+    assert_eq!(outcome.results[1].result.rows[0][0], Value::Int(3));
+}
+
+#[test]
+fn unconnected_profile_is_a_configuration_error() {
+    let (state, _) = connected_state(false);
+
+    let error = execute(&state, Uuid::new_v4(), &statement("SELECT 1")).expect_err("not connected");
+
+    assert!(error.is_configuration_error());
+    assert!(state.connections().len() == 1);
+    assert!(actions(&state).is_empty());
+}
+
+#[test]
+fn blank_text_is_a_configuration_error() {
+    let (state, id) = connected_state(false);
+
+    let error = execute(&state, id, &script("  ;  ")).expect_err("nothing to run");
+
+    assert!(matches!(error, ExecuteError::EmptyRequest));
+    assert!(error.is_configuration_error());
+}

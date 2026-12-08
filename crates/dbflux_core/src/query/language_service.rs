@@ -199,6 +199,14 @@ pub enum DangerousQueryKind {
 }
 
 impl DangerousQueryKind {
+    /// Governance ceiling a confirmed or allowed run of this kind may use.
+    pub fn confirmed_ceiling(self) -> crate::ExecutionClassification {
+        match self {
+            Self::AdminScript => crate::ExecutionClassification::AdminDestructive,
+            _ => crate::ExecutionClassification::Destructive,
+        }
+    }
+
     pub fn message(&self) -> &'static str {
         match self {
             Self::DeleteNoWhere => "DELETE without WHERE may affect all rows",

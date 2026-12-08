@@ -964,6 +964,50 @@ pub enum DangerousAction {
     Block(String),
 }
 
+impl DangerousAction {
+    /// Decides whether a dangerous query runs, asks first or is refused, from
+    /// the connection's effective settings. The code editor, the key-value
+    /// console and the headless runner all call this so they apply one rule.
+    ///
+    /// `redis_flush_disabled_message` is the text of the refusal returned when
+    /// the driver's `allow_flush` setting is off, so each caller can localize it.
+    pub fn evaluate(
+        kind: crate::DangerousQueryKind,
+        is_suppressed: bool,
+        effective: &EffectiveSettings,
+        allow_redis_flush: bool,
+        redis_flush_disabled_message: String,
+    ) -> Self {
+        use crate::DangerousQueryKind::*;
+
+        if !allow_redis_flush && matches!(kind, RedisFlushAll | RedisFlushDb) {
+            return Self::Block(redis_flush_disabled_message);
+        }
+
+        if matches!(kind, AdminScript) {
+            return Self::Confirm(kind);
+        }
+
+        if !effective.confirm_dangerous {
+            return Self::Allow;
+        }
+
+        if !effective.requires_where && matches!(kind, DeleteNoWhere | UpdateNoWhere) {
+            return Self::Allow;
+        }
+
+        if effective.requires_preview {
+            return Self::Confirm(kind);
+        }
+
+        if is_suppressed {
+            return Self::Allow;
+        }
+
+        Self::Confirm(kind)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub socket_id: String,
