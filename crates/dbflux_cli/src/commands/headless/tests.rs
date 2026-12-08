@@ -923,3 +923,24 @@ fn a_broken_pipe_inside_a_json_error_is_a_closed_reader() {
 
     assert!(super::run::is_broken_pipe(&export_error));
 }
+
+#[test]
+fn a_registered_value_that_overlaps_itself_is_redacted_whole() {
+    let mut fixture = fixture(false);
+
+    let output = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--password-env",
+            "PW",
+            "--execute",
+            "SELECT * FROM apasswordapassworda",
+        ],
+        &[("PW", "apassworda")],
+    );
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(!output.stderr.contains("password"), "{}", output.stderr);
+}

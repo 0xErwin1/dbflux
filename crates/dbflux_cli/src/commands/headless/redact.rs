@@ -47,12 +47,50 @@ impl Redactor {
             .collect();
         exposed.sort_by_key(|value| std::cmp::Reverse(value.len()));
 
-        let mut marked = text.to_string();
-        for value in exposed {
-            marked = marked.replace(value, PLACEHOLDER);
-        }
+        let marked = mark_occurrences(text, &exposed);
         let without_uris = redact_uri_credentials(&marked, REPLACEMENT).0;
         self.secrets
             .scrub(&without_uris.replace(PLACEHOLDER, REPLACEMENT))
     }
+}
+
+/// Replaces every occurrence of every value with the placeholder. Occurrences
+/// are found in the original text and overlapping ones are merged, so a value
+/// that overlaps itself (`apassworda` in `apasswordapassworda`) is covered
+/// whole instead of leaving the part an earlier match consumed.
+fn mark_occurrences(text: &str, values: &[&str]) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for value in values {
+        let mut from = 0;
+        while let Some(offset) = text.get(from..).and_then(|rest| rest.find(value)) {
+            let start = from + offset;
+            spans.push((start, start + value.len()));
+            // The next search starts one character later, so overlapping
+            // occurrences are found too.
+            from = start
+                + text
+                    .get(start..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8);
+        }
+    }
+    spans.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+
+    let mut marked = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in merged {
+        marked.push_str(text.get(cursor..start).unwrap_or_default());
+        marked.push_str(PLACEHOLDER);
+        cursor = end;
+    }
+    marked.push_str(text.get(cursor..).unwrap_or_default());
+    marked
 }

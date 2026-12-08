@@ -84,8 +84,11 @@ The commands apply the same rules as the editor:
 
 Connection attempts, executed statements and policy refusals are recorded in
 the audit log, the same rows the app writes, including confirmed dangerous
-statements. A run that stops before connecting, for example because a password
-is missing, records nothing. Rows are written only while auditing is enabled
+statements. A run that stops before connecting records no connection or query
+event: an unset or empty `--password-env` variable stops it before DBFlux opens
+its data, so nothing is written, while a run that stops because a password is
+missing has already opened it and, with auditing enabled, can record a system
+event from that startup. Rows are written only while auditing is enabled
 in Settings, and a failed audit write does not stop the command. See
 [Audit](AUDIT.md).
 
