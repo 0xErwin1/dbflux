@@ -12,7 +12,9 @@ mod tests;
 
 use std::time::Instant;
 
-use dbflux_core::{ConnectedProfile, QueryRequest, QueryResult, SqlSplitOptions};
+use dbflux_core::{
+    ConnectedProfile, DangerousQueryKind, QueryRequest, QueryResult, SqlSplitOptions,
+};
 use uuid::Uuid;
 
 use self::audit::AuditSink;
@@ -74,7 +76,44 @@ pub fn execute(
     }
 
     let cleared = gate_all(state, profile_id, connected, &sink, &statements, request)?;
+    let script_confirmation =
+        gate_script(state, profile_id, connected, &sink, &statements, request)?;
+    if let Some(kind) = script_confirmation {
+        sink.dangerous_confirmed(kind);
+    }
     run_all(connected, &sink, statements, cleared)
+}
+
+/// The editor checks a multi-statement buffer as a whole before it runs it, so
+/// a script can need confirmation even when no single statement does (with
+/// `DELETE` without `WHERE` allowed, `DELETE FROM t; SELECT 1` is still a
+/// dangerous script). Returns the kind that `confirm_dangerous` let through.
+fn gate_script(
+    state: &AppState,
+    profile_id: Uuid,
+    connected: &ConnectedProfile,
+    sink: &AuditSink<'_>,
+    statements: &[String],
+    request: &ExecuteRequest,
+) -> Result<Option<DangerousQueryKind>, ExecuteError> {
+    if request.mode != ExecuteMode::Script || statements.len() < 2 {
+        return Ok(None);
+    }
+
+    match gate::check_dangerous(
+        state,
+        profile_id,
+        connected,
+        &request.text,
+        request.confirm_dangerous,
+    ) {
+        Ok(cleared) if cleared.confirmed => Ok(cleared.dangerous),
+        Ok(_) => Ok(None),
+        Err(refusal) => {
+            sink.failed(&request.text, &refusal.to_string(), 0);
+            Err(ExecuteError::ScriptPolicy { refusal })
+        }
+    }
 }
 
 fn split_statements(connected: &ConnectedProfile, request: &ExecuteRequest) -> Vec<String> {

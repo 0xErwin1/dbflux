@@ -51,6 +51,9 @@ pub enum ExecuteError {
         statement_index: usize,
         refusal: PolicyRefusal,
     },
+    /// The script as a whole was refused by policy, as the editor refuses a
+    /// multi-statement buffer; nothing ran.
+    ScriptPolicy { refusal: PolicyRefusal },
     /// A statement failed in the driver. Statements before it already ran and
     /// their results are in `completed`.
     Query {
@@ -62,7 +65,7 @@ pub enum ExecuteError {
 
 impl ExecuteError {
     pub fn is_policy_refusal(&self) -> bool {
-        matches!(self, Self::Policy { .. })
+        matches!(self, Self::Policy { .. } | Self::ScriptPolicy { .. })
     }
 
     pub fn is_query_failure(&self) -> bool {
@@ -88,7 +91,7 @@ impl ExecuteError {
             | Self::Query {
                 statement_index, ..
             } => Some(*statement_index),
-            Self::NotConnected { .. } | Self::EmptyRequest => None,
+            Self::NotConnected { .. } | Self::EmptyRequest | Self::ScriptPolicy { .. } => None,
         }
     }
 }
@@ -108,6 +111,7 @@ impl std::fmt::Display for ExecuteError {
                 statement_index,
                 refusal,
             } => write!(f, "statement {} refused: {refusal}", statement_index + 1),
+            Self::ScriptPolicy { refusal } => write!(f, "script refused: {refusal}"),
             Self::Query {
                 statement_index,
                 source,
