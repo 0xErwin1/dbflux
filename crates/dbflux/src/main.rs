@@ -321,16 +321,23 @@ fn main() {
     }
 }
 
-fn bind_ipc_socket() -> Result<IpcListener, ()> {
+/// Hands off to an instance that is already running: focuses it and exits, or
+/// exits when it is running but does not answer. Runs before this process
+/// publishes its own app-control token, because the probe authenticates with
+/// the running instance's token and replacing it would lock clients out of
+/// that instance.
+fn exit_if_instance_running() {
     match send_focus_request() {
         Ok(()) => std::process::exit(0),
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
             eprintln!("A running DBFlux instance did not respond ({error}); not replacing it.");
-            return Err(());
+            std::process::exit(1);
         }
         Err(_) => {}
     }
+}
 
+fn bind_ipc_socket() -> Result<IpcListener, ()> {
     let bind_name = socket_name().map_err(|e| {
         eprintln!("Failed to create socket name: {}", e);
     })?;
@@ -384,6 +391,8 @@ fn run_gui() {
 
     #[cfg(unix)]
     shell_path_import.log();
+
+    exit_if_instance_running();
 
     let auth_token = match init_process_auth_tokens() {
         Ok(token) => token,
