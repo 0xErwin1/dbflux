@@ -3,7 +3,8 @@
 
 use dbflux_core::{
     ConnectedProfile, DangerousAction, DangerousQueryKind, ExecutionClassification, MutationPolicy,
-    ReadOnlyReason, ValidationResult, classify_query_for_language_with_service,
+    ReadOnlyEnforcement, ReadOnlyReason, ValidationResult,
+    classify_query_for_language_with_service,
 };
 use uuid::Uuid;
 
@@ -21,6 +22,8 @@ pub(super) enum GateFailure {
 
 /// A statement that may run.
 pub(super) struct Cleared {
+    /// What the driver must enforce while the statement runs.
+    pub(super) read_only: ReadOnlyEnforcement,
     /// The dangerous kind detected in the statement, whether settings allowed
     /// it or `--confirm-dangerous` did.
     pub(super) dangerous: Option<DangerousQueryKind>,
@@ -36,24 +39,34 @@ pub(super) fn gate_statement(
     query: &str,
     confirm_dangerous: bool,
 ) -> Result<Cleared, GateFailure> {
-    check_mutation_policy(connected, query).map_err(GateFailure::Policy)?;
-    let cleared = check_dangerous(state, profile_id, connected, query, confirm_dangerous)
+    let read_only = check_mutation_policy(connected, query).map_err(GateFailure::Policy)?;
+    let mut cleared = check_dangerous(state, profile_id, connected, query, confirm_dangerous)
         .map_err(GateFailure::Policy)?;
+    cleared.read_only = read_only;
     validate(connected, query).map_err(GateFailure::Validation)?;
     Ok(cleared)
 }
 
 /// Only a profile the user set read-only is enforced here; a server that
 /// rejects writes reports them itself, exactly as in the editor.
-fn check_mutation_policy(connected: &ConnectedProfile, query: &str) -> Result<(), PolicyRefusal> {
+///
+/// A read admitted under a restricting policy is classified from its text,
+/// which cannot see a write hidden in a function call, so the driver is asked
+/// to refuse writes while it runs. A driver that cannot (see
+/// `DriverMetadata::enforces_read_only`) would refuse every such read, so it
+/// runs the read as the editor does, without enforcement.
+fn check_mutation_policy(
+    connected: &ConnectedProfile,
+    query: &str,
+) -> Result<ReadOnlyEnforcement, PolicyRefusal> {
     let refusal = match connected.mutation_policy {
-        MutationPolicy::Allowed => return Ok(()),
+        MutationPolicy::Allowed => return Ok(ReadOnlyEnforcement::None),
         MutationPolicy::ReadOnly
             if connected.read_only_reason == Some(ReadOnlyReason::ProfileSetting) =>
         {
             PolicyRefusal::ReadOnly
         }
-        MutationPolicy::ReadOnly => return Ok(()),
+        MutationPolicy::ReadOnly => return Ok(ReadOnlyEnforcement::None),
         MutationPolicy::ApprovalRequired => PolicyRefusal::ApprovalRequired,
     };
 
@@ -64,7 +77,14 @@ fn check_mutation_policy(connected: &ConnectedProfile, query: &str) -> Result<()
     );
 
     match classification {
-        ExecutionClassification::Metadata | ExecutionClassification::Read => Ok(()),
+        ExecutionClassification::Metadata | ExecutionClassification::Read
+            if connected.connection.metadata().enforces_read_only() =>
+        {
+            Ok(ReadOnlyEnforcement::Required)
+        }
+        ExecutionClassification::Metadata | ExecutionClassification::Read => {
+            Ok(ReadOnlyEnforcement::None)
+        }
         _ => Err(refusal),
     }
 }
@@ -82,6 +102,7 @@ pub(super) fn check_dangerous(
         .detect_dangerous(query)
     else {
         return Ok(Cleared {
+            read_only: ReadOnlyEnforcement::None,
             dangerous: None,
             confirmed: false,
         });
@@ -101,10 +122,12 @@ pub(super) fn check_dangerous(
         REDIS_FLUSH_DISABLED.to_string(),
     ) {
         DangerousAction::Allow => Ok(Cleared {
+            read_only: ReadOnlyEnforcement::None,
             dangerous: Some(kind),
             confirmed: false,
         }),
         DangerousAction::Confirm(kind) if confirm_dangerous => Ok(Cleared {
+            read_only: ReadOnlyEnforcement::None,
             dangerous: Some(kind),
             confirmed: true,
         }),

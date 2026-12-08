@@ -187,7 +187,7 @@ fn run_all(
             sink.dangerous_confirmed(kind);
         }
 
-        let mut query_request = QueryRequest::new(text.clone());
+        let mut query_request = QueryRequest::new(text.clone()).with_read_only(cleared.read_only);
         if let Some(kind) = cleared.dangerous {
             query_request = query_request.with_confirmed_ceiling(kind.confirmed_ceiling());
         }

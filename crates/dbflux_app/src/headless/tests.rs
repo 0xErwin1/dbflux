@@ -641,6 +641,7 @@ fn write_secret_file(path: &std::path::Path, content: &str) {
         .expect("restrict secret file");
 }
 
+#[cfg(unix)]
 fn value_ref_profile(state: &mut AppState, value_ref: ValueRef, dir: &str) -> Uuid {
     let path = scratch_dir(state).join(dir).join("x.sqlite");
     let mut profile = sqlite_profile("valued", path);

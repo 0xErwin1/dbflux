@@ -34,7 +34,10 @@ impl std::fmt::Display for PolicyRefusal {
 
 /// Why `execute` did not complete. The variants separate the three failure
 /// families a caller maps to different exit codes: policy refusals, query
-/// failures and configuration problems. No variant carries a secret value.
+/// failures and configuration problems. `Display` carries no result data;
+/// `Query::completed` holds the result rows and statement text of the
+/// statements that ran, which `Debug` prints, so callers must not log `Debug`
+/// output unredacted.
 #[derive(Debug)]
 pub enum ExecuteError {
     /// The profile has no live connection in `AppState`.

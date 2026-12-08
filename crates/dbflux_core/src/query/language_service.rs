@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use crate::QueryLanguage;
+use crate::driver::capabilities::sql_statement_ranges;
 use crate::query::sql_format::{SqlFormatDialect, format_sql, format_sql_text};
+use crate::{QueryLanguage, SqlSplitOptions};
 use dbflux_policy::ExecutionClassification;
 use tree_sitter::{Node, Parser};
 
@@ -1327,36 +1328,41 @@ fn collect_error_nodes(node: Node, source: &str, diagnostics: &mut Vec<EditorDia
 
 /// Detect dangerous SQL queries using heuristic pattern matching.
 ///
-/// For multi-statement scripts (containing `;`), returns `Script` if any
-/// statement is dangerous. Not a full parser — may have false positives.
+/// A multi-statement script returns `Script` if any statement is dangerous.
+/// Statements are split on `;` outside comments, quoted text and dollar-quoted
+/// bodies, so a `;` inside a comment hides nothing and invents nothing. Not a
+/// full parser — may have false positives.
 pub fn detect_dangerous_sql(query: &str) -> Option<DangerousQueryKind> {
-    let clean = strip_leading_comments(query);
-    if clean.is_empty() {
-        return None;
+    // The dialect is unknown here. Whether a backslash escapes a quote changes
+    // where a string ends, so split both ways and judge every statement either
+    // reading finds: a dangerous statement is never hidden by the wrong guess.
+    let escaping = split_executable_statements(query, true);
+    let literal = split_executable_statements(query, false);
+
+    if escaping.len() > 1 || literal.len() > 1 {
+        return escaping
+            .iter()
+            .chain(&literal)
+            .any(|statement| detect_dangerous_single(statement).is_some())
+            .then_some(DangerousQueryKind::Script);
     }
 
-    let statements: Vec<&str> = clean
-        .split(';')
-        .map(strip_leading_comments)
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if statements.is_empty() {
-        return None;
-    }
-
-    if statements.len() > 1 {
-        for stmt in &statements {
-            if detect_dangerous_single(stmt).is_some() {
-                return Some(DangerousQueryKind::Script);
-            }
-        }
-        return None;
-    }
-
-    statements
+    escaping
         .first()
-        .and_then(|&statement| detect_dangerous_single(statement))
+        .and_then(|statement| detect_dangerous_single(statement))
+}
+
+fn split_executable_statements(query: &str, backslash_escapes: bool) -> Vec<&str> {
+    let options = SqlSplitOptions {
+        string_backslash_escapes: backslash_escapes,
+    };
+
+    sql_statement_ranges(query, options)
+        .into_iter()
+        .filter_map(|range| query.get(range))
+        .map(strip_leading_comments)
+        .filter(|statement| !statement.is_empty())
+        .collect()
 }
 
 /// Unified entry point for shared SQL dangerous-query checks.
@@ -1795,6 +1801,34 @@ mod tests {
             detect_dangerous_query(sql),
             Some(DangerousQueryKind::Script)
         );
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_comment_does_not_make_a_script_dangerous() {
+        for sql in [
+            "SELECT 1; /* ; DROP TABLE t; */ SELECT 2",
+            "SELECT 1; -- ; DROP TABLE t;\nSELECT 2",
+            "SELECT 1; SELECT ';DELETE FROM t;'",
+            "SELECT 1; SELECT \"a;b\" FROM t",
+        ] {
+            assert_eq!(detect_dangerous_query(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_real_dangerous_statement_after_a_comment_is_still_a_script() {
+        for sql in [
+            "SELECT 1; /* note */ DELETE FROM t",
+            "DELETE FROM t; SELECT 1",
+            "SELECT 'it''s; fine'; DROP TABLE t",
+            "SELECT '\\'; DROP TABLE t; --'",
+        ] {
+            assert_eq!(
+                detect_dangerous_query(sql),
+                Some(DangerousQueryKind::Script),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
