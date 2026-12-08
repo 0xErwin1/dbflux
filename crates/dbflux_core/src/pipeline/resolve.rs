@@ -3,8 +3,9 @@
 
 use secrecy::SecretString;
 
+use crate::DbError;
 use crate::connection::profile::{ConnectionProfile, DbConfig};
-use crate::values::{CompositeValueResolver, ResolveContext, ResolvedValue};
+use crate::values::{CompositeValueResolver, ResolveContext, ResolvedValue, ValueRef};
 
 use super::PipelineError;
 
@@ -15,14 +16,26 @@ pub async fn resolve_profile_values(
     resolver: &CompositeValueResolver,
     ctx: &ResolveContext<'_>,
 ) -> Result<(ConnectionProfile, Option<SecretString>), PipelineError> {
+    resolve_profile_values_observed(profile, resolver, ctx, None).await
+}
+
+/// [`resolve_profile_values`] that reports every ref that resolves, even when
+/// a sibling ref fails and the call returns an error.
+pub async fn resolve_profile_values_observed(
+    profile: &ConnectionProfile,
+    resolver: &CompositeValueResolver,
+    ctx: &ResolveContext<'_>,
+    observer: Option<&ResolvedValueObserver>,
+) -> Result<(ConnectionProfile, Option<SecretString>), PipelineError> {
     if profile.value_refs.is_empty() {
         return Ok((profile.clone(), None));
     }
 
-    let resolved = resolver
-        .resolve_all(&profile.value_refs, ctx)
-        .await
-        .map_err(PipelineError::resolve)?;
+    let resolved = match observer {
+        None => resolver.resolve_all(&profile.value_refs, ctx).await,
+        Some(observer) => resolve_observed(profile, resolver, ctx, observer).await,
+    }
+    .map_err(PipelineError::resolve)?;
 
     let mut patched = profile.clone();
     let mut password: Option<SecretString> = None;
@@ -42,6 +55,54 @@ pub async fn resolve_profile_values(
 
     Ok((patched, password))
 }
+
+/// Reports each ref as it resolves. Every ref is awaited to the end, so one
+/// failure does not hide the values its siblings resolved; the first error
+/// (in field order) is returned, tagged like `resolve_all` tags it.
+async fn resolve_observed(
+    profile: &ConnectionProfile,
+    resolver: &CompositeValueResolver,
+    ctx: &ResolveContext<'_>,
+    observer: &ResolvedValueObserver,
+) -> Result<std::collections::HashMap<String, ResolvedValue>, DbError> {
+    let attempts = profile
+        .value_refs
+        .iter()
+        .map(|(field, value_ref)| async move {
+            let outcome = resolver.resolve(value_ref, ctx).await;
+            if let Ok(value) = &outcome {
+                observer(field, value_ref, value);
+            }
+            (field.clone(), outcome)
+        });
+
+    let mut resolved = std::collections::HashMap::new();
+    let mut first_error = None;
+    for (field, outcome) in futures::future::join_all(attempts).await {
+        match outcome {
+            Ok(value) => {
+                resolved.insert(field, value);
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| {
+                    DbError::value_resolution_failed(format!(
+                        "Failed to resolve field '{field}': {error}"
+                    ))
+                });
+            }
+        }
+    }
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(resolved),
+    }
+}
+
+/// Called with the field name, its ref and the value, as each value ref
+/// resolves.
+pub type ResolvedValueObserver =
+    std::sync::Arc<dyn Fn(&str, &ValueRef, &ResolvedValue) + Send + Sync>;
 
 /// Patches a single field in `ConnectionProfile::access_kind`.
 ///
@@ -349,6 +410,46 @@ mod tests {
         let mut resolver = CompositeValueResolver::new(cache);
         resolver.register_secret_provider(Arc::new(StubSecretProvider));
         resolver
+    }
+
+    #[tokio::test]
+    async fn observer_sees_resolved_refs_even_when_a_sibling_fails() {
+        let mut refs = HashMap::new();
+        refs.insert("host".to_string(), ValueRef::literal("db.internal"));
+        refs.insert(
+            "password".to_string(),
+            ValueRef::env("DBFLUX_PIPELINE_TEST_KEY_THAT_IS_NOT_SET"),
+        );
+        let profile = test_profile_with_refs(refs);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observer: ResolvedValueObserver = {
+            let seen = seen.clone();
+            Arc::new(move |field, _, value| {
+                seen.lock()
+                    .unwrap()
+                    .push((field.to_string(), value.expose_secret().to_string()));
+            })
+        };
+
+        let error = resolve_profile_values_observed(
+            &profile,
+            &test_resolver(),
+            &ResolveContext::default(),
+            Some(&observer),
+        )
+        .await
+        .expect_err("the environment variable is not set");
+
+        assert_eq!(error.stage, "value_resolution");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to resolve field 'password'")
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("host".to_string(), "db.internal".to_string())]
+        );
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use crate::{CancelToken, DbError};
 
 use std::fmt;
 
-pub use resolve::resolve_profile_values;
+pub use resolve::{ResolvedValueObserver, resolve_profile_values, resolve_profile_values_observed};
 
 pub type StateSender = watch::Sender<PipelineState>;
 pub type StateWatcher = watch::Receiver<PipelineState>;
@@ -235,8 +235,21 @@ pub struct PipelineOutput {
 ///
 /// Driver connect and schema fetch are handled by the caller.
 pub async fn run_pipeline(
+    input: PipelineInput,
+    state_tx: &StateSender,
+) -> Result<PipelineOutput, PipelineError> {
+    run_pipeline_observed(input, state_tx, None).await
+}
+
+/// [`run_pipeline`] that reports every value ref the moment it resolves.
+///
+/// A later stage can still fail, and the resolved values are dropped with the
+/// failed pipeline, so a caller that must know every value the run read
+/// (a headless command scrubbing its output) collects them here.
+pub async fn run_pipeline_observed(
     mut input: PipelineInput,
     state_tx: &StateSender,
+    observer: Option<&ResolvedValueObserver>,
 ) -> Result<PipelineOutput, PipelineError> {
     let cancel = &input.cancel;
     if input.generated_password.is_some() {
@@ -292,7 +305,8 @@ pub async fn run_pipeline(
     };
 
     let (resolved_profile, resolved_password) =
-        resolve_profile_values(&input.profile, &input.resolver, &resolve_ctx).await?;
+        resolve_profile_values_observed(&input.profile, &input.resolver, &resolve_ctx, observer)
+            .await?;
 
     let _ = state_tx.send(PipelineState::ResolvingValues {
         total: total_refs,

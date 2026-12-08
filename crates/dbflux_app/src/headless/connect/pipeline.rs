@@ -1,15 +1,13 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use futures::future::Either;
 
+use dbflux_core::pipeline::{ResolvedValueObserver, run_pipeline_observed};
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
-    AccessHandle, CancelToken, CompositeValueResolver, ConnectionOverrides, ConnectionProfile,
-    DbDriver, HookContext, HookPhase, PipelineOutput, PipelineState, ResolveContext, StateWatcher,
-    ValueCache, ValueRef, run_pipeline,
+    AccessHandle, CancelToken, ConnectionOverrides, ConnectionProfile, DbDriver, HookContext,
+    HookPhase, PipelineOutput, PipelineState, StateWatcher, ValueRef,
 };
 use uuid::Uuid;
 
@@ -32,6 +30,11 @@ pub(super) fn connect_via_pipeline(
         .prepare_pipeline_input(profile_id, cancel.clone())
         .map_err(HeadlessError::Prepare)?;
 
+    // The access manager reads these itself; this preparation reads the same
+    // stored secrets, inside the keyring guard, to record them.
+    if let Ok(params) = state.prepare_connect_profile_with_secrets(profile_id, None, None) {
+        super::record_transport_secrets(&params, secrets);
+    }
     let keyring_password = connect_password(state, &input.profile, &*driver, password.clone())?;
     secrets.record_optional(keyring_password.as_ref());
     let hooks = state.resolve_profile_hooks(&input.profile);
@@ -45,11 +48,7 @@ pub(super) fn connect_via_pipeline(
         secrets,
     )?;
 
-    let value_refs = input.profile.value_refs.clone();
-    let output = run_pipeline_headless(input, &cancel).inspect_err(|_| {
-        record_local_value_refs(&value_refs, secrets);
-    })?;
-    secrets.record_optional(output.resolved_password.as_ref());
+    let output = run_pipeline_headless(input, &cancel, secret_observer(secrets))?;
     let PipelineOutput {
         resolved_profile,
         resolved_password,
@@ -88,6 +87,7 @@ fn connect_password(
     }
     match typed {
         Some(password) => Ok(Some(password)),
+        None if !profile.save_password => Ok(None),
         None => dbflux_core::keyring_password_for_connect(
             profile,
             driver.requires_password(),
@@ -107,6 +107,7 @@ fn connect_password(
 fn run_pipeline_headless(
     mut input: dbflux_core::PipelineInput,
     cancel: &CancelToken,
+    observer: ResolvedValueObserver,
 ) -> Result<PipelineOutput, HeadlessError> {
     let login_refused = Arc::new(AtomicBool::new(false));
     input.auth_provider = input
@@ -125,7 +126,7 @@ fn run_pipeline_headless(
     let cancel = cancel.clone();
     let outcome = std::thread::scope(|scope| {
         scope
-            .spawn(move || drive_pipeline(input, &cancel))
+            .spawn(move || drive_pipeline(input, &cancel, &observer))
             .join()
             .map_err(|_| HeadlessError::Runtime("the connect pipeline panicked".to_string()))
     })??;
@@ -142,13 +143,14 @@ fn run_pipeline_headless(
 fn drive_pipeline(
     input: dbflux_core::PipelineInput,
     cancel: &CancelToken,
+    observer: &ResolvedValueObserver,
 ) -> Result<Result<PipelineOutput, HeadlessError>, HeadlessError> {
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| HeadlessError::Runtime(error.to_string()))?;
     let _context = runtime.enter();
     let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
 
-    let pipeline = async { run_pipeline(input, &state_tx).await };
+    let pipeline = async { run_pipeline_observed(input, &state_tx, Some(observer)).await };
     let login_wait = wait_for_login(state_rx);
     futures::pin_mut!(pipeline, login_wait);
 
@@ -225,28 +227,15 @@ fn connect_driver_blocking(
     })
 }
 
-/// After a pipeline failure the resolved values are gone with the pipeline.
-/// The refs that read the environment or a local file are read again, which
-/// has no side effect; a value a provider fetched is only known when the
-/// pipeline succeeds.
-fn record_local_value_refs(refs: &HashMap<String, ValueRef>, secrets: &SecretRegistry) {
-    let resolver = CompositeValueResolver::new(Arc::new(ValueCache::new(Duration::ZERO)));
-    let context = ResolveContext {
-        credentials: None,
-        auth_session: None,
-        profile_name: "",
-    };
-    for value_ref in refs.values().filter(|value_ref| {
-        matches!(
-            value_ref,
-            ValueRef::Literal { .. }
-                | ValueRef::Env { .. }
-                | ValueRef::Dotenv { .. }
-                | ValueRef::File { .. }
-        )
-    }) {
-        if let Ok(value) = futures::executor::block_on(resolver.resolve(value_ref, &context)) {
+/// Records every value a secret-backed ref resolves, the moment it resolves,
+/// so a later stage that fails cannot lose it. A literal is plain
+/// configuration, except as the password, which is a secret wherever it
+/// came from.
+fn secret_observer(secrets: &SecretRegistry) -> ResolvedValueObserver {
+    let secrets = secrets.clone();
+    Arc::new(move |field, value_ref, value| {
+        if !matches!(value_ref, ValueRef::Literal { .. }) || field == "password" {
             secrets.record_str(value.expose_secret());
         }
-    }
+    })
 }

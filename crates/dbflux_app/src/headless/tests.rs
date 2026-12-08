@@ -245,7 +245,26 @@ struct FakeAuthProvider {
     login_required: bool,
     login_blocks_for: Duration,
     nested_runtime_on_register: bool,
+    register_parameter_provider: bool,
     login_calls: Arc<AtomicUsize>,
+}
+
+/// Answers `param-<name>` for every parameter.
+struct EchoParameters;
+
+#[async_trait::async_trait]
+impl dbflux_core::DynParameterProvider for EchoParameters {
+    fn provider_id(&self) -> &'static str {
+        "echo-param"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Echo"
+    }
+
+    async fn get_parameter(&self, name: &str, _json_key: Option<&str>) -> Result<String, DbError> {
+        Ok(format!("param-{name}"))
+    }
 }
 
 impl FakeAuthProvider {
@@ -255,6 +274,7 @@ impl FakeAuthProvider {
             login_required: false,
             login_blocks_for: Duration::ZERO,
             nested_runtime_on_register: false,
+            register_parameter_provider: false,
             login_calls,
         }
     }
@@ -308,8 +328,11 @@ impl DynAuthProvider for FakeAuthProvider {
         &self,
         _profile: &AuthProfile,
         _session: Option<&AuthSession>,
-        _resolver: &mut CompositeValueResolver,
+        resolver: &mut CompositeValueResolver,
     ) -> Result<(), DbError> {
+        if self.register_parameter_provider {
+            resolver.register_parameter_provider(Arc::new(EchoParameters));
+        }
         if self.nested_runtime_on_register {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -580,22 +603,111 @@ fn recorded(registry: &SecretRegistry) -> Vec<String> {
         .collect()
 }
 
+fn unreachable_saved_password_postgres(state: &mut AppState) -> Uuid {
+    let mut profile = ConnectionProfile::new("pg", DbConfig::default_postgres());
+    profile.save_password = true;
+    if let DbConfig::Postgres { port, .. } = &mut profile.config {
+        *port = 1;
+    }
+    add_profile(state, profile)
+}
+
 #[test]
-fn a_connect_failure_echoing_the_keyring_password_is_scrubbed_and_recorded() {
+fn the_keyring_password_is_recorded_when_the_connect_fails() {
     let mut state = state_with_keyring(SlowKeyring {
         read_takes: Duration::ZERO,
         answer: Ok(Some("kr-pass-9")),
     });
-    let path = scratch_dir(&state).join("kr-pass-9").join("x.sqlite");
-    let mut profile = sqlite_profile("keyed", path);
-    profile.save_password = true;
-    let id = add_profile(&mut state, profile);
+    let id = unreachable_saved_password_postgres(&mut state);
     let registry = SecretRegistry::default();
 
-    let error = connect(&mut state, id, &options_with(&registry)).expect_err("directory missing");
+    connect(&mut state, id, &options_with(&registry)).expect_err("port 1 refuses");
 
-    assert!(!error.to_string().contains("kr-pass-9"), "{error}");
     assert!(recorded(&registry).contains(&"kr-pass-9".to_string()));
+}
+
+/// Counts reads; a rotating keyring answers a new value on every read.
+struct CountingKeyring {
+    reads: Arc<AtomicUsize>,
+    answer: Result<Option<&'static str>, ()>,
+}
+
+impl SecretStore for CountingKeyring {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn get(&self, _secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        match self.answer {
+            Ok(Some(value)) => Ok(Some(SecretString::from(format!("{value}-{read}")))),
+            Ok(None) => Ok(None),
+            Err(()) => Err(DbError::Timeout),
+        }
+    }
+
+    fn set(&self, _secret_ref: &str, _value: &SecretString) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn delete(&self, _secret_ref: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+fn state_with_counting_keyring(
+    answer: Result<Option<&'static str>, ()>,
+) -> (AppState, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let state = new_state();
+    *state.secret_store().write().expect("secret store lock") = Box::new(CountingKeyring {
+        reads: reads.clone(),
+        answer,
+    });
+    (state, reads)
+}
+
+#[test]
+fn a_password_free_sqlite_profile_connects_with_a_locked_keyring() {
+    let (mut state, reads) = state_with_counting_keyring(Err(()));
+    let path = scratch_dir(&state).join("free.sqlite");
+    let id = add_profile(&mut state, sqlite_profile("free", path));
+    let registry = SecretRegistry::default();
+
+    connect(&mut state, id, &options_with(&registry)).expect("sqlite needs no password");
+
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "the keyring was read");
+    assert!(state.connections().contains_key(&id));
+    assert!(recorded(&registry).is_empty());
+}
+
+#[test]
+fn a_sqlite_profile_that_saves_a_password_never_reads_the_keyring() {
+    let (mut state, reads) = state_with_counting_keyring(Err(()));
+    let path = scratch_dir(&state).join("saved.sqlite");
+    let mut profile = sqlite_profile("saved", path);
+    profile.save_password = true;
+    let id = add_profile(&mut state, profile);
+
+    connect(&mut state, id, &options_with(&SecretRegistry::default())).expect("sqlite connects");
+
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "the keyring was read");
+}
+
+#[test]
+fn the_keyring_password_is_read_once_and_recorded_as_read() {
+    let (mut state, reads) = state_with_counting_keyring(Ok(Some("rotating")));
+    let id = unreachable_saved_password_postgres(&mut state);
+    let registry = SecretRegistry::default();
+
+    connect(&mut state, id, &options_with(&registry)).expect_err("port 1 refuses");
+
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "recording and execution must share one read"
+    );
+    assert_eq!(recorded(&registry), vec!["rotating-0".to_string()]);
 }
 
 #[test]
@@ -685,4 +797,74 @@ fn a_value_ref_password_is_recorded_when_the_connect_succeeds() {
     connect(&mut state, id, &options_with(&registry)).expect("connects");
 
     assert!(recorded(&registry).contains(&"file-pass-78".to_string()));
+}
+
+/// A pipeline profile whose access stage fails after every value resolved:
+/// the SSH tunnel it names does not exist.
+fn failing_access_state(value_refs: &[(&str, ValueRef)]) -> (AppState, Uuid) {
+    let mut provider = FakeAuthProvider::new(Arc::new(AtomicUsize::new(0)));
+    provider.register_parameter_provider = true;
+    let (mut state, id) = pipeline_state(provider);
+    let mut profile = state
+        .profiles()
+        .iter()
+        .find(|profile| profile.id == id)
+        .cloned()
+        .expect("profile");
+    profile.value_refs.clear();
+    for (field, value_ref) in value_refs {
+        profile
+            .value_refs
+            .insert((*field).to_string(), value_ref.clone());
+    }
+    profile.access_kind = Some(dbflux_core::access::AccessKind::Ssh {
+        ssh_tunnel_profile_id: Uuid::new_v4(),
+    });
+    state.update_profile(profile);
+    (state, id)
+}
+
+fn parameter(name: &str) -> ValueRef {
+    ValueRef::Parameter {
+        provider: "echo-param".to_string(),
+        name: name.to_string(),
+        json_key: None,
+    }
+}
+
+#[test]
+fn a_provider_resolved_password_is_recorded_when_a_later_stage_fails() {
+    let (mut state, id) = failing_access_state(&[("password", parameter("pw"))]);
+    let registry = SecretRegistry::default();
+
+    let error = connect(&mut state, id, &options_with(&registry)).expect_err("access fails");
+
+    assert!(matches!(error, HeadlessError::Connect(_)), "{error:?}");
+    assert!(recorded(&registry).contains(&"param-pw".to_string()));
+}
+
+#[test]
+fn every_secret_backed_field_is_recorded_but_literal_config_is_not() {
+    let (mut state, id) = failing_access_state(&[
+        ("user", parameter("who")),
+        ("host", ValueRef::literal("plain-host")),
+    ]);
+    let registry = SecretRegistry::default();
+
+    connect(&mut state, id, &options_with(&registry)).expect_err("access fails");
+
+    let values = recorded(&registry);
+    assert!(values.contains(&"param-who".to_string()), "{values:?}");
+    assert!(!values.contains(&"plain-host".to_string()), "{values:?}");
+}
+
+#[test]
+fn a_literal_password_is_recorded_when_a_later_stage_fails() {
+    let (mut state, id) =
+        failing_access_state(&[("password", ValueRef::literal("literal-pass-3"))]);
+    let registry = SecretRegistry::default();
+
+    connect(&mut state, id, &options_with(&registry)).expect_err("access fails");
+
+    assert!(recorded(&registry).contains(&"literal-pass-3".to_string()));
 }
