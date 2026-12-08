@@ -68,6 +68,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Dashboards no longer show a panel twice** — After moving panels and removing one, the next change elsewhere in the app (for example connecting to a database) could show some divider or inspector panels twice in the open dashboard. Each stored panel now keeps a single slot.
 * **SQLite tables show in the focused schema diagram** — **View relationships** on a SQLite table showed an empty diagram because the table was loaded without its implicit `main` schema; the focused diagram now shows the table and its neighbours (#1497).
 * **Dashboards keep their panels after a rename** — Renaming a dashboard, or changing its shared time range or refresh policy, deleted its stored panels. The dashboard still looked complete until DBFlux was restarted, and then opened empty. The panels are now kept.
 * **Driver settings save for a driver without overrides** — Changing a driver-specific setting in Settings → Drivers failed with a storage error when that driver had no behavior override set. The setting is now saved.

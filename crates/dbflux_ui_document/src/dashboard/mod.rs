@@ -258,6 +258,17 @@ impl DashboardPanelSlot {
     }
 }
 
+/// Takes one unclaimed slot of `key`, if the view has one left.
+fn claim_slot(unclaimed: &mut std::collections::HashMap<String, usize>, key: &str) -> bool {
+    match unclaimed.get_mut(key) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Reports the failed write of dashboard `name`. This is the first catch site
 /// of the error: the callers above never report it again.
 fn report_save_failure(name: &str, error: dbflux_storage::error::StorageError, cx: &mut gpui::App) {
@@ -2232,33 +2243,28 @@ impl DashboardDocument {
             })
             .collect();
 
-        // Track existing divider slots by (grid_row, grid_column) for dedup.
-        let mut existing_dividers: std::collections::HashSet<(u32, u32)> = self
-            .panel_slots
-            .iter()
-            .filter_map(|slot| match slot {
-                DashboardPanelSlot::Divider { grid_pos, .. } => {
-                    Some((grid_pos.grid_row, grid_pos.grid_column))
+        // Dividers and inspectors have no identity of their own, and a
+        // position is not one: the manager lays the panels out again after a
+        // removal while the slots keep the places the user dragged them to.
+        // Each stored one claims a slot of the same content (markdown, metric
+        // id) and only the surplus is appended.
+        let mut unclaimed_dividers: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut unclaimed_inspectors: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for slot in &self.panel_slots {
+            match slot {
+                DashboardPanelSlot::Divider { markdown, .. } => {
+                    *unclaimed_dividers.entry(markdown.clone()).or_default() += 1;
                 }
-                _ => None,
-            })
-            .collect();
-
-        // Track existing inspector slots by (metric_id, grid_row, grid_column) for dedup.
-        let mut existing_inspectors: std::collections::HashSet<(String, u32, u32)> = self
-            .panel_slots
-            .iter()
-            .filter_map(|slot| match slot {
-                DashboardPanelSlot::Inspector {
-                    entity, grid_pos, ..
-                } => Some((
-                    entity.read(cx).metric_id().to_string(),
-                    grid_pos.grid_row,
-                    grid_pos.grid_column,
-                )),
-                _ => None,
-            })
-            .collect();
+                DashboardPanelSlot::Inspector { entity, .. } => {
+                    *unclaimed_inspectors
+                        .entry(entity.read(cx).metric_id().to_string())
+                        .or_default() += 1;
+                }
+                _ => {}
+            }
+        }
 
         let mut appended = 0usize;
         for panel in persisted_panels.iter() {
@@ -2270,8 +2276,7 @@ impl DashboardDocument {
             };
 
             if let dbflux_ui_base::DashboardPanelKind::Divider { markdown } = &panel.kind {
-                let key = (grid_pos.grid_row, grid_pos.grid_column);
-                if !existing_dividers.insert(key) {
+                if claim_slot(&mut unclaimed_dividers, markdown.as_str()) {
                     continue;
                 }
                 self.panel_slots.push(DashboardPanelSlot::Divider {
@@ -2284,8 +2289,7 @@ impl DashboardDocument {
 
             // Inspector slots are identified by metric_id + row (no SavedChart).
             if let dbflux_ui_base::DashboardPanelKind::Inspector { metric_id } = &panel.kind {
-                let dedup_key = (metric_id.clone(), grid_pos.grid_row, grid_pos.grid_column);
-                if !existing_inspectors.insert(dedup_key) {
+                if claim_slot(&mut unclaimed_inspectors, metric_id.as_str()) {
                     continue;
                 }
 

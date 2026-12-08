@@ -1111,6 +1111,48 @@ fn a_removal_drops_the_addressed_panel_when_list_and_grid_order_differ(cx: &mut 
     assert_eq!(stored_labels(window, &fixture), ["a", "c", "d"]);
 }
 
+fn emit_app_state_changed(window: &mut VisualTestContext, fixture: &Fixture) {
+    window.update(|_, cx| {
+        fixture
+            .app_state
+            .update(cx, |_, cx| cx.emit(dbflux_ui_base::AppStateChanged));
+    });
+    window.run_until_parked();
+}
+
+#[gpui::test]
+fn an_app_state_change_after_moves_and_a_removal_keeps_one_slot_per_panel(cx: &mut TestAppContext) {
+    let (fixture, window) = abcd(cx);
+    move_panel(window, &fixture, 1, 9);
+    move_panel(window, &fixture, 3, 2);
+
+    window.update(|_, cx| {
+        fixture
+            .document
+            .update(cx, |document, cx| document.remove_panel(1, cx));
+    });
+    window.run_until_parked();
+    assert_eq!(slot_labels(window, &fixture), ["a", "c", "d"]);
+
+    emit_app_state_changed(window, &fixture);
+
+    assert_eq!(slot_labels(window, &fixture), ["a", "c", "d"]);
+    assert_eq!(stored_labels(window, &fixture), ["a", "c", "d"]);
+}
+
+#[gpui::test]
+fn an_app_state_change_after_only_moves_keeps_the_slots(cx: &mut TestAppContext) {
+    let (fixture, window) = abcd(cx);
+    move_panel(window, &fixture, 1, 9);
+    move_panel(window, &fixture, 3, 2);
+    let before = slot_labels(window, &fixture);
+
+    emit_app_state_changed(window, &fixture);
+
+    assert_eq!(before, ["a", "b", "c", "d"]);
+    assert_eq!(slot_labels(window, &fixture), before);
+}
+
 fn focused_label(window: &mut VisualTestContext, fixture: &Fixture) -> Option<String> {
     let labels = slot_labels(window, fixture);
     let index = window.update(|_, cx| fixture.document.read(cx).focused_panel_index)?;
