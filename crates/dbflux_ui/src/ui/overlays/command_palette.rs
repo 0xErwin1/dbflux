@@ -21,7 +21,8 @@ use dbflux_components::icon::IconSource;
 use dbflux_components::icons::DriverIconTone;
 use dbflux_core::{CollectionRef, TableRef};
 use dbflux_ui_base::keymap::{
-    RunCommand, chord_display_parts, default_keymap, effective_keymap, run_command, shortcut_label,
+    RunCommand, chord_display_parts, default_keymap, effective_keymap, keymap_revision,
+    run_command, shortcut_label,
 };
 use gpui::{App, Div, EventEmitter, InteractiveElement as _, SharedString, Stateful};
 use std::path::PathBuf;
@@ -691,6 +692,10 @@ impl PaletteHost for DbfluxPaletteHost {
         };
 
         shortcut_label(ContextId::CommandPalette, command)
+    }
+
+    fn keymap_revision() -> u64 {
+        keymap_revision()
     }
 
     fn attach_run_command(element: Stateful<Div>, on_command: RunCommandHandler) -> Stateful<Div> {

@@ -108,6 +108,14 @@ pub trait PaletteHost: 'static {
     /// open, or `None` when nothing is bound for it there.
     fn key_label(command: KeymapCommand) -> Option<SharedString>;
 
+    /// A number that changes whenever the product's keymap does. The palette
+    /// drops the keycaps it cached when it differs from the one they were
+    /// resolved under, so a rebinding made while the palette is open shows.
+    /// A product whose keymap never changes at runtime keeps the default.
+    fn keymap_revision() -> u64 {
+        0
+    }
+
     /// Registers on `element` the listener for the product's run-command
     /// action: it invokes `on_command` with the action's command id and
     /// propagates when `on_command` reports the palette did not answer it.
@@ -393,6 +401,8 @@ pub struct CommandPalette<T: PaletteEntry, H: PaletteHost> {
     /// the palette opens: resolving them reads the keymap, which costs far
     /// more than a frame can spare when repeated for every visible row.
     keycap_cache: Vec<Option<Vec<SharedString>>>,
+    /// The host's keymap revision the cached keycaps were resolved under.
+    keycap_revision: u64,
     /// The typed query without its scope prefix, for the match highlight.
     match_query: String,
     host: PhantomData<fn() -> H>,
@@ -441,6 +451,7 @@ where
             input_state,
             matcher: SkimMatcherV2::default(),
             keycap_cache: Vec::new(),
+            keycap_revision: 0,
             match_query: String::new(),
             host: PhantomData,
         }
@@ -721,6 +732,13 @@ where
     /// Resolves the keycaps of the items the window shows that are not cached
     /// yet.
     fn cache_keycaps(&mut self, palette_indices: &[usize]) {
+        let revision = H::keymap_revision();
+
+        if revision != self.keycap_revision {
+            self.keycap_revision = revision;
+            self.keycap_cache = vec![None; self.items.len()];
+        }
+
         let pending: Vec<(usize, &T)> = palette_indices
             .iter()
             .filter_map(|&palette_idx| {
@@ -994,6 +1012,10 @@ mod tests {
         }
 
         fn keycaps(&self) -> Vec<gpui::SharedString> {
+            if self.name == "Rebound" {
+                REBOUND_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+            }
+
             if self.name == "Counted" {
                 KEYCAP_RESOLUTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1009,6 +1031,12 @@ mod tests {
     /// How many times the palette asked the item named `Counted` for its keycaps.
     static KEYCAP_RESOLUTIONS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
+
+    /// The keymap revision the test host reports.
+    thread_local! {
+        static KEYMAP_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static REBOUND_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// The test palette's closed event, as a product would own one.
     #[derive(Default)]
@@ -1031,6 +1059,10 @@ mod tests {
 
         fn key_label(_command: KeymapCommand) -> Option<gpui::SharedString> {
             None
+        }
+
+        fn keymap_revision() -> u64 {
+            KEYMAP_REVISION.with(std::cell::Cell::get)
         }
 
         fn attach_run_command(
@@ -1291,6 +1323,39 @@ mod tests {
             KEYCAP_RESOLUTIONS.load(Ordering::SeqCst),
             2,
             "a new opening resolves again, so a rebinding shows"
+        );
+    }
+
+    /// A rebinding made while the palette is open shows on the next frame:
+    /// the cached keycaps are dropped when the host's keymap revision moves,
+    /// and kept while it does not.
+    #[gpui::test]
+    fn keycaps_are_resolved_again_when_the_keymap_changes_while_open(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update(gpui_component::init);
+        let (palette, window) = cx.add_window_view(CommandPalette::<TestItem, TestHost>::new);
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.open_with_items(vec![TestItem::command("Rebound")], window, cx);
+            });
+        });
+        window.run_until_parked();
+        REBOUND_RESOLUTIONS.with(|count| count.set(0));
+        // The opening above resolved with the revision it saw; rebinding now
+        // happens while the palette stays open.
+        KEYMAP_REVISION.with(|revision| revision.set(revision.get() + 1));
+
+        for _ in 0..3 {
+            window.update(|_, cx| palette.update(cx, |_, cx| cx.notify()));
+            window.run_until_parked();
+        }
+
+        assert_eq!(
+            REBOUND_RESOLUTIONS.with(std::cell::Cell::get),
+            1,
+            "a changed keymap resolves once more, then the answer is reused"
         );
     }
 
