@@ -89,7 +89,9 @@ event: an unset or empty `--password-env` variable stops it before DBFlux opens
 its data, so nothing is written, while a run that stops because a password is
 missing has already opened it and, with auditing enabled, can record a system
 event from that startup. Rows are written only while auditing is enabled
-in Settings, and a failed audit write does not stop the command. See
+in Settings, with one exception: if DBFlux cannot read its audit settings at
+startup, auditing stays on and records that failure even when the stored
+setting turns it off. A failed audit write does not stop the command. See
 [Audit](AUDIT.md).
 
 ## Exit codes
