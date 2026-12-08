@@ -576,6 +576,7 @@ fn measured_latencies(
 #[cfg(test)]
 mod tests {
     use super::{measured_latencies, sidebar_header_label};
+    use crate::Sidebar;
     use crate::SidebarTab;
     use dbflux_components::primitives::TextVariant;
     use dbflux_components::tokens::ShellMetrics;
@@ -604,6 +605,86 @@ mod tests {
         let focused = sidebar_header_label(SidebarTab::Connections, true, gpui::red()).inspect();
 
         assert!(focused.has_custom_color_override);
+    }
+
+    const TREE_ROWS: usize = 500;
+
+    /// Indexes of the tree rows the frame draws (`entries.<index>` nodes).
+    fn drawn_row_indexes(frame: &gpui::AccessibilityFrame) -> Vec<usize> {
+        let mut indexes: Vec<usize> = frame
+            .nodes()
+            .filter_map(|(_, node)| node.id().strip_prefix("entries.")?.parse().ok())
+            .collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        indexes
+    }
+
+    fn sidebar_with_many_rows(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<Sidebar>, &mut gpui::VisualTestContext) {
+        use crate::table_loading::object_tree_adapter_tests::test_app_state;
+
+        let state = test_app_state(cx);
+        state.update(cx, |state, _| {
+            for index in 0..TREE_ROWS {
+                let profile = dbflux_core::ConnectionProfile::new(
+                    format!("profile-{index:03}"),
+                    dbflux_core::DbConfig::default_postgres(),
+                );
+                state.connection_tree_mut().add_node(
+                    dbflux_core::ConnectionTreeNode::new_connection_ref(
+                        profile.id,
+                        None,
+                        index as i32,
+                    ),
+                );
+                state.profiles_mut().push(profile);
+            }
+        });
+
+        cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx))
+    }
+
+    /// Guard for S10: the tree is a `uniform_list`, so a tall tree draws one
+    /// window of rows, not all of them.
+    #[gpui::test]
+    async fn a_tall_tree_draws_only_a_windows_worth_of_rows(cx: &mut gpui::TestAppContext) {
+        use dbflux_components::accessibility::FrameCapture;
+
+        let (_sidebar, cx) = sidebar_with_many_rows(cx);
+        let capture = FrameCapture::observe(cx);
+        let drawn = drawn_row_indexes(&capture.frame(cx));
+
+        assert!(!drawn.is_empty(), "the tree draws its first rows");
+        assert_eq!(drawn.first(), Some(&0));
+        assert!(
+            drawn.len() < TREE_ROWS / 5,
+            "drew {} of {TREE_ROWS} rows",
+            drawn.len()
+        );
+    }
+
+    #[gpui::test]
+    async fn selecting_the_last_row_scrolls_it_into_view(cx: &mut gpui::TestAppContext) {
+        use dbflux_components::accessibility::FrameCapture;
+
+        let (sidebar, cx) = sidebar_with_many_rows(cx);
+        let capture = FrameCapture::observe(cx);
+        assert!(!drawn_row_indexes(&capture.frame(cx)).contains(&(TREE_ROWS - 1)));
+
+        sidebar.update(cx, |sidebar, cx| sidebar.select_last(cx));
+        let drawn = drawn_row_indexes(&capture.frame(cx));
+
+        assert!(
+            drawn.contains(&(TREE_ROWS - 1)),
+            "the selected row is drawn after the scroll"
+        );
+        assert!(
+            drawn.len() < TREE_ROWS / 5,
+            "drew {} of {TREE_ROWS} rows",
+            drawn.len()
+        );
     }
 
     #[test]
