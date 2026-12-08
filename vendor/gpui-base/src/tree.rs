@@ -174,6 +174,16 @@ pub struct TreeEntryState {
 }
 
 impl TreeEntryState {
+    /// The state of an entry that is `selected` and/or `right_clicked`, for
+    /// callers that keep per-entry views outside the tree's render.
+    #[inline]
+    pub fn new(selected: bool, right_clicked: bool) -> Self {
+        Self {
+            selected,
+            right_clicked,
+        }
+    }
+
     #[inline]
     pub fn is_selected(self) -> bool {
         self.selected
@@ -227,6 +237,10 @@ impl TreeState {
 
     pub fn selected_index(&self) -> Option<usize> {
         self.selected_ix
+    }
+
+    pub fn right_clicked_index(&self) -> Option<usize> {
+        self.right_clicked_ix
     }
 
     pub fn set_selected_index(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {

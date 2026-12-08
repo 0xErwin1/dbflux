@@ -1,9 +1,9 @@
 use super::*;
 use crate::connection_failure::{ConnectionFailure, parse_failure_row_id};
 use dbflux_components::controls::Button;
-use dbflux_components::icons::AppIcon;
+use dbflux_components::icons::{AppIcon, DriverIconTone};
 use dbflux_components::primitives::{Icon, Status, StatusIndicator, Text};
-use dbflux_components::tokens::{ChromeColors, ShellMetrics, TreeMetrics};
+use dbflux_components::tokens::{ChromeColors, ShellMetrics, SyntaxColors, TreeMetrics};
 use gpui::FontWeight;
 use std::time::Duration;
 
@@ -81,6 +81,40 @@ fn is_counted_folder(node_kind: SchemaNodeKind) -> bool {
     )
 }
 
+/// Theme-derived colors a row draws with. Read from the theme when the row
+/// renders, never stored in [`TreeRenderParams`], so a row replayed or
+/// re-rendered after a theme change takes the new colors.
+pub(super) struct TreeColors {
+    pub line: Hsla,
+    pub teal: Hsla,
+    pub yellow: Hsla,
+    pub blue: Hsla,
+    pub purple: Hsla,
+    pub gray: Hsla,
+    pub orange: Hsla,
+    pub schema: Hsla,
+    pub green: Hsla,
+}
+
+impl TreeColors {
+    pub(super) fn for_current(cx: &App) -> Self {
+        let theme = cx.theme();
+        let syntax = SyntaxColors::for_current(cx);
+
+        Self {
+            line: tree_nav::tree_line_color(theme),
+            teal: syntax.table(),
+            yellow: syntax.view(),
+            blue: syntax.column(),
+            purple: syntax.type_item(),
+            gray: syntax.folder_dim(),
+            orange: syntax.database(),
+            schema: syntax.schema(),
+            green: theme.success,
+        }
+    }
+}
+
 pub(super) struct TreeRenderParams {
     pub connections: Vec<Uuid>,
     /// Tooltip text for profiles whose latest connect attempt failed.
@@ -93,8 +127,9 @@ pub(super) struct TreeRenderParams {
     pub code_gen_capabilities: HashMap<Uuid, CodeGenCapabilities>,
     pub active_id: Option<Uuid>,
     pub profile_icons: HashMap<Uuid, AppIcon>,
-    /// Color of each profile's driver logo (`DriverIconTone`).
-    pub profile_icon_colors: HashMap<Uuid, Hsla>,
+    /// Tone of each profile's driver logo, resolved to a color when the row
+    /// draws so that a theme change needs no new params.
+    pub profile_icon_tones: HashMap<Uuid, DriverIconTone>,
     /// Round-trip latency of each connected profile, shown after its status
     /// diamond. A profile whose probe has not answered shows the diamond
     /// alone.
@@ -111,18 +146,30 @@ pub(super) struct TreeRenderParams {
     pub gutter_metadata: HashMap<String, GutterInfo>,
     /// Key count of each key-value database row, by tree item id.
     pub key_counts: HashMap<String, u64>,
-    pub line_color: Hsla,
-    pub color_teal: Hsla,
-    pub color_yellow: Hsla,
-    pub color_blue: Hsla,
-    pub color_purple: Hsla,
-    pub color_gray: Hsla,
-    pub color_orange: Hsla,
-    pub color_schema: Hsla,
-    pub color_green: Hsla,
     /// Item ID of the currently hovered tree row. Used to show the ⋯ button
     /// only while a row is hovered.
     pub hovered_item_id: Option<SharedString>,
+}
+
+/// Whether the inline rename editor stands in for this row's label.
+pub(super) fn is_row_renamed(params: &TreeRenderParams, parsed_id: &Option<SchemaNodeId>) -> bool {
+    match parsed_id {
+        Some(SchemaNodeId::ConnectionFolder { node_id }) => {
+            params.editing_id.as_ref() == Some(node_id)
+        }
+        Some(SchemaNodeId::Profile { profile_id }) => {
+            params.editing_id.as_ref() == Some(profile_id)
+        }
+        Some(SchemaNodeId::ScriptFile { path }) => params
+            .editing_script_path
+            .as_ref()
+            .is_some_and(|p| p == std::path::Path::new(path)),
+        Some(SchemaNodeId::ScriptsFolder { path: Some(p) }) => params
+            .editing_script_path
+            .as_ref()
+            .is_some_and(|ep| ep == std::path::Path::new(p)),
+        _ => false,
+    }
 }
 
 pub(super) fn render_tree_item(
@@ -200,6 +247,7 @@ pub(super) fn render_tree_item(
     );
 
     let theme = cx.theme();
+    let colors = TreeColors::for_current(cx);
     let indent_per_level = f32::from(dbflux_components::fonts::ui_px(cx, TreeMetrics::INDENT));
     let is_folder = entry.is_folder();
     let is_expanded = reads_expanded(node_kind, entry.is_expanded(), is_folder);
@@ -270,7 +318,7 @@ pub(super) fn render_tree_item(
         &params.profile_icons,
         is_connected,
         theme,
-        params,
+        &colors,
         &item.label,
     );
     let profile_id = match &parsed_id {
@@ -284,8 +332,8 @@ pub(super) fn render_tree_item(
         theme.danger
     } else if selected {
         ChromeColors::tint(theme)
-    } else if let Some(color) = profile_id.and_then(|id| params.profile_icon_colors.get(&id)) {
-        *color
+    } else if let Some(color) = profile_id.and_then(|id| params.profile_icon_tones.get(&id)) {
+        color.resolve(cx)
     } else {
         theme.muted_foreground
     };
@@ -332,23 +380,7 @@ pub(super) fn render_tree_item(
             )
         });
 
-    let is_being_renamed = match &parsed_id {
-        Some(SchemaNodeId::ConnectionFolder { node_id }) => {
-            params.editing_id.as_ref() == Some(node_id)
-        }
-        Some(SchemaNodeId::Profile { profile_id }) => {
-            params.editing_id.as_ref() == Some(profile_id)
-        }
-        Some(SchemaNodeId::ScriptFile { path }) => params
-            .editing_script_path
-            .as_ref()
-            .is_some_and(|p| p == std::path::Path::new(path)),
-        Some(SchemaNodeId::ScriptsFolder { path: Some(p) }) => params
-            .editing_script_path
-            .as_ref()
-            .is_some_and(|ep| ep == std::path::Path::new(p)),
-        _ => false,
-    };
+    let is_being_renamed = is_row_renamed(params, &parsed_id);
 
     let code_gen = parsed_id
         .as_ref()
@@ -375,7 +407,7 @@ pub(super) fn render_tree_item(
             info.depth,
             indent_per_level,
             TreeMetrics::ROW_HEIGHT,
-            params.line_color,
+            colors.line,
             false,
         )
     } else {
@@ -1462,12 +1494,12 @@ fn resolve_node_icon(
     profile_icons: &HashMap<Uuid, AppIcon>,
     is_connected: bool,
     theme: &gpui_component::Theme,
-    params: &TreeRenderParams,
+    colors: &TreeColors,
     label: &str,
 ) -> (Option<AppIcon>, &'static str, Hsla) {
     match node_kind {
         SchemaNodeKind::ConnectionFolder => (Some(AppIcon::Folder), "", theme.muted_foreground),
-        SchemaNodeKind::DatabasesFolder => (Some(AppIcon::Database), "", params.color_orange),
+        SchemaNodeKind::DatabasesFolder => (Some(AppIcon::Database), "", colors.orange),
         SchemaNodeKind::Profile => {
             let icon = parsed_id
                 .as_ref()
@@ -1475,7 +1507,7 @@ fn resolve_node_icon(
                 .and_then(|id| profile_icons.get(&id).copied());
 
             let color = if is_connected {
-                params.color_green
+                colors.green
             } else {
                 theme.muted_foreground
             };
@@ -1485,53 +1517,53 @@ fn resolve_node_icon(
             let unicode = "";
             (icon, unicode, color)
         }
-        SchemaNodeKind::Database => (Some(AppIcon::Database), "", params.color_orange),
+        SchemaNodeKind::Database => (Some(AppIcon::Database), "", colors.orange),
         SchemaNodeKind::EmptyDatabasesFolder => (Some(AppIcon::EyeOff), "", theme.input),
-        SchemaNodeKind::Schema => (Some(AppIcon::Layers), "", params.color_schema),
-        SchemaNodeKind::TablesFolder => (Some(AppIcon::Table), "", params.color_teal),
-        SchemaNodeKind::ViewsFolder => (Some(AppIcon::Eye), "", params.color_yellow),
-        SchemaNodeKind::TypesFolder => (Some(AppIcon::Braces), "", params.color_purple),
-        SchemaNodeKind::Table => (Some(AppIcon::Table), "", params.color_teal),
-        SchemaNodeKind::View => (Some(AppIcon::Eye), "", params.color_yellow),
-        SchemaNodeKind::CustomType => (Some(AppIcon::Braces), "", params.color_purple),
-        SchemaNodeKind::ColumnsFolder => (Some(AppIcon::Columns), "", params.color_blue),
+        SchemaNodeKind::Schema => (Some(AppIcon::Layers), "", colors.schema),
+        SchemaNodeKind::TablesFolder => (Some(AppIcon::Table), "", colors.teal),
+        SchemaNodeKind::ViewsFolder => (Some(AppIcon::Eye), "", colors.yellow),
+        SchemaNodeKind::TypesFolder => (Some(AppIcon::Braces), "", colors.purple),
+        SchemaNodeKind::Table => (Some(AppIcon::Table), "", colors.teal),
+        SchemaNodeKind::View => (Some(AppIcon::Eye), "", colors.yellow),
+        SchemaNodeKind::CustomType => (Some(AppIcon::Braces), "", colors.purple),
+        SchemaNodeKind::ColumnsFolder => (Some(AppIcon::Columns), "", colors.blue),
         SchemaNodeKind::IndexesFolder | SchemaNodeKind::SchemaIndexesFolder => {
-            (Some(AppIcon::Hash), "", params.color_purple)
+            (Some(AppIcon::Hash), "", colors.purple)
         }
         SchemaNodeKind::ForeignKeysFolder | SchemaNodeKind::SchemaForeignKeysFolder => {
-            (Some(AppIcon::KeyRound), "", params.color_orange)
+            (Some(AppIcon::KeyRound), "", colors.orange)
         }
-        SchemaNodeKind::RoutinesFolder => (Some(AppIcon::Parentheses), "", params.color_blue),
+        SchemaNodeKind::RoutinesFolder => (Some(AppIcon::Parentheses), "", colors.blue),
         SchemaNodeKind::Routine => {
             let icon = resolve_routine_kind_icon(label);
-            (Some(icon), "", params.color_blue)
+            (Some(icon), "", colors.blue)
         }
-        SchemaNodeKind::ConstraintsFolder => (Some(AppIcon::Lock), "", params.color_yellow),
+        SchemaNodeKind::ConstraintsFolder => (Some(AppIcon::Lock), "", colors.yellow),
         SchemaNodeKind::Column => {
             let icon = resolve_column_type_icon(label);
-            (Some(icon), "", params.color_blue)
+            (Some(icon), "", colors.blue)
         }
         SchemaNodeKind::Index | SchemaNodeKind::SchemaIndex => {
-            (Some(AppIcon::Hash), "", params.color_purple)
+            (Some(AppIcon::Hash), "", colors.purple)
         }
         SchemaNodeKind::ForeignKey | SchemaNodeKind::SchemaForeignKey => {
-            (Some(AppIcon::KeyRound), "", params.color_orange)
+            (Some(AppIcon::KeyRound), "", colors.orange)
         }
-        SchemaNodeKind::Constraint => (Some(AppIcon::Lock), "", params.color_yellow),
-        SchemaNodeKind::CollectionsFolder => (Some(AppIcon::Folder), "", params.color_teal),
-        SchemaNodeKind::Collection => (Some(AppIcon::Box), "", params.color_teal),
-        SchemaNodeKind::CollectionChild => (Some(AppIcon::ScrollText), "", params.color_teal),
+        SchemaNodeKind::Constraint => (Some(AppIcon::Lock), "", colors.yellow),
+        SchemaNodeKind::CollectionsFolder => (Some(AppIcon::Folder), "", colors.teal),
+        SchemaNodeKind::Collection => (Some(AppIcon::Box), "", colors.teal),
+        SchemaNodeKind::CollectionChild => (Some(AppIcon::ScrollText), "", colors.teal),
         SchemaNodeKind::DatabaseIndexesFolder | SchemaNodeKind::CollectionIndexesFolder => {
-            (Some(AppIcon::Hash), "", params.color_purple)
+            (Some(AppIcon::Hash), "", colors.purple)
         }
-        SchemaNodeKind::CollectionFieldsFolder => (Some(AppIcon::Columns), "", params.color_blue),
+        SchemaNodeKind::CollectionFieldsFolder => (Some(AppIcon::Columns), "", colors.blue),
         SchemaNodeKind::CollectionField => {
             let icon = resolve_collection_field_type_icon(label);
-            (Some(icon), "", params.color_blue)
+            (Some(icon), "", colors.blue)
         }
-        SchemaNodeKind::CollectionIndex => (Some(AppIcon::Hash), "", params.color_purple),
+        SchemaNodeKind::CollectionIndex => (Some(AppIcon::Hash), "", colors.purple),
         SchemaNodeKind::ScriptsFolder => (Some(AppIcon::Folder), "", theme.muted_foreground),
-        SchemaNodeKind::ScriptsRoot => (Some(AppIcon::HardDrive), "", params.color_purple),
+        SchemaNodeKind::ScriptsRoot => (Some(AppIcon::HardDrive), "", colors.purple),
         SchemaNodeKind::ScriptFile => {
             let icon = parsed_id
                 .as_ref()
@@ -1544,37 +1576,33 @@ fn resolve_node_icon(
                 .unwrap_or(AppIcon::ScrollText);
             (Some(icon), "", theme.muted_foreground)
         }
-        SchemaNodeKind::DependentsFolder => (Some(AppIcon::Link2), "", params.color_gray),
+        SchemaNodeKind::DependentsFolder => (Some(AppIcon::Link2), "", colors.gray),
         SchemaNodeKind::DependentItem => (Some(AppIcon::ExternalLink), "", theme.muted_foreground),
-        SchemaNodeKind::MetricsFolder => (Some(AppIcon::ChartSpline), "", params.color_orange),
-        SchemaNodeKind::MetricNamespaceFolder => (Some(AppIcon::Folder), "", params.color_orange),
-        SchemaNodeKind::MetricLeaf => (Some(AppIcon::ChartSpline), "", params.color_teal),
-        SchemaNodeKind::DashboardsFolder => {
-            (Some(AppIcon::ChartColumnBig), "", params.color_orange)
-        }
+        SchemaNodeKind::MetricsFolder => (Some(AppIcon::ChartSpline), "", colors.orange),
+        SchemaNodeKind::MetricNamespaceFolder => (Some(AppIcon::Folder), "", colors.orange),
+        SchemaNodeKind::MetricLeaf => (Some(AppIcon::ChartSpline), "", colors.teal),
+        SchemaNodeKind::DashboardsFolder => (Some(AppIcon::ChartColumnBig), "", colors.orange),
         SchemaNodeKind::DashboardItem => {
             (Some(AppIcon::ChartColumnBig), "", theme.muted_foreground)
         }
         SchemaNodeKind::RemoteDashboardsFolder => {
-            (Some(AppIcon::ChartColumnBig), "", params.color_orange)
+            (Some(AppIcon::ChartColumnBig), "", colors.orange)
         }
         SchemaNodeKind::RemoteDashboardItem => {
             (Some(AppIcon::ChartColumnBig), "", theme.muted_foreground)
         }
-        SchemaNodeKind::SavedChartsFolder => (Some(AppIcon::ChartArea), "", params.color_orange),
+        SchemaNodeKind::SavedChartsFolder => (Some(AppIcon::ChartArea), "", colors.orange),
         SchemaNodeKind::SavedChartItem => (Some(AppIcon::ChartArea), "", theme.muted_foreground),
-        SchemaNodeKind::InstanceMetricsFolder => {
-            (Some(AppIcon::ChartSpline), "", params.color_orange)
-        }
-        SchemaNodeKind::InstanceMetricLeaf => (Some(AppIcon::ChartSpline), "", params.color_teal),
+        SchemaNodeKind::InstanceMetricsFolder => (Some(AppIcon::ChartSpline), "", colors.orange),
+        SchemaNodeKind::InstanceMetricLeaf => (Some(AppIcon::ChartSpline), "", colors.teal),
         SchemaNodeKind::InstanceInspectorsFolder | SchemaNodeKind::InstanceFolder => {
-            (Some(AppIcon::Server), "", params.color_orange)
+            (Some(AppIcon::Server), "", colors.orange)
         }
-        SchemaNodeKind::InstanceInspectorLeaf => (Some(AppIcon::Server), "", params.color_teal),
-        SchemaNodeKind::InstanceOverviewLeaf => (Some(AppIcon::Layers), "", params.color_orange),
-        SchemaNodeKind::RootSectionItem => (Some(AppIcon::Box), "", params.color_teal),
-        SchemaNodeKind::RootSection => (Some(AppIcon::Box), "", params.color_orange),
-        SchemaNodeKind::SecretStore => (Some(AppIcon::Lock), "", params.color_orange),
+        SchemaNodeKind::InstanceInspectorLeaf => (Some(AppIcon::Server), "", colors.teal),
+        SchemaNodeKind::InstanceOverviewLeaf => (Some(AppIcon::Layers), "", colors.orange),
+        SchemaNodeKind::RootSectionItem => (Some(AppIcon::Box), "", colors.teal),
+        SchemaNodeKind::RootSection => (Some(AppIcon::Box), "", colors.orange),
+        SchemaNodeKind::SecretStore => (Some(AppIcon::Lock), "", colors.orange),
         SchemaNodeKind::SecretPath => (Some(AppIcon::Folder), "", theme.muted_foreground),
         _ => (None, "", theme.muted_foreground),
     }

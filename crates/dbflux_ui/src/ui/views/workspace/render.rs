@@ -758,9 +758,12 @@ impl Render for Workspace {
                                             }
                                         }),
                                     )
-                                    .child(sidebar_dock.cached(
-                                        StyleRefinement::default().h_full().w(sidebar_dock_width),
-                                    )),
+                                    // Not cached: a cached view that re-renders makes every
+                                    // cached view below it render too, so cached tree rows
+                                    // would all miss whenever one row notified (S12).
+                                    .child(
+                                        div().h_full().w(sidebar_dock_width).child(sidebar_dock),
+                                    ),
                             )
                             .child(document_island)
                             .children(
