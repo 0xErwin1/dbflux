@@ -8,7 +8,9 @@ mod commands;
 mod interface;
 mod launcher;
 
-pub use commands::Command;
+pub use commands::{
+    Command, ConnectionArgs, ExportArgs, FormatName, QueryArgs, RunArgs, StatementSource,
+};
 #[cfg(feature = "mcp")]
 pub use commands::{McpArgs, McpCommand};
 pub use interface::{Dispatch, Runnable};
