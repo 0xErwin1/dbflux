@@ -1,5 +1,14 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use dbflux_core::auth::UrlCallback;
 use dbflux_core::secrecy::SecretString;
-use dbflux_core::{ConnectionProfile, DbConfig};
+use dbflux_core::values::ValueRef;
+use dbflux_core::{
+    AuthFormDef, AuthProfile, AuthSession, AuthSessionState, CompositeValueResolver,
+    ConnectionProfile, DbConfig, DbError, DynAuthProvider, ResolvedCredentials,
+};
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::audit::AuditQueryFilter;
 use uuid::Uuid;
@@ -225,4 +234,212 @@ fn only_connect_and_hook_failures_are_not_configuration_errors() {
     assert!(HeadlessError::PromptRequired(PromptKind::Login).is_configuration_error());
     assert!(!HeadlessError::Connect("x".into()).is_configuration_error());
     assert!(!HeadlessError::HookAborted("x".into()).is_configuration_error());
+}
+
+const FAKE_PROVIDER_ID: &str = "fake-auth";
+
+struct FakeAuthProvider {
+    form: AuthFormDef,
+    login_required: bool,
+    login_blocks_for: Duration,
+    nested_runtime_on_register: bool,
+    login_calls: Arc<AtomicUsize>,
+}
+
+impl FakeAuthProvider {
+    fn new(login_calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            form: AuthFormDef { tabs: vec![] },
+            login_required: false,
+            login_blocks_for: Duration::ZERO,
+            nested_runtime_on_register: false,
+            login_calls,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DynAuthProvider for FakeAuthProvider {
+    fn provider_id(&self) -> &str {
+        FAKE_PROVIDER_ID
+    }
+
+    fn display_name(&self) -> &str {
+        "Fake"
+    }
+
+    fn form_def(&self) -> &AuthFormDef {
+        &self.form
+    }
+
+    async fn validate_session(&self, _profile: &AuthProfile) -> Result<AuthSessionState, DbError> {
+        Ok(if self.login_required {
+            AuthSessionState::LoginRequired
+        } else {
+            AuthSessionState::Valid { expires_at: None }
+        })
+    }
+
+    async fn login(
+        &self,
+        profile: &AuthProfile,
+        _url_callback: UrlCallback,
+    ) -> Result<AuthSession, DbError> {
+        self.login_calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.login_blocks_for);
+        Ok(AuthSession {
+            provider_id: FAKE_PROVIDER_ID.to_string(),
+            profile_id: profile.id,
+            expires_at: None,
+            data: None,
+        })
+    }
+
+    async fn resolve_credentials(
+        &self,
+        _profile: &AuthProfile,
+    ) -> Result<ResolvedCredentials, DbError> {
+        Ok(ResolvedCredentials::default())
+    }
+
+    fn register_value_providers(
+        &self,
+        _profile: &AuthProfile,
+        _session: Option<&AuthSession>,
+        _resolver: &mut CompositeValueResolver,
+    ) -> Result<(), DbError> {
+        if self.nested_runtime_on_register {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(|error| DbError::connection_failed(error.to_string()))?;
+            runtime.block_on(async {});
+        }
+        Ok(())
+    }
+}
+
+/// A SQLite profile that goes through the pipeline with the fake provider.
+fn pipeline_state(provider: FakeAuthProvider) -> (AppState, Uuid) {
+    let mut state = new_state();
+    state.register_auth_provider(Arc::new(provider));
+    let auth = AuthProfile::new("fake profile", FAKE_PROVIDER_ID, Default::default());
+    let auth_id = auth.id;
+    state.add_auth_profile(auth);
+
+    let path = scratch_dir(&state).join("pipeline.sqlite");
+    let mut profile = sqlite_profile("piped", path);
+    profile.auth_profile_id = Some(auth_id);
+    profile
+        .value_refs
+        .insert("password".to_string(), ValueRef::literal("unused"));
+    let id = add_profile(&mut state, profile);
+    (state, id)
+}
+
+#[test]
+fn pipeline_provider_that_builds_its_own_runtime_does_not_panic() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut provider = FakeAuthProvider::new(calls);
+    provider.nested_runtime_on_register = true;
+    let (mut state, id) = pipeline_state(provider);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        connect(&mut state, id, &HeadlessConnectOptions::default())
+    }));
+
+    let result = outcome.expect("connect must not panic inside a nested runtime");
+    result.expect("the pipeline connects");
+    assert!(state.connections().contains_key(&id));
+}
+
+#[test]
+fn pipeline_with_a_valid_session_connects_without_logging_in() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (mut state, id) = pipeline_state(FakeAuthProvider::new(calls.clone()));
+
+    connect(&mut state, id, &HeadlessConnectOptions::default()).expect("valid session connects");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(state.connections().contains_key(&id));
+}
+
+#[test]
+fn pipeline_login_that_blocks_is_refused_without_calling_the_provider() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut provider = FakeAuthProvider::new(calls.clone());
+    provider.login_required = true;
+    provider.login_blocks_for = Duration::from_secs(3);
+    let (mut state, id) = pipeline_state(provider);
+
+    let started = Instant::now();
+    let error = connect(&mut state, id, &HeadlessConnectOptions::default())
+        .expect_err("login is an interactive prompt");
+
+    assert!(
+        matches!(error, HeadlessError::PromptRequired(PromptKind::Login)),
+        "{error:?}"
+    );
+    assert!(error.is_configuration_error());
+    assert!(started.elapsed() < Duration::from_secs(2), "login ran");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "login must not be called");
+    assert!(state.connections().is_empty());
+}
+
+#[test]
+fn pipeline_missing_env_value_is_a_configuration_error() {
+    let mut state = new_state();
+    let path = scratch_dir(&state).join("env.sqlite");
+    let mut profile = sqlite_profile("env", path);
+    profile.value_refs.insert(
+        "password".to_string(),
+        ValueRef::env("DBFLUX_HEADLESS_TEST_KEY_THAT_IS_NOT_SET"),
+    );
+    let id = add_profile(&mut state, profile);
+
+    let error = connect(&mut state, id, &HeadlessConnectOptions::default())
+        .expect_err("the variable is not set");
+
+    assert!(matches!(error, HeadlessError::Prepare(_)), "{error:?}");
+    assert!(error.is_configuration_error());
+    assert!(state.connections().is_empty());
+}
+
+#[test]
+fn pipeline_passphrase_error_from_access_prompts_for_the_passphrase() {
+    let error = super::connect::classify_pipeline_error(dbflux_core::PipelineError::access(
+        DbError::connection_failed("Unable to extract public key: passphrase needed"),
+    ));
+
+    assert!(matches!(
+        error,
+        HeadlessError::PromptRequired(PromptKind::SshPassphrase)
+    ));
+    assert!(error.is_configuration_error());
+}
+
+#[test]
+fn pipeline_access_failure_without_a_passphrase_is_a_connect_error() {
+    let error = super::connect::classify_pipeline_error(dbflux_core::PipelineError::access(
+        DbError::connection_failed("connection refused"),
+    ));
+
+    assert!(matches!(error, HeadlessError::Connect(_)));
+}
+
+#[test]
+fn scrub_text_removes_the_password_but_never_an_empty_one() {
+    let secret = SecretString::from("hunter2".to_string());
+    let empty = SecretString::from(String::new());
+
+    assert_eq!(
+        super::connect::scrub_text("bad hunter2 here".to_string(), Some(&secret)),
+        "bad [redacted] here"
+    );
+    assert_eq!(
+        super::connect::scrub_text("a b".to_string(), Some(&empty)),
+        "a b"
+    );
+    assert_eq!(super::connect::scrub_text("a b".to_string(), None), "a b");
 }

@@ -2,6 +2,9 @@ use dbflux_core::{
     CancelToken, ConnectionHook, HookContext, HookPhase, HookPhaseOutcome, HookRunner,
 };
 
+use dbflux_core::secrecy::SecretString;
+
+use super::scrub_text;
 use crate::CompositeExecutor;
 use crate::headless::HeadlessError;
 
@@ -12,6 +15,7 @@ pub(super) fn run_hook_phase(
     hooks: &[ConnectionHook],
     context: &HookContext,
     cancel: &CancelToken,
+    password: Option<&SecretString>,
 ) -> Result<(), HeadlessError> {
     let mut context = context.clone();
     context.phase = Some(phase);
@@ -29,7 +33,7 @@ pub(super) fn run_hook_phase(
         HookPhaseOutcome::Success { .. } => Ok(()),
         HookPhaseOutcome::CompletedWithWarnings { warnings, .. } => {
             for warning in warnings {
-                log::warn!("{}", warning);
+                log::warn!("{}", scrub_text(warning, password));
             }
             Ok(())
         }

@@ -1,4 +1,7 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures::future::Either;
 
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
@@ -7,8 +10,9 @@ use dbflux_core::{
 };
 use uuid::Uuid;
 
-use super::Connected;
 use super::hooks::run_hook_phase;
+use super::login_guard::NoLoginProvider;
+use super::{Connected, classify_pipeline_error};
 use crate::AppState;
 use crate::headless::{HeadlessError, PromptKind};
 
@@ -24,11 +28,17 @@ pub(super) fn connect_via_pipeline(
         .prepare_pipeline_input(profile_id, cancel.clone())
         .map_err(HeadlessError::Prepare)?;
 
-    let keyring_password = connect_password(state, &input.profile, &*driver, password)?;
+    let keyring_password = connect_password(state, &input.profile, &*driver, password.clone())?;
     let hooks = state.resolve_profile_hooks(&input.profile);
     let context = HookContext::from_profile(&input.profile);
 
-    run_hook_phase(HookPhase::PreConnect, &hooks.pre_connect, &context, &cancel)?;
+    run_hook_phase(
+        HookPhase::PreConnect,
+        &hooks.pre_connect,
+        &context,
+        &cancel,
+        password.as_ref(),
+    )?;
 
     let output = run_pipeline_headless(input, &cancel)?;
     let PipelineOutput {
@@ -52,6 +62,7 @@ pub(super) fn connect_via_pipeline(
         &hooks.post_connect,
         &context,
         &cancel,
+        password.as_ref(),
     )?;
 
     Ok(connected)
@@ -77,27 +88,70 @@ fn connect_password(
     }
 }
 
-/// `run_pipeline` is async and its providers use tokio, so it needs a runtime.
-/// The runtime lives only for this call: the driver connect that follows may
-/// start runtimes of its own and must not run inside one.
+/// Drives `run_pipeline` to completion on a thread of its own.
+///
+/// The future is polled by a plain executor, as the sidebar does on GPUI's
+/// executor, so providers that start and block on tokio runtimes of their own
+/// stay legal. The runtime only supplies a tokio context (timers, sockets) to
+/// the stages and is never a `block_on` frame. It lives for this call: the
+/// driver connect that follows may start runtimes of its own.
 fn run_pipeline_headless(
-    input: dbflux_core::PipelineInput,
+    mut input: dbflux_core::PipelineInput,
     cancel: &CancelToken,
 ) -> Result<PipelineOutput, HeadlessError> {
+    let login_refused = Arc::new(AtomicBool::new(false));
+    input.auth_provider = input
+        .auth_provider
+        .take()
+        .map(|provider| NoLoginProvider::boxed(provider, login_refused.clone()));
+    input.database_auth =
+        input
+            .database_auth
+            .take()
+            .map(|auth| dbflux_core::pipeline::PipelineAuth {
+                profile: auth.profile,
+                provider: NoLoginProvider::boxed(auth.provider, login_refused.clone()),
+            });
+
+    let cancel = cancel.clone();
+    let outcome = std::thread::scope(|scope| {
+        scope
+            .spawn(move || drive_pipeline(input, &cancel))
+            .join()
+            .map_err(|_| HeadlessError::Runtime("the connect pipeline panicked".to_string()))
+    })??;
+
+    outcome.map_err(|error| {
+        if login_refused.load(Ordering::SeqCst) {
+            HeadlessError::PromptRequired(PromptKind::Login)
+        } else {
+            error
+        }
+    })
+}
+
+fn drive_pipeline(
+    input: dbflux_core::PipelineInput,
+    cancel: &CancelToken,
+) -> Result<Result<PipelineOutput, HeadlessError>, HeadlessError> {
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| HeadlessError::Runtime(error.to_string()))?;
+    let _context = runtime.enter();
     let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
 
-    runtime.block_on(async {
-        tokio::select! {
-            result = run_pipeline(input, &state_tx) => result
-                .map_err(|error| HeadlessError::Connect(error.to_string())),
-            () = wait_for_login(state_rx) => {
+    let pipeline = async { run_pipeline(input, &state_tx).await };
+    let login_wait = wait_for_login(state_rx);
+    futures::pin_mut!(pipeline, login_wait);
+
+    Ok(
+        match futures::executor::block_on(futures::future::select(pipeline, login_wait)) {
+            Either::Left((result, _)) => result.map_err(classify_pipeline_error),
+            Either::Right(((), _)) => {
                 cancel.cancel();
                 Err(HeadlessError::PromptRequired(PromptKind::Login))
             }
-        }
-    })
+        },
+    )
 }
 
 /// Resolves when the pipeline asks the user to log in. Never resolves if the

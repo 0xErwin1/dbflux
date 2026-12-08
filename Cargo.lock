@@ -3252,6 +3252,7 @@ dependencies = [
  "dbflux_ssm",
  "dbflux_storage",
  "dbflux_telemetry",
+ "futures",
  "indexmap 2.14.2",
  "log",
  "reqwest 0.12.28",

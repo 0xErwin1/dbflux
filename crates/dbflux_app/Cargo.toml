@@ -46,6 +46,7 @@ dbflux_ssm = { workspace = true, optional = true }
 chrono.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+futures = "0.3"
 uuid.workspace = true
 log.workspace = true
 indexmap.workspace = true

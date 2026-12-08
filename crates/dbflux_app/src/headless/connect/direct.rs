@@ -14,7 +14,7 @@ pub(super) fn connect_directly(
     password: Option<SecretString>,
 ) -> Result<Connected, HeadlessError> {
     let params = state
-        .prepare_connect_profile_with_secrets(profile_id, None, password)
+        .prepare_connect_profile_with_secrets(profile_id, None, password.clone())
         .map_err(|error| HeadlessError::Prepare(error.to_string()))?;
     let hook_execution = params.prepare_hooks(state.resolve_profile_hooks(&params.profile));
     let cancel = CancelToken::new();
@@ -24,6 +24,7 @@ pub(super) fn connect_directly(
         &hook_execution.hooks.pre_connect,
         &hook_execution.context,
         &cancel,
+        password.as_ref(),
     )?;
 
     let result = params
@@ -41,6 +42,7 @@ pub(super) fn connect_directly(
         &hook_execution.hooks.post_connect,
         &hook_execution.context,
         &cancel,
+        password.as_ref(),
     )?;
 
     Ok(Connected {

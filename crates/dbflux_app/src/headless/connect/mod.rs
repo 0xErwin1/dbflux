@@ -4,6 +4,7 @@
 mod audit;
 mod direct;
 mod hooks;
+mod login_guard;
 mod pipeline;
 
 use std::sync::Arc;
@@ -98,18 +99,33 @@ pub fn connect(
 /// Driver and hook messages come from outside DBFlux: remove the password the
 /// caller supplied in case one echoes it back.
 fn scrub(error: HeadlessError, password: Option<&SecretString>) -> HeadlessError {
-    let Some(password) = password.map(ExposeSecret::expose_secret) else {
-        return error;
-    };
-    if password.is_empty() {
-        return error;
-    }
-    let clean = |message: String| message.replace(password, "[redacted]");
-
     match error {
-        HeadlessError::Connect(message) => HeadlessError::Connect(clean(message)),
-        HeadlessError::HookAborted(message) => HeadlessError::HookAborted(clean(message)),
-        HeadlessError::Prepare(message) => HeadlessError::Prepare(clean(message)),
+        HeadlessError::Connect(message) => HeadlessError::Connect(scrub_text(message, password)),
+        HeadlessError::HookAborted(message) => {
+            HeadlessError::HookAborted(scrub_text(message, password))
+        }
+        HeadlessError::Prepare(message) => HeadlessError::Prepare(scrub_text(message, password)),
         other => other,
+    }
+}
+
+pub(super) fn scrub_text(message: String, password: Option<&SecretString>) -> String {
+    match password.map(ExposeSecret::expose_secret) {
+        Some(password) if !password.is_empty() => message.replace(password, "[redacted]"),
+        _ => message,
+    }
+}
+
+/// Sorts a pipeline failure by stage: value resolution is the profile's
+/// configuration, and an SSH key that needs a passphrase is a prompt, exactly
+/// as on the direct path. Every other stage ran against a server or provider.
+pub(super) fn classify_pipeline_error(error: dbflux_core::PipelineError) -> HeadlessError {
+    let message = error.to_string();
+    match error.stage.as_str() {
+        "value_resolution" => HeadlessError::Prepare(message),
+        "access" if dbflux_ssh::is_passphrase_required_error_str(&error.source.to_string()) => {
+            HeadlessError::PromptRequired(PromptKind::SshPassphrase)
+        }
+        _ => HeadlessError::Connect(message),
     }
 }
