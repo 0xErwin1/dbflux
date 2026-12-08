@@ -825,7 +825,7 @@ impl ConnectionManagerWindow {
                                 if field_id == "ssh_enabled" {
                                     this.access.ssh_enabled = *checked;
                                 } else {
-                                    this.form.checkbox_states.insert(field_id.clone(), *checked);
+                                    this.set_driver_checkbox(&field_id, *checked, window, cx);
                                 }
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();

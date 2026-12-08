@@ -1056,9 +1056,10 @@ impl DbDriver for PostgresDriver {
         let port = values.get("port").map(|s| s.as_str()).unwrap_or("5432");
         let user = values.get("user").map(|s| s.as_str()).unwrap_or("");
         let database = values.get("database").map(|s| s.as_str()).unwrap_or("");
+        let rds_iam = values.get("rds_iam").is_some_and(|v| v == "true");
 
         let credentials = if !user.is_empty() {
-            if !password.is_empty() {
+            if !rds_iam && !password.is_empty() {
                 format!(
                     "{}:{}@",
                     urlencoding::encode(user),
@@ -1071,13 +1072,17 @@ impl DbDriver for PostgresDriver {
             String::new()
         };
 
-        Some(format!(
+        let mut uri = format!(
             "postgresql://{}{}:{}/{}",
             credentials,
             uri_host(host),
             port,
             urlencoding::encode(database)
-        ))
+        );
+        if rds_iam {
+            uri.push_str("?dbfluxAuth=rds-iam");
+        }
+        Some(uri)
     }
 
     fn with_database(&self, config: &DbConfig, database: &str) -> Option<DbConfig> {
@@ -8318,6 +8323,26 @@ mod tests {
             uri,
             "postgresql://test%20user:p%40ss%3Aword@localhost:5432/dbflux"
         );
+    }
+
+    #[test]
+    fn build_uri_preserves_rds_iam_without_copying_a_password() {
+        let driver = PostgresDriver::new();
+        let values = FormValues::from([
+            ("host".into(), "db.example".into()),
+            ("port".into(), "5433".into()),
+            ("database".into(), "app db".into()),
+            ("user".into(), "db reader".into()),
+            ("rds_iam".into(), "true".into()),
+        ]);
+        let uri = driver.build_uri(&values, "previous password").unwrap();
+        assert_eq!(
+            uri,
+            "postgresql://db%20reader@db.example:5433/app%20db?dbfluxAuth=rds-iam"
+        );
+        let fields = driver.parse_uri(&uri).unwrap();
+        assert_eq!(fields.get("rds_iam").map(String::as_str), Some("true"));
+        assert!(super::RdsIamEndpoint::parse_uri(&uri).is_ok());
     }
 
     #[test]

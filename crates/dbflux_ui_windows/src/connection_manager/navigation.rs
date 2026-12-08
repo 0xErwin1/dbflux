@@ -2625,7 +2625,7 @@ impl ConnectionManagerWindow {
                             .get(&field.id)
                             .copied()
                             .unwrap_or(false);
-                        self.form.checkbox_states.insert(field.id.clone(), !checked);
+                        self.set_driver_checkbox(&field.id, !checked, window, cx);
                     }
                     FormFieldKind::Select { .. } => {
                         self.step_main_extra_choice(index, true);

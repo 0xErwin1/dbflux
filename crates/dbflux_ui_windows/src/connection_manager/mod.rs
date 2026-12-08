@@ -1312,15 +1312,7 @@ impl ConnectionManagerWindow {
             instance.create_driver_inputs(form, window, cx);
             let values = driver.extract_profile_values(profile);
             instance.apply_form_values(&values, form, window, cx);
-            if let Some(parsed) = values.get("uri").and_then(|uri| driver.parse_uri(uri)) {
-                instance.form.uri_flags.extend(
-                    driver
-                        .connection_form_flags()
-                        .iter()
-                        .filter(|key| parsed.get(**key).is_some_and(|v| v == "true"))
-                        .map(|key| (*key).to_owned()),
-                );
-            }
+            instance.remember_uri_flags(cx);
 
             // Restore SSL cert paths from saved config.
             let (root_cert, client_cert, client_key) = match &profile.config {
@@ -3462,6 +3454,24 @@ impl ConnectionManagerWindow {
             .cloned()
     }
 
+    fn set_driver_checkbox(
+        &mut self,
+        id: &str,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.form.checkbox_states.insert(id.to_owned(), checked);
+        if self
+            .form
+            .selected_driver
+            .as_ref()
+            .is_some_and(|driver| driver.connection_form_flags().contains(&id))
+        {
+            self.sync_fields_to_uri(window, cx);
+        }
+    }
+
     fn handle_field_change(&mut self, field_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.syncing_uri {
             return;
@@ -3539,6 +3549,31 @@ impl ConnectionManagerWindow {
         }
     }
 
+    /// Capture the markers the user can now edit, including those generated from Fields.
+    fn remember_uri_flags(&mut self, cx: &Context<Self>) {
+        self.form.uri_flags.clear();
+        let Some(driver) = &self.form.selected_driver else {
+            return;
+        };
+        let flags = driver.connection_form_flags();
+        if flags.is_empty() {
+            return;
+        }
+        if let Some(parsed) = self
+            .form
+            .driver_inputs
+            .get("uri")
+            .and_then(|input| driver.parse_uri(&input.read(cx).value()))
+        {
+            self.form.uri_flags.extend(
+                flags
+                    .iter()
+                    .filter(|key| parsed.get(**key).is_some_and(|v| v == "true"))
+                    .map(|key| (*key).to_owned()),
+            );
+        }
+    }
+
     fn set_uri_mode(&mut self, use_uri: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .form
@@ -3550,7 +3585,9 @@ impl ConnectionManagerWindow {
         {
             return;
         }
-        if !use_uri && let Some(driver) = self.form.selected_driver.as_ref() {
+        if use_uri {
+            self.remember_uri_flags(cx);
+        } else if let Some(driver) = self.form.selected_driver.as_ref() {
             let values = self.collect_form_values(driver.form_definition(), cx);
             let options = driver.uri_only_options(&values);
             if !options.is_empty() {

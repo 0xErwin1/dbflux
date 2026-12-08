@@ -4099,7 +4099,17 @@ mod tests {
         }).unwrap();
         cx.simulate_keystrokes(form.into(), "enter");
         let (state, profile) = form
-            .update(&mut cx, |manager, _, cx| {
+            .update(&mut cx, |manager, window, cx| {
+                manager.set_uri_mode(true, window, cx);
+                let uri = manager
+                    .form
+                    .driver_inputs
+                    .get("uri")
+                    .unwrap()
+                    .read(cx)
+                    .value();
+                assert!(uri.ends_with("?dbfluxAuth=rds-iam"));
+                manager.set_uri_mode(false, window, cx);
                 (
                     manager.app_state.clone(),
                     manager.build_profile(cx).unwrap(),
@@ -4109,9 +4119,9 @@ mod tests {
 
         assert!(!profile.save_password);
         let edit = open_edit_profile_window(state, profile, &mut cx);
-        assert!(
-            edit.update(&mut cx, |manager, _, cx| {
-                let profile = manager.build_profile(cx).unwrap();
+        edit.update(&mut cx, |manager, window, cx| {
+            let profile = manager.build_profile(cx).unwrap();
+            assert!(
                 manager
                     .form
                     .selected_driver
@@ -4119,9 +4129,21 @@ mod tests {
                     .unwrap()
                     .generated_password(&profile)
                     .is_some()
-            })
-            .unwrap()
-        );
+            );
+            manager.set_uri_mode(true, window, cx);
+            let uri_input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            uri_input.update(cx, |input, cx| {
+                let uri = input.value();
+                input.set_value(
+                    uri.strip_suffix("?dbfluxAuth=rds-iam").unwrap().to_owned(),
+                    window,
+                    cx,
+                );
+            });
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+        })
+        .unwrap();
     }
 
     #[::core::prelude::v1::test]
@@ -4226,6 +4248,24 @@ mod tests {
                 )
             });
             manager.set_uri_mode(false, window, cx);
+            manager
+                .form
+                .driver_inputs
+                .get("database")
+                .unwrap()
+                .update(cx, |input, cx| {
+                    input.set_value("renamed", window, cx);
+                });
+            manager.sync_fields_to_uri(window, cx);
+            manager.set_uri_mode(true, window, cx);
+            assert!(
+                uri_input
+                    .read(cx)
+                    .value()
+                    .ends_with("/renamed?dbfluxAuth=rds-iam")
+            );
+            manager.set_uri_mode(false, window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
             manager
                 .form
                 .password_value_source_selector
