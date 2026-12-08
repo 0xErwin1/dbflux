@@ -14,8 +14,8 @@ use dbflux_storage::repositories::audit::AuditQueryFilter;
 use uuid::Uuid;
 
 use super::{
-    HeadlessConnectOptions, HeadlessError, PromptKind, connect, open_app_state_with_runtime,
-    resolve_profile,
+    HeadlessConnectOptions, HeadlessError, PromptKind, SecretRegistry, connect,
+    open_app_state_with_runtime, resolve_profile,
 };
 use crate::AppState;
 
@@ -431,19 +431,22 @@ fn pipeline_access_failure_without_a_passphrase_is_a_connect_error() {
 }
 
 #[test]
-fn scrub_text_removes_the_password_but_never_an_empty_one() {
-    let secret = SecretString::from("hunter2".to_string());
-    let empty = SecretString::from(String::new());
+fn registry_scrubs_every_recorded_value_but_never_an_empty_one() {
+    let registry = SecretRegistry::default();
+    registry.record(&SecretString::from("hunter2".to_string()));
+    registry.record(&SecretString::from(String::new()));
+    registry.record_str("p@ss word");
 
     assert_eq!(
-        super::connect::scrub_text("bad hunter2 here".to_string(), Some(&secret)),
-        "bad [redacted] here"
+        registry.scrub("bad hunter2 here, p@ss word"),
+        "bad [redacted] here, [redacted]"
     );
     assert_eq!(
-        super::connect::scrub_text("a b".to_string(), Some(&empty)),
-        "a b"
+        registry.scrub("a \\\"hunter2\\\" b"),
+        "a \\\"[redacted]\\\" b"
     );
-    assert_eq!(super::connect::scrub_text("a b".to_string(), None), "a b");
+    assert_eq!(SecretRegistry::default().scrub("a b"), "a b");
+    assert_eq!(registry.values().len(), 2);
 }
 
 /// A keyring whose reads take `read_takes`, then answer `answer`.
@@ -560,4 +563,125 @@ fn a_keyring_that_answers_in_time_is_left_as_it_was() {
         .expect("the original keyring is back")
         .expect("it holds a value");
     assert_eq!(read.expose_secret(), "stored");
+}
+
+fn options_with(registry: &SecretRegistry) -> HeadlessConnectOptions {
+    HeadlessConnectOptions {
+        secrets: registry.clone(),
+        ..HeadlessConnectOptions::default()
+    }
+}
+
+fn recorded(registry: &SecretRegistry) -> Vec<String> {
+    registry
+        .values()
+        .iter()
+        .map(|value| value.expose_secret().to_string())
+        .collect()
+}
+
+#[test]
+fn a_connect_failure_echoing_the_keyring_password_is_scrubbed_and_recorded() {
+    let mut state = state_with_keyring(SlowKeyring {
+        read_takes: Duration::ZERO,
+        answer: Ok(Some("kr-pass-9")),
+    });
+    let path = scratch_dir(&state).join("kr-pass-9").join("x.sqlite");
+    let mut profile = sqlite_profile("keyed", path);
+    profile.save_password = true;
+    let id = add_profile(&mut state, profile);
+    let registry = SecretRegistry::default();
+
+    let error = connect(&mut state, id, &options_with(&registry)).expect_err("directory missing");
+
+    assert!(!error.to_string().contains("kr-pass-9"), "{error}");
+    assert!(recorded(&registry).contains(&"kr-pass-9".to_string()));
+}
+
+#[test]
+fn a_supplied_password_is_recorded_even_when_the_connect_fails() {
+    let mut state = new_state();
+    let path = scratch_dir(&state).join("missing").join("x.sqlite");
+    let id = add_profile(&mut state, sqlite_profile("supplied", path));
+    let registry = SecretRegistry::default();
+    let options = HeadlessConnectOptions {
+        password: Some(SecretString::from("typed-pass".to_string())),
+        secrets: registry.clone(),
+        ..HeadlessConnectOptions::default()
+    };
+
+    connect(&mut state, id, &options).expect_err("directory missing");
+
+    assert_eq!(recorded(&registry), vec!["typed-pass".to_string()]);
+}
+
+#[test]
+fn a_remembered_password_is_recorded() {
+    let mut state = new_state();
+    let mut profile = ConnectionProfile::new("remembered", DbConfig::default_postgres());
+    profile.save_password = false;
+    if let DbConfig::Postgres { port, .. } = &mut profile.config {
+        *port = 1;
+    }
+    let id = add_profile(&mut state, profile);
+    state.remember_connection_password(id, SecretString::from("remembered-pass".to_string()));
+    let registry = SecretRegistry::default();
+
+    connect(&mut state, id, &options_with(&registry)).expect_err("port 1 refuses");
+
+    assert!(recorded(&registry).contains(&"remembered-pass".to_string()));
+}
+
+#[cfg(unix)]
+fn write_secret_file(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, content).expect("write secret file");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict secret file");
+}
+
+fn value_ref_profile(state: &mut AppState, value_ref: ValueRef, dir: &str) -> Uuid {
+    let path = scratch_dir(state).join(dir).join("x.sqlite");
+    let mut profile = sqlite_profile("valued", path);
+    profile.value_refs.insert("password".to_string(), value_ref);
+    add_profile(state, profile)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_ref_password_is_recorded_when_the_connect_fails_after_resolution() {
+    let mut state = new_state();
+    let secret_file = scratch_dir(&state).join("secret.txt");
+    write_secret_file(&secret_file, "file-pass-77\n");
+    let id = value_ref_profile(
+        &mut state,
+        ValueRef::file(secret_file.to_string_lossy(), None),
+        "file-pass-77",
+    );
+    let registry = SecretRegistry::default();
+
+    let error = connect(&mut state, id, &options_with(&registry)).expect_err("directory missing");
+
+    assert!(recorded(&registry).contains(&"file-pass-77".to_string()));
+    assert!(!error.to_string().contains("file-pass-77"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_ref_password_is_recorded_when_the_connect_succeeds() {
+    let mut state = new_state();
+    let secret_file = scratch_dir(&state).join("secret.txt");
+    write_secret_file(&secret_file, "file-pass-78");
+    let id = value_ref_profile(
+        &mut state,
+        ValueRef::file(secret_file.to_string_lossy(), None),
+        "ok",
+    );
+    std::fs::create_dir_all(scratch_dir(&state).join("ok")).expect("create directory");
+    let registry = SecretRegistry::default();
+
+    connect(&mut state, id, &options_with(&registry)).expect("connects");
+
+    assert!(recorded(&registry).contains(&"file-pass-78".to_string()));
 }

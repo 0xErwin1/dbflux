@@ -5,13 +5,14 @@ use uuid::Uuid;
 use super::Connected;
 use super::hooks::run_hook_phase;
 use crate::AppState;
-use crate::headless::{HeadlessError, PromptKind};
+use crate::headless::{HeadlessError, PromptKind, SecretRegistry};
 
 /// Connects a profile that needs no pipeline in one blocking driver call.
 pub(super) fn connect_directly(
     state: &AppState,
     profile_id: Uuid,
     password: Option<SecretString>,
+    secrets: &SecretRegistry,
 ) -> Result<Connected, HeadlessError> {
     let params = state
         .prepare_connect_profile_with_secrets(profile_id, None, password.clone())
@@ -24,7 +25,7 @@ pub(super) fn connect_directly(
         &hook_execution.hooks.pre_connect,
         &hook_execution.context,
         &cancel,
-        password.as_ref(),
+        secrets,
     )?;
 
     let result = params
@@ -42,7 +43,7 @@ pub(super) fn connect_directly(
         &hook_execution.hooks.post_connect,
         &hook_execution.context,
         &cancel,
-        password.as_ref(),
+        secrets,
     )?;
 
     Ok(Connected {
