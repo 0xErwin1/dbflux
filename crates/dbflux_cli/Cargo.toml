@@ -11,6 +11,7 @@ documentation.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 clap.workspace = true
 dbflux_app.workspace = true
 dbflux_core.workspace = true

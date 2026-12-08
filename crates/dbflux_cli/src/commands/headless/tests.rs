@@ -871,3 +871,55 @@ fn a_registered_value_equal_to_a_uri_scheme_does_not_hide_the_uri_password() {
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
     assert!(!output.stderr.contains("uripw88"), "{}", output.stderr);
 }
+
+#[test]
+fn a_registered_password_with_a_space_inside_a_uri_is_redacted_whole() {
+    let mut fixture = fixture(false);
+
+    let output = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--password-env",
+            "PW",
+            "--execute",
+            "SELECT * FROM \"postgres://bob:p@ss word@db.example/app\"",
+        ],
+        &[("PW", "p@ss word")],
+    );
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(!output.stderr.contains("ss word"), "{}", output.stderr);
+    assert!(output.stderr.contains("[redacted]"), "{}", output.stderr);
+}
+
+#[test]
+fn json_result_sets_are_separated_by_a_blank_line() {
+    let mut fixture = fixture(false);
+
+    let output = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--format",
+            "json",
+            "--execute",
+            "SELECT 1 AS a; SELECT 2 AS b",
+        ],
+        &[],
+    );
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(output.stdout.contains("]\n\n["), "{:?}", output.stdout);
+    assert!(output.stdout.ends_with('\n'), "{:?}", output.stdout);
+}
+
+#[test]
+fn a_broken_pipe_inside_a_json_error_is_a_closed_reader() {
+    let json_error = serde_json::Error::io(std::io::ErrorKind::BrokenPipe.into());
+    let export_error = dbflux_export::ExportError::Json(json_error);
+
+    assert!(super::run::is_broken_pipe(&export_error));
+}

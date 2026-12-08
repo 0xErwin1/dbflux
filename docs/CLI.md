@@ -36,13 +36,14 @@ Options shared by the three commands:
 | Option | Meaning |
 |---|---|
 | `--profile <NAME or ID>` | The saved connection profile to use. Required. |
-| `--format <FORMAT>` | The output format. Without it, `query` and `run` print a table as `csv` and any other result in the first format it allows; `export` takes the format from the output file's extension (`md`, `txt`, `bin` and `b64` are accepted too). |
+| `--format <FORMAT>` | The output format. Without it, `query` and `run` print a table or a JSON result as `csv`, a text result as `text` and a binary result as `binary`; `export` takes the format from the output file's extension (`md`, `txt`, `bin` and `b64` are accepted too). |
 | `--confirm-dangerous` | Lets a statement run that the editor would ask you to confirm, such as `DELETE` without `WHERE`. |
 | `--password-env <VAR>` | Reads the connection password from the environment variable `VAR`. |
 
 The formats are the ones the export engine offers for the result: `csv`,
-`json`, `json-compact` and `markdown` for a table, `text` for a text result, and
-`binary`, `hex` and `base64` for binary results. A format the result cannot be written in is
+`json`, `json-compact` and `markdown` for a table; `json`, `json-compact` and
+`csv` for a JSON result; `text` and `json` for a text result; and `binary`,
+`hex` and `base64` for a binary result. A format the result cannot be written in is
 refused with the list of the ones it can.
 
 A statement that returns no rows, such as an `UPDATE`, prints
@@ -84,7 +85,8 @@ The commands apply the same rules as the editor:
 Connection attempts, executed statements and policy refusals are recorded in
 the audit log, the same rows the app writes, including confirmed dangerous
 statements. A run that stops before connecting, for example because a password
-is missing, records nothing. See
+is missing, records nothing. Rows are written only while auditing is enabled
+in Settings, and a failed audit write does not stop the command. See
 [Audit](AUDIT.md).
 
 ## Exit codes
@@ -105,6 +107,9 @@ a value source or a remembered prompt, the SSH and proxy secrets, and values a
 value source resolved. The values are also removed when a server echoes them
 JSON-escaped, and credentials embedded in connection URIs are removed too. Each
 is replaced with `[redacted]`.
+
+A password the driver generates itself, such as an RDS IAM authentication
+token for PostgreSQL, never reaches the command and is not redacted.
 
 Only error lines carry the `error:` prefix. Other lines on standard error, such
 as `3 rows affected` or a warning, are written by the command itself, contain no

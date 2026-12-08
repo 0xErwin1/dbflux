@@ -3333,6 +3333,7 @@ dependencies = [
  "dbflux_storage",
  "libc",
  "log",
+ "serde_json",
  "uuid",
 ]
 

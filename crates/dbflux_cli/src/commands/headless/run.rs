@@ -86,6 +86,32 @@ impl From<&ExecuteError> for Fail {
     }
 }
 
+/// A writer that remembers the last byte it wrote.
+struct LastByte<'w> {
+    inner: &'w mut dyn Write,
+    last: Option<u8>,
+}
+
+impl<'w> LastByte<'w> {
+    fn new(inner: &'w mut dyn Write) -> Self {
+        Self { inner, last: None }
+    }
+}
+
+impl Write for LastByte<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        if let Some(byte) = buffer.get(..written).and_then(<[u8]>::last) {
+            self.last = Some(*byte);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// The streams of one run. Messages for the user go through the redactor;
 /// result data is written as it is.
 struct Output<'a> {
@@ -131,7 +157,16 @@ impl Output<'_> {
                 .write_all(b"\n")
                 .map_err(|error| write_failure(&error))?;
         }
-        export(result, chosen, &mut *self.stdout).map_err(|error| write_failure(&error))?;
+        let mut tracked = LastByte::new(&mut *self.stdout);
+        export(result, chosen, &mut tracked).map_err(|error| write_failure(&error))?;
+        // Some exporters (JSON) end without a newline; text formats get one so
+        // the next result set starts after a blank line. Binary output is
+        // written exactly as exported.
+        if chosen != ExportFormat::Binary && tracked.last.is_some_and(|byte| byte != b'\n') {
+            tracked
+                .write_all(b"\n")
+                .map_err(|error| write_failure(&error))?;
+        }
         self.stdout.flush().map_err(|error| write_failure(&error))?;
         self.wrote_result = true;
         Ok(())
@@ -164,11 +199,18 @@ fn write_failure(error: &(dyn std::error::Error + 'static)) -> Fail {
     Fail::failure(format!("could not write the result: {error}"))
 }
 
-fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn is_broken_pipe(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {
         if let Some(io_error) = error.downcast_ref::<std::io::Error>()
             && io_error.kind() == std::io::ErrorKind::BrokenPipe
+        {
+            return true;
+        }
+        // serde_json exposes the source of its I/O error, not the error itself,
+        // so a bare broken pipe has no source to follow.
+        if let Some(json_error) = error.downcast_ref::<serde_json::Error>()
+            && json_error.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe)
         {
             return true;
         }

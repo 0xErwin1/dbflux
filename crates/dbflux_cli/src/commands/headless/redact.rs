@@ -2,8 +2,13 @@
 
 use dbflux_app::headless::SecretRegistry;
 use dbflux_core::redact_uri_credentials;
+use dbflux_core::secrecy::ExposeSecret;
 
 const REPLACEMENT: &str = "[redacted]";
+
+/// Stands in for a registered value between the passes; letters only, so it
+/// is a valid URI scheme and URI user-info.
+const PLACEHOLDER: &str = "dbfluxredactedvalue";
 
 /// Removes secret values and URI credentials from the text of a message.
 ///
@@ -27,11 +32,27 @@ impl Redactor {
         self.secrets.record_str(secret);
     }
 
-    /// URI credentials go first: a registered value that equals a URI scheme
-    /// (`postgres`) would otherwise rewrite the scheme and hide the URI from
-    /// the credential pass.
+    /// Registered values are found in the original text and marked with a
+    /// letters-only placeholder before URI credentials are removed: the whole
+    /// value is covered even when it holds characters that end a URI's
+    /// credentials (a space), and a value equal to a URI scheme (`postgres`)
+    /// leaves a scheme the URI pass still recognizes. JSON-escaped forms are
+    /// removed last.
     pub(super) fn redact(&self, text: &str) -> String {
+        let values = self.secrets.values();
+        let mut exposed: Vec<&str> = values
+            .iter()
+            .map(ExposeSecret::expose_secret)
+            .filter(|value| !value.is_empty())
+            .collect();
+        exposed.sort_by_key(|value| std::cmp::Reverse(value.len()));
+
+        let mut marked = text.to_string();
+        for value in exposed {
+            marked = marked.replace(value, PLACEHOLDER);
+        }
+        let without_uris = redact_uri_credentials(&marked, REPLACEMENT).0;
         self.secrets
-            .scrub(&redact_uri_credentials(text, REPLACEMENT).0)
+            .scrub(&without_uris.replace(PLACEHOLDER, REPLACEMENT))
     }
 }
