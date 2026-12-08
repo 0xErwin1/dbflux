@@ -3462,12 +3462,23 @@ impl ConnectionManagerWindow {
         cx: &mut Context<Self>,
     ) {
         self.form.checkbox_states.insert(id.to_owned(), checked);
-        if self
-            .form
-            .selected_driver
-            .as_ref()
-            .is_some_and(|driver| driver.connection_form_flags().contains(&id))
-        {
+        let Some(driver) = &self.form.selected_driver else {
+            return;
+        };
+        if !driver.connection_form_flags().contains(&id) {
+            return;
+        }
+        if self.form.checkbox_states.get("use_uri") == Some(&true) {
+            let updated = self
+                .form
+                .driver_inputs
+                .get("uri")
+                .and_then(|input| driver.update_uri_flag(&input.read(cx).value(), id, checked));
+            if let Some(uri) = updated {
+                self.set_uri_input(&uri, window, cx);
+                self.remember_uri_flags(cx);
+            }
+        } else {
             self.sync_fields_to_uri(window, cx);
         }
     }
@@ -3516,16 +3527,7 @@ impl ConnectionManagerWindow {
             || self.has_dynamic_value_ref_for_field("password", cx);
 
         if has_dynamic_refs {
-            if let Some(uri_input) = self.form.driver_inputs.get("uri") {
-                let current = uri_input.read(cx).value().to_string();
-                if !current.is_empty() {
-                    self.form.syncing_uri = true;
-                    uri_input.update(cx, |state, cx| {
-                        state.set_value("", window, cx);
-                    });
-                    self.form.syncing_uri = false;
-                }
-            }
+            self.set_uri_input("", window, cx);
             return;
         }
 
@@ -3537,15 +3539,38 @@ impl ConnectionManagerWindow {
             return;
         };
 
-        if let Some(uri_input) = self.form.driver_inputs.get("uri") {
-            let current = uri_input.read(cx).value().to_string();
-            if current != uri {
-                self.form.syncing_uri = true;
-                uri_input.update(cx, |state, cx| {
-                    state.set_value(&uri, window, cx);
-                });
-                self.form.syncing_uri = false;
+        // Keep the original spelling and any URI-only options when its editable
+        // fields already produce the same URI (for example a custom TLS setting).
+        if let Some(input) = self.form.driver_inputs.get("uri") {
+            let current = input.read(cx).value();
+            if current.as_ref() == uri {
+                return;
             }
+            if let Some(parsed) = driver.parse_uri(&current) {
+                let password = parsed
+                    .get("password")
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                // A driver can deliberately omit an old password when authentication changes.
+                let retains_password = password.is_empty()
+                    || driver.parse_uri(&uri).is_some_and(|generated| {
+                        generated.get("password") == parsed.get("password")
+                    });
+                if retains_password && driver.build_uri(&parsed, password).as_ref() == Some(&uri) {
+                    return;
+                }
+            }
+        }
+        self.set_uri_input(&uri, window, cx);
+    }
+
+    fn set_uri_input(&mut self, uri: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.form.driver_inputs.get("uri")
+            && input.read(cx).value().as_ref() != uri
+        {
+            self.form.syncing_uri = true;
+            input.update(cx, |state, cx| state.set_value(uri.to_owned(), window, cx));
+            self.form.syncing_uri = false;
         }
     }
 
@@ -3586,6 +3611,7 @@ impl ConnectionManagerWindow {
             return;
         }
         if use_uri {
+            self.sync_fields_to_uri(window, cx);
             self.remember_uri_flags(cx);
         } else if let Some(driver) = self.form.selected_driver.as_ref() {
             let values = self.collect_form_values(driver.form_definition(), cx);

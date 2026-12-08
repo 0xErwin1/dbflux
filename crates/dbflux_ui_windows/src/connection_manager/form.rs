@@ -3825,6 +3825,21 @@ mod tests {
 
         cx.simulate_keystrokes(window.into(), "right");
         assert!(uses_uri(&mut cx), "Right picks Connection URI");
+        window
+            .update(&mut cx, |manager, _, cx| {
+                let uri = manager
+                    .form
+                    .driver_inputs
+                    .get("uri")
+                    .unwrap()
+                    .read(cx)
+                    .value();
+                assert_eq!(
+                    uri.as_ref(),
+                    "postgresql://postgres@localhost:5432/postgres"
+                );
+            })
+            .unwrap();
         assert_eq!(
             window
                 .update(&mut cx, |manager, _, _| manager.form_focus)
@@ -4144,6 +4159,47 @@ mod tests {
             assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
         })
         .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn switching_to_uri_preserves_tls_options_when_the_fields_match() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, window, cx| {
+            manager.set_uri_mode(true, window, cx);
+            let input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            let uri =
+                "postgres://reader@db.example/app?sslmode=verify-full&application_name=reports";
+            input.update(cx, |state, cx| state.set_value(uri, window, cx));
+            manager.set_uri_mode(false, window, cx);
+            manager.set_uri_mode(true, window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), uri);
+        })
+        .unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn rds_iam_checkbox_edits_only_its_uri_option() {
+        let mut cx = TestAppContext::single();
+        let form = open_postgres_form(&mut cx);
+        form.update(&mut cx, |manager, window, cx| {
+            manager.set_uri_mode(true, window, cx);
+            let input = manager.form.driver_inputs.get("uri").unwrap().clone();
+            let uri = "postgres://db%20reader@db.example:5433/app?awsRegion=us-east-1&DBFLUX%41uth=RDS-IAM&sslrootcert=%2Ftmp%2Fca.pem";
+            input.update(cx, |state, cx| state.set_value(uri, window, cx));
+            manager.sync_uri_to_fields(window, cx);
+            manager.set_driver_checkbox("rds_iam", false, window, cx);
+            let plain = "postgres://db%20reader@db.example:5433/app?awsRegion=us-east-1&sslrootcert=%2Ftmp%2Fca.pem";
+            assert_eq!(input.read(cx).value().as_ref(), plain);
+            let edited = plain.replace("/app?", "/other?");
+            input.update(cx, |state, cx| state.set_value(edited.clone(), window, cx));
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&false));
+            manager.set_driver_checkbox("rds_iam", true, window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), format!("{edited}&dbfluxAuth=rds-iam"));
+            manager.sync_uri_to_fields(window, cx);
+            assert_eq!(manager.form.checkbox_states.get("rds_iam"), Some(&true));
+        }).unwrap();
     }
 
     #[::core::prelude::v1::test]

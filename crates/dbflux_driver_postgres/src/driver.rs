@@ -924,6 +924,13 @@ impl DbDriver for PostgresDriver {
         &["rds_iam"]
     }
 
+    fn update_uri_flag(&self, uri: &str, flag: &str, checked: bool) -> Option<String> {
+        if flag != "rds_iam" {
+            return None;
+        }
+        RdsIamEndpoint::update_uri_marker(uri, checked)
+    }
+
     fn form_definition(&self) -> &DriverFormDef {
         &POSTGRES_FORM
     }
@@ -1080,7 +1087,8 @@ impl DbDriver for PostgresDriver {
             urlencoding::encode(database)
         );
         if rds_iam {
-            uri.push_str("?dbfluxAuth=rds-iam");
+            uri.push('?');
+            uri.push_str(RdsIamEndpoint::URI_MARKER);
         }
         Some(uri)
     }

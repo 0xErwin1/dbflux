@@ -333,6 +333,12 @@ pub trait DbDriver: Send + Sync {
         &[]
     }
 
+    /// Edit one checkbox's marker in a user-entered URI. Return the updated URI
+    /// only when the driver recognizes the flag and the text needs to change.
+    fn update_uri_flag(&self, _uri: &str, _flag: &str, _checked: bool) -> Option<String> {
+        None
+    }
+
     /// Authentication supplied by the driver for this specific connection.
     fn generated_password(
         &self,

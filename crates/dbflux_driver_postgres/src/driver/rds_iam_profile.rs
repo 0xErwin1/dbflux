@@ -204,12 +204,43 @@ fn invalid(message: &str) -> DbError {
 }
 
 impl RdsIamEndpoint {
-    pub(super) fn requested_in_uri(uri: &str) -> bool {
-        uri.split_once('?').is_some_and(|(_, q)| {
-            url::form_urlencoded::parse(q.as_bytes()).any(|(key, value)| {
-                key.eq_ignore_ascii_case("dbfluxAuth") && value.eq_ignore_ascii_case("rds-iam")
-            })
+    pub(super) const URI_MARKER: &'static str = "dbfluxAuth=rds-iam";
+
+    fn query_requests_iam(query: &str) -> bool {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+            key.eq_ignore_ascii_case("dbfluxAuth") && value.eq_ignore_ascii_case("rds-iam")
         })
+    }
+
+    pub(super) fn requested_in_uri(uri: &str) -> bool {
+        let uri = uri.split_once('#').map_or(uri, |(base, _)| base);
+        uri.split_once('?')
+            .is_some_and(|(_, query)| Self::query_requests_iam(query))
+    }
+
+    pub(super) fn update_uri_marker(uri: &str, checked: bool) -> Option<String> {
+        if !(uri.starts_with("postgresql://") || uri.starts_with("postgres://"))
+            || Self::requested_in_uri(uri) == checked
+        {
+            return None;
+        }
+        let (uri, fragment) = uri.split_at(uri.find('#').unwrap_or(uri.len()));
+        let (base, query) = uri.split_once('?').unwrap_or((uri, ""));
+        // Keep the user's spelling and percent encoding for every other option.
+        let mut options: Vec<_> = query
+            .split('&')
+            .filter(|option| !option.is_empty() && !Self::query_requests_iam(option))
+            .collect();
+        if checked {
+            options.push(Self::URI_MARKER);
+        }
+        let mut updated = base.to_owned();
+        if !options.is_empty() {
+            updated.push('?');
+            updated.push_str(&options.join("&"));
+        }
+        updated.push_str(fragment);
+        Some(updated)
     }
 
     pub(super) fn parse_uri(uri: &str) -> Result<Self, DbError> {
