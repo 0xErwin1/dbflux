@@ -376,9 +376,14 @@ impl RailMark {
 
         Some(
             canvas(
-                move |bounds, window, _cx| {
+                move |bounds, window, cx| {
                     if pending.replace(false) && scroll_into_view(&handle, bounds) {
-                        window.refresh();
+                        // The scrolled list belongs to the view that drew this
+                        // probe; refreshing the window would drop every cached
+                        // view. A notify during the draw is dropped, so it
+                        // waits until the draw ends.
+                        let view = window.current_view();
+                        window.defer(cx, move |_, cx| cx.notify(view));
                     }
                 },
                 |_, _, _, _| {},

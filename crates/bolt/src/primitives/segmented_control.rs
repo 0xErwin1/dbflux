@@ -442,7 +442,11 @@ impl RenderOnce for SegmentedControl {
                                 // unchanged bounds must not ask for one, or
                                 // the window redraws forever.
                                 if segments.record(item_id.clone(), bounds) {
-                                    window.defer(cx, |window, _| window.refresh());
+                                    // Only the view that holds the control reads
+                                    // the bounds; `window.refresh()` would drop
+                                    // every cached view.
+                                    let view = window.current_view();
+                                    window.defer(cx, move |_, cx| cx.notify(view));
                                 }
                             },
                             |_, _, _, _| {},
