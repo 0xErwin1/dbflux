@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use crate::QueryLanguage;
+use crate::driver::capabilities::sql_statement_ranges;
 use crate::query::sql_format::{SqlFormatDialect, format_sql, format_sql_text};
+use crate::{QueryLanguage, SqlSplitOptions};
 use dbflux_policy::ExecutionClassification;
 use tree_sitter::{Node, Parser};
 
@@ -199,6 +200,14 @@ pub enum DangerousQueryKind {
 }
 
 impl DangerousQueryKind {
+    /// Governance ceiling a confirmed or allowed run of this kind may use.
+    pub fn confirmed_ceiling(self) -> crate::ExecutionClassification {
+        match self {
+            Self::AdminScript => crate::ExecutionClassification::AdminDestructive,
+            _ => crate::ExecutionClassification::Destructive,
+        }
+    }
+
     pub fn message(&self) -> &'static str {
         match self {
             Self::DeleteNoWhere => "DELETE without WHERE may affect all rows",
@@ -1319,36 +1328,41 @@ fn collect_error_nodes(node: Node, source: &str, diagnostics: &mut Vec<EditorDia
 
 /// Detect dangerous SQL queries using heuristic pattern matching.
 ///
-/// For multi-statement scripts (containing `;`), returns `Script` if any
-/// statement is dangerous. Not a full parser — may have false positives.
+/// A multi-statement script returns `Script` if any statement is dangerous.
+/// Statements are split on `;` outside comments, quoted text and dollar-quoted
+/// bodies, so a `;` inside a comment hides nothing and invents nothing. Not a
+/// full parser — may have false positives.
 pub fn detect_dangerous_sql(query: &str) -> Option<DangerousQueryKind> {
-    let clean = strip_leading_comments(query);
-    if clean.is_empty() {
-        return None;
+    // The dialect is unknown here. Whether a backslash escapes a quote changes
+    // where a string ends, so split both ways and judge every statement either
+    // reading finds: a dangerous statement is never hidden by the wrong guess.
+    let escaping = split_executable_statements(query, true);
+    let literal = split_executable_statements(query, false);
+
+    if escaping.len() > 1 || literal.len() > 1 {
+        return escaping
+            .iter()
+            .chain(&literal)
+            .any(|statement| detect_dangerous_single(statement).is_some())
+            .then_some(DangerousQueryKind::Script);
     }
 
-    let statements: Vec<&str> = clean
-        .split(';')
-        .map(strip_leading_comments)
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if statements.is_empty() {
-        return None;
-    }
-
-    if statements.len() > 1 {
-        for stmt in &statements {
-            if detect_dangerous_single(stmt).is_some() {
-                return Some(DangerousQueryKind::Script);
-            }
-        }
-        return None;
-    }
-
-    statements
+    escaping
         .first()
-        .and_then(|&statement| detect_dangerous_single(statement))
+        .and_then(|statement| detect_dangerous_single(statement))
+}
+
+fn split_executable_statements(query: &str, backslash_escapes: bool) -> Vec<&str> {
+    let options = SqlSplitOptions {
+        string_backslash_escapes: backslash_escapes,
+    };
+
+    sql_statement_ranges(query, options)
+        .into_iter()
+        .filter_map(|range| query.get(range))
+        .map(strip_leading_comments)
+        .filter(|statement| !statement.is_empty())
+        .collect()
 }
 
 /// Unified entry point for shared SQL dangerous-query checks.
@@ -1357,6 +1371,10 @@ pub fn detect_dangerous_query(query: &str) -> Option<DangerousQueryKind> {
 }
 
 fn detect_dangerous_single(sql: &str) -> Option<DangerousQueryKind> {
+    if let Some(body) = do_block_body(sql) {
+        return do_body_is_dangerous(&body).then_some(DangerousQueryKind::Script);
+    }
+
     let normalized = sql.trim().to_lowercase();
     let main_stmt = skip_cte_prefix(&normalized);
 
@@ -1381,6 +1399,119 @@ fn detect_dangerous_single(sql: &str) -> Option<DangerousQueryKind> {
     }
 
     None
+}
+
+/// The code of a PostgreSQL `DO` statement, which the server runs: a
+/// dollar-quoted or single-quoted body, with an optional `LANGUAGE` clause
+/// before it. A dollar-quoted literal anywhere else is inert text and is not
+/// returned.
+fn do_block_body(sql: &str) -> Option<String> {
+    let (keyword, mut rest) = split_leading_word(sql.trim_start());
+    if !keyword.eq_ignore_ascii_case("do") {
+        return None;
+    }
+
+    loop {
+        rest = rest.trim_start();
+        let (word, after) = split_leading_word(rest);
+        if !word.eq_ignore_ascii_case("language") {
+            break;
+        }
+        let after = after.trim_start();
+        rest = match after.strip_prefix('\'') {
+            Some(quoted) => quoted.split_once('\'').map_or("", |(_, tail)| tail),
+            None => split_leading_word(after).1,
+        };
+    }
+
+    let rest = rest.trim_start();
+    if rest.starts_with('$') {
+        return dollar_quoted_body(rest);
+    }
+    let literal = rest
+        .strip_prefix('E')
+        .or_else(|| rest.strip_prefix('e'))
+        .unwrap_or(rest);
+    literal.strip_prefix('\'').map(single_quoted_body)
+}
+
+fn split_leading_word(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
+/// The text between `$tag$` and its closing tag, or to the end when the
+/// literal is unterminated (a dangerous tail is never hidden by that).
+fn dollar_quoted_body(text: &str) -> Option<String> {
+    let tag_end = 1 + text[1..].find('$')?;
+    let name = &text[1..tag_end];
+    let valid_name = name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit());
+    if !valid_name {
+        return None;
+    }
+
+    let tag = &text[..=tag_end];
+    let body = &text[tag_end + 1..];
+    Some(
+        body.split_once(tag)
+            .map_or(body, |(inner, _)| inner)
+            .to_string(),
+    )
+}
+
+/// The text of a single-quoted literal whose opening quote is consumed, with
+/// `''` read as one quote.
+fn single_quoted_body(text: &str) -> String {
+    let mut body = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                body.push('\'');
+            }
+            '\'' => break,
+            _ => body.push(c),
+        }
+    }
+    body
+}
+
+/// True when a statement of a `DO` body is one the editor would confirm.
+/// PL/pgSQL puts statements after `BEGIN`, `THEN`, `ELSE` and `LOOP` inside
+/// the same `;`-separated fragment, so each fragment is also judged from
+/// after each of those words.
+fn do_body_is_dangerous(body: &str) -> bool {
+    [true, false]
+        .into_iter()
+        .flat_map(|backslash_escapes| split_executable_statements(body, backslash_escapes))
+        .any(|fragment| {
+            plpgsql_statement_candidates(fragment)
+                .iter()
+                .any(|candidate| detect_dangerous_single(candidate).is_some())
+        })
+}
+
+fn plpgsql_statement_candidates(fragment: &str) -> Vec<String> {
+    let stripped = strip_single_quoted_literals(fragment);
+    let mut candidates = vec![stripped.clone()];
+    let mut word_start = None;
+
+    for (index, c) in stripped.char_indices().chain([(stripped.len(), ' ')]) {
+        if c.is_alphanumeric() || c == '_' {
+            word_start.get_or_insert(index);
+        } else if let Some(start) = word_start.take() {
+            let word = stripped[start..index].to_lowercase();
+            if matches!(word.as_str(), "begin" | "then" | "else" | "loop") {
+                candidates.push(stripped[index..].to_string());
+            }
+        }
+    }
+
+    candidates
 }
 
 fn skip_cte_prefix(sql: &str) -> &str {
@@ -1787,6 +1918,94 @@ mod tests {
             detect_dangerous_query(sql),
             Some(DangerousQueryKind::Script)
         );
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_comment_does_not_make_a_script_dangerous() {
+        for sql in [
+            "SELECT 1; /* ; DROP TABLE t; */ SELECT 2",
+            "SELECT 1; -- ; DROP TABLE t;\nSELECT 2",
+            "SELECT 1; SELECT ';DELETE FROM t;'",
+            "SELECT 1; SELECT \"a;b\" FROM t",
+        ] {
+            assert_eq!(detect_dangerous_query(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_real_dangerous_statement_after_a_comment_is_still_a_script() {
+        for sql in [
+            "SELECT 1; /* note */ DELETE FROM t",
+            "DELETE FROM t; SELECT 1",
+            "SELECT 'it''s; fine'; DROP TABLE t",
+            "SELECT '\\'; DROP TABLE t; --'",
+        ] {
+            assert_eq!(
+                detect_dangerous_query(sql),
+                Some(DangerousQueryKind::Script),
+                "{sql}"
+            );
+        }
+    }
+
+    // ==================== DO block tests ====================
+
+    #[test]
+    fn do_block_with_a_dangerous_statement_in_a_dollar_quoted_body_is_a_script() {
+        for query in [
+            "DO $$ BEGIN PERFORM 1; DELETE FROM t; END $$;",
+            "DO $body$ BEGIN PERFORM 1; DELETE FROM t; END $body$;",
+            "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; DELETE FROM t; END $$;",
+            "do $$ begin delete from t; end $$",
+            "DO $$ BEGIN DROP TABLE t; END $$",
+            "DO $$ BEGIN IF true THEN TRUNCATE t; END IF; END $$",
+            "DO $$ DECLARE n int; BEGIN UPDATE t SET a = 1; END $$",
+            "SELECT 1; DO $$ BEGIN PERFORM 1; DELETE FROM t; END $$",
+        ] {
+            assert_eq!(
+                detect_dangerous_query(query),
+                Some(DangerousQueryKind::Script),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn do_block_with_a_dangerous_statement_in_a_single_quoted_body_is_a_script() {
+        for query in [
+            "DO 'BEGIN PERFORM 1; DELETE FROM t; END';",
+            "DO LANGUAGE plpgsql 'BEGIN DELETE FROM t; END'",
+            "DO 'BEGIN RAISE NOTICE ''hi''; DELETE FROM t; END'",
+        ] {
+            assert_eq!(
+                detect_dangerous_query(query),
+                Some(DangerousQueryKind::Script),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn do_block_with_only_safe_statements_is_safe() {
+        for query in [
+            "DO $$ BEGIN PERFORM 1; DELETE FROM t WHERE id = 1; END $$;",
+            "DO $tag$ BEGIN RAISE NOTICE 'then delete from t'; END $tag$",
+            "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$",
+            "DO 'BEGIN PERFORM 1; END'",
+        ] {
+            assert_eq!(detect_dangerous_query(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn an_inert_dollar_quoted_literal_stays_safe() {
+        for query in [
+            "SELECT $$; DELETE FROM t;$$",
+            "SELECT $tag$; DROP TABLE t;$tag$",
+            "INSERT INTO notes VALUES ($$do $$ begin delete from t; end $$$$)",
+        ] {
+            assert_eq!(detect_dangerous_query(query), None, "{query}");
+        }
     }
 
     #[test]

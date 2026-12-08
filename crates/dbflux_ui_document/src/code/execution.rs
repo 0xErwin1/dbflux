@@ -38,46 +38,19 @@ pub(crate) fn evaluate_dangerous_with_effective_settings(
     effective: &dbflux_core::EffectiveSettings,
     allow_redis_flush: bool,
 ) -> dbflux_core::DangerousAction {
-    use dbflux_core::DangerousQueryKind::*;
-
-    if !allow_redis_flush && matches!(kind, RedisFlushAll | RedisFlushDb) {
-        return dbflux_core::DangerousAction::Block(dbflux_i18n::t!(
-            "document.code.execution.toast.redis_flush_disabled"
-        ));
-    }
-
-    if matches!(kind, AdminScript) {
-        return dbflux_core::DangerousAction::Confirm(kind);
-    }
-
-    if !effective.confirm_dangerous {
-        return dbflux_core::DangerousAction::Allow;
-    }
-
-    if !effective.requires_where && matches!(kind, DeleteNoWhere | UpdateNoWhere) {
-        return dbflux_core::DangerousAction::Allow;
-    }
-
-    if effective.requires_preview {
-        return dbflux_core::DangerousAction::Confirm(kind);
-    }
-
-    if is_suppressed {
-        return dbflux_core::DangerousAction::Allow;
-    }
-
-    dbflux_core::DangerousAction::Confirm(kind)
+    dbflux_core::DangerousAction::evaluate(
+        kind,
+        is_suppressed,
+        effective,
+        allow_redis_flush,
+        dbflux_i18n::t!("document.code.execution.toast.redis_flush_disabled").to_string(),
+    )
 }
 
 pub(crate) fn confirmed_ceiling_for_dangerous(
     kind: dbflux_core::DangerousQueryKind,
 ) -> dbflux_core::ExecutionClassification {
-    match kind {
-        dbflux_core::DangerousQueryKind::AdminScript => {
-            dbflux_core::ExecutionClassification::AdminDestructive
-        }
-        _ => dbflux_core::ExecutionClassification::Destructive,
-    }
+    kind.confirmed_ceiling()
 }
 
 /// Returns `true` when the connection's profile is set to read-only and
