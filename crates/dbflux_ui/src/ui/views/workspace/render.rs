@@ -377,10 +377,6 @@ impl Render for Workspace {
 
         let desk = ChromeColors::desk(cx.theme());
         let sidebar_open_fraction = self.sidebar_dock.read(cx).open_fraction(cx);
-        let sidebar_dock_width = self
-            .sidebar_dock
-            .read(cx)
-            .layout_width(cx.background_executor().now(), cx);
         let sidebar_context_menu = self.sidebar.read(cx).context_menu_state().cloned();
         let tab_context_menu = self.tab_bar.read(cx).context_menu_state().cloned();
         let child_picker_open = self.sidebar.read(cx).has_child_picker_open();
@@ -761,9 +757,7 @@ impl Render for Workspace {
                                     // Not cached: a cached view that re-renders makes every
                                     // cached view below it render too, so cached tree rows
                                     // would all miss whenever one row notified (S12).
-                                    .child(
-                                        div().h_full().w(sidebar_dock_width).child(sidebar_dock),
-                                    ),
+                                    .child(sidebar_dock),
                             )
                             .child(document_island)
                             .children(

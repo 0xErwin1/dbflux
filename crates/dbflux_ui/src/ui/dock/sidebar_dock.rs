@@ -295,18 +295,6 @@ impl SidebarDock {
         }
     }
 
-    /// The width the dock lays out at `now`, as the host needs it to size the
-    /// cached dock: what `rendered_width` returns once `render` has applied the
-    /// default width, computed without mutating the dock.
-    pub fn layout_width(&self, now: Instant, cx: &App) -> Pixels {
-        let open_width = if self.user_resized {
-            self.width
-        } else {
-            scaled_default_width(cx)
-        };
-        open_width * self.slide.fraction(now)
-    }
-
     /// The width drawn at `now`: `width` scaled by how far the slide has
     /// opened.
     pub(crate) fn rendered_width(&self, now: Instant) -> Pixels {
