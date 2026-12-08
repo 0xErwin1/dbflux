@@ -309,6 +309,14 @@ opt-level = 2
 [profile.dev.package.xcap]
 overflow-checks = false
 
+# Tests do not draw frames, so their dependencies stay unoptimized: optimizing
+# them made every test build several times slower and pushed CI's test shards,
+# which build from the main cache, past their timeout. The test profile
+# inherits dev, so this undoes the dependency opt-level above for `cargo test`
+# and `cargo nextest` only.
+[profile.test.package."*"]
+opt-level = 0
+
 # Release build profile tuned for binary size and runtime speed.
 # `panic` is intentionally left at the default `unwind`: switching to `abort` is a
 # separate decision that loses `catch_unwind` and may break GPUI internals that
