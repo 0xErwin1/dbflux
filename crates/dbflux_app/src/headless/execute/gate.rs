@@ -69,7 +69,7 @@ fn check_mutation_policy(connected: &ConnectedProfile, query: &str) -> Result<()
     }
 }
 
-fn check_dangerous(
+pub(super) fn check_dangerous(
     state: &AppState,
     profile_id: Uuid,
     connected: &ConnectedProfile,

@@ -315,3 +315,61 @@ fn blank_text_is_a_configuration_error() {
     assert!(matches!(error, ExecuteError::EmptyRequest));
     assert!(error.is_configuration_error());
 }
+
+fn confirm_scripts_as_a_whole(state: &mut AppState) {
+    let mut settings = state.general_settings().clone();
+    settings.confirm_dangerous_queries = true;
+    settings.dangerous_requires_where = false;
+    settings.dangerous_requires_preview = false;
+    state.update_general_settings(settings);
+}
+
+#[test]
+fn script_the_gui_would_confirm_as_a_whole_is_refused_without_confirmation() {
+    let (mut state, id) = connected_state(false);
+    confirm_scripts_as_a_whole(&mut state);
+
+    let error = execute(&state, id, &script("DELETE FROM t; SELECT 1"))
+        .expect_err("the script as a whole needs confirmation");
+
+    assert!(error.is_policy_refusal(), "{error:?}");
+    assert!(
+        matches!(error, ExecuteError::ScriptPolicy { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.statement_index(), None);
+    assert_eq!(row_count(&state, id), 2);
+    assert_eq!(actions(&state), vec!["query_execute_failed".to_string()]);
+}
+
+#[test]
+fn script_the_gui_would_confirm_as_a_whole_runs_with_confirmation() {
+    let (mut state, id) = connected_state(false);
+    confirm_scripts_as_a_whole(&mut state);
+    let mut request = script("DELETE FROM t; SELECT 1");
+    request.confirm_dangerous = true;
+
+    let outcome = execute(&state, id, &request).expect("confirmed script runs");
+
+    assert_eq!(outcome.results.len(), 2);
+    assert_eq!(row_count(&state, id), 0);
+    assert_eq!(
+        actions(&state),
+        vec![
+            "dangerous_query_confirmed".to_string(),
+            "query_execute".to_string(),
+            "query_execute".to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_single_statement_script_is_gated_like_a_statement() {
+    let (mut state, id) = connected_state(false);
+    confirm_scripts_as_a_whole(&mut state);
+
+    let outcome = execute(&state, id, &script("SELECT 1")).expect("one read runs");
+
+    assert_eq!(outcome.results.len(), 1);
+    assert_eq!(actions(&state), vec!["query_execute".to_string()]);
+}
