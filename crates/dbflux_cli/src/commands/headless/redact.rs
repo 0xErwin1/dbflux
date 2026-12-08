@@ -27,7 +27,11 @@ impl Redactor {
         self.secrets.record_str(secret);
     }
 
+    /// URI credentials go first: a registered value that equals a URI scheme
+    /// (`postgres`) would otherwise rewrite the scheme and hide the URI from
+    /// the credential pass.
     pub(super) fn redact(&self, text: &str) -> String {
-        redact_uri_credentials(&self.secrets.scrub(text), REPLACEMENT).0
+        self.secrets
+            .scrub(&redact_uri_credentials(text, REPLACEMENT).0)
     }
 }

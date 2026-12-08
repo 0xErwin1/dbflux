@@ -41,8 +41,8 @@ Options shared by the three commands:
 | `--password-env <VAR>` | Reads the connection password from the environment variable `VAR`. |
 
 The formats are the ones the export engine offers for the result: `csv`,
-`json`, `json-compact`, `markdown` and `text` for a table, plus `binary`, `hex`
-and `base64` for binary results. A format the result cannot be written in is
+`json`, `json-compact` and `markdown` for a table, `text` for a text result, and
+`binary`, `hex` and `base64` for binary results. A format the result cannot be written in is
 refused with the list of the ones it can.
 
 A statement that returns no rows, such as an `UPDATE`, prints
@@ -74,13 +74,17 @@ The commands apply the same rules as the editor:
 - A profile marked read-only refuses anything other than reads.
 - A connection that requires approval for changes refuses them; there is nobody
   to approve them during the run.
-- A dangerous statement runs only with `--confirm-dangerous`, and a statement
-  the app blocks outright, such as a flush you disabled, is always refused.
+- A dangerous statement that the app's settings would ask you to confirm runs
+  only with `--confirm-dangerous`; when those settings do not ask, it runs as it
+  would in the editor. A statement the app blocks outright, such as a flush you
+  disabled, is always refused.
 - In a script, every statement is checked before the first one runs, so a
   script with one refused statement changes nothing.
 
-Every connect and every statement is recorded in the audit log, the same rows
-the app writes, including refusals and confirmed dangerous statements. See
+Connection attempts, executed statements and policy refusals are recorded in
+the audit log, the same rows the app writes, including confirmed dangerous
+statements. A run that stops before connecting, for example because a password
+is missing, records nothing. See
 [Audit](AUDIT.md).
 
 ## Exit codes
@@ -107,5 +111,6 @@ as `3 rows affected` or a warning, are written by the command itself, contain no
 text from the database and are not redacted. The values in your query results
 are printed as the database returned them.
 
-Writing to a closed standard output, as in `dbflux query ... | head`, ends the
-command quietly with exit code `0`.
+When every statement succeeds and standard output is closed while the result
+is written, as in `dbflux query ... | head`, the command ends quietly with exit
+code `0`. A statement that fails still exits with its own code.

@@ -132,6 +132,7 @@ impl Output<'_> {
                 .map_err(|error| write_failure(&error))?;
         }
         export(result, chosen, &mut *self.stdout).map_err(|error| write_failure(&error))?;
+        self.stdout.flush().map_err(|error| write_failure(&error))?;
         self.wrote_result = true;
         Ok(())
     }
@@ -243,12 +244,11 @@ impl<F: FnMut()> Drop for StopOnDrop<F> {
 /// Stops the host processes the app state started, as the desktop app does
 /// when it exits.
 fn stop_managed_hosts() {
-    let stopped = dbflux_driver_ipc::shutdown_managed_hosts()
-        + dbflux_ipc::shutdown_managed_auth_provider_hosts()
-        + dbflux_ipc::shutdown_managed_secret_provider_hosts();
-    if stopped > 0 {
-        log::info!("Stopped {stopped} managed host process(es)");
-    }
+    // The counts are not reported: a headless command has no logger, and its
+    // output streams carry only results and errors.
+    let _stopped_driver_hosts = dbflux_driver_ipc::shutdown_managed_hosts();
+    let _stopped_auth_hosts = dbflux_ipc::shutdown_managed_auth_provider_hosts();
+    let _stopped_value_hosts = dbflux_ipc::shutdown_managed_secret_provider_hosts();
 }
 
 fn run_inner<S: BorrowMut<AppState>>(

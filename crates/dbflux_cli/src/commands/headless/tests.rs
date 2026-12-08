@@ -639,14 +639,14 @@ fn a_connect_failure_echoing_the_keyring_password_is_printed_redacted() {
     let mut fixture = fixture(false);
     *fixture.state.secret_store().write().expect("secret store") =
         Box::new(FixedKeyring("keyringpw31"));
-    let mut profile = ConnectionProfile::new(
-        "keyed",
-        DbConfig::SQLite {
-            path: fixture.root.join("keyringpw31").join("x.sqlite"),
-            connection_id: None,
-        },
-    );
+    // SQLite never reads the keyring, so the profile is a PostgreSQL one that
+    // saves its password; its host repeats the password so the failed connect
+    // echoes it.
+    let mut profile = ConnectionProfile::new("keyed", DbConfig::default_postgres());
     profile.save_password = true;
+    if let DbConfig::Postgres { host, .. } = &mut profile.config {
+        *host = "keyringpw31.invalid".to_string();
+    }
     fixture.state.add_profile_in_folder(profile, None);
 
     let output = fixture.run(
@@ -815,4 +815,59 @@ fn managed_hosts_are_stopped_on_a_normal_exit_and_on_a_panic() {
     }));
     assert!(unwound.is_err());
     assert_eq!(stops.get(), 2);
+}
+
+/// Accepts every write and fails the flush with an error other than a closed
+/// pipe, like a destination that rejects the last buffered bytes.
+struct FailingFlush;
+
+impl std::io::Write for FailingFlush {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    }
+}
+
+#[test]
+fn a_failed_flush_of_the_result_is_reported_and_exits_one() {
+    let mut fixture = fixture(false);
+
+    let (code, stderr) = fixture.run_into(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--execute",
+            "SELECT name FROM t",
+        ],
+        &mut FailingFlush,
+    );
+
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert!(stderr.contains("disk full"), "{stderr}");
+}
+
+#[test]
+fn a_registered_value_equal_to_a_uri_scheme_does_not_hide_the_uri_password() {
+    let mut fixture = fixture(false);
+
+    let output = fixture.run(
+        &[
+            "query",
+            "--profile",
+            "local",
+            "--password-env",
+            "PW",
+            "--execute",
+            "SELECT * FROM \"postgres://bob:uripw88@db.example/app\"",
+        ],
+        &[("PW", "postgres")],
+    );
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(!output.stderr.contains("uripw88"), "{}", output.stderr);
 }
