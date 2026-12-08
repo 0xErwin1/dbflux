@@ -4,7 +4,6 @@ use clap::Parser;
 use dbflux_app::AppState;
 use dbflux_app::headless::{HeadlessConnectOptions, connect, open_app_state_with_runtime};
 use dbflux_core::secrecy::SecretString;
-use dbflux_core::values::ValueRef;
 use dbflux_core::{ConnectionProfile, DbConfig, DbError, QueryRequest, SecretStore, Value};
 use dbflux_storage::bootstrap::StorageRuntime;
 use uuid::Uuid;
@@ -595,7 +594,7 @@ fn a_value_ref_password_echoed_in_a_query_error_is_printed_redacted() {
     );
     profile.value_refs.insert(
         "password".to_string(),
-        ValueRef::file(secret_file.to_string_lossy(), None),
+        dbflux_core::values::ValueRef::file(secret_file.to_string_lossy(), None),
     );
     fixture.state.add_profile_in_folder(profile, None);
 
