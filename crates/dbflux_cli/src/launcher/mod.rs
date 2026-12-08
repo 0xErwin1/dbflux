@@ -1,5 +1,5 @@
 use dbflux_ipc::protocol::IpcMessage;
-use dbflux_ipc::{send_app_control_request, send_focus_request};
+use dbflux_ipc::{APP_CONTROL_TIMEOUT, send_app_control_request, send_focus_request};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,9 +8,38 @@ use std::time::Duration;
 const CONNECT_RETRIES: usize = 20;
 const RETRY_DELAY_MS: u64 = 50;
 
-/// Focuses an already-running instance; `false` means none answered.
-pub(crate) fn focus_running_instance() -> bool {
-    send_focus_request().is_ok()
+use crate::interface::Dispatch;
+
+/// Focuses an already-running instance, or asks the binary to start the GUI
+/// when none is listening. An instance that is running but does not answer is
+/// reported instead: starting another GUI would take over its socket.
+pub(crate) fn focus_or_start() -> Dispatch {
+    focus_or_start_with(send_focus_request)
+}
+
+fn focus_or_start_with(send_focus: impl FnOnce() -> io::Result<()>) -> Dispatch {
+    match send_focus() {
+        Ok(()) => Dispatch::Exit(0),
+        Err(error) if is_unresponsive(&error) => {
+            report_unresponsive(&error);
+            Dispatch::Exit(1)
+        }
+        Err(_) => Dispatch::RunGui,
+    }
+}
+
+/// A timeout means an instance accepted the connection and then stalled, as
+/// opposed to no instance listening at all.
+fn is_unresponsive(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+}
+
+fn report_unresponsive(error: &io::Error) {
+    eprintln!(
+        "DBFlux is running but did not respond within {} s ({error}). \
+         Close it and try again.",
+        APP_CONTROL_TIMEOUT.as_secs()
+    );
 }
 
 /// Opens every path in the running instance, spawning a detached GUI first if
@@ -43,21 +72,39 @@ fn open_all(
         return exit_code;
     };
 
-    if send(first.clone()).is_err() {
-        if let Err(error) = spawn() {
-            eprintln!("Failed to spawn GUI: {error}");
+    match send(first.clone()) {
+        Ok(()) => {}
+        Err(error) if is_unresponsive(&error) => {
+            report_unresponsive(&error);
             return 1;
         }
-        if let Err(error) = retry_send(&first, &mut send) {
-            eprintln!("Failed to connect after spawn: {error}");
-            return 1;
+        Err(_) => {
+            if let Err(error) = spawn() {
+                eprintln!("Failed to spawn GUI: {error}");
+                return 1;
+            }
+            if let Err(error) = retry_send(&first, &mut send) {
+                if is_unresponsive(&error) {
+                    report_unresponsive(&error);
+                } else {
+                    eprintln!("Failed to connect after spawn: {error}");
+                }
+                return 1;
+            }
         }
     }
 
     for message in messages {
-        if let Err(error) = send(message) {
-            eprintln!("Failed to open script: {error}");
-            exit_code = 1;
+        match send(message) {
+            Ok(()) => {}
+            Err(error) if is_unresponsive(&error) => {
+                report_unresponsive(&error);
+                return 1;
+            }
+            Err(error) => {
+                eprintln!("Failed to open script: {error}");
+                exit_code = 1;
+            }
         }
     }
 
@@ -80,8 +127,10 @@ fn retry_send(
 ) -> io::Result<()> {
     for _ in 0..CONNECT_RETRIES {
         std::thread::sleep(Duration::from_millis(RETRY_DELAY_MS));
-        if send(message.clone()).is_ok() {
-            return Ok(());
+        match send(message.clone()) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_unresponsive(&error) => return Err(error),
+            Err(_) => {}
         }
     }
     Err(io::Error::other("connection timeout"))

@@ -322,8 +322,13 @@ fn main() {
 }
 
 fn bind_ipc_socket() -> Result<IpcListener, ()> {
-    if send_focus_request().is_ok() {
-        std::process::exit(0);
+    match send_focus_request() {
+        Ok(()) => std::process::exit(0),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!("A running DBFlux instance did not respond ({error}); not replacing it.");
+            return Err(());
+        }
+        Err(_) => {}
     }
 
     let bind_name = socket_name().map_err(|e| {

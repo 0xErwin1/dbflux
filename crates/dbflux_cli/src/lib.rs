@@ -30,7 +30,8 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub gui: bool,
 
-    /// Scripts to open in the running instance.
+    /// Scripts to open in the running instance. An instance that does not
+    /// answer within 5 seconds is reported as unresponsive and left running.
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
@@ -54,10 +55,6 @@ impl Cli {
             return Dispatch::Exit(launcher::open_or_spawn(&self.paths));
         }
 
-        if launcher::focus_running_instance() {
-            Dispatch::Exit(0)
-        } else {
-            Dispatch::RunGui
-        }
+        launcher::focus_or_start()
     }
 }
