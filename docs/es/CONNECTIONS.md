@@ -56,6 +56,13 @@ su texto, así que una función con efectos secundarios llamada desde un `SELECT
 `setval` de PostgreSQL, se sigue ejecutando: las credenciales de solo lectura en la
 base de datos siguen siendo el límite más fuerte.
 
+La pestaña Main también tiene un selector **Entorno** (Desarrollo, Staging,
+Producción, **Ninguno** o un entorno personalizado) y una fila **Regla de
+seguridad** que por defecto muestra **Usar la regla del entorno**. La regla del
+entorno decide qué hace DBFlux antes de ejecutar una sentencia que cambia datos, y
+una regla de la conexión solo puede hacerla más estricta. Ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/connections/driver-picker-dark.webp">
   <img src="../images/connections/driver-picker-light.webp" alt="El selector de drivers del Connection Manager, con los drivers agrupados en relacionales, de documentos, clave-valor, series temporales y almacenamiento de objetos">
@@ -550,6 +557,7 @@ interruptor **Use URI** en la pestaña Main alterna entre ambos.
 
 - [Primeros pasos](GETTING_STARTED.md) — el flujo básico de conectar/consultar/resultados.
 - [Settings & Hooks](SETTINGS.md) — gestión de perfiles SSH/proxy/auth y hooks.
+- [Entornos y reglas de seguridad](ENVIRONMENTS.md) — entornos, etiquetas y las reglas que controlan los cambios.
 - [Datos y privacidad](PRIVACY.md#tus-datos-en-este-equipo) — dónde se almacenan las
   credenciales y los datos.
 - [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md) — un informe paso a paso de por qué falla una conexión.

@@ -237,6 +237,30 @@ When a connection's profile has **Read-only** switched on in the Connection Mana
 
 The MCP server reads the setting from `dbflux.db` on every call, so a change made in the GUI applies to the next call without restarting the server. If the server cannot read the file, it treats the connection as read-only.
 
+### Environment safety rules
+
+A connection's environment can carry a safety rule, and the connection can add a
+stricter one of its own (see [Environments and safety rules](ENVIRONMENTS.md)).
+The server checks it on every call, right after the read-only check and before
+the policies. Reads and metadata calls are never affected. For a call above the
+`read` class:
+
+| Rule | What the call gets |
+|------|--------------------|
+| **Read-only**, or **Block destructive operations** on a destructive, `admin` or `admin_destructive` call | Denied with the error code `environment_rule_refused`. |
+| **Require typed confirmation** | Denied with the error code `environment_requires_typed_confirmation`: an MCP client cannot type a confirmation. |
+| **Require approval** | Forced into the approval flow above even when the policy would allow the call. It runs only after a person approves it and the agent repeats the same call. |
+| **Warn only** | Allowed. The warning is recorded in the audit event. |
+
+The environment rule never relaxes a role or a policy: a call the policies deny
+stays denied. Each denial is an `mcp_authorize` audit event with outcome
+`failure`; a forced approval and a warning record `environment_decision`
+(`require_approval` or `warn`) in `details_json` with the environment. Like
+**Read-only**, the rule is read from `dbflux.db` on every call, so a change
+applies to the next call. An approval covers the exact call and arguments, and
+the app tracks approvals queued from its own windows in memory, so after a
+restart those need a new approval.
+
 ### Cancelling a tool call
 
 When the MCP client cancels a request (`notifications/cancelled`), the server stops the tool call as far as the database allows, and never answers that it stopped work that keeps running:
@@ -439,6 +463,11 @@ To avoid polluting developer machines during tests:
 
 - The connection's profile has **Read-only** switched on (Connection Manager → Main tab → Safety). Only `metadata` and `read` calls run on it, whatever the policies say.
 - Turn the setting off to allow writes again. The next call sees the change.
+
+### Request denied by the environment rule
+
+- The error code is `environment_rule_refused` or `environment_requires_typed_confirmation`. The connection's environment (or the connection's own safety rule) is **Read-only**, blocks destructive operations, or requires typed confirmation.
+- Change the rule in **Settings → Environments** or in the Connection Manager. The next call sees the change. See [Environment safety rules](#environment-safety-rules).
 
 ### Policy denied
 

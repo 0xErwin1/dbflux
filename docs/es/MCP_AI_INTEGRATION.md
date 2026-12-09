@@ -333,6 +333,32 @@ Cuando el perfil de una conexión tiene **Solo lectura** activado en el Connecti
 
 El servidor MCP lee el ajuste de `dbflux.db` en cada llamada, así que un cambio hecho en la GUI se aplica a la siguiente llamada sin reiniciar el servidor. Si el servidor no puede leer el archivo, trata la conexión como de solo lectura.
 
+### Reglas de seguridad del entorno
+
+El entorno de una conexión puede llevar una regla de seguridad, y la conexión
+puede añadir una propia más estricta (ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md)). El servidor la comprueba en
+cada llamada, justo después de la comprobación de solo lectura y antes de las
+políticas. Las llamadas de lectura y de metadatos nunca se ven afectadas. Para una
+llamada por encima de la clase `read`:
+
+| Regla | Qué recibe la llamada |
+|-------|-----------------------|
+| **Solo lectura**, o **Bloquear operaciones destructivas** en una llamada `destructive`, `admin` o `admin_destructive` | Se deniega con el código de error `environment_rule_refused`. |
+| **Exigir confirmación escrita** | Se deniega con el código de error `environment_requires_typed_confirmation`: un cliente MCP no puede escribir una confirmación. |
+| **Exigir aprobación** | Pasa a la aprobación descrita arriba aunque la política permitiera la llamada. Solo se ejecuta cuando una persona la aprueba y el agente repite la misma llamada. |
+| **Solo advertir** | Se permite. La advertencia queda registrada en el evento de auditoría. |
+
+La regla del entorno nunca relaja un rol ni una política: una llamada que las
+políticas deniegan sigue denegada. Cada denegación es un evento de auditoría
+`mcp_authorize` con resultado `failure`; una aprobación forzada y una advertencia
+registran `environment_decision` (`require_approval` o `warn`) en `details_json`
+junto con el entorno. Igual que **Solo lectura**, la regla se lee de `dbflux.db` en
+cada llamada, así que un cambio se aplica a la siguiente llamada. Una aprobación
+cubre exactamente esa llamada y sus argumentos, y la app registra en memoria las
+aprobaciones puestas en cola desde sus propias ventanas, así que tras un reinicio
+esas necesitan una aprobación nueva.
+
 ### Cancelar una llamada a una tool
 
 Cuando el cliente MCP cancela una petición (`notifications/cancelled`), el servidor detiene la llamada hasta donde la base de datos lo permite, y nunca responde que detuvo un trabajo que sigue en ejecución:
@@ -593,6 +619,11 @@ Para evitar contaminar las máquinas de desarrollo durante los tests:
 
 - El perfil de la conexión tiene **Solo lectura** activado (Connection Manager → pestaña Main → Seguridad). En ella solo se ejecutan llamadas `metadata` y `read`, digan lo que digan las políticas.
 - Desactiva el ajuste para volver a permitir escrituras. La siguiente llamada ve el cambio.
+
+### Solicitud denegada por la regla del entorno
+
+- El código de error es `environment_rule_refused` o `environment_requires_typed_confirmation`. El entorno de la conexión (o la propia regla de seguridad de la conexión) es **Solo lectura**, bloquea las operaciones destructivas o exige confirmación escrita.
+- Cambia la regla en **Settings → Entornos** o en el Connection Manager. La siguiente llamada ve el cambio. Ver Reglas de seguridad del entorno, arriba.
 
 ### Policy denegada
 

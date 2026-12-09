@@ -73,6 +73,11 @@ command stops with a configuration error instead:
 The commands apply the same rules as the editor:
 
 - A profile marked read-only refuses anything other than reads.
+- The environment's safety rule applies: **Read-only** and **Block destructive
+  operations** refuse what they refuse in the editor, **Warn only** runs, and
+  **Require typed confirmation** and **Require approval** refuse, because there
+  is nobody to type or approve during the run. See
+  [Environments and safety rules](ENVIRONMENTS.md).
 - A connection that requires approval for changes refuses them; there is nobody
   to approve them during the run.
 - A dangerous statement that the app's settings would ask you to confirm runs

@@ -42,6 +42,10 @@ DBFlux 将所有重要操作记录到存储在 SQLite 中的统一审计追踪�
 | `session_id` | `Option<String>` | 会话关联 ID |
 | `correlation_id` | `Option<String>` | 跨组件关联 ID |
 
+### `details_json` 中的环境
+
+关于连接或查询的事件会在 `details_json` 中记录连接所属的环境：`environment`（`development`、`staging`、`production` 或 `custom:<id>`）和 `environment_name`。当环境安全规则或连接自身的规则改变了结果时，事件还会包含 `environment_rule`（例如 `read_only`）和 `environment_decision`（`warn`、`confirm_typed`、`require_approval` 或 `refuse`）。没有环境且没有适用规则的连接不会添加任何内容。参见[环境与安全规则](ENVIRONMENTS.md#audit)。
+
 ### 事件类别
 
 | 类别 | 字符串 | 记录内容 |

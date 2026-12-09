@@ -160,6 +160,10 @@ SQLite가 위치를 보고하며, 다른 드라이버는 표시 없이 오류만
 
 DBFlux는 여러 언어에 걸친 위험한 작업을 감지합니다. SQL의 `DELETE`/`DROP`/`TRUNCATE`와 `WHERE` 없는 `DELETE`/`UPDATE`, MongoDB의 `deleteMany`/`drop`, Redis의 `FLUSHALL`/`FLUSHDB`/`KEYS`가 대상이며, 실행 전에 확인을 요청합니다. 이 동작은 설정의 영향을 받습니다. 위험 쿼리 확인은 끌 수 있고, `DELETE`/`UPDATE`에 `WHERE` 절을 요구하도록 할 수 있으며, Redis `FLUSHALL`/`FLUSHDB`는 완전히 비활성화할 수 있습니다(이 경우 해당 명령은 확인 대신 차단됩니다).
 
+연결의 환경은 여기에 자체 규칙을 더할 수 있습니다. 모든 변경 거부, 파괴적인 문 거부,
+연결 이름 입력 요구, 또는 문을 승인 대기열에 넣기입니다. 이 규칙은 위험 쿼리 확인을 꺼 두어도
+적용됩니다. [환경과 안전 규칙](ENVIRONMENTS.md)을 참고하세요.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/editor/dangerous-query-dark.webp">
   <img src="../images/editor/dangerous-query-light.webp" alt="WHERE 절 없는 DELETE에 대한 위험 쿼리 확인 대화 상자">

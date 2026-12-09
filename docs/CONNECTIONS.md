@@ -51,6 +51,12 @@ MCP picks up either change on its next call. The editor classifies a statement f
 function with side effects called from a `SELECT`, such as PostgreSQL `setval`,
 still runs: read-only database credentials remain the stronger boundary.
 
+The Main tab also has an **Environment** selector (Development, Staging,
+Production, **None** or a custom environment) and a **Safety rule** row that
+defaults to **Use environment rule**. The environment's rule decides what
+DBFlux does before a statement that changes data runs, and a connection rule
+only makes it stricter. See [Environments and safety rules](ENVIRONMENTS.md).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/connections/driver-picker-dark.webp">
   <img src="images/connections/driver-picker-light.webp" alt="The Connection Manager driver picker, with drivers grouped as relational, document, key-value, time series and object storage">
@@ -523,6 +529,7 @@ switches between them.
 
 - [Getting Started](GETTING_STARTED.md) — the basic connect/query/results flow.
 - [Settings & Hooks](SETTINGS.md) — managing SSH/proxy/auth profiles and hooks.
+- [Environments and safety rules](ENVIRONMENTS.md) — environments, tags and the rules that gate changes.
 - [Data & Privacy](../PRIVACY.md#your-data-on-this-machine) — where credentials and data are stored.
 - [Connection Diagnostics](CONNECTION_DIAGNOSTICS.md) — a step-by-step report of why a connection fails.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — external drivers and auth providers.

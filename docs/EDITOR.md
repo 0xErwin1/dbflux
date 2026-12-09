@@ -217,6 +217,11 @@ off, a `WHERE` clause can be required for `DELETE`/`UPDATE`, and Redis
 `FLUSHALL`/`FLUSHDB` can be disabled entirely (in which case those commands are
 blocked rather than confirmed).
 
+A connection's environment can add its own rule on top of this: refuse every
+change, refuse destructive statements, ask you to type the connection name, or
+queue the statement for approval. Those rules apply even when dangerous-query
+confirmation is off. See [Environments and safety rules](ENVIRONMENTS.md).
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/editor/dangerous-query-dark.webp">
   <img src="images/editor/dangerous-query-light.webp" alt="The dangerous-query confirmation for a DELETE without a WHERE clause">
