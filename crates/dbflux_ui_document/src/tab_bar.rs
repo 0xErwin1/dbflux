@@ -6,12 +6,16 @@ use super::types::{DocumentId, DocumentMetaSnapshot, DocumentState};
 use dbflux_components::composites::{MenuItem, document_tab, document_tab_bar, document_tab_title};
 use dbflux_components::controls::Button;
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{Icon, Status, StatusIndicator};
+use dbflux_components::primitives::{EnvTag, Icon, Status, StatusIndicator};
 use dbflux_components::tokens::{ChromeColors, TabMetrics};
+use dbflux_core::EnvironmentDefinition;
+use dbflux_ui_base::AppStateEntity;
+use dbflux_ui_base::AppStateGlobal;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
 use gpui_component::tooltip::Tooltip;
+use uuid::Uuid;
 
 #[allow(dead_code)]
 pub struct TabBar {
@@ -48,6 +52,12 @@ pub const TAB_MENU_CLOSE_RIGHT: usize = 5;
 
 impl TabBar {
     pub fn new(tab_manager: Entity<TabManager>, cx: &mut Context<Self>) -> Self {
+        // The tags follow the environment catalog and each profile's
+        // environment, so a change in the app state redraws the bar.
+        if let Some(app_state) = cx.try_global::<AppStateGlobal>().map(|g| g.entity.clone()) {
+            cx.observe(&app_state, |_, _, cx| cx.notify()).detach();
+        }
+
         Self {
             tab_manager,
             focus_handle: cx.focus_handle(),
@@ -230,6 +240,30 @@ pub fn prev_actionable_index(current: usize, items: &[MenuItem]) -> usize {
     }
 }
 
+/// The environment of the connection a document belongs to, resolved through
+/// the app state's catalog. `None` without a connection, a profile, an
+/// environment, or a catalog entry.
+fn environment_of(
+    state: &dbflux_app::AppState,
+    connection_id: Option<Uuid>,
+) -> Option<EnvironmentDefinition> {
+    let profile = state
+        .profiles()
+        .iter()
+        .find(|profile| Some(profile.id) == connection_id)?;
+
+    state
+        .environment_catalog()
+        .definition(profile.environment_ref()?)
+        .cloned()
+}
+
+fn connection_environment(connection_id: Option<Uuid>, cx: &App) -> Option<EnvironmentDefinition> {
+    let app_state: &Entity<AppStateEntity> = &cx.try_global::<AppStateGlobal>()?.entity;
+
+    environment_of(app_state.read(cx), connection_id)
+}
+
 impl Render for TabBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let manager = self.tab_manager.read(cx);
@@ -240,21 +274,26 @@ impl Render for TabBar {
             .documents()
             .iter()
             .map(|doc| {
+                let meta = doc.meta_snapshot(cx);
+                let environment = connection_environment(meta.connection_id, cx);
                 (
-                    doc.meta_snapshot(cx),
+                    meta,
                     doc.change_summary(cx),
                     doc.tab_tooltip(cx),
+                    environment,
                 )
             })
             .collect();
 
         let mut tabs: Vec<AnyElement> = Vec::with_capacity(tab_data.len());
-        for (idx, (meta, change_summary, tooltip)) in tab_data.into_iter().enumerate() {
+        for (idx, (meta, change_summary, tooltip, environment)) in tab_data.into_iter().enumerate()
+        {
             tabs.push(
                 self.render_tab(
                     meta,
                     change_summary,
                     tooltip,
+                    environment,
                     idx,
                     active_id,
                     drop_target_index,
@@ -288,6 +327,7 @@ impl TabBar {
         meta: DocumentMetaSnapshot,
         change_summary: Option<String>,
         tooltip: Option<SharedString>,
+        environment: Option<EnvironmentDefinition>,
         idx: usize,
         active_id: Option<DocumentId>,
         drop_target_index: Option<usize>,
@@ -381,6 +421,15 @@ impl TabBar {
         )
         .child(Icon::new(icon).size(TabMetrics::ICON).color(icon_color))
         .child(div().flex_1().min_w_0().truncate().child(title_element))
+        .when_some(environment, |el, definition| {
+            el.child(
+                div()
+                    .id(ElementId::Name(format!("tab-environment-{}", id.0).into()))
+                    .debug_selector(|| format!("tab-environment-{}", id.0))
+                    .flex_shrink_0()
+                    .child(EnvTag::for_definition(&definition)),
+            )
+        })
         // Dirty indicator: a tint diamond when the document has unsaved
         // changes. Shows the change summary in a tooltip on hover.
         .when(is_dirty, |el| {
@@ -488,6 +537,7 @@ pub enum TabBarEvent {
 
 #[cfg(test)]
 mod tests {
+    use super::environment_of;
     use super::{
         TAB_MENU_CLOSE, TAB_MENU_CLOSE_ALL, TAB_MENU_CLOSE_LEFT, TAB_MENU_CLOSE_OTHERS,
         TAB_MENU_CLOSE_RIGHT, TAB_MENU_SEPARATOR, TabBar, TabBarEvent, next_actionable_index,
@@ -784,6 +834,123 @@ mod tests {
                     .to_string()
                     .as_str()
             )
+        );
+    }
+
+    /// A tab shows the tag of its connection's environment, in the tone the
+    /// catalog gives it; a tab without a connection environment shows none.
+    #[gpui::test]
+    fn a_tab_shows_the_environment_tag_of_its_connection(cx: &mut TestAppContext) {
+        use dbflux_core::{ConnectionEnvironment, EnvironmentRule, EnvironmentTone};
+        use dbflux_ui_base::AppStateGlobal;
+
+        cx.update(gpui_component::init);
+        cx.update(theme::init);
+        cx.update(|cx| {
+            let host = cx.new(|_| ToastHost::new());
+            cx.set_global(ToastGlobal { host });
+        });
+
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup")
+            })
+        });
+        let custom_id = uuid::Uuid::from_u128(7);
+        let (production, custom, plain) = cx.update(|cx| {
+            cx.set_global(AppStateGlobal {
+                entity: app_state.clone(),
+            });
+            app_state.update(cx, |state, _| {
+                let make = |name: &str| {
+                    dbflux_core::ConnectionProfile::new(
+                        name,
+                        dbflux_core::DbConfig::default_postgres(),
+                    )
+                };
+                let mut production = make("prod");
+                production.environment = Some(ConnectionEnvironment::Production);
+                let mut custom = make("qa");
+                custom.custom_environment_id = Some(custom_id);
+                let plain = make("plain");
+                let ids = (production.id, custom.id, plain.id);
+                state.profiles_mut().extend([production, custom, plain]);
+
+                let mut catalog = state.environment_catalog().clone();
+                catalog.upsert_custom(
+                    custom_id,
+                    "qa-eu".into(),
+                    EnvironmentTone::Success,
+                    EnvironmentRule::None,
+                );
+                state.set_environment_catalog(catalog);
+                ids
+            })
+        });
+
+        let manager = cx.update(|cx| cx.new(|_| TabManager::new()));
+        let (_bar, window) = cx.add_window_view({
+            let manager = manager.clone();
+            move |_, cx| TabBar::new(manager, cx)
+        });
+
+        let open_tab = |window: &mut VisualTestContext, connection: uuid::Uuid| {
+            let app_state = app_state.clone();
+            let manager = manager.clone();
+            window.update(|window, cx| {
+                let document = cx.new(|cx| {
+                    CodeDocument::new_with_language(
+                        app_state,
+                        Some(connection),
+                        QueryLanguage::Sql,
+                        window,
+                        cx,
+                    )
+                });
+                let document_id = document.read(cx).id();
+                let pane = CodeDocument::into_pane(document, cx);
+                manager.update(cx, |manager, cx| {
+                    manager.open(Tab::Pane(Box::new(pane)), cx)
+                });
+                document_id
+            })
+        };
+        let production_tab = open_tab(window, production);
+        let custom_tab = open_tab(window, custom);
+        let plain_tab = open_tab(window, plain);
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+
+        let mut tag = |id: DocumentId| {
+            let selector: &'static str = Box::leak(format!("tab-environment-{}", id.0).into());
+            window.debug_bounds(selector)
+        };
+        assert!(tag(production_tab).is_some(), "a production tab is tagged");
+        assert!(
+            tag(custom_tab).is_some(),
+            "a custom environment tab is tagged"
+        );
+        assert!(
+            tag(plain_tab).is_none(),
+            "a tab without an environment is not"
+        );
+
+        let app_state_clone = app_state.clone();
+        let resolved = window.update(|_, cx| {
+            environment_of(app_state_clone.read(cx), Some(custom))
+                .map(|definition| (definition.name, definition.tone))
+        });
+        assert_eq!(
+            resolved,
+            Some((Some("qa-eu".into()), EnvironmentTone::Success))
+        );
+        assert_eq!(
+            window.update(|_, cx| environment_of(app_state.read(cx), None)),
+            None,
+            "a document without a connection has no environment"
         );
     }
 }

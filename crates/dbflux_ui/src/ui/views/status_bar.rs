@@ -2,7 +2,9 @@ use crate::app::{AppStateChanged, AppStateEntity};
 use crate::ui::document::{TabManager, TabManagerEvent};
 use crate::ui::icons::AppIcon;
 use dbflux_components::composites::StatusChip;
-use dbflux_components::primitives::{Icon, Status, StatusIndicator, Text};
+use dbflux_components::primitives::{
+    EnvTag, Icon, Status, StatusIndicator, Text, environment_tone_badge,
+};
 use dbflux_components::tokens::ShellMetrics;
 use dbflux_core::{TaskKind, TaskManager, TaskSnapshot, TaskStatus};
 use dbflux_ui_document::StatusSegment;
@@ -278,7 +280,11 @@ impl StatusBar {
 
         let metadata = connection.connection.metadata();
         let icon = AppIcon::for_driver(metadata.icon, metadata.category);
-        let accent = Self::connection_accent(connection.profile.environment(), theme);
+        let environment = connection
+            .profile
+            .environment_ref()
+            .and_then(|reference| app_state.environment_catalog().definition(reference));
+        let accent = Self::connection_accent(environment, theme);
 
         StatusChip::new("status-bar-connection")
             .tone(accent)
@@ -290,19 +296,21 @@ impl StatusBar {
                     .color(accent),
             )
             .child(connection.profile.name.clone())
+            .when_some(environment, |chip, definition| {
+                chip.child(EnvTag::for_definition(definition))
+            })
             .into_any_element()
     }
 
-    /// Color of the connection chip: danger for a production connection,
-    /// success otherwise.
+    /// Color of the connection chip: the text color of the environment's
+    /// tone, success for a connection without an environment.
     fn connection_accent(
-        environment: Option<dbflux_core::ConnectionEnvironment>,
+        environment: Option<&dbflux_core::EnvironmentDefinition>,
         theme: &gpui_component::Theme,
     ) -> Hsla {
-        if environment == Some(dbflux_core::ConnectionEnvironment::Production) {
-            theme.danger
-        } else {
-            theme.success
+        match environment {
+            Some(definition) => environment_tone_badge(definition.tone).text_color(theme),
+            None => theme.success,
         }
     }
 
@@ -649,27 +657,55 @@ mod tests {
     }
 
     #[test]
-    fn connection_chip_turns_danger_only_for_production() {
-        let theme = gpui_component::Theme::default();
+    fn connection_chip_takes_the_tone_of_its_environment() {
+        use dbflux_core::{EnvironmentCatalog, EnvironmentDefinition, EnvironmentRef};
+        use dbflux_core::{EnvironmentRule, EnvironmentTone};
 
+        let theme = gpui_component::Theme::default();
+        let catalog = EnvironmentCatalog::default();
+        let built_in = |environment| {
+            catalog
+                .definition(EnvironmentRef::BuiltIn(environment))
+                .expect("built-in")
+        };
+
+        assert_eq!(StatusBar::connection_accent(None, &theme), theme.success);
         assert_eq!(
             StatusBar::connection_accent(
-                Some(dbflux_core::ConnectionEnvironment::Production),
+                Some(built_in(dbflux_core::ConnectionEnvironment::Production)),
                 &theme
             ),
             theme.danger
         );
+        assert_eq!(
+            StatusBar::connection_accent(
+                Some(built_in(dbflux_core::ConnectionEnvironment::Staging)),
+                &theme
+            ),
+            theme.warning
+        );
+        assert_eq!(
+            StatusBar::connection_accent(
+                Some(built_in(dbflux_core::ConnectionEnvironment::Development)),
+                &theme
+            ),
+            theme.info
+        );
 
-        for environment in [
-            None,
-            Some(dbflux_core::ConnectionEnvironment::Staging),
-            Some(dbflux_core::ConnectionEnvironment::Development),
-        ] {
-            assert_eq!(
-                StatusBar::connection_accent(environment, &theme),
-                theme.success
-            );
-        }
+        let custom = |tone| EnvironmentDefinition {
+            reference: EnvironmentRef::Custom(uuid::Uuid::nil()),
+            name: Some("qa".into()),
+            tone,
+            rule: EnvironmentRule::None,
+        };
+        assert_eq!(
+            StatusBar::connection_accent(Some(&custom(EnvironmentTone::Success)), &theme),
+            theme.success
+        );
+        assert_eq!(
+            StatusBar::connection_accent(Some(&custom(EnvironmentTone::Neutral)), &theme),
+            theme.muted_foreground
+        );
     }
 
     #[test]

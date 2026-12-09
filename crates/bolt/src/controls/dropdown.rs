@@ -62,6 +62,10 @@ pub struct DropdownItem {
     /// draws, so a light and dark switch recolors the icon of a menu that is
     /// already built. The muted foreground when unset.
     pub icon_tone: Option<BadgeTone>,
+    /// Muted text drawn right-aligned in the item's row of the open `Dropdown`
+    /// menu (for example a one-line description of the choice).
+    /// `MultiSelect` takes the same items and ignores it.
+    pub hint: Option<SharedString>,
 }
 
 impl DropdownItem {
@@ -73,6 +77,7 @@ impl DropdownItem {
             label,
             icon: None,
             icon_tone: None,
+            hint: None,
         }
     }
 
@@ -82,6 +87,7 @@ impl DropdownItem {
             value: value.into(),
             icon: None,
             icon_tone: None,
+            hint: None,
         }
     }
 
@@ -94,6 +100,12 @@ impl DropdownItem {
 
     pub fn icon_tone(mut self, tone: BadgeTone) -> Self {
         self.icon_tone = Some(tone);
+        self
+    }
+
+    /// Draws `hint` right-aligned in the row, in the muted color.
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
         self
     }
 }
@@ -829,6 +841,7 @@ impl Dropdown {
 
                 let icon_selector = format!("{item_selector}-icon");
                 let label_selector = format!("{item_selector}-label");
+                let hint_selector = format!("{item_selector}-hint");
                 let icon = row_leading_icon(item);
                 let icon_color = item
                     .icon_tone
@@ -864,6 +877,19 @@ impl Dropdown {
                         .debug_selector(move || label_selector)
                         .child(item.label.clone()),
                 );
+
+                if let Some(hint) = item.hint.clone() {
+                    row = row.child(
+                        div()
+                            .debug_selector(move || hint_selector)
+                            .ml_auto()
+                            .pl(Fields::GAP)
+                            .flex_none()
+                            .text_size(density::font_sm(cx))
+                            .text_color(theme.muted_foreground)
+                            .child(hint),
+                    );
+                }
 
                 if is_disabled {
                     row = row.cursor_not_allowed();

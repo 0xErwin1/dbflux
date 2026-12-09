@@ -305,3 +305,110 @@ fn a_row_snapshot_keeps_what_the_row_renders_without_the_descendants() {
     assert!(!leaf.is_folder);
     assert!(!leaf.is_expanded);
 }
+
+fn custom_environment_id() -> uuid::Uuid {
+    uuid::Uuid::from_u128(7)
+}
+
+/// Each profile maps to the definition of the environment it references: a
+/// built-in one, a custom one, and none for a profile without an environment
+/// or whose custom environment no longer exists.
+#[gpui::test]
+async fn a_profile_resolves_its_environment_through_the_catalog(cx: &mut gpui::TestAppContext) {
+    use dbflux_core::{ConnectionEnvironment, EnvironmentRef, EnvironmentRule, EnvironmentTone};
+
+    let state = test_app_state(cx);
+    let (production, custom, plain, orphan) = state.update(cx, |state, _| {
+        let make = |name: &str| {
+            dbflux_core::ConnectionProfile::new(name, dbflux_core::DbConfig::default_postgres())
+        };
+        let mut production = make("prod");
+        production.environment = Some(ConnectionEnvironment::Production);
+        let mut custom = make("qa");
+        custom.custom_environment_id = Some(custom_environment_id());
+        let plain = make("plain");
+        let mut orphan = make("orphan");
+        orphan.custom_environment_id = Some(uuid::Uuid::from_u128(99));
+
+        let ids = (production.id, custom.id, plain.id, orphan.id);
+        state
+            .profiles_mut()
+            .extend([production, custom, plain, orphan]);
+
+        let mut catalog = state.environment_catalog().clone();
+        catalog.upsert_custom(
+            custom_environment_id(),
+            "qa-eu".into(),
+            EnvironmentTone::Success,
+            EnvironmentRule::None,
+        );
+        state.set_environment_catalog(catalog);
+        ids
+    });
+
+    let resolved = state.read_with(cx, |state, _| crate::render::profile_environments(state));
+
+    assert_eq!(
+        resolved[&production].reference,
+        EnvironmentRef::BuiltIn(ConnectionEnvironment::Production)
+    );
+    assert_eq!(resolved[&custom].name.as_deref(), Some("qa-eu"));
+    assert_eq!(resolved[&custom].tone, EnvironmentTone::Success);
+    assert!(!resolved.contains_key(&plain));
+    assert!(!resolved.contains_key(&orphan));
+}
+
+/// The environment of a profile, and its tone, reach the profile's row, and
+/// no other row.
+#[gpui::test]
+async fn the_environment_of_a_profile_reaches_its_row(cx: &mut gpui::TestAppContext) {
+    use dbflux_core::{EnvironmentRule, EnvironmentTone};
+
+    let (sidebar, ids, cx, _rows) = sidebar_with_rows(cx);
+    let app_state = sidebar.read_with(cx, |sidebar, _| sidebar.app_state.clone());
+    let fingerprint = |cx: &mut gpui::VisualTestContext, id: &String| {
+        sidebar.read_with(cx, |sidebar, cx| {
+            sidebar
+                .tree_rows
+                .borrow()
+                .view(id)
+                .map(|row| row.read(cx).fingerprint)
+                .expect("row view")
+        })
+    };
+    let set_tone = |cx: &mut gpui::VisualTestContext, tone: EnvironmentTone| {
+        app_state.update(cx, |state, _| {
+            state.profiles_mut()[2].custom_environment_id = Some(custom_environment_id());
+            let mut catalog = state.environment_catalog().clone();
+            catalog.upsert_custom(
+                custom_environment_id(),
+                "qa".into(),
+                tone,
+                EnvironmentRule::None,
+            );
+            state.set_environment_catalog(catalog);
+        });
+        sidebar.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    };
+
+    let (tagged_before, other_before) = (fingerprint(cx, &ids[2]), fingerprint(cx, &ids[3]));
+    set_tone(cx, EnvironmentTone::Success);
+    let tagged_success = fingerprint(cx, &ids[2]);
+    assert_ne!(
+        tagged_success, tagged_before,
+        "gaining a tag reaches the row"
+    );
+
+    set_tone(cx, EnvironmentTone::Danger);
+    assert_ne!(
+        fingerprint(cx, &ids[2]),
+        tagged_success,
+        "a new tone reaches the row"
+    );
+    assert_eq!(
+        fingerprint(cx, &ids[3]),
+        other_before,
+        "a profile without the environment is untouched"
+    );
+}

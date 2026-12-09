@@ -112,6 +112,7 @@ impl Sidebar {
             active_id,
             profile_icons,
             profile_icon_tones,
+            profile_environments: profile_environments(state),
             connection_latencies: measured_latencies(&self.connection_latencies),
             active_databases,
             sidebar_entity: sidebar_entity.clone(),
@@ -375,6 +376,7 @@ impl Sidebar {
             active_id: None,
             profile_icons: HashMap::new(),
             profile_icon_tones: HashMap::new(),
+            profile_environments: HashMap::new(),
             connection_latencies: HashMap::new(),
             active_databases: HashMap::new(),
             sidebar_entity: sidebar_entity.clone(),
@@ -561,6 +563,22 @@ fn measured_latencies(
     latencies
         .iter()
         .filter_map(|(profile_id, latency)| latency.map(|latency| (*profile_id, latency)))
+        .collect()
+}
+
+/// The environment definition of each profile that has one the catalog knows.
+pub(crate) fn profile_environments(
+    state: &dbflux_app::AppState,
+) -> HashMap<Uuid, dbflux_core::EnvironmentDefinition> {
+    state
+        .profiles()
+        .iter()
+        .filter_map(|profile| {
+            let definition = state
+                .environment_catalog()
+                .definition(profile.environment_ref()?)?;
+            Some((profile.id, definition.clone()))
+        })
         .collect()
 }
 

@@ -7,7 +7,8 @@ mod banner;
 mod file_picker;
 
 pub use badge::{
-    Badge, BadgeTone, EnvTag, environment_badge_tone, environment_label, environment_short_label,
+    Badge, BadgeTone, EnvTag, environment_badge_tone, environment_definition_tag_text,
+    environment_label, environment_short_label, environment_tone_badge,
 };
 pub use banner::{BannerBlock, BannerVariant};
 pub use bolt::primitives::{

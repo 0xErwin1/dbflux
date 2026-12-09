@@ -750,6 +750,56 @@ mod menu_ids {
         );
     }
 
+    #[test]
+    fn an_item_has_no_hint_until_one_is_set() {
+        assert_eq!(DropdownItem::new("One").hint, None);
+        assert_eq!(DropdownItem::with_value("One", "1").hint, None);
+        assert_eq!(
+            DropdownItem::with_value("One", "1")
+                .hint("Blocks DROP")
+                .hint,
+            Some("Blocks DROP".into())
+        );
+    }
+
+    #[gpui::test]
+    fn a_row_draws_its_hint_right_aligned_after_the_label(cx: &mut TestAppContext) {
+        let (_host, dropdown, window) = open(cx);
+
+        window.update(|_, cx| {
+            dropdown.update(cx, |dropdown, cx| {
+                dropdown.set_items(
+                    vec![
+                        DropdownItem::new("One").hint("Asks first"),
+                        DropdownItem::new("Two"),
+                    ],
+                    cx,
+                );
+            })
+        });
+        window.run_until_parked();
+
+        let hint = window
+            .debug_bounds(selector("-item-0-hint"))
+            .expect("the first row draws its hint");
+        let label = window
+            .debug_bounds(selector("-item-0-label"))
+            .expect("the first row draws its label");
+        let row = window
+            .debug_bounds(selector("-item-0"))
+            .expect("the first row is laid out");
+        assert!(label.right() <= hint.origin.x, "the hint follows the label");
+        assert!(hint.right() <= row.right(), "the hint stays inside the row");
+        assert!(
+            row.right() - hint.right() < row.size.width / 4.0,
+            "the hint hugs the right edge of the row"
+        );
+        assert!(
+            window.debug_bounds(selector("-item-1-hint")).is_none(),
+            "a row without a hint draws none"
+        );
+    }
+
     #[gpui::test]
     fn clicking_a_row_by_its_id_selects_that_row(cx: &mut TestAppContext) {
         let (_host, dropdown, window) = open(cx);

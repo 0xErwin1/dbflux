@@ -204,6 +204,7 @@ pub(crate) fn row_fingerprint(
         active_id,
         profile_icons,
         profile_icon_tones,
+        profile_environments,
         connection_latencies,
         active_databases,
         // Constant for the sidebar: handles the row's callbacks resolve at
@@ -279,6 +280,16 @@ pub(crate) fn row_fingerprint(
             .map(|capabilities| capabilities.bits())
             .hash(&mut hasher);
         active_databases.get(&profile_id).hash(&mut hasher);
+        profile_environments
+            .get(&profile_id)
+            .map(|definition| {
+                (
+                    definition.reference.storage_id(),
+                    definition.name.as_deref(),
+                    definition.tone,
+                )
+            })
+            .hash(&mut hasher);
     }
 
     key_counts.get(id).hash(&mut hasher);
