@@ -2008,8 +2008,9 @@ impl Sidebar {
             }
             ContextMenuAction::DiagnoseConnection => {
                 if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
-                    self.app_state
-                        .update(cx, |state, cx| state.request_open_diagnostics(profile_id, cx));
+                    self.app_state.update(cx, |state, cx| {
+                        state.request_open_diagnostics(profile_id, cx)
+                    });
                 }
             }
             ContextMenuAction::Disconnect => {

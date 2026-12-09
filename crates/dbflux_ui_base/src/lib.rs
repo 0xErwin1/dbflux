@@ -51,9 +51,9 @@ mod style_guardrails;
 #[cfg(feature = "mcp")]
 pub use app_state_entity::McpRuntimeEventRaised;
 pub use app_state_entity::{
-    AppStateChanged, AppStateEntity, AppStateGlobal, AuthProfileCreated, OpenAuditRequested, OpenDiagnosticsRequested,
-    SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest, UserErrorReported,
-    drain_hook_load_diagnostics,
+    AppStateChanged, AppStateEntity, AppStateGlobal, AuthProfileCreated, OpenAuditRequested,
+    OpenDiagnosticsRequested, SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest,
+    UserErrorReported, drain_hook_load_diagnostics,
 };
 pub use async_ext::AsyncUpdateResultExt;
 pub use dashboard_manager::{
