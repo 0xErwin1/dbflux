@@ -28,8 +28,8 @@ use gpui::*;
 use dbflux_app::keymap::Command;
 use dbflux_components::modals::MutationConfirmOutcome;
 use dbflux_core::{
-    Connection, DbError, MutationPolicy, ReadOnlyReason, TableChange, TableCreationMetadata,
-    TableInfo, TableRef,
+    Connection, DbError, ExecutionClassification, MutationPolicy, ReadOnlyReason, TableChange,
+    TableCreationMetadata, TableInfo, TableRef,
 };
 use dbflux_schema_viz::designer::DesignError;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -39,8 +39,8 @@ use crate::handle::DocumentEvent;
 use crate::schema_diff::apply::DdlApplyDeps;
 use crate::schema_diff::apply_session::{
     ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
-    error_toast, execute_prepared, highest_classification, policy_gate, prepare_changeset,
-    report_apply_failure, route_to_approval,
+    environment_allows_apply, error_toast, execute_prepared, highest_classification, policy_gate,
+    prepare_changeset, report_apply_failure, route_to_approval,
 };
 use crate::schema_diff::changeset::analyze_changeset;
 use crate::schema_viz::SchemaVizDocument;
@@ -766,6 +766,16 @@ impl SchemaVizDocument {
                 true,
                 cx,
             );
+            self.invalidate_review(cx);
+            return;
+        }
+        let classification = self
+            .review
+            .ready
+            .as_ref()
+            .map(|ready| highest_classification(ready.model.highest_risk()))
+            .unwrap_or(ExecutionClassification::AdminDestructive);
+        if !environment_allows_apply(&self.app_state, self.profile_id, classification, cx) {
             self.invalidate_review(cx);
             return;
         }

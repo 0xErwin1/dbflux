@@ -495,4 +495,101 @@ mod tests {
             "enabled for the selected bucket"
         );
     }
+
+    mod environment {
+        use super::BucketsTableDocument;
+        use dbflux_core::{
+            ConnectionEnvironment, ConnectionProfile, DbConfig, EnvironmentCatalog, EnvironmentRef,
+            EnvironmentRule,
+        };
+        use dbflux_ui_base::AppStateEntity;
+        use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+        use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+
+        fn open(
+            cx: &mut TestAppContext,
+            rule: Option<EnvironmentRule>,
+        ) -> (Entity<BucketsTableDocument>, &mut VisualTestContext) {
+            cx.update(gpui_component::init);
+            cx.update(dbflux_components::theme::init);
+            cx.update(|cx| {
+                let host = cx.new(|_| ToastHost::new());
+                cx.set_global(ToastGlobal { host });
+            });
+            let mut profile = ConnectionProfile::new(
+                "s3",
+                DbConfig::SQLite {
+                    path: std::path::PathBuf::from(":memory:"),
+                    connection_id: None,
+                },
+            );
+            profile.environment = Some(ConnectionEnvironment::Production);
+            let profile_id = profile.id;
+            let app_state: Entity<AppStateEntity> = cx.update(|cx| {
+                cx.new(|_| {
+                    let runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
+                        .expect("in-memory storage");
+                    AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+                })
+            });
+            cx.update(|cx| {
+                app_state.update(cx, |app, _| {
+                    let mut catalog = EnvironmentCatalog::default();
+                    if let Some(rule) = rule {
+                        catalog.set_rule(
+                            EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                            rule,
+                        );
+                    }
+                    app.set_environment_catalog(catalog);
+                    app.profiles_mut().push(profile);
+                })
+            });
+            cx.add_window_view(move |window, cx| {
+                BucketsTableDocument::new(profile_id, app_state, window, cx)
+            })
+        }
+
+        /// Confirms the delete of a bucket and returns the last toast title.
+        fn delete(
+            window: &mut VisualTestContext,
+            document: &Entity<BucketsTableDocument>,
+        ) -> Option<String> {
+            window.update(|_, cx| {
+                document.update(cx, |document, cx| {
+                    document.pending_delete = Some("logs".to_string());
+                    document.confirm_delete_bucket(cx)
+                })
+            });
+            window.update(|_, cx| cx.global::<ToastGlobal>().host.read(cx).last_toast_title())
+        }
+
+        fn refused() -> Option<String> {
+            Some(dbflux_i18n::t!("environment_safety.not_run_title"))
+        }
+
+        #[gpui::test]
+        fn a_destructive_block_refuses_a_bucket_delete(cx: &mut TestAppContext) {
+            let (document, window) = open(cx, Some(EnvironmentRule::BlockDestructive));
+
+            assert_eq!(delete(window, &document), refused());
+        }
+
+        #[gpui::test]
+        fn a_warn_only_environment_warns_and_goes_on_with_a_bucket_delete(cx: &mut TestAppContext) {
+            let (document, window) = open(cx, Some(EnvironmentRule::WarnOnly));
+
+            let title = delete(window, &document);
+
+            assert_ne!(title, refused());
+            assert!(title.is_some(), "the warning is shown");
+        }
+
+        #[gpui::test]
+        fn an_environment_without_a_rule_leaves_a_bucket_delete_as_it_was(cx: &mut TestAppContext) {
+            let (document, window) = open(cx, None);
+
+            assert_ne!(delete(window, &document), refused());
+        }
+    }
 }

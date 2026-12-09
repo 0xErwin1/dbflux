@@ -12,6 +12,7 @@ use super::data_grid_panel::DataGridEvent;
 use super::handle::DocumentEvent;
 use super::task_runner::DocumentTaskRunner;
 use super::types::{DocumentId, DocumentState};
+use crate::data_grid_panel::environment_write::{ApprovalPath, environment_allows_write};
 use crate::refresh::MIN_REFRESH_FLOOR_SECS;
 use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::controls::Button;
@@ -21,8 +22,8 @@ use dbflux_components::primitives::{Icon, SurfaceRole, Text, overlay_bg, surface
 use dbflux_components::result_panel::{ResultPanel, ViewHandle};
 use dbflux_components::tokens::{Radii, Spacing};
 use dbflux_core::{
-    ExecutionContext, ExecutionSourceContext, LogErr, QueryRequest, QueryResult, RefreshPolicy,
-    Value,
+    ExecutionClassification, ExecutionContext, ExecutionSourceContext, LogErr, QueryRequest,
+    QueryResult, RefreshPolicy, Value,
 };
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::AsyncUpdateResultExt;
@@ -480,6 +481,32 @@ impl InspectorPanel {
         }
     }
 
+    /// What a row action counts as for the environment rule: `Destructive`
+    /// when the driver marks it so, and also when the action is unknown, so a
+    /// missing catalog never lowers the rule.
+    fn row_action_classification(&self, action_id: &str, cx: &App) -> ExecutionClassification {
+        let destructive = self
+            .app_state
+            .read(cx)
+            .connections()
+            .get(&self.profile_id)
+            .and_then(|connected| connected.resolve_connection_for_execution(None).ok())
+            .and_then(|connection| connection.instance_catalog())
+            .and_then(|catalog| {
+                catalog
+                    .row_actions(&self.metric_id)
+                    .into_iter()
+                    .find(|action| action.id == action_id)
+            })
+            .is_none_or(|action| action.is_destructive);
+
+        if destructive {
+            ExecutionClassification::Destructive
+        } else {
+            ExecutionClassification::Write
+        }
+    }
+
     fn cancel_kill_action(&mut self, cx: &mut Context<Self>) {
         self.pending_kill_confirm = None;
         self.kill_confirm_focus.restore(cx);
@@ -495,6 +522,18 @@ impl InspectorPanel {
         let profile_id = self.profile_id;
         let metric_id = self.metric_id.clone();
         let action_id = confirm.action_id.clone();
+
+        if !environment_allows_write(
+            &self.app_state,
+            profile_id,
+            self.row_action_classification(&action_id, cx),
+            &format!("{metric_id}:{action_id}"),
+            ApprovalPath::Unavailable,
+            cx,
+        ) {
+            cx.notify();
+            return;
+        }
         let row_values = confirm.row_values.clone();
         let action_label = confirm.action_label.clone();
         let audit_service = self.app_state.read(cx).audit_service().clone();
@@ -1255,5 +1294,103 @@ mod tests {
         set_settings(false, false, cx);
         inspector.update(cx, |panel, _| panel.set_active_tab(false));
         assert!(tick_allowed(cx));
+    }
+
+    mod environment {
+        use super::super::{InspectorPanel, PendingKillConfirm};
+        use dbflux_core::{
+            ConnectionEnvironment, ConnectionProfile, DbConfig, EnvironmentCatalog, EnvironmentRef,
+            EnvironmentRule,
+        };
+        use dbflux_ui_base::AppStateEntity;
+        use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+        use gpui::{AppContext as _, Entity, TestAppContext};
+
+        /// Confirms a row action on a connection that has no instance
+        /// catalog, so the action counts as destructive, and returns the last
+        /// toast title.
+        fn confirm_action(
+            cx: &mut TestAppContext,
+            rule: Option<EnvironmentRule>,
+        ) -> Option<String> {
+            cx.update(gpui_component::init);
+            cx.update(dbflux_components::theme::init);
+            cx.update(|cx| {
+                let host = cx.new(|_| ToastHost::new());
+                cx.set_global(ToastGlobal { host });
+            });
+            let mut profile = ConnectionProfile::new(
+                "pg",
+                DbConfig::SQLite {
+                    path: std::path::PathBuf::from(":memory:"),
+                    connection_id: None,
+                },
+            );
+            profile.environment = Some(ConnectionEnvironment::Production);
+            let profile_id = profile.id;
+            let app_state: Entity<AppStateEntity> = cx.update(|cx| {
+                cx.new(|_| {
+                    let runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
+                        .expect("in-memory storage");
+                    AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+                })
+            });
+            cx.update(|cx| {
+                app_state.update(cx, |app, _| {
+                    let mut catalog = EnvironmentCatalog::default();
+                    if let Some(rule) = rule {
+                        catalog.set_rule(
+                            EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                            rule,
+                        );
+                    }
+                    app.set_environment_catalog(catalog);
+                    app.profiles_mut().push(profile);
+                })
+            });
+            let panel = cx.update(|cx| {
+                cx.new(|cx| {
+                    InspectorPanel::new(profile_id, "pg.activity".to_string(), app_state, cx)
+                })
+            });
+            cx.update(|cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.pending_kill_confirm = Some(PendingKillConfirm {
+                        action_id: "kill".to_string(),
+                        action_label: "Terminate".to_string(),
+                        row_values: Vec::new(),
+                    });
+                    panel.confirm_kill_action(cx);
+                })
+            });
+            cx.update(|cx| cx.global::<ToastGlobal>().host.read(cx).last_toast_title())
+        }
+
+        fn refused() -> Option<String> {
+            Some(dbflux_i18n::t!("environment_safety.not_run_title"))
+        }
+
+        #[gpui::test]
+        fn a_destructive_block_refuses_an_inspector_row_action(cx: &mut TestAppContext) {
+            assert_eq!(
+                confirm_action(cx, Some(EnvironmentRule::BlockDestructive)),
+                refused()
+            );
+        }
+
+        #[gpui::test]
+        fn a_warn_only_environment_warns_and_runs_an_inspector_row_action(cx: &mut TestAppContext) {
+            let title = confirm_action(cx, Some(EnvironmentRule::WarnOnly));
+
+            assert!(title.is_some());
+            assert_ne!(title, refused());
+        }
+
+        #[gpui::test]
+        fn an_environment_without_a_rule_leaves_an_inspector_row_action_as_it_was(
+            cx: &mut TestAppContext,
+        ) {
+            assert_eq!(confirm_action(cx, None), None, "no rule, no message");
+        }
     }
 }

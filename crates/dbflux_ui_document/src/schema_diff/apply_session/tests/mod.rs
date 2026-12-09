@@ -1199,3 +1199,125 @@ fn a_managed_unit_failure_names_that_table_and_what_committed_before_it() {
     assert!(failure.not_attempted.is_empty());
     assert_lists_match_counts(&failure);
 }
+
+mod environment {
+    use crate::schema_diff::apply_session::environment_allows_apply;
+    use dbflux_core::{
+        ConnectionEnvironment, ConnectionProfile, DbConfig, EnvironmentCatalog, EnvironmentRef,
+        EnvironmentRule, ExecutionClassification,
+    };
+    use dbflux_ui_base::AppStateEntity;
+    use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+    use gpui::{AppContext as _, Entity, TestAppContext};
+
+    /// Asks the apply gate about `classification` in an environment with
+    /// `rule`, and returns whether it may run and the last toast title.
+    fn ask(
+        cx: &mut TestAppContext,
+        rule: Option<EnvironmentRule>,
+        classification: ExecutionClassification,
+    ) -> (bool, Option<String>) {
+        cx.update(|cx| {
+            let host = cx.new(|_| ToastHost::new());
+            cx.set_global(ToastGlobal { host });
+        });
+        let mut profile = ConnectionProfile::new(
+            "pg",
+            DbConfig::SQLite {
+                path: std::path::PathBuf::from(":memory:"),
+                connection_id: None,
+            },
+        );
+        profile.environment = Some(ConnectionEnvironment::Production);
+        let profile_id = profile.id;
+        let app_state: Entity<AppStateEntity> = cx.update(|cx| {
+            cx.new(|_| {
+                let runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
+                    .expect("in-memory storage");
+                AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+            })
+        });
+        cx.update(|cx| {
+            app_state.update(cx, |app, _| {
+                let mut catalog = EnvironmentCatalog::default();
+                if let Some(rule) = rule {
+                    catalog.set_rule(
+                        EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                        rule,
+                    );
+                }
+                app.set_environment_catalog(catalog);
+                app.profiles_mut().push(profile);
+            })
+        });
+
+        let allowed =
+            cx.update(|cx| environment_allows_apply(&app_state, profile_id, classification, cx));
+        let title = cx.update(|cx| cx.global::<ToastGlobal>().host.read(cx).last_toast_title());
+        (allowed, title)
+    }
+
+    fn refused() -> Option<String> {
+        Some(dbflux_i18n::t!("environment_safety.not_run_title"))
+    }
+
+    #[gpui::test]
+    fn a_destructive_block_refuses_a_schema_apply_with_a_drop(cx: &mut TestAppContext) {
+        let (allowed, title) = ask(
+            cx,
+            Some(EnvironmentRule::BlockDestructive),
+            ExecutionClassification::AdminDestructive,
+        );
+
+        assert!(!allowed);
+        assert_eq!(title, refused());
+    }
+
+    #[gpui::test]
+    fn a_destructive_block_lets_a_safe_schema_apply_through(cx: &mut TestAppContext) {
+        let (allowed, _) = ask(
+            cx,
+            Some(EnvironmentRule::BlockDestructive),
+            ExecutionClassification::AdminSafe,
+        );
+
+        assert!(allowed);
+    }
+
+    #[gpui::test]
+    fn the_schema_apply_dialog_asks_for_apply_not_the_name_so_typed_and_approval_rules_refuse(
+        cx: &mut TestAppContext,
+    ) {
+        for rule in [
+            EnvironmentRule::TypedConfirmation,
+            EnvironmentRule::RequireApproval,
+        ] {
+            let (allowed, title) = ask(cx, Some(rule), ExecutionClassification::Admin);
+
+            assert!(!allowed);
+            assert_eq!(title, refused());
+        }
+    }
+
+    #[gpui::test]
+    fn a_warn_only_environment_warns_and_lets_a_schema_apply_run(cx: &mut TestAppContext) {
+        let (allowed, title) = ask(
+            cx,
+            Some(EnvironmentRule::WarnOnly),
+            ExecutionClassification::AdminDestructive,
+        );
+
+        assert!(allowed);
+        assert!(
+            title.is_some_and(|title| title != dbflux_i18n::t!("environment_safety.not_run_title"))
+        );
+    }
+
+    #[gpui::test]
+    fn an_environment_without_a_rule_lets_a_schema_apply_run_silently(cx: &mut TestAppContext) {
+        let (allowed, title) = ask(cx, None, ExecutionClassification::AdminDestructive);
+
+        assert!(allowed);
+        assert_eq!(title, None);
+    }
+}

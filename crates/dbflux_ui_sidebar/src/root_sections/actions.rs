@@ -324,6 +324,15 @@ impl Sidebar {
         let Some(connection) = requested_connection else {
             return;
         };
+        if !crate::environment_write::environment_allows(
+            &self.app_state,
+            request.profile_id,
+            request.action.classification,
+            &format!("{}:{}", request.item_id, request.action.id),
+            cx,
+        ) {
+            return;
+        }
 
         let background_task = cx.background_executor().spawn({
             let request = request.clone();

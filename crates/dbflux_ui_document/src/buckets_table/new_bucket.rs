@@ -7,11 +7,13 @@
 //! vendor feature matrix.
 
 use super::BucketsTableDocument;
+use crate::data_grid_panel::environment_write::{ApprovalPath, environment_allows_write};
 use dbflux_components::controls::{Checkbox, Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::Modal;
 use dbflux_components::primitives::{Icon, SegmentedControl, SegmentedItem, Text};
 use dbflux_components::tokens::{Heights, Radii, Spacing};
+use dbflux_core::ExecutionClassification;
 use dbflux_core::keymap_types::ContextId;
 use dbflux_core::{BucketCreateOptions, BucketCreateOutcome, BucketEncryption, DbError};
 use dbflux_ui_base::toast::{Toast, now_hms};
@@ -201,6 +203,17 @@ impl BucketsTableDocument {
 
         let name = self.new_bucket_name(cx);
         let region = self.new_bucket_region(cx);
+
+        if !environment_allows_write(
+            &self.app_state,
+            self.profile_id,
+            ExecutionClassification::Write,
+            &format!("bucket.create:{name}"),
+            ApprovalPath::Unavailable,
+            cx,
+        ) {
+            return;
+        }
 
         let Some(state) = self.new_bucket.as_mut() else {
             return;

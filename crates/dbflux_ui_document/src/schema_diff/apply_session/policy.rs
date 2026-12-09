@@ -1,8 +1,11 @@
 //! Policy re-check at apply time and what the confirmation modal needs.
 
 use dbflux_components::modals::MutationConfirmHardRequest;
-use dbflux_core::{MutationPolicy, ReadOnlyReason};
+use dbflux_core::{ExecutionClassification, MutationPolicy, ReadOnlyReason};
+use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::toast::PendingToast;
+use gpui::{App, Entity};
+use uuid::Uuid;
 
 /// Text for the refusal toast when the connection is read-only, differentiated
 /// by why it is read-only. Mirrors `apply::read_only_message`'s reason
@@ -96,4 +99,28 @@ impl ApplyScope {
             require_opt_in: self.destructive,
         }
     }
+}
+
+/// Applies the connection's environment safety rule to a schema apply whose
+/// highest risk is `classification`, at the last step before the first
+/// statement runs. The confirmation dialog asks for `APPLY`, not the
+/// connection name, and the apply has no approval queue of its own that a
+/// later run could consume, so a typed-confirmation or approval rule refuses
+/// (fail closed). A refused apply has already been reported.
+pub fn environment_allows_apply(
+    app_state: &Entity<AppStateEntity>,
+    profile_id: Uuid,
+    classification: ExecutionClassification,
+    cx: &mut App,
+) -> bool {
+    use crate::data_grid_panel::environment_write::{ApprovalPath, environment_allows_write};
+
+    environment_allows_write(
+        app_state,
+        profile_id,
+        classification,
+        "schema.apply",
+        ApprovalPath::Unavailable,
+        cx,
+    )
 }

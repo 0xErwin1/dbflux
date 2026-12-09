@@ -561,6 +561,16 @@ impl Sidebar {
             return;
         }
 
+        if !crate::environment_write::environment_allows(
+            &self.app_state,
+            operation.profile_id,
+            dbflux_core::ExecutionClassification::AdminDestructive,
+            &operation.item_id,
+            cx,
+        ) {
+            return;
+        }
+
         let started = self.app_state.update(cx, |state, cx| {
             let handle = start_drop_task(state, &operation)?;
             cx.emit(AppStateChanged);

@@ -7,6 +7,8 @@
 //! only ever triggered by an explicit user action — never automatically.
 
 use super::BucketsTableDocument;
+use crate::data_grid_panel::environment_write::{ApprovalPath, environment_allows_write};
+use dbflux_core::ExecutionClassification;
 use dbflux_core::{BucketDetails, BucketInfo, BucketSizeEstimate, DbError, ObjectListingPage};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error, report_error_async};
 use gpui::Context;
@@ -457,6 +459,17 @@ impl BucketsTableDocument {
             return;
         };
         cx.notify();
+
+        if !environment_allows_write(
+            &self.app_state,
+            self.profile_id,
+            ExecutionClassification::Destructive,
+            &format!("bucket.delete:{bucket_name}"),
+            ApprovalPath::Unavailable,
+            cx,
+        ) {
+            return;
+        }
 
         let Some(connection) = self.get_connection(cx) else {
             report_error(
