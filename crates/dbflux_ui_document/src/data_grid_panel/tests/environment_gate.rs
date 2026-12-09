@@ -1,0 +1,284 @@
+//! The environment safety rules on the visual mutation path: a refused
+//! mutation opens no confirmation and reaches no connection.
+
+use super::*;
+use dbflux_components::modals::MutationConfirmOutcome;
+use dbflux_core::DbKind;
+use dbflux_core::{
+    ConnectionEnvironment, EnvironmentCatalog, EnvironmentRef, EnvironmentRule, MutationKind,
+};
+use dbflux_test_support::FakeDriver;
+
+type Executions = FakeDriver;
+
+fn catalog_with(rule: EnvironmentRule) -> EnvironmentCatalog {
+    let mut catalog = EnvironmentCatalog::default();
+    catalog.set_rule(
+        EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+        rule,
+    );
+    catalog
+}
+
+/// Opens a grid on a production connection whose environment carries `rule`
+/// and runs `body` with it.
+fn with_panel(
+    cx: &mut TestAppContext,
+    rule: EnvironmentRule,
+    body: impl FnOnce(
+        &mut VisualTestContext,
+        &gpui::Entity<AppStateEntity>,
+        &gpui::Entity<DataGridPanel>,
+        &Executions,
+    ),
+) {
+    let driver = FakeDriver::new(DbKind::SQLite);
+    let profile = dbflux_core::ConnectionProfile::new(
+        "fake",
+        dbflux_core::DbConfig::SQLite {
+            path: std::path::PathBuf::from(":memory:"),
+            connection_id: None,
+        },
+    );
+    let connection = driver.connect_arc(&profile).expect("fake connection");
+    let (app_state, profile_id) = register_stub_connection(cx, connection);
+    cx.update(|cx| {
+        app_state.update(cx, |app, _| {
+            app.set_environment_catalog(catalog_with(rule));
+            app.connections_mut()
+                .get_mut(&profile_id)
+                .expect("connection")
+                .profile
+                .environment = Some(ConnectionEnvironment::Production);
+        })
+    });
+    let panel_slot = Rc::new(RefCell::new(None));
+    let slot = panel_slot.clone();
+    let state = app_state.clone();
+    let (_, window) = cx.add_window_view(|window, cx| {
+        let panel = cx.new(|cx| {
+            let source = DataSource::Table {
+                profile_id,
+                database: Some("test".to_string()),
+                table: TableRef::with_schema("public", "users"),
+                pagination: Pagination::default(),
+                order_by: Vec::new(),
+                total_rows: None,
+            };
+            DataGridPanel::new_internal(source, state.clone(), vec![], window, cx)
+        });
+        slot.replace(Some(panel.clone()));
+        Root::new(panel, window, cx)
+    });
+    let panel = panel_slot.borrow().clone().expect("panel");
+    body(window, &app_state, &panel, &driver);
+}
+
+fn request(window: &mut VisualTestContext, panel: &gpui::Entity<DataGridPanel>, delete: bool) {
+    let kind = if delete {
+        MutationKind::Delete
+    } else {
+        MutationKind::Update {
+            assignments: Vec::new(),
+        }
+    };
+    let spec = dbflux_core::VisualMutationSpec {
+        from: TableRef::with_schema("public", "users"),
+        filter: None,
+        kind,
+    };
+    let opts = crate::data_grid_panel::mutation_executor::MutationExecOptions::single_transaction();
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.on_mutation_run_requested(spec, opts, Some(0), window, cx)
+        });
+    });
+    window.run_until_parked();
+}
+
+fn nothing_pending(window: &mut VisualTestContext, panel: &gpui::Entity<DataGridPanel>) -> bool {
+    window.update(|_, cx| {
+        let panel = panel.read(cx);
+        panel.pending_mutation_exec.is_none() && panel.pending.mutation_modal.is_none()
+    })
+}
+
+fn confirmation_is_pending(
+    window: &mut VisualTestContext,
+    panel: &gpui::Entity<DataGridPanel>,
+) -> bool {
+    window.update(|_, cx| panel.read(cx).pending_mutation_exec.is_some())
+}
+
+fn last_toast(window: &mut VisualTestContext) -> Option<String> {
+    window.update(|_, cx| cx.global::<ToastGlobal>().host.read(cx).last_toast_title())
+}
+
+fn showed(window: &mut VisualTestContext, key: &str) -> bool {
+    last_toast(window) == Some(dbflux_i18n::t!(key).to_string())
+}
+
+#[gpui::test]
+fn a_read_only_environment_refuses_a_visual_mutation(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::ReadOnly,
+        |window, _, panel, executions| {
+            request(window, panel, true);
+
+            assert!(nothing_pending(window, panel), "no confirmation is asked");
+            assert_eq!(
+                executions.stats().executed_requests.len(),
+                0,
+                "nothing reaches the connection"
+            );
+            assert!(showed(window, "environment_safety.refused_read_only"));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_destructive_block_refuses_a_visual_delete(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::BlockDestructive,
+        |window, _, panel, executions| {
+            request(window, panel, true);
+
+            assert!(nothing_pending(window, panel));
+            assert_eq!(executions.stats().executed_requests.len(), 0);
+            assert!(showed(window, "environment_safety.refused_destructive"));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_destructive_block_lets_a_visual_update_ask_for_confirmation(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::BlockDestructive,
+        |window, _, panel, _| {
+            request(window, panel, false);
+
+            assert!(confirmation_is_pending(window, panel));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_typed_confirmation_environment_refuses_a_visual_mutation(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::TypedConfirmation,
+        |window, _, panel, executions| {
+            request(window, panel, false);
+
+            assert!(nothing_pending(window, panel));
+            assert_eq!(executions.stats().executed_requests.len(), 0);
+            assert!(showed(
+                window,
+                "environment_safety.confirmation_unavailable"
+            ));
+        },
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn an_approval_environment_queues_a_visual_mutation(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, executions| {
+            request(window, panel, false);
+
+            assert!(nothing_pending(window, panel));
+            assert_eq!(executions.stats().executed_requests.len(), 0);
+            let queued = window.update(|_, cx| {
+                app_state
+                    .read(cx)
+                    .list_mcp_pending_executions()
+                    .expect("pending executions")
+            });
+            assert_eq!(queued.len(), 1);
+            assert!(showed(window, "environment_safety.queued"));
+        },
+    );
+}
+
+#[cfg(not(feature = "mcp"))]
+#[gpui::test]
+fn an_approval_environment_refuses_a_visual_mutation_without_mcp(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, _, panel, executions| {
+            request(window, panel, false);
+
+            assert!(nothing_pending(window, panel));
+            assert_eq!(executions.stats().executed_requests.len(), 0);
+            assert!(showed(window, "environment_safety.approval_requires_mcp"));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_warn_only_environment_warns_and_asks_for_confirmation(cx: &mut TestAppContext) {
+    with_panel(cx, EnvironmentRule::WarnOnly, |window, _, panel, _| {
+        request(window, panel, false);
+
+        assert!(confirmation_is_pending(window, panel));
+        assert!(showed(window, "environment_safety.warning"));
+    });
+}
+
+#[gpui::test]
+fn an_environment_without_a_rule_asks_for_confirmation_as_before(cx: &mut TestAppContext) {
+    with_panel(cx, EnvironmentRule::None, |window, _, panel, _| {
+        request(window, panel, true);
+
+        assert!(confirmation_is_pending(window, panel));
+        assert_ne!(
+            last_toast(window),
+            None.or(Some(
+                dbflux_i18n::t!("environment_safety.refused_read_only").to_string()
+            ))
+        );
+    });
+}
+
+#[gpui::test]
+fn a_rule_saved_after_the_confirmation_opened_refuses_the_confirmed_run(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::None,
+        |window, app_state, panel, executions| {
+            request(window, panel, true);
+            assert!(confirmation_is_pending(window, panel));
+            let before = executions.stats().executed_requests.len();
+
+            window.update(|_, cx| {
+                app_state.update(cx, |app, _| {
+                    app.set_environment_catalog(catalog_with(EnvironmentRule::ReadOnly));
+                })
+            });
+            window.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.handle_mutation_confirm_outcome(
+                        MutationConfirmOutcome::Confirmed,
+                        window,
+                        cx,
+                    )
+                });
+            });
+            window.run_until_parked();
+
+            assert_eq!(
+                executions.stats().executed_requests.len(),
+                before,
+                "the run never starts"
+            );
+            assert!(showed(window, "environment_safety.refused_read_only"));
+        },
+    );
+}

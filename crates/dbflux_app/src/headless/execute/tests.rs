@@ -1,5 +1,6 @@
 use dbflux_core::{
-    ConnectionProfile, DbConfig, MutationPolicy, QueryRequest, ReadOnlyEnforcement, Value,
+    ConnectionEnvironment, ConnectionProfile, DbConfig, EnvironmentCatalog, EnvironmentRef,
+    EnvironmentRefusal, EnvironmentRule, MutationPolicy, QueryRequest, ReadOnlyEnforcement, Value,
 };
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::audit::{AuditEventDto, AuditQueryFilter};
@@ -11,6 +12,13 @@ use crate::AppState;
 use crate::headless::{HeadlessConnectOptions, connect, open_app_state_with_runtime};
 
 fn connected_state(read_only: bool) -> (AppState, Uuid) {
+    connected_state_with(read_only, |_| {})
+}
+
+fn connected_state_with(
+    read_only: bool,
+    configure: impl FnOnce(&mut ConnectionProfile),
+) -> (AppState, Uuid) {
     let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
     let mut state = open_app_state_with_runtime(runtime).expect("headless app state");
     state.audit_service().set_enabled(true);
@@ -28,6 +36,7 @@ fn connected_state(read_only: bool) -> (AppState, Uuid) {
         },
     );
     profile.read_only_flag = read_only;
+    configure(&mut profile);
     let id = profile.id;
     state.add_profile_in_folder(profile, None);
     connect(&mut state, id, &HeadlessConnectOptions::default()).expect("sqlite connects");
@@ -437,4 +446,184 @@ fn an_ordinary_read_on_a_read_only_profile_still_runs() {
     let outcome = execute(&state, id, &statement("SELECT 1")).expect("the read runs");
 
     assert_eq!(outcome.results[0].result.rows, vec![vec![Value::Int(1)]]);
+}
+
+/// A writable production connection whose environment carries `rule` and whose
+/// profile carries `profile_override`.
+fn environment_state(
+    rule: EnvironmentRule,
+    profile_override: Option<EnvironmentRule>,
+) -> (AppState, Uuid) {
+    let (mut state, id) = connected_state_with(false, |profile| {
+        profile.environment = Some(ConnectionEnvironment::Production);
+        profile.environment_rule_override = profile_override;
+    });
+    let mut catalog = EnvironmentCatalog::default();
+    catalog.set_rule(
+        EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+        rule,
+    );
+    state.set_environment_catalog(catalog);
+    (state, id)
+}
+
+fn table_exists(state: &AppState, id: Uuid, name: &str) -> bool {
+    !run_directly(
+        state,
+        id,
+        &format!("SELECT name FROM sqlite_master WHERE name = '{name}'"),
+    )
+    .rows
+    .is_empty()
+}
+
+#[test]
+fn a_read_only_environment_refuses_a_write_and_nothing_runs() {
+    let (state, id) = environment_state(EnvironmentRule::ReadOnly, None);
+
+    let error = execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')"))
+        .expect_err("the environment refuses writes");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            statement_index: 0,
+            refusal: PolicyRefusal::Environment(EnvironmentRefusal::ReadOnly)
+        }
+    ));
+    assert_eq!(row_count(&state, id), 2);
+    assert!(error.to_string().contains("environment rule is read-only"));
+}
+
+#[test]
+fn a_read_only_environment_still_runs_a_read() {
+    let (state, id) = environment_state(EnvironmentRule::ReadOnly, None);
+
+    execute(&state, id, &statement("SELECT * FROM t")).expect("reads are not gated");
+}
+
+#[test]
+fn a_destructive_block_refuses_a_drop_but_lets_a_plain_write_run() {
+    let (state, id) = environment_state(EnvironmentRule::BlockDestructive, None);
+
+    let error = execute(&state, id, &statement("DROP TABLE t")).expect_err("drop is blocked");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            refusal: PolicyRefusal::Environment(EnvironmentRefusal::DestructiveBlocked),
+            ..
+        }
+    ));
+    assert!(table_exists(&state, id, "t"));
+
+    execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')")).expect("writes run");
+    assert_eq!(row_count(&state, id), 3);
+}
+
+#[test]
+fn a_typed_confirmation_environment_refuses_a_write_even_when_dangerous_is_confirmed() {
+    let (state, id) = environment_state(EnvironmentRule::TypedConfirmation, None);
+    let mut request = statement("DELETE FROM t");
+    request.confirm_dangerous = true;
+
+    let error = execute(&state, id, &request).expect_err("no human can type the confirmation");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            refusal: PolicyRefusal::EnvironmentConfirmationRequired,
+            ..
+        }
+    ));
+    assert_eq!(row_count(&state, id), 2);
+}
+
+#[test]
+fn an_approval_environment_refuses_a_write() {
+    let (state, id) = environment_state(EnvironmentRule::RequireApproval, None);
+
+    let error = execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')"))
+        .expect_err("a headless run cannot obtain approval");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            refusal: PolicyRefusal::EnvironmentApprovalRequired,
+            ..
+        }
+    ));
+    assert_eq!(row_count(&state, id), 2);
+}
+
+#[test]
+fn a_warn_only_environment_runs_the_write() {
+    let (state, id) = environment_state(EnvironmentRule::WarnOnly, None);
+
+    execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')")).expect("warn runs");
+
+    assert_eq!(row_count(&state, id), 3);
+}
+
+#[test]
+fn a_profile_override_tightens_an_environment_without_a_rule() {
+    let (state, id) = environment_state(EnvironmentRule::None, Some(EnvironmentRule::ReadOnly));
+
+    let error = execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')"))
+        .expect_err("the override refuses");
+
+    assert!(error.is_policy_refusal());
+    assert_eq!(row_count(&state, id), 2);
+}
+
+#[test]
+fn a_refused_statement_in_a_script_stops_every_statement() {
+    let (state, id) = environment_state(EnvironmentRule::ReadOnly, None);
+
+    let error = execute(
+        &state,
+        id,
+        &script("SELECT 1; INSERT INTO t (name) VALUES ('c')"),
+    )
+    .expect_err("the second statement is refused");
+
+    assert!(matches!(
+        error,
+        ExecuteError::Policy {
+            statement_index: 1,
+            ..
+        }
+    ));
+    assert_eq!(row_count(&state, id), 2);
+}
+
+#[test]
+fn an_environment_without_a_rule_behaves_as_before() {
+    let (state, id) = environment_state(EnvironmentRule::None, None);
+
+    execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')")).expect("write runs");
+    let mut drop = statement("DROP TABLE t");
+    drop.confirm_dangerous = true;
+    execute(&state, id, &drop).expect("drop runs as before");
+
+    assert!(!table_exists(&state, id, "t"));
+}
+
+#[test]
+fn an_override_saved_while_connected_applies_to_the_next_statement() {
+    let (mut state, id) = environment_state(EnvironmentRule::None, None);
+    execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')")).expect("write runs");
+
+    state
+        .profiles_mut()
+        .iter_mut()
+        .find(|profile| profile.id == id)
+        .expect("saved profile")
+        .environment_rule_override = Some(EnvironmentRule::ReadOnly);
+
+    let error = execute(&state, id, &statement("INSERT INTO t (name) VALUES ('d')"))
+        .expect_err("the saved override refuses");
+
+    assert!(error.is_policy_refusal());
+    assert_eq!(row_count(&state, id), 3);
 }

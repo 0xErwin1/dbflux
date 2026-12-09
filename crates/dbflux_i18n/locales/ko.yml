@@ -4529,6 +4529,13 @@ dump_analysis:
   error:
     no_dialog: 이 환경에서는 파일 선택기를 사용할 수 없습니다.
     unsupported_extension: "등록된 드라이버가 '.%{extension}' 파일을 분석할 수 없습니다."
+environment_safety:
+  refused_read_only: "이 연결의 환경 규칙이 읽기 전용입니다. 여기서는 데이터를 읽는 문만 실행됩니다."
+  refused_destructive: "이 연결의 환경 규칙이 파괴적인 작업을 차단합니다. 문이 실행되지 않았습니다."
+  confirmation_unavailable: "이 연결의 환경 규칙은 입력 확인을 요구하지만 아직 사용할 수 없습니다. 문이 실행되지 않았습니다."
+  queued: "이 연결의 환경 규칙은 승인을 요구합니다. 문이 승인 대기열에 추가되었으며 실행되지 않았습니다."
+  approval_requires_mcp: "이 연결의 환경 규칙은 승인을 요구하며 MCP 기능이 필요합니다. 문이 실행되지 않았습니다."
+  warning: "이 연결의 환경에는 안전 규칙이 있습니다. 이 문은 데이터를 변경합니다."
 errors:
   action:
     view_in_audit: 감사에서 보기

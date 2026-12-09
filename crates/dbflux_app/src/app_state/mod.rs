@@ -114,6 +114,8 @@ pub struct AppState {
     pub facade: SessionFacade,
     external_driver_diagnostics: HashMap<String, ExternalDriverDiagnostic>,
     general_settings: GeneralSettings,
+    /// Environments with their safety rules, read by every execution gate.
+    environment_catalog: dbflux_core::EnvironmentCatalog,
     update_settings: crate::updates::UpdateSettings,
     update_check: crate::updates::UpdateCheckState,
     #[cfg(feature = "telemetry")]
@@ -2863,6 +2865,42 @@ impl AppState {
 
     pub fn tasks_mut(&mut self) -> &mut dbflux_core::TaskManager {
         &mut self.facade.tasks
+    }
+
+    pub fn environment_catalog(&self) -> &dbflux_core::EnvironmentCatalog {
+        &self.environment_catalog
+    }
+
+    pub fn set_environment_catalog(&mut self, catalog: dbflux_core::EnvironmentCatalog) {
+        self.environment_catalog = catalog;
+    }
+
+    /// Decides what the environment safety rules do with an operation of
+    /// `classification` on `profile_id`.
+    ///
+    /// The environment and the override come from the saved profile, not from
+    /// the copy captured when the connection opened, so a change saved while
+    /// connected applies to the next statement. A connection whose profile is
+    /// not saved falls back to the connected copy.
+    pub fn environment_decision(
+        &self,
+        profile_id: Uuid,
+        classification: dbflux_core::ExecutionClassification,
+    ) -> dbflux_core::EnvironmentDecision {
+        let profile = self.facade.profiles.find_by_id(profile_id).or_else(|| {
+            self.connections()
+                .get(&profile_id)
+                .map(|connected| &connected.profile)
+        });
+
+        match profile {
+            Some(profile) => self.environment_catalog.decide(
+                profile.environment_ref(),
+                profile.environment_rule_override,
+                classification,
+            ),
+            None => dbflux_core::EnvironmentDecision::Allow,
+        }
     }
 
     pub fn dangerous_query_suppressions(&self) -> &DangerousQuerySuppressions {

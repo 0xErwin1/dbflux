@@ -477,6 +477,12 @@ impl CodeDocument {
             return;
         }
 
+        if let Some(conn_id) = self.connection_id
+            && !self.environment_rule_allows(conn_id, &query, true, cx)
+        {
+            return;
+        }
+
         let dangerous_kind = self.connection_id.and_then(|conn_id| {
             self.app_state
                 .read(cx)
@@ -609,6 +615,45 @@ impl CodeDocument {
         self.execute_query_internal(usage_ticket, query, in_new_tab, read_only, window, cx);
     }
 
+    /// Applies the connection's environment safety rule to `query` and
+    /// returns whether it may run. A refused statement has already been
+    /// reported to the user.
+    fn environment_rule_allows(
+        &self,
+        conn_id: Uuid,
+        query: &str,
+        warn: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(classification) =
+            self.app_state
+                .read(cx)
+                .connections()
+                .get(&conn_id)
+                .map(|connected| {
+                    dbflux_core::classify_query_for_language_with_service(
+                        &connected.connection.metadata().query_language,
+                        query,
+                        Some(connected.connection.language_service()),
+                    )
+                })
+        else {
+            return true;
+        };
+
+        dbflux_ui_base::environment_gate::enforce_environment_rule(
+            &self.app_state,
+            dbflux_ui_base::environment_gate::EnvironmentGateRequest {
+                profile_id: conn_id,
+                classification,
+                tool_id: "query.run",
+                payload: serde_json::json!({ "query": query }),
+            },
+            warn,
+            cx,
+        )
+    }
+
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
     fn execute_query_internal(
         &mut self,
@@ -643,6 +688,12 @@ impl CodeDocument {
                 .push(cx);
             return;
         };
+
+        // The last gate: a confirmed dangerous query and a Load all rows run
+        // reach this point without passing the one in `run_query_text_with`.
+        if !self.environment_rule_allows(conn_id, &query, false, cx) {
+            return;
+        }
 
         let (connection, active_database, task_target) = {
             let connections = self.app_state.read(cx).connections();
@@ -4534,7 +4585,8 @@ mod auto_refresh_tests {
     use crate::code::CodeDocument;
     use dbflux_components::theme;
     use dbflux_core::{
-        ConnectionProfile, DbConfig, DbKind, QueryLanguage, ReadOnlyEnforcement, RefreshPolicy,
+        ConnectionEnvironment, ConnectionProfile, DbConfig, DbKind, EnvironmentCatalog,
+        EnvironmentRef, EnvironmentRule, QueryLanguage, ReadOnlyEnforcement, RefreshPolicy,
         WritePrivilege,
     };
     use dbflux_storage::bootstrap::StorageRuntime;
@@ -4570,6 +4622,46 @@ mod auto_refresh_tests {
         Entity<ToastHost>,
         &'a mut VisualTestContext,
     ) {
+        open_connected_configured(cx, driver, content, |profile, _| {
+            profile.read_only_flag = read_only_flag;
+        })
+    }
+
+    /// Opens a code document on a production connection whose environment
+    /// carries `rule`.
+    fn open_connected_in_environment<'a>(
+        cx: &'a mut TestAppContext,
+        driver: &FakeDriver,
+        content: &str,
+        rule: EnvironmentRule,
+    ) -> (
+        Entity<CodeDocument>,
+        Entity<ToastHost>,
+        &'a mut VisualTestContext,
+    ) {
+        open_connected_configured(cx, driver, content, move |profile, app| {
+            profile.environment = Some(ConnectionEnvironment::Production);
+            let mut catalog = EnvironmentCatalog::default();
+            catalog.set_rule(
+                EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                rule,
+            );
+            app.set_environment_catalog(catalog);
+        })
+    }
+
+    /// Opens a code document like [`open_connected`], after `configure` has
+    /// adjusted the profile and the app state.
+    fn open_connected_configured<'a>(
+        cx: &'a mut TestAppContext,
+        driver: &FakeDriver,
+        content: &str,
+        configure: impl FnOnce(&mut ConnectionProfile, &mut AppStateEntity),
+    ) -> (
+        Entity<CodeDocument>,
+        Entity<ToastHost>,
+        &'a mut VisualTestContext,
+    ) {
         cx.update(theme::init);
         cx.update(dbflux_ui_base::keymap::init_keymap);
         let toasts = cx.update(|cx| {
@@ -4591,7 +4683,7 @@ mod auto_refresh_tests {
                 connection_id: None,
             },
         );
-        profile.read_only_flag = read_only_flag;
+        cx.update(|cx| app_state.update(cx, |app, _| configure(&mut profile, app)));
         let connection = driver.connect_arc(&profile).expect("fake connection");
         let profile_id = profile.id;
         cx.update(|cx| {
@@ -4977,6 +5069,232 @@ mod auto_refresh_tests {
             )]
         );
         assert!(!showed_read_only_profile_toast(window, &toasts));
+    }
+
+    fn showed_environment_toast(
+        window: &mut VisualTestContext,
+        toasts: &Entity<ToastHost>,
+        key: &str,
+    ) -> bool {
+        let expected = dbflux_i18n::t!(key);
+        window.update(|_, cx| toasts.read(cx).last_toast_title()) == Some(expected.to_string())
+    }
+
+    const UPDATE_USERS: &str = "UPDATE users SET name = 'a' WHERE id = 1";
+
+    #[gpui::test]
+    fn a_read_only_environment_refuses_a_write_from_the_editor(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) =
+            open_connected_in_environment(cx, &driver, UPDATE_USERS, EnvironmentRule::ReadOnly);
+
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty(), "a write must not run");
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.refused_read_only"
+        ));
+    }
+
+    #[gpui::test]
+    fn a_read_only_environment_still_runs_a_read_from_the_editor(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_in_environment(cx, &driver, "SELECT 1", EnvironmentRule::ReadOnly);
+
+        run_query(window, &document);
+
+        assert_eq!(executed(&driver).len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_destructive_block_refuses_before_asking_to_confirm_a_dangerous_query(
+        cx: &mut TestAppContext,
+    ) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            "DROP TABLE users",
+            EnvironmentRule::BlockDestructive,
+        );
+
+        run_query(window, &document);
+
+        assert!(!has_pending_dangerous_query(window, &document));
+        assert!(executed(&driver).is_empty());
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.refused_destructive"
+        ));
+    }
+
+    #[gpui::test]
+    fn a_destructive_block_lets_a_plain_write_run_from_the_editor(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::BlockDestructive,
+        );
+
+        run_query(window, &document);
+
+        assert_eq!(executed(&driver).len(), 1);
+    }
+
+    #[gpui::test]
+    fn an_environment_refuses_a_confirmed_dangerous_query(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            "DELETE FROM users",
+            EnvironmentRule::ReadOnly,
+        );
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.pending.dangerous_query = Some(super::super::PendingDangerousQuery {
+                    origin: super::super::ExecutionOrigin::User,
+                    query: "DELETE FROM users".to_string(),
+                    kind: dbflux_core::DangerousQueryKind::DeleteNoWhere,
+                    in_new_tab: false,
+                    suppress: false,
+                });
+                document.confirm_dangerous_query(false, window, cx);
+            });
+        });
+        settle(window);
+
+        assert!(
+            executed(&driver).is_empty(),
+            "a confirmed write must not run"
+        );
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.refused_read_only"
+        ));
+    }
+
+    #[gpui::test]
+    fn a_typed_confirmation_environment_refuses_a_write_from_the_editor(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty(), "a write must not run");
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.confirmation_unavailable"
+        ));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn an_approval_environment_queues_a_write_from_the_editor(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::RequireApproval,
+        );
+
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty(), "a queued write must not run");
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.queued"
+        ));
+        let pending = window.update(|_, cx| {
+            document
+                .read(cx)
+                .app_state
+                .read(cx)
+                .list_mcp_pending_executions()
+                .expect("pending executions")
+        });
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    #[gpui::test]
+    fn an_approval_environment_refuses_a_write_from_the_editor_without_mcp(
+        cx: &mut TestAppContext,
+    ) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::RequireApproval,
+        );
+
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty(), "a write must not run");
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.approval_requires_mcp"
+        ));
+    }
+
+    #[gpui::test]
+    fn a_warn_only_environment_warns_and_runs_a_write_from_the_editor(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) =
+            open_connected_in_environment(cx, &driver, UPDATE_USERS, EnvironmentRule::WarnOnly);
+
+        run_query(window, &document);
+
+        assert_eq!(
+            executed(&driver).len(),
+            1,
+            "the write runs after the warning"
+        );
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.warning"
+        ));
+    }
+
+    #[gpui::test]
+    fn an_environment_without_a_rule_runs_a_write_from_the_editor_as_before(
+        cx: &mut TestAppContext,
+    ) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) =
+            open_connected_in_environment(cx, &driver, UPDATE_USERS, EnvironmentRule::None);
+
+        run_query(window, &document);
+
+        assert_eq!(
+            executed(&driver),
+            vec![(UPDATE_USERS.to_string(), ReadOnlyEnforcement::None)]
+        );
+        for key in [
+            "environment_safety.refused_read_only",
+            "environment_safety.warning",
+        ] {
+            assert!(!showed_environment_toast(window, &toasts, key));
+        }
     }
 
     #[gpui::test]

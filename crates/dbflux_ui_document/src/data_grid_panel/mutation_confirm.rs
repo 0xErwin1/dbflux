@@ -37,6 +37,16 @@ struct MutationStart {
     pk_columns: Vec<String>,
 }
 
+/// What the environment safety rules judge a visual mutation to be.
+fn environment_classification(
+    kind: &dbflux_core::MutationKind,
+) -> dbflux_core::ExecutionClassification {
+    match kind {
+        dbflux_core::MutationKind::Delete => dbflux_core::ExecutionClassification::Destructive,
+        dbflux_core::MutationKind::Update { .. } => dbflux_core::ExecutionClassification::Write,
+    }
+}
+
 /// Fetches up to 5 sample rows for the mutation confirmation preview.
 ///
 /// Builds the SELECT using the connection's dialect for correct identifier quoting and
@@ -233,6 +243,29 @@ pub(crate) fn format_value(value: &Value) -> String {
 }
 
 impl DataGridPanel {
+    /// Applies the connection's environment safety rule to `spec` and returns
+    /// whether it may go on. A refused or queued mutation has already been
+    /// reported to the user.
+    fn environment_rule_allows_mutation(
+        &self,
+        profile_id: Uuid,
+        spec: &VisualMutationSpec,
+        warn: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        dbflux_ui_base::environment_gate::enforce_environment_rule(
+            &self.app_state,
+            dbflux_ui_base::environment_gate::EnvironmentGateRequest {
+                profile_id,
+                classification: environment_classification(&spec.kind),
+                tool_id: "mutation.run",
+                payload: serde_json::to_value(spec).unwrap_or_default(),
+            },
+            warn,
+            cx,
+        )
+    }
+
     /// Handles `BuilderEvent::MutationRunRequested`.
     ///
     /// 1. Reads `mutation_policy` from `ConnectedProfile`. `ReadOnly` → error toast; returns.
@@ -335,6 +368,10 @@ impl DataGridPanel {
                 }
             }
             MutationPolicy::Allowed => {}
+        }
+
+        if !self.environment_rule_allows_mutation(profile_id, &spec, true, cx) {
+            return;
         }
 
         #[cfg(feature = "telemetry")]
@@ -468,6 +505,11 @@ impl DataGridPanel {
 
             (connection, event_sink, policy)
         };
+
+        // The confirmation may have been open while the rule changed.
+        if !self.environment_rule_allows_mutation(pending.profile_id, &pending.spec, false, cx) {
+            return;
+        }
 
         #[cfg(feature = "mcp")]
         if matches!(policy, dbflux_core::MutationPolicy::ApprovalRequired) {

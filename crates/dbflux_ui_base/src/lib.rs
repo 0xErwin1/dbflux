@@ -13,6 +13,7 @@ pub mod auth_profile_writes;
 pub mod child_environment;
 pub mod dashboard_manager;
 pub mod driver_settings_writer;
+pub mod environment_gate;
 pub mod file_dialog;
 pub mod hook_phase_runner;
 pub mod interface_size;

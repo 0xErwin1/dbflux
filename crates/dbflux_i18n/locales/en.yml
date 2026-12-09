@@ -4529,6 +4529,13 @@ dump_analysis:
   error:
     no_dialog: File picker is unavailable in this environment.
     unsupported_extension: "No registered driver can analyze a “.%{extension}” file."
+environment_safety:
+  refused_read_only: "This connection's environment rule is read-only. Only statements that read data run here."
+  refused_destructive: "This connection's environment rule blocks destructive operations. The statement was not run."
+  confirmation_unavailable: "This connection's environment rule requires typed confirmation, which is not available yet. The statement was not run."
+  queued: "This connection's environment rule requires approval. The statement was queued for approval and was not run."
+  approval_requires_mcp: "This connection's environment rule requires approval, which needs the MCP feature. The statement was not run."
+  warning: "This connection's environment has a safety rule: this statement changes data."
 errors:
   action:
     view_in_audit: View in Audit

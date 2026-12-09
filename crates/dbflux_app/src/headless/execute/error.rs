@@ -10,6 +10,13 @@ pub enum PolicyRefusal {
     ReadOnly,
     /// The profile requires approval for writes, which a headless run cannot obtain.
     ApprovalRequired,
+    /// The connection's environment rule refuses the statement.
+    Environment(dbflux_core::EnvironmentRefusal),
+    /// The environment rule requires a typed confirmation, which a headless
+    /// run cannot give.
+    EnvironmentConfirmationRequired,
+    /// The environment rule requires approval, which a headless run cannot obtain.
+    EnvironmentApprovalRequired,
     /// The statement needs a confirmation that was not given.
     DangerousNotConfirmed { reason: String },
     /// The statement is never allowed under the connection's settings.
@@ -23,6 +30,22 @@ impl std::fmt::Display for PolicyRefusal {
             Self::ApprovalRequired => write!(
                 f,
                 "the profile requires approval for writes, which a headless run cannot obtain"
+            ),
+            Self::Environment(dbflux_core::EnvironmentRefusal::ReadOnly) => write!(
+                f,
+                "the connection's environment rule is read-only; only reads are allowed"
+            ),
+            Self::Environment(dbflux_core::EnvironmentRefusal::DestructiveBlocked) => write!(
+                f,
+                "the connection's environment rule blocks destructive operations"
+            ),
+            Self::EnvironmentConfirmationRequired => write!(
+                f,
+                "the connection's environment rule requires a typed confirmation, which a headless run cannot give"
+            ),
+            Self::EnvironmentApprovalRequired => write!(
+                f,
+                "the connection's environment rule requires approval, which a headless run cannot obtain"
             ),
             Self::DangerousNotConfirmed { reason } => {
                 write!(f, "{reason}; pass --confirm-dangerous to run it")
