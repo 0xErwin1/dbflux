@@ -131,19 +131,21 @@ impl Sidebar {
         } = match admitted {
             Ok(connect) => connect,
             Err(DirectStop::Refused(stop)) => {
-                self.settle_prepare_stop(stop, cx);
+                self.settle_prepare_stop(profile_id, stop, cx);
                 return;
             }
             Err(DirectStop::Failed(toast)) => {
                 // Same seam as the pipeline's preparation failures: one
                 // report with its audit row and status-bar badge.
-                dbflux_ui_base::user_error::report_error(
+                let error = self.offer_diagnose_for_known_profile(
                     dbflux_ui_base::user_error::UserFacingError::new(
                         dbflux_ui_base::user_error::ErrorKind::Config,
                         toast.message,
                     ),
+                    profile_id,
                     cx,
                 );
+                dbflux_ui_base::user_error::report_error(error, cx);
                 self.refresh_tree(cx);
                 cx.notify();
                 return;

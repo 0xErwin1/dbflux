@@ -4532,6 +4532,7 @@ dump_analysis:
 errors:
   action:
     view_in_audit: 在审计中查看
+    diagnose: 诊断
   correlation:
     detail: "关联：%{id}"
     clipboard: "%{summary}\n关联：%{id}"
@@ -6284,6 +6285,7 @@ sidebar:
     drop_collection: 删除集合
     connect: 连接
     retry_connect: 重试
+    diagnose: "诊断…"
     dismiss_error: 忽略错误
     disconnect: 断开连接
     edit: 编辑

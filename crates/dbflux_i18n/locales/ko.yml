@@ -4532,6 +4532,7 @@ dump_analysis:
 errors:
   action:
     view_in_audit: 감사에서 보기
+    diagnose: 진단
   correlation:
     detail: "상관 관계 ID: %{id}"
     clipboard: "%{summary}\n상관 관계 ID: %{id}"
@@ -6285,6 +6286,7 @@ sidebar:
     drop_collection: 컬렉션 삭제
     connect: 연결
     retry_connect: 다시 시도
+    diagnose: "진단…"
     dismiss_error: 오류 닫기
     disconnect: 연결 끊기
     edit: 편집

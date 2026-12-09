@@ -753,6 +753,10 @@ impl Sidebar {
                     )];
                     if connect_failed {
                         connect_items.push(ContextMenuItem::item(
+                            dbflux_i18n::t!("sidebar.menu.diagnose"),
+                            ContextMenuAction::DiagnoseConnection,
+                        ));
+                        connect_items.push(ContextMenuItem::item(
                             dbflux_i18n::t!("sidebar.menu.dismiss_error"),
                             ContextMenuAction::DismissConnectError,
                         ));
@@ -2000,6 +2004,12 @@ impl Sidebar {
             ContextMenuAction::DismissConnectError => {
                 if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
                     self.dismiss_connect_failure(profile_id, cx);
+                }
+            }
+            ContextMenuAction::DiagnoseConnection => {
+                if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(&item_id) {
+                    self.app_state
+                        .update(cx, |state, cx| state.request_open_diagnostics(profile_id, cx));
                 }
             }
             ContextMenuAction::Disconnect => {
@@ -4042,6 +4052,77 @@ mod menu_availability_tests {
         cx.simulate_click(center(close), Modifiers::none());
         cx.run_until_parked();
         assert_dismissed(cx, 2);
+    }
+
+    #[gpui::test]
+    async fn failed_profile_menu_offers_diagnose_after_retry_and_requests_it(
+        cx: &mut TestAppContext,
+    ) {
+        let state = test_app_state(cx);
+        let (_connect_calls, fail_next_connect) = register_per_database_driver(&state, cx);
+
+        let mut profile = dbflux_core::ConnectionProfile::new(
+            "diagnose-test",
+            dbflux_core::DbConfig::default_postgres(),
+        );
+        let profile_id = Uuid::new_v4();
+        profile.id = profile_id;
+        state.update(cx, |state, _| {
+            state.profiles_mut().push(profile);
+            state.connection_tree_mut().add_node(
+                dbflux_core::ConnectionTreeNode::new_connection_ref(profile_id, None, 1000),
+            );
+        });
+
+        let (sidebar, cx) =
+            cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let profile_item = SchemaNodeId::Profile { profile_id }.to_string();
+
+        let healthy = sidebar.update(cx, |sidebar, cx| {
+            sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx)
+        });
+        assert!(
+            !healthy
+                .iter()
+                .any(|item| matches!(item.action, ContextMenuAction::DiagnoseConnection)),
+            "a profile without a failure must not offer Diagnose"
+        );
+
+        fail_next_connect.store(true, Ordering::SeqCst);
+        sidebar.update(cx, |sidebar, cx| sidebar.connect_to_profile(profile_id, cx));
+        cx.run_until_parked();
+
+        let items = sidebar.update(cx, |sidebar, cx| {
+            sidebar.build_context_menu_items(SchemaNodeKind::Profile, &profile_item, cx)
+        });
+        assert!(matches!(items[0].action, ContextMenuAction::Connect));
+        assert_eq!(items[1].label, dbflux_i18n::t!("sidebar.menu.diagnose"));
+        assert!(matches!(
+            items[1].action,
+            ContextMenuAction::DiagnoseConnection
+        ));
+
+        let requested: std::rc::Rc<std::cell::RefCell<Vec<Uuid>>> = Default::default();
+        cx.update(|_, cx| {
+            let sink = requested.clone();
+            cx.subscribe(
+                &state,
+                move |_, event: &dbflux_ui_base::OpenDiagnosticsRequested, _| {
+                    sink.borrow_mut().push(event.profile_id);
+                },
+            )
+            .detach();
+        });
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.run_menu_action(
+                ContextMenuAction::DiagnoseConnection,
+                profile_item.clone(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        assert_eq!(*requested.borrow(), [profile_id]);
     }
 }
 

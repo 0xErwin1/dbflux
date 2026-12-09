@@ -886,6 +886,14 @@ impl Workspace {
 
         cx.subscribe(
             &app_state,
+            |this, _, event: &dbflux_ui_base::OpenDiagnosticsRequested, cx| {
+                this.open_connection_manager_for_edit(event.profile_id, true, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &app_state,
             |this, _, _: &dbflux_ui_base::updates::UpdateDialogRequested, cx| {
                 this.open_requested_update_dialog(cx);
             },
@@ -1612,7 +1620,7 @@ impl Workspace {
                     this.open_connection_manager(cx);
                 }
                 SidebarEvent::RequestEditConnection { profile_id } => {
-                    this.open_connection_manager_for_edit(*profile_id, cx);
+                    this.open_connection_manager_for_edit(*profile_id, false, cx);
                 }
                 SidebarEvent::RequestOpenConnectionManagerInFolder { folder_id } => {
                     this.open_connection_manager_in_folder(*folder_id, cx);

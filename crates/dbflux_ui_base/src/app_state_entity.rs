@@ -278,6 +278,16 @@ pub struct UserErrorReported {
 #[derive(Clone, Copy)]
 pub struct OpenAuditRequested(pub Option<Uuid>);
 
+/// Requests that the workspace open the Connection Manager on the Diagnostics
+/// tab of `profile_id` and start a run.
+///
+/// Emitted by the sidebar's "Diagnose…" menu entry and by the "Diagnose" action
+/// on a connect-failure toast, so both entry points share one path.
+#[derive(Clone, Copy)]
+pub struct OpenDiagnosticsRequested {
+    pub profile_id: Uuid,
+}
+
 /// Emitted when an auth profile is created (used to update the sidebar).
 #[derive(Clone)]
 pub struct AuthProfileCreated {
@@ -558,6 +568,12 @@ impl AppStateEntity {
         cx.emit(OpenAuditRequested(correlation_id));
     }
 
+    /// Emits an `OpenDiagnosticsRequested` event so the workspace opens the
+    /// connection manager on the Diagnostics tab for `profile_id`.
+    pub fn request_open_diagnostics(&mut self, profile_id: Uuid, cx: &mut gpui::Context<Self>) {
+        cx.emit(OpenDiagnosticsRequested { profile_id });
+    }
+
     /// Resets the unread-error counter to zero.
     ///
     /// Called when the user opens the audit panel via the badge click,
@@ -651,6 +667,7 @@ impl EventEmitter<AuthProfileCreated> for AppStateEntity {}
 impl EventEmitter<ObjectTreeEvent> for AppStateEntity {}
 impl EventEmitter<UserErrorReported> for AppStateEntity {}
 impl EventEmitter<OpenAuditRequested> for AppStateEntity {}
+impl EventEmitter<OpenDiagnosticsRequested> for AppStateEntity {}
 impl EventEmitter<crate::updates::UpdateDialogRequested> for AppStateEntity {}
 
 #[cfg(feature = "mcp")]

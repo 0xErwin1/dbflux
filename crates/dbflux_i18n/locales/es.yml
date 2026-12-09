@@ -4532,6 +4532,7 @@ dump_analysis:
 errors:
   action:
     view_in_audit: Ver en auditoría
+    diagnose: Diagnosticar
   correlation:
     detail: "Correlación: %{id}"
     clipboard: "%{summary}\nCorrelación: %{id}"
@@ -6286,6 +6287,7 @@ sidebar:
     drop_collection: Eliminar colección
     connect: Conectar
     retry_connect: Reintentar
+    diagnose: "Diagnosticar…"
     dismiss_error: Descartar error
     disconnect: Desconectar
     edit: Editar
