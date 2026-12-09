@@ -32,7 +32,7 @@ export const DOCS_SECTIONS: readonly DocsSection[] = [
   {
     id: 'start',
     title: 'Start here',
-    entries: ['install', 'getting_started', 'usage', 'connections'],
+    entries: ['install', 'getting_started', 'usage', 'connections', 'connection_diagnostics'],
   },
   {
     id: 'using',
@@ -109,6 +109,7 @@ export const DOC_TITLES: Readonly<Record<string, string>> = {
   getting_started: 'Getting started',
   usage: 'Usage guide',
   connections: 'Connecting',
+  connection_diagnostics: 'Connection diagnostics',
   schema_browser: 'Schema browser',
   editor: 'Query editor',
   results: 'Results',

@@ -96,6 +96,8 @@ PreDisconnect, PostDisconnect 단계에서 실행됩니다. 자세한 내용은
 컨텍스트 메뉴에서 **다시 시도**를 선택하거나 행에서 `Enter`를 누르세요. 이 표시는
 새 시도가 시작되거나, 연결에 성공하거나, 연결을 편집하면 사라집니다.
 
+어느 단계가 왜 실패했는지 알아보려면 행의 컨텍스트 메뉴(**Diagnose…**)나 오류 토스트에서 **Diagnose**를 실행하세요. [연결 진단](CONNECTION_DIAGNOSTICS.md)을 참고하세요.
+
 ## 쿼리 실행 중 연결 끊기
 
 쿼리가 아직 실행 중인 연결을 끊으려 하면 먼저 묻습니다: **쿼리 취소**는 쿼리를
@@ -501,4 +503,5 @@ Connection Manager의 **Import connections**는 연결 번들 파일을 읽습�
 - [시작하기](GETTING_STARTED.md) — 기본 연결/쿼리/결과 흐름.
 - [Settings & Hooks](SETTINGS.md) — SSH/프록시/인증 프로필과 훅 관리.
 - [Data & Privacy](PRIVACY.md#이-컴퓨터에-저장되는-데이터) — 자격 증명과 데이터가 저장되는 위치.
+- [연결 진단](CONNECTION_DIAGNOSTICS.md) — 연결이 실패하는 이유를 단계별로 보여 주는 보고서.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — 외부 드라이버와 인증 공급자.

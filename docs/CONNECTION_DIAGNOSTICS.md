@@ -1,0 +1,107 @@
+# Connection Diagnostics
+
+**Diagnose** explains why a connection fails or is degraded. It runs ten checks
+one after another, stops at the first one that fails, and tells you which step
+broke, what it saw and what to try. Every check is read-only.
+
+## Quick path
+
+1. Open the connection in the [Connection Manager](CONNECTIONS.md#opening-the-connection-manager).
+2. Press **Diagnose** in the footer, next to **Test connection**. The
+   **Diagnostics** tab opens and the steps run in order.
+3. Read the banner at the top: it names the failing step, or says that every
+   supported check passed.
+4. Press **Copy as Markdown** to paste the report into a ticket or a chat.
+
+## Diagnose or Test connection
+
+| | **Test connection** | **Diagnose** |
+|---|---|---|
+| Question it answers | Does the connection open? | Where does it stop working, and why? |
+| Result | Success or an error message | A report with ten steps, each with an outcome, details and a suggested fix |
+| Also checks | | Permissions, metadata access, a safe query and latency |
+
+**Test connection** is unchanged. Diagnose is a separate action, and you can use
+either one.
+
+## Where to open it
+
+- **Diagnose** in the Connection Manager footer.
+- The **Diagnostics** tab of the Connection Manager.
+- **Diagnose…** in the sidebar menu of a connection that failed to connect.
+- **Diagnose** on the toast that reports a connection failure.
+
+The last two open the Connection Manager on the Diagnostics tab.
+
+## The ten steps
+
+| # | Step | What it checks |
+|---|---|---|
+| 1 | Configuration | The profile settings are valid. |
+| 2 | DNS | The host name resolves to an address. |
+| 3 | Tunnel and proxy | The SSH tunnel or proxy, if you configured one, is ready. |
+| 4 | Network reachability | DBFlux can open a connection to the address and port. |
+| 5 | TLS | The connection negotiates TLS, and which version and cipher it uses. |
+| 6 | Authentication | The server accepts the user and credentials. |
+| 7 | Database selection | The chosen database exists and can be used. |
+| 8 | Basic permissions | Whether the user can write or is read-only. |
+| 9 | Metadata access | DBFlux can list the objects of the database. |
+| 10 | Safe query | A trivial query is answered, and how long it takes. |
+
+The steps are grouped as **Reach the server** and **Use the database** in the
+panel.
+
+## What each outcome means
+
+| Outcome | Meaning | Fails the report? |
+|---|---|---|
+| **Passed** | The check succeeded. | No |
+| **Warning** | The check worked but something deserves attention, such as a slow response or a connection that is not encrypted. | No |
+| **Limited** | The check worked with fewer privileges than a full access. It is shown apart from hard failures. | No |
+| **Failed** | The check did not succeed. The panel shows the details and a suggested fix. | Yes |
+| **Not supported** | The driver does not offer this check. | No |
+| **Skipped** | The check did not run. | No |
+
+**Limited**, **Not supported** and **Skipped** never fail the report.
+
+The banner summarises the run as **Passed**, **Degraded** (connected, with
+things to look at) or **Failed**. Counts under the banner show how many steps
+ended in each outcome.
+
+## What Diagnose does to your database
+
+- Checks are read-only and low impact. Diagnose does not change data and does
+  not run expensive queries.
+- [Connection hooks](SETTINGS.md#connection-hooks) are not run. The
+  Configuration step only notes how many hooks the profile has.
+- **Stop** ends a run early and keeps the steps that already finished.
+
+## Copy as Markdown
+
+**Copy as Markdown** puts the report on the clipboard as Markdown. Passwords,
+tokens and credentials inside URIs are replaced with `[REDACTED]`, so the text
+is safe to share.
+
+## Driver support
+
+| Driver | TLS and privilege details |
+|---|---|
+| PostgreSQL | Yes |
+| MySQL and MariaDB | Yes. Privileges are never reported as **Limited**, because grants are not parsed. |
+| Every other driver | **Not supported** for the TLS and privilege details. The other steps still run. |
+
+## Known limits
+
+- **DNS** and **Network reachability** are **Skipped** for profiles configured
+  only by URL, such as ClickHouse, InfluxDB and URI mode. DBFlux has no host and
+  port to test there.
+- On a sign-in failure, **TLS** is **Skipped**, not **Passed**. Sign-in and TLS
+  happen in the same driver call, so DBFlux cannot tell whether TLS worked.
+- A failed step **Skips** every later step.
+- DBFlux only observes what it can reach. It does not troubleshoot your network
+  beyond these checks, and it does not repair credentials.
+
+## Related
+
+- [Connecting to a Database](CONNECTIONS.md) — the Connection Manager, SSH tunnels, proxies and auth profiles.
+- [Settings & Hooks](SETTINGS.md) — connection hooks, which Diagnose does not run.

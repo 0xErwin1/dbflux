@@ -110,6 +110,8 @@ leer el error. Elige **Reintentar** en el menú contextual de la fila, o presion
 sobre la fila, para volver a conectar. La marca se borra cuando empieza un nuevo
 intento, cuando la conexión tiene éxito o cuando editas la conexión.
 
+Para saber qué paso falló y por qué, ejecuta **Diagnose** desde el menú contextual de la fila (**Diagnose…**) o desde el toast del error. Consulta [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md).
+
 ## Desconectar con una consulta en ejecución
 
 Desconectar una conexión que todavía tiene una consulta en ejecución pregunta
@@ -550,4 +552,5 @@ interruptor **Use URI** en la pestaña Main alterna entre ambos.
 - [Settings & Hooks](SETTINGS.md) — gestión de perfiles SSH/proxy/auth y hooks.
 - [Datos y privacidad](PRIVACY.md#tus-datos-en-este-equipo) — dónde se almacenan las
   credenciales y los datos.
+- [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md) — un informe paso a paso de por qué falla una conexión.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — drivers externos y auth providers.

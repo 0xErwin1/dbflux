@@ -103,6 +103,10 @@ from the row's context menu, or press `Enter` on the row, to connect again. The 
 clears when a new attempt starts, when the connection succeeds, or when you edit
 the connection.
 
+To find out which step failed and why, run **Diagnose** from the row's context
+menu (**Diagnose…**) or from the error toast. See
+[Connection Diagnostics](CONNECTION_DIAGNOSTICS.md).
+
 ## Disconnecting while a query runs
 
 Disconnecting a connection that still has a query running asks first: **Cancel
@@ -520,4 +524,5 @@ switches between them.
 - [Getting Started](GETTING_STARTED.md) — the basic connect/query/results flow.
 - [Settings & Hooks](SETTINGS.md) — managing SSH/proxy/auth profiles and hooks.
 - [Data & Privacy](../PRIVACY.md#your-data-on-this-machine) — where credentials and data are stored.
+- [Connection Diagnostics](CONNECTION_DIAGNOSTICS.md) — a step-by-step report of why a connection fails.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — external drivers and auth providers.
