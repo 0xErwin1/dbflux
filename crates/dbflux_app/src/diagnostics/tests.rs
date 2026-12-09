@@ -1,6 +1,6 @@
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dbflux_core::secrecy::SecretString;
@@ -37,6 +37,10 @@ struct Behavior {
     privileges: DiagnosticProbe<PrivilegeObservation>,
     schema_error: Option<fn() -> DbError>,
     ping_delay: Duration,
+    /// While set and `false`, `connect` blocks, as a server that accepts the
+    /// TCP connection and never answers does.
+    connect_release: Option<Arc<AtomicBool>>,
+    version: Option<&'static str>,
     connects: AtomicUsize,
     closes: AtomicUsize,
     pings: AtomicUsize,
@@ -50,6 +54,8 @@ impl Default for Behavior {
             privileges: DiagnosticProbe::NotSupported,
             schema_error: None,
             ping_delay: Duration::ZERO,
+            connect_release: None,
+            version: None,
             connects: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             pings: AtomicUsize::new(0),
@@ -95,6 +101,12 @@ impl DbDriver for FakeDriver {
     ) -> Result<Box<dyn Connection>, DbError> {
         self.behavior.connects.fetch_add(1, Ordering::SeqCst);
 
+        if let Some(release) = &self.behavior.connect_release {
+            while !release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         if let Some(error) = self.behavior.connect_error {
             return Err(error());
         }
@@ -132,7 +144,22 @@ impl Connection for FakeConnection {
     }
 
     fn execute(&self, _req: &QueryRequest) -> Result<QueryResult, DbError> {
-        Ok(QueryResult::empty())
+        match self.behavior.version {
+            Some(version) => Ok(QueryResult::table(
+                Vec::new(),
+                vec![vec![dbflux_core::Value::Text(version.to_string())]],
+                None,
+                Duration::ZERO,
+            )),
+            None => Ok(QueryResult::empty()),
+        }
+    }
+
+    fn version_query(&self) -> Result<&'static str, DbError> {
+        match self.behavior.version {
+            Some(_) => Ok("SELECT version()"),
+            None => Err(DbError::NotSupported("no version query".to_string())),
+        }
     }
 
     fn cancel(&self, _handle: &dbflux_core::QueryHandle) -> Result<(), DbError> {
@@ -322,10 +349,15 @@ fn failed_sign_in_fails_authentication_and_skips_what_needs_it() {
         Some(SuggestedFix::CheckCredentials)
     );
     assert!(
+        matches!(&authentication.summary, CheckSummary::Error { message } if message.contains("password authentication failed"))
+    );
+    assert!(
         authentication
             .details
             .iter()
-            .any(|line| line.contains("password authentication failed"))
+            .all(|line| !line.contains("password authentication failed")),
+        "the detail must not repeat the summary: {:?}",
+        authentication.details
     );
     assert_eq!(
         check(&report, DiagnosticStep::Tls).outcome,
@@ -740,4 +772,236 @@ fn access_endpoint_uses_the_referenced_ssh_tunnel() {
         super::access_endpoint(&postgres_profile(5432), &[], &[]),
         None
     );
+}
+
+/// Runs `work` while another thread cancels the token after `delay`.
+fn run_cancelled_after(input: DiagnosticsInput, delay: Duration) -> (DiagnosticReport, Duration) {
+    let cancel = CancelToken::new();
+    let canceller = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        canceller.cancel();
+    });
+
+    let started = std::time::Instant::now();
+    let report = run_diagnostics(input, &cancel, |_| {});
+    let elapsed = started.elapsed();
+    handle.join().expect("the canceller thread finishes");
+    (report, elapsed)
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+    for _ in 0..500 {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn stop_ends_a_run_blocked_in_the_driver_connect_and_keeps_the_finished_steps() {
+    let (_listener, port) = listening_port();
+    let release = Arc::new(AtomicBool::new(false));
+    let behavior = Arc::new(Behavior {
+        connect_release: Some(release.clone()),
+        ..Behavior::default()
+    });
+
+    let (report, elapsed) = run_cancelled_after(
+        input(postgres_profile(port), &behavior, 0),
+        Duration::from_millis(300),
+    );
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the run took {elapsed:?} to stop"
+    );
+    assert_eq!(report.checks.len(), DiagnosticStep::ALL.len());
+    for step in [
+        DiagnosticStep::Configuration,
+        DiagnosticStep::Dns,
+        DiagnosticStep::NetworkReachability,
+    ] {
+        assert_eq!(
+            check(&report, step).outcome,
+            CheckOutcome::Passed,
+            "{step:?}"
+        );
+    }
+    for step in &DiagnosticStep::ALL[4..] {
+        let skipped = check(&report, *step);
+        assert_eq!(skipped.outcome, CheckOutcome::Skipped, "{step:?}");
+        assert_eq!(skipped.duration, None, "{step:?}");
+    }
+
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        wait_until(|| behavior.closes.load(Ordering::SeqCst) == 1),
+        "the connection the abandoned connect produced must be closed"
+    );
+}
+
+#[test]
+fn stop_ends_a_run_blocked_in_a_ping_and_closes_the_connection() {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        ping_delay: Duration::from_secs(1),
+        ..Behavior::default()
+    });
+
+    let (report, elapsed) = run_cancelled_after(
+        input(postgres_profile(port), &behavior, 0),
+        Duration::from_millis(300),
+    );
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the run took {elapsed:?} to stop"
+    );
+    assert_eq!(
+        check(&report, DiagnosticStep::Authentication).outcome,
+        CheckOutcome::Passed
+    );
+    assert_eq!(
+        check(&report, DiagnosticStep::SafeQuery).outcome,
+        CheckOutcome::Skipped
+    );
+    assert!(
+        wait_until(|| behavior.closes.load(Ordering::SeqCst) == 1),
+        "the abandoned connection must be closed"
+    );
+}
+
+#[test]
+fn successful_sign_in_reports_the_user_and_the_server_version() {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        privileges: privileges(WritePrivilege::Writable, &[]),
+        version: Some("PostgreSQL 16.2"),
+        ..Behavior::default()
+    });
+
+    let report = run(input(postgres_profile(port), &behavior, 0));
+
+    assert_eq!(
+        check(&report, DiagnosticStep::Authentication).summary,
+        CheckSummary::Authenticated {
+            user: Some("app".to_string()),
+            server_version: Some("PostgreSQL 16.2".to_string()),
+        }
+    );
+    assert_eq!(
+        check(&report, DiagnosticStep::BasicPermissions).summary,
+        CheckSummary::PrivilegesWritable {
+            user: Some("app".to_string())
+        }
+    );
+}
+
+#[test]
+fn sign_in_without_user_or_version_leaves_them_unset() {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior::default());
+
+    let report = run(input(postgres_profile(port), &behavior, 0));
+
+    assert_eq!(
+        check(&report, DiagnosticStep::Authentication).summary,
+        CheckSummary::Authenticated {
+            user: None,
+            server_version: None,
+        }
+    );
+}
+
+fn sign_in_failure_fix(message: &'static str) -> (Option<SuggestedFix>, CheckResult) {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        connect_error: Some(match message {
+            "password authentication failed for user \"app\"" => {
+                || DbError::connection_failed("password authentication failed for user \"app\"")
+            }
+            "role \"app\" does not exist" => {
+                || DbError::connection_failed("role \"app\" does not exist")
+            }
+            "database \"orders\" does not exist" => {
+                || DbError::connection_failed("database \"orders\" does not exist")
+            }
+            _ => || DbError::connection_failed("Database or user does not exist"),
+        }),
+        ..Behavior::default()
+    });
+
+    let report = run(input(postgres_profile(port), &behavior, 0));
+    let authentication = check(&report, DiagnosticStep::Authentication).clone();
+    (authentication.suggested_fix, authentication)
+}
+
+#[test]
+fn rejected_sign_in_after_reachability_suggests_the_credentials() {
+    for message in [
+        "password authentication failed for user \"app\"",
+        "role \"app\" does not exist",
+        "Database or user does not exist",
+    ] {
+        let (fix, authentication) = sign_in_failure_fix(message);
+
+        assert_eq!(authentication.outcome, CheckOutcome::Failed, "{message}");
+        assert_eq!(fix, Some(SuggestedFix::CheckCredentials), "{message}");
+        assert!(
+            authentication
+                .details
+                .iter()
+                .all(|line| !line.contains(message)),
+            "{message}: {:?}",
+            authentication.details
+        );
+    }
+}
+
+#[test]
+fn a_missing_database_at_sign_in_suggests_the_database_name() {
+    let (fix, _) = sign_in_failure_fix("database \"orders\" does not exist");
+
+    assert_eq!(fix, Some(SuggestedFix::CheckDatabaseName));
+}
+
+#[test]
+fn a_connect_failure_that_is_not_a_rejection_after_reachability_still_suggests_credentials() {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        connect_error: Some(|| DbError::connection_failed("the handshake ended early")),
+        ..Behavior::default()
+    });
+
+    let report = run(input(postgres_profile(port), &behavior, 0));
+
+    assert_eq!(
+        check(&report, DiagnosticStep::Authentication).suggested_fix,
+        Some(SuggestedFix::CheckCredentials)
+    );
+}
+
+#[test]
+fn steps_that_did_not_run_or_are_unsupported_carry_no_duration() {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        connect_error: Some(|| DbError::auth_failed("password authentication failed")),
+        ..Behavior::default()
+    });
+
+    let report = run(input(postgres_profile(port), &behavior, 0));
+
+    for check in &report.checks {
+        if matches!(
+            check.outcome,
+            CheckOutcome::Skipped | CheckOutcome::NotSupported
+        ) {
+            assert_eq!(check.duration, None, "{:?}", check.step);
+        } else {
+            assert!(check.duration.is_some(), "{:?}", check.step);
+        }
+    }
 }

@@ -74,6 +74,32 @@ fn counts_of(results: &[CheckResult]) -> OutcomeCounts {
     counts
 }
 
+/// The duration a row shows.
+///
+/// A step that did not run, or that the driver does not support, took no time
+/// worth showing.
+pub(super) fn row_duration(result: &CheckResult) -> String {
+    if matches!(
+        result.outcome,
+        CheckOutcome::Skipped | CheckOutcome::NotSupported
+    ) {
+        return String::new();
+    }
+
+    result.duration.map(format_duration).unwrap_or_default()
+}
+
+/// The counts the running banner shows: what passed or needs attention. Steps
+/// that were skipped or are not supported are not progress, and the rest are
+/// the pending chip.
+pub(super) fn running_counts(finished: &[CheckResult]) -> OutcomeCounts {
+    OutcomeCounts {
+        skipped: 0,
+        not_supported: 0,
+        ..counts_of(finished)
+    }
+}
+
 /// The count chips under the summary: only the outcomes that occurred.
 fn count_chips(counts: OutcomeCounts, pending: usize) -> Vec<Badge> {
     let chip = |key_count: usize, label: String, tone: BadgeTone| {
@@ -293,7 +319,7 @@ impl ConnectionManagerWindow {
         banners: &BannerColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let counts = counts_of(&running.finished);
+        let counts = running_counts(&running.finished);
         let pending = DiagnosticStep::ALL
             .len()
             .saturating_sub(running.finished.len() + usize::from(running.current.is_some()));
@@ -427,7 +453,7 @@ impl ConnectionManagerWindow {
                     text.summary(&result.summary),
                     summary_color,
                     chip,
-                    result.duration.map(format_duration).unwrap_or_default(),
+                    row_duration(result),
                     tint,
                 )
             }
@@ -482,10 +508,11 @@ impl ConnectionManagerWindow {
                 ),
             )
             .child(
-                div()
-                    .w(ui(170.0))
-                    .flex_shrink_0()
-                    .child(Text::body(text.step_name(step)).color(name_color)),
+                div().w(ui(170.0)).flex_shrink_0().child(
+                    Text::body(text.step_name(step))
+                        .color(name_color)
+                        .font_weight(FontWeight::BOLD),
+                ),
             )
             .child(
                 div()
@@ -585,7 +612,7 @@ impl ConnectionManagerWindow {
                         .child(
                             AppIconElement::new(AppIcon::Info)
                                 .size(Heights::ICON_SM)
-                                .color(banners.info_fg),
+                                .color(edge),
                         )
                         .child(
                             div()

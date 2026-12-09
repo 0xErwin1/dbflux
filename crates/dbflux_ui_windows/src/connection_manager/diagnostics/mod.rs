@@ -13,9 +13,9 @@ mod view;
 mod tests;
 
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dbflux_app::diagnostics::{DiagnosticProgress, run_diagnostics};
+use dbflux_app::diagnostics::{DiagnosticProgress, cancelled_result, run_diagnostics};
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
     CancelToken, CheckResult, DiagnosticReport, DiagnosticStep, DiagnosticVerdict, LogErr,
@@ -40,12 +40,36 @@ enum RunMessage {
 /// A run in flight: the steps finished so far and the one being worked on.
 pub(super) struct RunningDiagnostics {
     profile_name: String,
+    driver_name: String,
     cancel: CancelToken,
     finished: Vec<CheckResult>,
     current: Option<DiagnosticStep>,
+    started: Instant,
 }
 
 impl RunningDiagnostics {
+    /// What Stop shows without waiting for the worker: the steps that
+    /// finished, and every other step skipped.
+    fn stopped_report(&self) -> DiagnosticReport {
+        let checks = DiagnosticStep::ALL
+            .iter()
+            .map(|step| {
+                self.finished
+                    .iter()
+                    .find(|result| result.step == *step)
+                    .cloned()
+                    .unwrap_or_else(|| cancelled_result(*step))
+            })
+            .collect();
+
+        DiagnosticReport {
+            profile_name: self.profile_name.clone(),
+            driver_name: self.driver_name.clone(),
+            checks,
+            total_duration: self.started.elapsed(),
+        }
+    }
+
     /// The step the header counts: the one running, else the next to start.
     fn step_number(&self) -> u8 {
         self.current
@@ -131,9 +155,11 @@ impl DiagnosticsState {
         let cancel = CancelToken::new();
         self.phase = DiagnosticsPhase::Running(RunningDiagnostics {
             profile_name: profile_name.to_string(),
+            driver_name: String::new(),
             cancel: cancel.clone(),
             finished: Vec::new(),
             current: None,
+            started: Instant::now(),
         });
         cancel
     }
@@ -190,6 +216,7 @@ impl ConnectionManagerWindow {
 
         let cancel = CancelToken::new();
         let profile_name = profile.name.clone();
+        let driver_name = driver.metadata().display_name.to_string();
         let input = self.app_state.read(cx).prepare_diagnostics_input(
             profile,
             driver,
@@ -203,9 +230,11 @@ impl ConnectionManagerWindow {
         self.form_focus = FormFocus::DiagStop;
         self.diagnostics.phase = DiagnosticsPhase::Running(RunningDiagnostics {
             profile_name,
+            driver_name,
             cancel: cancel.clone(),
             finished: Vec::new(),
             current: None,
+            started: Instant::now(),
         });
 
         let (sender, receiver) = mpsc::channel::<RunMessage>();
@@ -320,13 +349,24 @@ impl ConnectionManagerWindow {
         cx.notify();
     }
 
-    /// Stops a live run: the steps not yet started are reported as skipped and
-    /// the partial report still shows.
+    /// Stops a live run: the finished steps are kept, the step in flight and
+    /// the ones not yet started are reported as skipped, and the report shows
+    /// at once. The worker is not waited for: a step blocked on the network
+    /// ends on its own and closes what it opened, and what it reports after
+    /// this is ignored.
     pub(super) fn stop_diagnostics(&mut self, cx: &mut Context<Self>) {
-        if let DiagnosticsPhase::Running(running) = &self.diagnostics.phase {
-            running.cancel.cancel();
-            cx.notify();
-        }
+        let DiagnosticsPhase::Running(running) = &self.diagnostics.phase else {
+            return;
+        };
+
+        running.cancel.cancel();
+        let report = running.stopped_report();
+        self.diagnostics.phase = DiagnosticsPhase::Finished(FinishedDiagnostics {
+            report,
+            stopped: true,
+        });
+        self.keep_diagnostics_focus_valid();
+        cx.notify();
     }
 
     /// Cancels a live run and clears the report, for a form that starts over.

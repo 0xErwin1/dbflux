@@ -13,6 +13,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::super::keyboard_coverage_tests::open_manager;
 use super::super::{ActiveTab, ConnectionManagerWindow, FormFocus};
+use super::view::{row_duration, running_counts};
 use super::{DiagnosticsPhase, TabBadge, UiReportText};
 
 fn open_postgres_form(
@@ -673,4 +674,154 @@ fn diagnose_runs_against_the_form_and_shows_the_report(cx: &mut TestAppContext) 
         Some(DiagnosticVerdict::Failed),
         "the run ended with a report"
     );
+}
+
+#[test]
+fn signed_in_and_listed_text_read_like_the_english_fallback_without_unknown() {
+    let ui = UiReportText;
+    let english = EnglishReportText;
+    let authenticated =
+        |user: Option<&str>, server_version: Option<&str>| CheckSummary::Authenticated {
+            user: user.map(str::to_string),
+            server_version: server_version.map(str::to_string),
+        };
+
+    for summary in [
+        authenticated(Some("app"), Some("16.2")),
+        authenticated(Some("app"), None),
+        authenticated(None, Some("16.2")),
+        authenticated(None, None),
+        CheckSummary::MetadataListed { count: 0 },
+        CheckSummary::MetadataListed { count: 1 },
+        CheckSummary::MetadataListed { count: 7 },
+    ] {
+        let text = ui.summary(&summary);
+
+        assert_eq!(text, english.summary(&summary), "{summary:?}");
+        assert!(!text.contains("unknown"), "{summary:?}: {text}");
+    }
+
+    assert_eq!(ui.summary(&authenticated(None, None)), "Signed in");
+    assert_eq!(
+        ui.summary(&CheckSummary::MetadataListed { count: 1 }),
+        "Listed 1 object"
+    );
+}
+
+#[test]
+fn the_other_locales_translate_the_signed_in_and_listed_variants() {
+    for key in [
+        "connection_diagnostics.summary.authenticated.both",
+        "connection_diagnostics.summary.authenticated.user_only",
+        "connection_diagnostics.summary.authenticated.version_only",
+        "connection_diagnostics.summary.authenticated.neither",
+        "connection_diagnostics.summary.metadata_listed.one",
+        "connection_diagnostics.summary.metadata_listed.many",
+    ] {
+        for locale in ["en", "es", "pt_BR", "ko", "zh_Hans"] {
+            let text = dbflux_i18n::t!(key, locale = locale);
+            assert!(
+                !text.contains("connection_diagnostics."),
+                "{key} in {locale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rows_that_did_not_run_show_no_duration() {
+    let measured = Duration::from_millis(12);
+
+    for outcome in [CheckOutcome::Skipped, CheckOutcome::NotSupported] {
+        let result = CheckResult::new(
+            DiagnosticStep::Tls,
+            outcome,
+            CheckSummary::NotSupportedByDriver,
+        )
+        .with_duration(measured);
+
+        assert_eq!(row_duration(&result), "", "{outcome:?}");
+    }
+
+    let ran = CheckResult::new(
+        DiagnosticStep::Tls,
+        CheckOutcome::Passed,
+        CheckSummary::ConfigurationValid,
+    )
+    .with_duration(measured);
+    assert_eq!(row_duration(&ran), "12 ms");
+
+    let unmeasured = CheckResult::new(
+        DiagnosticStep::Tls,
+        CheckOutcome::Passed,
+        CheckSummary::ConfigurationValid,
+    );
+    assert_eq!(row_duration(&unmeasured), "");
+}
+
+#[test]
+fn the_running_counts_show_passed_and_failures_but_not_skipped() {
+    let skipped = CheckResult::new(
+        DiagnosticStep::TunnelAndProxy,
+        CheckOutcome::Skipped,
+        CheckSummary::NoTunnelOrProxy,
+    );
+    let unsupported = CheckResult::new(
+        DiagnosticStep::Tls,
+        CheckOutcome::NotSupported,
+        CheckSummary::NotSupportedByDriver,
+    );
+    let counts = running_counts(&[
+        passed(DiagnosticStep::Configuration),
+        skipped,
+        unsupported,
+        passed(DiagnosticStep::Dns),
+    ]);
+
+    assert_eq!(counts.passed, 2);
+    assert_eq!(counts.skipped, 0);
+    assert_eq!(counts.not_supported, 0);
+}
+
+#[gpui::test]
+fn stop_leaves_the_running_phase_even_when_the_worker_never_returns(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    let cancel = window.update(|_, cx| {
+        manager.update(cx, |manager, cx| {
+            let cancel = manager.diagnostics.show_running("shop-prod");
+            manager.apply_diagnostic_progress(
+                DiagnosticProgress::StepFinished(passed(DiagnosticStep::Configuration)),
+                cx,
+            );
+            manager.apply_diagnostic_progress(
+                DiagnosticProgress::StepStarted(DiagnosticStep::Tls),
+                cx,
+            );
+            cancel
+        })
+    });
+
+    window.update(|_, cx| manager.update(cx, |manager, cx| manager.stop_diagnostics(cx)));
+
+    assert!(cancel.is_cancelled());
+    window.update(|_, cx| {
+        let diagnostics = &manager.read(cx).diagnostics;
+        assert!(
+            !diagnostics.is_running(),
+            "Stop does not wait for the worker"
+        );
+
+        let report = diagnostics.report().expect("the stopped report is shown");
+        assert_eq!(report.checks.len(), DiagnosticStep::ALL.len());
+        assert_eq!(report.checks[0].outcome, CheckOutcome::Passed);
+        for check in &report.checks[1..] {
+            assert_eq!(check.outcome, CheckOutcome::Skipped, "{:?}", check.step);
+            assert_eq!(check.duration, None, "{:?}", check.step);
+        }
+        assert!(matches!(
+            &diagnostics.phase,
+            DiagnosticsPhase::Finished(finished) if finished.stopped
+        ));
+    });
 }

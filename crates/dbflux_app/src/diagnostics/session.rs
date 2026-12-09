@@ -1,11 +1,62 @@
 use std::time::{Duration, Instant};
 
 use dbflux_core::{
-    CheckOutcome, CheckResult, CheckSummary, ConnectionOverrides, DbError, DiagnosticProbe,
-    DiagnosticStep, SuggestedFix, WritePrivilege,
+    CheckOutcome, CheckResult, CheckSummary, Connection, ConnectionOverrides, DbError,
+    DiagnosticProbe, DiagnosticStep, ExecutionClassification, PrivilegeObservation, QueryRequest,
+    SuggestedFix, WritePrivilege,
 };
 
-use super::run::Run;
+use super::cancellable::{Interrupted, run_cancellable};
+use super::run::{Run, close_connection};
+
+/// Longest server version text the report shows.
+const VERSION_TEXT_LIMIT: usize = 80;
+
+/// What the live connection says about itself, read once after sign-in.
+pub(super) struct SessionFacts {
+    user: Option<String>,
+    server_version: Option<String>,
+    privileges: Option<Result<DiagnosticProbe<PrivilegeObservation>, DbError>>,
+}
+
+impl SessionFacts {
+    fn read(connection: &dyn Connection) -> Self {
+        let privileges = connection.diagnose_privileges();
+        let user = match &privileges {
+            Ok(DiagnosticProbe::Supported(observation)) => observation.user.clone(),
+            _ => None,
+        };
+
+        Self {
+            user,
+            server_version: read_server_version(connection),
+            privileges: Some(privileges),
+        }
+    }
+}
+
+/// The server version through the driver's own version query, as a metadata
+/// read. A driver without one, or a query that fails, leaves it unknown.
+fn read_server_version(connection: &dyn Connection) -> Option<String> {
+    let query = connection.version_query().ok()?;
+    let request =
+        QueryRequest::new(query).with_confirmed_ceiling(ExecutionClassification::Metadata);
+    let result = connection
+        .execute(&QueryRequest {
+            limit: Some(1),
+            ..request
+        })
+        .ok()?;
+
+    let text = result.rows.first()?.first()?.as_display_string();
+    let first_line = text.lines().next()?.trim();
+    (!first_line.is_empty()).then(|| {
+        first_line
+            .chars()
+            .take(VERSION_TEXT_LIMIT)
+            .collect::<String>()
+    })
+}
 
 /// Why the driver connect failed, as far as the report can tell.
 pub(super) struct ConnectFailure {
@@ -33,11 +84,42 @@ impl ConnectFailure {
         matches!(self.error, DbError::ObjectNotFound(_))
     }
 
-    fn suggested_fix(&self) -> SuggestedFix {
-        match self.error {
+    /// The server answered and refused the sign-in, as far as its message
+    /// says: drivers report that through the general connection error too.
+    fn is_sign_in_rejection(&self) -> bool {
+        const MARKERS: [&str; 6] = [
+            "authentication failed",
+            "password",
+            "access denied",
+            "login failed",
+            "permission denied",
+            "does not exist",
+        ];
+        let message = self.error.to_string().to_lowercase();
+        MARKERS.iter().any(|marker| message.contains(marker))
+    }
+
+    /// The server's answer names a missing database, not a missing user.
+    fn names_missing_database(&self) -> bool {
+        let message = self.error.to_string().to_lowercase();
+        let names_database = (message.contains("database") && message.contains("does not exist"))
+            || message.contains("unknown database");
+        names_database && !message.contains("user") && !message.contains("role")
+    }
+
+    /// `reachable` is whether the network step already reached the endpoint:
+    /// then a failed sign-in is the server's answer, not the network path.
+    fn suggested_fix(&self, reachable: bool) -> SuggestedFix {
+        match &self.error {
             DbError::AuthFailed(_) | DbError::PermissionDenied(_) => SuggestedFix::CheckCredentials,
             DbError::InvalidProfile(_) | DbError::ValueResolutionFailed(_) => {
                 SuggestedFix::CheckConfiguration
+            }
+            DbError::ConnectionFailed(_) if self.names_missing_database() => {
+                SuggestedFix::CheckDatabaseName
+            }
+            DbError::ConnectionFailed(_) if reachable || self.is_sign_in_rejection() => {
+                SuggestedFix::CheckCredentials
             }
             DbError::ConnectionFailed(_) | DbError::Timeout | DbError::IoError(_) => {
                 SuggestedFix::CheckNetworkPath
@@ -65,6 +147,33 @@ fn error_result(
     .with_fix(fix)
 }
 
+/// A rejected sign-in: the summary carries the driver's message, the details
+/// what the driver added to it and what the earlier steps established.
+fn sign_in_failure(error: &DbError, fix: SuggestedFix, reachable: bool) -> CheckResult {
+    let message = error.to_string();
+    let mut details = Vec::new();
+
+    if let Some(formatted) = error.formatted() {
+        for line in [&formatted.detail, &formatted.hint].into_iter().flatten() {
+            if *line != message {
+                details.push(line.clone());
+            }
+        }
+    }
+
+    if reachable {
+        details.push("The server was reachable, so it answered the sign-in itself.".to_string());
+    }
+
+    CheckResult::new(
+        DiagnosticStep::Authentication,
+        CheckOutcome::Failed,
+        CheckSummary::Error { message },
+    )
+    .with_details(details)
+    .with_fix(fix)
+}
+
 fn skipped_needs_sign_in(step: DiagnosticStep) -> CheckResult {
     CheckResult::new(
         step,
@@ -84,6 +193,7 @@ fn not_supported(step: DiagnosticStep) -> CheckResult {
 impl Run {
     /// Connects once, the first time a step needs the session. Only the
     /// driver connect is attempted here; the pipeline already ran.
+    #[allow(clippy::result_large_err)]
     fn ensure_connected(&mut self) {
         if self.connect_attempted {
             return;
@@ -103,36 +213,61 @@ impl Run {
         }
 
         let password = self.password();
-        let connected = if self.used_pipeline {
-            self.driver
-                .connect_with_overrides(&profile, &ConnectionOverrides::new(password))
-        } else {
-            self.driver
-                .connect_with_secrets(&profile, password.as_ref(), self.ssh_secret.as_ref())
-        };
+        let driver = self.driver.clone();
+        let ssh_secret = self.ssh_secret.clone();
+        let used_pipeline = self.used_pipeline;
+
+        let connected = run_cancellable(
+            &self.cancel.clone(),
+            move || {
+                if used_pipeline {
+                    driver.connect_with_overrides(&profile, &ConnectionOverrides::new(password))
+                } else {
+                    driver.connect_with_secrets(&profile, password.as_ref(), ssh_secret.as_ref())
+                }
+            },
+            |connected| {
+                if let Ok(mut connection) = connected {
+                    close_connection(&mut connection);
+                }
+            },
+        );
 
         match connected {
-            Ok(connection) => self.connection = Some(connection),
-            Err(error) => self.connect_failure = Some(ConnectFailure { error }),
+            Ok(Ok(connection)) => self.connection = Some(connection),
+            Ok(Err(error)) => self.connect_failure = Some(ConnectFailure { error }),
+            Err(Interrupted::WorkerLost) => {
+                self.connect_failure = Some(ConnectFailure {
+                    error: DbError::connection_failed("The driver connect ended unexpectedly."),
+                });
+            }
+            Err(interrupted) => self.note_interrupted(interrupted),
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn load_schema(&mut self) {
-        if self.schema.is_some() {
+        if self.schema.is_some() || self.connection.is_none() {
             return;
         }
-        if let Some(connection) = &self.connection {
-            self.schema = Some(connection.schema());
+        self.schema = self.on_connection(|connection| connection.schema());
+    }
+
+    /// The user and server version, read once the sign-in succeeded.
+    fn load_session_facts(&mut self) {
+        if self.session_facts.is_none() {
+            self.session_facts = self.on_connection(SessionFacts::read);
         }
     }
 
     // --- 5. TLS ---
 
+    #[allow(clippy::result_large_err)]
     pub(super) fn check_tls(&mut self) -> CheckResult {
         let step = DiagnosticStep::Tls;
         self.ensure_connected();
 
-        let Some(connection) = &self.connection else {
+        if self.connection.is_none() {
             return match &self.connect_failure {
                 Some(failure) if failure.is_tls() => error_result(
                     step,
@@ -142,9 +277,13 @@ impl Run {
                 ),
                 _ => skipped_needs_sign_in(step),
             };
+        }
+
+        let Some(probe) = self.on_connection(|connection| connection.diagnose_tls()) else {
+            return skipped_needs_sign_in(step);
         };
 
-        match connection.diagnose_tls() {
+        match probe {
             Ok(DiagnosticProbe::NotSupported) => not_supported(step),
             Ok(DiagnosticProbe::Supported(observation)) if observation.encrypted => {
                 CheckResult::new(
@@ -175,23 +314,25 @@ impl Run {
         let step = DiagnosticStep::Authentication;
 
         if self.connection.is_some() {
+            self.load_session_facts();
+            let (user, server_version) = self
+                .session_facts
+                .as_ref()
+                .map(|facts| (facts.user.clone(), facts.server_version.clone()))
+                .unwrap_or_default();
+
             return CheckResult::new(
                 step,
                 CheckOutcome::Passed,
                 CheckSummary::Authenticated {
-                    user: None,
-                    server_version: None,
+                    user,
+                    server_version,
                 },
             );
         }
 
         if let Some(error) = &self.pending_sign_in_error {
-            return error_result(
-                step,
-                CheckOutcome::Failed,
-                error,
-                SuggestedFix::CheckCredentials,
-            );
+            return sign_in_failure(error, SuggestedFix::CheckCredentials, self.reachable);
         }
 
         match &self.connect_failure {
@@ -207,11 +348,10 @@ impl Run {
                 "The server answered the sign-in far enough to report the database as missing."
                     .to_string(),
             ]),
-            Some(failure) => error_result(
-                step,
-                CheckOutcome::Failed,
+            Some(failure) => sign_in_failure(
                 &failure.error,
-                failure.suggested_fix(),
+                failure.suggested_fix(self.reachable),
+                self.reachable,
             ),
             None => skipped_needs_sign_in(step),
         }
@@ -254,11 +394,20 @@ impl Run {
 
     pub(super) fn check_permissions(&mut self) -> CheckResult {
         let step = DiagnosticStep::BasicPermissions;
-        let Some(connection) = &self.connection else {
+        if self.connection.is_none() {
+            return skipped_needs_sign_in(step);
+        }
+
+        self.load_session_facts();
+        let Some(privileges) = self
+            .session_facts
+            .as_mut()
+            .and_then(|facts| facts.privileges.take())
+        else {
             return skipped_needs_sign_in(step);
         };
 
-        let observation = match connection.diagnose_privileges() {
+        let observation = match privileges {
             Ok(DiagnosticProbe::NotSupported) => return not_supported(step),
             Ok(DiagnosticProbe::Supported(observation)) => observation,
             Err(DbError::PermissionDenied(error)) => {
@@ -332,17 +481,27 @@ impl Run {
 
     // --- 10. Safe query ---
 
+    #[allow(clippy::result_large_err)]
     pub(super) fn check_safe_query(&mut self) -> CheckResult {
         let step = DiagnosticStep::SafeQuery;
-        let Some(connection) = &self.connection else {
+        if self.connection.is_none() {
             return skipped_needs_sign_in(step);
-        };
+        }
 
         let attempts = self.settings.ping_attempts.max(1);
-        let mut latencies = Vec::with_capacity(attempts);
-        for _ in 0..attempts {
-            let started = Instant::now();
-            if let Err(error) = connection.ping() {
+        let pinged = self.on_connection(move |connection| {
+            let mut latencies = Vec::with_capacity(attempts);
+            for _ in 0..attempts {
+                let started = Instant::now();
+                connection.ping()?;
+                latencies.push(started.elapsed());
+            }
+            Ok::<_, DbError>(latencies)
+        });
+
+        let latencies = match pinged {
+            Some(Ok(latencies)) => latencies,
+            Some(Err(error)) => {
                 return error_result(
                     step,
                     CheckOutcome::Failed,
@@ -350,8 +509,8 @@ impl Run {
                     SuggestedFix::CheckNetworkPath,
                 );
             }
-            latencies.push(started.elapsed());
-        }
+            None => return skipped_needs_sign_in(step),
+        };
 
         let total: Duration = latencies.iter().sum();
         let latency = total / attempts as u32;

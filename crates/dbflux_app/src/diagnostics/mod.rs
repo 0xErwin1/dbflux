@@ -9,6 +9,7 @@
 //! effects) and never writes to the database: every probe is a read.
 
 mod access;
+mod cancellable;
 mod config;
 mod endpoint;
 mod input;
@@ -25,6 +26,7 @@ use dbflux_core::{CancelToken, CheckResult, DiagnosticReport, DiagnosticStep};
 
 pub use endpoint::access_endpoint;
 pub use input::{AccessEndpoint, DiagnosticsInput};
+pub use run::cancelled_result;
 
 /// How many times the safe-query step pings the server.
 const PING_ATTEMPTS: usize = 3;
@@ -67,8 +69,11 @@ impl Default for RunSettings {
 
 /// Runs every diagnostic step and returns the report.
 ///
-/// `cancel` is checked before each step; once it is set the remaining steps
-/// are reported as skipped and the report is still returned. `on_progress`
+/// `cancel` is checked before each step and while a step waits on the network
+/// (connect, tunnel, probes, pings); once it is set the step in flight and the
+/// remaining steps are reported as skipped and the report is still returned.
+/// Work that cannot be interrupted finishes on a helper thread that closes
+/// what it produced. `on_progress`
 /// sees `StepStarted` and `StepFinished` for each step in order (a skipped
 /// step only gets `StepFinished`). The connection and any tunnel opened for the
 /// run are closed before this returns.

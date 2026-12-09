@@ -134,11 +134,24 @@ impl ReportText for UiReportText {
             CheckSummary::Authenticated {
                 user,
                 server_version,
-            } => dbflux_i18n::t!(
-                "connection_diagnostics.summary.authenticated",
-                user = or_unknown(user),
-                server_version = or_unknown(server_version)
-            ),
+            } => match (user, server_version) {
+                (Some(user), Some(server_version)) => dbflux_i18n::t!(
+                    "connection_diagnostics.summary.authenticated.both",
+                    user = user.as_str(),
+                    server_version = server_version.as_str()
+                ),
+                (Some(user), None) => dbflux_i18n::t!(
+                    "connection_diagnostics.summary.authenticated.user_only",
+                    user = user.as_str()
+                ),
+                (None, Some(server_version)) => dbflux_i18n::t!(
+                    "connection_diagnostics.summary.authenticated.version_only",
+                    server_version = server_version.as_str()
+                ),
+                (None, None) => {
+                    dbflux_i18n::t!("connection_diagnostics.summary.authenticated.neither")
+                }
+            },
             CheckSummary::DatabaseSelected { database } => dbflux_i18n::t!(
                 "connection_diagnostics.summary.database_selected",
                 database = database.as_str()
@@ -154,8 +167,11 @@ impl ReportText for UiReportText {
             CheckSummary::PrivilegesUnknown => {
                 dbflux_i18n::t!("connection_diagnostics.summary.privileges_unknown")
             }
+            CheckSummary::MetadataListed { count: 1 } => {
+                dbflux_i18n::t!("connection_diagnostics.summary.metadata_listed.one")
+            }
             CheckSummary::MetadataListed { count } => dbflux_i18n::t!(
-                "connection_diagnostics.summary.metadata_listed",
+                "connection_diagnostics.summary.metadata_listed.many",
                 count = count
             ),
             CheckSummary::QueryAnswered { latency } => dbflux_i18n::t!(

@@ -192,3 +192,30 @@ fn redact_text_keeps_ordinary_text() {
     assert_eq!(redact_text("password="), "password=");
     assert_eq!(redact_text("no pairs here"), "no pairs here");
 }
+
+#[test]
+fn signed_in_text_omits_the_fields_that_are_unknown() {
+    let text = |user: Option<&str>, server_version: Option<&str>| {
+        EnglishReportText.summary(&CheckSummary::Authenticated {
+            user: user.map(str::to_string),
+            server_version: server_version.map(str::to_string),
+        })
+    };
+
+    assert_eq!(
+        text(Some("app"), Some("16.2")),
+        "Signed in as app on server 16.2"
+    );
+    assert_eq!(text(Some("app"), None), "Signed in as app");
+    assert_eq!(text(None, Some("16.2")), "Signed in on server 16.2");
+    assert_eq!(text(None, None), "Signed in");
+}
+
+#[test]
+fn listed_objects_text_agrees_with_the_count() {
+    let text = |count| EnglishReportText.summary(&CheckSummary::MetadataListed { count });
+
+    assert_eq!(text(0), "Listed 0 objects");
+    assert_eq!(text(1), "Listed 1 object");
+    assert_eq!(text(12), "Listed 12 objects");
+}

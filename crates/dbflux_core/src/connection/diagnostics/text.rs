@@ -114,11 +114,12 @@ impl ReportText for EnglishReportText {
             CheckSummary::Authenticated {
                 user,
                 server_version,
-            } => format!(
-                "Signed in as {} on server {}",
-                or_unknown(user),
-                or_unknown(server_version)
-            ),
+            } => match (user, server_version) {
+                (Some(user), Some(version)) => format!("Signed in as {user} on server {version}"),
+                (Some(user), None) => format!("Signed in as {user}"),
+                (None, Some(version)) => format!("Signed in on server {version}"),
+                (None, None) => "Signed in".to_string(),
+            },
             CheckSummary::DatabaseSelected { database } => format!("Using database {database}"),
             CheckSummary::PrivilegesWritable { user } => {
                 format!("{} can write", or_unknown(user))
@@ -129,6 +130,7 @@ impl ReportText for EnglishReportText {
             CheckSummary::PrivilegesUnknown => {
                 "Write privileges could not be determined".to_string()
             }
+            CheckSummary::MetadataListed { count: 1 } => "Listed 1 object".to_string(),
             CheckSummary::MetadataListed { count } => format!("Listed {count} objects"),
             CheckSummary::QueryAnswered { latency } => {
                 format!("Query answered in {}", milliseconds(*latency))

@@ -10,9 +10,10 @@ use dbflux_core::{
 };
 
 use super::access::{AccessRequest, PipelineRun, open_access, run_pipeline_deferred};
+use super::cancellable::{Interrupted, run_cancellable};
 use super::config::{access_kind_of, validate_profile};
 use super::network::{connect_first_reachable, resolve_with_timeout};
-use super::session::ConnectFailure;
+use super::session::{ConnectFailure, SessionFacts};
 use super::{AccessEndpoint, DiagnosticProgress, DiagnosticsInput, RunSettings};
 
 /// Why the remaining steps are skipped after a failure.
@@ -47,6 +48,22 @@ pub(super) struct Run {
     pub(super) connect_failure: Option<ConnectFailure>,
     pub(super) connect_attempted: bool,
     pub(super) schema: Option<Result<dbflux_core::SchemaSnapshot, DbError>>,
+    pub(super) session_facts: Option<SessionFacts>,
+    /// The reachability step connected to the endpoint, so a later sign-in
+    /// failure comes from the server, not from the network path.
+    pub(super) reachable: bool,
+    /// A blocking step was abandoned because the run was stopped.
+    interrupted: bool,
+}
+
+/// The report row of a step the user's Stop kept from finishing.
+pub fn cancelled_result(step: DiagnosticStep) -> CheckResult {
+    CheckResult::new(
+        step,
+        CheckOutcome::Skipped,
+        CheckSummary::SkippedEarlierStepFailed,
+    )
+    .with_details(vec!["The diagnostic run was cancelled.".to_string()])
 }
 
 pub(super) fn run(
@@ -65,12 +82,7 @@ pub(super) fn run(
 
     for step in DiagnosticStep::ALL {
         let result = if cancel.is_cancelled() {
-            CheckResult::new(
-                step,
-                CheckOutcome::Skipped,
-                CheckSummary::SkippedEarlierStepFailed,
-            )
-            .with_details(vec!["The diagnostic run was cancelled.".to_string()])
+            cancelled_result(step)
         } else if let Some(blocker) = blocker {
             let summary = match blocker {
                 Blocker::EarlierStepFailed => CheckSummary::SkippedEarlierStepFailed,
@@ -80,7 +92,18 @@ pub(super) fn run(
         } else {
             on_progress(DiagnosticProgress::StepStarted(step));
             let step_started = Instant::now();
-            run.execute(step).with_duration(step_started.elapsed())
+            let result = run.execute(step);
+
+            if run.interrupted {
+                cancelled_result(step)
+            } else if matches!(
+                result.outcome,
+                CheckOutcome::Skipped | CheckOutcome::NotSupported
+            ) {
+                result
+            } else {
+                result.with_duration(step_started.elapsed())
+            }
         };
 
         if result.outcome == CheckOutcome::Failed {
@@ -129,6 +152,48 @@ impl Run {
             connect_failure: None,
             connect_attempted: false,
             schema: None,
+            session_facts: None,
+            reachable: false,
+            interrupted: false,
+        }
+    }
+
+    /// Records why a blocking step ended without a value.
+    pub(super) fn note_interrupted(&mut self, interrupted: Interrupted) {
+        if interrupted == Interrupted::Cancelled {
+            self.interrupted = true;
+        }
+    }
+
+    /// Runs blocking `work` against the session connection on a helper thread
+    /// while watching for Stop. `None` when there is no connection, the run
+    /// was stopped (the connection then closes when the work returns) or the
+    /// helper was lost.
+    pub(super) fn on_connection<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&dyn Connection) -> T + Send + 'static,
+    ) -> Option<T> {
+        let connection = self.connection.take()?;
+        let cancel = self.cancel.clone();
+
+        let outcome = run_cancellable(
+            &cancel,
+            move || {
+                let value = work(&*connection);
+                (connection, value)
+            },
+            |(mut connection, _value)| close_connection(&mut connection),
+        );
+
+        match outcome {
+            Ok((connection, value)) => {
+                self.connection = Some(connection);
+                Some(value)
+            }
+            Err(interrupted) => {
+                self.note_interrupted(interrupted);
+                None
+            }
         }
     }
 
@@ -294,7 +359,24 @@ impl Run {
             return Self::not_applicable(step, "This profile has no network host to resolve.");
         };
 
-        match resolve_with_timeout(&host, port, self.settings.dns_timeout) {
+        let timeout = self.settings.dns_timeout;
+        let resolved = {
+            let host = host.clone();
+            run_cancellable(
+                &self.cancel,
+                move || resolve_with_timeout(&host, port, timeout),
+                drop,
+            )
+        };
+        let resolved = match resolved {
+            Ok(resolved) => resolved,
+            Err(interrupted) => {
+                self.note_interrupted(interrupted);
+                return Self::not_applicable(step, "The lookup did not finish.");
+            }
+        };
+
+        match resolved {
             Ok(addresses) => {
                 let listed = addresses.iter().map(|a| a.ip().to_string()).collect();
                 self.addresses = addresses;
@@ -342,7 +424,23 @@ impl Run {
             );
         };
 
-        match open_access(&manager, &request, &self.cancel) {
+        let opened = {
+            let token = self.cancel.clone();
+            run_cancellable(
+                &self.cancel,
+                move || open_access(&manager, &request, &token),
+                drop,
+            )
+        };
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(interrupted) => {
+                self.note_interrupted(interrupted);
+                return Self::not_applicable(step, "Opening the access did not finish.");
+            }
+        };
+
+        match opened {
             Ok(handle) => {
                 let detail = format!("Local endpoint 127.0.0.1:{}", handle.local_port());
                 self.access_handle = Some(handle);
@@ -387,15 +485,32 @@ impl Run {
             return Self::not_applicable(step, "This profile has no network address to reach.");
         }
 
-        match connect_first_reachable(&addresses, self.settings.reachability_timeout) {
-            Ok((address, latency)) => CheckResult::new(
-                step,
-                CheckOutcome::Passed,
-                CheckSummary::Reachable {
-                    address: address.to_string(),
-                    latency,
-                },
-            ),
+        let timeout = self.settings.reachability_timeout;
+        let reached = run_cancellable(
+            &self.cancel,
+            move || connect_first_reachable(&addresses, timeout),
+            drop,
+        );
+        let reached = match reached {
+            Ok(reached) => reached,
+            Err(interrupted) => {
+                self.note_interrupted(interrupted);
+                return Self::not_applicable(step, "The connection attempt did not finish.");
+            }
+        };
+
+        match reached {
+            Ok((address, latency)) => {
+                self.reachable = true;
+                CheckResult::new(
+                    step,
+                    CheckOutcome::Passed,
+                    CheckSummary::Reachable {
+                        address: address.to_string(),
+                        latency,
+                    },
+                )
+            }
             Err(message) => Self::failed(step, message, SuggestedFix::CheckNetworkPath),
         }
     }
@@ -404,11 +519,15 @@ impl Run {
 
     /// Closes the connection, then the tunnel.
     fn close(&mut self) {
-        if let Some(mut connection) = self.connection.take()
-            && let Err(error) = connection.close()
-        {
-            log::warn!("Diagnostics could not close the probe connection: {error}");
+        if let Some(mut connection) = self.connection.take() {
+            close_connection(&mut connection);
         }
         self.access_handle = None;
+    }
+}
+
+pub(super) fn close_connection(connection: &mut Box<dyn Connection>) {
+    if let Err(error) = connection.close() {
+        log::warn!("Diagnostics could not close the probe connection: {error}");
     }
 }
