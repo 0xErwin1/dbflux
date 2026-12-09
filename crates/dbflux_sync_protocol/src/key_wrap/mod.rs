@@ -24,13 +24,16 @@ pub enum KeyRecipient {
     Recovery,
 }
 
-// serde ignores unknown fields on a unit variant of an internally tagged enum, so
-// the wire form uses a struct variant, which `deny_unknown_fields` does reject.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum RecipientWire {
-    Device { device_id: DeviceId },
-    Recovery {},
+// The wire form has no unit variant: serde ignores unknown fields on a unit
+// variant of an internally tagged enum, and a struct variant rejects them.
+object_enum! {
+    #[derive(Clone)]
+    enum RecipientWire {
+        Device {
+            device_id: DeviceId,
+        },
+        Recovery {},
+    }
 }
 
 impl From<RecipientWire> for KeyRecipient {
@@ -51,18 +54,19 @@ impl From<KeyRecipient> for RecipientWire {
     }
 }
 
-/// A signed key wrap.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeyWrap {
-    pub key_id: KeyId,
-    pub purpose: KeyPurpose,
-    pub recipient: KeyRecipient,
-    pub identity_seq: u64,
-    pub identity_head: Hash,
-    pub sender: DeviceId,
-    pub wrapped: WrappedKey,
-    pub signature: Signature,
+object_struct! {
+    /// A signed key wrap.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct KeyWrap {
+        pub key_id: KeyId,
+        pub purpose: KeyPurpose,
+        pub recipient: KeyRecipient,
+        pub identity_seq: u64,
+        pub identity_head: Hash,
+        pub sender: DeviceId,
+        pub wrapped: WrappedKey,
+        pub signature: Signature,
+    }
 }
 
 /// A key wrap before its signature exists.
@@ -144,7 +148,10 @@ impl KeyWrap {
         }
     }
 
-    /// The wrapped key is within the 1 KiB limit.
+    /// Shape only: a success says nothing about sender authorization. A
+    /// recipient must separately verify `identity_head`, that `sender` is an
+    /// active device at `identity_seq`, that `key_id` was introduced with this
+    /// `purpose` and is not retired, and the signature.
     pub fn validate(&self) -> Result<(), Error> {
         self.fields().validate()
     }

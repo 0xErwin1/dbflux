@@ -1,5 +1,11 @@
-//! Byte-string newtypes. All travel as standard base64 with padding and are
-//! length-checked on deserialize. They hold public values only.
+//! Byte-string newtypes. All travel as standard base64 with padding and hold
+//! public values only.
+//!
+//! The fixed-length wrappers ([`Nonce`], [`Signature`], [`PublicKey`], [`Hash`])
+//! reject a wrong length while deserializing. The variable-length ones
+//! ([`Ciphertext`], [`WrappedKey`]) decode any length, including empty: their
+//! bounds are rules of the message that carries them, so a caller must run that
+//! message's `validate()` to enforce them (README "Records" and "Limits").
 
 use std::fmt;
 

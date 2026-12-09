@@ -11,8 +11,8 @@ use super::{
 use crate::{
     DeviceId, Error, Hash, KeyId,
     test_support::{
-        account, be64, bei64, cat, device, hash, hex_of, key_id, public_key, signature, string,
-        uuid, uuid_bytes,
+        account, be64, bei64, cat, device, hash, hex_of, key_id, positional, public_key, signature,
+        string, uuid, uuid_bytes, wire,
     },
 };
 
@@ -581,6 +581,48 @@ fn a_recovery_signer_with_extra_fields_is_rejected() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn identity_messages_reject_positional_json_arrays() {
+    let device = device_entry();
+    let device_array = positional(vec![
+        wire(&device.device_id),
+        wire(&device.sign_public),
+        wire(&device.kem_public),
+        wire(&device.role),
+    ]);
+    assert!(serde_json::from_str::<DeviceEntry>(&device_array).is_err());
+
+    let nested_device = format!("{{\"type\":\"add_device\",\"device\":{device_array}}}");
+    assert!(serde_json::from_str::<IdentityOp>(&nested_device).is_err());
+
+    let op_array = positional(vec![wire("add_device"), device_array]);
+    assert!(serde_json::from_str::<IdentityOp>(&op_array).is_err());
+
+    let signer_array = positional(vec![wire("recovery")]);
+    assert!(serde_json::from_str::<Signer>(&signer_array).is_err());
+    let device_signer_array = positional(vec![wire("device"), wire(&device.device_id)]);
+    assert!(serde_json::from_str::<Signer>(&device_signer_array).is_err());
+
+    let value = genesis();
+    let entry_array = positional(vec![
+        value.seq.to_string(),
+        wire(&value.prev),
+        wire(&value.signer),
+        value.created_at_ms.to_string(),
+        wire(&value.op),
+        wire(&value.signature),
+    ]);
+    assert!(serde_json::from_str::<IdentityEntry>(&entry_array).is_err());
+
+    let retire = "{\"type\":\"retire_key\",\"key_id\":\"33333333-3333-3333-3333-333333333333\"}";
+    let retire_array = positional(vec![wire("retire_key"), wire(&key_id())]);
+    let op_in_entry = entry_json(2, PREV_JSON, SIGNER_DEVICE_JSON, &retire_array);
+    assert!(serde_json::from_str::<IdentityEntry>(&op_in_entry).is_err());
+
+    let signer_in_entry = entry_json(2, PREV_JSON, &signer_array, retire);
+    assert!(serde_json::from_str::<IdentityEntry>(&signer_in_entry).is_err());
 }
 
 fn revoke(last_feed_seq: u64) -> IdentityEntry {

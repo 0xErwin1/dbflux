@@ -10,8 +10,8 @@ use crate::{
     DeviceId, Error, KeyPurpose, WrappedKey,
     limits::MAX_WRAPPED_KEY_BYTES,
     test_support::{
-        account, be64, bytes, cat, device, hash, hex_of, key_id, signature, string, uuid,
-        uuid_bytes,
+        account, be64, bytes, cat, device, hash, hex_of, key_id, positional, signature, string,
+        uuid, uuid_bytes, wire,
     },
 };
 
@@ -64,17 +64,17 @@ fn signature_input_vector_for_a_device_recipient() {
 }
 
 #[test]
-fn signature_input_vector_for_the_recovery_recipient_and_audit_purpose() {
+fn signature_input_vector_for_the_recovery_recipient_and_records_purpose() {
     let value = KeyWrap {
         recipient: KeyRecipient::Recovery,
-        purpose: KeyPurpose::Audit,
+        purpose: KeyPurpose::Records,
         ..wrap()
     };
     let expected = cat(vec![
         string("dbflux-sync/v1/key-wrap-sig"),
         uuid_bytes(0x11),
         uuid_bytes(0x33),
-        vec![2],
+        vec![1],
         vec![2],
         be64(5),
         vec![0x99; 32],
@@ -232,6 +232,36 @@ fn json_rejects_unknown_fields_recipients_and_purposes() {
 
     let bad_wrapped = WRAP_JSON.replacen("3d3d3d3d3d0=", "3d3d3d3d3d0", 1);
     assert!(serde_json::from_str::<KeyWrap>(&bad_wrapped).is_err());
+}
+
+#[test]
+fn json_rejects_positional_arrays() {
+    let value = wrap();
+    let recipient_array = positional(vec![wire("device"), wire(&DeviceId::new(uuid(0x55)))]);
+    assert!(serde_json::from_str::<KeyRecipient>(&recipient_array).is_err());
+    assert!(serde_json::from_str::<KeyRecipient>(&positional(vec![wire("recovery")])).is_err());
+
+    let wrap_array = positional(vec![
+        wire(&value.key_id),
+        wire(&value.purpose),
+        recipient_array.clone(),
+        value.identity_seq.to_string(),
+        wire(&value.identity_head),
+        wire(&value.sender),
+        wire(&value.wrapped),
+        wire(&value.signature),
+    ]);
+    assert!(serde_json::from_str::<KeyWrap>(&wrap_array).is_err());
+
+    let recipient_object = wire(&value.recipient);
+    let nested = WRAP_JSON.replacen(&recipient_object, &recipient_array, 1);
+    assert_ne!(nested, WRAP_JSON);
+    assert!(serde_json::from_str::<KeyWrap>(&nested).is_err());
+    assert_eq!(
+        serde_json::from_str::<KeyWrap>(WRAP_JSON).unwrap(),
+        value,
+        "the object form still parses"
+    );
 }
 
 fn bytes_from(start: u8, len: u8) -> Vec<u8> {

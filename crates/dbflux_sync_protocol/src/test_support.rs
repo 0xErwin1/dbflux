@@ -79,3 +79,14 @@ pub(crate) fn public_key(byte: u8) -> PublicKey {
 pub(crate) fn hex_of(value: &[u8]) -> String {
     hex::encode(value)
 }
+
+/// One value in its JSON wire form.
+pub(crate) fn wire<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).expect("a wire value serializes")
+}
+
+/// The values of one message in declaration order, as a positional JSON array
+/// the wire format does not allow.
+pub(crate) fn positional(values: Vec<String>) -> String {
+    format!("[{}]", values.join(","))
+}

@@ -19,6 +19,9 @@
 //! ```
 
 #[macro_use]
+mod wire;
+
+#[macro_use]
 mod numeric;
 mod validate;
 

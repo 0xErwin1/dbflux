@@ -42,6 +42,9 @@ pub enum Error {
     #[error("prev must not be 32 zero bytes after the first entry")]
     PrevZeroAfterFirst,
 
+    #[error("a head with seq 0 is the empty feed, so its hash must be 32 zero bytes")]
+    EmptyFeedHeadHashNotZero,
+
     #[error("{field} {value} is not below 2^53")]
     IntegerOutOfRange { field: &'static str, value: u64 },
 

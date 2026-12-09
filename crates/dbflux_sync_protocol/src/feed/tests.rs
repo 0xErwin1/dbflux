@@ -11,15 +11,15 @@ use crate::{
     encoding::labels,
     limits::MAX_RECORDS_PER_COMMIT,
     test_support::{
-        account, be32, be64, bei64, cat, device, hash, hex_of, key_id, nonce, signature, string,
-        uuid, uuid_bytes,
+        account, be32, be64, bei64, cat, device, hash, hex_of, key_id, nonce, positional,
+        signature, string, uuid, uuid_bytes, wire,
     },
 };
 
-fn reference(collection: &str, id: u8, version: u64) -> RecordRef {
+fn record_ref(collection: &str, record_id_byte: u8, version: u64) -> RecordRef {
     RecordRef {
         collection: CollectionName::new(collection).unwrap(),
-        record_id: RecordId::new(uuid(id)),
+        record_id: RecordId::new(uuid(record_id_byte)),
         version,
         envelope_hash: hash(0x77),
     }
@@ -33,7 +33,10 @@ fn commit() -> Commit {
         identity_head: hash(0x99),
         device_id: device(),
         created_at_ms: -7,
-        records: vec![reference("snippet", 0x22, 3), reference("secret", 0x23, 1)],
+        records: vec![
+            record_ref("snippet", 0x22, 3),
+            record_ref("secret", 0x23, 1),
+        ],
         signature: signature(),
     }
 }
@@ -104,11 +107,11 @@ fn commit_hash_input_vector() {
 
 #[test]
 fn commit_labels_differ_from_record_labels() {
-    let sig = commit().signature_input(&account()).unwrap();
+    let signature_input = commit().signature_input(&account()).unwrap();
     let hash_input = commit().hash_input(&account()).unwrap();
-    assert!(sig.starts_with(&string(labels::COMMIT_SIG)));
+    assert!(signature_input.starts_with(&string(labels::COMMIT_SIG)));
     assert!(hash_input.starts_with(&string(labels::COMMIT_HASH)));
-    assert_ne!(sig[..29], hash_input[..29]);
+    assert_ne!(signature_input[..29], hash_input[..29]);
 }
 
 #[test]
@@ -126,33 +129,33 @@ fn changing_any_field_changes_the_signature_input() {
     let base = commit().signature_input(&account()).unwrap();
     let mut variants = Vec::new();
 
-    let mut c = commit();
-    c.seq = 3;
-    variants.push(c);
-    let mut c = commit();
-    c.prev = hash(0x89);
-    variants.push(c);
-    let mut c = commit();
-    c.identity_seq = 6;
-    variants.push(c);
-    let mut c = commit();
-    c.identity_head = hash(0x9a);
-    variants.push(c);
-    let mut c = commit();
-    c.device_id = crate::DeviceId::new(uuid(0x45));
-    variants.push(c);
-    let mut c = commit();
-    c.created_at_ms = 0;
-    variants.push(c);
-    let mut c = commit();
-    c.records[0].version = 4;
-    variants.push(c);
-    let mut c = commit();
-    c.records[1].envelope_hash = hash(0x78);
-    variants.push(c);
-    let mut c = commit();
-    c.records.reverse();
-    variants.push(c);
+    let mut other_seq = commit();
+    other_seq.seq = 3;
+    variants.push(other_seq);
+    let mut other_prev = commit();
+    other_prev.prev = hash(0x89);
+    variants.push(other_prev);
+    let mut other_identity_seq = commit();
+    other_identity_seq.identity_seq = 6;
+    variants.push(other_identity_seq);
+    let mut other_identity_head = commit();
+    other_identity_head.identity_head = hash(0x9a);
+    variants.push(other_identity_head);
+    let mut other_device = commit();
+    other_device.device_id = crate::DeviceId::new(uuid(0x45));
+    variants.push(other_device);
+    let mut other_time = commit();
+    other_time.created_at_ms = 0;
+    variants.push(other_time);
+    let mut other_version = commit();
+    other_version.records[0].version = 4;
+    variants.push(other_version);
+    let mut other_envelope_hash = commit();
+    other_envelope_hash.records[1].envelope_hash = hash(0x78);
+    variants.push(other_envelope_hash);
+    let mut reordered_records = commit();
+    reordered_records.records.reverse();
+    variants.push(reordered_records);
 
     for (index, variant) in variants.iter().enumerate() {
         assert_ne!(
@@ -172,34 +175,37 @@ fn valid_commits_validate() {
 
 #[test]
 fn seq_zero_is_rejected() {
-    let c = Commit { seq: 0, ..commit() };
-    assert_eq!(c.validate(), Err(Error::SequenceZero));
+    let zero_seq = Commit { seq: 0, ..commit() };
+    assert_eq!(zero_seq.validate(), Err(Error::SequenceZero));
 }
 
 #[test]
 fn prev_must_be_zero_exactly_when_seq_is_one() {
-    let c = Commit {
+    let nonzero_prev = Commit {
         seq: 1,
         prev: hash(1),
         ..commit()
     };
-    assert_eq!(c.validate(), Err(Error::FirstPrevNotZero));
+    assert_eq!(nonzero_prev.validate(), Err(Error::FirstPrevNotZero));
 
-    let c = Commit {
+    let zero_prev_after_first = Commit {
         seq: 2,
         prev: Hash::ZERO,
         ..commit()
     };
-    assert_eq!(c.validate(), Err(Error::PrevZeroAfterFirst));
+    assert_eq!(
+        zero_prev_after_first.validate(),
+        Err(Error::PrevZeroAfterFirst)
+    );
 }
 
 #[test]
 fn an_empty_commit_is_rejected() {
-    let c = Commit {
+    let empty_commit = Commit {
         records: Vec::new(),
         ..commit()
     };
-    assert_eq!(c.validate(), Err(Error::EmptyCommit));
+    assert_eq!(empty_commit.validate(), Err(Error::EmptyCommit));
 }
 
 #[test]
@@ -215,18 +221,18 @@ fn more_than_256_records_are_rejected_and_256_are_accepted() {
             .collect()
     };
 
-    let c = Commit {
+    let at_limit = Commit {
         records: many(MAX_RECORDS_PER_COMMIT),
         ..commit()
     };
-    assert_eq!(c.validate(), Ok(()));
+    assert_eq!(at_limit.validate(), Ok(()));
 
-    let c = Commit {
+    let over_limit = Commit {
         records: many(MAX_RECORDS_PER_COMMIT + 1),
         ..commit()
     };
     assert_eq!(
-        c.validate(),
+        over_limit.validate(),
         Err(Error::TooManyRecords {
             count: 257,
             limit: MAX_RECORDS_PER_COMMIT
@@ -236,12 +242,15 @@ fn more_than_256_records_are_rejected_and_256_are_accepted() {
 
 #[test]
 fn a_duplicate_collection_and_record_id_is_rejected() {
-    let c = Commit {
-        records: vec![reference("snippet", 0x22, 1), reference("snippet", 0x22, 2)],
+    let duplicate = Commit {
+        records: vec![
+            record_ref("snippet", 0x22, 1),
+            record_ref("snippet", 0x22, 2),
+        ],
         ..commit()
     };
     assert_eq!(
-        c.validate(),
+        duplicate.validate(),
         Err(Error::DuplicateRecordRef {
             collection: "snippet".to_owned(),
             record_id: uuid(0x22)
@@ -251,54 +260,57 @@ fn a_duplicate_collection_and_record_id_is_rejected() {
 
 #[test]
 fn the_same_record_id_in_two_collections_is_not_a_duplicate() {
-    let c = Commit {
-        records: vec![reference("snippet", 0x22, 1), reference("secret", 0x22, 1)],
+    let two_collections = Commit {
+        records: vec![
+            record_ref("snippet", 0x22, 1),
+            record_ref("secret", 0x22, 1),
+        ],
         ..commit()
     };
-    assert_eq!(c.validate(), Ok(()));
+    assert_eq!(two_collections.validate(), Ok(()));
 }
 
 #[test]
 fn a_record_version_of_zero_is_rejected() {
-    let c = Commit {
-        records: vec![reference("snippet", 0x22, 0)],
+    let zero_version = Commit {
+        records: vec![record_ref("snippet", 0x22, 0)],
         ..commit()
     };
-    assert_eq!(c.validate(), Err(Error::VersionZero));
+    assert_eq!(zero_version.validate(), Err(Error::VersionZero));
 }
 
 #[test]
 fn integers_at_or_above_2_pow_53_are_rejected() {
-    let c = Commit {
+    let out_of_range_seq = Commit {
         seq: 1 << 53,
         ..commit()
     };
     assert_eq!(
-        c.validate(),
+        out_of_range_seq.validate(),
         Err(Error::IntegerOutOfRange {
             field: "seq",
             value: 1 << 53
         })
     );
 
-    let c = Commit {
+    let out_of_range_identity_seq = Commit {
         identity_seq: 1 << 53,
         ..commit()
     };
     assert_eq!(
-        c.validate(),
+        out_of_range_identity_seq.validate(),
         Err(Error::IntegerOutOfRange {
             field: "identity_seq",
             value: 1 << 53
         })
     );
 
-    let c = Commit {
-        records: vec![reference("snippet", 0x22, 1 << 53)],
+    let out_of_range_version = Commit {
+        records: vec![record_ref("snippet", 0x22, 1 << 53)],
         ..commit()
     };
     assert_eq!(
-        c.validate(),
+        out_of_range_version.validate(),
         Err(Error::IntegerOutOfRange {
             field: "version",
             value: 1 << 53
@@ -310,7 +322,7 @@ const RECORD_REF_JSON: &str = "{\"collection\":\"snippet\",\"record_id\":\"22222
 
 #[test]
 fn record_ref_json_wire_shape_is_pinned() {
-    let value = reference("snippet", 0x22, 3);
+    let value = record_ref("snippet", 0x22, 3);
     assert_eq!(serde_json::to_string(&value).unwrap(), RECORD_REF_JSON);
     assert_eq!(
         serde_json::from_str::<RecordRef>(RECORD_REF_JSON).unwrap(),
@@ -322,7 +334,7 @@ const COMMIT_JSON: &str = "{\"seq\":1,\"prev\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
 fn pinned_commit() -> Commit {
     Commit {
-        records: vec![reference("snippet", 0x22, 3)],
+        records: vec![record_ref("snippet", 0x22, 3)],
         ..first_commit()
     }
 }
@@ -367,12 +379,52 @@ fn head_json_wire_shape_is_pinned() {
     assert!(serde_json::from_str::<Head>(&json.replacen('{', "{\"x\":1,", 1)).is_err());
 }
 
-fn envelope_for(reference: &RecordRef) -> RecordEnvelope {
+#[test]
+fn feed_messages_reject_positional_json_arrays() {
+    let value = record_ref("snippet", 0x22, 3);
+    let record_ref_array = positional(vec![
+        wire(&value.collection),
+        wire(&value.record_id),
+        value.version.to_string(),
+        wire(&value.envelope_hash),
+    ]);
+    assert!(serde_json::from_str::<RecordRef>(&record_ref_array).is_err());
+
+    let nested_record_ref = COMMIT_JSON.replacen(RECORD_REF_JSON, &record_ref_array, 1);
+    assert_ne!(nested_record_ref, COMMIT_JSON);
+    assert!(serde_json::from_str::<Commit>(&nested_record_ref).is_err());
+
+    let commit = pinned_commit();
+    let commit_array = positional(vec![
+        commit.seq.to_string(),
+        wire(&commit.prev),
+        commit.identity_seq.to_string(),
+        wire(&commit.identity_head),
+        wire(&commit.device_id),
+        commit.created_at_ms.to_string(),
+        positional(vec![record_ref_array]),
+        wire(&commit.signature),
+    ]);
+    assert!(serde_json::from_str::<Commit>(&commit_array).is_err());
+
+    let head = Head {
+        seq: 9,
+        hash: hash(0xd3),
+    };
+    let head_array = positional(vec![head.seq.to_string(), wire(&head.hash)]);
+    assert!(serde_json::from_str::<Head>(&head_array).is_err());
+
+    let value = push();
+    let push_array = positional(vec![wire(&value.commit), wire(&value.records)]);
+    assert!(serde_json::from_str::<CommitPush>(&push_array).is_err());
+}
+
+fn envelope_for(record_ref: &RecordRef) -> RecordEnvelope {
     RecordEnvelope {
         suite: Suite::V1,
-        collection: reference.collection.clone(),
-        record_id: reference.record_id,
-        version: reference.version,
+        collection: record_ref.collection.clone(),
+        record_id: record_ref.record_id,
+        version: record_ref.version,
         format: 1,
         key_id: key_id(),
         deleted: false,
@@ -413,7 +465,7 @@ fn a_push_with_a_missing_or_extra_envelope_is_rejected() {
     let mut extra = push();
     extra
         .records
-        .push(envelope_for(&reference("snippet", 0x30, 1)));
+        .push(envelope_for(&record_ref("snippet", 0x30, 1)));
     assert_eq!(
         extra.validate(),
         Err(Error::PushRecordCountMismatch {
@@ -426,7 +478,7 @@ fn a_push_with_a_missing_or_extra_envelope_is_rejected() {
 #[test]
 fn a_push_with_an_envelope_for_another_record_is_rejected() {
     let mut other = push();
-    other.records[1] = envelope_for(&reference("secret", 0x99, 1));
+    other.records[1] = envelope_for(&record_ref("secret", 0x99, 1));
     assert_eq!(
         other.validate(),
         Err(Error::PushMissingEnvelope {
@@ -436,7 +488,7 @@ fn a_push_with_an_envelope_for_another_record_is_rejected() {
     );
 
     let mut other_collection = push();
-    other_collection.records[1] = envelope_for(&reference("snippet", 0x23, 1));
+    other_collection.records[1] = envelope_for(&record_ref("snippet", 0x23, 1));
     assert_eq!(
         other_collection.validate(),
         Err(Error::PushMissingEnvelope {
@@ -477,6 +529,21 @@ fn a_push_with_an_envelope_from_another_device_is_rejected() {
 }
 
 #[test]
+fn an_empty_feed_head_is_seq_zero_with_the_zero_hash() {
+    let empty = Head {
+        seq: 0,
+        hash: Hash::ZERO,
+    };
+    assert_eq!(empty.validate(), Ok(()));
+
+    let with_hash = Head {
+        seq: 0,
+        hash: hash(1),
+    };
+    assert_eq!(with_hash.validate(), Err(Error::EmptyFeedHeadHashNotZero));
+}
+
+#[test]
 fn head_seq_at_or_above_2_pow_53_is_rejected() {
     let head = |seq| Head { seq, hash: hash(1) };
     assert_eq!(head((1 << 53) - 1).validate(), Ok(()));
@@ -505,6 +572,20 @@ fn a_push_validates_its_commit_and_envelopes_first() {
 }
 
 #[test]
+fn a_push_checks_the_record_count_before_it_validates_envelopes() {
+    let mut wrong = push();
+    wrong.records.pop();
+    wrong.records[0].ciphertext = Ciphertext::new(vec![0; crate::limits::MAX_CIPHERTEXT_BYTES + 1]);
+    assert_eq!(
+        wrong.validate(),
+        Err(Error::PushRecordCountMismatch {
+            envelopes: 1,
+            refs: 2
+        })
+    );
+}
+
+#[test]
 fn push_json_round_trips_and_nests_the_commit_and_records() {
     let value = push();
     let json = serde_json::to_string(&value).unwrap();
@@ -518,19 +599,19 @@ fn push_json_round_trips_and_nests_the_commit_and_records() {
 fn created_at_ms_must_be_strictly_between_minus_and_plus_2_pow_53() {
     let limit: i64 = 1 << 53;
     for value in [limit - 1, -(limit - 1), 0] {
-        let c = Commit {
+        let candidate = Commit {
             created_at_ms: value,
             ..commit()
         };
-        assert_eq!(c.validate(), Ok(()), "{value}");
+        assert_eq!(candidate.validate(), Ok(()), "{value}");
     }
     for value in [limit, -limit, i64::MAX, i64::MIN] {
-        let c = Commit {
+        let candidate = Commit {
             created_at_ms: value,
             ..commit()
         };
         assert_eq!(
-            c.validate(),
+            candidate.validate(),
             Err(Error::TimestampOutOfRange {
                 field: "created_at_ms",
                 value
@@ -538,7 +619,7 @@ fn created_at_ms_must_be_strictly_between_minus_and_plus_2_pow_53() {
             "{value}"
         );
         assert_eq!(
-            unsigned_of(c).validate(),
+            unsigned_of(candidate).validate(),
             Err(Error::TimestampOutOfRange {
                 field: "created_at_ms",
                 value
@@ -601,29 +682,38 @@ fn a_duplicate_key_is_rejected() {
 #[test]
 fn identity_seq_must_be_at_least_one() {
     for identity_seq in [1, 2] {
-        let c = Commit {
+        let candidate = Commit {
             identity_seq,
             ..commit()
         };
-        assert_eq!(c.validate(), Ok(()), "{identity_seq}");
+        assert_eq!(candidate.validate(), Ok(()), "{identity_seq}");
     }
-    let c = Commit {
+    let zero_identity_seq = Commit {
         identity_seq: 0,
         ..commit()
     };
-    assert_eq!(c.validate(), Err(Error::IdentitySeqZero));
-    assert_eq!(unsigned_of(c).validate(), Err(Error::IdentitySeqZero));
+    assert_eq!(zero_identity_seq.validate(), Err(Error::IdentitySeqZero));
+    assert_eq!(
+        unsigned_of(zero_identity_seq).validate(),
+        Err(Error::IdentitySeqZero)
+    );
 }
 
 #[test]
 fn distinct_byte_commit_signature_input_vector() {
     let value = Commit {
         seq: 0x000F_EDCB_A987_6543,
-        prev: Hash::try_from((0..32).map(|i| 0xe0 + i).collect::<Vec<u8>>().as_slice()).unwrap(),
+        prev: Hash::try_from(
+            (0..32)
+                .map(|index| 0xe0 + index)
+                .collect::<Vec<u8>>()
+                .as_slice(),
+        )
+        .unwrap(),
         identity_seq: 0x0001_0000_0002_0003,
         identity_head: Hash::try_from(
             (0..32u32)
-                .map(|i| ((1 + 3 * i) % 256) as u8)
+                .map(|index| ((1 + 3 * index) % 256) as u8)
                 .collect::<Vec<u8>>()
                 .as_slice(),
         )

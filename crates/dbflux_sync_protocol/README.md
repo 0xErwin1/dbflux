@@ -225,7 +225,9 @@ its records or none.
 `envelope_hash` (`fixed[32]`). No two entries of a commit name the same
 record.
 
-A head travels as `seq` (`u64`) and `hash` (`fixed[32]`). A client sends a
+A head travels as `seq` (`u64`) and `hash` (`fixed[32]`). The head of an
+empty feed is `seq` 0 with a hash of 32 zero bytes; any other hash with
+`seq` 0 is rejected. A client sends a
 commit as a push: `commit`, and `records`, the
 list of the record envelopes the commit refers to, one per `RecordRef`.
 

@@ -26,14 +26,15 @@ numeric_enum! {
     }
 }
 
-/// A device as the chain records it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceEntry {
-    pub device_id: DeviceId,
-    pub sign_public: PublicKey,
-    pub kem_public: PublicKey,
-    pub role: DeviceRole,
+object_struct! {
+    /// A device as the chain records it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DeviceEntry {
+        pub device_id: DeviceId,
+        pub sign_public: PublicKey,
+        pub kem_public: PublicKey,
+        pub role: DeviceRole,
+    }
 }
 
 /// Who signed an entry.
@@ -48,13 +49,16 @@ pub enum Signer {
     Recovery,
 }
 
-// serde ignores unknown fields on a unit variant of an internally tagged enum, so
-// the wire form uses a struct variant, which `deny_unknown_fields` does reject.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum SignerWire {
-    Device { device_id: DeviceId },
-    Recovery {},
+// The wire form has no unit variant: serde ignores unknown fields on a unit
+// variant of an internally tagged enum, and a struct variant rejects them.
+object_enum! {
+    #[derive(Clone)]
+    enum SignerWire {
+        Device {
+            device_id: DeviceId,
+        },
+        Recovery {},
+    }
 }
 
 impl From<SignerWire> for Signer {
@@ -75,44 +79,46 @@ impl From<Signer> for SignerWire {
     }
 }
 
-/// An operation on the chain. Tags 1 to 6 in declaration order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum IdentityOp {
-    Genesis {
-        first_device: DeviceEntry,
-        recovery_sign_public: PublicKey,
-    },
-    AddDevice {
-        device: DeviceEntry,
-    },
-    RevokeDevice {
-        device_id: DeviceId,
-        /// Seq of the feed head the revoking device knew, or 0 for an empty feed.
-        last_feed_seq: u64,
-    },
-    SetRecovery {
-        recovery_sign_public: PublicKey,
-    },
-    IntroduceKey {
-        key_id: KeyId,
-        purpose: KeyPurpose,
-    },
-    RetireKey {
-        key_id: KeyId,
-    },
+object_enum! {
+    /// An operation on the chain. Tags 1 to 6 in declaration order.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum IdentityOp {
+        Genesis {
+            first_device: DeviceEntry,
+            recovery_sign_public: PublicKey,
+        },
+        AddDevice {
+            device: DeviceEntry,
+        },
+        RevokeDevice {
+            device_id: DeviceId,
+            /// Seq of the feed head the revoking device knew, or 0 for an empty feed.
+            last_feed_seq: u64,
+        },
+        SetRecovery {
+            recovery_sign_public: PublicKey,
+        },
+        IntroduceKey {
+            key_id: KeyId,
+            purpose: KeyPurpose,
+        },
+        RetireKey {
+            key_id: KeyId,
+        },
+    }
 }
 
-/// A signed chain entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IdentityEntry {
-    pub seq: u64,
-    pub prev: Hash,
-    pub signer: Signer,
-    pub created_at_ms: i64,
-    pub op: IdentityOp,
-    pub signature: Signature,
+object_struct! {
+    /// A signed chain entry.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct IdentityEntry {
+        pub seq: u64,
+        pub prev: Hash,
+        pub signer: Signer,
+        pub created_at_ms: i64,
+        pub op: IdentityOp,
+        pub signature: Signature,
+    }
 }
 
 /// An entry before its signature exists; it has no hash input.

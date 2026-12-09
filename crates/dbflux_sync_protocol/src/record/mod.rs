@@ -1,7 +1,5 @@
 //! Record envelopes (README "Records").
 
-use serde::{Deserialize, Serialize};
-
 use crate::{
     bytes::{Ciphertext, Nonce, Signature},
     encoding::{Writer, labels},
@@ -12,22 +10,23 @@ use crate::{
     validate::check_wire_integer,
 };
 
-/// A signed, sealed record version as it travels and is stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecordEnvelope {
-    pub suite: Suite,
-    pub collection: CollectionName,
-    pub record_id: RecordId,
-    /// `1` for a new record, then the previous version plus one.
-    pub version: u64,
-    pub format: u32,
-    pub key_id: KeyId,
-    pub deleted: bool,
-    pub device_id: DeviceId,
-    pub nonce: Nonce,
-    pub ciphertext: Ciphertext,
-    pub signature: Signature,
+object_struct! {
+    /// A signed, sealed record version as it travels and is stored.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RecordEnvelope {
+        pub suite: Suite,
+        pub collection: CollectionName,
+        pub record_id: RecordId,
+        /// `1` for a new record, then the previous version plus one.
+        pub version: u64,
+        pub format: u32,
+        pub key_id: KeyId,
+        pub deleted: bool,
+        pub device_id: DeviceId,
+        pub nonce: Nonce,
+        pub ciphertext: Ciphertext,
+        pub signature: Signature,
+    }
 }
 
 /// An envelope before its signature exists. It has no hash input, so a hash of an

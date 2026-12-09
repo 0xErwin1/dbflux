@@ -2,8 +2,6 @@
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
-
 use crate::{
     bytes::{Hash, Signature},
     encoding::{Writer, labels},
@@ -14,29 +12,31 @@ use crate::{
     validate::{check_timestamp, check_wire_integer, validate_chain_link},
 };
 
-/// A record written by a commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecordRef {
-    pub collection: CollectionName,
-    pub record_id: RecordId,
-    pub version: u64,
-    /// SHA-256 of `RecordEnvelope::hash_input`.
-    pub envelope_hash: Hash,
+object_struct! {
+    /// A record written by a commit.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RecordRef {
+        pub collection: CollectionName,
+        pub record_id: RecordId,
+        pub version: u64,
+        /// SHA-256 of `RecordEnvelope::hash_input`.
+        pub envelope_hash: Hash,
+    }
 }
 
-/// A signed commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Commit {
-    pub seq: u64,
-    pub prev: Hash,
-    pub identity_seq: u64,
-    pub identity_head: Hash,
-    pub device_id: DeviceId,
-    pub created_at_ms: i64,
-    pub records: Vec<RecordRef>,
-    pub signature: Signature,
+object_struct! {
+    /// A signed commit.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Commit {
+        pub seq: u64,
+        pub prev: Hash,
+        pub identity_seq: u64,
+        pub identity_head: Hash,
+        pub device_id: DeviceId,
+        pub created_at_ms: i64,
+        pub records: Vec<RecordRef>,
+        pub signature: Signature,
+    }
 }
 
 /// A commit before its signature exists; it has no hash input.
@@ -51,18 +51,29 @@ pub struct UnsignedCommit {
     pub records: Vec<RecordRef>,
 }
 
-/// The newest commit a client or server knows: its `seq` and hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Head {
-    pub seq: u64,
-    pub hash: Hash,
+object_struct! {
+    /// The newest commit a client or server knows: its `seq` and hash.
+    ///
+    /// The empty feed is `seq` 0 with the zero hash, the head a device revokes
+    /// against with `last_feed_seq` 0.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Head {
+        pub seq: u64,
+        pub hash: Hash,
+    }
 }
 
 impl Head {
-    /// `seq` is below 2^53.
+    /// `seq` is below 2^53, and the zero `seq` of an empty feed carries the zero
+    /// hash: a nonzero one would become a first commit's nonzero `prev`.
     pub fn validate(&self) -> Result<(), Error> {
-        check_wire_integer("seq", self.seq)
+        check_wire_integer("seq", self.seq)?;
+
+        if self.seq == 0 && !self.hash.is_zero() {
+            return Err(Error::EmptyFeedHeadHashNotZero);
+        }
+
+        Ok(())
     }
 }
 
@@ -213,40 +224,44 @@ impl UnsignedCommit {
     }
 }
 
-/// A write request: a commit with the record envelopes its refs name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommitPush {
-    pub commit: Commit,
-    pub records: Vec<RecordEnvelope>,
+object_struct! {
+    /// A write request: a commit with the record envelopes its refs name.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CommitPush {
+        pub commit: Commit,
+        pub records: Vec<RecordEnvelope>,
+    }
 }
 
 impl CommitPush {
-    /// Validates the commit and every envelope, then checks that envelopes and
-    /// refs correspond one to one by collection, record id and version. Order is
-    /// not significant, and each envelope must come from the commit's device. Hashes and signatures are not checked here.
+    /// Validates the commit and its record count, then every envelope, then
+    /// checks that envelopes and refs correspond one to one by collection,
+    /// record id and version. Order is not significant, and each envelope must
+    /// come from the commit's device. Hashes and signatures are not checked
+    /// here.
     pub fn validate(&self) -> Result<(), Error> {
         self.commit.validate()?;
 
-        for envelope in &self.records {
-            envelope.validate()?;
-        }
+        let reference_count = self.commit.records.len();
 
-        let refs = self.commit.records.len();
-
-        if self.records.len() != refs {
+        if self.records.len() != reference_count {
             return Err(Error::PushRecordCountMismatch {
                 envelopes: self.records.len(),
-                refs,
+                refs: reference_count,
             });
+        }
+
+        for envelope in &self.records {
+            envelope.validate()?;
         }
 
         for reference in &self.commit.records {
             let envelope = self
                 .records
                 .iter()
-                .find(|e| {
-                    e.collection == reference.collection && e.record_id == reference.record_id
+                .find(|envelope| {
+                    envelope.collection == reference.collection
+                        && envelope.record_id == reference.record_id
                 })
                 .ok_or_else(|| Error::PushMissingEnvelope {
                     collection: reference.collection.to_string(),
