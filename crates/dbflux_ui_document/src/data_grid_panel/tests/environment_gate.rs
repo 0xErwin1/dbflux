@@ -400,3 +400,105 @@ fn a_read_only_environment_refuses_instead_of_queuing_on_an_approval_profile(
         },
     );
 }
+
+#[cfg(feature = "mcp")]
+fn set_policy(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+    policy: dbflux_core::MutationPolicy,
+) {
+    window.update(|_, cx| {
+        app_state.update(cx, |app, _| {
+            let profile_id = *app.connections().keys().next().expect("connection");
+            let connected = app
+                .connections_mut()
+                .get_mut(&profile_id)
+                .expect("connection");
+            connected.mutation_policy = policy;
+            connected.read_only_reason = Some(dbflux_core::ReadOnlyReason::ProfileSetting);
+        })
+    });
+}
+
+#[cfg(feature = "mcp")]
+fn approved_count(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+) -> usize {
+    window.update(|_, cx| app_state.read(cx).unused_environment_approvals())
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn read_only_profile_queues_nothing_under_an_approval_environment(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, _| {
+            set_policy(window, app_state, dbflux_core::MutationPolicy::ReadOnly);
+
+            request(window, panel, false);
+
+            assert_eq!(pending_count(window, app_state), 0);
+            assert_eq!(
+                last_toast(window),
+                Some(crate::labels::mutation_read_only_error(Some(
+                    dbflux_core::ReadOnlyReason::ProfileSetting
+                )))
+            );
+        },
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn read_only_profile_after_approval_keeps_the_approval(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, _| {
+            request(window, panel, false);
+            approve_pending(window, app_state);
+            set_policy(window, app_state, dbflux_core::MutationPolicy::ReadOnly);
+
+            request(window, panel, false);
+
+            assert_eq!(
+                approved_count(window, app_state),
+                1,
+                "the approval is not burned"
+            );
+        },
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn cancel_after_approved_request_keeps_the_approval(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, _| {
+            request(window, panel, false);
+            approve_pending(window, app_state);
+
+            request(window, panel, false);
+            assert!(confirmation_is_pending(window, panel));
+            window.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.handle_mutation_confirm_outcome(
+                        MutationConfirmOutcome::Cancelled,
+                        window,
+                        cx,
+                    )
+                });
+            });
+
+            assert_eq!(
+                approved_count(window, app_state),
+                1,
+                "cancelling keeps the approval"
+            );
+        },
+    );
+}

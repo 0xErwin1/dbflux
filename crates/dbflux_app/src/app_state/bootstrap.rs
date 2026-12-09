@@ -287,6 +287,8 @@ impl AppState {
             #[cfg(feature = "mcp")]
             mcp_runtime,
             #[cfg(feature = "mcp")]
+            environment_queued_approvals: Vec::new(),
+            #[cfg(feature = "mcp")]
             pending_approvals_snapshot: Ok(Vec::new()),
             #[cfg(feature = "mcp")]
             pending_decisions_in_flight: std::collections::HashSet::new(),

@@ -166,6 +166,8 @@ pub struct AppState {
     /// and per-interaction paths read this instead of the store; see
     /// [`AppState::cached_mcp_pending_executions`].
     #[cfg(feature = "mcp")]
+    environment_queued_approvals: Vec<(Uuid, String, String, serde_json::Value)>,
+    #[cfg(feature = "mcp")]
     pending_approvals_snapshot: Result<Vec<PendingExecutionSummary>, String>,
     /// Pending executions with a decision on its way to the store, so a
     /// second decision for the same one is ignored instead of repeating the
@@ -3356,6 +3358,84 @@ impl AppState {
 
         self.refresh_pending_approvals_snapshot();
         consumed.map(|summary| summary.is_some())
+    }
+
+    /// Queues an environment-rule approval and remembers it, so
+    /// [`Self::has_approved_mcp_execution`] can later see its decision. The
+    /// store lists only undecided items, so an approval cannot be found by
+    /// searching it.
+    pub fn queue_environment_approval(
+        &mut self,
+        connection_id: String,
+        tool_id: String,
+        classification: dbflux_policy::ExecutionClassification,
+        payload: serde_json::Value,
+    ) -> Result<PendingExecutionSummary, String> {
+        let summary = self.request_mcp_execution(
+            "user".to_string(),
+            connection_id.clone(),
+            tool_id.clone(),
+            classification,
+            payload.clone(),
+        )?;
+
+        if let Ok(id) = Uuid::parse_str(&summary.id) {
+            self.environment_queued_approvals
+                .push((id, connection_id, tool_id, payload));
+        }
+        Ok(summary)
+    }
+
+    /// How many environment-rule approvals are approved and not yet used.
+    pub fn unused_environment_approvals(&self) -> usize {
+        let store = self.mcp_runtime.approval_service().store();
+        self.environment_queued_approvals
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    store.get_execution(entry.0),
+                    Ok(Some(execution))
+                        if execution.status == dbflux_approval::PendingStatus::Approved
+                )
+            })
+            .count()
+    }
+
+    /// Whether an approved, unused item exists for this exact request that
+    /// was queued by [`Self::queue_environment_approval`]. Does not consume
+    /// it. Items that were used, rejected or expired are forgotten.
+    pub fn has_approved_mcp_execution(
+        &mut self,
+        connection_id: &str,
+        tool_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<bool, String> {
+        let store = self.mcp_runtime.approval_service().store();
+        let mut found = false;
+        let mut error = None;
+
+        self.environment_queued_approvals
+            .retain(|entry| match store.get_execution(entry.0) {
+                Ok(Some(execution)) => match execution.status {
+                    dbflux_approval::PendingStatus::Pending => true,
+                    dbflux_approval::PendingStatus::Approved => {
+                        found |=
+                            entry.1 == connection_id && entry.2 == tool_id && &entry.3 == payload;
+                        true
+                    }
+                    _ => false,
+                },
+                Ok(None) => false,
+                Err(store_error) => {
+                    error = Some(store_error.to_string());
+                    true
+                }
+            });
+
+        match error {
+            Some(error) if !found => Err(error),
+            _ => Ok(found),
+        }
     }
 
     /// Reads the pending-approvals queue from the store. For event handlers

@@ -289,23 +289,6 @@ impl DataGridPanel {
             _ => return,
         };
 
-        // Before the profile's own policy: a rule that refuses must not be
-        // preceded by a queued approval.
-        let environment_gate = self.environment_rule_allows_mutation(
-            profile_id,
-            &spec,
-            true,
-            dbflux_ui_base::environment_gate::ApprovalStage::Request,
-            cx,
-        );
-        if !environment_gate.proceeds() {
-            return;
-        }
-        let approval_consumed = matches!(
-            environment_gate,
-            dbflux_ui_base::environment_gate::EnvironmentGate::ProceedApproved
-        );
-
         let (policy, read_only_reason, connection) = {
             let state = self.app_state.read(cx);
             let connected = match state.connections().get(&profile_id) {
@@ -332,6 +315,27 @@ impl DataGridPanel {
                 );
                 return;
             }
+            MutationPolicy::ApprovalRequired | MutationPolicy::Allowed => {}
+        }
+
+        // After the profile's read-only refusal, so a read-only profile never
+        // queues an approval it could not use, and before the approval branch
+        // below so a refusing rule does not queue either.
+        if !self
+            .environment_rule_allows_mutation(
+                profile_id,
+                &spec,
+                true,
+                dbflux_ui_base::environment_gate::ApprovalStage::Peek,
+                cx,
+            )
+            .proceeds()
+        {
+            return;
+        }
+
+        match policy {
+            MutationPolicy::ReadOnly | MutationPolicy::Allowed => {}
             MutationPolicy::ApprovalRequired => {
                 #[cfg(feature = "mcp")]
                 {
@@ -386,7 +390,6 @@ impl DataGridPanel {
                     return;
                 }
             }
-            MutationPolicy::Allowed => {}
         }
 
         #[cfg(feature = "telemetry")]
@@ -447,7 +450,6 @@ impl DataGridPanel {
             opts,
             profile_id,
             intent: MutationIntent::Direct,
-            approval_consumed,
         });
         self.pending.mutation_modal = Some(modal);
         cx.notify();
@@ -523,13 +525,14 @@ impl DataGridPanel {
         };
 
         // The confirmation may have been open while the rule changed.
-        let stage = if pending.approval_consumed {
-            dbflux_ui_base::environment_gate::ApprovalStage::Granted
-        } else {
-            dbflux_ui_base::environment_gate::ApprovalStage::Request
-        };
         if !self
-            .environment_rule_allows_mutation(pending.profile_id, &pending.spec, false, stage, cx)
+            .environment_rule_allows_mutation(
+                pending.profile_id,
+                &pending.spec,
+                false,
+                dbflux_ui_base::environment_gate::ApprovalStage::Request,
+                cx,
+            )
             .proceeds()
         {
             return;

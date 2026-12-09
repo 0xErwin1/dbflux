@@ -258,7 +258,6 @@ fn start_chunked_delete(fixture: &Fixture, window: &mut VisualTestContext) {
                 opts: MutationExecOptions::chunked(1_000),
                 profile_id: Uuid::nil(),
                 intent: crate::data_grid_panel::MutationIntent::Direct,
-                approval_consumed: false,
             });
             panel.handle_mutation_confirm_outcome(
                 dbflux_components::modals::MutationConfirmOutcome::Confirmed,

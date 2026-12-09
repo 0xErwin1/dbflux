@@ -28,6 +28,9 @@ pub struct EnvironmentGateRequest<'a> {
 pub enum ApprovalStage {
     /// Use an approved item for this exact operation, or queue it.
     Request,
+    /// Proceed when an approved item exists for this exact operation, without
+    /// using it; queue otherwise. A later gate uses the approval.
+    Peek,
     /// Let it through: a later gate for the same operation requests approval.
     Deferred,
     /// An earlier gate already used the approval.
@@ -84,7 +87,8 @@ pub fn enforce_environment_rule(
         }
         EnvironmentDecision::RequireApproval => match stage {
             ApprovalStage::Deferred | ApprovalStage::Granted => EnvironmentGate::Proceed,
-            ApprovalStage::Request => use_or_queue_approval(app_state, request, cx),
+            ApprovalStage::Request => use_or_queue_approval(app_state, request, false, cx),
+            ApprovalStage::Peek => use_or_queue_approval(app_state, request, true, cx),
         },
         EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly) => {
             refuse(dbflux_i18n::t!("environment_safety.refused_read_only"), cx);
@@ -108,20 +112,25 @@ fn refuse(message: impl Into<String>, cx: &mut App) {
 fn use_or_queue_approval(
     app_state: &Entity<AppStateEntity>,
     request: EnvironmentGateRequest<'_>,
+    peek: bool,
     cx: &mut App,
 ) -> EnvironmentGate {
     let connection_id = request.profile_id.to_string();
-    let consumed = app_state.update(cx, |app, _| {
-        app.consume_approved_mcp_execution(
-            "user".to_string(),
-            connection_id.clone(),
-            request.tool_id.to_string(),
-            request.classification,
-            request.payload.clone(),
-        )
+    let found = app_state.update(cx, |app, _| {
+        if peek {
+            app.has_approved_mcp_execution(&connection_id, request.tool_id, &request.payload)
+        } else {
+            app.consume_approved_mcp_execution(
+                "user".to_string(),
+                connection_id.clone(),
+                request.tool_id.to_string(),
+                request.classification,
+                request.payload.clone(),
+            )
+        }
     });
 
-    match consumed {
+    match found {
         Ok(true) => return EnvironmentGate::ProceedApproved,
         Ok(false) => {}
         Err(error) => {
@@ -140,8 +149,7 @@ fn use_or_queue_approval(
     }
 
     let queued = app_state.update(cx, |app, _| {
-        app.request_mcp_execution(
-            "user".to_string(),
+        app.queue_environment_approval(
             connection_id,
             request.tool_id.to_string(),
             request.classification,
@@ -169,6 +177,7 @@ fn use_or_queue_approval(
 fn use_or_queue_approval(
     _app_state: &Entity<AppStateEntity>,
     _request: EnvironmentGateRequest<'_>,
+    _peek: bool,
     cx: &mut App,
 ) -> EnvironmentGate {
     refuse(

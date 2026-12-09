@@ -479,7 +479,14 @@ impl CodeDocument {
         }
 
         if let Some(conn_id) = self.connection_id
-            && !self.environment_rule_allows(conn_id, &query, true, ApprovalStage::Deferred, cx)
+            && !self.environment_rule_allows(
+                conn_id,
+                &query,
+                true,
+                ApprovalStage::Deferred,
+                serde_json::Value::Null,
+                cx,
+            )
         {
             return;
         }
@@ -625,6 +632,7 @@ impl CodeDocument {
         query: &str,
         warn: bool,
         stage: ApprovalStage,
+        context: serde_json::Value,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(classification) =
@@ -649,7 +657,7 @@ impl CodeDocument {
                 profile_id: conn_id,
                 classification,
                 tool_id: "query.run",
-                payload: serde_json::json!({ "query": query }),
+                payload: serde_json::json!({ "query": query, "context": context }),
             },
             warn,
             stage,
@@ -692,12 +700,6 @@ impl CodeDocument {
                 .push(cx);
             return;
         };
-
-        // The last gate: a confirmed dangerous query and a Load all rows run
-        // reach this point without passing the one in `run_query_text_with`.
-        if !self.environment_rule_allows(conn_id, &query, false, ApprovalStage::Request, cx) {
-            return;
-        }
 
         let (connection, active_database, task_target) = {
             let connections = self.app_state.read(cx).connections();
@@ -752,6 +754,26 @@ impl CodeDocument {
                 }
             }
         };
+
+        // The last gate: a confirmed dangerous query and a Load all rows run
+        // reach this point without passing the one in `run_query_text_with`.
+        // It sits after every return that does not execute, because it uses
+        // up an approval.
+        let approval_context = serde_json::json!({
+            "database": active_database,
+            "schema": self.source.exec_ctx.schema,
+            "container": self.source.exec_ctx.container,
+        });
+        if !self.environment_rule_allows(
+            conn_id,
+            &query,
+            false,
+            ApprovalStage::Request,
+            approval_context,
+            cx,
+        ) {
+            return;
+        }
 
         let session_context = ExecutionSessionContext {
             root: connection.clone(),
@@ -5320,6 +5342,135 @@ mod auto_refresh_tests {
             &toasts,
             "environment_safety.refused_read_only"
         ));
+    }
+
+    #[cfg(feature = "mcp")]
+    fn approved_count(window: &mut VisualTestContext, document: &Entity<CodeDocument>) -> usize {
+        window.update(|_, cx| {
+            document
+                .read(cx)
+                .app_state
+                .read(cx)
+                .unused_environment_approvals()
+        })
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn dangerous_statement_under_approval_confirms_queues_then_runs_once(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            "DELETE FROM users",
+            EnvironmentRule::RequireApproval,
+        );
+        let confirm = |window: &mut VisualTestContext| {
+            run_query(window, &document);
+            assert!(has_pending_dangerous_query(window, &document));
+            window.update(|window, cx| {
+                document.update(cx, |document, cx| {
+                    document.confirm_dangerous_query(false, window, cx);
+                });
+            });
+            settle(window);
+        };
+
+        confirm(window);
+        assert!(executed(&driver).is_empty());
+        assert_eq!(pending_count(window, &document), 1);
+        approve_pending(window, &document);
+
+        confirm(window);
+        assert_eq!(executed(&driver).len(), 1);
+        assert_eq!(approved_count(window, &document), 0);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn new_tab_run_under_approval_queues_and_runs_once(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::RequireApproval,
+        );
+        let run_in_new_tab = |window: &mut VisualTestContext| {
+            window.update(|window, cx| {
+                document.update(cx, |document, cx| {
+                    document.run_query_text(
+                        super::super::ExecutionOrigin::User,
+                        UPDATE_USERS.to_string(),
+                        true,
+                        window,
+                        cx,
+                    );
+                });
+            });
+            settle(window);
+        };
+
+        run_in_new_tab(window);
+        assert!(executed(&driver).is_empty());
+        approve_pending(window, &document);
+        run_in_new_tab(window);
+        assert_eq!(executed(&driver).len(), 1);
+        run_in_new_tab(window);
+        assert_eq!(executed(&driver).len(), 1);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn approval_for_one_database_does_not_run_on_another(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::RequireApproval,
+        );
+        let set_database = |window: &mut VisualTestContext, database: &str| {
+            window.update(|_, cx| {
+                document.update(cx, |document, _| {
+                    document.source.exec_ctx.database = Some(database.to_string());
+                });
+            });
+        };
+
+        set_database(window, "x");
+        run_query(window, &document);
+        approve_pending(window, &document);
+
+        set_database(window, "y");
+        run_query(window, &document);
+
+        assert!(
+            executed(&driver).is_empty(),
+            "the approval was for database x"
+        );
+        assert_eq!(approved_count(window, &document), 1);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn read_only_profile_set_after_approval_keeps_the_approval(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::RequireApproval,
+        );
+        run_query(window, &document);
+        approve_pending(window, &document);
+        save_profile_read_only_flag(window, &document, true);
+
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty());
+        assert!(showed_read_only_profile_toast(window, &toasts));
+        assert_eq!(approved_count(window, &document), 1);
     }
 
     #[cfg(not(feature = "mcp"))]
