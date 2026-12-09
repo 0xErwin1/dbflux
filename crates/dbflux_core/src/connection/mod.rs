@@ -3,6 +3,7 @@ pub(crate) mod dashboard_import;
 pub(crate) mod dashboard_source;
 pub(crate) mod diagnostics;
 pub(crate) mod dump_analysis;
+pub(crate) mod environment;
 pub(crate) mod hook;
 pub(crate) mod instance_catalog;
 pub(crate) mod item_manager;
@@ -48,6 +49,10 @@ pub use diagnostics::{
     CheckOutcome, CheckResult, CheckSummary, DiagnosticGroup, DiagnosticProbe, DiagnosticReport,
     DiagnosticStep, DiagnosticVerdict, EnglishReportText, OutcomeCounts, PrivilegeObservation,
     ReportLabel, ReportText, SuggestedFix, TlsObservation, redact_text,
+};
+pub use environment::{
+    EnvironmentCatalog, EnvironmentDecision, EnvironmentDefinition, EnvironmentRef,
+    EnvironmentRefusal, EnvironmentRule, EnvironmentTone, decide_environment_rule,
 };
 pub use hook::{
     ConnectionHook, ConnectionHookBindings, ConnectionHooks, DetachedProcessHandle,
