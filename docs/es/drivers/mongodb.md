@@ -21,6 +21,7 @@ Driver de documentos MongoDB para DBFlux.
   registros SRV se parsean para el descubrimiento de replica-set).
 - Múltiples databases lógicas (`MULTIPLE_DATABASES`) con browsing de collections
   y conteo de documentos.
+- Las conexiones directas a MongoDB Atlas admiten `MONGODB-AWS` en modo URI con TLS verificado y un perfil de AWS SSO o de credenciales compartidas, o la cadena de credenciales predeterminada del SDK de AWS.
 - Autenticación (`AUTHENTICATION`) y TLS/SSL con tres modos (`off`, `on`,
   `verify`), soportando un certificado raíz y un certificado de cliente
   opcional.

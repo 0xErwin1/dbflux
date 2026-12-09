@@ -16,6 +16,7 @@
 - 归类为 `DatabaseCategory::Document`、使用 `MongoQuery` 查询语言的文档型驱动程序；编辑器使用 MongoDB shell 语法，而非 SQL。
 - 连接模式：手动（主机/端口/凭据/数据库）与 URI 模式。URI 模式接受 `mongodb://` 与 `mongodb+srv://` 连接串（会解析 SRV 记录以发现副本集）。
 - 支持多个逻辑数据库（`MULTIPLE_DATABASES`），带集合浏览与文档计数。
+- 直连 MongoDB Atlas 时，URI 模式支持 `MONGODB-AWS` 和经过验证的 TLS。可以使用 AWS SSO、共享凭据配置文件或 AWS SDK 的默认凭据链。
 - 支持身份认证（`AUTHENTICATION`）与 TLS/SSL（三种模式：`off`、`on`、`verify`），支持根证书与可选的客户端证书。
 - 支持 SSH 隧道，以便通过堡垒机访问 MongoDB。
 - 支持 `db.collection.method(...)` 与 `db.method(...)` 形式的 shell 风格查询解析，并保留 JSON 文档回退路径以向后兼容。支持的方法：`find`、`findOne`、`aggregate`、`count`/`countDocuments`、`insertOne`、`insertMany`、`updateOne`、`updateMany`、`deleteOne`、`deleteMany`。`updateOne` 与 `updateMany` 在单条语句和脚本中都接受更新文档或由更新阶段组成的聚合管道（MongoDB 4.2+），因此可以基于字段自身的值更新该字段（`[{ $set: { name: { $trim: { input: "$name" } } } }]`）；空管道会在到达服务器之前被拒绝。凡是过滤条件或文档以 JSON 形式到达驱动的地方（shell 语句、脚本、查询栏位、MCP 文档工具），由 24 位十六进制数字组成的字符串只有作为 `_id` 的值（包括 `author._id` 这类路径及其下的 `$in` 等运算符）时才会读作 `ObjectId`；在其他位置它仍是字符串。`{ "$oid": "…" }` 在任何位置都能显式写出 `ObjectId`，shell 语句与脚本中也可以用 `ObjectId("…")`。解析错误会携带字节偏移位置，供编辑器诊断使用。

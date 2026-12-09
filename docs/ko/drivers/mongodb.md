@@ -16,6 +16,7 @@ DBFlux용 MongoDB 문서 드라이버입니다.
 - `DatabaseCategory::Document`로 분류되고 `MongoQuery` 쿼리 언어를 사용하는 문서 드라이버입니다. 에디터는 SQL이 아닌 MongoDB 셸 문법을 사용합니다.
 - 연결 모드: 수동(호스트/포트/자격 증명/데이터베이스)과 URI 모드. URI 모드는 `mongodb://`와 `mongodb+srv://` 연결 문자열을 받아 들이며, 복제 세트 탐색을 위해 SRV 레코드가 파싱됩니다.
 - 여러 논리 데이터베이스(`MULTIPLE_DATABASES`)와 컬렉션 탐색, 문서 수 세기를 지원합니다.
+- MongoDB Atlas에 직접 연결할 때 URI 모드에서 `MONGODB-AWS`와 검증된 TLS를 사용할 수 있습니다. AWS SSO 프로필, 공유 자격 증명 프로필 또는 AWS SDK의 기본 자격 증명 체인을 사용합니다.
 - 인증(`AUTHENTICATION`)과 세 가지 모드(`off`, `on`, `verify`)의 TLS/SSL을 지원하며, 루트 인증서와 선택적 클라이언트 인증서를 사용할 수 있습니다.
 - 배스천 호스트를 거쳐 MongoDB에 도달하기 위한 SSH 터널을 지원합니다.
 - `db.collection.method(...)`와 `db.method(...)` 형태에 대한 셸 스타일 쿼리 파싱을 지원하며, 하위 호환을 위한 JSON 문서 폴백이 있습니다. 지원되는 메서드: `find`, `findOne`, `aggregate`, `count`/`countDocuments`, `insertOne`, `insertMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`. `updateOne`과 `updateMany`는 단일 문장과 스크립트 모두에서 업데이트 문서 또는 업데이트 스테이지로 이루어진 집계 파이프라인(MongoDB 4.2+)을 받으므로, 필드를 자기 값으로부터 갱신할 수 있습니다(`[{ $set: { name: { $trim: { input: "$name" } } } }]`). 빈 파이프라인은 서버에 도달하기 전에 거부됩니다. 필터나 문서가 JSON으로 드라이버에 전달되는 모든 곳(셸 문장, 스크립트, 쿼리 칸, MCP 문서 도구)에서 16진수 24자리 문자열은 `_id` 값(`author._id` 같은 경로와 그 아래의 `$in` 같은 연산자 포함)일 때만 `ObjectId`로 읽히고, 그 밖에서는 문자열로 남습니다. `{ "$oid": "…" }`는 어디서나 `ObjectId`를 명시적으로 쓰며, 셸 문장과 스크립트에서는 `ObjectId("…")`도 쓸 수 있습니다. 파싱 오류는 에디터 진단을 위해 바이트 오프셋 위치를 담고 있습니다.
