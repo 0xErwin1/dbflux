@@ -154,6 +154,25 @@ impl VimHost for ObjectEditorDocument {
 }
 
 impl ObjectEditorDocument {
+    /// Applies the connection's environment safety rule to an object storage
+    /// write of `classification`. A refused write has already been reported;
+    /// a save shows no typed dialog and has no approval path, so those rules
+    /// refuse.
+    fn environment_allows_write(
+        &self,
+        classification: dbflux_core::ExecutionClassification,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        crate::data_grid_panel::environment_write::environment_allows_write(
+            &self.app_state,
+            self.profile_id,
+            classification,
+            "object storage write",
+            crate::data_grid_panel::environment_write::ApprovalPath::Unavailable,
+            cx,
+        )
+    }
+
     pub fn new(
         profile_id: Uuid,
         bucket: String,
@@ -578,6 +597,11 @@ impl ObjectEditorDocument {
         let text = buffer.input.read(cx).value().to_string();
         let bytes = buffer.line_ending.apply(&text).into_bytes();
         let byte_len = bytes.len() as u64;
+
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            self.report_save_outcome(false, cx);
+            return;
+        }
 
         let Some(connection) = self.get_connection(cx) else {
             report_error(

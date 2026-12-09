@@ -5,6 +5,7 @@ pub(crate) mod context_menu;
 mod document_view;
 mod documents;
 mod edit_guard;
+pub(crate) mod environment_write;
 mod export_all;
 mod expression_gate;
 mod facets;

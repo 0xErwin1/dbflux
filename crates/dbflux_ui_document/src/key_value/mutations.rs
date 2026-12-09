@@ -13,6 +13,25 @@ use dbflux_ui_base::AsyncUpdateResultExt;
 use gpui::*;
 
 impl super::KeyValueDocument {
+    /// Applies the connection's environment safety rule to a write of
+    /// `classification`. A refused write has already been reported; key-value
+    /// writes show no typed dialog and have no approval path, so those rules
+    /// refuse.
+    pub(super) fn environment_allows_write(
+        &self,
+        classification: dbflux_core::ExecutionClassification,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        crate::data_grid_panel::environment_write::environment_allows_write(
+            &self.app_state,
+            self.profile_id,
+            classification,
+            "key-value write",
+            crate::data_grid_panel::environment_write::ApprovalPath::Unavailable,
+            cx,
+        )
+    }
+
     // -- Delete confirmation --
 
     pub(super) fn request_delete_key(&mut self, cx: &mut Context<Self>) {
@@ -122,6 +141,11 @@ impl super::KeyValueDocument {
     }
 
     fn delete_key_async(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            self.reload_keys(cx);
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             self.last_error = Some(dbflux_i18n::t!(
                 "document.key_value.mutation.error.connection_inactive"
@@ -180,6 +204,11 @@ impl super::KeyValueDocument {
     }
 
     fn delete_member_async(&mut self, member: MemberEntry, cx: &mut Context<Self>) {
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            self.reload_selected_value(cx);
+            return;
+        }
+
         let Some(key) = self.selected_key() else {
             return;
         };
@@ -342,6 +371,11 @@ impl super::KeyValueDocument {
         self.rebuild_key_rows();
         cx.notify();
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            self.reload_keys(cx);
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             self.last_error = Some(dbflux_i18n::t!(
                 "document.key_value.mutation.error.connection_inactive"
@@ -476,6 +510,11 @@ impl super::KeyValueDocument {
         }
         cx.notify();
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            self.reload_selected_value(cx);
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             return;
         };
@@ -606,6 +645,11 @@ impl super::KeyValueDocument {
         }
         cx.notify();
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            self.reload_selected_value(cx);
+            return;
+        }
+
         let Some(key) = self.selected_key() else {
             cx.notify();
             return;
@@ -694,6 +738,10 @@ impl super::KeyValueDocument {
         event: AddMemberEvent,
         cx: &mut Context<Self>,
     ) {
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            return;
+        }
+
         let Some(key) = self.selected_key() else {
             return;
         };
@@ -809,6 +857,10 @@ impl super::KeyValueDocument {
         event: NewKeyCreatedEvent,
         cx: &mut Context<Self>,
     ) {
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             self.last_error = Some(dbflux_i18n::t!(
                 "document.key_value.mutation.error.connection_inactive"

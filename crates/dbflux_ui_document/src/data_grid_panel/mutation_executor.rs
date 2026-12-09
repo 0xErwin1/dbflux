@@ -316,6 +316,37 @@ pub(crate) struct MutationDeps {
     pub policy: MutationPolicy,
 }
 
+/// An [`EventSink`] that names the connection and driver on every event it
+/// forwards. The executor builds its events without them, and the audit store
+/// rejects a query event that lacks either.
+pub(crate) struct ConnectionTaggedSink {
+    inner: Arc<dyn EventSink>,
+    connection_id: String,
+    driver_id: String,
+}
+
+impl ConnectionTaggedSink {
+    pub(crate) fn new(inner: Arc<dyn EventSink>, connection_id: String, driver_id: String) -> Self {
+        Self {
+            inner,
+            connection_id,
+            driver_id,
+        }
+    }
+}
+
+impl EventSink for ConnectionTaggedSink {
+    fn record(&self, mut event: EventRecord) -> Result<EventRecord, dbflux_core::EventSinkError> {
+        event
+            .connection_id
+            .get_or_insert_with(|| self.connection_id.clone());
+        event
+            .driver_id
+            .get_or_insert_with(|| self.driver_id.clone());
+        self.inner.record(event)
+    }
+}
+
 /// Plain (non-GPUI) struct that executes a single visual mutation.
 ///
 /// Constructed per run by `DataGridPanel::on_mutation_run_requested`.

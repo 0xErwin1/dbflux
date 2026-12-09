@@ -2723,6 +2723,17 @@ impl DataGridPanel {
             let insert = DocumentInsert::one(collection.name.clone(), doc_map.into())
                 .with_database(collection.database.clone());
 
+            if !self.environment_allows_grid_write(
+                *profile_id,
+                dbflux_core::ExecutionClassification::Write,
+                "insert_document",
+                &collection.name,
+                &insert,
+                cx,
+            ) {
+                return;
+            }
+
             let entity = cx.entity().clone();
 
             cx.spawn(async move |_this, cx| {
@@ -2859,6 +2870,17 @@ impl DataGridPanel {
 
         let update = DocumentUpdate::new(collection.name.clone(), filter, update_doc)
             .with_database(collection.database.clone());
+
+        if !self.environment_allows_grid_write(
+            *profile_id,
+            dbflux_core::ExecutionClassification::Write,
+            "update_document",
+            &collection.name,
+            &update,
+            cx,
+        ) {
+            return;
+        }
 
         let entity = cx.entity().clone();
 

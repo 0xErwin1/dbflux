@@ -4565,6 +4565,7 @@ environment_safety:
   refused_destructive: "此连接的环境规则禁止破坏性操作。该语句未执行。"
   queued: "此连接的环境规则要求审批。该语句已加入审批队列,未执行。获批后请再次运行。"
   approval_requires_mcp: "此连接的环境规则要求审批,这需要 MCP 功能。该语句未执行。"
+  approval_unavailable: "此连接的环境规则要求审批,而此操作没有审批途径。该操作未执行。"
   warning: "此连接的环境设有安全规则:该语句会修改数据。"
   not_run_title: "语句未执行"
   warning_title: "安全规则:%{rule}"

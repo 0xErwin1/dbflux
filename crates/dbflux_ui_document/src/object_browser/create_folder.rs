@@ -144,6 +144,15 @@ impl ObjectBrowserDocument {
         state.error = None;
         cx.notify();
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            self.apply_folder_created(
+                key,
+                Err(dbflux_i18n::t!("environment_safety.not_run_title")),
+                cx,
+            );
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             let message = dbflux_i18n::t!("document.object_browser.error.connection_unavailable");
             report_error(

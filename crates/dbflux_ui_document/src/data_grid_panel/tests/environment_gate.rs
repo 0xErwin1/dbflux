@@ -656,3 +656,241 @@ fn a_refused_visual_mutation_is_audited_with_the_rule_and_the_refusal(cx: &mut T
         );
     });
 }
+
+// === Inline grid writes: the rule is enforced where the write executes ===
+
+fn connection_id(window: &mut VisualTestContext, app_state: &gpui::Entity<AppStateEntity>) -> Uuid {
+    window.update(|_, cx| {
+        *app_state
+            .read(cx)
+            .connections()
+            .keys()
+            .next()
+            .expect("connection")
+    })
+}
+
+fn load_rows(window: &mut VisualTestContext, panel: &gpui::Entity<DataGridPanel>) {
+    window.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.pk_columns = vec!["id".to_string()];
+            panel.set_result(
+                QueryResult::table(
+                    vec![key_column("id", true)],
+                    vec![vec![dbflux_core::Value::Int(1)]],
+                    None,
+                    Duration::ZERO,
+                ),
+                cx,
+            );
+        })
+    });
+}
+
+/// Saves one inserted row: an inline write of class `Write`.
+fn insert_row(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+    panel: &gpui::Entity<DataGridPanel>,
+) {
+    start_insert(window, app_state, panel);
+    window.run_until_parked();
+}
+
+/// Starts the insert without letting its background write finish.
+fn start_insert(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+    panel: &gpui::Entity<DataGridPanel>,
+) {
+    load_rows(window, panel);
+    let profile_id = connection_id(window, app_state);
+    window.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            let table_state = panel.grid_table.table_state.clone().expect("a table");
+            table_state.update(cx, |state, _| {
+                state.edit_buffer_mut().add_pending_insert(vec![
+                    dbflux_components::components::data_table::model::CellValue::text("7"),
+                ]);
+            });
+            panel.commit_insert_table(
+                profile_id,
+                Some("test".to_string()),
+                TableRef::with_schema("public", "users"),
+                0,
+                false,
+                cx,
+            );
+        })
+    });
+}
+
+/// Deletes the loaded row: an inline write of class `Destructive`.
+fn delete_row(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+    panel: &gpui::Entity<DataGridPanel>,
+) {
+    load_rows(window, panel);
+    let profile_id = connection_id(window, app_state);
+    window.update(|_, cx| {
+        panel.update(cx, |panel, cx| {
+            let Some((identities, unidentified)) = panel.capture_delete_identities(&[0], cx) else {
+                return;
+            };
+            panel.start_captured_deletes(
+                profile_id,
+                Some("test".to_string()),
+                TableRef::with_schema("public", "users"),
+                identities,
+                unidentified,
+                cx,
+            );
+        })
+    });
+    window.run_until_parked();
+}
+
+fn writes_reached(executions: &Executions) -> usize {
+    executions.stats().crud_ops.len()
+}
+
+#[gpui::test]
+fn a_read_only_environment_refuses_an_inline_insert(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::ReadOnly,
+        |window, app_state, panel, executions| {
+            insert_row(window, app_state, panel);
+
+            assert_eq!(writes_reached(executions), 0, "the driver is not reached");
+            assert!(showed(window, "environment_safety.refused_read_only"));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_destructive_block_refuses_an_inline_delete_but_not_an_insert(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::BlockDestructive,
+        |window, app_state, panel, executions| {
+            delete_row(window, app_state, panel);
+            assert_eq!(writes_reached(executions), 0);
+            assert!(showed(window, "environment_safety.refused_destructive"));
+
+            insert_row(window, app_state, panel);
+            assert_eq!(writes_reached(executions), 1, "a plain write still runs");
+        },
+    );
+}
+
+#[gpui::test]
+fn a_typed_confirmation_environment_refuses_an_inline_delete_that_shows_no_dialog(
+    cx: &mut TestAppContext,
+) {
+    with_panel(
+        cx,
+        EnvironmentRule::TypedConfirmation,
+        |window, app_state, panel, executions| {
+            delete_row(window, app_state, panel);
+
+            assert_eq!(writes_reached(executions), 0);
+            assert!(showed(window, "environment_safety.confirmation_missing"));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_warn_only_environment_warns_and_runs_an_inline_insert(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::WarnOnly,
+        |window, app_state, panel, executions| {
+            start_insert(window, app_state, panel);
+            assert!(showed(window, "environment_safety.warning"));
+
+            window.run_until_parked();
+            assert_eq!(writes_reached(executions), 1);
+        },
+    );
+}
+
+#[gpui::test]
+fn an_environment_without_a_rule_runs_inline_writes_as_before(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::None,
+        |window, app_state, panel, executions| {
+            insert_row(window, app_state, panel);
+            delete_row(window, app_state, panel);
+
+            assert_eq!(writes_reached(executions), 2);
+            assert!(!showed(window, "environment_safety.refused_read_only"));
+            assert!(!showed(window, "environment_safety.warning"));
+        },
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn an_approved_inline_write_queues_then_runs_once(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, executions| {
+            insert_row(window, app_state, panel);
+            assert_eq!(writes_reached(executions), 0, "queued, not run");
+            assert_eq!(pending_count(window, app_state), 1);
+            approve_pending(window, app_state);
+
+            insert_row(window, app_state, panel);
+            assert_eq!(writes_reached(executions), 1, "the approval is used");
+
+            insert_row(window, app_state, panel);
+            assert_eq!(writes_reached(executions), 1, "it authorizes one run only");
+            assert_eq!(pending_count(window, app_state), 1);
+        },
+    );
+}
+
+#[gpui::test]
+fn a_confirmed_visual_mutation_audits_its_connection_and_environment(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::WarnOnly,
+        |window, app_state, panel, executions| {
+            request(window, panel, true);
+            confirm(window, panel, true);
+            wait_for_mutation(window, executions);
+            window.run_until_parked();
+
+            let profile_id = connection_id(window, app_state);
+            let events = window.update(|_, cx| {
+                app_state
+                    .read(cx)
+                    .audit_service()
+                    .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+                    .expect("audit query")
+            });
+            let runs: Vec<_> = events
+                .iter()
+                .filter(|event| event.action.as_deref() == Some("mutation.run"))
+                .collect();
+
+            assert!(!runs.is_empty(), "the mutation.run events persist");
+            for event in runs {
+                assert_eq!(event.connection_id, Some(profile_id.to_string()));
+                assert!(event.driver_id.is_some());
+                assert!(
+                    event
+                        .details_json
+                        .as_deref()
+                        .is_some_and(|details| details.contains("production")),
+                    "the environment is recorded: {:?}",
+                    event.details_json
+                );
+            }
+        },
+    );
+}

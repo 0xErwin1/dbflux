@@ -578,11 +578,18 @@ impl DataGridPanel {
                 pending.profile_id,
                 Some(environment_classification(&pending.spec.kind)),
             );
-            let event_sink: Option<Arc<dyn dbflux_core::EventSink>> =
-                Some(Arc::new(dbflux_core::EnvironmentTaggedSink::new(
+            let environment_sink: Arc<dyn dbflux_core::EventSink> =
+                Arc::new(dbflux_core::EnvironmentTaggedSink::new(
                     Arc::new(state.audit_service().clone()),
                     environment,
-                )) as Arc<dyn dbflux_core::EventSink>);
+                ));
+            let event_sink: Option<Arc<dyn dbflux_core::EventSink>> = Some(Arc::new(
+                crate::data_grid_panel::mutation_executor::ConnectionTaggedSink::new(
+                    environment_sink,
+                    pending.profile_id.to_string(),
+                    connected.profile.driver_id(),
+                ),
+            ));
             let policy = connected.mutation_policy;
 
             (connection, event_sink, policy)

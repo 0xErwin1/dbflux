@@ -4562,6 +4562,7 @@ environment_safety:
   refused_destructive: "A regra de ambiente desta conexão bloqueia operações destrutivas. A instrução não foi executada."
   queued: "A regra de ambiente desta conexão exige aprovação. A instrução foi enviada para aprovação e não foi executada. Execute-a novamente depois de aprovada."
   approval_requires_mcp: "A regra de ambiente desta conexão exige aprovação, que requer o recurso MCP. A instrução não foi executada."
+  approval_unavailable: "A regra de ambiente desta conexão exige aprovação, e esta ação não tem um caminho de aprovação. A ação não foi executada."
   warning: "O ambiente desta conexão tem uma regra de segurança: esta instrução altera dados."
   not_run_title: "Instrução não executada"
   warning_title: "Regra de segurança: %{rule}"

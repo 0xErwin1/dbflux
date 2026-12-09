@@ -20,6 +20,8 @@ pub(super) mod view;
 
 #[cfg(test)]
 mod keyboard_tests;
+#[cfg(test)]
+mod tests;
 
 // Re-export sibling `document/` modules so submodules can use `super::*_modal`.
 use super::add_member_modal;

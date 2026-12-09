@@ -4565,6 +4565,7 @@ environment_safety:
   refused_destructive: "This connection's environment rule blocks destructive operations. The statement was not run."
   queued: "This connection's environment rule requires approval. The statement was queued for approval and was not run. Run it again once it is approved."
   approval_requires_mcp: "This connection's environment rule requires approval, which needs the MCP feature. The statement was not run."
+  approval_unavailable: "This connection's environment rule requires approval, and this action has no approval path. The action was not run."
   warning: "This connection's environment has a safety rule: this statement changes data."
   not_run_title: "Statement not run"
   warning_title: "Safety rule: %{rule}"

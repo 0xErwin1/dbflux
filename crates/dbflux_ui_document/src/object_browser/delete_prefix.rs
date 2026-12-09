@@ -350,6 +350,10 @@ impl ObjectBrowserDocument {
         self.delete_prefix_confirm = None;
         cx.notify();
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             report_error(
                 UserFacingError::new(

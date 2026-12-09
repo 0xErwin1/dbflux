@@ -35,6 +35,25 @@ pub struct PendingObjectDelete {
 }
 
 impl ObjectBrowserDocument {
+    /// Applies the connection's environment safety rule to an object storage
+    /// write of `classification`. A refused write has already been reported;
+    /// object storage writes show no typed dialog and have no approval path,
+    /// so those rules refuse.
+    pub(super) fn environment_allows_write(
+        &self,
+        classification: dbflux_core::ExecutionClassification,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        crate::data_grid_panel::environment_write::environment_allows_write(
+            &self.app_state,
+            self.profile_id,
+            classification,
+            "object storage write",
+            crate::data_grid_panel::environment_write::ApprovalPath::Unavailable,
+            cx,
+        )
+    }
+
     pub fn pending_object_delete(&self) -> Option<&PendingObjectDelete> {
         self.pending_object_delete.as_ref()
     }
@@ -108,6 +127,10 @@ impl ObjectBrowserDocument {
             return;
         };
         cx.notify();
+
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            return;
+        }
 
         let Some(connection) = self.get_connection(cx) else {
             report_error(

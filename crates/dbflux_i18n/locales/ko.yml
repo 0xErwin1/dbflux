@@ -4565,6 +4565,7 @@ environment_safety:
   refused_destructive: "이 연결의 환경 규칙이 파괴적인 작업을 차단합니다. 문이 실행되지 않았습니다."
   queued: "이 연결의 환경 규칙은 승인을 요구합니다. 문이 승인 대기열에 추가되었으며 실행되지 않았습니다. 승인된 후 다시 실행하세요."
   approval_requires_mcp: "이 연결의 환경 규칙은 승인을 요구하며 MCP 기능이 필요합니다. 문이 실행되지 않았습니다."
+  approval_unavailable: "이 연결의 환경 규칙은 승인을 요구하지만 이 작업에는 승인 경로가 없습니다. 작업이 실행되지 않았습니다."
   warning: "이 연결의 환경에는 안전 규칙이 있습니다. 이 문은 데이터를 변경합니다."
   not_run_title: "문이 실행되지 않음"
   warning_title: "안전 규칙: %{rule}"
