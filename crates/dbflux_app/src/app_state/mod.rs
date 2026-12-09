@@ -3737,6 +3737,45 @@ impl AppState {
         Ok((input, profile_name, driver))
     }
 
+    /// Collects what a diagnostic run needs for `profile`, the way Test
+    /// Connection prepares its probe. Failures to prepare the pipeline or read
+    /// the password stay in the input so the run reports them as findings.
+    pub fn prepare_diagnostics_input(
+        &self,
+        profile: ConnectionProfile,
+        driver: Arc<dyn DbDriver>,
+        password: Result<Option<SecretString>, String>,
+        ssh_secret: Option<SecretString>,
+        cancel: CancelToken,
+    ) -> crate::diagnostics::DiagnosticsInput {
+        let pipeline = if profile.uses_pipeline() {
+            self.build_pipeline_input_for_profile(profile.clone(), cancel)
+                .map(Some)
+        } else {
+            Ok(None)
+        };
+        let hooks = self.resolve_profile_hooks(&profile);
+        let skipped_hook_count = hooks.pre_connect.len()
+            + hooks.post_connect.len()
+            + hooks.pre_disconnect.len()
+            + hooks.post_disconnect.len();
+        let access_endpoint = crate::diagnostics::access_endpoint(
+            &profile,
+            &self.facade.ssh_tunnels.items,
+            &self.facade.proxies.items,
+        );
+
+        crate::diagnostics::DiagnosticsInput {
+            profile,
+            driver,
+            password,
+            ssh_secret,
+            pipeline,
+            access_endpoint,
+            skipped_hook_count,
+        }
+    }
+
     pub fn build_pipeline_input_for_profile(
         &self,
         mut profile: ConnectionProfile,

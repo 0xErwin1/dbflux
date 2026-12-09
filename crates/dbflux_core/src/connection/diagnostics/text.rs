@@ -139,6 +139,7 @@ impl ReportText for EnglishReportText {
             CheckSummary::SkippedNeedsSignIn => "Needs a successful sign-in".to_string(),
             CheckSummary::SkippedEarlierStepFailed => "An earlier step failed".to_string(),
             CheckSummary::NotSupportedByDriver => "Not supported by this driver".to_string(),
+            CheckSummary::NotApplicable => "Does not apply to this connection".to_string(),
         }
     }
 

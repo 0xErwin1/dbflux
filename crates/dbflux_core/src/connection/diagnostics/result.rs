@@ -65,6 +65,9 @@ pub enum CheckSummary {
     SkippedNeedsSignIn,
     SkippedEarlierStepFailed,
     NotSupportedByDriver,
+    /// The step does not apply to this connection (for example DNS for a
+    /// file-based database); `details` says why.
+    NotApplicable,
 }
 
 /// What the user can try next, as data.

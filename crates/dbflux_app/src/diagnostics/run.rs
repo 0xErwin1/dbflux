@@ -1,0 +1,414 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Instant;
+
+use dbflux_core::access::{AccessHandle, AccessKind, AccessManager};
+use dbflux_core::secrecy::SecretString;
+use dbflux_core::{
+    CancelToken, CheckOutcome, CheckResult, CheckSummary, Connection, ConnectionProfile, DbDriver,
+    DbError, DiagnosticReport, DiagnosticStep, PipelineInput, SuggestedFix,
+};
+
+use super::access::{AccessRequest, PipelineRun, open_access, run_pipeline_deferred};
+use super::config::{access_kind_of, validate_profile};
+use super::network::{connect_first_reachable, resolve_with_timeout};
+use super::session::ConnectFailure;
+use super::{AccessEndpoint, DiagnosticProgress, DiagnosticsInput, RunSettings};
+
+/// Why the remaining steps are skipped after a failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blocker {
+    EarlierStepFailed,
+    NeedsSignIn,
+}
+
+/// State carried from one step to the next.
+pub(super) struct Run {
+    pub(super) settings: RunSettings,
+    pub(super) cancel: CancelToken,
+    pub(super) profile: ConnectionProfile,
+    pub(super) driver: Arc<dyn DbDriver>,
+    password: Result<Option<SecretString>, String>,
+    pub(super) ssh_secret: Option<SecretString>,
+    pipeline: Result<Option<PipelineInput>, String>,
+    access_endpoint: Option<AccessEndpoint>,
+    skipped_hook_count: usize,
+
+    pub(super) resolved_profile: Option<ConnectionProfile>,
+    pub(super) resolved_password: Option<SecretString>,
+    pub(super) used_pipeline: bool,
+    pub(super) pending_sign_in_error: Option<DbError>,
+    access_request: Option<AccessRequest>,
+    access_manager: Option<Arc<dyn AccessManager>>,
+    pub(super) access_handle: Option<AccessHandle>,
+    addresses: Vec<SocketAddr>,
+
+    pub(super) connection: Option<Box<dyn Connection>>,
+    pub(super) connect_failure: Option<ConnectFailure>,
+    pub(super) connect_attempted: bool,
+    pub(super) schema: Option<Result<dbflux_core::SchemaSnapshot, DbError>>,
+}
+
+pub(super) fn run(
+    input: DiagnosticsInput,
+    cancel: &CancelToken,
+    settings: RunSettings,
+    mut on_progress: impl FnMut(DiagnosticProgress),
+) -> DiagnosticReport {
+    let started = Instant::now();
+    let profile_name = input.profile.name.clone();
+    let driver_name = input.driver.metadata().display_name.to_string();
+    let mut run = Run::new(input, cancel.clone(), settings);
+
+    let mut checks = Vec::with_capacity(DiagnosticStep::ALL.len());
+    let mut blocker: Option<Blocker> = None;
+
+    for step in DiagnosticStep::ALL {
+        let result = if cancel.is_cancelled() {
+            CheckResult::new(
+                step,
+                CheckOutcome::Skipped,
+                CheckSummary::SkippedEarlierStepFailed,
+            )
+            .with_details(vec!["The diagnostic run was cancelled.".to_string()])
+        } else if let Some(blocker) = blocker {
+            let summary = match blocker {
+                Blocker::EarlierStepFailed => CheckSummary::SkippedEarlierStepFailed,
+                Blocker::NeedsSignIn => CheckSummary::SkippedNeedsSignIn,
+            };
+            CheckResult::new(step, CheckOutcome::Skipped, summary)
+        } else {
+            on_progress(DiagnosticProgress::StepStarted(step));
+            let step_started = Instant::now();
+            run.execute(step).with_duration(step_started.elapsed())
+        };
+
+        if result.outcome == CheckOutcome::Failed {
+            blocker = Some(if step == DiagnosticStep::Authentication {
+                Blocker::NeedsSignIn
+            } else {
+                Blocker::EarlierStepFailed
+            });
+        }
+
+        on_progress(DiagnosticProgress::StepFinished(result.clone()));
+        checks.push(result);
+    }
+
+    run.close();
+
+    DiagnosticReport {
+        profile_name,
+        driver_name,
+        checks,
+        total_duration: started.elapsed(),
+    }
+}
+
+impl Run {
+    fn new(input: DiagnosticsInput, cancel: CancelToken, settings: RunSettings) -> Self {
+        Self {
+            settings,
+            cancel,
+            profile: input.profile,
+            driver: input.driver,
+            password: input.password,
+            ssh_secret: input.ssh_secret,
+            pipeline: input.pipeline,
+            access_endpoint: input.access_endpoint,
+            skipped_hook_count: input.skipped_hook_count,
+            resolved_profile: None,
+            resolved_password: None,
+            used_pipeline: false,
+            pending_sign_in_error: None,
+            access_request: None,
+            access_manager: None,
+            access_handle: None,
+            addresses: Vec::new(),
+            connection: None,
+            connect_failure: None,
+            connect_attempted: false,
+            schema: None,
+        }
+    }
+
+    fn execute(&mut self, step: DiagnosticStep) -> CheckResult {
+        match step {
+            DiagnosticStep::Configuration => self.check_configuration(),
+            DiagnosticStep::Dns => self.check_dns(),
+            DiagnosticStep::TunnelAndProxy => self.check_tunnel_and_proxy(),
+            DiagnosticStep::NetworkReachability => self.check_reachability(),
+            DiagnosticStep::Tls => self.check_tls(),
+            DiagnosticStep::Authentication => self.check_authentication(),
+            DiagnosticStep::DatabaseSelection => self.check_database_selection(),
+            DiagnosticStep::BasicPermissions => self.check_permissions(),
+            DiagnosticStep::MetadataAccess => self.check_metadata(),
+            DiagnosticStep::SafeQuery => self.check_safe_query(),
+        }
+    }
+
+    /// The profile the driver connects with: values resolved when the pipeline
+    /// succeeded, as configured otherwise.
+    pub(super) fn effective_profile(&self) -> &ConnectionProfile {
+        self.resolved_profile.as_ref().unwrap_or(&self.profile)
+    }
+
+    pub(super) fn password(&self) -> Option<SecretString> {
+        self.resolved_password
+            .clone()
+            .or_else(|| self.password.as_ref().ok().cloned().flatten())
+    }
+
+    fn failed(step: DiagnosticStep, message: impl Into<String>, fix: SuggestedFix) -> CheckResult {
+        CheckResult::new(
+            step,
+            CheckOutcome::Failed,
+            CheckSummary::Error {
+                message: message.into(),
+            },
+        )
+        .with_fix(fix)
+    }
+
+    fn not_applicable(step: DiagnosticStep, detail: &str) -> CheckResult {
+        CheckResult::new(step, CheckOutcome::Skipped, CheckSummary::NotApplicable)
+            .with_details(vec![detail.to_string()])
+    }
+
+    // --- 1. Configuration ---
+
+    fn check_configuration(&mut self) -> CheckResult {
+        let step = DiagnosticStep::Configuration;
+
+        if let Err((message, fix)) = validate_profile(&self.profile) {
+            return Self::failed(step, message, fix);
+        }
+
+        if let Err(message) = &self.password {
+            return Self::failed(step, message.clone(), SuggestedFix::CheckCredentials);
+        }
+
+        let mut details = Vec::new();
+
+        match std::mem::replace(&mut self.pipeline, Ok(None)) {
+            Err(message) => return Self::failed(step, message, SuggestedFix::CheckConfiguration),
+            Ok(Some(pipeline)) => {
+                if let Some(failure) = self.run_pipeline_stages(pipeline, &mut details) {
+                    return failure;
+                }
+            }
+            Ok(None) => {}
+        }
+
+        if self.skipped_hook_count > 0 {
+            details.push(format!(
+                "{} connection hook(s) bound to this profile were not run: diagnostics never execute hooks.",
+                self.skipped_hook_count
+            ));
+        }
+
+        CheckResult::new(step, CheckOutcome::Passed, CheckSummary::ConfigurationValid)
+            .with_details(details)
+    }
+
+    /// Runs the pipeline's value stages. Returns the Configuration failure,
+    /// or `None` when the profile resolved or the failure belongs to the
+    /// Authentication step.
+    fn run_pipeline_stages(
+        &mut self,
+        pipeline: PipelineInput,
+        details: &mut Vec<String>,
+    ) -> Option<CheckResult> {
+        let step = DiagnosticStep::Configuration;
+        self.used_pipeline = true;
+        let PipelineRun {
+            outcome,
+            request,
+            real_manager,
+        } = run_pipeline_deferred(pipeline);
+        self.access_request = request;
+        self.access_manager = Some(real_manager);
+
+        let error = match outcome {
+            Ok(success) => {
+                self.resolved_profile = Some(success.resolved_profile);
+                self.resolved_password = success.resolved_password;
+                return None;
+            }
+            Err(error) => error,
+        };
+
+        match error.stage.as_str() {
+            "value_resolution" => Some(Self::failed(
+                step,
+                error.source.to_string(),
+                SuggestedFix::CheckCredentials,
+            )),
+            "cancelled" => Some(
+                CheckResult::new(
+                    step,
+                    CheckOutcome::Skipped,
+                    CheckSummary::SkippedEarlierStepFailed,
+                )
+                .with_details(vec!["The diagnostic run was cancelled.".to_string()]),
+            ),
+            _ => {
+                details.push(
+                    "Signing in through the auth profile failed; the Authentication step reports it."
+                        .to_string(),
+                );
+                self.pending_sign_in_error = Some(error.source);
+                None
+            }
+        }
+    }
+
+    // --- 2. DNS ---
+
+    fn check_dns(&mut self) -> CheckResult {
+        let step = DiagnosticStep::Dns;
+        let mut details = Vec::new();
+
+        let target = match &self.access_endpoint {
+            Some(endpoint) => {
+                details.push(format!(
+                    "DBFlux connects to {}; the database host is resolved remotely by it.",
+                    endpoint.host
+                ));
+                Some((endpoint.host.clone(), endpoint.port))
+            }
+            None if self.uses_remote_access() => {
+                return Self::not_applicable(
+                    step,
+                    "The database host is resolved remotely by the access method.",
+                );
+            }
+            None => self
+                .effective_profile()
+                .config
+                .host_port()
+                .map(|(host, port)| (host.to_string(), port)),
+        };
+
+        let Some((host, port)) = target else {
+            return Self::not_applicable(step, "This profile has no network host to resolve.");
+        };
+
+        match resolve_with_timeout(&host, port, self.settings.dns_timeout) {
+            Ok(addresses) => {
+                let listed = addresses.iter().map(|a| a.ip().to_string()).collect();
+                self.addresses = addresses;
+                CheckResult::new(
+                    step,
+                    CheckOutcome::Passed,
+                    CheckSummary::Resolved { addresses: listed },
+                )
+                .with_details(details)
+            }
+            Err(message) => {
+                details.push(format!("Host: {host}"));
+                Self::failed(step, message, SuggestedFix::CheckHostName).with_details(details)
+            }
+        }
+    }
+
+    pub(super) fn uses_remote_access(&self) -> bool {
+        access_kind_of(&self.profile) != AccessKind::Direct || self.profile.config.has_ssh_tunnel()
+    }
+
+    // --- 3. Tunnel and proxy ---
+
+    fn check_tunnel_and_proxy(&mut self) -> CheckResult {
+        let step = DiagnosticStep::TunnelAndProxy;
+
+        let request = self
+            .access_request
+            .clone()
+            .or_else(|| self.fallback_request());
+        let Some(request) = request.filter(|request| request.kind != AccessKind::Direct) else {
+            if self.profile.config.has_ssh_tunnel() {
+                return Self::not_applicable(
+                    step,
+                    "The driver opens the SSH tunnel itself while it signs in; the Authentication step covers it.",
+                );
+            }
+            return CheckResult::new(step, CheckOutcome::Skipped, CheckSummary::NoTunnelOrProxy);
+        };
+
+        let Some(manager) = self.access_manager.clone() else {
+            return Self::not_applicable(
+                step,
+                "This profile has no connect pipeline to open the access through.",
+            );
+        };
+
+        match open_access(&manager, &request, &self.cancel) {
+            Ok(handle) => {
+                let detail = format!("Local endpoint 127.0.0.1:{}", handle.local_port());
+                self.access_handle = Some(handle);
+                CheckResult::new(
+                    step,
+                    CheckOutcome::Passed,
+                    CheckSummary::TunnelAndProxyReady,
+                )
+                .with_details(vec![detail])
+            }
+            Err(error) => Self::failed(step, error, SuggestedFix::CheckTunnelAndProxy),
+        }
+    }
+
+    /// The access to open when the pipeline stopped before asking for it.
+    fn fallback_request(&self) -> Option<AccessRequest> {
+        let kind = self.profile.access_kind.clone()?;
+        let (host, port) = self.profile.config.host_port()?;
+        Some(AccessRequest {
+            kind,
+            host: host.to_string(),
+            port,
+        })
+    }
+
+    // --- 4. Network reachability ---
+
+    fn check_reachability(&mut self) -> CheckResult {
+        let step = DiagnosticStep::NetworkReachability;
+
+        let addresses = match &self.access_handle {
+            Some(handle) if handle.is_tunneled() => {
+                vec![SocketAddr::new(
+                    IpAddr::from([127, 0, 0, 1]),
+                    handle.local_port(),
+                )]
+            }
+            _ => self.addresses.clone(),
+        };
+
+        if addresses.is_empty() {
+            return Self::not_applicable(step, "This profile has no network address to reach.");
+        }
+
+        match connect_first_reachable(&addresses, self.settings.reachability_timeout) {
+            Ok((address, latency)) => CheckResult::new(
+                step,
+                CheckOutcome::Passed,
+                CheckSummary::Reachable {
+                    address: address.to_string(),
+                    latency,
+                },
+            ),
+            Err(message) => Self::failed(step, message, SuggestedFix::CheckNetworkPath),
+        }
+    }
+
+    // --- Teardown ---
+
+    /// Closes the connection, then the tunnel.
+    fn close(&mut self) {
+        if let Some(mut connection) = self.connection.take()
+            && let Err(error) = connection.close()
+        {
+            log::warn!("Diagnostics could not close the probe connection: {error}");
+        }
+        self.access_handle = None;
+    }
+}
