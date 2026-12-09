@@ -523,6 +523,10 @@ fn write_profile_rows(
         navigator_view: profile.navigator_view.as_str().to_string(),
         show_all_databases: profile.show_all_databases,
         read_only: profile.read_only_flag,
+        custom_environment_id: profile.custom_environment_id.map(|id| id.to_string()),
+        environment_rule_override: profile
+            .environment_rule_override
+            .map(|rule| rule.as_str().to_string()),
     };
 
     repo.upsert(&dto)?;
@@ -2153,9 +2157,54 @@ fn load_profile(
             .environment
             .as_deref()
             .and_then(dbflux_core::ConnectionEnvironment::from_id),
+        custom_environment_id: dto.custom_environment_id.as_deref().and_then(|id| {
+            uuid::Uuid::parse_str(id)
+                .inspect_err(|error| {
+                    log::warn!("Ignoring invalid custom environment id {id:?}: {error}")
+                })
+                .ok()
+        }),
+        environment_rule_override: dto
+            .environment_rule_override
+            .as_deref()
+            .map(dbflux_core::EnvironmentRule::from_stored),
         navigator_view: dbflux_core::NavigatorView::from_storage_str(&dto.navigator_view),
         show_all_databases: dto.show_all_databases,
     }))
+}
+
+/// Loads every environment with its tone and safety rule.
+///
+/// Rows that cannot be read as an environment (an unknown built-in id or an
+/// invalid UUID) are skipped with a warning; the built-in environments are
+/// always present, with no rule unless one is stored.
+pub fn load_environment_catalog(
+    runtime: &StorageRuntime,
+) -> Result<dbflux_core::EnvironmentCatalog, dbflux_storage::error::StorageError> {
+    let mut catalog = dbflux_core::EnvironmentCatalog::default();
+
+    for dto in runtime.environments().list()? {
+        let rule = dbflux_core::EnvironmentRule::from_stored(&dto.rule);
+        let tone = dbflux_core::EnvironmentTone::from_id(&dto.tone)
+            .unwrap_or(dbflux_core::EnvironmentTone::Neutral);
+
+        if dto.built_in {
+            match dbflux_core::ConnectionEnvironment::from_id(&dto.id) {
+                Some(environment) => {
+                    catalog.set_rule(dbflux_core::EnvironmentRef::BuiltIn(environment), rule);
+                }
+                None => log::warn!("Ignoring unknown built-in environment {:?}", dto.id),
+            }
+            continue;
+        }
+
+        match uuid::Uuid::parse_str(&dto.id) {
+            Ok(id) => catalog.upsert_custom(id, dto.name.unwrap_or_default(), tone, rule),
+            Err(error) => log::warn!("Ignoring custom environment {:?}: {error}", dto.id),
+        }
+    }
+
+    Ok(catalog)
 }
 
 fn value_ref_from_dto(
@@ -2442,8 +2491,9 @@ fn load_ssh_tunnels(
 mod tests {
     use super::{
         HookDefinitionSave, db_kind_to_str, default_db_config_for_kind,
-        general_settings_theme_to_storage, load_config, save_hook_definitions, save_profiles,
-        save_services, save_ssh_tunnels, str_to_db_kind, theme_setting_from_storage,
+        general_settings_theme_to_storage, load_config, load_environment_catalog,
+        save_hook_definitions, save_profiles, save_services, save_ssh_tunnels, str_to_db_kind,
+        theme_setting_from_storage,
     };
     use dbflux_core::{
         AccessKind, ConnectionHook, ConnectionHookBindings, ConnectionHooks, ConnectionProfile,
@@ -2930,6 +2980,84 @@ mod tests {
             Some(dbflux_core::ConnectionEnvironment::Production)
         );
         assert_eq!(find(unset.id).environment(), None);
+    }
+
+    #[test]
+    fn profile_custom_environment_and_override_round_trip_and_default_to_none() {
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+
+        let custom = uuid::Uuid::new_v4();
+        let mut assigned = ConnectionProfile::new("assigned", DbConfig::default_postgres());
+        assigned.custom_environment_id = Some(custom);
+        assigned.environment_rule_override = Some(dbflux_core::EnvironmentRule::TypedConfirmation);
+        let unset = ConnectionProfile::new("unset", DbConfig::default_postgres());
+
+        save_profiles(&runtime, &[assigned.clone(), unset.clone()])
+            .expect("save profiles with environment assignment");
+
+        let loaded = load_config(&runtime).expect("load configuration").profiles;
+        let find = |id| {
+            loaded
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .expect("reloaded profile")
+        };
+
+        assert_eq!(find(assigned.id).custom_environment_id, Some(custom));
+        assert_eq!(
+            find(assigned.id).environment_rule_override,
+            Some(dbflux_core::EnvironmentRule::TypedConfirmation)
+        );
+        assert_eq!(find(unset.id).custom_environment_id, None);
+        assert_eq!(find(unset.id).environment_rule_override, None);
+    }
+
+    #[test]
+    fn environment_catalog_loads_built_in_rules_and_custom_environments() {
+        use dbflux_core::{EnvironmentRef, EnvironmentRule, EnvironmentTone};
+        use dbflux_storage::repositories::environments::EnvironmentDto;
+
+        let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+        let fresh = load_environment_catalog(&runtime).expect("load fresh catalog");
+        assert_eq!(fresh, dbflux_core::EnvironmentCatalog::default());
+
+        let repository = runtime.environments();
+        repository
+            .upsert(&EnvironmentDto {
+                id: "production".to_string(),
+                name: None,
+                tone: "danger".to_string(),
+                rule: "block_destructive".to_string(),
+                built_in: true,
+            })
+            .expect("set production rule");
+        let custom = uuid::Uuid::new_v4();
+        repository
+            .upsert(&EnvironmentDto {
+                id: custom.to_string(),
+                name: Some("QA".to_string()),
+                tone: "success".to_string(),
+                rule: "require_approval".to_string(),
+                built_in: false,
+            })
+            .expect("add custom environment");
+
+        let catalog = load_environment_catalog(&runtime).expect("load catalog");
+        assert_eq!(
+            catalog.rule_for(EnvironmentRef::BuiltIn(
+                dbflux_core::ConnectionEnvironment::Production
+            )),
+            EnvironmentRule::BlockDestructive
+        );
+        assert_eq!(
+            catalog.definition(EnvironmentRef::Custom(custom)).cloned(),
+            Some(dbflux_core::EnvironmentDefinition {
+                reference: EnvironmentRef::Custom(custom),
+                name: Some("QA".to_string()),
+                tone: EnvironmentTone::Success,
+                rule: EnvironmentRule::RequireApproval,
+            })
+        );
     }
 
     #[test]

@@ -274,6 +274,19 @@ fn environment_ref_round_trips_through_storage_ids() {
 }
 
 #[test]
+fn unknown_stored_rule_fails_closed_as_read_only() {
+    assert_eq!(
+        EnvironmentRule::from_stored("stricter_than_ever"),
+        EnvironmentRule::ReadOnly
+    );
+    assert_eq!(
+        EnvironmentRule::from_stored("warn_only"),
+        EnvironmentRule::WarnOnly
+    );
+    assert_eq!(EnvironmentRule::from_stored("none"), EnvironmentRule::None);
+}
+
+#[test]
 fn rule_and_tone_ids_round_trip() {
     for rule in EnvironmentRule::ALL {
         assert_eq!(EnvironmentRule::from_id(rule.as_str()), Some(rule));

@@ -317,6 +317,8 @@ mod tests {
             navigator_view: "advanced".to_string(),
             show_all_databases: true,
             read_only: false,
+            custom_environment_id: None,
+            environment_rule_override: None,
         })
         .expect("insert connection");
     }

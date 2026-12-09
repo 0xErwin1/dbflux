@@ -62,6 +62,16 @@ impl EnvironmentRule {
         Self::ALL.into_iter().find(|rule| rule.as_str() == id)
     }
 
+    /// Parses a stored rule. An id this build does not know (for example one
+    /// written by a newer version) fails closed as [`EnvironmentRule::ReadOnly`],
+    /// so a downgrade can never silently loosen a rule the user set.
+    pub fn from_stored(id: &str) -> Self {
+        Self::from_id(id).unwrap_or_else(|| {
+            log::warn!("Unknown environment rule {id:?}; treating it as read-only");
+            Self::ReadOnly
+        })
+    }
+
     /// Decides what happens to an operation of `classification` under this rule.
     pub fn decide(self, classification: ExecutionClassification) -> EnvironmentDecision {
         if !is_mutation(classification) {

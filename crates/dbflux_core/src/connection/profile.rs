@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::access::AccessKind;
 use crate::config::app::GlobalOverrides;
+use crate::connection::environment::{EnvironmentRef, EnvironmentRule};
 use crate::connection::hook::{ConnectionHookBindings, ConnectionHooks};
 use crate::driver::form::FormValues;
 use crate::values::ValueRef;
@@ -1633,6 +1634,17 @@ pub struct ConnectionProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<ConnectionEnvironment>,
 
+    /// Custom environment this connection belongs to. When set it takes
+    /// precedence over `environment`, which stays a built-in id so older
+    /// readers of this JSON keep parsing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_environment_id: Option<Uuid>,
+
+    /// Safety rule set on this profile. It can only tighten the rule of the
+    /// profile's environment, never loosen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_rule_override: Option<EnvironmentRule>,
+
     /// How the sidebar lays out this connection's objects.
     #[serde(default)]
     pub navigator_view: NavigatorView,
@@ -1668,6 +1680,8 @@ impl ConnectionProfile {
             mcp_governance: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
             runtime: Default::default(),
             show_all_databases: true,
@@ -1696,6 +1710,8 @@ impl ConnectionProfile {
             access_kind: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
             runtime: Default::default(),
             show_all_databases: true,
@@ -1728,6 +1744,8 @@ impl ConnectionProfile {
             mcp_governance: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
             runtime: Default::default(),
             show_all_databases: true,
@@ -1765,6 +1783,8 @@ impl ConnectionProfile {
             mcp_governance: None,
             read_only_flag: false,
             environment: None,
+            custom_environment_id: None,
+            environment_rule_override: None,
             navigator_view: NavigatorView::Advanced,
             runtime: Default::default(),
             show_all_databases: true,
@@ -1808,6 +1828,14 @@ impl ConnectionProfile {
     /// Deployment environment of this connection, `None` when unset.
     pub fn environment(&self) -> Option<ConnectionEnvironment> {
         self.environment
+    }
+
+    /// Environment the safety rules are looked up for: the custom
+    /// environment when one is set, otherwise the built-in one.
+    pub fn environment_ref(&self) -> Option<EnvironmentRef> {
+        self.custom_environment_id
+            .map(EnvironmentRef::Custom)
+            .or(self.environment.map(EnvironmentRef::BuiltIn))
     }
 
     pub fn builtin_driver_id_for_kind(kind: DbKind) -> &'static str {
@@ -2798,6 +2826,48 @@ mod tests {
         let restored: super::ConnectionProfile =
             serde_json::from_value(json).expect("deserialize profile");
         assert_eq!(restored.environment(), None);
+    }
+
+    #[test]
+    fn profile_without_custom_environment_or_override_omits_both() {
+        let profile = ConnectionProfile::new("local", DbConfig::default_postgres());
+        let json = serde_json::to_value(&profile).expect("serialize");
+
+        assert!(json.get("custom_environment_id").is_none());
+        assert!(json.get("environment_rule_override").is_none());
+        assert_eq!(profile.environment_ref(), None);
+    }
+
+    #[test]
+    fn custom_environment_takes_precedence_and_round_trips() {
+        let mut profile = ConnectionProfile::new("local", DbConfig::default_postgres());
+        let custom = Uuid::new_v4();
+        profile.environment = Some(super::ConnectionEnvironment::Staging);
+        profile.custom_environment_id = Some(custom);
+        profile.environment_rule_override = Some(EnvironmentRule::BlockDestructive);
+
+        let json = serde_json::to_value(&profile).expect("serialize");
+        assert_eq!(json["environment"], "staging");
+        assert_eq!(json["custom_environment_id"], custom.to_string());
+        assert_eq!(json["environment_rule_override"], "block_destructive");
+
+        let restored: ConnectionProfile = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            restored.environment_ref(),
+            Some(EnvironmentRef::Custom(custom))
+        );
+        assert_eq!(
+            restored.environment_rule_override,
+            Some(EnvironmentRule::BlockDestructive)
+        );
+
+        profile.custom_environment_id = None;
+        assert_eq!(
+            profile.environment_ref(),
+            Some(EnvironmentRef::BuiltIn(
+                super::ConnectionEnvironment::Staging
+            ))
+        );
     }
 
     #[test]

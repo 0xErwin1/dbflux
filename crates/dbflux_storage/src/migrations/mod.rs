@@ -1183,6 +1183,39 @@ mod tests {
     }
 
     #[test]
+    fn test_056_rerun_keeps_user_edited_built_in_rule() {
+        let temp_dir = temp_dir("056_rerun_keeps_rule");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let registry = MigrationRegistry::new();
+        registry.run_all(&conn).expect("create schema");
+        conn.execute_batch(
+            "UPDATE cfg_environments SET rule = 'read_only' WHERE id = 'production';
+             DELETE FROM sys_migrations WHERE name = '056_cfg_environments';",
+        )
+        .expect("edit the production rule and forget the migration");
+
+        registry.run_all(&conn).expect("rerun schema upgrade");
+        let rule: String = conn
+            .query_row(
+                "SELECT rule FROM cfg_environments WHERE id = 'production'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the production rule");
+        assert_eq!(
+            rule, "read_only",
+            "a rerun must not reset a rule the user set"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
     fn test_migration_name_order_invariant() {
         let temp_dir = temp_dir("name_order");
         let _ = std::fs::remove_dir_all(&temp_dir);

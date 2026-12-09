@@ -126,12 +126,28 @@ impl EnvironmentsRepository {
             ));
         }
 
-        self.conn()
+        // The assignment check is repeated inside the DELETE so a profile
+        // assigned by another process in between keeps its environment.
+        let removed = self
+            .conn()
             .execute(
-                "DELETE FROM cfg_environments WHERE id = ?1 AND built_in = 0",
+                r#"
+                DELETE FROM cfg_environments
+                WHERE id = ?1
+                  AND built_in = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM cfg_connection_profiles WHERE custom_environment_id = ?1
+                  )
+                "#,
                 params![id],
             )
             .map_err(Self::sqlite_error)?;
+
+        if removed == 0 {
+            return Ok(EnvironmentDeleteOutcome::Kept(
+                KeptReason::AssignedToProfiles(1),
+            ));
+        }
 
         Ok(EnvironmentDeleteOutcome::Deleted)
     }

@@ -696,7 +696,18 @@ fn load_profiles(
             access_kind,
             mcp_governance,
             read_only_flag: dto.read_only,
-            environment: None,
+            environment: dto
+                .environment
+                .as_deref()
+                .and_then(dbflux_core::ConnectionEnvironment::from_id),
+            custom_environment_id: dto
+                .custom_environment_id
+                .as_deref()
+                .and_then(|value| uuid::Uuid::parse_str(value).ok()),
+            environment_rule_override: dto
+                .environment_rule_override
+                .as_deref()
+                .map(dbflux_core::EnvironmentRule::from_stored),
             navigator_view: dbflux_core::NavigatorView::Advanced,
             show_all_databases: true,
         };
