@@ -1,5 +1,6 @@
 mod access_tab;
 mod diagnostics;
+mod environment;
 pub mod export_modal;
 mod form;
 mod hooks_tab;
@@ -140,6 +141,8 @@ enum FormFocus {
     // Main tab fields
     Name,
     Environment,
+    /// The connection's safety rule override, under the environment row.
+    SafetyRule,
     AccessMethod,
     UseUri,
     HostValueSource,
@@ -412,12 +415,16 @@ struct FormState {
     selected_driver: Option<Arc<dyn DbDriver>>,
     /// Deployment environment chosen in the Main tab; saved on the profile.
     environment: Option<dbflux_core::ConnectionEnvironment>,
-    /// Custom environment of the edited profile. The form has no control for
-    /// it yet, so it is carried through unchanged until the user picks a
-    /// built-in environment chip, which replaces it.
+    /// Custom environment chosen in the Main tab; set instead of
+    /// `environment`, never together with it.
     custom_environment_id: Option<uuid::Uuid>,
-    /// Safety rule override of the edited profile, carried through unchanged.
+    /// Safety rule override chosen in the Main tab; `None` means the
+    /// connection follows its environment's rule.
     environment_rule_override: Option<dbflux_core::EnvironmentRule>,
+    /// Dropdown of the override: "Use environment rule", then the rules the
+    /// override can add. `environment_rule_override` is the source of truth;
+    /// the dropdown shows it.
+    safety_rule_dropdown: Entity<Dropdown>,
     /// Chip the arrow keys moved the environment row's cursor to, when it
     /// differs from the selected one; cleared by any other command.
     environment_cursor: Option<usize>,
@@ -822,6 +829,13 @@ impl ConnectionManagerWindow {
             ))
         });
 
+        let safety_rule_dropdown = cx.new(|_cx| {
+            Dropdown::new("cm-safety-rule")
+                .items(Self::safety_rule_items())
+                .selected_index(Some(0))
+                .aria_label(dbflux_i18n::t!("connection_manager.safety_rule.label"))
+        });
+
         let conn_refresh_policy_dropdown = cx.new(|_cx| {
             Dropdown::new("conn-refresh-policy").placeholder(dbflux_i18n::t!(
                 "connection_manager.placeholder.use_driver_default"
@@ -949,6 +963,13 @@ impl ConnectionManagerWindow {
             &access_method_dropdown,
             |this, _dropdown, event: &DropdownSelectionChanged, cx| {
                 this.handle_access_method_dropdown_selection(event, cx);
+            },
+        );
+
+        let safety_rule_dropdown_sub = cx.subscribe(
+            &safety_rule_dropdown,
+            |this, _dropdown, event: &DropdownSelectionChanged, cx| {
+                this.handle_safety_rule_selection(event, cx);
             },
         );
 
@@ -1098,6 +1119,7 @@ impl ConnectionManagerWindow {
             proxy_dropdown_subscription,
             auth_profile_dropdown_sub,
             access_method_dropdown_sub,
+            safety_rule_dropdown_sub,
             ssm_auth_profile_dropdown_sub,
             mcp_role_dropdown_sub,
             mcp_policy_dropdown_sub,
@@ -1160,6 +1182,7 @@ impl ConnectionManagerWindow {
                 environment: None,
                 custom_environment_id: None,
                 environment_rule_override: None,
+                safety_rule_dropdown,
                 environment_cursor: None,
                 navigator_view: dbflux_core::NavigatorView::Advanced,
                 show_all_databases: true,
@@ -1323,6 +1346,7 @@ impl ConnectionManagerWindow {
         instance.form.environment = profile.environment();
         instance.form.custom_environment_id = profile.custom_environment_id;
         instance.form.environment_rule_override = profile.environment_rule_override;
+        instance.sync_safety_rule_dropdown(cx);
         instance.form.navigator_view = profile.navigator_view;
         instance.form.show_all_databases = profile.show_all_databases;
         instance.form.read_only = profile.read_only_flag;
@@ -5558,6 +5582,7 @@ mod keyboard_coverage_tests {
         });
         window.run_until_parked();
         check(window, "test-connection");
+        check(window, "cm-safety-rule");
 
         for (expected, tab, mode, ssh_enabled) in [
             (

@@ -149,6 +149,19 @@ components:
     development: "개발"
     staging: "스테이징"
     production: "운영"
+  environment_rule:
+    none: "규칙 없음"
+    warn_only: "경고만"
+    typed_confirmation: "입력 확인 필요"
+    require_approval: "승인 필요"
+    block_destructive: "파괴적 작업 차단"
+    read_only: "읽기 전용"
+  environment_tone:
+    neutral: "중립"
+    info: "정보"
+    success: "성공"
+    warning: "경고"
+    danger: "위험"
   value_panel:
     empty: 선택된 셀이 없습니다
     error:
@@ -330,6 +343,12 @@ connection_manager:
     none: "없음"
     help: "이 연결이 가리키는 환경을 표시합니다."
     label: "환경"
+  safety_rule:
+    label: "안전 규칙"
+    inherit: "환경 규칙 사용"
+    help: "%{environment} 환경은 %{rule}을(를) 사용합니다. 연결 규칙은 여기에 더해집니다. 각 문장에는 두 규칙 중 더 엄격한 쪽이 적용됩니다."
+    help_no_rule: "%{environment} 환경에는 규칙이 없으므로 연결 규칙만 적용됩니다."
+    help_no_environment: "이 연결에는 환경이 없으므로 연결 규칙만 적용됩니다."
   enter_as:
     uri: "연결 URI"
     fields: "필드"
@@ -6152,6 +6171,40 @@ settings:
       save_failed_copy: "저장하지 못했습니다: %{error}"
     toast:
       saved: 감사 설정을 저장했습니다.
+  environments:
+    title: "환경"
+    subtitle: "연결이 실행되는 위치에 이름을 붙이고, 변경이 도달하기 전에 DBFlux가 무엇을 할지 정합니다."
+    built_in: "기본 제공"
+    custom: "사용자 지정"
+    column_tag: "태그"
+    column_name: "이름"
+    column_tone: "톤"
+    column_rule: "안전 규칙"
+    built_in_badge: "기본 제공"
+    built_in_locked: "기본 제공 환경은 이름을 바꾸거나 삭제할 수 없습니다"
+    delete: "환경 삭제"
+    name_aria: "환경 이름"
+    tone_aria: "%{name}의 톤"
+    rule_aria: "%{name}의 안전 규칙"
+    empty_title: "사용자 지정 환경이 아직 없습니다"
+    empty_body: "개발, 스테이징, 운영이 아닌 연결(예: QA나 데모)을 위해 아래에서 추가하세요."
+    add_title: "환경 추가"
+    name_label: "이름"
+    name_placeholder: "예: 사전 운영"
+    name_help: "탭, 사이드바 행, 상태 표시줄에 짧은 태그로 표시됩니다."
+    tone_label: "톤"
+    tone_help: "톤은 앱 팔레트에서 가져오므로 어두운 테마와 밝은 테마 모두에서 태그가 잘 보입니다."
+    rule_label: "안전 규칙"
+    rule_help: "이 환경의 모든 연결에 적용됩니다."
+    add_button: "환경 추가"
+    used_by_one: "%{name} 환경을 연결 1개가 사용 중입니다."
+    used_by_many: "%{name} 환경을 연결 %{count}개가 사용 중입니다."
+    used_hint: "삭제하기 전에 해당 연결을 다른 환경으로 옮기세요."
+    name_required: "환경 이름을 입력하세요."
+    name_taken: "이름이 %{name}인 환경이 이미 있습니다."
+    save_failed: "환경을 저장하지 못했습니다: %{error}"
+    delete_failed: "환경을 삭제하지 못했습니다: %{error}"
+    load_failed: "환경을 읽지 못했습니다: %{error}"
   snippets:
     header:
       title: "스니펫"
@@ -6220,6 +6273,7 @@ settings:
     proxies: "프록시"
     auth_profiles: "인증 프로필"
     connection: "연결"
+    environments: "환경"
     hooks: 훅
     drivers: 드라이버
     services: "RPC 서비스"

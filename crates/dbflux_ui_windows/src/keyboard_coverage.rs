@@ -159,6 +159,18 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
         ("key-hints-delay", KeyboardPath::Command(Command::Execute)),
         ("key-hints-order.*", KeyboardPath::Command(Command::Execute)),
         ("key-hints-scope.*", KeyboardPath::Command(Command::Execute)),
+        // Environments: Enter opens a rule or tone dropdown, Left and Right
+        // step the add form's tone, D deletes the custom environment under
+        // the cursor and Enter on Add environment adds it.
+        ("env-rule-*", KeyboardPath::Command(Command::Execute)),
+        ("env-tone-*", KeyboardPath::Command(Command::Execute)),
+        ("env-new-rule.*", KeyboardPath::Command(Command::Execute)),
+        (
+            "env-new-tone-*",
+            KeyboardPath::Command(Command::ColumnRight),
+        ),
+        ("env-delete-*", KeyboardPath::Command(Command::Delete)),
+        ("env-add", KeyboardPath::Command(Command::Execute)),
         // Drivers: the driver list moves with J and K.
         (
             "settings-driver-*",
@@ -359,6 +371,8 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
             "cm-environment-*",
             KeyboardPath::Command(Command::FocusRight),
         ),
+        // The safety rule dropdown opens with Enter on its ring stop.
+        ("cm-safety-rule.*", KeyboardPath::Command(Command::Execute)),
         (
             "segmented-ssl-mode-*",
             KeyboardPath::Command(Command::FocusRight),

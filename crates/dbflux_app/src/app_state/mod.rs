@@ -43,6 +43,7 @@ use std::sync::RwLock;
 use uuid::Uuid;
 
 mod bootstrap;
+mod environments;
 
 use crate::access_write::{
     AccessWrite, AccessWriteAudit, AccessWriteKind, AccessWriteState, AuthProfileSave,
@@ -4286,6 +4287,8 @@ mod tests {
     mod auth_profile_writes;
 
     mod connection_profile_writes;
+
+    mod environment_writes;
 
     #[test]
     fn profile_session_generation_absent_profile_is_none() {

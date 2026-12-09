@@ -149,6 +149,19 @@ components:
     development: "Dev"
     staging: "Homolog."
     production: "Prod"
+  environment_rule:
+    none: "Sem regra"
+    warn_only: "Apenas avisar"
+    typed_confirmation: "Exigir confirmação digitada"
+    require_approval: "Exigir aprovação"
+    block_destructive: "Bloquear operações destrutivas"
+    read_only: "Somente leitura"
+  environment_tone:
+    neutral: "Neutro"
+    info: "Info"
+    success: "Sucesso"
+    warning: "Aviso"
+    danger: "Perigo"
   value_panel:
     empty: Nenhuma célula selecionada
     error:
@@ -327,6 +340,12 @@ connection_manager:
     none: "Nenhum"
     help: "Indica a qual ambiente esta conexão aponta."
     label: "Ambiente"
+  safety_rule:
+    label: "Regra de segurança"
+    inherit: "Usar a regra do ambiente"
+    help: "%{environment} usa %{rule}. A regra da conexão se soma a ela: para cada instrução vale a mais rigorosa das duas."
+    help_no_rule: "%{environment} não tem regra, então só vale a regra da conexão."
+    help_no_environment: "Esta conexão não tem ambiente, então só vale a regra da conexão."
   enter_as:
     uri: "URI de conexão"
     fields: "Campos"
@@ -6146,6 +6165,40 @@ settings:
       save_failed_copy: "Falha ao salvar: %{error}"
     toast:
       saved: Configurações de auditoria salvas.
+  environments:
+    title: "Ambientes"
+    subtitle: "Dê nome a onde as conexões rodam e decida o que o DBFlux faz antes que uma alteração chegue até elas."
+    built_in: "Integrados"
+    custom: "Personalizados"
+    column_tag: "Etiqueta"
+    column_name: "Nome"
+    column_tone: "Tom"
+    column_rule: "Regra de segurança"
+    built_in_badge: "Integrado"
+    built_in_locked: "Ambientes integrados não podem ser renomeados nem excluídos"
+    delete: "Excluir ambiente"
+    name_aria: "Nome do ambiente"
+    tone_aria: "Tom de %{name}"
+    rule_aria: "Regra de segurança de %{name}"
+    empty_title: "Ainda não há ambientes personalizados"
+    empty_body: "Adicione um abaixo para conexões que não sejam Desenvolvimento, Homologação ou Produção, como QA ou uma demo."
+    add_title: "Adicionar ambiente"
+    name_label: "Nome"
+    name_placeholder: "Por exemplo, Pré-produção"
+    name_help: "Aparece como uma etiqueta curta nas abas, nas linhas da barra lateral e na barra de status."
+    tone_label: "Tom"
+    tone_help: "Os tons vêm da paleta do aplicativo, então as etiquetas continuam legíveis no escuro e no claro."
+    rule_label: "Regra de segurança"
+    rule_help: "Vale para todas as conexões deste ambiente."
+    add_button: "Adicionar ambiente"
+    used_by_one: "%{name} é usado por 1 conexão."
+    used_by_many: "%{name} é usado por %{count} conexões."
+    used_hint: "Mova-as para outro ambiente antes de excluí-lo."
+    name_required: "Digite um nome para o ambiente."
+    name_taken: "Já existe um ambiente chamado %{name}."
+    save_failed: "Não foi possível salvar o ambiente: %{error}"
+    delete_failed: "Não foi possível excluir o ambiente: %{error}"
+    load_failed: "Não foi possível ler os ambientes: %{error}"
   snippets:
     header:
       title: "Snippets"
@@ -6214,6 +6267,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Perfis de autenticação"
     connection: "Conexões"
+    environments: "Ambientes"
     hooks: Hooks
     drivers: Drivers
     services: "Serviços RPC"

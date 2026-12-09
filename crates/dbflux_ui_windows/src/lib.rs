@@ -11,6 +11,7 @@ pub mod settings;
 pub mod ssh_host_picker;
 pub mod ssh_shared;
 
+mod environment_labels;
 #[cfg(test)]
 mod keyboard_coverage;
 mod labels;

@@ -149,6 +149,19 @@ components:
     development: "Dev"
     staging: "Staging"
     production: "Prod"
+  environment_rule:
+    none: "No rule"
+    warn_only: "Warn only"
+    typed_confirmation: "Require typed confirmation"
+    require_approval: "Require approval"
+    block_destructive: "Block destructive operations"
+    read_only: "Read-only"
+  environment_tone:
+    neutral: "Neutral"
+    info: "Info"
+    success: "Success"
+    warning: "Warning"
+    danger: "Danger"
   value_panel:
     empty: No cell selected
     error:
@@ -330,6 +343,12 @@ connection_manager:
     none: "None"
     help: "Marks which environment this connection points at."
     label: "Environment"
+  safety_rule:
+    label: "Safety rule"
+    inherit: "Use environment rule"
+    help: "%{environment} uses %{rule}. A connection rule adds to it: for each statement the stricter of the two applies."
+    help_no_rule: "%{environment} has no rule, so only the connection rule applies."
+    help_no_environment: "This connection has no environment, so only the connection rule applies."
   enter_as:
     uri: "Connection URI"
     fields: "Fields"
@@ -6153,6 +6172,40 @@ settings:
       save_failed_copy: "Failed to save: %{error}"
     toast:
       saved: Audit settings saved.
+  environments:
+    title: "Environments"
+    subtitle: "Name where connections run and decide what DBFlux does before a change reaches them."
+    built_in: "Built-in"
+    custom: "Custom"
+    column_tag: "Tag"
+    column_name: "Name"
+    column_tone: "Tone"
+    column_rule: "Safety rule"
+    built_in_badge: "Built-in"
+    built_in_locked: "Built-in environments cannot be renamed or deleted"
+    delete: "Delete environment"
+    name_aria: "Environment name"
+    tone_aria: "Tone of %{name}"
+    rule_aria: "Safety rule of %{name}"
+    empty_title: "No custom environments yet"
+    empty_body: "Add one below for connections that are not Development, Staging or Production, such as QA or a demo."
+    add_title: "Add environment"
+    name_label: "Name"
+    name_placeholder: "For example, Pre-production"
+    name_help: "Shown as a short tag on tabs, sidebar rows and the status bar."
+    tone_label: "Tone"
+    tone_help: "Tones come from the app palette, so tags stay readable in dark and light."
+    rule_label: "Safety rule"
+    rule_help: "Applies to every connection in this environment."
+    add_button: "Add environment"
+    used_by_one: "%{name} is used by 1 connection."
+    used_by_many: "%{name} is used by %{count} connections."
+    used_hint: "Move them to another environment before you delete it."
+    name_required: "Enter a name for the environment."
+    name_taken: "An environment named %{name} already exists."
+    save_failed: "Could not save the environment: %{error}"
+    delete_failed: "Could not delete the environment: %{error}"
+    load_failed: "Could not read the environments: %{error}"
   snippets:
     header:
       title: "Snippets"
@@ -6221,6 +6274,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Auth profiles"
     connection: "Connections"
+    environments: "Environments"
     hooks: Hooks
     drivers: Drivers
     services: "RPC services"

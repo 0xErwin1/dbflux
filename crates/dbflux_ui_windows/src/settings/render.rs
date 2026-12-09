@@ -38,6 +38,9 @@ impl SettingsCoordinator {
                 dbflux_i18n::t!("settings.auth_profiles.section_title")
             }
             super::SettingsSectionId::Services => dbflux_i18n::t!("settings.nav.services"),
+            super::SettingsSectionId::Environments => {
+                dbflux_i18n::t!("settings.nav.environments")
+            }
             super::SettingsSectionId::Hooks => dbflux_i18n::t!("settings.nav.hooks"),
             super::SettingsSectionId::Drivers => dbflux_i18n::t!("settings.nav.drivers"),
             super::SettingsSectionId::About => dbflux_i18n::t!("settings.nav.about"),
@@ -488,6 +491,7 @@ mod section_title_i18n_tests {
             SettingsSectionId::SshTunnels,
             SettingsSectionId::AuthProfiles,
             SettingsSectionId::Services,
+            SettingsSectionId::Environments,
             SettingsSectionId::Hooks,
             SettingsSectionId::Drivers,
             SettingsSectionId::About,

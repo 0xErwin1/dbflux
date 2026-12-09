@@ -149,6 +149,19 @@ components:
     development: "开发"
     staging: "预发"
     production: "生产"
+  environment_rule:
+    none: "无规则"
+    warn_only: "仅警告"
+    typed_confirmation: "要求输入确认"
+    require_approval: "要求审批"
+    block_destructive: "阻止破坏性操作"
+    read_only: "只读"
+  environment_tone:
+    neutral: "中性"
+    info: "信息"
+    success: "成功"
+    warning: "警告"
+    danger: "危险"
   value_panel:
     empty: 未选择单元格
     error:
@@ -330,6 +343,12 @@ connection_manager:
     none: "无"
     help: "标明此连接指向的环境。"
     label: "环境"
+  safety_rule:
+    label: "安全规则"
+    inherit: "使用环境规则"
+    help: "%{environment} 使用“%{rule}”。连接规则在此基础上叠加：对每条语句，取两者中更严格的一个。"
+    help_no_rule: "%{environment} 没有规则，因此只适用连接规则。"
+    help_no_environment: "此连接没有环境，因此只适用连接规则。"
   enter_as:
     uri: "连接 URI"
     fields: "字段"
@@ -6153,6 +6172,40 @@ settings:
       save_failed_copy: "保存失败：%{error}"
     toast:
       saved: 审计设置已保存。
+  environments:
+    title: "环境"
+    subtitle: "为连接所在的位置命名，并决定变更到达它们之前 DBFlux 要做什么。"
+    built_in: "内置"
+    custom: "自定义"
+    column_tag: "标签"
+    column_name: "名称"
+    column_tone: "色调"
+    column_rule: "安全规则"
+    built_in_badge: "内置"
+    built_in_locked: "内置环境不能重命名或删除"
+    delete: "删除环境"
+    name_aria: "环境名称"
+    tone_aria: "%{name} 的色调"
+    rule_aria: "%{name} 的安全规则"
+    empty_title: "还没有自定义环境"
+    empty_body: "为不属于开发、预发布或生产的连接（例如 QA 或演示）在下方添加一个。"
+    add_title: "添加环境"
+    name_label: "名称"
+    name_placeholder: "例如：预生产"
+    name_help: "以简短标签显示在标签页、侧边栏行和状态栏上。"
+    tone_label: "色调"
+    tone_help: "色调来自应用调色板，因此标签在深色和浅色下都清晰可读。"
+    rule_label: "安全规则"
+    rule_help: "适用于此环境中的每个连接。"
+    add_button: "添加环境"
+    used_by_one: "%{name} 正被 1 个连接使用。"
+    used_by_many: "%{name} 正被 %{count} 个连接使用。"
+    used_hint: "请先将它们移到其他环境，再删除。"
+    name_required: "请输入环境名称。"
+    name_taken: "已存在名为 %{name} 的环境。"
+    save_failed: "无法保存环境：%{error}"
+    delete_failed: "无法删除环境：%{error}"
+    load_failed: "无法读取环境：%{error}"
   snippets:
     header:
       title: "代码片段"
@@ -6221,6 +6274,7 @@ settings:
     proxies: "代理"
     auth_profiles: "认证配置"
     connection: "连接"
+    environments: "环境"
     hooks: Hooks
     drivers: 驱动
     services: "RPC 服务"
