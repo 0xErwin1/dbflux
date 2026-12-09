@@ -2453,6 +2453,7 @@ impl ConnectionManagerWindow {
             )]
             FormFocus::Environment => {
                 self.form.environment = ENVIRONMENT_CHIPS[self.environment_cursor_index()];
+                self.form.custom_environment_id = None;
                 self.form.environment_cursor = None;
             }
 

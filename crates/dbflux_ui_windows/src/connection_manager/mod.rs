@@ -412,6 +412,12 @@ struct FormState {
     selected_driver: Option<Arc<dyn DbDriver>>,
     /// Deployment environment chosen in the Main tab; saved on the profile.
     environment: Option<dbflux_core::ConnectionEnvironment>,
+    /// Custom environment of the edited profile. The form has no control for
+    /// it yet, so it is carried through unchanged until the user picks a
+    /// built-in environment chip, which replaces it.
+    custom_environment_id: Option<uuid::Uuid>,
+    /// Safety rule override of the edited profile, carried through unchanged.
+    environment_rule_override: Option<dbflux_core::EnvironmentRule>,
     /// Chip the arrow keys moved the environment row's cursor to, when it
     /// differs from the selected one; cleared by any other command.
     environment_cursor: Option<usize>,
@@ -1152,6 +1158,8 @@ impl ConnectionManagerWindow {
                 selected_driver_id: None,
                 selected_driver: None,
                 environment: None,
+                custom_environment_id: None,
+                environment_rule_override: None,
                 environment_cursor: None,
                 navigator_view: dbflux_core::NavigatorView::Advanced,
                 show_all_databases: true,
@@ -1313,6 +1321,8 @@ impl ConnectionManagerWindow {
         instance.form.selected_driver_id = Some(profile.driver_id());
         instance.form.form_save_password = profile.save_password;
         instance.form.environment = profile.environment();
+        instance.form.custom_environment_id = profile.custom_environment_id;
+        instance.form.environment_rule_override = profile.environment_rule_override;
         instance.form.navigator_view = profile.navigator_view;
         instance.form.show_all_databases = profile.show_all_databases;
         instance.form.read_only = profile.read_only_flag;

@@ -431,6 +431,7 @@ impl ConnectionManagerWindow {
             .when(focused, |chip| chip.child(focus_underline(tint)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.form.environment = environment;
+                this.form.custom_environment_id = None;
                 this.form.environment_cursor = None;
                 this.form_focus = FormFocus::Environment;
                 cx.notify();

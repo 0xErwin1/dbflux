@@ -95,6 +95,35 @@ fn upsert_updates_rule_of_a_built_in_without_changing_its_flag() {
 }
 
 #[test]
+fn outcome_after_a_lost_delete_reports_the_current_row() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (repository, conn) = migrated(&directory);
+    repository
+        .upsert(&custom("qa-id", "QA", "none"))
+        .expect("insert");
+    for profile in ["p1", "p2"] {
+        conn.execute(
+            "INSERT INTO cfg_connection_profiles (id, name, custom_environment_id) VALUES (?1, ?1, 'qa-id')",
+            [profile],
+        )
+        .expect("profile");
+    }
+
+    assert_eq!(
+        repository
+            .delete_outcome_after_race("qa-id")
+            .expect("outcome"),
+        EnvironmentDeleteOutcome::Kept(KeptReason::AssignedToProfiles(2))
+    );
+    assert_eq!(
+        repository
+            .delete_outcome_after_race("gone-id")
+            .expect("outcome"),
+        EnvironmentDeleteOutcome::NotFound
+    );
+}
+
+#[test]
 fn built_in_environments_are_never_deleted() {
     let directory = tempfile::tempdir().expect("temp dir");
     let (repository, _conn) = migrated(&directory);

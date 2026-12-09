@@ -144,12 +144,46 @@ impl EnvironmentsRepository {
             .map_err(Self::sqlite_error)?;
 
         if removed == 0 {
-            return Ok(EnvironmentDeleteOutcome::Kept(
-                KeptReason::AssignedToProfiles(1),
-            ));
+            // Another process changed the row between the checks above and
+            // the DELETE; report what is there now.
+            return self.delete_outcome_after_race(id);
         }
 
         Ok(EnvironmentDeleteOutcome::Deleted)
+    }
+}
+
+impl EnvironmentsRepository {
+    fn delete_outcome_after_race(
+        &self,
+        id: &str,
+    ) -> Result<EnvironmentDeleteOutcome, StorageError> {
+        let still_present: bool = self
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM cfg_environments WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(Self::sqlite_error)?;
+
+        if !still_present {
+            return Ok(EnvironmentDeleteOutcome::NotFound);
+        }
+
+        let assigned: i64 = self
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM cfg_connection_profiles WHERE custom_environment_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(Self::sqlite_error)?;
+
+        Ok(EnvironmentDeleteOutcome::Kept(
+            KeptReason::AssignedToProfiles(assigned.max(1) as usize),
+        ))
     }
 }
 

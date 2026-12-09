@@ -700,10 +700,13 @@ fn load_profiles(
                 .environment
                 .as_deref()
                 .and_then(dbflux_core::ConnectionEnvironment::from_id),
-            custom_environment_id: dto
-                .custom_environment_id
-                .as_deref()
-                .and_then(|value| uuid::Uuid::parse_str(value).ok()),
+            custom_environment_id: dto.custom_environment_id.as_deref().and_then(|value| {
+                uuid::Uuid::parse_str(value)
+                    .inspect_err(|error| {
+                        log::warn!("Ignoring invalid custom environment id {value:?}: {error}")
+                    })
+                    .ok()
+            }),
             environment_rule_override: dto
                 .environment_rule_override
                 .as_deref()
