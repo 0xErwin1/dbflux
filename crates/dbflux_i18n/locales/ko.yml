@@ -156,6 +156,13 @@ components:
     require_approval: "승인 필요"
     block_destructive: "파괴적 작업 차단"
     read_only: "읽기 전용"
+  environment_rule_hint:
+    none: "추가 제어 없음"
+    warn_only: "경고 후 실행"
+    typed_confirmation: "연결 이름을 입력"
+    require_approval: "사람의 승인을 기다림"
+    block_destructive: "일반 쓰기는 실행됨"
+    read_only: "읽기만 가능"
   environment_tone:
     neutral: "중립"
     info: "정보"
@@ -1562,6 +1569,11 @@ document:
       dont_ask_again: "다시 묻지 않기"
       cancel: 취소
       run_anyway: 그래도 실행
+      typed_title: "데이터 변경 확인"
+      typed_body: "이 문은 %{connection}의 데이터를 변경합니다."
+      typed_label: "확인하려면 %{name}을(를) 입력하세요"
+      typed_placeholder: "연결 이름"
+      typed_mismatch: "입력한 텍스트가 연결 이름과 일치하지 않습니다."
       kind:
         delete_no_where:
           title: WHERE 없는 DELETE
@@ -4551,10 +4563,17 @@ dump_analysis:
 environment_safety:
   refused_read_only: "이 연결의 환경 규칙이 읽기 전용입니다. 여기서는 데이터를 읽는 문만 실행됩니다."
   refused_destructive: "이 연결의 환경 규칙이 파괴적인 작업을 차단합니다. 문이 실행되지 않았습니다."
-  confirmation_unavailable: "이 연결의 환경 규칙은 입력 확인을 요구하지만 아직 사용할 수 없습니다. 문이 실행되지 않았습니다."
   queued: "이 연결의 환경 규칙은 승인을 요구합니다. 문이 승인 대기열에 추가되었으며 실행되지 않았습니다. 승인된 후 다시 실행하세요."
   approval_requires_mcp: "이 연결의 환경 규칙은 승인을 요구하며 MCP 기능이 필요합니다. 문이 실행되지 않았습니다."
   warning: "이 연결의 환경에는 안전 규칙이 있습니다. 이 문은 데이터를 변경합니다."
+  not_run_title: "문이 실행되지 않음"
+  warning_title: "안전 규칙: %{rule}"
+  queued_title: "승인 대기 중"
+  rule_line: "규칙: %{rule}"
+  confirmation_missing: "이 연결의 환경 규칙은 입력 확인을 요구하며 이 문은 확인되지 않았습니다. 문이 실행되지 않았습니다."
+  environment_rule_line: "%{environment} 규칙: %{rule}"
+  connection_rule_line: "연결 규칙: %{rule}"
+  no_rule_line: "%{environment}에는 안전 규칙이 없습니다."
 errors:
   action:
     view_in_audit: 감사에서 보기

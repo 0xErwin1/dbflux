@@ -156,6 +156,13 @@ components:
     require_approval: "Require approval"
     block_destructive: "Block destructive operations"
     read_only: "Read-only"
+  environment_rule_hint:
+    none: "no extra gate"
+    warn_only: "warns, then runs"
+    typed_confirmation: "type the connection name"
+    require_approval: "waits for a person"
+    block_destructive: "plain writes still run"
+    read_only: "reads only"
   environment_tone:
     neutral: "Neutral"
     info: "Info"
@@ -1562,6 +1569,11 @@ document:
       dont_ask_again: "Don't ask again"
       cancel: Cancel
       run_anyway: Run Anyway
+      typed_title: "Confirm data change"
+      typed_body: "This statement changes data on %{connection}."
+      typed_label: "Type %{name} to confirm"
+      typed_placeholder: "Connection name"
+      typed_mismatch: "The text does not match the connection name."
       kind:
         delete_no_where:
           title: DELETE without WHERE
@@ -4551,10 +4563,17 @@ dump_analysis:
 environment_safety:
   refused_read_only: "This connection's environment rule is read-only. Only statements that read data run here."
   refused_destructive: "This connection's environment rule blocks destructive operations. The statement was not run."
-  confirmation_unavailable: "This connection's environment rule requires typed confirmation, which is not available yet. The statement was not run."
   queued: "This connection's environment rule requires approval. The statement was queued for approval and was not run. Run it again once it is approved."
   approval_requires_mcp: "This connection's environment rule requires approval, which needs the MCP feature. The statement was not run."
   warning: "This connection's environment has a safety rule: this statement changes data."
+  not_run_title: "Statement not run"
+  warning_title: "Safety rule: %{rule}"
+  queued_title: "Queued for approval"
+  rule_line: "Rule: %{rule}"
+  confirmation_missing: "This connection's environment rule requires typed confirmation, and this statement was not confirmed. The statement was not run."
+  environment_rule_line: "%{environment} rule: %{rule}"
+  connection_rule_line: "Connection rule: %{rule}"
+  no_rule_line: "%{environment} has no safety rule."
 errors:
   action:
     view_in_audit: View in Audit

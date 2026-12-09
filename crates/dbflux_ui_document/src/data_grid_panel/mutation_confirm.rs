@@ -9,6 +9,7 @@ use dbflux_core::{
     Connection, FilterNode, QueryRequest, Value, VisualMutationSpec, inline_params,
     render_filter_node_sql,
 };
+use dbflux_ui_base::environment_gate::EnvironmentGate;
 use dbflux_ui_base::user_error::UserFacingError;
 
 /// Controls which mutation confirmation modal opens, and carries its request payload.
@@ -21,6 +22,27 @@ pub(crate) enum PendingMutationModal {
     Light(MutationConfirmRequest),
     /// Hard confirmation (E-2/E-3/E-4/E-6): danger variant with TypeToConfirm + opt-in.
     Hard(MutationConfirmHardRequest),
+}
+
+impl PendingMutationModal {
+    /// The same confirmation asking for the connection name instead: the hard
+    /// dialog, whose Run button stays disabled until the field matches.
+    fn requiring_typed_name(self, connection_name: &str) -> Self {
+        match self {
+            Self::Light(request) => Self::Hard(MutationConfirmHardRequest {
+                summary: request.summary,
+                type_to_confirm: connection_name.to_string(),
+                sql_preview: request.sql_preview,
+                sample_rows: request.sample_rows,
+                sample_columns: request.sample_columns,
+                require_opt_in: false,
+            }),
+            Self::Hard(mut request) => {
+                request.type_to_confirm = connection_name.to_string();
+                Self::Hard(request)
+            }
+        }
+    }
 }
 
 /// A confirmed visual mutation, resolved and ready to run: everything the
@@ -45,6 +67,11 @@ fn environment_classification(
         dbflux_core::MutationKind::Delete => dbflux_core::ExecutionClassification::Destructive,
         dbflux_core::MutationKind::Update { .. } => dbflux_core::ExecutionClassification::Write,
     }
+}
+
+/// Identity of one visual mutation, which a typed confirmation covers.
+fn mutation_subject(spec: &VisualMutationSpec) -> String {
+    serde_json::to_string(spec).unwrap_or_default()
 }
 
 /// Fetches up to 5 sample rows for the mutation confirmation preview.
@@ -252,15 +279,21 @@ impl DataGridPanel {
         spec: &VisualMutationSpec,
         warn: bool,
         stage: dbflux_ui_base::environment_gate::ApprovalStage,
+        confirmation: Option<&dbflux_ui_base::environment_gate::TypedConfirmation>,
         cx: &mut Context<Self>,
     ) -> dbflux_ui_base::environment_gate::EnvironmentGate {
+        let payload = serde_json::to_value(spec).unwrap_or_default();
+        let subject = mutation_subject(spec);
+
         dbflux_ui_base::environment_gate::enforce_environment_rule(
             &self.app_state,
             dbflux_ui_base::environment_gate::EnvironmentGateRequest {
                 profile_id,
                 classification: environment_classification(&spec.kind),
                 tool_id: "mutation.run",
-                payload: serde_json::to_value(spec).unwrap_or_default(),
+                payload,
+                subject: &subject,
+                confirmation,
             },
             warn,
             stage,
@@ -321,17 +354,31 @@ impl DataGridPanel {
         // After the profile's read-only refusal, so a read-only profile never
         // queues an approval it could not use, and before the approval branch
         // below so a refusing rule does not queue either.
-        if !self
-            .environment_rule_allows_mutation(
-                profile_id,
-                &spec,
-                true,
-                dbflux_ui_base::environment_gate::ApprovalStage::Peek,
-                cx,
-            )
-            .proceeds()
-        {
-            return;
+        let mut typed_connection_name = None;
+        match self.environment_rule_allows_mutation(
+            profile_id,
+            &spec,
+            true,
+            dbflux_ui_base::environment_gate::ApprovalStage::Peek,
+            None,
+            cx,
+        ) {
+            EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
+            EnvironmentGate::Stop => return,
+            EnvironmentGate::NeedsTypedConfirmation => {
+                let name = dbflux_ui_base::environment_gate::connection_name(
+                    self.app_state.read(cx),
+                    profile_id,
+                )
+                .filter(|name| !name.is_empty());
+                match name {
+                    Some(name) => typed_connection_name = Some(name),
+                    None => {
+                        dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                        return;
+                    }
+                }
+            }
         }
 
         match policy {
@@ -442,6 +489,10 @@ impl DataGridPanel {
             sample_rows_opt,
             &pk_col_refs,
         );
+        let modal = match &typed_connection_name {
+            Some(name) => modal.requiring_typed_name(name),
+            None => modal,
+        };
 
         self.pending_mutation_exec = Some(PendingMutationExec {
             #[cfg(feature = "telemetry")]
@@ -450,6 +501,7 @@ impl DataGridPanel {
             opts,
             profile_id,
             intent: MutationIntent::Direct,
+            typed_connection_name,
         });
         self.pending.mutation_modal = Some(modal);
         cx.notify();
@@ -524,18 +576,32 @@ impl DataGridPanel {
             (connection, event_sink, policy)
         };
 
-        // The confirmation may have been open while the rule changed.
-        if !self
-            .environment_rule_allows_mutation(
-                pending.profile_id,
-                &pending.spec,
-                false,
-                dbflux_ui_base::environment_gate::ApprovalStage::Request,
-                cx,
+        // The confirmation may have been open while the rule changed. The
+        // typed dialog only reports Confirmed once the connection name
+        // matches, and that is what the token records: it covers this
+        // mutation alone, so a run that never went through the dialog does
+        // not pass.
+        let confirmation = pending.typed_connection_name.as_deref().and_then(|name| {
+            dbflux_ui_base::environment_gate::TypedConfirmation::confirm(
+                name,
+                name,
+                mutation_subject(&pending.spec),
             )
-            .proceeds()
-        {
-            return;
+        });
+        match self.environment_rule_allows_mutation(
+            pending.profile_id,
+            &pending.spec,
+            false,
+            dbflux_ui_base::environment_gate::ApprovalStage::Request,
+            confirmation.as_ref(),
+            cx,
+        ) {
+            EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
+            EnvironmentGate::Stop => return,
+            EnvironmentGate::NeedsTypedConfirmation => {
+                dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                return;
+            }
         }
 
         #[cfg(feature = "mcp")]

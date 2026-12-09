@@ -1012,6 +1012,9 @@ pub(crate) struct PendingMutationExec {
     pub(crate) opts: crate::data_grid_panel::mutation_executor::MutationExecOptions,
     pub(crate) profile_id: uuid::Uuid,
     pub(crate) intent: MutationIntent,
+    /// The connection name the confirmation asks the user to type, when the
+    /// environment rule requires typed confirmation.
+    pub(crate) typed_connection_name: Option<String>,
 }
 
 /// Why a visual-mutation run was started.

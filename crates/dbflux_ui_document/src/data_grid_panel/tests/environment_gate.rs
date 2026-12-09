@@ -115,7 +115,15 @@ fn last_toast(window: &mut VisualTestContext) -> Option<String> {
 }
 
 fn showed(window: &mut VisualTestContext, key: &str) -> bool {
-    last_toast(window) == Some(dbflux_i18n::t!(key).to_string())
+    let title = match key {
+        "environment_safety.queued" => dbflux_i18n::t!("environment_safety.queued_title"),
+        "environment_safety.warning" => dbflux_i18n::t!(
+            "environment_safety.warning_title",
+            rule = dbflux_ui_base::environment_gate::rule_label(EnvironmentRule::WarnOnly)
+        ),
+        _ => dbflux_i18n::t!("environment_safety.not_run_title"),
+    };
+    last_toast(window) == Some(title.to_string())
 }
 
 #[gpui::test]
@@ -165,20 +173,148 @@ fn a_destructive_block_lets_a_visual_update_ask_for_confirmation(cx: &mut TestAp
     );
 }
 
+/// Lets the background run of a confirmed mutation reach the connection.
+fn wait_for_mutation(window: &mut VisualTestContext, executions: &Executions) {
+    for _ in 0..200 {
+        window.run_until_parked();
+        if mutations_run(executions) > 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Statements that changed data: the confirmation's sample-row preview is a
+/// SELECT and the transaction's BEGIN and COMMIT are not data changes.
+fn mutations_run(executions: &Executions) -> usize {
+    executions
+        .stats()
+        .executed_requests
+        .iter()
+        .filter(|request| {
+            let sql = request.sql.trim_start().to_uppercase();
+            sql.starts_with("DELETE") || sql.starts_with("UPDATE")
+        })
+        .count()
+}
+
+fn panel_connection_name(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+) -> String {
+    window.update(|_, cx| {
+        let app = app_state.read(cx);
+        let id = *app.connections().keys().next().expect("connection");
+        dbflux_ui_base::environment_gate::connection_name(app, id).expect("a saved name")
+    })
+}
+
+fn confirm(window: &mut VisualTestContext, panel: &gpui::Entity<DataGridPanel>, confirmed: bool) {
+    let outcome = if confirmed {
+        MutationConfirmOutcome::Confirmed
+    } else {
+        MutationConfirmOutcome::Cancelled
+    };
+    window.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.handle_mutation_confirm_outcome(outcome, window, cx)
+        });
+    });
+    window.run_until_parked();
+}
+
 #[gpui::test]
-fn a_typed_confirmation_environment_refuses_a_visual_mutation(cx: &mut TestAppContext) {
+fn a_typed_confirmation_environment_asks_for_the_connection_name_on_a_visual_mutation(
+    cx: &mut TestAppContext,
+) {
+    with_panel(
+        cx,
+        EnvironmentRule::TypedConfirmation,
+        |window, app_state, panel, executions| {
+            request(window, panel, false);
+
+            assert!(confirmation_is_pending(window, panel));
+            assert_eq!(mutations_run(executions), 0);
+            let asked = window.update(|_, cx| {
+                panel
+                    .read(cx)
+                    .pending_mutation_exec
+                    .as_ref()
+                    .and_then(|pending| pending.typed_connection_name.clone())
+            });
+            assert_eq!(asked, Some(panel_connection_name(window, app_state)));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_typed_visual_mutation_asks_for_the_name_even_for_a_delete(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::TypedConfirmation,
+        |window, _, panel, _| {
+            request(window, panel, true);
+
+            assert!(confirmation_is_pending(window, panel));
+        },
+    );
+}
+
+#[gpui::test]
+fn cancelling_the_typed_confirmation_runs_nothing(cx: &mut TestAppContext) {
     with_panel(
         cx,
         EnvironmentRule::TypedConfirmation,
         |window, _, panel, executions| {
             request(window, panel, false);
 
+            confirm(window, panel, false);
+
             assert!(nothing_pending(window, panel));
-            assert_eq!(executions.stats().executed_requests.len(), 0);
-            assert!(showed(
-                window,
-                "environment_safety.confirmation_unavailable"
-            ));
+            assert_eq!(mutations_run(executions), 0);
+        },
+    );
+}
+
+#[gpui::test]
+fn a_confirmed_typed_visual_mutation_runs_without_asking_again(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::TypedConfirmation,
+        |window, _, panel, executions| {
+            request(window, panel, true);
+
+            confirm(window, panel, true);
+            wait_for_mutation(window, executions);
+
+            assert!(nothing_pending(window, panel));
+            assert_eq!(mutations_run(executions), 1, "the mutation ran once");
+            assert!(
+                !showed(window, "environment_safety.confirmation_missing"),
+                "the last gate accepted the confirmation"
+            );
+        },
+    );
+}
+
+#[gpui::test]
+fn the_last_gate_refuses_a_typed_visual_mutation_that_was_never_confirmed(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::None,
+        |window, app_state, panel, executions| {
+            request(window, panel, false);
+            assert!(confirmation_is_pending(window, panel));
+            window.update(|_, cx| {
+                app_state.update(cx, |app, _| {
+                    app.set_environment_catalog(catalog_with(EnvironmentRule::TypedConfirmation));
+                })
+            });
+
+            confirm(window, panel, true);
+
+            assert_eq!(mutations_run(executions), 0, "the run never starts");
+            assert!(showed(window, "environment_safety.confirmation_missing"));
         },
     );
 }
@@ -238,12 +374,7 @@ fn an_environment_without_a_rule_asks_for_confirmation_as_before(cx: &mut TestAp
         request(window, panel, true);
 
         assert!(confirmation_is_pending(window, panel));
-        assert_ne!(
-            last_toast(window),
-            None.or(Some(
-                dbflux_i18n::t!("environment_safety.refused_read_only").to_string()
-            ))
-        );
+        assert!(!showed(window, "environment_safety.refused_read_only"));
     });
 }
 

@@ -1,4 +1,4 @@
-use crate::environment_labels::{badge_tone, environment_name};
+use crate::environment_labels::environment_name;
 use crate::settings::layout;
 use crate::tokens::ConnectionFormMetrics;
 use dbflux_components::components::form_renderer;
@@ -10,7 +10,8 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::Label;
 use dbflux_components::primitives::{
     Badge, BadgeTone, Chamfer, FilePicker, Icon as AppIconElement, SegmentedControl, SegmentedItem,
-    Text, environment_badge_tone, environment_label, focus_underline, status_diamond,
+    Text, environment_badge_tone, environment_label, environment_tone_badge, focus_underline,
+    status_diamond,
 };
 use dbflux_components::tokens::ChamferCut;
 #[cfg(feature = "mcp")]
@@ -444,7 +445,7 @@ impl ConnectionManagerWindow {
                     definition.map(environment_name).unwrap_or_default(),
                     format!("custom-{custom_id}"),
                     definition
-                        .map(|definition| badge_tone(definition.tone))
+                        .map(|definition| environment_tone_badge(definition.tone))
                         .unwrap_or(BadgeTone::Neutral)
                         .text_color(theme),
                 )

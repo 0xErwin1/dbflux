@@ -156,6 +156,13 @@ components:
     require_approval: "要求审批"
     block_destructive: "阻止破坏性操作"
     read_only: "只读"
+  environment_rule_hint:
+    none: "无额外限制"
+    warn_only: "先警告,再执行"
+    typed_confirmation: "输入连接名称"
+    require_approval: "等待人工审批"
+    block_destructive: "普通写入照常执行"
+    read_only: "仅限读取"
   environment_tone:
     neutral: "中性"
     info: "信息"
@@ -1562,6 +1569,11 @@ document:
       dont_ask_again: 不再询问
       cancel: 取消
       run_anyway: 仍要执行
+      typed_title: "确认数据更改"
+      typed_body: "该语句会修改 %{connection} 上的数据。"
+      typed_label: "输入 %{name} 以确认"
+      typed_placeholder: "连接名称"
+      typed_mismatch: "输入的文本与连接名称不一致。"
       kind:
         delete_no_where:
           title: 不带 WHERE 的 DELETE
@@ -4551,10 +4563,17 @@ dump_analysis:
 environment_safety:
   refused_read_only: "此连接的环境规则为只读。这里只会执行读取数据的语句。"
   refused_destructive: "此连接的环境规则禁止破坏性操作。该语句未执行。"
-  confirmation_unavailable: "此连接的环境规则要求键入确认,但该功能尚不可用。该语句未执行。"
   queued: "此连接的环境规则要求审批。该语句已加入审批队列,未执行。获批后请再次运行。"
   approval_requires_mcp: "此连接的环境规则要求审批,这需要 MCP 功能。该语句未执行。"
   warning: "此连接的环境设有安全规则:该语句会修改数据。"
+  not_run_title: "语句未执行"
+  warning_title: "安全规则:%{rule}"
+  queued_title: "已加入审批队列"
+  rule_line: "规则:%{rule}"
+  confirmation_missing: "此连接的环境规则要求键入确认,而该语句未经确认。该语句未执行。"
+  environment_rule_line: "%{environment}规则:%{rule}"
+  connection_rule_line: "连接规则:%{rule}"
+  no_rule_line: "%{environment}没有安全规则。"
 errors:
   action:
     view_in_audit: 在审计中查看

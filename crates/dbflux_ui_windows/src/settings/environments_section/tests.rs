@@ -1,7 +1,7 @@
 // Explicit imports: a parent glob would make `#[test]` resolve to
 // `gpui::test`, whose expansion recurses without bound.
 use super::actions::{NameError, validate_name};
-use super::{EnvironmentsField, EnvironmentsSection};
+use super::{EnvironmentsField, EnvironmentsSection, rule_items};
 use crate::settings::form_section::FormSection as _;
 use dbflux_core::{
     ConnectionEnvironment, ConnectionProfile, DbConfig, EnvironmentCatalog, EnvironmentRef,
@@ -503,4 +503,18 @@ fn left_and_right_step_the_new_environment_tone_and_stop_at_the_ends(cx: &mut Te
         EnvironmentTone::Neutral,
         "the first tone"
     );
+}
+
+#[::core::prelude::v1::test]
+fn every_rule_row_carries_its_hint() {
+    let items = rule_items();
+
+    assert_eq!(items.len(), EnvironmentRule::ALL.len());
+    for (item, rule) in items.iter().zip(EnvironmentRule::ALL) {
+        assert_eq!(
+            item.hint.as_ref().map(|hint| hint.to_string()),
+            Some(crate::environment_labels::rule_hint(rule)),
+            "{rule:?}"
+        );
+    }
 }

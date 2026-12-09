@@ -156,6 +156,13 @@ components:
     require_approval: "Exigir aprovação"
     block_destructive: "Bloquear operações destrutivas"
     read_only: "Somente leitura"
+  environment_rule_hint:
+    none: "sem controle extra"
+    warn_only: "avisa e depois executa"
+    typed_confirmation: "digite o nome da conexão"
+    require_approval: "aguarda uma pessoa"
+    block_destructive: "gravações simples são executadas"
+    read_only: "somente leituras"
   environment_tone:
     neutral: "Neutro"
     info: "Info"
@@ -1559,6 +1566,11 @@ document:
       dont_ask_again: "Não perguntar novamente"
       cancel: Cancelar
       run_anyway: Executar mesmo assim
+      typed_title: "Confirmar alteração de dados"
+      typed_body: "Esta instrução altera dados em %{connection}."
+      typed_label: "Digite %{name} para confirmar"
+      typed_placeholder: "Nome da conexão"
+      typed_mismatch: "O texto não corresponde ao nome da conexão."
       kind:
         delete_no_where:
           title: DELETE sem WHERE
@@ -4548,10 +4560,17 @@ dump_analysis:
 environment_safety:
   refused_read_only: "A regra de ambiente desta conexão é somente leitura. Aqui só são executadas instruções que leem dados."
   refused_destructive: "A regra de ambiente desta conexão bloqueia operações destrutivas. A instrução não foi executada."
-  confirmation_unavailable: "A regra de ambiente desta conexão exige confirmação digitada, que ainda não está disponível. A instrução não foi executada."
   queued: "A regra de ambiente desta conexão exige aprovação. A instrução foi enviada para aprovação e não foi executada. Execute-a novamente depois de aprovada."
   approval_requires_mcp: "A regra de ambiente desta conexão exige aprovação, que requer o recurso MCP. A instrução não foi executada."
   warning: "O ambiente desta conexão tem uma regra de segurança: esta instrução altera dados."
+  not_run_title: "Instrução não executada"
+  warning_title: "Regra de segurança: %{rule}"
+  queued_title: "Enviada para aprovação"
+  rule_line: "Regra: %{rule}"
+  confirmation_missing: "A regra de ambiente desta conexão exige confirmação digitada e esta instrução não foi confirmada. A instrução não foi executada."
+  environment_rule_line: "Regra de %{environment}: %{rule}"
+  connection_rule_line: "Regra da conexão: %{rule}"
+  no_rule_line: "%{environment} não tem regra de segurança."
 errors:
   action:
     view_in_audit: Ver na Auditoria

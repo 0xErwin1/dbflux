@@ -8,7 +8,7 @@ use gpui::{App, Context};
 use uuid::Uuid;
 
 use super::{ConnectionManagerWindow, FormFocus};
-use crate::environment_labels::{environment_name, rule_label};
+use crate::environment_labels::{environment_name, rule_hint, rule_label};
 
 /// One chip of the environment row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,11 +133,9 @@ impl ConnectionManagerWindow {
             dbflux_i18n::t!("connection_manager.safety_rule.inherit"),
             "inherit",
         ))
-        .chain(
-            OVERRIDE_RULES
-                .into_iter()
-                .map(|rule| DropdownItem::with_value(rule_label(rule), rule.as_str())),
-        )
+        .chain(OVERRIDE_RULES.into_iter().map(|rule| {
+            DropdownItem::with_value(rule_label(rule), rule.as_str()).hint(rule_hint(rule))
+        }))
         .collect()
     }
 
@@ -291,6 +289,20 @@ mod tests {
         assert_eq!(step_environment_chip(5, 1, false), 0);
         assert_eq!(step_environment_chip(5, 4, true), 0);
         assert_eq!(step_environment_chip(5, 0, false), 4);
+    }
+
+    #[test]
+    fn the_safety_rule_rows_carry_the_rule_hints() {
+        let items = ConnectionManagerWindow::safety_rule_items();
+
+        assert_eq!(items[0].hint, None, "the inherit row has no hint");
+        for (item, rule) in items[1..].iter().zip(OVERRIDE_RULES) {
+            assert_eq!(
+                item.hint.as_ref().map(|hint| hint.to_string()),
+                Some(crate::environment_labels::rule_hint(rule)),
+                "{rule:?}"
+            );
+        }
     }
 
     #[test]

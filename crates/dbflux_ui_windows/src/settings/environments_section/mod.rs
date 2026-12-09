@@ -19,7 +19,7 @@ use gpui::prelude::*;
 use gpui::*;
 use uuid::Uuid;
 
-use crate::environment_labels::{rule_label, tone_label};
+use crate::environment_labels::{rule_hint, rule_label, tone_label};
 
 #[cfg(test)]
 mod tests;
@@ -101,7 +101,7 @@ pub(super) struct EnvironmentsSection {
 pub(super) fn rule_items() -> Vec<DropdownItem> {
     EnvironmentRule::ALL
         .into_iter()
-        .map(|rule| DropdownItem::with_value(rule_label(rule), rule.as_str()))
+        .map(|rule| DropdownItem::with_value(rule_label(rule), rule.as_str()).hint(rule_hint(rule)))
         .collect()
 }
 

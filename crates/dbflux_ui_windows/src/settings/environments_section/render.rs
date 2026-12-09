@@ -1,11 +1,12 @@
 use super::{EnvironmentRow, EnvironmentsField, EnvironmentsSection, reference_key};
-use crate::environment_labels::{badge_tone, environment_name, environment_tag_text, tone_label};
+use crate::environment_labels::{environment_name, tone_label};
 use crate::settings::layout;
 use crate::tokens::{FormMetrics, SettingsMetrics};
 use dbflux_components::controls::{Button, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
-    Badge, BadgeTone, Chamfer, EnvTag, Icon, Text, focus_underline, status_diamond,
+    Badge, BadgeTone, Chamfer, EnvTag, Icon, Text, environment_tone_badge, focus_underline,
+    status_diamond,
 };
 use dbflux_components::tokens::{ChamferCut, ChromeColors, Spacing, ui};
 use dbflux_core::{EnvironmentDefinition, EnvironmentRef, EnvironmentTone};
@@ -99,7 +100,7 @@ impl EnvironmentsSection {
     }
 
     fn tone_cell(tone: EnvironmentTone, cx: &App) -> Div {
-        let color = badge_tone(tone).text_color(cx.theme());
+        let color = environment_tone_badge(tone).text_color(cx.theme());
 
         div()
             .w(TONE_COLUMN)
@@ -152,9 +153,13 @@ impl EnvironmentsSection {
         let locked = dbflux_i18n::t!("settings.environments.built_in_locked");
 
         Self::data_row(cx)
-            .child(div().w(TAG_COLUMN).flex().items_center().child(
-                EnvTag::new(environment_tag_text(definition)).tone(badge_tone(definition.tone)),
-            ))
+            .child(
+                div()
+                    .w(TAG_COLUMN)
+                    .flex()
+                    .items_center()
+                    .child(EnvTag::for_definition(definition)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -325,10 +330,11 @@ impl EnvironmentsSection {
             .child(
                 Self::data_row(cx)
                     .child(
-                        div().w(TAG_COLUMN).flex().items_center().child(
-                            EnvTag::new(environment_tag_text(definition))
-                                .tone(badge_tone(definition.tone)),
-                        ),
+                        div()
+                            .w(TAG_COLUMN)
+                            .flex()
+                            .items_center()
+                            .child(EnvTag::for_definition(definition)),
                     )
                     .child(div().flex_1().min_w_0().children(name_field))
                     .children(tone_field)
@@ -446,7 +452,7 @@ impl EnvironmentsSection {
     fn render_tone_chip(&self, tone: EnvironmentTone, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let selected = self.new_tone == tone;
-        let color = badge_tone(tone).text_color(theme);
+        let color = environment_tone_badge(tone).text_color(theme);
         let label = tone_label(tone);
 
         let shape = if selected {

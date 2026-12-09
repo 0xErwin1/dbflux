@@ -1,7 +1,7 @@
 use super::*;
 use crate::data_grid_panel::{LimitedRowActions, LimitedRowTotal};
 use dbflux_core::observability::actions as audit_actions;
-use dbflux_ui_base::environment_gate::ApprovalStage;
+use dbflux_ui_base::environment_gate::{ApprovalStage, EnvironmentGate, TypedConfirmation};
 
 /// Resolve the `ExecutionSourceContext` for the next query, giving precedence
 /// to a panel-emitted override window over the input-field fallback.
@@ -28,6 +28,18 @@ fn resolve_source_context(
         });
     }
     fallback
+}
+
+/// What one environment gate looks at: the statement, how the gate behaves
+/// and the confirmation the run carries.
+struct QueryGate<'a> {
+    query: &'a str,
+    /// Whether a warn-only rule shows its warning at this gate.
+    warn: bool,
+    stage: ApprovalStage,
+    /// The target the approval carries when the statement is queued.
+    context: serde_json::Value,
+    confirmation: Option<&'a TypedConfirmation>,
 }
 
 /// Decides whether a dangerous query runs, asks first or is refused, from the
@@ -321,9 +333,42 @@ impl CodeDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let input_focus = pending
+            .typed
+            .as_ref()
+            .map(|typed| typed.input.read(cx).focus_handle(cx));
         self.pending.dangerous_query = Some(pending);
-        self.dangerous_query_focus.focus(None, window, cx);
+        self.dangerous_query_focus
+            .focus(input_focus.as_ref(), window, cx);
         cx.notify();
+    }
+
+    /// The connection-name field for a typed confirmation, or `None` when the
+    /// connection cannot be named, in which case the statement is refused.
+    fn typed_prompt(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<TypedPrompt> {
+        let name = self
+            .connection_id
+            .and_then(|id| {
+                dbflux_ui_base::environment_gate::connection_name(self.app_state.read(cx), id)
+            })
+            .filter(|name| !name.is_empty())?;
+
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(dbflux_i18n::t!(
+                "document.code.dangerous_query.typed_placeholder"
+            ))
+        });
+        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+
+        Some(TypedPrompt {
+            connection_name: name,
+            input,
+            _subscription: subscription,
+        })
     }
 
     /// Returns the statement count when `query` is a multi-statement script and
@@ -456,6 +501,10 @@ impl CodeDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A confirmation covers the one statement it was typed for, and only
+        // this run: the gates below see it, and an early return drops it.
+        let confirmation = self.execution.typed_confirmation.take();
+
         if query.trim().is_empty() {
             Toast::warning(dbflux_i18n::t!("document.code.execution.toast.enter_query"))
                 .meta_right(now_hms())
@@ -478,17 +527,20 @@ impl CodeDocument {
             return;
         }
 
-        if let Some(conn_id) = self.connection_id
-            && !self.environment_rule_allows(
-                conn_id,
-                &query,
-                true,
-                ApprovalStage::Deferred,
-                serde_json::Value::Null,
-                cx,
-            )
-        {
-            return;
+        let mut typed_required = false;
+        if let Some(conn_id) = self.connection_id {
+            let gate = QueryGate {
+                query: &query,
+                warn: true,
+                stage: ApprovalStage::Deferred,
+                context: serde_json::Value::Null,
+                confirmation: confirmation.as_ref(),
+            };
+            match self.environment_gate_for(conn_id, gate, cx) {
+                EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
+                EnvironmentGate::Stop => return,
+                EnvironmentGate::NeedsTypedConfirmation => typed_required = true,
+            }
         }
 
         let dangerous_kind = self.connection_id.and_then(|conn_id| {
@@ -506,10 +558,14 @@ impl CodeDocument {
 
         // An unattended run never asks for a confirmation; a query that needs
         // one cannot auto-refresh.
-        if dangerous_kind.is_some() && read_only.is_required() {
+        if (dangerous_kind.is_some() || typed_required) && read_only.is_required() {
             self.fall_back_to_manual_refresh(cx);
             return;
         }
+
+        // `Some(kind)` once a dialog has to open: for the dangerous pattern, or
+        // for the typed confirmation alone (`Some(None)`).
+        let mut ask = None;
 
         if let Some(kind) = dangerous_kind {
             let is_suppressed = self
@@ -537,20 +593,7 @@ impl CodeDocument {
                 allow_redis_flush,
             ) {
                 DangerousAction::Allow => {}
-                DangerousAction::Confirm(kind) => {
-                    self.ask_dangerous_query_confirm(
-                        PendingDangerousQuery {
-                            origin,
-                            query,
-                            kind,
-                            in_new_tab,
-                            suppress: false,
-                        },
-                        window,
-                        cx,
-                    );
-                    return;
-                }
+                DangerousAction::Confirm(kind) => ask = Some(Some(kind)),
                 DangerousAction::Block(msg) => {
                     let toast_msg = msg.to_string();
                     Toast::error(toast_msg.clone())
@@ -560,6 +603,37 @@ impl CodeDocument {
                     return;
                 }
             }
+        }
+
+        // The rule asks for the connection name even when no dangerous pattern
+        // or setting would have asked.
+        if typed_required && ask.is_none() {
+            ask = Some(dangerous_kind);
+        }
+
+        if let Some(kind) = ask {
+            let typed = if typed_required {
+                let Some(typed) = self.typed_prompt(window, cx) else {
+                    dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                    return;
+                };
+                Some(typed)
+            } else {
+                None
+            };
+            self.ask_dangerous_query_confirm(
+                PendingDangerousQuery {
+                    origin,
+                    query,
+                    kind,
+                    in_new_tab,
+                    suppress: false,
+                    typed,
+                },
+                window,
+                cx,
+            );
+            return;
         }
 
         if let Some(conn_id) = self.connection_id
@@ -620,21 +694,44 @@ impl CodeDocument {
 
         // Consent is read when the user starts the run.
         let usage_ticket = self.capture_usage_ticket(origin, cx);
+        self.execution.typed_confirmation = confirmation;
         self.execute_query_internal(usage_ticket, query, in_new_tab, read_only, window, cx);
     }
 
     /// Applies the connection's environment safety rule to `query` and
     /// returns whether it may run. A refused statement has already been
-    /// reported to the user.
+    /// reported to the user; one that needs a typed confirmation it does not
+    /// have is refused too, because only the first gate can ask for it.
     fn environment_rule_allows(
         &self,
         conn_id: Uuid,
-        query: &str,
-        warn: bool,
-        stage: ApprovalStage,
-        context: serde_json::Value,
+        gate: QueryGate<'_>,
         cx: &mut Context<Self>,
     ) -> bool {
+        match self.environment_gate_for(conn_id, gate, cx) {
+            EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => true,
+            EnvironmentGate::Stop => false,
+            EnvironmentGate::NeedsTypedConfirmation => {
+                dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                false
+            }
+        }
+    }
+
+    /// Applies the connection's environment safety rule to `query`.
+    fn environment_gate_for(
+        &self,
+        conn_id: Uuid,
+        gate: QueryGate<'_>,
+        cx: &mut Context<Self>,
+    ) -> EnvironmentGate {
+        let QueryGate {
+            query,
+            warn,
+            stage,
+            context,
+            confirmation,
+        } = gate;
         let Some(classification) =
             self.app_state
                 .read(cx)
@@ -648,7 +745,7 @@ impl CodeDocument {
                     )
                 })
         else {
-            return true;
+            return EnvironmentGate::Proceed;
         };
 
         dbflux_ui_base::environment_gate::enforce_environment_rule(
@@ -658,12 +755,13 @@ impl CodeDocument {
                 classification,
                 tool_id: "query.run",
                 payload: serde_json::json!({ "query": query, "context": context }),
+                subject: query,
+                confirmation,
             },
             warn,
             stage,
             cx,
         )
-        .proceeds()
     }
 
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
@@ -677,6 +775,9 @@ impl CodeDocument {
         cx: &mut Context<Self>,
     ) {
         self.clear_query_error(cx);
+
+        // Taken whether or not it is used, so it never outlives this run.
+        let confirmation = self.execution.typed_confirmation.take();
 
         // A Load all rows run goes back to where its result came from, which
         // may no longer be the document's connection or database.
@@ -764,14 +865,14 @@ impl CodeDocument {
             "schema": self.source.exec_ctx.schema,
             "container": self.source.exec_ctx.container,
         });
-        if !self.environment_rule_allows(
-            conn_id,
-            &query,
-            false,
-            ApprovalStage::Request,
-            approval_context,
-            cx,
-        ) {
+        let gate = QueryGate {
+            query: &query,
+            warn: false,
+            stage: ApprovalStage::Request,
+            context: approval_context,
+            confirmation: confirmation.as_ref(),
+        };
+        if !self.environment_rule_allows(conn_id, gate, cx) {
             return;
         }
 
@@ -1208,25 +1309,63 @@ impl CodeDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The name must match before anything else happens, whichever key or
+        // button asked, so a premature Enter leaves the dialog as it was.
+        let confirmation = match self.pending.dangerous_query.as_ref() {
+            None => return,
+            Some(pending) => match pending.typed.as_ref() {
+                None => None,
+                Some(typed) => {
+                    let Some(confirmation) = TypedConfirmation::confirm(
+                        &typed.connection_name,
+                        &typed.typed_text(cx),
+                        pending.query.clone(),
+                    ) else {
+                        return;
+                    };
+                    Some(confirmation)
+                }
+            },
+        };
+
         let Some(pending) = self.pending.dangerous_query.take() else {
             return;
         };
 
-        if suppress {
-            self.app_state.update(cx, |state, _| {
-                state
-                    .dangerous_query_suppressions_mut()
-                    .set_suppressed(pending.kind);
-            });
-        }
+        if let Some(kind) = pending.kind {
+            if suppress && pending.typed.is_none() {
+                self.app_state.update(cx, |state, _| {
+                    state
+                        .dangerous_query_suppressions_mut()
+                        .set_suppressed(kind);
+                });
+            }
 
-        // Emit audit event for dangerous query confirmation
-        self.emit_dangerous_query_audit_event(cx, pending.kind);
+            // Emit audit event for dangerous query confirmation
+            self.emit_dangerous_query_audit_event(cx, kind);
+        }
 
         self.dangerous_query_focus.restore(cx);
         self.focus(window, cx);
         cx.notify();
+
+        // A statement confirmed only for its environment goes back through
+        // the normal run, so validation and the source context still apply.
+        if pending.kind.is_none() {
+            self.execution.typed_confirmation = confirmation;
+            self.run_query_text_with(
+                pending.origin,
+                pending.query,
+                pending.in_new_tab,
+                ReadOnlyEnforcement::None,
+                window,
+                cx,
+            );
+            return;
+        }
+
         let usage_ticket = self.capture_usage_ticket(pending.origin, cx);
+        self.execution.typed_confirmation = confirmation;
         self.execute_query_internal(
             usage_ticket,
             pending.query,
@@ -3881,9 +4020,10 @@ mod confirm_keyboard_tests {
                         PendingDangerousQuery {
                             origin: super::ExecutionOrigin::User,
                             query,
-                            kind: DangerousQueryKind::DeleteNoWhere,
+                            kind: Some(DangerousQueryKind::DeleteNoWhere),
                             in_new_tab: false,
                             suppress: false,
+                            typed: None,
                         },
                         window,
                         cx,
@@ -4618,6 +4758,7 @@ mod auto_refresh_tests {
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_test_support::FakeDriver;
     use dbflux_ui_base::AppStateEntity;
+    use dbflux_ui_base::environment_gate::TypedConfirmation;
     use dbflux_ui_base::modals::test_host::host_modal;
     use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
@@ -5063,9 +5204,10 @@ mod auto_refresh_tests {
                 document.pending.dangerous_query = Some(super::super::PendingDangerousQuery {
                     origin: super::super::ExecutionOrigin::User,
                     query: "DELETE FROM users".to_string(),
-                    kind: dbflux_core::DangerousQueryKind::DeleteNoWhere,
+                    kind: Some(dbflux_core::DangerousQueryKind::DeleteNoWhere),
                     in_new_tab: false,
                     suppress: false,
+                    typed: None,
                 });
                 document.confirm_dangerous_query(false, window, cx);
             });
@@ -5102,8 +5244,20 @@ mod auto_refresh_tests {
         toasts: &Entity<ToastHost>,
         key: &str,
     ) -> bool {
-        let expected = dbflux_i18n::t!(key);
-        window.update(|_, cx| toasts.read(cx).last_toast_title()) == Some(expected.to_string())
+        let expected = environment_toast_title(key);
+        window.update(|_, cx| toasts.read(cx).last_toast_title()) == Some(expected)
+    }
+
+    /// The title of the toast an `environment_safety` message is shown under.
+    fn environment_toast_title(key: &str) -> String {
+        match key {
+            "environment_safety.queued" => dbflux_i18n::t!("environment_safety.queued_title"),
+            "environment_safety.warning" => dbflux_i18n::t!(
+                "environment_safety.warning_title",
+                rule = dbflux_ui_base::environment_gate::rule_label(EnvironmentRule::WarnOnly)
+            ),
+            _ => dbflux_i18n::t!("environment_safety.not_run_title"),
+        }
     }
 
     const UPDATE_USERS: &str = "UPDATE users SET name = 'a' WHERE id = 1";
@@ -5188,9 +5342,10 @@ mod auto_refresh_tests {
                 document.pending.dangerous_query = Some(super::super::PendingDangerousQuery {
                     origin: super::super::ExecutionOrigin::User,
                     query: "DELETE FROM users".to_string(),
-                    kind: dbflux_core::DangerousQueryKind::DeleteNoWhere,
+                    kind: Some(dbflux_core::DangerousQueryKind::DeleteNoWhere),
                     in_new_tab: false,
                     suppress: false,
+                    typed: None,
                 });
                 document.confirm_dangerous_query(false, window, cx);
             });
@@ -5208,10 +5363,76 @@ mod auto_refresh_tests {
         ));
     }
 
+    /// Opens a code document on a connection named `shop-prod` in a
+    /// production environment whose rule is `rule`.
+    fn open_typed<'a>(
+        cx: &'a mut TestAppContext,
+        driver: &FakeDriver,
+        content: &str,
+        rule: EnvironmentRule,
+    ) -> (
+        Entity<CodeDocument>,
+        Entity<ToastHost>,
+        &'a mut VisualTestContext,
+    ) {
+        open_connected_configured(cx, driver, content, move |profile, app| {
+            profile.name = "shop-prod".to_string();
+            profile.environment = Some(ConnectionEnvironment::Production);
+            let mut catalog = EnvironmentCatalog::default();
+            catalog.set_rule(
+                EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                rule,
+            );
+            app.set_environment_catalog(catalog);
+        })
+    }
+
+    fn typed_prompt_is_open(
+        window: &mut VisualTestContext,
+        document: &Entity<CodeDocument>,
+    ) -> bool {
+        window.update(|_, cx| {
+            document
+                .read(cx)
+                .pending
+                .dangerous_query
+                .as_ref()
+                .is_some_and(|pending| pending.typed.is_some())
+        })
+    }
+
+    fn type_name(window: &mut VisualTestContext, document: &Entity<CodeDocument>, text: &str) {
+        window.update(|window, cx| {
+            let input = document
+                .read(cx)
+                .pending
+                .dangerous_query
+                .as_ref()
+                .and_then(|pending| pending.typed.as_ref())
+                .map(|typed| typed.input.clone())
+                .expect("a typed prompt is open");
+            input.update(cx, |input, cx| {
+                input.set_value(text.to_string(), window, cx)
+            });
+        });
+        settle(window);
+    }
+
+    fn press_run_anyway(window: &mut VisualTestContext, document: &Entity<CodeDocument>) {
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.confirm_dangerous_query(false, window, cx)
+            });
+        });
+        settle(window);
+    }
+
     #[gpui::test]
-    fn a_typed_confirmation_environment_refuses_a_write_from_the_editor(cx: &mut TestAppContext) {
+    fn a_typed_confirmation_environment_asks_for_the_connection_name_before_a_write(
+        cx: &mut TestAppContext,
+    ) {
         let driver = FakeDriver::new(DbKind::SQLite);
-        let (document, toasts, window) = open_connected_in_environment(
+        let (document, _toasts, window) = open_typed(
             cx,
             &driver,
             UPDATE_USERS,
@@ -5220,12 +5441,408 @@ mod auto_refresh_tests {
 
         run_query(window, &document);
 
-        assert!(executed(&driver).is_empty(), "a write must not run");
+        assert!(typed_prompt_is_open(window, &document));
+        assert!(executed(&driver).is_empty(), "nothing runs before the name");
+    }
+
+    #[gpui::test]
+    fn a_mismatched_name_keeps_run_anyway_from_running_the_write(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        run_query(window, &document);
+
+        type_name(window, &document, "shop-pg");
+        press_run_anyway(window, &document);
+
+        assert!(typed_prompt_is_open(window, &document), "the dialog stays");
+        assert!(executed(&driver).is_empty());
+
+        type_name(window, &document, "shop-pro");
+        press_run_anyway(window, &document);
+        assert!(
+            typed_prompt_is_open(window, &document),
+            "a prefix is not enough"
+        );
+        type_name(window, &document, "SHOP-PROD");
+        press_run_anyway(window, &document);
+        assert!(
+            typed_prompt_is_open(window, &document),
+            "the match is exact"
+        );
+        assert!(executed(&driver).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_matching_name_runs_the_write_exactly_once(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        run_query(window, &document);
+
+        type_name(window, &document, "shop-prod");
+        press_run_anyway(window, &document);
+
+        assert!(!has_pending_dangerous_query(window, &document));
+        assert_eq!(executed(&driver).len(), 1);
+        assert_eq!(executed(&driver)[0].0, UPDATE_USERS);
+    }
+
+    #[gpui::test]
+    fn escape_cancels_the_typed_confirmation_and_nothing_runs(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        run_query(window, &document);
+        type_name(window, &document, "shop-prod");
+
+        window.simulate_keystrokes("escape");
+        settle(window);
+
+        assert!(!has_pending_dangerous_query(window, &document));
+        assert!(executed(&driver).is_empty());
+    }
+
+    #[gpui::test]
+    fn enter_runs_the_typed_confirmation_only_when_the_name_matches(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        run_query(window, &document);
+
+        window.simulate_keystrokes("enter");
+        settle(window);
+        assert!(
+            typed_prompt_is_open(window, &document),
+            "empty name: Enter does nothing"
+        );
+        assert!(executed(&driver).is_empty());
+
+        type_name(window, &document, "shop-prod");
+        window.simulate_keystrokes("enter");
+        settle(window);
+        assert!(!has_pending_dangerous_query(window, &document));
+        assert_eq!(executed(&driver).len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_dangerous_statement_under_a_typed_rule_shows_one_dialog_without_dont_ask_again(
+        cx: &mut TestAppContext,
+    ) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            "DELETE FROM users",
+            EnvironmentRule::TypedConfirmation,
+        );
+        run_query(window, &document);
+
+        assert!(typed_prompt_is_open(window, &document));
+        let dangerous = window.update(|_, cx| {
+            document
+                .read(cx)
+                .pending
+                .dangerous_query
+                .as_ref()
+                .and_then(|pending| pending.kind)
+        });
+        assert!(dangerous.is_some(), "the dangerous pattern is still named");
+
+        type_name(window, &document, "shop-prod");
+        press_run_anyway(window, &document);
+
+        assert_eq!(executed(&driver).len(), 1, "one dialog, one run");
+        assert!(!has_pending_dangerous_query(window, &document));
+    }
+
+    #[gpui::test]
+    fn a_read_in_a_typed_confirmation_environment_runs_without_asking(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_typed(cx, &driver, "SELECT 1", EnvironmentRule::TypedConfirmation);
+
+        run_query(window, &document);
+
+        assert!(!has_pending_dangerous_query(window, &document));
+        assert_eq!(executed(&driver).len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_different_statement_asks_again_after_a_confirmed_run(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        run_query(window, &document);
+        type_name(window, &document, "shop-prod");
+        press_run_anyway(window, &document);
+        assert_eq!(executed(&driver).len(), 1);
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.set_content("UPDATE users SET name = 'b' WHERE id = 2", window, cx);
+            });
+        });
+        run_query(window, &document);
+
+        assert!(
+            typed_prompt_is_open(window, &document),
+            "the new statement asks"
+        );
+        assert_eq!(executed(&driver).len(), 1);
+    }
+
+    fn run_last_gate(
+        window: &mut VisualTestContext,
+        document: &Entity<CodeDocument>,
+        token: Option<TypedConfirmation>,
+        query: &str,
+    ) {
+        let query = query.to_string();
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.execution.typed_confirmation = token;
+                document.execute_query_internal(
+                    None,
+                    query,
+                    false,
+                    ReadOnlyEnforcement::None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        settle(window);
+    }
+
+    #[gpui::test]
+    fn the_last_gate_refuses_a_typed_confirmation_environment_without_a_token(
+        cx: &mut TestAppContext,
+    ) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+
+        run_last_gate(window, &document, None, UPDATE_USERS);
+
+        assert!(executed(&driver).is_empty());
         assert!(showed_environment_toast(
             window,
             &toasts,
-            "environment_safety.confirmation_unavailable"
+            "environment_safety.confirmation_missing"
         ));
+    }
+
+    #[gpui::test]
+    fn the_last_gate_refuses_a_token_for_another_statement(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        let other = TypedConfirmation::confirm("shop-prod", "shop-prod", "UPDATE users SET x = 1")
+            .expect("matching name");
+
+        run_last_gate(window, &document, Some(other), UPDATE_USERS);
+
+        assert!(executed(&driver).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_last_gate_accepts_a_token_for_the_exact_statement(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        let token = TypedConfirmation::confirm("shop-prod", "shop-prod", UPDATE_USERS)
+            .expect("matching name");
+
+        run_last_gate(window, &document, Some(token), UPDATE_USERS);
+
+        assert_eq!(executed(&driver).len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_token_is_used_up_by_the_run_it_confirmed(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        let token = TypedConfirmation::confirm("shop-prod", "shop-prod", UPDATE_USERS)
+            .expect("matching name");
+        run_last_gate(window, &document, Some(token), UPDATE_USERS);
+        assert_eq!(executed(&driver).len(), 1);
+
+        run_last_gate(window, &document, None, UPDATE_USERS);
+
+        assert_eq!(executed(&driver).len(), 1, "the second run is refused");
+    }
+
+    fn dialog_notice(
+        window: &mut VisualTestContext,
+        document: &Entity<CodeDocument>,
+    ) -> Option<(String, String)> {
+        window.update(|_, cx| {
+            document
+                .read(cx)
+                .confirmation_environment(cx)
+                .map(|notice| {
+                    (
+                        dbflux_components::primitives::environment_definition_tag_text(
+                            &notice.definition,
+                        ),
+                        notice.rule_line,
+                    )
+                })
+        })
+    }
+
+    #[gpui::test]
+    fn the_dangerous_dialog_shows_the_environment_tag_and_its_rule(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_typed(cx, &driver, "DELETE FROM users", EnvironmentRule::WarnOnly);
+
+        run_query(window, &document);
+
+        assert!(has_pending_dangerous_query(window, &document));
+        assert_eq!(
+            dialog_notice(window, &document),
+            Some(("Prod".to_string(), "Production rule: Warn only".to_string()))
+        );
+        assert!(
+            window.debug_bounds("dangerous-environment-tag").is_some(),
+            "the tag is drawn in the dialog"
+        );
+    }
+
+    #[gpui::test]
+    fn the_dangerous_dialog_of_an_environment_without_a_rule_says_so(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_configured(cx, &driver, "DELETE FROM users", |profile, _| {
+                profile.environment = Some(ConnectionEnvironment::Staging)
+            });
+
+        run_query(window, &document);
+
+        assert_eq!(
+            dialog_notice(window, &document),
+            Some((
+                "Staging".to_string(),
+                "Staging has no safety rule.".to_string()
+            ))
+        );
+    }
+
+    #[gpui::test]
+    fn the_dangerous_dialog_names_a_custom_environment_and_its_rule(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let id = uuid::Uuid::from_u128(11);
+        let (document, _toasts, window) =
+            open_connected_configured(cx, &driver, "DELETE FROM users", move |profile, app| {
+                profile.custom_environment_id = Some(id);
+                let mut catalog = EnvironmentCatalog::default();
+                catalog.upsert_custom(
+                    id,
+                    "QA".to_string(),
+                    dbflux_core::EnvironmentTone::Success,
+                    EnvironmentRule::WarnOnly,
+                );
+                app.set_environment_catalog(catalog);
+            });
+
+        run_query(window, &document);
+
+        assert_eq!(
+            dialog_notice(window, &document),
+            Some(("QA".to_string(), "QA rule: Warn only".to_string()))
+        );
+    }
+
+    #[gpui::test]
+    fn the_dangerous_dialog_of_a_connection_without_an_environment_shows_no_tag(
+        cx: &mut TestAppContext,
+    ) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected(cx, &driver, "DELETE FROM users");
+
+        run_query(window, &document);
+
+        assert!(has_pending_dangerous_query(window, &document));
+        assert_eq!(dialog_notice(window, &document), None);
+        assert!(window.debug_bounds("dangerous-environment-tag").is_none());
+    }
+
+    #[gpui::test]
+    fn the_connection_selector_shows_the_tag_of_a_custom_environment(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let id = uuid::Uuid::from_u128(12);
+        let (document, _toasts, window) =
+            open_connected_configured(cx, &driver, "SELECT 1", move |profile, app| {
+                profile.custom_environment_id = Some(id);
+                let mut catalog = EnvironmentCatalog::default();
+                catalog.upsert_custom(
+                    id,
+                    "qa-eu".to_string(),
+                    dbflux_core::EnvironmentTone::Success,
+                    EnvironmentRule::None,
+                );
+                app.set_environment_catalog(catalog);
+            });
+        window.update(|_, cx| {
+            document.update(cx, |document, cx| document.sync_context_dropdowns(cx))
+        });
+
+        let badge = window.update(|_, cx| {
+            document
+                .read(cx)
+                .source
+                .connection_dropdown
+                .read(cx)
+                .label_badge()
+                .cloned()
+        });
+        let badge = badge.expect("a custom environment has a tag");
+        assert_eq!(badge.label.as_ref(), "qa-eu");
+        assert_eq!(
+            badge.tone,
+            dbflux_components::primitives::environment_tone_badge(
+                dbflux_core::EnvironmentTone::Success
+            )
+        );
     }
 
     #[cfg(feature = "mcp")]

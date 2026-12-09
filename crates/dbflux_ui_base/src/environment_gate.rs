@@ -5,13 +5,49 @@
 //! [`enforce_environment_rule`], so a refusal, a warning and a queued approval
 //! read the same wherever the statement comes from.
 
-use dbflux_core::{EnvironmentDecision, EnvironmentRefusal, ExecutionClassification};
+use dbflux_core::{
+    EnvironmentDecision, EnvironmentDefinition, EnvironmentRef, EnvironmentRefusal,
+    EnvironmentRule, ExecutionClassification,
+};
 use gpui::{App, Entity};
 use uuid::Uuid;
 
 use crate::app_state_entity::AppStateEntity;
-use crate::toast::Toast;
+use crate::toast::{Toast, now_hms};
 use crate::user_error::{ErrorKind, UserFacingError, report_error};
+
+/// Proof that the user typed the connection name to confirm one exact
+/// operation.
+///
+/// A gate lets a `ConfirmTyped` operation through only with a token that
+/// covers it, so the confirmation is enforced where the operation executes and
+/// not only by the dialog's button. The only way to get one is
+/// [`TypedConfirmation::confirm`] with text that matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedConfirmation {
+    subject: String,
+}
+
+impl TypedConfirmation {
+    /// The token for `subject` (the statement or mutation being confirmed), or
+    /// `None` unless `typed` is exactly `expected`.
+    pub fn confirm(expected: &str, typed: &str, subject: impl Into<String>) -> Option<Self> {
+        typed_text_matches(expected, typed).then(|| Self {
+            subject: subject.into(),
+        })
+    }
+
+    /// Whether this token confirms exactly `subject`.
+    pub fn covers(&self, subject: &str) -> bool {
+        self.subject == subject
+    }
+}
+
+/// Whether `typed` confirms a connection called `expected`: an exact match,
+/// never empty.
+pub fn typed_text_matches(expected: &str, typed: &str) -> bool {
+    !expected.is_empty() && typed == expected
+}
 
 /// What the gate needs to queue the operation when the rule asks for approval.
 pub struct EnvironmentGateRequest<'a> {
@@ -21,6 +57,11 @@ pub struct EnvironmentGateRequest<'a> {
     pub tool_id: &'a str,
     /// What the approval carries; only read when the operation is queued.
     pub payload: serde_json::Value,
+    /// Identity of the exact statement or mutation, which a typed
+    /// confirmation must cover.
+    pub subject: &'a str,
+    /// The typed confirmation the user gave, if any.
+    pub confirmation: Option<&'a TypedConfirmation>,
 }
 
 /// What a gate does when the rule requires approval.
@@ -46,11 +87,15 @@ pub enum EnvironmentGate {
     Proceed,
     /// It may run, using an approval consumed by this gate.
     ProceedApproved,
+    /// The rule asks the user to type the connection name and no matching
+    /// confirmation was given. Nothing has been reported: a gate that can ask
+    /// shows the dialog, a later one calls [`report_unconfirmed`].
+    NeedsTypedConfirmation,
 }
 
 impl EnvironmentGate {
     pub fn proceeds(self) -> bool {
-        !matches!(self, Self::Stop)
+        matches!(self, Self::Proceed | Self::ProceedApproved)
     }
 }
 
@@ -74,16 +119,25 @@ pub fn enforce_environment_rule(
         EnvironmentDecision::Allow => EnvironmentGate::Proceed,
         EnvironmentDecision::Warn => {
             if warn {
-                Toast::warning(dbflux_i18n::t!("environment_safety.warning")).push(cx);
+                Toast::warning(dbflux_i18n::t!(
+                    "environment_safety.warning_title",
+                    rule = rule_label(EnvironmentRule::WarnOnly)
+                ))
+                .body(dbflux_i18n::t!("environment_safety.warning"))
+                .meta_right(now_hms())
+                .push(cx);
             }
             EnvironmentGate::Proceed
         }
         EnvironmentDecision::ConfirmTyped => {
-            refuse(
-                dbflux_i18n::t!("environment_safety.confirmation_unavailable"),
-                cx,
-            );
-            EnvironmentGate::Stop
+            if request
+                .confirmation
+                .is_some_and(|confirmation| confirmation.covers(request.subject))
+            {
+                EnvironmentGate::Proceed
+            } else {
+                EnvironmentGate::NeedsTypedConfirmation
+            }
         }
         EnvironmentDecision::RequireApproval => match stage {
             ApprovalStage::Deferred | ApprovalStage::Granted => EnvironmentGate::Proceed,
@@ -91,12 +145,17 @@ pub fn enforce_environment_rule(
             ApprovalStage::Peek => use_or_queue_approval(app_state, request, true, cx),
         },
         EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly) => {
-            refuse(dbflux_i18n::t!("environment_safety.refused_read_only"), cx);
+            refuse(
+                dbflux_i18n::t!("environment_safety.refused_read_only"),
+                EnvironmentRule::ReadOnly,
+                cx,
+            );
             EnvironmentGate::Stop
         }
         EnvironmentDecision::Refuse(EnvironmentRefusal::DestructiveBlocked) => {
             refuse(
                 dbflux_i18n::t!("environment_safety.refused_destructive"),
+                EnvironmentRule::BlockDestructive,
                 cx,
             );
             EnvironmentGate::Stop
@@ -104,8 +163,165 @@ pub fn enforce_environment_rule(
     }
 }
 
-fn refuse(message: impl Into<String>, cx: &mut App) {
-    report_error(UserFacingError::new(ErrorKind::User, message), cx);
+/// Reports that a statement or action was not run, naming the rule that
+/// stopped it.
+fn refuse(message: impl Into<String>, rule: EnvironmentRule, cx: &mut App) {
+    report_error(
+        UserFacingError::new(
+            ErrorKind::User,
+            dbflux_i18n::t!("environment_safety.not_run_title"),
+        )
+        .with_suggested_action(message)
+        .with_cause(dbflux_i18n::t!(
+            "environment_safety.rule_line",
+            rule = rule_label(rule)
+        )),
+        cx,
+    );
+}
+
+/// Reports an operation a typed-confirmation rule gates that reached a gate
+/// without a confirmation that covers it. Such an operation never runs.
+pub fn report_unconfirmed(cx: &mut App) {
+    refuse(
+        dbflux_i18n::t!("environment_safety.confirmation_missing"),
+        EnvironmentRule::TypedConfirmation,
+        cx,
+    );
+}
+
+/// Translated name of a rule.
+pub fn rule_label(rule: EnvironmentRule) -> String {
+    match rule {
+        EnvironmentRule::None => dbflux_i18n::t!("components.environment_rule.none"),
+        EnvironmentRule::WarnOnly => dbflux_i18n::t!("components.environment_rule.warn_only"),
+        EnvironmentRule::TypedConfirmation => {
+            dbflux_i18n::t!("components.environment_rule.typed_confirmation")
+        }
+        EnvironmentRule::RequireApproval => {
+            dbflux_i18n::t!("components.environment_rule.require_approval")
+        }
+        EnvironmentRule::BlockDestructive => {
+            dbflux_i18n::t!("components.environment_rule.block_destructive")
+        }
+        EnvironmentRule::ReadOnly => dbflux_i18n::t!("components.environment_rule.read_only"),
+    }
+}
+
+/// The short hint shown beside a rule in the rule dropdowns.
+pub fn rule_hint(rule: EnvironmentRule) -> String {
+    match rule {
+        EnvironmentRule::None => dbflux_i18n::t!("components.environment_rule_hint.none"),
+        EnvironmentRule::WarnOnly => dbflux_i18n::t!("components.environment_rule_hint.warn_only"),
+        EnvironmentRule::TypedConfirmation => {
+            dbflux_i18n::t!("components.environment_rule_hint.typed_confirmation")
+        }
+        EnvironmentRule::RequireApproval => {
+            dbflux_i18n::t!("components.environment_rule_hint.require_approval")
+        }
+        EnvironmentRule::BlockDestructive => {
+            dbflux_i18n::t!("components.environment_rule_hint.block_destructive")
+        }
+        EnvironmentRule::ReadOnly => dbflux_i18n::t!("components.environment_rule_hint.read_only"),
+    }
+}
+
+/// Full name of an environment: the translated label of a built-in one, the
+/// user's name for a custom one.
+pub fn environment_name(definition: &EnvironmentDefinition) -> String {
+    match definition.reference {
+        EnvironmentRef::BuiltIn(environment) => {
+            dbflux_components::primitives::environment_label(environment)
+        }
+        EnvironmentRef::Custom(_) => definition.name.clone().unwrap_or_default(),
+    }
+}
+
+/// The saved profile decides, so a change saved while connected shows at
+/// once; an unsaved connection falls back to the connected copy.
+fn profile_of(
+    state: &dbflux_app::AppState,
+    profile_id: Uuid,
+) -> Option<&dbflux_core::ConnectionProfile> {
+    state
+        .profiles()
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .or_else(|| {
+            state
+                .connections()
+                .get(&profile_id)
+                .map(|connected| &connected.profile)
+        })
+}
+
+/// The environment of a connection, as the catalog defines it. `None` when
+/// the connection has no environment.
+pub fn environment_definition(
+    state: &dbflux_app::AppState,
+    profile_id: Uuid,
+) -> Option<EnvironmentDefinition> {
+    let profile = profile_of(state, profile_id)?;
+
+    state
+        .environment_catalog()
+        .definition(profile.environment_ref()?)
+        .cloned()
+}
+
+/// What a confirmation shows about the connection's environment.
+#[derive(Debug, Clone)]
+pub struct EnvironmentNotice {
+    /// Drawn as the environment tag.
+    pub definition: EnvironmentDefinition,
+    /// "<Env> rule: <Rule>" or the no-rule line.
+    pub rule_line: String,
+}
+
+/// The environment notice of a connection, or `None` when it has no
+/// environment.
+pub fn environment_notice(
+    state: &dbflux_app::AppState,
+    profile_id: Uuid,
+) -> Option<EnvironmentNotice> {
+    let definition = environment_definition(state, profile_id)?;
+    let connection_rule = profile_of(state, profile_id)?.environment_rule_override;
+
+    Some(EnvironmentNotice {
+        rule_line: environment_rule_line(&definition, connection_rule),
+        definition,
+    })
+}
+
+/// The name a user types to confirm an operation on a connection.
+pub fn connection_name(state: &dbflux_app::AppState, profile_id: Uuid) -> Option<String> {
+    profile_of(state, profile_id).map(|profile| profile.name.clone())
+}
+
+/// The line a confirmation shows about the rule: "<Env> rule: <Rule>" when
+/// the environment has one, the connection's own rule when only that applies,
+/// and "<Env> has no safety rule." otherwise.
+pub fn environment_rule_line(
+    definition: &EnvironmentDefinition,
+    connection_rule: Option<EnvironmentRule>,
+) -> String {
+    let environment = environment_name(definition);
+
+    if definition.rule != EnvironmentRule::None {
+        return dbflux_i18n::t!(
+            "environment_safety.environment_rule_line",
+            environment = environment,
+            rule = rule_label(definition.rule)
+        );
+    }
+
+    match connection_rule.filter(|rule| *rule != EnvironmentRule::None) {
+        Some(rule) => dbflux_i18n::t!(
+            "environment_safety.connection_rule_line",
+            rule = rule_label(rule)
+        ),
+        None => dbflux_i18n::t!("environment_safety.no_rule_line", environment = environment),
+    }
 }
 
 #[cfg(feature = "mcp")]
@@ -158,7 +374,10 @@ fn use_or_queue_approval(
     });
 
     match queued {
-        Ok(_) => Toast::info(dbflux_i18n::t!("environment_safety.queued")).push(cx),
+        Ok(_) => Toast::info(dbflux_i18n::t!("environment_safety.queued_title"))
+            .body(dbflux_i18n::t!("environment_safety.queued"))
+            .meta_right(now_hms())
+            .push(cx),
         Err(error) => report_error(
             UserFacingError::new(
                 ErrorKind::Driver,
@@ -182,7 +401,128 @@ fn use_or_queue_approval(
 ) -> EnvironmentGate {
     refuse(
         dbflux_i18n::t!("environment_safety.approval_requires_mcp"),
+        EnvironmentRule::RequireApproval,
         cx,
     );
     EnvironmentGate::Stop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbflux_core::{ConnectionEnvironment, EnvironmentCatalog, EnvironmentTone};
+
+    #[test]
+    fn only_an_exact_match_of_the_connection_name_confirms() {
+        assert!(TypedConfirmation::confirm("shop-prod", "shop-prod", "q").is_some());
+        for typed in ["", "shop-pro", "shop-prod ", "SHOP-PROD", "shop-pg"] {
+            assert!(
+                TypedConfirmation::confirm("shop-prod", typed, "q").is_none(),
+                "{typed:?} must not confirm"
+            );
+        }
+        assert!(
+            TypedConfirmation::confirm("", "", "q").is_none(),
+            "an empty name cannot be confirmed by typing nothing"
+        );
+    }
+
+    #[test]
+    fn a_confirmation_covers_only_its_own_statement() {
+        let token = TypedConfirmation::confirm("a", "a", "DELETE FROM t").expect("match");
+
+        assert!(token.covers("DELETE FROM t"));
+        assert!(!token.covers("DELETE FROM u"));
+    }
+
+    #[test]
+    fn a_gate_that_needs_typing_does_not_proceed() {
+        assert!(!EnvironmentGate::NeedsTypedConfirmation.proceeds());
+        assert!(EnvironmentGate::Proceed.proceeds());
+        assert!(EnvironmentGate::ProceedApproved.proceeds());
+        assert!(!EnvironmentGate::Stop.proceeds());
+    }
+
+    #[test]
+    fn the_rule_line_names_the_environment_rule_or_says_there_is_none() {
+        let catalog = {
+            let mut catalog = EnvironmentCatalog::default();
+            catalog.set_rule(
+                EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                EnvironmentRule::WarnOnly,
+            );
+            catalog
+        };
+        let production = catalog
+            .definition(EnvironmentRef::BuiltIn(ConnectionEnvironment::Production))
+            .expect("production");
+        let staging = catalog
+            .definition(EnvironmentRef::BuiltIn(ConnectionEnvironment::Staging))
+            .expect("staging");
+
+        assert_eq!(
+            environment_rule_line(production, None),
+            "Production rule: Warn only"
+        );
+        assert_eq!(
+            environment_rule_line(staging, None),
+            "Staging has no safety rule."
+        );
+        assert_eq!(
+            environment_rule_line(staging, Some(EnvironmentRule::ReadOnly)),
+            "Connection rule: Read-only"
+        );
+        assert_eq!(
+            environment_rule_line(production, Some(EnvironmentRule::ReadOnly)),
+            "Production rule: Warn only"
+        );
+    }
+
+    #[test]
+    fn a_custom_environment_is_named_by_its_own_name() {
+        let id = Uuid::from_u128(3);
+        let mut catalog = EnvironmentCatalog::default();
+        catalog.upsert_custom(
+            id,
+            "QA".to_string(),
+            EnvironmentTone::Success,
+            EnvironmentRule::TypedConfirmation,
+        );
+        let qa = catalog
+            .definition(EnvironmentRef::Custom(id))
+            .expect("custom");
+
+        assert_eq!(
+            environment_rule_line(qa, None),
+            "QA rule: Require typed confirmation"
+        );
+    }
+
+    #[test]
+    fn every_new_string_resolves_in_every_locale() {
+        let keys = [
+            "environment_safety.not_run_title",
+            "environment_safety.warning_title",
+            "environment_safety.queued_title",
+            "environment_safety.rule_line",
+            "environment_safety.confirmation_missing",
+            "environment_safety.environment_rule_line",
+            "environment_safety.connection_rule_line",
+            "environment_safety.no_rule_line",
+            "document.code.dangerous_query.typed_title",
+            "document.code.dangerous_query.typed_body",
+            "document.code.dangerous_query.typed_label",
+            "document.code.dangerous_query.typed_placeholder",
+            "document.code.dangerous_query.typed_mismatch",
+        ];
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
+            for key in keys {
+                let value = dbflux_i18n::t!(key, locale = locale);
+                assert!(
+                    !value.is_empty() && value != key,
+                    "{key} missing for {locale}"
+                );
+            }
+        }
+    }
 }

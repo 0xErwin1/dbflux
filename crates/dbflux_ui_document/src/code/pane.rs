@@ -618,9 +618,10 @@ mod tests {
                     PendingDangerousQuery {
                         origin: crate::code::ExecutionOrigin::User,
                         query: "DELETE FROM orders".to_string(),
-                        kind: DangerousQueryKind::DeleteNoWhere,
+                        kind: Some(DangerousQueryKind::DeleteNoWhere),
                         in_new_tab: false,
                         suppress: false,
+                        typed: None,
                     },
                     window,
                     cx,
