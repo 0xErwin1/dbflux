@@ -610,6 +610,12 @@ pub(super) fn record_connect_failure_audit(
         event.driver_id = driver_id;
         event.summary = format!("Connection to '{}' failed: {}", profile_name, error);
         event.error_message = Some(error.to_string());
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!("Failed to record connect failure audit event: {}", e);
         }
@@ -638,6 +644,12 @@ fn record_connect_cancelled_audit(
         event.connection_id = Some(profile_id.to_string());
         event.driver_id = Some(driver_name);
         event.summary = format!("Connection to '{}' cancelled", profile_name);
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!("Failed to record connect cancelled audit event: {}", e);
         }
@@ -1296,6 +1308,12 @@ pub(super) fn record_connect_success_audit(
         event.connection_id = Some(profile_id.to_string());
         event.driver_id = driver_id;
         event.summary = format!("Connected to '{}'", profile_name);
+        let event = event.with_environment(
+            app_state
+                .read(cx)
+                .environment_audit(profile_id, None)
+                .as_ref(),
+        );
         if let Err(e) = audit_service.record(event) {
             log::warn!(
                 "Failed to record pipeline connect success audit event: {}",

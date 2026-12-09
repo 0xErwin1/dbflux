@@ -275,7 +275,8 @@ impl ConnectRun {
                         profile_id.to_string(),
                         database.as_deref().unwrap_or(""),
                         driver_id,
-                    ),
+                    )
+                    .with_environment(state.environment_audit(profile_id, None).as_ref()),
                 ) {
                     log::warn!("Failed to record connection_connecting audit event: {}", e);
                 }
