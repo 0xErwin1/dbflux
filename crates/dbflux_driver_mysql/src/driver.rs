@@ -1792,7 +1792,7 @@ fn format_mysql_error(e: &mysql::Error, host: &str, port: u16) -> DbError {
     formatted.into_connection_error()
 }
 
-fn format_mysql_query_error(e: &mysql::Error) -> DbError {
+pub(crate) fn format_mysql_query_error(e: &mysql::Error) -> DbError {
     let formatted = MysqlErrorFormatter::format_mysql_error(e);
     let message = formatted.to_display_string();
     log::error!("MySQL query failed: {}", message);
@@ -2216,6 +2216,43 @@ impl Connection for MysqlConnection {
         let grants: Vec<String> = conn.query("SHOW GRANTS").unwrap_or_default();
 
         resolve_write_privilege(read_only, super_read_only, &grants)
+    }
+
+    fn diagnose_tls(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::TlsObservation>, DbError> {
+        let mut conn = self
+            .catalog_conn
+            .lock()
+            .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+        crate::diagnostics::diagnose_tls(&mut conn)
+    }
+
+    fn diagnose_privileges(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::PrivilegeObservation>, DbError> {
+        let user = {
+            let mut conn = self
+                .catalog_conn
+                .lock()
+                .map_err(|e| DbError::query_failed(format!("Lock error: {}", e)))?;
+
+            crate::diagnostics::current_user(&mut conn)?
+        };
+
+        // `SHOW GRANTS` is only used for the write answer; reading limitations
+        // out of grant text is not reliable across MySQL and MariaDB, so the
+        // limitations stay empty rather than guessed.
+        let write = self.probe_write_privilege();
+
+        Ok(dbflux_core::DiagnosticProbe::Supported(
+            dbflux_core::PrivilegeObservation {
+                user,
+                write,
+                limitations: Vec::new(),
+            },
+        ))
     }
 
     fn close(&mut self) -> Result<(), DbError> {

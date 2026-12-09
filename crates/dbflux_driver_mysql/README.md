@@ -13,6 +13,7 @@ Popular open-source relational database.
 
 - MySQL and MariaDB relational driver implementations in one crate.
 - Native console (`NATIVE_CONSOLE`): tables dock a console, and a database's sidebar menu opens one in its own tab, that runs one SQL statement line at a time through `Connection::execute` with the editor's validation, dangerous-query confirmation, audit rows and query history. The driver enforces `QueryRequest::limit` (`REQUEST_ROW_LIMIT`), so console commands carry the editor row limit.
+- Connection diagnostics probes (`Connection::diagnose_tls`, `Connection::diagnose_privileges`): read-only checks of the session's TLS state (`Ssl_version` and `Ssl_cipher` session status) and of the signed-in account (`CURRENT_USER()` and the write-privilege probe).
 - Supports SQL execution, schema discovery, indexes, foreign keys, check constraints, and unique constraints.
 - Displays `DECIMAL` values as the exact decimal MySQL stores.
 - Supports authentication, SSH tunneling, and URI/manual connection modes.
