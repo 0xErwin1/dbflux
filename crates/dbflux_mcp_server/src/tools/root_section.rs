@@ -533,16 +533,25 @@ impl DbFluxServer {
         // the same proof inside the authorized call, where a denial cannot observe
         // it.
         //
-        // An action above `read` on a read-only connection is denied by the
-        // authorization step, so the walk must not answer first: a caller owed
-        // `connection_read_only` would receive "no such item" instead.
+        // An action above `read` on a read-only connection, or one the
+        // environment rule refuses, is denied by the authorization step, so the
+        // walk must not answer first: a caller owed `connection_read_only` would
+        // receive "no such item" instead.
         let mutates = !matches!(
             classification,
             ExecutionClassification::Metadata | ExecutionClassification::Read
         );
         let read_only_denial_is_due =
             mutates && self.state.is_read_only_connection(&connection_id).await;
+        let environment_denial_is_due = matches!(
+            self.state
+                .environment_decision(&connection_id, classification)
+                .await,
+            dbflux_core::EnvironmentDecision::Refuse(_)
+                | dbflux_core::EnvironmentDecision::ConfirmTyped
+        );
         let item_is_checkable_early = !read_only_denial_is_due
+            && !environment_denial_is_due
             && crate::governance::may_list_root_section_items(&self.state, &connection_id).await;
         if item_is_checkable_early {
             Self::require_declared_item(&connection, &section_id, &item_id).await?;

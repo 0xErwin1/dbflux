@@ -1606,6 +1606,87 @@ impl ServerState {
             .is_some_and(|profile| profile.read_only_flag)
     }
 
+    /// Decides what the environment safety rule of `connection_id` does to a
+    /// call of `classification`.
+    ///
+    /// Like the read-only flag, the profile's environment and rule override and
+    /// the environment rules are read from `profile_store_path` on every call,
+    /// so a rule the user sets while the server runs applies to the next call.
+    /// A profile missing from the store falls back to the profile loaded at
+    /// startup. When the store cannot be read the connection is treated as
+    /// read-only, so a mutation never slips through a rule that could not be
+    /// checked; reads and metadata are never gated by an environment rule.
+    ///
+    /// An unknown connection is `Allow`: it is already denied as not
+    /// MCP-enabled, so this check never has to decide for it.
+    pub async fn environment_decision(
+        &self,
+        connection_id: &str,
+        classification: dbflux_core::ExecutionClassification,
+    ) -> dbflux_core::EnvironmentDecision {
+        use dbflux_core::{EnvironmentCatalog, EnvironmentDecision, EnvironmentRule};
+
+        if matches!(
+            classification,
+            dbflux_core::ExecutionClassification::Metadata
+                | dbflux_core::ExecutionClassification::Read
+        ) {
+            return EnvironmentDecision::Allow;
+        }
+
+        let Ok(profile_uuid) = connection_id.parse::<uuid::Uuid>() else {
+            return EnvironmentDecision::Allow;
+        };
+
+        let stored = match self.profile_store_path.clone() {
+            Some(db_path) => {
+                let read = tokio::task::spawn_blocking(move || {
+                    read_stored_environment_settings(&db_path, &profile_uuid.to_string())
+                })
+                .await;
+
+                match read {
+                    Ok(Ok(settings)) => settings,
+                    Ok(Err(error)) => {
+                        log::warn!(
+                            "Failed to read the environment rules for profile {profile_uuid} from storage, treating the connection as read-only: {error}"
+                        );
+                        return EnvironmentRule::ReadOnly.decide(classification);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Environment rule lookup for profile {profile_uuid} did not complete, treating the connection as read-only: {error}"
+                        );
+                        return EnvironmentRule::ReadOnly.decide(classification);
+                    }
+                }
+            }
+            None => StoredEnvironmentSettings {
+                catalog: EnvironmentCatalog::default(),
+                binding: None,
+            },
+        };
+
+        let binding = match stored.binding {
+            Some(binding) => binding,
+            None => {
+                let profile_manager = self.profile_manager.read().await;
+                let Some(profile) = profile_manager.find_by_id(profile_uuid) else {
+                    return EnvironmentDecision::Allow;
+                };
+
+                EnvironmentBinding {
+                    reference: profile.environment_ref(),
+                    rule_override: profile.environment_rule_override,
+                }
+            }
+        };
+
+        stored
+            .catalog
+            .decide(binding.reference, binding.rule_override, classification)
+    }
+
     async fn stored_read_only_flag(&self, profile_uuid: uuid::Uuid) -> Option<bool> {
         let db_path = self.profile_store_path.clone()?;
 
@@ -1634,6 +1715,65 @@ impl ServerState {
             }
         }
     }
+}
+
+/// A profile's environment and rule override as stored.
+struct EnvironmentBinding {
+    reference: Option<dbflux_core::EnvironmentRef>,
+    rule_override: Option<dbflux_core::EnvironmentRule>,
+}
+
+struct StoredEnvironmentSettings {
+    catalog: dbflux_core::EnvironmentCatalog,
+    /// `None` when the profile is not in the store.
+    binding: Option<EnvironmentBinding>,
+}
+
+/// Reads the environment catalog and the profile's environment binding from
+/// the database at `db_path`.
+fn read_stored_environment_settings(
+    db_path: &std::path::Path,
+    profile_id: &str,
+) -> Result<StoredEnvironmentSettings, dbflux_storage::error::StorageError> {
+    let profile =
+        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+            db_path,
+        )?
+        .get(profile_id)?;
+
+    let runtime = StorageRuntime::for_path(db_path.to_path_buf())?;
+    let mut catalog = dbflux_core::EnvironmentCatalog::default();
+    for dto in runtime.environments().list()? {
+        catalog.apply_stored(&dto.id, dto.name, &dto.tone, &dto.rule, dto.built_in);
+    }
+
+    let binding = profile.map(|profile| EnvironmentBinding {
+        reference: profile_environment_ref(
+            profile.custom_environment_id.as_deref(),
+            profile.environment.as_deref(),
+        ),
+        rule_override: profile
+            .environment_rule_override
+            .as_deref()
+            .map(dbflux_core::EnvironmentRule::from_stored),
+    });
+
+    Ok(StoredEnvironmentSettings { catalog, binding })
+}
+
+/// The environment a stored profile points at, resolved like
+/// `ConnectionProfile::environment_ref`: a valid custom environment id wins
+/// over the built-in one.
+fn profile_environment_ref(
+    custom_environment_id: Option<&str>,
+    environment: Option<&str>,
+) -> Option<dbflux_core::EnvironmentRef> {
+    custom_environment_id
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .map(dbflux_core::EnvironmentRef::Custom)
+        .or(environment
+            .and_then(dbflux_core::ConnectionEnvironment::from_id)
+            .map(dbflux_core::EnvironmentRef::BuiltIn))
 }
 
 fn read_stored_read_only_flag(

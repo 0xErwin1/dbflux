@@ -278,6 +278,15 @@ impl GovernanceMiddleware {
             None => false,
         };
 
+        let environment_decision = match connection_id {
+            Some(conn_id) => {
+                self.state
+                    .environment_decision(conn_id, classification)
+                    .await
+            }
+            None => dbflux_core::EnvironmentDecision::Allow,
+        };
+
         let mut runtime = self.state.runtime.write().await;
 
         let trusted_clients = trusted_client_registry(&runtime)?;
@@ -299,6 +308,7 @@ impl GovernanceMiddleware {
             classification,
             mcp_enabled_for_connection,
             read_only_connection,
+            environment_decision,
             correlation_id: Some(correlation_id.clone()),
         };
 
@@ -419,6 +429,7 @@ impl GovernanceMiddleware {
                 classification: first,
                 mcp_enabled_for_connection,
                 read_only_connection: false,
+                environment_decision: dbflux_core::EnvironmentDecision::Allow,
                 correlation_id: None,
             },
             now_epoch_ms(),
