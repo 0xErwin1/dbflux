@@ -1012,6 +1012,9 @@ pub(crate) struct PendingMutationExec {
     pub(crate) opts: crate::data_grid_panel::mutation_executor::MutationExecOptions,
     pub(crate) profile_id: uuid::Uuid,
     pub(crate) intent: MutationIntent,
+    /// The environment rule's approval was already used when this run was
+    /// requested, so confirming it must not ask again.
+    pub(crate) approval_consumed: bool,
 }
 
 /// Why a visual-mutation run was started.

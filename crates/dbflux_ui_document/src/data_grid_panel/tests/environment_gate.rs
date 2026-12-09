@@ -282,3 +282,121 @@ fn a_rule_saved_after_the_confirmation_opened_refuses_the_confirmed_run(cx: &mut
         },
     );
 }
+
+#[cfg(feature = "mcp")]
+fn approve_pending(window: &mut VisualTestContext, app_state: &gpui::Entity<AppStateEntity>) {
+    window.update(|_, cx| {
+        app_state.update(cx, |app, _| {
+            for item in app.list_mcp_pending_executions().expect("pending") {
+                app.approve_mcp_pending_execution(&item.id)
+                    .expect("approve");
+            }
+        })
+    });
+}
+
+#[cfg(feature = "mcp")]
+fn pending_count(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+) -> usize {
+    window.update(|_, cx| {
+        app_state
+            .read(cx)
+            .list_mcp_pending_executions()
+            .expect("pending")
+            .iter()
+            .filter(|item| item.status == "pending")
+            .count()
+    })
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn an_approved_visual_mutation_proceeds_once_then_queues_again(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, _| {
+            request(window, panel, false);
+            assert!(nothing_pending(window, panel));
+            approve_pending(window, app_state);
+
+            request(window, panel, false);
+            assert!(
+                confirmation_is_pending(window, panel),
+                "the approved run goes on"
+            );
+            window.update(|window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.handle_mutation_confirm_outcome(
+                        MutationConfirmOutcome::Confirmed,
+                        window,
+                        cx,
+                    )
+                });
+            });
+            window.run_until_parked();
+            assert_eq!(
+                pending_count(window, app_state),
+                0,
+                "confirming the approved run does not queue it again"
+            );
+
+            request(window, panel, false);
+            assert!(nothing_pending(window, panel), "the approval was consumed");
+            assert_eq!(pending_count(window, app_state), 1);
+        },
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn an_approved_visual_mutation_is_refused_after_the_rule_tightens(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, executions| {
+            request(window, panel, false);
+            approve_pending(window, app_state);
+            window.update(|_, cx| {
+                app_state.update(cx, |app, _| {
+                    app.set_environment_catalog(catalog_with(EnvironmentRule::ReadOnly));
+                })
+            });
+
+            request(window, panel, false);
+
+            assert!(nothing_pending(window, panel));
+            assert_eq!(executions.stats().executed_requests.len(), 0);
+            assert!(showed(window, "environment_safety.refused_read_only"));
+        },
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn a_read_only_environment_refuses_instead_of_queuing_on_an_approval_profile(
+    cx: &mut TestAppContext,
+) {
+    with_panel(
+        cx,
+        EnvironmentRule::ReadOnly,
+        |window, app_state, panel, _| {
+            window.update(|_, cx| {
+                app_state.update(cx, |app, _| {
+                    let profile_id = *app.connections().keys().next().expect("connection");
+                    app.connections_mut()
+                        .get_mut(&profile_id)
+                        .expect("connection")
+                        .mutation_policy = dbflux_core::MutationPolicy::ApprovalRequired;
+                })
+            });
+
+            request(window, panel, false);
+
+            assert_eq!(pending_count(window, app_state), 0, "nothing is queued");
+            assert!(showed(window, "environment_safety.refused_read_only"));
+        },
+    );
+}

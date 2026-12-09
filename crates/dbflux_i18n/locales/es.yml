@@ -4552,7 +4552,7 @@ environment_safety:
   refused_read_only: "La regla de entorno de esta conexión es de solo lectura. Aquí solo se ejecutan sentencias que leen datos."
   refused_destructive: "La regla de entorno de esta conexión bloquea las operaciones destructivas. La sentencia no se ejecutó."
   confirmation_unavailable: "La regla de entorno de esta conexión exige confirmación escrita, que aún no está disponible. La sentencia no se ejecutó."
-  queued: "La regla de entorno de esta conexión exige aprobación. La sentencia se puso en cola para aprobación y no se ejecutó."
+  queued: "La regla de entorno de esta conexión exige aprobación. La sentencia se puso en cola para aprobación y no se ejecutó. Ejecútala de nuevo cuando esté aprobada."
   approval_requires_mcp: "La regla de entorno de esta conexión exige aprobación, que requiere la función MCP. La sentencia no se ejecutó."
   warning: "El entorno de esta conexión tiene una regla de seguridad: esta sentencia modifica datos."
 errors:

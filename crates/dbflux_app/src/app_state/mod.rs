@@ -3330,6 +3330,34 @@ impl AppState {
         result
     }
 
+    /// Uses the approval a person granted for this exact request (same actor,
+    /// connection, tool and payload), so it authorizes one run only. Returns
+    /// whether one was consumed.
+    pub fn consume_approved_mcp_execution(
+        &mut self,
+        actor_id: String,
+        connection_id: String,
+        tool_id: String,
+        classification: dbflux_policy::ExecutionClassification,
+        payload: serde_json::Value,
+    ) -> Result<bool, String> {
+        let plan = self.mcp_runtime.classify_plan(
+            classification,
+            payload,
+            actor_id,
+            connection_id,
+            tool_id,
+        );
+
+        let consumed = self
+            .mcp_runtime
+            .consume_approved_execution_mut(&plan)
+            .map_err(|error| error.to_string());
+
+        self.refresh_pending_approvals_snapshot();
+        consumed.map(|summary| summary.is_some())
+    }
+
     /// Reads the pending-approvals queue from the store. For event handlers
     /// that need fresh data; render paths use
     /// [`Self::cached_mcp_pending_executions`].

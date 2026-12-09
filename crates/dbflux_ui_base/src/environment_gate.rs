@@ -23,50 +23,79 @@ pub struct EnvironmentGateRequest<'a> {
     pub payload: serde_json::Value,
 }
 
-/// Applies the environment safety rule to one operation and returns whether it
-/// may run now.
+/// What a gate does when the rule requires approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStage {
+    /// Use an approved item for this exact operation, or queue it.
+    Request,
+    /// Let it through: a later gate for the same operation requests approval.
+    Deferred,
+    /// An earlier gate already used the approval.
+    Granted,
+}
+
+/// What the caller does with the operation after the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentGate {
+    /// Refused or queued: the operation must not run.
+    Stop,
+    /// It may run.
+    Proceed,
+    /// It may run, using an approval consumed by this gate.
+    ProceedApproved,
+}
+
+impl EnvironmentGate {
+    pub fn proceeds(self) -> bool {
+        !matches!(self, Self::Stop)
+    }
+}
+
+/// Applies the environment safety rule to one operation.
 ///
 /// `warn` is false for a gate that runs after an earlier one for the same
-/// operation, so a warning is shown once.
+/// operation, so a warning is shown once. Refusals are decided before any
+/// approval is looked at, so a rule tightened after an approval wins.
 pub fn enforce_environment_rule(
     app_state: &Entity<AppStateEntity>,
     request: EnvironmentGateRequest<'_>,
     warn: bool,
+    stage: ApprovalStage,
     cx: &mut App,
-) -> bool {
+) -> EnvironmentGate {
     let decision = app_state
         .read(cx)
         .environment_decision(request.profile_id, request.classification);
 
     match decision {
-        EnvironmentDecision::Allow => true,
+        EnvironmentDecision::Allow => EnvironmentGate::Proceed,
         EnvironmentDecision::Warn => {
             if warn {
                 Toast::warning(dbflux_i18n::t!("environment_safety.warning")).push(cx);
             }
-            true
+            EnvironmentGate::Proceed
         }
         EnvironmentDecision::ConfirmTyped => {
             refuse(
                 dbflux_i18n::t!("environment_safety.confirmation_unavailable"),
                 cx,
             );
-            false
+            EnvironmentGate::Stop
         }
-        EnvironmentDecision::RequireApproval => {
-            queue_for_approval(app_state, request, cx);
-            false
-        }
+        EnvironmentDecision::RequireApproval => match stage {
+            ApprovalStage::Deferred | ApprovalStage::Granted => EnvironmentGate::Proceed,
+            ApprovalStage::Request => use_or_queue_approval(app_state, request, cx),
+        },
         EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly) => {
             refuse(dbflux_i18n::t!("environment_safety.refused_read_only"), cx);
-            false
+            EnvironmentGate::Stop
         }
         EnvironmentDecision::Refuse(EnvironmentRefusal::DestructiveBlocked) => {
             refuse(
                 dbflux_i18n::t!("environment_safety.refused_destructive"),
                 cx,
             );
-            false
+            EnvironmentGate::Stop
         }
     }
 }
@@ -76,15 +105,44 @@ fn refuse(message: impl Into<String>, cx: &mut App) {
 }
 
 #[cfg(feature = "mcp")]
-fn queue_for_approval(
+fn use_or_queue_approval(
     app_state: &Entity<AppStateEntity>,
     request: EnvironmentGateRequest<'_>,
     cx: &mut App,
-) {
+) -> EnvironmentGate {
+    let connection_id = request.profile_id.to_string();
+    let consumed = app_state.update(cx, |app, _| {
+        app.consume_approved_mcp_execution(
+            "user".to_string(),
+            connection_id.clone(),
+            request.tool_id.to_string(),
+            request.classification,
+            request.payload.clone(),
+        )
+    });
+
+    match consumed {
+        Ok(true) => return EnvironmentGate::ProceedApproved,
+        Ok(false) => {}
+        Err(error) => {
+            report_error(
+                UserFacingError::new(
+                    ErrorKind::Driver,
+                    dbflux_i18n::t!(
+                        "document.data.mutation.error.approval_queue_failed",
+                        error = error
+                    ),
+                ),
+                cx,
+            );
+            return EnvironmentGate::Stop;
+        }
+    }
+
     let queued = app_state.update(cx, |app, _| {
         app.request_mcp_execution(
             "user".to_string(),
-            request.profile_id.to_string(),
+            connection_id,
             request.tool_id.to_string(),
             request.classification,
             request.payload,
@@ -104,16 +162,18 @@ fn queue_for_approval(
             cx,
         ),
     }
+    EnvironmentGate::Stop
 }
 
 #[cfg(not(feature = "mcp"))]
-fn queue_for_approval(
+fn use_or_queue_approval(
     _app_state: &Entity<AppStateEntity>,
     _request: EnvironmentGateRequest<'_>,
     cx: &mut App,
-) {
+) -> EnvironmentGate {
     refuse(
         dbflux_i18n::t!("environment_safety.approval_requires_mcp"),
         cx,
     );
+    EnvironmentGate::Stop
 }

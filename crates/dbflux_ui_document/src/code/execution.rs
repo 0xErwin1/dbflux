@@ -1,6 +1,7 @@
 use super::*;
 use crate::data_grid_panel::{LimitedRowActions, LimitedRowTotal};
 use dbflux_core::observability::actions as audit_actions;
+use dbflux_ui_base::environment_gate::ApprovalStage;
 
 /// Resolve the `ExecutionSourceContext` for the next query, giving precedence
 /// to a panel-emitted override window over the input-field fallback.
@@ -478,7 +479,7 @@ impl CodeDocument {
         }
 
         if let Some(conn_id) = self.connection_id
-            && !self.environment_rule_allows(conn_id, &query, true, cx)
+            && !self.environment_rule_allows(conn_id, &query, true, ApprovalStage::Deferred, cx)
         {
             return;
         }
@@ -623,6 +624,7 @@ impl CodeDocument {
         conn_id: Uuid,
         query: &str,
         warn: bool,
+        stage: ApprovalStage,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(classification) =
@@ -650,8 +652,10 @@ impl CodeDocument {
                 payload: serde_json::json!({ "query": query }),
             },
             warn,
+            stage,
             cx,
         )
+        .proceeds()
     }
 
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
@@ -691,7 +695,7 @@ impl CodeDocument {
 
         // The last gate: a confirmed dangerous query and a Load all rows run
         // reach this point without passing the one in `run_query_text_with`.
-        if !self.environment_rule_allows(conn_id, &query, false, cx) {
+        if !self.environment_rule_allows(conn_id, &query, false, ApprovalStage::Request, cx) {
             return;
         }
 
@@ -5230,6 +5234,92 @@ mod auto_refresh_tests {
                 .expect("pending executions")
         });
         assert_eq!(pending.len(), 1);
+    }
+
+    #[cfg(feature = "mcp")]
+    fn approve_pending(window: &mut VisualTestContext, document: &Entity<CodeDocument>) {
+        window.update(|_, cx| {
+            let app_state = document.read(cx).app_state.clone();
+            app_state.update(cx, |app, _| {
+                for item in app.list_mcp_pending_executions().expect("pending") {
+                    app.approve_mcp_pending_execution(&item.id)
+                        .expect("approve");
+                }
+            });
+        });
+    }
+
+    #[cfg(feature = "mcp")]
+    fn pending_count(window: &mut VisualTestContext, document: &Entity<CodeDocument>) -> usize {
+        window.update(|_, cx| {
+            document
+                .read(cx)
+                .app_state
+                .read(cx)
+                .list_mcp_pending_executions()
+                .expect("pending")
+                .iter()
+                .filter(|item| item.status == "pending")
+                .count()
+        })
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn an_approved_editor_write_runs_once_then_queues_again(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::RequireApproval,
+        );
+
+        run_query(window, &document);
+        assert!(executed(&driver).is_empty());
+        approve_pending(window, &document);
+
+        run_query(window, &document);
+        assert_eq!(executed(&driver).len(), 1, "the approved write runs once");
+
+        run_query(window, &document);
+        assert_eq!(executed(&driver).len(), 1, "the approval was consumed");
+        assert_eq!(pending_count(window, &document), 1, "queued again");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[gpui::test]
+    fn an_approval_does_not_outlive_a_rule_tightened_to_read_only(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, toasts, window) = open_connected_in_environment(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::RequireApproval,
+        );
+
+        run_query(window, &document);
+        approve_pending(window, &document);
+        window.update(|_, cx| {
+            let app_state = document.read(cx).app_state.clone();
+            app_state.update(cx, |app, _| {
+                let mut catalog = EnvironmentCatalog::default();
+                catalog.set_rule(
+                    EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                    EnvironmentRule::ReadOnly,
+                );
+                app.set_environment_catalog(catalog);
+            });
+        });
+
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty(), "the refusal wins");
+        assert!(showed_environment_toast(
+            window,
+            &toasts,
+            "environment_safety.refused_read_only"
+        ));
     }
 
     #[cfg(not(feature = "mcp"))]
