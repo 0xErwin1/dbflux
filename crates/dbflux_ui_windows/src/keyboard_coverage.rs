@@ -385,6 +385,14 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
         ("save-password", KeyboardPath::Command(Command::Execute)),
         ("toggle-password", KeyboardPath::Command(Command::Execute)),
         ("test-connection", KeyboardPath::Command(Command::Execute)),
+        ("conn-diagnose", KeyboardPath::Command(Command::Execute)),
+        ("diag-stop", KeyboardPath::Command(Command::Execute)),
+        (
+            "diag-copy-markdown",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        ("diag-run-again", KeyboardPath::Command(Command::Execute)),
+        ("diag-go-to-auth", KeyboardPath::Command(Command::Execute)),
         (
             "access-method-dropdown.*",
             KeyboardPath::Command(Command::Execute),

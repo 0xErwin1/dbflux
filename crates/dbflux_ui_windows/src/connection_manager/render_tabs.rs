@@ -50,6 +50,16 @@ impl ConnectionManagerWindow {
             )
         });
 
+        let diagnostics_badge = self.diagnostics.tab_badge().map(|badge| match badge {
+            super::diagnostics::TabBadge::Failed => (
+                dbflux_i18n::t!("connection_diagnostics.badge_failed"),
+                BadgeTone::Danger,
+            ),
+            super::diagnostics::TabBadge::Attention(count) => {
+                (count.to_string(), BadgeTone::Warning)
+            }
+        });
+
         inline_tab_bar(cx)
             .id("cm-tab-list")
             .role(Role::TabList)
@@ -89,6 +99,15 @@ impl ConnectionManagerWindow {
                 ActiveTab::Mcp,
                 active_tab == ActiveTab::Mcp,
                 mcp_badge,
+                cx,
+            ))
+            .child(self.render_tab_trigger(
+                "tab-diagnostics",
+                dbflux_i18n::t!("connection_diagnostics.tab"),
+                AppIcon::Activity,
+                ActiveTab::Diagnostics,
+                active_tab == ActiveTab::Diagnostics,
+                diagnostics_badge,
                 cx,
             ))
     }

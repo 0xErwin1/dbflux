@@ -48,7 +48,8 @@ fn next_active_tab(current: ActiveTab, has_access_tab: bool) -> ActiveTab {
         ActiveTab::Main => ActiveTab::Settings,
         ActiveTab::Access => ActiveTab::Settings,
         ActiveTab::Settings => ActiveTab::Mcp,
-        ActiveTab::Mcp => ActiveTab::Main,
+        ActiveTab::Mcp => ActiveTab::Diagnostics,
+        ActiveTab::Diagnostics => ActiveTab::Main,
     }
 }
 
@@ -83,11 +84,12 @@ fn step_choice(values: &[String], current: &str, forward: bool) -> Option<String
 
 fn prev_active_tab(current: ActiveTab, has_access_tab: bool) -> ActiveTab {
     match current {
-        ActiveTab::Main => ActiveTab::Mcp,
+        ActiveTab::Main => ActiveTab::Diagnostics,
         ActiveTab::Access => ActiveTab::Main,
         ActiveTab::Settings if has_access_tab => ActiveTab::Access,
         ActiveTab::Settings => ActiveTab::Main,
         ActiveTab::Mcp => ActiveTab::Settings,
+        ActiveTab::Diagnostics => ActiveTab::Mcp,
     }
 }
 
@@ -1773,7 +1775,7 @@ impl ConnectionManagerWindow {
                     next_focus = SsmAuthManage;
                 }
             }
-            ActiveTab::Settings | ActiveTab::Mcp => {}
+            ActiveTab::Settings | ActiveTab::Mcp | ActiveTab::Diagnostics => {}
         }
 
         if next_focus == CopyTestError && self.test_status != TestStatus::Failed {
@@ -1858,7 +1860,7 @@ impl ConnectionManagerWindow {
                 SettingsDriverField(idx) => 2 + idx as usize,
                 _ => 0,
             },
-            ActiveTab::Mcp => 0,
+            ActiveTab::Mcp | ActiveTab::Diagnostics => 0,
         }
     }
 
@@ -2019,21 +2021,35 @@ impl ConnectionManagerWindow {
         }
     }
 
-    /// Left and Right along Test connection, the Copy button of a failed
-    /// test and Save. Returns whether the cursor was on that row with the
-    /// Copy button shown.
+    /// Left and Right along the footer row: Test connection, the Copy button
+    /// of a failed test, Diagnose and Save. Returns whether the cursor was on
+    /// that row and moved along it.
     fn step_test_row(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
         use FormFocus::*;
 
-        if self.test_status != TestStatus::Failed {
-            return false;
-        }
+        let copy_shown = self.test_status == TestStatus::Failed;
+        let row: Vec<FormFocus> = [
+            Some(TestConnection),
+            copy_shown.then_some(CopyTestError),
+            Some(Diagnose),
+            Some(Save),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
-        let next = match (self.form_focus, forward) {
-            (TestConnection, true) | (Save, false) => CopyTestError,
-            (CopyTestError, true) => Save,
-            (CopyTestError, false) => TestConnection,
-            _ => return false,
+        let Some(index) = row.iter().position(|stop| *stop == self.form_focus) else {
+            return false;
+        };
+
+        let next = if forward {
+            row.get(index + 1)
+        } else {
+            index.checked_sub(1).and_then(|previous| row.get(previous))
+        };
+
+        let Some(next) = next.copied() else {
+            return false;
         };
 
         self.form_focus = next;
@@ -2041,10 +2057,22 @@ impl ConnectionManagerWindow {
         true
     }
 
-    pub(super) fn focus_down(&mut self, cx: &mut Context<Self>) {
-        if self.form_focus == FormFocus::CopyTestError {
+    /// Up and Down leave the footer's side stops for Test connection, the
+    /// stop the per-tab rings know. Diagnose stays a stop of its own tab's ring.
+    fn leave_footer_side_stop(&mut self) {
+        let side_stop = match self.form_focus {
+            FormFocus::CopyTestError => true,
+            FormFocus::Diagnose => self.active_tab != ActiveTab::Diagnostics,
+            _ => false,
+        };
+
+        if side_stop {
             self.form_focus = FormFocus::TestConnection;
         }
+    }
+
+    pub(super) fn focus_down(&mut self, cx: &mut Context<Self>) {
+        self.leave_footer_side_stop();
 
         self.form_focus = match self.active_tab {
             ActiveTab::Main => self.form_focus.down_main(self.main_nav_state(cx)),
@@ -2057,6 +2085,7 @@ impl ConnectionManagerWindow {
                 .form_focus
                 .down_settings(self.settings_driver_field_count()),
             ActiveTab::Mcp => self.step_mcp_stop(true, cx),
+            ActiveTab::Diagnostics => self.step_diagnostics_stop(true),
         };
         self.normalize_focus_for_state(cx);
         self.scroll_to_focused();
@@ -2064,9 +2093,7 @@ impl ConnectionManagerWindow {
     }
 
     fn focus_up(&mut self, cx: &mut Context<Self>) {
-        if self.form_focus == FormFocus::CopyTestError {
-            self.form_focus = FormFocus::TestConnection;
-        }
+        self.leave_footer_side_stop();
 
         self.form_focus = match self.active_tab {
             ActiveTab::Main => self.form_focus.up_main(self.main_nav_state(cx)),
@@ -2079,6 +2106,7 @@ impl ConnectionManagerWindow {
                 .form_focus
                 .up_settings(self.settings_driver_field_count()),
             ActiveTab::Mcp => self.step_mcp_stop(false, cx),
+            ActiveTab::Diagnostics => self.step_diagnostics_stop(false),
         };
         self.normalize_focus_for_state(cx);
         self.scroll_to_focused();
@@ -2105,7 +2133,9 @@ impl ConnectionManagerWindow {
                 self.ssh_nav_state(cx),
                 self.proxy_nav_state(cx),
             ),
-            ActiveTab::Settings | ActiveTab::Mcp => self.form_focus.left_settings(),
+            ActiveTab::Settings | ActiveTab::Mcp | ActiveTab::Diagnostics => {
+                self.form_focus.left_settings()
+            }
         };
 
         if self.active_tab == ActiveTab::Access
@@ -2134,7 +2164,9 @@ impl ConnectionManagerWindow {
                 self.ssh_nav_state(cx),
                 self.proxy_nav_state(cx),
             ),
-            ActiveTab::Settings | ActiveTab::Mcp => self.form_focus.right_settings(),
+            ActiveTab::Settings | ActiveTab::Mcp | ActiveTab::Diagnostics => {
+                self.form_focus.right_settings()
+            }
         };
 
         if self.active_tab == ActiveTab::Access
@@ -2178,7 +2210,7 @@ impl ConnectionManagerWindow {
             ActiveTab::Main => FormFocus::Name,
             ActiveTab::Access => FormFocus::AccessMethod,
             ActiveTab::Settings => FormFocus::SettingsRefreshPolicy,
-            ActiveTab::Mcp => FormFocus::Name,
+            ActiveTab::Mcp | ActiveTab::Diagnostics => FormFocus::Name,
         }
     }
 
@@ -2594,6 +2626,13 @@ impl ConnectionManagerWindow {
                 if let Some(error) = self.test_error.clone() {
                     cx.write_to_clipboard(ClipboardItem::new_string(error));
                 }
+            }
+            focus @ (FormFocus::Diagnose
+            | FormFocus::DiagStop
+            | FormFocus::DiagCopy
+            | FormFocus::DiagRunAgain
+            | FormFocus::DiagGoToAuth) => {
+                self.activate_diagnostics_stop(focus, window, cx);
             }
             FormFocus::Save => {
                 self.save_profile(window, cx);
@@ -3334,12 +3373,18 @@ mod tests {
         assert!(matches!(tab, ActiveTab::Mcp));
 
         tab = next_active_tab(tab, true);
+        assert!(matches!(tab, ActiveTab::Diagnostics));
+
+        tab = next_active_tab(tab, true);
         assert!(matches!(tab, ActiveTab::Main));
     }
 
     #[test]
-    fn tab_reverse_cycle_from_main_enters_mcp() {
+    fn tab_reverse_cycle_from_main_enters_diagnostics() {
         let tab = prev_active_tab(ActiveTab::Main, true);
+        assert!(matches!(tab, ActiveTab::Diagnostics));
+
+        let tab = prev_active_tab(tab, true);
         assert!(matches!(tab, ActiveTab::Mcp));
     }
 }

@@ -1,4 +1,5 @@
 mod access_tab;
+mod diagnostics;
 pub mod export_modal;
 mod form;
 mod hooks_tab;
@@ -222,6 +223,16 @@ enum FormFocus {
     /// The Copy button of a failed connection test's banner, between Test
     /// connection and Save while the banner shows.
     CopyTestError,
+    /// The footer's Diagnose button, right after Test connection.
+    Diagnose,
+    /// The Stop button of a running diagnostic run.
+    DiagStop,
+    /// Copy as Markdown in the summary of a finished report.
+    DiagCopy,
+    /// Run again in the summary of a finished report.
+    DiagRunAgain,
+    /// The Go to Authentication button of a failed Authentication step.
+    DiagGoToAuth,
     Save,
 }
 
@@ -242,6 +253,7 @@ enum ActiveTab {
     Access,
     Settings,
     Mcp,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -356,6 +368,7 @@ fn read_saved_secrets(
 pub(super) enum DeferredAction {
     Save,
     TestConnection,
+    Diagnose,
 }
 
 impl DeferredAction {
@@ -363,7 +376,7 @@ impl DeferredAction {
     /// cancel it, while a Save requested after a Test replaces it.
     fn merge(pending: Option<Self>, requested: Self) -> Self {
         match (pending, requested) {
-            (Some(Self::Save), Self::TestConnection) => Self::Save,
+            (Some(Self::Save), Self::TestConnection | Self::Diagnose) => Self::Save,
             (_, requested) => requested,
         }
     }
@@ -627,6 +640,7 @@ pub struct ConnectionManagerWindow {
     auth_profile: AuthProfileState,
     settings_tab: SettingsTabState,
     mcp_tab: McpTabState,
+    diagnostics: diagnostics::DiagnosticsState,
     pending: PendingActions,
 }
 
@@ -1239,6 +1253,7 @@ impl ConnectionManagerWindow {
                 bindings: Vec::new(),
                 selected_actor_id: None,
             },
+            diagnostics: diagnostics::DiagnosticsState::default(),
             pending: PendingActions::default(),
         }
     }
@@ -1555,6 +1570,7 @@ impl ConnectionManagerWindow {
             .ssh_host_picker
             .update(cx, |picker, cx| picker.set_selected_alias(None, cx));
         self.active_tab = ActiveTab::Main;
+        self.reset_diagnostics();
         self.validation_errors.clear();
         self.test_status = TestStatus::None;
         self.test_error = None;
@@ -1901,6 +1917,7 @@ impl ConnectionManagerWindow {
         match self.deferred_after_secrets_read.take() {
             Some(DeferredAction::Save) => self.save_profile(window, cx),
             Some(DeferredAction::TestConnection) => self.test_connection(window, cx),
+            Some(DeferredAction::Diagnose) => self.start_diagnostics(window, cx),
             None => {}
         }
     }

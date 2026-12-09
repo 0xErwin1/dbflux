@@ -4037,7 +4037,7 @@ mod tests {
         let (_, edit_state, tab) = form_state(window, &mut cx);
         assert_eq!(
             (edit_state, tab),
-            (EditState::Navigating, ActiveTab::Mcp),
+            (EditState::Navigating, ActiveTab::Diagnostics),
             "Ctrl+H leaves the field for the previous tab"
         );
 
@@ -4523,9 +4523,16 @@ mod tests {
         );
 
         cx.simulate_keystrokes(window.into(), "l");
+        assert_eq!(
+            form_state(window, &mut cx).0,
+            FormFocus::Diagnose,
+            "Diagnose follows the Copy button"
+        );
+
+        cx.simulate_keystrokes(window.into(), "l");
         assert_eq!(form_state(window, &mut cx).0, FormFocus::Save);
 
-        cx.simulate_keystrokes(window.into(), "h h");
+        cx.simulate_keystrokes(window.into(), "h h h");
         assert_eq!(form_state(window, &mut cx).0, FormFocus::TestConnection);
 
         window
