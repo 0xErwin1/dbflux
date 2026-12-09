@@ -83,6 +83,12 @@ pub use connection::{
 };
 pub use connection::{ConnectionRuntime, GeneratedPassword};
 
+pub use connection::{
+    CheckOutcome, CheckResult, CheckSummary, DiagnosticGroup, DiagnosticProbe, DiagnosticReport,
+    DiagnosticStep, DiagnosticVerdict, EnglishReportText, OutcomeCounts, PrivilegeObservation,
+    ReportLabel, ReportText, SuggestedFix, TlsObservation, redact_text as redact_diagnostic_text,
+};
+
 pub use connection::{decode_uri_component, split_uri_host_port, uri_host};
 
 pub use connection::{

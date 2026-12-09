@@ -1,0 +1,194 @@
+use std::time::Duration;
+
+use super::*;
+
+fn check(step: DiagnosticStep, outcome: CheckOutcome) -> CheckResult {
+    CheckResult::new(step, outcome, CheckSummary::ConfigurationValid)
+}
+
+fn report(checks: Vec<CheckResult>) -> DiagnosticReport {
+    DiagnosticReport {
+        profile_name: "prod".to_string(),
+        driver_name: "PostgreSQL".to_string(),
+        checks,
+        total_duration: Duration::from_millis(1500),
+    }
+}
+
+#[test]
+fn steps_have_run_order_numbers_and_groups() {
+    let numbers: Vec<u8> = DiagnosticStep::ALL.iter().map(|s| s.number()).collect();
+    assert_eq!(numbers, (1..=10).collect::<Vec<u8>>());
+
+    for (index, step) in DiagnosticStep::ALL.iter().enumerate() {
+        let expected = if index < 5 {
+            DiagnosticGroup::ReachServer
+        } else {
+            DiagnosticGroup::UseDatabase
+        };
+        assert_eq!(step.group(), expected);
+    }
+
+    assert!(DiagnosticStep::ALL.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn verdict_rules() {
+    let passed = report(vec![
+        check(DiagnosticStep::Configuration, CheckOutcome::Passed),
+        check(DiagnosticStep::Tls, CheckOutcome::NotSupported),
+        check(DiagnosticStep::SafeQuery, CheckOutcome::Skipped),
+    ]);
+    assert_eq!(passed.verdict(), DiagnosticVerdict::Passed);
+    assert_eq!(report(vec![]).verdict(), DiagnosticVerdict::Passed);
+
+    for outcome in [CheckOutcome::Warning, CheckOutcome::Limited] {
+        let degraded = report(vec![
+            check(DiagnosticStep::Configuration, CheckOutcome::Passed),
+            check(DiagnosticStep::BasicPermissions, outcome),
+        ]);
+        assert_eq!(degraded.verdict(), DiagnosticVerdict::Degraded);
+    }
+
+    let failed = report(vec![
+        check(DiagnosticStep::BasicPermissions, CheckOutcome::Limited),
+        check(DiagnosticStep::Dns, CheckOutcome::Failed),
+    ]);
+    assert_eq!(failed.verdict(), DiagnosticVerdict::Failed);
+}
+
+#[test]
+fn failing_step_is_the_first_failed_check() {
+    let report = report(vec![
+        check(DiagnosticStep::Configuration, CheckOutcome::Passed),
+        check(DiagnosticStep::Dns, CheckOutcome::Failed),
+        check(DiagnosticStep::Tls, CheckOutcome::Failed),
+    ]);
+    assert_eq!(
+        report.failing_step().map(|c| c.step),
+        Some(DiagnosticStep::Dns)
+    );
+
+    assert!(
+        super::DiagnosticReport {
+            checks: vec![],
+            ..report
+        }
+        .failing_step()
+        .is_none()
+    );
+}
+
+#[test]
+fn counts_each_outcome() {
+    let report = report(vec![
+        check(DiagnosticStep::Configuration, CheckOutcome::Passed),
+        check(DiagnosticStep::Dns, CheckOutcome::Passed),
+        check(DiagnosticStep::Tls, CheckOutcome::Warning),
+        check(DiagnosticStep::BasicPermissions, CheckOutcome::Limited),
+        check(DiagnosticStep::Authentication, CheckOutcome::Failed),
+        check(DiagnosticStep::MetadataAccess, CheckOutcome::NotSupported),
+        check(DiagnosticStep::SafeQuery, CheckOutcome::Skipped),
+    ]);
+    assert_eq!(
+        report.counts(),
+        OutcomeCounts {
+            passed: 2,
+            warning: 1,
+            limited: 1,
+            failed: 1,
+            not_supported: 1,
+            skipped: 1,
+        }
+    );
+}
+
+#[test]
+fn markdown_of_a_failing_report() {
+    let report = report(vec![
+        CheckResult::new(
+            DiagnosticStep::Configuration,
+            CheckOutcome::Passed,
+            CheckSummary::ConfigurationValid,
+        )
+        .with_duration(Duration::from_millis(3)),
+        CheckResult::new(
+            DiagnosticStep::Authentication,
+            CheckOutcome::Failed,
+            CheckSummary::Error {
+                message: "authentication failed".to_string(),
+            },
+        )
+        .with_details(vec!["code 28P01".to_string()])
+        .with_fix(SuggestedFix::CheckCredentials)
+        .with_duration(Duration::from_millis(1200)),
+        CheckResult::new(
+            DiagnosticStep::SafeQuery,
+            CheckOutcome::Skipped,
+            CheckSummary::SkippedNeedsSignIn,
+        ),
+    ]);
+
+    let expected = "\
+# Connection diagnostics
+
+- **Profile:** prod
+- **Driver:** PostgreSQL
+- **Verdict:** Failed
+- **Checks:** 1 Passed, 0 Warning, 0 Limited, 1 Failed, 0 Not supported, 1 Skipped
+- **Duration:** 1.5 s
+
+| # | Step | Outcome | Summary | Duration |
+|---|---|---|---|---|
+| 1 | Configuration | Passed | Configuration is valid | 3 ms |
+| 6 | Authentication | Failed | authentication failed | 1.2 s |
+| 10 | Safe query | Skipped | Needs a successful sign-in | - |
+
+### 6. Authentication — Failed
+
+- code 28P01
+- **Suggested fix:** Check the user name, the password and the auth profile.
+";
+
+    assert_eq!(report.to_markdown(&EnglishReportText), expected);
+}
+
+#[test]
+fn markdown_redacts_secrets_everywhere() {
+    let report = DiagnosticReport {
+        profile_name: "db password=hunter2".to_string(),
+        driver_name: "PostgreSQL".to_string(),
+        checks: vec![
+            CheckResult::new(
+                DiagnosticStep::Authentication,
+                CheckOutcome::Failed,
+                CheckSummary::Error {
+                    message: "cannot reach postgres://app:s3cr3t@db:5432/main".to_string(),
+                },
+            )
+            .with_details(vec![
+                "dsn postgres://app:s3cr3t@db:5432/main".to_string(),
+                "options: Password=hunter2 host=db".to_string(),
+                "TOKEN=abc123 and api_key='long secret'".to_string(),
+            ]),
+        ],
+        total_duration: Duration::from_millis(5),
+    };
+
+    let markdown = report.to_markdown(&EnglishReportText);
+
+    for secret in ["s3cr3t", "hunter2", "abc123", "long secret"] {
+        assert!(!markdown.contains(secret), "{secret} leaked:\n{markdown}");
+    }
+
+    assert!(markdown.contains("postgres://app:[REDACTED]@db:5432/main"));
+    assert!(markdown.contains("Password=[REDACTED] host=db"));
+    assert!(markdown.contains("TOKEN=[REDACTED] and api_key=[REDACTED]"));
+}
+
+#[test]
+fn redact_text_keeps_ordinary_text() {
+    assert_eq!(redact_text("timeout=30 host=db"), "timeout=30 host=db");
+    assert_eq!(redact_text("password="), "password=");
+    assert_eq!(redact_text("no pairs here"), "no pairs here");
+}
