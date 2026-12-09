@@ -1741,9 +1741,10 @@ fn read_stored_environment_settings(
         )?
         .get(profile_id)?;
 
-    let runtime = StorageRuntime::for_path(db_path.to_path_buf())?;
     let mut catalog = dbflux_core::EnvironmentCatalog::default();
-    for dto in runtime.environments().list()? {
+    for dto in dbflux_storage::repositories::environments::EnvironmentsRepository::open_at(db_path)?
+        .list()?
+    {
         catalog.apply_stored(&dto.id, dto.name, &dto.tone, &dto.rule, dto.built_in);
     }
 
