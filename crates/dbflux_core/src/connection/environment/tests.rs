@@ -287,6 +287,42 @@ fn unknown_stored_rule_fails_closed_as_read_only() {
 }
 
 #[test]
+fn stored_rows_apply_with_fail_closed_rules() {
+    let mut catalog = EnvironmentCatalog::default();
+    let custom = Uuid::new_v4();
+
+    catalog.apply_stored("production", None, "danger", "block_destructive", true);
+    catalog.apply_stored("staging", None, "warning", "zzz", true);
+    catalog.apply_stored(
+        &custom.to_string(),
+        Some("QA".to_string()),
+        "mauve",
+        "warn_only",
+        false,
+    );
+    catalog.apply_stored("qa", None, "info", "read_only", true);
+    catalog.apply_stored("not-a-uuid", Some("X".to_string()), "info", "none", false);
+
+    let production = EnvironmentRef::BuiltIn(ConnectionEnvironment::Production);
+    let staging = EnvironmentRef::BuiltIn(ConnectionEnvironment::Staging);
+    assert_eq!(
+        catalog.rule_for(production),
+        EnvironmentRule::BlockDestructive
+    );
+    assert_eq!(catalog.rule_for(staging), EnvironmentRule::ReadOnly);
+    assert_eq!(
+        catalog.definition(EnvironmentRef::Custom(custom)).cloned(),
+        Some(EnvironmentDefinition {
+            reference: EnvironmentRef::Custom(custom),
+            name: Some("QA".to_string()),
+            tone: EnvironmentTone::Neutral,
+            rule: EnvironmentRule::WarnOnly,
+        })
+    );
+    assert_eq!(catalog.definitions().len(), 4);
+}
+
+#[test]
 fn rule_and_tone_ids_round_trip() {
     for rule in EnvironmentRule::ALL {
         assert_eq!(EnvironmentRule::from_id(rule.as_str()), Some(rule));

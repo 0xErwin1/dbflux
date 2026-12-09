@@ -342,6 +342,37 @@ impl EnvironmentCatalog {
         self.definitions.len() != before
     }
 
+    /// Applies one stored environment row. Unknown rule ids fail closed (see
+    /// [`EnvironmentRule::from_stored`]), unknown tones show as neutral, and a
+    /// row that is neither a known built-in id nor a UUID is skipped with a
+    /// warning. Shared by every process that loads the catalog from storage.
+    pub fn apply_stored(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        tone: &str,
+        rule: &str,
+        built_in: bool,
+    ) {
+        let rule = EnvironmentRule::from_stored(rule);
+        let tone = EnvironmentTone::from_id(tone).unwrap_or(EnvironmentTone::Neutral);
+
+        if built_in {
+            match ConnectionEnvironment::from_id(id) {
+                Some(environment) => {
+                    self.set_rule(EnvironmentRef::BuiltIn(environment), rule);
+                }
+                None => log::warn!("Ignoring unknown built-in environment {id:?}"),
+            }
+            return;
+        }
+
+        match Uuid::parse_str(id) {
+            Ok(uuid) => self.upsert_custom(uuid, name.unwrap_or_default(), tone, rule),
+            Err(error) => log::warn!("Ignoring custom environment {id:?}: {error}"),
+        }
+    }
+
     /// Decides an operation on a profile assigned to `environment` with an
     /// optional profile override. A profile without an environment is only
     /// governed by its override.

@@ -2184,24 +2184,7 @@ pub fn load_environment_catalog(
     let mut catalog = dbflux_core::EnvironmentCatalog::default();
 
     for dto in runtime.environments().list()? {
-        let rule = dbflux_core::EnvironmentRule::from_stored(&dto.rule);
-        let tone = dbflux_core::EnvironmentTone::from_id(&dto.tone)
-            .unwrap_or(dbflux_core::EnvironmentTone::Neutral);
-
-        if dto.built_in {
-            match dbflux_core::ConnectionEnvironment::from_id(&dto.id) {
-                Some(environment) => {
-                    catalog.set_rule(dbflux_core::EnvironmentRef::BuiltIn(environment), rule);
-                }
-                None => log::warn!("Ignoring unknown built-in environment {:?}", dto.id),
-            }
-            continue;
-        }
-
-        match uuid::Uuid::parse_str(&dto.id) {
-            Ok(id) => catalog.upsert_custom(id, dto.name.unwrap_or_default(), tone, rule),
-            Err(error) => log::warn!("Ignoring custom environment {:?}: {error}", dto.id),
-        }
+        catalog.apply_stored(&dto.id, dto.name, &dto.tone, &dto.rule, dto.built_in);
     }
 
     Ok(catalog)
