@@ -198,6 +198,7 @@ impl MigrationRegistry {
         registry.register(mod_053_snp_snippets::MigrationImpl);
         registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
         registry.register(mod_055_general_settings_key_hints::MigrationImpl);
+        registry.register(mod_056_cfg_environments::MigrationImpl);
         registry
     }
 
@@ -447,6 +448,7 @@ mod mod_052_general_settings_mcp_approval_notifications;
 mod mod_053_snp_snippets;
 mod mod_054_general_settings_reduce_motion;
 mod mod_055_general_settings_key_hints;
+mod mod_056_cfg_environments;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -1128,6 +1130,59 @@ mod tests {
     }
 
     #[test]
+    fn test_056_existing_profiles_keep_environment_and_no_override() {
+        let temp_dir = temp_dir("056_cfg_environments");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let registry = MigrationRegistry::new();
+        registry.run_all(&conn).expect("create schema");
+        conn.execute_batch(
+            "ALTER TABLE cfg_connection_profiles DROP COLUMN custom_environment_id;
+             ALTER TABLE cfg_connection_profiles DROP COLUMN environment_rule_override;
+             DROP TABLE cfg_environments;
+             DELETE FROM sys_migrations WHERE name = '056_cfg_environments';
+             INSERT INTO cfg_connection_profiles (id, name, environment)
+                 VALUES ('legacy', 'Legacy', 'production');",
+        )
+        .expect("restore pre-056 schema with an existing profile");
+
+        registry.run_all(&conn).expect("upgrade schema");
+        let row: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT environment, custom_environment_id, environment_rule_override
+                 FROM cfg_connection_profiles WHERE id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read the migrated profile");
+        assert_eq!(row, (Some("production".to_string()), None, None));
+
+        let rules: Vec<(String, String)> = conn
+            .prepare("SELECT id, rule FROM cfg_environments ORDER BY position")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rules,
+            [
+                ("development".to_string(), "none".to_string()),
+                ("staging".to_string(), "none".to_string()),
+                ("production".to_string(), "none".to_string()),
+            ]
+        );
+
+        registry.run_all(&conn).expect("rerun schema upgrade");
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
     fn test_migration_name_order_invariant() {
         let temp_dir = temp_dir("name_order");
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1196,6 +1251,7 @@ mod tests {
             "053_snp_snippets",
             "054_general_settings_reduce_motion",
             "055_general_settings_key_hints",
+            "056_cfg_environments",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

@@ -29,6 +29,7 @@ pub mod connection_profiles;
 pub mod driver_overrides;
 pub mod driver_setting_values;
 pub mod driver_settings;
+pub mod environments;
 pub mod general_settings;
 pub mod governance_settings;
 pub mod hook_commands;
