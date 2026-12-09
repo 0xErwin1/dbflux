@@ -3326,8 +3326,15 @@ version = "0.13.0-dev.0"
 dependencies = [
  "clap",
  "dbflux_app",
+ "dbflux_core",
+ "dbflux_driver_ipc",
+ "dbflux_export",
  "dbflux_ipc",
+ "dbflux_storage",
  "libc",
+ "log",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

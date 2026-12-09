@@ -11,9 +11,18 @@ documentation.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 clap.workspace = true
 dbflux_app.workspace = true
+dbflux_core.workspace = true
+dbflux_driver_ipc.workspace = true
+dbflux_export.workspace = true
+log.workspace = true
+uuid.workspace = true
 dbflux_ipc.workspace = true
+
+[dev-dependencies]
+dbflux_storage = { workspace = true, features = ["test-support"] }
 
 [features]
 mcp = ["dbflux_app/mcp"]
