@@ -1,0 +1,49 @@
+{
+  "title": "DBFlux redesign: Environment safety mode (#1499) · light",
+  "brief": "Environment safety mode for connections (#1499): tags and colors for development, staging, production and custom environments across sidebar, editor, tabs, status bar and confirmations; per-environment safety rules in Settings; typed confirmation; stricter-only profile override; and the outcome of each rule. Every artboard starts as a copy of an existing artboard and changes only what the feature adds.",
+  "feature": "odd/tasks/1499-environment-safety-mode.md",
+  "artboards": [
+    {
+      "file": "01-isl-light-editor.html",
+      "title": "Badges everywhere",
+      "tradeoff": "Environment tag on every surface that names a connection; reuses the PROD chip at one alpha for every tone. Tags add width to tabs and sidebar rows. Light.",
+      "width": 1920,
+      "height": 1140
+    },
+    {
+      "file": "02-isl-light-dangerous-confirm.html",
+      "title": "Dangerous-action confirmation with the environment",
+      "tradeoff": "Environment tag in the header and one rule line in the body; no new dialog, but the dialog now names where it is about to run. Light.",
+      "width": 1920,
+      "height": 700
+    },
+    {
+      "file": "03-isl-light-typed-confirm.html",
+      "title": "Typed confirmation dialog",
+      "tradeoff": "Reuses the typed-name field of the Drop table dialog, so the friction is familiar; it removes Do not ask again because a rule cannot be muted. Light.",
+      "width": 1920,
+      "height": 760
+    },
+    {
+      "file": "04-isl-light-settings-environments.html",
+      "title": "Settings: Environments",
+      "tradeoff": "One page for tags and rules, so rules are set once per environment; the cost is that a connection override lives on another screen. Light.",
+      "width": 1320,
+      "height": 3000
+    },
+    {
+      "file": "05-isl-light-conn-form.html",
+      "title": "Connection Manager: environment and safety rule",
+      "tradeoff": "Safety rule sits under the environment chips so the cause and effect read together; every rule is offered and, for each statement, the stricter of the connection and environment rules wins. Light.",
+      "width": 1040,
+      "height": 2120
+    },
+    {
+      "file": "06-isl-light-rule-outcomes.html",
+      "title": "Rule outcomes",
+      "tradeoff": "One sheet for every outcome a rule can have, so copy and edge colors are reviewed side by side instead of per screen. Light.",
+      "width": 1920,
+      "height": 1230
+    }
+  ]
+}
