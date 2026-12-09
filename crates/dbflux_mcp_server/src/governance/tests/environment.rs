@@ -347,3 +347,134 @@ async fn approve_pending(state: &ServerState, pending_id: &str) {
         .approve_pending_execution_with_origin_mut(pending_id, "local", EventOrigin::local())
         .expect("a person should be able to approve the pending execution");
 }
+
+async fn authorization_details(fixture: &Fixture) -> Vec<serde_json::Value> {
+    let runtime = fixture.state.runtime.read().await;
+    runtime
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter {
+            action: Some(actions::MCP_AUTHORIZE.as_str().to_string()),
+            ..Default::default()
+        })
+        .expect("audit query should succeed")
+        .into_iter()
+        .map(|event| {
+            serde_json::from_str(event.details_json.as_deref().expect("details"))
+                .expect("details are json")
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_call_records_the_custom_environment_the_rule_and_the_refusal() {
+    let fixture = fixture("read_only", None, true).await;
+
+    let (result, _) = call(&fixture, ExecutionClassification::Write).await;
+    denied_with(result, ENVIRONMENT_RULE_REFUSED_CODE);
+
+    let details = authorization_details(&fixture).await;
+    assert_eq!(details.len(), 1);
+    assert_eq!(
+        details[0]["environment"],
+        format!("custom:{}", fixture.environment_id)
+    );
+    assert_eq!(details[0]["environment_name"], "Pre-prod");
+    assert_eq!(details[0]["environment_rule"], "read_only");
+    assert_eq!(details[0]["environment_decision"], "refuse");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warned_call_records_the_environment_and_the_rule() {
+    let fixture = fixture("warn_only", None, true).await;
+
+    let (result, _) = call(&fixture, ExecutionClassification::Write).await;
+    assert!(result.is_ok(), "{result:?}");
+
+    let details = authorization_details(&fixture).await;
+    assert_eq!(details[0]["environment_name"], "Pre-prod");
+    assert_eq!(details[0]["environment_rule"], "warn_only");
+    assert_eq!(details[0]["environment_decision"], "warn");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_queued_for_approval_records_the_environment_and_the_rule() {
+    let fixture = fixture("require_approval", None, true).await;
+
+    let (result, _) = call(&fixture, ExecutionClassification::Write).await;
+    queued_pending_id(&result.expect("the environment queues the write"));
+
+    let details = authorization_details(&fixture).await;
+    assert_eq!(details[0]["environment_name"], "Pre-prod");
+    assert_eq!(details[0]["environment_rule"], "require_approval");
+    assert_eq!(details[0]["environment_decision"], "require_approval");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_on_a_rule_less_environment_records_only_the_environment() {
+    let fixture = fixture("none", None, true).await;
+
+    let (result, _) = call(&fixture, ExecutionClassification::Read).await;
+    assert!(result.is_ok(), "{result:?}");
+
+    let details = authorization_details(&fixture).await;
+    assert_eq!(
+        details[0]["environment"],
+        format!("custom:{}", fixture.environment_id)
+    );
+    assert!(details[0].get("environment_rule").is_none());
+    assert!(details[0].get("environment_decision").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_without_an_environment_records_no_environment_keys() {
+    let (state, connection_id) = state_with_profile(false).await;
+
+    let (result, _) = authorize_on(
+        state.clone(),
+        &connection_id,
+        TOOL,
+        ExecutionClassification::Read,
+    )
+    .await;
+    let _ = result;
+
+    let runtime = state.runtime.read().await;
+    for event in runtime
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter {
+            action: Some(actions::MCP_AUTHORIZE.as_str().to_string()),
+            ..Default::default()
+        })
+        .expect("audit query should succeed")
+    {
+        let details = event.details_json.unwrap_or_default();
+        assert!(!details.contains("environment"), "{details}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_execution_event_records_the_environment_and_the_warning() {
+    let fixture = fixture("warn_only", None, true).await;
+
+    let (result, handler_ran) = call(&fixture, ExecutionClassification::Write).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(handler_ran);
+
+    let runtime = fixture.state.runtime.read().await;
+    let events = runtime
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter {
+            action: Some(actions::MCP_TOOL_EXECUTE.as_str().to_string()),
+            ..Default::default()
+        })
+        .expect("audit query should succeed");
+    assert_eq!(events.len(), 1);
+    let details: serde_json::Value =
+        serde_json::from_str(events[0].details_json.as_deref().expect("details")).expect("json");
+    assert_eq!(
+        details["environment"],
+        format!("custom:{}", fixture.environment_id)
+    );
+    assert_eq!(details["environment_rule"], "warn_only");
+    assert_eq!(details["environment_decision"], "warn");
+}

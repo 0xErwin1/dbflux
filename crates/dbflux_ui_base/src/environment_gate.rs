@@ -6,8 +6,8 @@
 //! read the same wherever the statement comes from.
 
 use dbflux_core::{
-    EnvironmentDecision, EnvironmentDefinition, EnvironmentRef, EnvironmentRefusal,
-    EnvironmentRule, ExecutionClassification,
+    EnvironmentAudit, EnvironmentDecision, EnvironmentDefinition, EnvironmentRef,
+    EnvironmentRefusal, EnvironmentRule, ExecutionClassification,
 };
 use gpui::{App, Entity};
 use uuid::Uuid;
@@ -148,6 +148,7 @@ pub fn enforce_environment_rule(
             refuse(
                 dbflux_i18n::t!("environment_safety.refused_read_only"),
                 EnvironmentRule::ReadOnly,
+                refused_operation(app_state, &request, cx),
                 cx,
             );
             EnvironmentGate::Stop
@@ -156,6 +157,7 @@ pub fn enforce_environment_rule(
             refuse(
                 dbflux_i18n::t!("environment_safety.refused_destructive"),
                 EnvironmentRule::BlockDestructive,
+                refused_operation(app_state, &request, cx),
                 cx,
             );
             EnvironmentGate::Stop
@@ -165,7 +167,15 @@ pub fn enforce_environment_rule(
 
 /// Reports that a statement or action was not run, naming the rule that
 /// stopped it.
-fn refuse(message: impl Into<String>, rule: EnvironmentRule, cx: &mut App) {
+///
+/// The audit row records the environment of the connection and the rule and
+/// decision that stopped the operation (`environment`).
+fn refuse(
+    message: impl Into<String>,
+    rule: EnvironmentRule,
+    environment: Option<EnvironmentAudit>,
+    cx: &mut App,
+) {
     report_error(
         UserFacingError::new(
             ErrorKind::User,
@@ -175,17 +185,50 @@ fn refuse(message: impl Into<String>, rule: EnvironmentRule, cx: &mut App) {
         .with_cause(dbflux_i18n::t!(
             "environment_safety.rule_line",
             rule = rule_label(rule)
-        )),
+        ))
+        .with_environment(environment),
         cx,
     );
 }
 
+/// What the audit row of a refusal records about the operation `request`.
+fn refused_operation(
+    app_state: &Entity<AppStateEntity>,
+    request: &EnvironmentGateRequest<'_>,
+    cx: &App,
+) -> Option<EnvironmentAudit> {
+    operation_audit(app_state, request.profile_id, request.classification, cx)
+}
+
+/// The environment, rule and decision an operation of `classification` on
+/// `profile_id` is audited with.
+fn operation_audit(
+    app_state: &Entity<AppStateEntity>,
+    profile_id: Uuid,
+    classification: ExecutionClassification,
+    cx: &App,
+) -> Option<EnvironmentAudit> {
+    app_state
+        .read(cx)
+        .environment_audit(profile_id, Some(classification))
+}
+
 /// Reports an operation a typed-confirmation rule gates that reached a gate
 /// without a confirmation that covers it. Such an operation never runs.
-pub fn report_unconfirmed(cx: &mut App) {
+pub fn report_unconfirmed(
+    app_state: &Entity<AppStateEntity>,
+    profile_id: Uuid,
+    classification: Option<ExecutionClassification>,
+    cx: &mut App,
+) {
+    let environment = app_state
+        .read(cx)
+        .environment_audit(profile_id, classification);
+
     refuse(
         dbflux_i18n::t!("environment_safety.confirmation_missing"),
         EnvironmentRule::TypedConfirmation,
+        environment,
         cx,
     );
 }
@@ -394,14 +437,16 @@ fn use_or_queue_approval(
 
 #[cfg(not(feature = "mcp"))]
 fn use_or_queue_approval(
-    _app_state: &Entity<AppStateEntity>,
-    _request: EnvironmentGateRequest<'_>,
+    app_state: &Entity<AppStateEntity>,
+    request: EnvironmentGateRequest<'_>,
     _peek: bool,
     cx: &mut App,
 ) -> EnvironmentGate {
+    let environment = operation_audit(app_state, request.profile_id, request.classification, cx);
     refuse(
         dbflux_i18n::t!("environment_safety.approval_requires_mcp"),
         EnvironmentRule::RequireApproval,
+        environment,
         cx,
     );
     EnvironmentGate::Stop

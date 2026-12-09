@@ -627,3 +627,134 @@ fn an_override_saved_while_connected_applies_to_the_next_statement() {
     assert!(error.is_policy_refusal());
     assert_eq!(row_count(&state, id), 3);
 }
+
+fn details_of(event: &AuditEventDto) -> serde_json::Value {
+    serde_json::from_str(event.details_json.as_deref().expect("details")).expect("json details")
+}
+
+fn last_query_details(state: &AppState) -> serde_json::Value {
+    details_of(query_events(state).last().expect("a query event"))
+}
+
+#[test]
+fn a_query_event_records_the_built_in_environment() {
+    let (state, id) = environment_state(EnvironmentRule::None, None);
+
+    execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')")).expect("write runs");
+
+    let details = last_query_details(&state);
+    assert_eq!(details["environment"], "production");
+    assert_eq!(details["environment_name"], "Production");
+    assert!(details.get("environment_rule").is_none());
+    assert!(details.get("environment_decision").is_none());
+}
+
+#[test]
+fn a_query_event_records_a_custom_environment() {
+    let custom = Uuid::new_v4();
+    let (mut state, id) = connected_state_with(false, |profile| {
+        profile.custom_environment_id = Some(custom);
+    });
+    let mut catalog = EnvironmentCatalog::default();
+    catalog.upsert_custom(
+        custom,
+        "QA".to_string(),
+        dbflux_core::EnvironmentTone::Neutral,
+        EnvironmentRule::None,
+    );
+    state.set_environment_catalog(catalog);
+
+    execute(&state, id, &statement("SELECT * FROM t")).expect("read runs");
+
+    let details = last_query_details(&state);
+    assert_eq!(details["environment"], format!("custom:{custom}"));
+    assert_eq!(details["environment_name"], "QA");
+}
+
+#[test]
+fn a_refused_run_records_the_rule_and_the_refusal() {
+    for (rule, rule_id) in [
+        (EnvironmentRule::ReadOnly, "read_only"),
+        (EnvironmentRule::TypedConfirmation, "typed_confirmation"),
+        (EnvironmentRule::RequireApproval, "require_approval"),
+    ] {
+        let (state, id) = environment_state(rule, None);
+
+        execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')"))
+            .expect_err("the environment refuses the write");
+
+        let details = last_query_details(&state);
+        assert_eq!(details["environment"], "production");
+        assert_eq!(details["environment_rule"], rule_id);
+        let decision = match rule {
+            EnvironmentRule::ReadOnly => "refuse",
+            EnvironmentRule::TypedConfirmation => "confirm_typed",
+            _ => "require_approval",
+        };
+        assert_eq!(details["environment_decision"], decision);
+    }
+}
+
+#[test]
+fn a_warned_run_records_the_warning() {
+    let (state, id) = environment_state(EnvironmentRule::WarnOnly, None);
+
+    execute(&state, id, &statement("INSERT INTO t (name) VALUES ('c')")).expect("warn runs");
+
+    let details = last_query_details(&state);
+    assert_eq!(details["environment_rule"], "warn_only");
+    assert_eq!(details["environment_decision"], "warn");
+}
+
+#[test]
+fn a_profile_without_an_environment_records_no_environment_keys() {
+    let (state, id) = connected_state(false);
+
+    execute(&state, id, &statement("SELECT * FROM t")).expect("read runs");
+
+    let details = last_query_details(&state);
+    let keys: Vec<_> = details
+        .as_object()
+        .expect("object")
+        .keys()
+        .filter(|key| key.starts_with("environment"))
+        .collect();
+    assert!(keys.is_empty(), "unexpected keys {keys:?}");
+}
+
+#[test]
+fn connection_events_record_the_environment() {
+    let runtime = StorageRuntime::in_memory().expect("in-memory storage runtime");
+    let mut state = open_app_state_with_runtime(runtime).expect("headless app state");
+    state.audit_service().set_enabled(true);
+    let path = state
+        .storage_runtime()
+        .temp_root()
+        .expect("temp root")
+        .join("connect.sqlite");
+    let mut profile = ConnectionProfile::new(
+        "local",
+        DbConfig::SQLite {
+            path,
+            connection_id: None,
+        },
+    );
+    profile.environment = Some(ConnectionEnvironment::Staging);
+    let id = profile.id;
+    state.add_profile_in_folder(profile, None);
+
+    connect(&mut state, id, &HeadlessConnectOptions::default()).expect("sqlite connects");
+
+    let event = state
+        .storage_runtime()
+        .audit()
+        .expect("audit repository")
+        .query(&AuditQueryFilter::default())
+        .expect("query audit")
+        .into_iter()
+        .find(|event| event.category.as_deref() == Some("connection"))
+        .expect("a connection event");
+    let details = details_of(&event);
+    assert_eq!(details["environment"], "staging");
+    assert_eq!(details["environment_name"], "Staging");
+}

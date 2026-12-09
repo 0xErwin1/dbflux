@@ -2230,6 +2230,14 @@ impl CodeDocument {
         // injected window) without requiring driver-id branching here.
         event.details_json = audit_details_json(query, metadata_extra);
 
+        if let Some(conn_id) = conn_id {
+            let environment = self
+                .app_state
+                .read(cx)
+                .environment_audit_for_query(conn_id, query);
+            event = event.with_environment(environment.as_ref());
+        }
+
         if let Some(duration) = duration_ms {
             event.duration_ms = Some(duration);
         }
@@ -2284,6 +2292,8 @@ impl CodeDocument {
         let mut e = event;
         e = e.with_origin(EventOrigin::local());
         e.details_json = Some(serde_json::json!({ "dangerous_kind": kind.message() }).to_string());
+        let environment = self.app_state.read(cx).environment_audit(conn_id, None);
+        let e = e.with_environment(environment.as_ref());
 
         if let Err(err) = self.app_state.read(cx).audit_service().record(e) {
             log::warn!("Failed to emit dangerous query audit event: {}", err);

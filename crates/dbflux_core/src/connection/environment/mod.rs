@@ -13,8 +13,12 @@ use uuid::Uuid;
 use super::profile::ConnectionEnvironment;
 use crate::ExecutionClassification;
 
+mod audit;
+
 #[cfg(test)]
 mod tests;
+
+pub use audit::{EnvironmentAudit, EnvironmentTaggedSink};
 
 /// Safety rule attached to an environment or a profile override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -270,6 +274,17 @@ impl Default for EnvironmentCatalog {
             .collect();
 
         Self { definitions }
+    }
+}
+
+/// English name of an environment for audit events, which are not
+/// translated: the built-in label, or the user's name for a custom one.
+fn connection_environment_name(definition: &EnvironmentDefinition) -> String {
+    match definition.reference {
+        EnvironmentRef::BuiltIn(ConnectionEnvironment::Development) => "Development".to_string(),
+        EnvironmentRef::BuiltIn(ConnectionEnvironment::Staging) => "Staging".to_string(),
+        EnvironmentRef::BuiltIn(ConnectionEnvironment::Production) => "Production".to_string(),
+        EnvironmentRef::Custom(_) => definition.name.clone().unwrap_or_default(),
     }
 }
 

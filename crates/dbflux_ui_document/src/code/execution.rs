@@ -614,7 +614,9 @@ impl CodeDocument {
         if let Some(kind) = ask {
             let typed = if typed_required {
                 let Some(typed) = self.typed_prompt(window, cx) else {
-                    dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                    if let Some(conn_id) = self.connection_id {
+                        self.report_unconfirmed_query(conn_id, &query, cx);
+                    }
                     return;
                 };
                 Some(typed)
@@ -708,14 +710,50 @@ impl CodeDocument {
         gate: QueryGate<'_>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let query = gate.query.to_string();
         match self.environment_gate_for(conn_id, gate, cx) {
             EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => true,
             EnvironmentGate::Stop => false,
             EnvironmentGate::NeedsTypedConfirmation => {
-                dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                self.report_unconfirmed_query(conn_id, &query, cx);
                 false
             }
         }
+    }
+
+    /// Reports a statement a typed-confirmation rule gates that has no
+    /// confirmation, and audits it with the connection's environment.
+    fn report_unconfirmed_query(&self, conn_id: Uuid, query: &str, cx: &mut Context<Self>) {
+        let classification = self.environment_classification(conn_id, query, cx);
+
+        dbflux_ui_base::environment_gate::report_unconfirmed(
+            &self.app_state,
+            conn_id,
+            classification,
+            cx,
+        );
+    }
+
+    /// How the environment gates classify `query` on `conn_id`: the same
+    /// classification as the read-only gate. `None` when the connection is not
+    /// connected.
+    fn environment_classification(
+        &self,
+        conn_id: Uuid,
+        query: &str,
+        cx: &Context<Self>,
+    ) -> Option<dbflux_core::ExecutionClassification> {
+        self.app_state
+            .read(cx)
+            .connections()
+            .get(&conn_id)
+            .map(|connected| {
+                dbflux_core::classify_query_for_language_with_service(
+                    &connected.connection.metadata().query_language,
+                    query,
+                    Some(connected.connection.language_service()),
+                )
+            })
     }
 
     /// Applies the connection's environment safety rule to `query`.
@@ -732,19 +770,7 @@ impl CodeDocument {
             context,
             confirmation,
         } = gate;
-        let Some(classification) =
-            self.app_state
-                .read(cx)
-                .connections()
-                .get(&conn_id)
-                .map(|connected| {
-                    dbflux_core::classify_query_for_language_with_service(
-                        &connected.connection.metadata().query_language,
-                        query,
-                        Some(connected.connection.language_service()),
-                    )
-                })
-        else {
+        let Some(classification) = self.environment_classification(conn_id, query, cx) else {
             return EnvironmentGate::Proceed;
         };
 
@@ -1011,6 +1037,10 @@ impl CodeDocument {
             .get(&conn_id)
             .map(|c| c.profile.driver_id())
             .unwrap_or_default();
+        let fallback_environment = self
+            .app_state
+            .read(cx)
+            .environment_audit_for_query(conn_id, Some(&query));
 
         let session_binding = self.execution_session.clone();
         let session_generation = session_binding.current_generation();
@@ -1168,7 +1198,8 @@ impl CodeDocument {
                                 task_target_for_audit.database.clone().unwrap_or_default(),
                                 fallback_driver_id.clone(),
                             )
-                            .with_details_json(details_json);
+                            .with_details_json(details_json)
+                            .with_environment(fallback_environment.as_ref());
                     event.error_message = audit.error;
                     event.source_id = EventSourceId::Local;
                     event.actor_type = EventActorType::User;
@@ -1288,7 +1319,8 @@ impl CodeDocument {
                         task_target_for_audit.database.clone().unwrap_or_default(),
                         fallback_driver_id.clone(),
                     )
-                    .with_details_json(details_json);
+                    .with_details_json(details_json)
+                    .with_environment(fallback_environment.as_ref());
                 event.source_id = EventSourceId::Local;
                 event.actor_type = EventActorType::User;
                 event.duration_ms = Some(duration_ms);
@@ -1560,6 +1592,7 @@ impl CodeDocument {
         };
 
         let audit_service = self.app_state.read(cx).audit_service().clone();
+        let environment = self.app_state.read(cx).environment_audit(conn_id, None);
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -1594,7 +1627,8 @@ impl CodeDocument {
                 )
                 .with_origin(EventOrigin::local())
                 .with_correlation_id(correlation_id.to_string())
-                .with_details_json(entry.to_string());
+                .with_details_json(entry.to_string())
+                .with_environment(environment.as_ref());
 
             if let Some(message) = entry.get("message").and_then(|v| v.as_str()) {
                 event.error_message = Some(message.to_string());
@@ -6364,6 +6398,210 @@ mod auto_refresh_tests {
         assert_eq!(
             executed(&driver),
             vec![("SELECT 1".to_string(), ReadOnlyEnforcement::Required)]
+        );
+    }
+
+    /// The audit events of `category` the app has recorded, oldest first.
+    fn audit_details(
+        window: &mut VisualTestContext,
+        document: &Entity<CodeDocument>,
+        action: &str,
+    ) -> Vec<serde_json::Value> {
+        window.update(|_, cx| {
+            let app_state = document.read(cx).app_state.clone();
+            let mut events = app_state
+                .read(cx)
+                .storage_runtime()
+                .audit()
+                .expect("audit repository")
+                .query(&dbflux_storage::repositories::audit::AuditQueryFilter::default())
+                .expect("query audit")
+                .into_iter()
+                .filter(|event| event.action.as_deref() == Some(action))
+                .collect::<Vec<_>>();
+            events.sort_by_key(|event| event.id);
+            events
+                .into_iter()
+                .map(|event| {
+                    serde_json::from_str(event.details_json.as_deref().unwrap_or("{}"))
+                        .expect("details are json")
+                })
+                .collect()
+        })
+    }
+
+    fn enable_audit(window: &mut VisualTestContext, document: &Entity<CodeDocument>) {
+        window.update(|_, cx| {
+            document
+                .read(cx)
+                .app_state
+                .read(cx)
+                .audit_service()
+                .set_enabled(true)
+        });
+    }
+
+    fn environment_keys(details: &serde_json::Value) -> Vec<String> {
+        details
+            .as_object()
+            .expect("object")
+            .keys()
+            .filter(|key| key.starts_with("environment"))
+            .cloned()
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_query_event_records_the_built_in_environment(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_in_environment(cx, &driver, "SELECT 1", EnvironmentRule::None);
+        enable_audit(window, &document);
+
+        run_query(window, &document);
+
+        let events = audit_details(window, &document, "query_execute");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["environment"], "production");
+        assert_eq!(events[0]["environment_name"], "Production");
+        assert!(events[0].get("environment_rule").is_none());
+    }
+
+    #[gpui::test]
+    fn a_query_event_records_a_custom_environment(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let custom = uuid::Uuid::new_v4();
+        let (document, _toasts, window) =
+            open_connected_configured(cx, &driver, "SELECT 1", move |profile, app| {
+                profile.custom_environment_id = Some(custom);
+                let mut catalog = EnvironmentCatalog::default();
+                catalog.upsert_custom(
+                    custom,
+                    "QA".to_string(),
+                    dbflux_core::EnvironmentTone::Neutral,
+                    EnvironmentRule::None,
+                );
+                app.set_environment_catalog(catalog);
+            });
+        enable_audit(window, &document);
+
+        run_query(window, &document);
+
+        let events = audit_details(window, &document, "query_execute");
+        assert_eq!(events[0]["environment"], format!("custom:{custom}"));
+        assert_eq!(events[0]["environment_name"], "QA");
+    }
+
+    #[gpui::test]
+    fn a_warned_write_records_the_rule_and_the_warning(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_in_environment(cx, &driver, UPDATE_USERS, EnvironmentRule::WarnOnly);
+        enable_audit(window, &document);
+
+        run_query(window, &document);
+
+        let events = audit_details(window, &document, "query_execute");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["environment_rule"], "warn_only");
+        assert_eq!(events[0]["environment_decision"], "warn");
+    }
+
+    #[gpui::test]
+    fn a_connection_without_an_environment_records_no_environment_keys(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected(cx, &driver, UPDATE_USERS);
+        enable_audit(window, &document);
+
+        run_query(window, &document);
+
+        let events = audit_details(window, &document, "query_execute");
+        assert_eq!(events.len(), 1);
+        assert!(environment_keys(&events[0]).is_empty(), "{:?}", events[0]);
+    }
+
+    #[gpui::test]
+    fn a_confirmed_dangerous_query_event_records_the_environment(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_in_environment(cx, &driver, "DELETE FROM users", EnvironmentRule::None);
+        enable_audit(window, &document);
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.pending.dangerous_query = Some(super::super::PendingDangerousQuery {
+                    origin: super::super::ExecutionOrigin::User,
+                    query: "DELETE FROM users".to_string(),
+                    kind: Some(dbflux_core::DangerousQueryKind::DeleteNoWhere),
+                    in_new_tab: false,
+                    suppress: false,
+                    typed: None,
+                });
+                document.confirm_dangerous_query(false, window, cx);
+            });
+        });
+        settle(window);
+
+        let events = audit_details(window, &document, "dangerous_query_confirmed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["environment"], "production");
+    }
+
+    #[gpui::test]
+    fn an_environment_refusal_is_audited_with_the_rule_and_the_refusal(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) =
+            open_connected_in_environment(cx, &driver, UPDATE_USERS, EnvironmentRule::ReadOnly);
+
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            run_query(window, &document);
+        });
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].get("environment").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(
+            events[0].get("environment_name").map(String::as_str),
+            Some("Production")
+        );
+        assert_eq!(
+            events[0].get("environment_rule").map(String::as_str),
+            Some("read_only")
+        );
+        assert_eq!(
+            events[0].get("environment_decision").map(String::as_str),
+            Some("refuse")
+        );
+    }
+
+    #[gpui::test]
+    fn a_missing_typed_confirmation_is_audited_with_the_rule(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            run_last_gate(window, &document, None, UPDATE_USERS);
+        });
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].get("environment").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(
+            events[0].get("environment_rule").map(String::as_str),
+            Some("typed_confirmation")
+        );
+        assert_eq!(
+            events[0].get("environment_decision").map(String::as_str),
+            Some("confirm_typed")
         );
     }
 }

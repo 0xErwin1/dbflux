@@ -903,28 +903,45 @@ impl DataGridPanel {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as i64)
             .unwrap_or(0);
+        let environment = self.app_state.read(cx).environment_audit(*profile_id, None);
 
-        let mut event = EventRecord::new(
+        let event = aggregate_confirmed_event(
             timestamp_ms,
-            EventSeverity::Warn,
-            EventCategory::Query,
-            EventOutcome::Success,
-        )
-        .with_typed_action(audit_actions::DANGEROUS_QUERY_CONFIRMED)
-        .with_summary(format!("Dangerous query confirmed: {}", kind.message()))
-        .with_connection_context(
+            kind,
             profile_id.to_string(),
             collection.database.clone(),
             driver_id,
-        )
-        .with_origin(EventOrigin::local());
-        event.details_json =
-            Some(serde_json::json!({ "dangerous_kind": kind.message() }).to_string());
+            environment.as_ref(),
+        );
 
         if let Err(error) = self.app_state.read(cx).audit_service().record(event) {
             log::warn!("Failed to emit dangerous query audit event: {error}");
         }
     }
+}
+
+/// The audit event of a confirmed dangerous aggregate pipeline.
+fn aggregate_confirmed_event(
+    timestamp_ms: i64,
+    kind: DangerousQueryKind,
+    profile_id: String,
+    database: String,
+    driver_id: String,
+    environment: Option<&dbflux_core::EnvironmentAudit>,
+) -> EventRecord {
+    let mut event = EventRecord::new(
+        timestamp_ms,
+        EventSeverity::Warn,
+        EventCategory::Query,
+        EventOutcome::Success,
+    )
+    .with_typed_action(audit_actions::DANGEROUS_QUERY_CONFIRMED)
+    .with_summary(format!("Dangerous query confirmed: {}", kind.message()))
+    .with_connection_context(profile_id, database, driver_id)
+    .with_origin(EventOrigin::local());
+    event.details_json = Some(serde_json::json!({ "dangerous_kind": kind.message() }).to_string());
+
+    event.with_environment(environment)
 }
 
 #[cfg(test)]
@@ -940,6 +957,49 @@ mod tests {
     use dbflux_core::{
         AggregatePipelineError, DangerousAction, DangerousQueryKind, ExecutionClassification,
     };
+
+    #[test]
+    fn a_confirmed_pipeline_event_records_the_environment() {
+        let production =
+            dbflux_core::EnvironmentRef::BuiltIn(dbflux_core::ConnectionEnvironment::Production);
+        let audit = dbflux_core::EnvironmentCatalog::default()
+            .audit(Some(production), None, None)
+            .expect("production is an environment");
+
+        let event = super::aggregate_confirmed_event(
+            0,
+            DangerousQueryKind::MongoAggregateWrite,
+            "profile".to_string(),
+            "shop".to_string(),
+            "mongodb".to_string(),
+            Some(&audit),
+        );
+
+        let details: serde_json::Value =
+            serde_json::from_str(event.details_json.as_deref().expect("details")).expect("json");
+        assert_eq!(details["environment"], "production");
+        assert!(details.get("dangerous_kind").is_some());
+    }
+
+    #[test]
+    fn a_confirmed_pipeline_event_without_an_environment_is_unchanged() {
+        let event = super::aggregate_confirmed_event(
+            0,
+            DangerousQueryKind::MongoAggregateWrite,
+            "profile".to_string(),
+            "shop".to_string(),
+            "mongodb".to_string(),
+            None,
+        );
+
+        assert!(
+            !event
+                .details_json
+                .as_deref()
+                .expect("details")
+                .contains("environment")
+        );
+    }
 
     #[test]
     fn a_read_pipeline_runs_without_asking() {

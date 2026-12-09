@@ -374,7 +374,12 @@ impl DataGridPanel {
                 match name {
                     Some(name) => typed_connection_name = Some(name),
                     None => {
-                        dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                        dbflux_ui_base::environment_gate::report_unconfirmed(
+                            &self.app_state,
+                            profile_id,
+                            Some(environment_classification(&spec.kind)),
+                            cx,
+                        );
                         return;
                     }
                 }
@@ -569,8 +574,15 @@ impl DataGridPanel {
             } else {
                 Arc::clone(&connected.connection)
             };
+            let environment = state.environment_audit(
+                pending.profile_id,
+                Some(environment_classification(&pending.spec.kind)),
+            );
             let event_sink: Option<Arc<dyn dbflux_core::EventSink>> =
-                Some(Arc::new(state.audit_service().clone()) as Arc<dyn dbflux_core::EventSink>);
+                Some(Arc::new(dbflux_core::EnvironmentTaggedSink::new(
+                    Arc::new(state.audit_service().clone()),
+                    environment,
+                )) as Arc<dyn dbflux_core::EventSink>);
             let policy = connected.mutation_policy;
 
             (connection, event_sink, policy)
@@ -599,7 +611,12 @@ impl DataGridPanel {
             EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
             EnvironmentGate::Stop => return,
             EnvironmentGate::NeedsTypedConfirmation => {
-                dbflux_ui_base::environment_gate::report_unconfirmed(cx);
+                dbflux_ui_base::environment_gate::report_unconfirmed(
+                    &self.app_state,
+                    pending.profile_id,
+                    Some(environment_classification(&pending.spec.kind)),
+                    cx,
+                );
                 return;
             }
         }

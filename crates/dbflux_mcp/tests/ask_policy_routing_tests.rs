@@ -92,6 +92,7 @@ fn request(tool_id: &str, classification: ExecutionClassification) -> Authorizat
         mcp_enabled_for_connection: true,
         read_only_connection: false,
         environment_decision: dbflux_core::EnvironmentDecision::Allow,
+        environment: None,
         correlation_id: None,
     }
 }

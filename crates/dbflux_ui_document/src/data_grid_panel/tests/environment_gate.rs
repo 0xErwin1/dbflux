@@ -633,3 +633,26 @@ fn cancel_after_approved_request_keeps_the_approval(cx: &mut TestAppContext) {
         },
     );
 }
+
+#[gpui::test]
+fn a_refused_visual_mutation_is_audited_with_the_rule_and_the_refusal(cx: &mut TestAppContext) {
+    with_panel(cx, EnvironmentRule::ReadOnly, |window, _, panel, _| {
+        let ((), events) = dbflux_ui_base::user_error::capture::capture_user_error_events(|| {
+            request(window, panel, true);
+        });
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].get("environment").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(
+            events[0].get("environment_rule").map(String::as_str),
+            Some("read_only")
+        );
+        assert_eq!(
+            events[0].get("environment_decision").map(String::as_str),
+            Some("refuse")
+        );
+    });
+}

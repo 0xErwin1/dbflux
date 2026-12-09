@@ -51,8 +51,9 @@ pub use diagnostics::{
     ReportLabel, ReportText, SuggestedFix, TlsObservation, redact_text,
 };
 pub use environment::{
-    EnvironmentCatalog, EnvironmentDecision, EnvironmentDefinition, EnvironmentRef,
-    EnvironmentRefusal, EnvironmentRule, EnvironmentTone, decide_environment_rule,
+    EnvironmentAudit, EnvironmentCatalog, EnvironmentDecision, EnvironmentDefinition,
+    EnvironmentRef, EnvironmentRefusal, EnvironmentRule, EnvironmentTaggedSink, EnvironmentTone,
+    decide_environment_rule,
 };
 pub use hook::{
     ConnectionHook, ConnectionHookBindings, ConnectionHooks, DetachedProcessHandle,

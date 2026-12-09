@@ -47,7 +47,7 @@ impl<'a> AuditSink<'a> {
         event.summary = format!("Query executed successfully: {affected_rows} rows {rows_label}");
         event.details_json = details_json(query, result.metadata_extra.as_ref());
         event.duration_ms = Some(duration_ms);
-        self.record(event);
+        self.record(event, Some(query));
     }
 
     /// A statement that failed in the driver or was refused before it ran.
@@ -58,7 +58,7 @@ impl<'a> AuditSink<'a> {
         event.details_json = details_json(query, None);
         event.duration_ms = Some(duration_ms);
         event.error_message = Some(error.to_string());
-        self.record(event);
+        self.record(event, Some(query));
     }
 
     pub(super) fn dangerous_confirmed(&self, kind: DangerousQueryKind) {
@@ -67,7 +67,7 @@ impl<'a> AuditSink<'a> {
         event.summary = format!("Dangerous query confirmed: {}", kind.message());
         event.details_json =
             Some(serde_json::json!({ "dangerous_kind": kind.message() }).to_string());
-        self.record(event);
+        self.record(event, None);
     }
 
     fn query_event(&self, severity: EventSeverity, outcome: EventOutcome) -> EventRecord {
@@ -86,7 +86,14 @@ impl<'a> AuditSink<'a> {
         )
     }
 
-    fn record(&self, event: EventRecord) {
+    /// Records `event` with the environment of the profile. `query` is the
+    /// statement the event is about, so a rule that applied to it is recorded.
+    fn record(&self, event: EventRecord, query: Option<&str>) {
+        let audit = self
+            .state
+            .environment_audit_for_query(self.profile_id, query);
+        let event = event.with_environment(audit.as_ref());
+
         if let Err(error) = self.state.audit_service().record(event) {
             log::warn!("Failed to record query audit event: {}", error);
         }

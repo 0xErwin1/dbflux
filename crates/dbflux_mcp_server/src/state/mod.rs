@@ -1624,18 +1624,29 @@ impl ServerState {
         connection_id: &str,
         classification: dbflux_core::ExecutionClassification,
     ) -> dbflux_core::EnvironmentDecision {
-        use dbflux_core::{EnvironmentCatalog, EnvironmentDecision, EnvironmentRule};
+        self.environment_evaluation(connection_id, classification)
+            .await
+            .decision
+    }
 
-        if matches!(
-            classification,
-            dbflux_core::ExecutionClassification::Metadata
-                | dbflux_core::ExecutionClassification::Read
-        ) {
-            return EnvironmentDecision::Allow;
-        }
+    /// [`Self::environment_decision`] together with what the call's audit
+    /// events record about the environment (see
+    /// [`dbflux_core::EnvironmentCatalog::audit`]). Reads and metadata are
+    /// never gated, but their events still name the environment.
+    pub async fn environment_evaluation(
+        &self,
+        connection_id: &str,
+        classification: dbflux_core::ExecutionClassification,
+    ) -> EnvironmentEvaluation {
+        use dbflux_core::{EnvironmentCatalog, EnvironmentDecision};
+
+        let allow = EnvironmentEvaluation {
+            decision: EnvironmentDecision::Allow,
+            audit: None,
+        };
 
         let Ok(profile_uuid) = connection_id.parse::<uuid::Uuid>() else {
-            return EnvironmentDecision::Allow;
+            return allow;
         };
 
         let stored = match self.profile_store_path.clone() {
@@ -1651,13 +1662,13 @@ impl ServerState {
                         log::warn!(
                             "Failed to read the environment rules for profile {profile_uuid} from storage, treating the connection as read-only: {error}"
                         );
-                        return EnvironmentRule::ReadOnly.decide(classification);
+                        return unreadable_environment(classification);
                     }
                     Err(error) => {
                         log::warn!(
                             "Environment rule lookup for profile {profile_uuid} did not complete, treating the connection as read-only: {error}"
                         );
-                        return EnvironmentRule::ReadOnly.decide(classification);
+                        return unreadable_environment(classification);
                     }
                 }
             }
@@ -1672,7 +1683,7 @@ impl ServerState {
             None => {
                 let profile_manager = self.profile_manager.read().await;
                 let Some(profile) = profile_manager.find_by_id(profile_uuid) else {
-                    return EnvironmentDecision::Allow;
+                    return allow;
                 };
 
                 EnvironmentBinding {
@@ -1682,9 +1693,18 @@ impl ServerState {
             }
         };
 
-        stored
-            .catalog
-            .decide(binding.reference, binding.rule_override, classification)
+        EnvironmentEvaluation {
+            decision: stored.catalog.decide(
+                binding.reference,
+                binding.rule_override,
+                classification,
+            ),
+            audit: stored.catalog.audit(
+                binding.reference,
+                binding.rule_override,
+                Some(classification),
+            ),
+        }
     }
 
     async fn stored_read_only_flag(&self, profile_uuid: uuid::Uuid) -> Option<bool> {
@@ -1714,6 +1734,30 @@ impl ServerState {
                 Some(true)
             }
         }
+    }
+}
+
+/// What the environment rules decide for one call, and what its audit events
+/// record about the environment.
+pub struct EnvironmentEvaluation {
+    pub decision: dbflux_core::EnvironmentDecision,
+    pub audit: Option<dbflux_core::EnvironmentAudit>,
+}
+
+/// A store that cannot be read refuses mutations as read-only, so a write
+/// never slips through a rule that could not be checked.
+fn unreadable_environment(
+    classification: dbflux_core::ExecutionClassification,
+) -> EnvironmentEvaluation {
+    let rule = dbflux_core::EnvironmentRule::ReadOnly;
+
+    EnvironmentEvaluation {
+        decision: rule.decide(classification),
+        audit: dbflux_core::EnvironmentCatalog::default().audit(
+            None,
+            Some(rule),
+            Some(classification),
+        ),
     }
 }
 

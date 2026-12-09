@@ -2890,13 +2890,7 @@ impl AppState {
         profile_id: Uuid,
         classification: dbflux_core::ExecutionClassification,
     ) -> dbflux_core::EnvironmentDecision {
-        let profile = self.facade.profiles.find_by_id(profile_id).or_else(|| {
-            self.connections()
-                .get(&profile_id)
-                .map(|connected| &connected.profile)
-        });
-
-        match profile {
+        match self.environment_profile(profile_id) {
             Some(profile) => self.environment_catalog.decide(
                 profile.environment_ref(),
                 profile.environment_rule_override,
@@ -2904,6 +2898,52 @@ impl AppState {
             ),
             None => dbflux_core::EnvironmentDecision::Allow,
         }
+    }
+
+    /// What an audit event about `profile_id` records of its environment:
+    /// the environment and, when a rule changed the outcome of an operation of
+    /// `classification`, the rule and the decision. `None` for a profile with
+    /// no environment and no applied rule, so its events stay as they were.
+    pub fn environment_audit(
+        &self,
+        profile_id: Uuid,
+        classification: Option<dbflux_core::ExecutionClassification>,
+    ) -> Option<dbflux_core::EnvironmentAudit> {
+        let profile = self.environment_profile(profile_id)?;
+
+        self.environment_catalog.audit(
+            profile.environment_ref(),
+            profile.environment_rule_override,
+            classification,
+        )
+    }
+
+    /// [`Self::environment_audit`] for a statement run on a connected
+    /// profile, classified the way the environment gates classify it.
+    pub fn environment_audit_for_query(
+        &self,
+        profile_id: Uuid,
+        query: Option<&str>,
+    ) -> Option<dbflux_core::EnvironmentAudit> {
+        let classification = query.and_then(|query| {
+            self.connections().get(&profile_id).map(|connected| {
+                dbflux_core::classify_query_for_language_with_service(
+                    &connected.connection.metadata().query_language,
+                    query,
+                    Some(connected.connection.language_service()),
+                )
+            })
+        });
+
+        self.environment_audit(profile_id, classification)
+    }
+
+    fn environment_profile(&self, profile_id: Uuid) -> Option<&dbflux_core::ConnectionProfile> {
+        self.facade.profiles.find_by_id(profile_id).or_else(|| {
+            self.connections()
+                .get(&profile_id)
+                .map(|connected| &connected.profile)
+        })
     }
 
     pub fn dangerous_query_suppressions(&self) -> &DangerousQuerySuppressions {
@@ -3379,11 +3419,54 @@ impl AppState {
             payload.clone(),
         )?;
 
+        self.record_environment_approval_queued(&summary, classification);
+
         if let Ok(id) = Uuid::parse_str(&summary.id) {
             self.environment_queued_approvals
                 .push((id, connection_id, tool_id, payload));
         }
         Ok(summary)
+    }
+
+    /// Audits an operation an environment rule sent to approval, shaped like
+    /// the authorization event an MCP call queued for approval records.
+    fn record_environment_approval_queued(
+        &self,
+        summary: &PendingExecutionSummary,
+        classification: dbflux_policy::ExecutionClassification,
+    ) {
+        let audit = Uuid::parse_str(&summary.connection_id)
+            .ok()
+            .and_then(|profile_id| self.environment_audit(profile_id, Some(classification)));
+
+        let mut event = EventRecord::new(
+            dbflux_core::chrono::Utc::now().timestamp_millis(),
+            EventSeverity::Info,
+            EventCategory::Mcp,
+            EventOutcome::Pending,
+        )
+        .with_typed_action(dbflux_core::observability::actions::MCP_AUTHORIZE)
+        .with_summary(format!(
+            "Environment rule queued an approval: tool={} classification={:?}",
+            summary.tool_id, classification
+        ))
+        .with_actor_id(&summary.actor_id)
+        .with_object_ref("tool", &summary.tool_id)
+        .with_origin(EventOrigin::local())
+        .with_details_json(
+            serde_json::json!({
+                "classification": format!("{classification:?}"),
+                "decision": "approval_required",
+                "pending_execution_id": summary.id,
+            })
+            .to_string(),
+        )
+        .with_environment(audit.as_ref());
+        event.connection_id = Some(summary.connection_id.clone());
+
+        if let Err(error) = self.audit_service.record(event) {
+            log::warn!("Failed to record the queued environment approval: {error}");
+        }
     }
 
     /// How many environment-rule approvals are approved and not yet used.
@@ -4389,6 +4472,9 @@ mod tests {
 
     #[cfg(feature = "mcp")]
     mod pending_approvals;
+
+    #[cfg(feature = "mcp")]
+    mod environment_audit;
 
     mod query_cancel;
 

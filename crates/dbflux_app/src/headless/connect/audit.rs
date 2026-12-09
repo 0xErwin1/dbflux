@@ -7,6 +7,7 @@ use dbflux_core::observability::{
 use crate::AppState;
 
 fn connection_event(
+    state: &AppState,
     profile: &ConnectionProfile,
     severity: EventSeverity,
     outcome: EventOutcome,
@@ -25,11 +26,12 @@ fn connection_event(
     event.connection_id = Some(profile.id.to_string());
     event.driver_id = Some(profile.driver_id());
     event.summary = summary;
-    event
+    event.with_environment(state.environment_audit(profile.id, None).as_ref())
 }
 
 pub(super) fn record_connect_success(state: &AppState, profile: &ConnectionProfile) {
     let event = connection_event(
+        state,
         profile,
         EventSeverity::Info,
         EventOutcome::Success,
@@ -43,6 +45,7 @@ pub(super) fn record_connect_success(state: &AppState, profile: &ConnectionProfi
 
 pub(super) fn record_connect_failure(state: &AppState, profile: &ConnectionProfile, error: &str) {
     let mut event = connection_event(
+        state,
         profile,
         EventSeverity::Error,
         EventOutcome::Failure,

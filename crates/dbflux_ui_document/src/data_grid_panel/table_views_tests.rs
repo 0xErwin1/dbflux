@@ -895,3 +895,53 @@ fn the_table_views_are_named_radio_buttons(cx: &mut TestAppContext) {
         "every view the connection offers is announced"
     );
 }
+
+fn production_audit(rule: dbflux_core::EnvironmentRule) -> dbflux_core::EnvironmentAudit {
+    let production =
+        dbflux_core::EnvironmentRef::BuiltIn(dbflux_core::ConnectionEnvironment::Production);
+    let mut catalog = dbflux_core::EnvironmentCatalog::default();
+    catalog.set_rule(production, rule);
+    catalog
+        .audit(Some(production), None, None)
+        .expect("production is an environment")
+}
+
+#[test]
+fn the_sample_event_records_the_environment_next_to_its_own_details() {
+    let template = dbflux_core::EventRecord::new(
+        0,
+        dbflux_core::EventSeverity::Info,
+        dbflux_core::EventCategory::Query,
+        dbflux_core::EventOutcome::Success,
+    );
+    let audit = production_audit(dbflux_core::EnvironmentRule::None);
+
+    let event =
+        super::sample_audit_event(template, "public.users", &Ok(profile()), 5, Some(&audit));
+
+    let details: serde_json::Value =
+        serde_json::from_str(event.details_json.as_deref().expect("details")).expect("json");
+    assert_eq!(details["environment"], "production");
+    assert_eq!(details["environment_name"], "Production");
+    assert_eq!(details["table"], "public.users");
+}
+
+#[test]
+fn the_sample_event_of_a_profile_without_an_environment_has_no_environment_keys() {
+    let template = dbflux_core::EventRecord::new(
+        0,
+        dbflux_core::EventSeverity::Info,
+        dbflux_core::EventCategory::Query,
+        dbflux_core::EventOutcome::Success,
+    );
+
+    let event = super::sample_audit_event(template, "public.users", &Ok(profile()), 5, None);
+
+    assert!(
+        !event
+            .details_json
+            .as_deref()
+            .expect("details")
+            .contains("environment")
+    );
+}

@@ -116,6 +116,7 @@ fn request(
         mcp_enabled_for_connection: true,
         read_only_connection: false,
         environment_decision,
+        environment: None,
         correlation_id: None,
     }
 }

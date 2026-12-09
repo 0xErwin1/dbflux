@@ -3,7 +3,7 @@ use dbflux_core::observability::{
     AuditContext, EventCategory, EventOrigin, EventOutcome, EventRecord, EventSeverity,
     actions::MCP_AUTHORIZE, new_correlation_id,
 };
-use dbflux_core::{EnvironmentDecision, EnvironmentRefusal};
+use dbflux_core::{EnvironmentAudit, EnvironmentDecision, EnvironmentRefusal};
 use dbflux_policy::{
     ClientIdentity, ExecutionClassification, PolicyDecision, PolicyDecisionReason, PolicyEngine,
     PolicyEngineError, PolicyEvaluationRequest, TrustedClientMatch, TrustedClientRegistry,
@@ -27,6 +27,10 @@ pub struct AuthorizationRequest {
     /// classification, evaluated by the caller from the live profile and
     /// environment settings. See [`EnvironmentDecision`].
     pub environment_decision: EnvironmentDecision,
+    /// The connection's environment, and the rule that applied to this call,
+    /// as the audit events of the call record them. `None` for a connection
+    /// with no environment and no applied rule.
+    pub environment: Option<EnvironmentAudit>,
     /// Correlation ID that links the authorization event with the execution event.
     /// Generated once at the start of a request and shared across both events.
     pub correlation_id: Option<String>,
@@ -183,7 +187,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -218,7 +222,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -256,7 +260,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -305,7 +309,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -359,7 +363,7 @@ pub fn authorize_request_with_approval(
                 .to_string(),
             );
 
-            audit_service.record(event)?;
+            audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
             Ok(AuthorizationOutcome {
                 allowed: true,
@@ -400,7 +404,7 @@ pub fn authorize_request_with_approval(
                 .to_string(),
             );
 
-            audit_service.record(event)?;
+            audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
             Ok(AuthorizationOutcome {
                 allowed: false,
@@ -486,7 +490,7 @@ fn deny_before_policy(
         .to_string(),
     );
 
-    audit_service.record(event)?;
+    audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
     Ok(AuthorizationOutcome {
         allowed: false,
@@ -620,7 +624,7 @@ fn resolve_approval(
         event = event.with_error(code, reason);
     }
 
-    audit_service.record(event)?;
+    audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
     Ok(outcome)
 }
