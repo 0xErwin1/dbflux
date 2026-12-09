@@ -1,0 +1,35 @@
+{
+  "title": "DBFlux redesign: Connection diagnostics (#1498) \u00b7 dark",
+  "brief": "Connection Manager Diagnostics tab: staged, read-only checks with severity, failing step, details, suggested fix and Copy as Markdown. Built from windows/04 conn form.",
+  "feature": "odd/tasks/connection-diagnostics.md",
+  "artboards": [
+    {
+      "file": "01-isl-diag-failed.html",
+      "title": "Diagnostics: authentication fails at step 6",
+      "tradeoff": "Report lives in the Connection Manager as a Diagnostics tab; the form stays one click away.",
+      "width": 1040,
+      "height": 1000
+    },
+    {
+      "file": "02-isl-diag-degraded.html",
+      "title": "Diagnostics: connected with limited privileges and slow latency",
+      "tradeoff": "Report lives in the Connection Manager as a Diagnostics tab; the form stays one click away.",
+      "width": 1040,
+      "height": 1000
+    },
+    {
+      "file": "03-isl-diag-running.html",
+      "title": "Diagnostics: running",
+      "tradeoff": "Report lives in the Connection Manager as a Diagnostics tab; the form stays one click away.",
+      "width": 1040,
+      "height": 1000
+    },
+    {
+      "file": "04-isl-diag-unsupported.html",
+      "title": "Diagnostics: checks a driver does not support",
+      "tradeoff": "Report lives in the Connection Manager as a Diagnostics tab; the form stays one click away.",
+      "width": 1040,
+      "height": 1000
+    }
+  ]
+}
