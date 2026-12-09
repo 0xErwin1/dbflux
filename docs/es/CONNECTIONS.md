@@ -232,6 +232,16 @@ En modo URI puedes usar el siguiente ejemplo. Omite `awsProfile` si seleccionas 
 postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
 ```
 
+### MongoDB Atlas con AWS IAM
+
+En una compilación compatible con MongoDB y AWS, selecciona **Connection URI** y acceso **Direct**. En **Access**, elige un perfil de AWS SSO o de credenciales compartidas, o deja el perfil vacío para usar la cadena de credenciales predeterminada del SDK de AWS. Deja vacíos el usuario y la contraseña. El controlador obtiene credenciales vigentes cada vez que se autentica.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+Las conexiones SRV usan TLS verificado de forma predeterminada. Para una lista de servidores `mongodb://`, incluye `tls=true`. Mantén el modo URI para conservar el mecanismo de autenticación y la preferencia de lectura. MongoDB IAM no admite acceso mediante SSH, proxy ni SSM.
+
 ### Crear un perfil AWS SSO
 
 El formulario está guiado por el provider. Para AWS SSO rellenas:
@@ -268,7 +278,7 @@ DBFlux abre un modal de login:
 
 ### Seleccionar un Auth Profile por conexión
 
-- **Modo Direct** — el Auth Profile es *opcional*. Se usa para firmar tokens de RDS IAM o resolver
+- **Modo Direct** — el Auth Profile es *opcional*. Se usa para autenticarse en MongoDB Atlas, firmar tokens de RDS IAM o resolver
   fuentes de valores Secret/Parameter/Auth (siguiente sección).
 - **Modo SSM** — el Auth Profile es **obligatorio**.
 - Si algún campo usa una fuente de valores Secret/Parameter cuyo provider es un

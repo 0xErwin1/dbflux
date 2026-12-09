@@ -1030,6 +1030,33 @@ fn sdk_region_provider(
     region_provider(configured, default_chain.build())
 }
 
+/// Resolve the selected SDK profile anew for each database authentication handshake.
+pub fn named_profile_credentials(
+    name: &str,
+    region: Option<&str>,
+) -> aws_sdk_sts::config::SharedCredentialsProvider {
+    use aws_config::{profile::ProfileFileCredentialsProvider, provider_config::ProviderConfig};
+    use aws_credential_types::{
+        credential_fn::provide_credentials_fn, provider::SharedCredentialsProvider,
+    };
+
+    let name = name.to_owned();
+    let region = region.map(str::to_owned);
+    SharedCredentialsProvider::new(provide_credentials_fn(move || {
+        let regions = sdk_region_provider(region.as_deref(), Some(&name));
+        let name = name.clone();
+        async move {
+            // A named profile must not be shadowed by credentials exported for another account.
+            ProfileFileCredentialsProvider::builder()
+                .configure(&ProviderConfig::without_region().with_region(regions.region().await))
+                .profile_name(name)
+                .build()
+                .provide_credentials()
+                .await
+        }
+    }))
+}
+
 fn build_aws_value_providers_blocking(
     profile: &AuthProfile,
 ) -> Result<(AwsSecretsManagerProvider, AwsSsmParameterProvider), DbError> {

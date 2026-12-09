@@ -146,6 +146,16 @@ SSH 隧道有两种用法：
 postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
 ```
 
+### 通过 AWS IAM 连接 MongoDB Atlas
+
+在支持 MongoDB 和 AWS 的构建中，选择 **Connection URI** 和 **Direct** 访问方式。在 **Access** 中选择 AWS SSO 或共享凭据配置文件，留空则使用 AWS SDK 的默认凭据链。用户名和密码均留空。驱动程序在每次身份验证时获取当前凭据。
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+SRV 连接默认使用经过验证的 TLS。使用 `mongodb://` 种子列表时，请加上 `tls=true`。保持 URI 模式以保留认证机制和读取偏好。MongoDB IAM 不支持 SSH、代理或 SSM 访问。
+
 ### 创建 AWS SSO 配置文件
 
 表单由提供程序驱动。创建 AWS SSO 配置文件需要填写：
@@ -175,7 +185,7 @@ postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbflux
 
 ### 按连接选择认证配置文件
 
-- **直连模式** —— 认证配置文件*可选*。可用于签署 RDS IAM 令牌，也可用于解析 AWS 云密钥管理 / AWS 参数存储 / 认证会话字段取值来源（见下一节）。
+- **直连模式** —— 认证配置文件*可选*。可用于登录 MongoDB Atlas、签署 RDS IAM 令牌或解析 AWS 云密钥管理 / AWS 参数存储 / 认证会话字段取值来源（见下一节）。
 - **SSM 模式** —— 认证配置文件**必填**。
 - 如果任何字段使用了由认证提供程序支持的 AWS 云密钥管理 / AWS 参数存储取值来源，则**必须**指定匹配的认证配置文件，否则连接会在建立之前被拒绝。
 

@@ -219,6 +219,16 @@ The URI form also accepts the following. Omit `awsProfile` when selecting a DBFl
 postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
 ```
 
+### MongoDB Atlas with AWS IAM
+
+In a build with MongoDB and AWS support, choose **Connection URI** and **Direct** access. Select an AWS SSO or shared credentials profile on **Access**, or leave it empty to use the AWS SDK default credential chain. Leave the username and password empty. The driver obtains current credentials for each authentication handshake.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+SRV connections use verified TLS by default. For a `mongodb://` seed list, include `tls=true`. Keep the connection in URI mode to preserve the authentication mechanism and any read preference. SSH, proxy and SSM access are unsupported for MongoDB IAM.
+
 ### Creating an AWS SSO profile
 
 The form is provider-driven. For AWS SSO you fill:
@@ -254,7 +264,7 @@ opens a login modal:
 
 ### Selecting an Auth Profile per connection
 
-- **Direct mode** — the Auth Profile is *optional*. Use it to sign RDS IAM tokens or resolve
+- **Direct mode** — the Auth Profile is *optional*. Use it to authenticate to MongoDB Atlas, sign RDS IAM tokens or resolve
   Secret/Parameter/Auth value sources (next section).
 - **SSM mode** — the Auth Profile is **required**.
 - If any field uses a Secret/Parameter value source whose provider is an auth

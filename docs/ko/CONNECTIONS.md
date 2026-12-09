@@ -211,6 +211,16 @@ URI 예시는 다음과 같습니다. DBFlux 인증 프로필을 선택했다면
 postgresql://reader@instance.example.us-east-1.rds.amazonaws.com:5432/app?dbfluxAuth=rds-iam&awsRegion=us-east-1&sslrootcert=/path/to/rds-ca-bundle.pem
 ```
 
+### AWS IAM으로 MongoDB Atlas에 연결
+
+MongoDB와 AWS를 지원하는 빌드에서 **Connection URI**와 **Direct** 접속을 선택합니다. **Access**에서 AWS SSO 또는 공유 자격 증명 프로필을 선택합니다. 프로필을 비워 두면 AWS SDK의 기본 자격 증명 체인을 사용합니다. 사용자 이름과 비밀번호는 비워 둡니다. 드라이버는 인증할 때마다 현재 자격 증명을 가져옵니다.
+
+```text
+mongodb+srv://cluster.example.com/app?authMechanism=MONGODB-AWS&authSource=%24external&readPreference=secondaryPreferred
+```
+
+SRV 연결은 기본적으로 인증서와 호스트 이름을 검증하는 TLS를 사용합니다. `mongodb://` 시드 목록에는 `tls=true`를 추가합니다. 인증 방식과 읽기 설정을 유지하려면 URI 모드를 사용합니다. MongoDB IAM에서는 SSH, 프록시 및 SSM 접속을 지원하지 않습니다.
+
 ### AWS SSO 프로필 만들기
 
 폼은 공급자가 주도합니다. AWS SSO에서는 다음을 입력합니다:
@@ -245,7 +255,7 @@ URL, 리전을 입력하면 로그인을 진행한 뒤 계정과 역할을 나�
 
 ### 연결별 인증 프로필 선택
 
-- **Direct 모드** — 인증 프로필은 *선택 사항*입니다. RDS IAM 토큰을 서명하거나 Secret/Parameter/인증 값
+- **Direct 모드** — 인증 프로필은 *선택 사항*입니다. MongoDB Atlas 인증, RDS IAM 토큰 서명 또는 Secret/Parameter/인증 값
   소스를 확인할 때 사용합니다(다음 절).
 - **SSM 모드** — 인증 프로필이 **필수**입니다.
 - 어떤 필드가 공급자가 인증 공급자인 Secret/Parameter 값 소스를 사용하면

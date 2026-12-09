@@ -23,6 +23,7 @@ urlencoding = { workspace = true, optional = true }
 aws-sdk-rds = { version = "1", default-features = false, optional = true }
 dbflux_core = { path = "../dbflux_core" }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-credential-types = "1"
 aws-runtime = "1"
 aws-sdk-sso = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-sts = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a"] }

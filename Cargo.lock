@@ -3293,6 +3293,7 @@ version = "0.13.0-dev.0"
 dependencies = [
  "async-trait",
  "aws-config",
+ "aws-credential-types",
  "aws-runtime",
  "aws-sdk-rds",
  "aws-sdk-secretsmanager",
@@ -3551,6 +3552,7 @@ dependencies = [
  "base64 0.22.1",
  "bson",
  "chrono",
+ "dbflux_aws",
  "dbflux_core",
  "dbflux_js",
  "dbflux_ssh",
@@ -8494,9 +8496,13 @@ version = "3.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ea2d64bd31b98421057b171d28cf4b342d39a925fa49bc5d52dea74a1810965"
 dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "aws-sigv4",
  "base64 0.22.1",
  "bitflags 2.13.2",
  "bson",
+ "chrono",
  "derive-where",
  "futures-core",
  "futures-io",
@@ -8506,6 +8512,7 @@ dependencies = [
  "hickory-proto",
  "hickory-resolver",
  "hmac 0.13.0",
+ "http 1.4.0",
  "macro_magic",
  "md-5 0.11.0",
  "mongocrypt",

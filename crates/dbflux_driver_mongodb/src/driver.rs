@@ -323,6 +323,24 @@ impl DbDriver for MongoDriver {
         &MONGODB_FORM
     }
 
+    fn generated_password(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Option<&'static dyn dbflux_core::GeneratedPassword> {
+        crate::aws_iam::profile_uri(profile).map(|_| &crate::aws_iam::MongoIam as _)
+    }
+
+    fn uri_only_options(&self, values: &FormValues) -> Vec<&'static str> {
+        if values
+            .get("uri")
+            .is_some_and(|uri| crate::aws_iam::requested(uri))
+        {
+            vec!["authMechanism=MONGODB-AWS"]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn export_field_transform(&self, field_id: &str, values: &FormValues) -> FieldExportTransform {
         if field_id != "uri" {
             return FieldExportTransform::None;
@@ -373,6 +391,10 @@ impl DbDriver for MongoDriver {
 
         if !use_uri && host.is_empty() {
             return Err(DbError::InvalidProfile("Host is required".to_string()));
+        }
+
+        if use_uri && let Some(uri) = uri.as_deref().filter(|uri| crate::aws_iam::requested(uri)) {
+            crate::aws_iam::parse(uri, None)?;
         }
 
         Ok(DbConfig::MongoDB {
@@ -583,13 +605,7 @@ impl DbDriver for MongoDriver {
         };
 
         if config.use_uri {
-            self.connect_with_uri(
-                config.uri.as_deref().unwrap_or(""),
-                config.user.as_deref(),
-                password,
-                config.database,
-                schema_settings,
-            )
+            self.connect_with_uri(profile, config, password, schema_settings)
         } else if let Some(tunnel_config) = &config.ssh_tunnel {
             self.connect_via_ssh_tunnel(
                 tunnel_config,
@@ -648,19 +664,30 @@ impl MongoDriver {
 
     fn connect_with_uri(
         &self,
-        base_uri: &str,
-        user: Option<&str>,
+        profile: &ConnectionProfile,
+        config: ExtractedMongoConfig,
         password: Option<&str>,
-        database: Option<String>,
         schema_settings: MongoSchemaSettings,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let uri = inject_credentials_into_uri(base_uri, user, password);
-
         log::info!("Connecting to MongoDB with URI");
-
-        let mut options = ClientOptions::parse(&uri)
-            .run()
-            .map_err(|e| format_mongo_uri_error(&e, base_uri))?;
+        let base_uri = config.uri.as_deref().unwrap_or_default();
+        let (options, connection_uri, database) = if crate::aws_iam::requested(base_uri) {
+            let parsed = crate::aws_iam::parse(base_uri, Some(profile))?;
+            let database = config.database.or_else(|| parsed.default_database.clone());
+            (
+                ClientOptions::parse(parsed).run(),
+                sanitize_uri(base_uri),
+                database,
+            )
+        } else {
+            let uri = inject_credentials_into_uri(base_uri, config.user.as_deref(), password);
+            (
+                ClientOptions::parse(&uri).run(),
+                sanitize_uri(&uri),
+                config.database,
+            )
+        };
+        let mut options = options.map_err(|e| format_mongo_uri_error(&e, base_uri))?;
         apply_default_app_name(&mut options);
 
         let client =
@@ -678,7 +705,7 @@ impl MongoDriver {
             default_database: database,
             schema_settings,
             ssh_tunnel: None,
-            connection_uri: sanitize_uri(&uri),
+            connection_uri,
             active_query: RwLock::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
             _tls_pem_guard: None,
@@ -1286,6 +1313,13 @@ impl ConnectionErrorFormatter for MongoErrorFormatter {
 static MONGO_ERROR_FORMATTER: MongoErrorFormatter = MongoErrorFormatter;
 
 fn format_mongo_uri_error(e: &mongodb::error::Error, uri: &str) -> DbError {
+    if let mongodb::error::ErrorKind::Authentication { message, .. } = e.kind.as_ref()
+        && crate::aws_iam::requested(uri)
+    {
+        return DbError::connection_failed(format!(
+            "MongoDB IAM authentication failed. Check the AWS session and its Atlas database user. {message}"
+        ));
+    }
     let sanitized = sanitize_uri(uri);
     let formatted = MONGO_ERROR_FORMATTER.format_uri_error(e, &sanitized);
     formatted.into_connection_error()

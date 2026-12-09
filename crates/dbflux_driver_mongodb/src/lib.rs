@@ -9,6 +9,7 @@
     )
 )]
 
+mod aws_iam;
 pub mod document_codec;
 mod document_ops;
 pub mod driver;
