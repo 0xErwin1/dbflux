@@ -153,6 +153,7 @@ fn every_summary() -> Vec<CheckSummary> {
         CheckSummary::SlowResponse { latency },
         CheckSummary::SkippedNeedsSignIn,
         CheckSummary::SkippedEarlierStepFailed,
+        CheckSummary::SkippedCancelled,
         CheckSummary::NotSupportedByDriver,
         CheckSummary::NotApplicable,
     ]

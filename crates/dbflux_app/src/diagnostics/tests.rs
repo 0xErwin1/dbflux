@@ -712,8 +712,35 @@ fn cancellation_skips_the_remaining_steps_and_still_returns_the_report() {
             CheckOutcome::Skipped,
             "{step:?}"
         );
+        assert_eq!(
+            check(&report, *step).summary,
+            CheckSummary::SkippedCancelled,
+            "{step:?}"
+        );
     }
     assert_eq!(behavior.connects.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_server_version_keeps_only_the_product_and_release() {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        privileges: privileges(WritePrivilege::Writable, &[]),
+        version: Some(
+            "PostgreSQL 16.13 (Debian 16.13-1.pgdg120+1) on x86_64-pc-linux-gnu, compiled by gcc",
+        ),
+        ..Behavior::default()
+    });
+
+    let report = run(input(postgres_profile(port), &behavior, 0));
+
+    assert_eq!(
+        check(&report, DiagnosticStep::Authentication).summary,
+        CheckSummary::Authenticated {
+            user: Some("app".to_string()),
+            server_version: Some("PostgreSQL 16.13".to_string()),
+        }
+    );
 }
 
 #[test]

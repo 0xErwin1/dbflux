@@ -58,12 +58,7 @@ pub(super) struct Run {
 
 /// The report row of a step the user's Stop kept from finishing.
 pub fn cancelled_result(step: DiagnosticStep) -> CheckResult {
-    CheckResult::new(
-        step,
-        CheckOutcome::Skipped,
-        CheckSummary::SkippedEarlierStepFailed,
-    )
-    .with_details(vec!["The diagnostic run was cancelled.".to_string()])
+    CheckResult::new(step, CheckOutcome::Skipped, CheckSummary::SkippedCancelled)
 }
 
 pub(super) fn run(
@@ -309,14 +304,7 @@ impl Run {
                 error.source.to_string(),
                 SuggestedFix::CheckCredentials,
             )),
-            "cancelled" => Some(
-                CheckResult::new(
-                    step,
-                    CheckOutcome::Skipped,
-                    CheckSummary::SkippedEarlierStepFailed,
-                )
-                .with_details(vec!["The diagnostic run was cancelled.".to_string()]),
-            ),
+            "cancelled" => Some(cancelled_result(step)),
             _ => {
                 details.push(
                     "Signing in through the auth profile failed; the Authentication step reports it."

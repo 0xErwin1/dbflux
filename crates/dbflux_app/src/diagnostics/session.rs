@@ -49,13 +49,23 @@ fn read_server_version(connection: &dyn Connection) -> Option<String> {
         .ok()?;
 
     let text = result.rows.first()?.first()?.as_display_string();
-    let first_line = text.lines().next()?.trim();
-    (!first_line.is_empty()).then(|| {
-        first_line
-            .chars()
-            .take(VERSION_TEXT_LIMIT)
-            .collect::<String>()
-    })
+    let short = short_version(text.lines().next()?);
+    (!short.is_empty()).then(|| short.chars().take(VERSION_TEXT_LIMIT).collect::<String>())
+}
+
+/// Keeps the product and release of a version banner: engines such as
+/// PostgreSQL append the build ("(Debian …) on x86_64…, compiled by …"), which
+/// does not fit a report row.
+fn short_version(line: &str) -> &str {
+    const BUILD_MARKERS: [&str; 3] = [" (", " on ", ", "];
+
+    let end = BUILD_MARKERS
+        .iter()
+        .filter_map(|marker| line.find(marker))
+        .min()
+        .unwrap_or(line.len());
+
+    line[..end].trim()
 }
 
 /// Why the driver connect failed, as far as the report can tell.

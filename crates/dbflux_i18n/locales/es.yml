@@ -6996,6 +6996,7 @@ connection_diagnostics:
     slow_response: "Respuesta lenta: %{latency}"
     skipped_needs_sign_in: "Requiere un inicio de sesión correcto"
     skipped_earlier_step_failed: "Un paso anterior falló"
+    skipped_cancelled: "Detenido antes de este paso"
     not_supported_by_driver: "No compatible con este driver"
     not_applicable: "No aplica a esta conexión"
   fix:

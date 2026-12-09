@@ -188,6 +188,9 @@ impl ReportText for UiReportText {
             CheckSummary::SkippedEarlierStepFailed => {
                 dbflux_i18n::t!("connection_diagnostics.summary.skipped_earlier_step_failed")
             }
+            CheckSummary::SkippedCancelled => {
+                dbflux_i18n::t!("connection_diagnostics.summary.skipped_cancelled")
+            }
             CheckSummary::NotSupportedByDriver => {
                 dbflux_i18n::t!("connection_diagnostics.summary.not_supported_by_driver")
             }

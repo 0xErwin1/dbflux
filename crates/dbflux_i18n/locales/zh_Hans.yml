@@ -6994,6 +6994,7 @@ connection_diagnostics:
     slow_response: "响应缓慢：%{latency}"
     skipped_needs_sign_in: "需要先成功登录"
     skipped_earlier_step_failed: "前面的步骤失败了"
+    skipped_cancelled: "在此步骤之前已停止"
     not_supported_by_driver: "此驱动不支持"
     not_applicable: "不适用于此连接"
   fix:

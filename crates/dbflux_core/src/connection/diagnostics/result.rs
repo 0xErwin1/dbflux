@@ -64,6 +64,8 @@ pub enum CheckSummary {
     },
     SkippedNeedsSignIn,
     SkippedEarlierStepFailed,
+    /// The run was stopped before this step finished.
+    SkippedCancelled,
     NotSupportedByDriver,
     /// The step does not apply to this connection (for example DNS for a
     /// file-based database); `details` says why.

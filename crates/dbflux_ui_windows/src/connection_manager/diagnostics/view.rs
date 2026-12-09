@@ -364,6 +364,9 @@ impl ConnectionManagerWindow {
     ) -> AnyElement {
         let report = &finished.report;
         let (variant, icon, color) = match report.verdict() {
+            DiagnosticVerdict::Degraded | DiagnosticVerdict::Passed if finished.stopped => {
+                (BannerVariant::Info, AppIcon::Info, banners.info_fg)
+            }
             DiagnosticVerdict::Failed => {
                 (BannerVariant::Danger, AppIcon::CircleX, banners.error_fg)
             }

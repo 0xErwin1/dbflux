@@ -6996,6 +6996,7 @@ connection_diagnostics:
     slow_response: "Slow response: %{latency}"
     skipped_needs_sign_in: "Needs a successful sign-in"
     skipped_earlier_step_failed: "An earlier step failed"
+    skipped_cancelled: "Stopped before this step"
     not_supported_by_driver: "Not supported by this driver"
     not_applicable: "Does not apply to this connection"
   fix:
