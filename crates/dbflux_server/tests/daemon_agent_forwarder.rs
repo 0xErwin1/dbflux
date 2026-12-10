@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The forwarder an agent's SSH key runs, against the real daemon (C2', C3, S6).
 //!
 //! `restrict,command="dbflux-agent"` is what an agent's key runs, so this test

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The daemon as an operator runs it: `dbflux-server daemon` (C2', C3, C10).
 //!
 //! These tests start the real binary, with its own `dbflux.db` and its own agent

@@ -8,6 +8,9 @@
 //! is checked by `scripts/lint.py server-deps`.
 
 pub mod args;
+
+/// The daemon serves agents over unix domain sockets and stops on unix signals.
+#[cfg(unix)]
 pub mod daemon;
 
 use clap::Parser;
