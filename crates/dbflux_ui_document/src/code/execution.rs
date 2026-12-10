@@ -1866,14 +1866,27 @@ impl CodeDocument {
                     state.add_history_entry(history_entry);
                 });
 
-                self.setup_data_grid(
-                    arc_result,
-                    pending.query.clone(),
-                    pending.result_grid,
-                    pending.origin,
-                    window,
-                    cx,
-                );
+                // A statement that returned no result set has nothing to read:
+                // it opens no tab and leaves the result the user is reading the
+                // way it is, rather than replacing a visible SELECT with an
+                // empty grid. `CodeDocument::status_segments` reports its
+                // outcome in the status bar instead.
+                let shows_result = Self::shows_a_result(&arc_result, is_script);
+
+                if shows_result {
+                    self.setup_data_grid(
+                        arc_result,
+                        pending.query.clone(),
+                        pending.result_grid,
+                        pending.origin,
+                        window,
+                        cx,
+                    );
+                } else {
+                    // Nothing consumed the request, so the next run must not
+                    // inherit it.
+                    self.result_tabs.run_in_new_tab = false;
+                }
 
                 #[cfg(feature = "telemetry")]
                 if usage_current
@@ -1893,7 +1906,7 @@ impl CodeDocument {
                     }
                 }
 
-                if self.layout == SqlQueryLayout::EditorOnly {
+                if shows_result && self.layout == SqlQueryLayout::EditorOnly {
                     self.layout = SqlQueryLayout::Split;
                 }
 
@@ -1909,7 +1922,7 @@ impl CodeDocument {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
-                if !input_focused {
+                if shows_result && !input_focused {
                     self.focus_mode = SqlQueryFocus::Results;
                 }
 
@@ -2197,6 +2210,28 @@ impl CodeDocument {
         }
     }
 
+    /// Whether a result carries nothing the user can see: a statement without
+    /// a result set that the server said nothing about.
+    ///
+    /// A statement the server warned about keeps whatever surface the grid
+    /// gives it, so the warning is never dropped.
+    pub(super) fn statement_has_no_surface(result: &QueryResult) -> bool {
+        result.is_statement_without_result_set() && result.server_notices().is_empty()
+    }
+
+    /// Whether a finished execution shows anything at all: a script, or any one
+    /// of its result sets.
+    ///
+    /// Every set is checked, not just the primary, because a batch's primary
+    /// set is its first statement: `UPDATE widgets SET value = 2; SELECT 1`
+    /// returns the UPDATE first and the SELECT in `additional_results`.
+    fn shows_a_result(result: &QueryResult, is_script: bool) -> bool {
+        is_script
+            || result
+                .iter_result_sets()
+                .any(|set| !Self::statement_has_no_surface(set))
+    }
+
     /// Creates one result tab per result set of a multi-statement batch.
     ///
     /// The first new tab is activated so the user lands on the first
@@ -2216,6 +2251,12 @@ impl CodeDocument {
         let first_new_index = self.result_tabs.result_tabs.len();
 
         for (index, set) in result.iter_result_sets().enumerate() {
+            // A statement that returned no result set, and that the server
+            // said nothing about, is not a result to browse; it opens no tab.
+            if Self::statement_has_no_surface(set) {
+                continue;
+            }
+
             let mut single = set.clone();
             single.additional_results.clear();
 
@@ -3858,6 +3899,56 @@ mod rail_tests {
             .collect();
 
         Arc::new(QueryResult::table(columns, rows, None, Duration::ZERO))
+    }
+
+    fn columnless_result(affected_rows: Option<u64>) -> QueryResult {
+        QueryResult::table(Vec::new(), Vec::new(), affected_rows, Duration::ZERO)
+    }
+
+    /// A batch's primary set is its first statement. Suppressing on the primary
+    /// alone would throw away the result set that follows a statement, which is
+    /// what `UPDATE widgets SET value = 2; SELECT 1` returns on PostgreSQL.
+    #[test]
+    fn a_batch_whose_primary_is_a_statement_still_shows_its_result_set() {
+        let mut batch = columnless_result(Some(1));
+        batch.push_additional_result((*two_row_result()).clone());
+
+        assert!(
+            crate::code::CodeDocument::shows_a_result(&batch, false),
+            "the SELECT after the UPDATE keeps its tab"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_statements_only_shows_no_result() {
+        let mut batch = columnless_result(Some(1));
+        batch.push_additional_result(columnless_result(Some(2)));
+
+        assert!(!crate::code::CodeDocument::shows_a_result(&batch, false));
+    }
+
+    /// The grid was the only surface a server notice had. A statement that
+    /// carries one keeps it rather than losing the warning to suppression.
+    #[test]
+    fn a_statement_the_server_warned_about_keeps_a_surface() {
+        let mut warning = columnless_result(None);
+        warning.set_server_notices([dbflux_core::ServerNotice {
+            severity: "WARNING".to_string(),
+            message: "there is no transaction in progress".to_string(),
+        }]);
+
+        assert!(crate::code::CodeDocument::shows_a_result(&warning, false));
+    }
+
+    #[test]
+    fn a_silent_statement_without_a_result_set_shows_nothing() {
+        let silent = columnless_result(Some(1));
+
+        assert!(!crate::code::CodeDocument::shows_a_result(&silent, false));
+        assert!(
+            crate::code::CodeDocument::shows_a_result(&silent, true),
+            "a script keeps its surface"
+        );
     }
 
     /// Builds a code tab whose result grid shows the row inspector that follows

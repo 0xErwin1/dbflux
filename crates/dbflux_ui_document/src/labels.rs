@@ -161,6 +161,19 @@ pub(crate) fn affected_rows_label(count: u64) -> String {
     }
 }
 
+/// What a statement without a result set reports: that it ran, and how many
+/// rows it changed when the driver reports a count.
+///
+/// A driver that reports no count leaves the figure out instead of claiming
+/// zero rows.
+pub(crate) fn statement_outcome_label(affected_rows: Option<u64>) -> String {
+    let executed = dbflux_i18n::t!("document.data.grid.status.executed");
+    match affected_rows {
+        Some(count) => format!("{executed} · {}", affected_rows_label(count)),
+        None => executed.to_string(),
+    }
+}
+
 pub(crate) fn row_count_label(count: usize) -> String {
     if count == 1 {
         dbflux_i18n::t!("document.data.grid.status.rows.one", count = count)
@@ -4222,6 +4235,23 @@ mod tests {
         assert_eq!(row_count_label(2), "2 rows");
         assert_eq!(row_count_label(0), "0 rows");
         assert_eq!(row_count_label(25_000), "25,000 rows");
+    }
+
+    #[test]
+    fn statement_outcome_reports_the_count_or_leaves_it_out() {
+        assert_eq!(
+            super::statement_outcome_label(Some(1)),
+            "Statement executed · 1 row affected"
+        );
+        assert_eq!(
+            super::statement_outcome_label(Some(3)),
+            "Statement executed · 3 rows affected"
+        );
+        assert_eq!(
+            super::statement_outcome_label(None),
+            "Statement executed",
+            "a driver with no count must not claim zero rows"
+        );
     }
 
     #[test]

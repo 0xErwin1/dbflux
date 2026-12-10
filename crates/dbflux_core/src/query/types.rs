@@ -582,6 +582,17 @@ impl QueryResult {
         self.columns.len()
     }
 
+    /// Whether this result came from a statement that returned no rows to
+    /// read.
+    ///
+    /// `UPDATE`, `DELETE`, `COMMIT` and DDL arrive as a table-shaped set with
+    /// no columns and carry [`QueryResult::affected_rows`] instead of rows. A
+    /// `SELECT` that matched nothing still has its columns, so it is a result
+    /// set and never a statement result.
+    pub fn is_statement_without_result_set(&self) -> bool {
+        self.shape == QueryResultShape::Table && self.columns.is_empty()
+    }
+
     /// Returns the number of result sets in this query result, counting the
     /// primary set. Drivers that produce a single set return `1`.
     pub fn result_set_count(&self) -> usize {
@@ -676,6 +687,33 @@ mod tests {
         assert_eq!(deserialized.start_ms, 1_000_000);
         assert_eq!(deserialized.end_ms, 2_000_000);
         assert_eq!(deserialized.language, QueryLanguage::Flux);
+    }
+
+    #[test]
+    fn a_result_without_columns_is_a_statement_result() {
+        let statement =
+            QueryResult::table(Vec::new(), Vec::new(), Some(1), std::time::Duration::ZERO);
+        assert!(
+            statement.is_statement_without_result_set(),
+            "an UPDATE arrives as a table with no columns"
+        );
+
+        let empty_select = QueryResult::table(
+            vec![ColumnMeta {
+                name: "id".to_string(),
+                type_name: "integer".to_string(),
+                kind: ColumnKind::Unknown,
+                nullable: false,
+                is_primary_key: true,
+            }],
+            Vec::new(),
+            None,
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            !empty_select.is_statement_without_result_set(),
+            "a SELECT that matched nothing still returned a result set"
+        );
     }
 
     #[test]

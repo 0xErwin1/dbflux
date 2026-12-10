@@ -468,7 +468,21 @@ mod tests {
             if self.driver_cancelled.load(Ordering::SeqCst) {
                 return Err(DbError::Cancelled);
             }
-            let mut result = QueryResult::empty();
+            // A SELECT comes back with its columns. A fixture that answers
+            // with none describes a statement result, which the document
+            // reports in the status bar instead of a result tab.
+            let mut result = QueryResult::table(
+                vec![dbflux_core::ColumnMeta {
+                    name: "value".to_string(),
+                    type_name: "integer".to_string(),
+                    kind: dbflux_core::ColumnKind::Integer,
+                    nullable: true,
+                    is_primary_key: false,
+                }],
+                Vec::new(),
+                None,
+                std::time::Duration::ZERO,
+            );
             result.set_rows_truncated(self.truncate_rows.load(Ordering::SeqCst));
             Ok(result)
         }
