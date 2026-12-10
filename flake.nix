@@ -51,6 +51,14 @@
           # Source build (current behavior, compiles locally via crane).
           dbfluxSource = dbflux.buildWithCrane craneLib;
 
+          # GPUI-free headless server binary. Its derivation needs none of the
+          # display inputs the desktop build does; see nix/server.nix.
+          dbfluxServer = pkgs.callPackage ./nix/server.nix {
+            inherit craneLib;
+            version = "0.13.0-dev.0";
+            src = dbflux.fullSrc;
+          };
+
           # Prebuilt-binary build, only when an artifact exists for this system.
           hasPrebuilt = builtins.elem system prebuiltSystems;
           dbfluxBin =
@@ -77,6 +85,7 @@
             rustToolchain
             dbflux
             dbfluxSource
+            dbfluxServer
             hasPrebuilt
             dbfluxBin
             dbfluxNightly
@@ -94,6 +103,7 @@
             rustToolchain
             dbflux
             dbfluxSource
+            dbfluxServer
             hasPrebuilt
             dbfluxBin
             dbfluxNightly
@@ -160,11 +170,13 @@
           #   .dbflux          -> alias for .default
           #   .dbflux-bin      -> explicit prebuilt (only on supported systems)
           #   .dbflux-source   -> explicit source build
+          #   .dbflux-server   -> GPUI-free headless server binary
           #   .dbflux-nightly  -> rolling nightly prebuilt (pin to nightly ref)
           packages = {
             default = dbfluxDefault;
             dbflux = dbfluxDefault;
             dbflux-source = dbfluxSource;
+            dbflux-server = dbfluxServer;
           } // (if hasPrebuilt then {
             dbflux-bin = dbfluxBin;
             dbflux-nightly = dbfluxNightly;
@@ -183,6 +195,11 @@
               drv = dbfluxDefault;
               exePath = "/bin/dbflux";
             };
+
+            dbflux-server = flake-utils.lib.mkApp {
+              drv = dbfluxServer;
+              exePath = "/bin/dbflux-server";
+            };
           } // (if hasPrebuilt then {
             dbflux-nightly = flake-utils.lib.mkApp {
               drv = dbfluxNightly;
@@ -200,6 +217,7 @@
       #
       # `pkgs.dbflux`         -> prebuilt binary (fast)
       # `pkgs.dbflux-source`  -> built from source via crane
+      # `pkgs.dbflux-server`  -> GPUI-free headless server binary
       # `pkgs.dbflux-bin`     -> explicit prebuilt (only on prebuilt systems)
       # `pkgs.dbflux-nightly` -> rolling nightly prebuilt (only on prebuilt systems)
       #
@@ -221,6 +239,7 @@
           {
             dbflux = consumerPkgs.dbfluxDefault;
             dbflux-source = consumerPkgs.dbfluxSource;
+            dbflux-server = consumerPkgs.dbfluxServer;
           }
           // nixpkgs.lib.optionalAttrs hasPrebuilt {
             dbflux-nightly = consumerPkgs.dbfluxNightly;
