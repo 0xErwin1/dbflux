@@ -1615,14 +1615,27 @@ impl CodeDocument {
                     state.add_history_entry(history_entry);
                 });
 
-                self.setup_data_grid(
-                    arc_result,
-                    pending.query.clone(),
-                    pending.result_grid,
-                    pending.origin,
-                    window,
-                    cx,
-                );
+                // A statement that returned no result set has nothing to read:
+                // it opens no tab and leaves the result the user is reading the
+                // way it is, rather than replacing a visible SELECT with an
+                // empty grid. `CodeDocument::status_segments` reports its
+                // outcome in the status bar instead.
+                let shows_result = is_script || !arc_result.is_statement_without_result_set();
+
+                if shows_result {
+                    self.setup_data_grid(
+                        arc_result,
+                        pending.query.clone(),
+                        pending.result_grid,
+                        pending.origin,
+                        window,
+                        cx,
+                    );
+                } else {
+                    // Nothing consumed the request, so the next run must not
+                    // inherit it.
+                    self.result_tabs.run_in_new_tab = false;
+                }
 
                 #[cfg(feature = "telemetry")]
                 if usage_current
@@ -1642,7 +1655,7 @@ impl CodeDocument {
                     }
                 }
 
-                if self.layout == SqlQueryLayout::EditorOnly {
+                if shows_result && self.layout == SqlQueryLayout::EditorOnly {
                     self.layout = SqlQueryLayout::Split;
                 }
 
@@ -1658,7 +1671,7 @@ impl CodeDocument {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
-                if !input_focused {
+                if shows_result && !input_focused {
                     self.focus_mode = SqlQueryFocus::Results;
                 }
 
@@ -1965,6 +1978,12 @@ impl CodeDocument {
         let first_new_index = self.result_tabs.result_tabs.len();
 
         for (index, set) in result.iter_result_sets().enumerate() {
+            // A statement that returned no result set is not a result to
+            // browse; it opens no tab of its own.
+            if set.is_statement_without_result_set() {
+                continue;
+            }
+
             let mut single = set.clone();
             single.additional_results.clear();
 

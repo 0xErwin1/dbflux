@@ -118,11 +118,9 @@ impl DataGridPanel {
             return None;
         }
 
-        let executed = dbflux_i18n::t!("document.data.grid.status.executed");
-        Some(match self.result.affected_rows {
-            Some(count) => format!("{executed} · {}", crate::labels::affected_rows_label(count)),
-            None => executed,
-        })
+        Some(crate::labels::statement_outcome_label(
+            self.result.affected_rows,
+        ))
     }
 
     /// The footer's row figure: the rows a statement without columns
@@ -168,8 +166,7 @@ impl DataGridPanel {
     /// `UPDATE` or `COMMIT` that returned no result set.
     fn is_statement_without_result_set(&self) -> bool {
         matches!(self.source, DataSource::QueryResult { .. })
-            && self.result.shape == dbflux_core::QueryResultShape::Table
-            && self.result.columns.is_empty()
+            && self.result.is_statement_without_result_set()
     }
 
     /// The footer's row count. A result the row limit cut short says it holds

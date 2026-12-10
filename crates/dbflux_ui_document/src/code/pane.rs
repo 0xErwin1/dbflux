@@ -13,18 +13,57 @@ use gpui::{App, Entity, IntoElement};
 
 impl CodeDocument {
     /// Status-bar segment of the editor: the text encoding and the cursor
-    /// position, 1-based ("UTF-8 · Ln 16, Col 23").
+    /// position, 1-based ("UTF-8 · Ln 16, Col 23"), followed by the outcome of
+    /// the last run when it was a statement that returned no result set.
     pub fn status_segments(&self, cx: &App) -> Vec<StatusSegment> {
         let position = self.editor.input_state.read(cx).cursor_position();
 
-        vec![StatusSegment {
+        let mut segments = vec![StatusSegment {
             text: format!(
                 "UTF-8 \u{b7} {}",
                 crate::object_text::cursor_label(position)
             )
             .into(),
             tooltip: None,
-        }]
+        }];
+
+        if let Some(outcome) = self.statement_outcome() {
+            segments.push(StatusSegment {
+                text: outcome.into(),
+                tooltip: None,
+            });
+        }
+
+        segments
+    }
+
+    /// The outcome of the last finished execution when its last statement
+    /// was a query that returned no result set ("Statement executed · 1 row
+    /// affected").
+    ///
+    /// Such a statement opens no result tab, so the status bar is where it
+    /// reports what it did. Deriving it from the execution record means the
+    /// next run that shows a result set clears it. A batch's primary set is
+    /// its first statement, so a trailing statement without a result set is
+    /// looked up in the batch's sets rather than the primary.
+    fn statement_outcome(&self) -> Option<String> {
+        let record = self
+            .execution
+            .execution_history
+            .iter()
+            .rev()
+            .find(|record| record.finished_at.is_some())?;
+
+        if record.is_script {
+            return None;
+        }
+
+        let result = record.result.as_ref()?;
+        result
+            .iter_result_sets()
+            .last()
+            .filter(|set| set.is_statement_without_result_set())
+            .map(|set| crate::labels::statement_outcome_label(set.affected_rows))
     }
 
     /// Wrap a typed `Entity<CodeDocument>` in a `PaneHandle`.
@@ -644,5 +683,104 @@ mod tests {
                 .map(|pending| pending.suppress)
         });
         assert_eq!(suppress, Some(true), "the dialog stays open, box checked");
+    }
+
+    /// A statement that returned no result set opens no result tab, so the
+    /// status bar is where the document reports what it did.
+    #[gpui::test]
+    fn the_status_bar_reports_a_statement_outcome(cx: &mut TestAppContext) {
+        let (document, window) = open_sql_document(cx);
+
+        window.update(|_, cx| {
+            document.update(cx, |document, _| {
+                document
+                    .execution
+                    .execution_history
+                    .push(crate::code::ExecutionRecord {
+                        id: uuid::Uuid::new_v4(),
+                        started_at: std::time::Instant::now(),
+                        finished_at: Some(std::time::Instant::now()),
+                        result: Some(std::sync::Arc::new(dbflux_core::QueryResult::table(
+                            Vec::new(),
+                            Vec::new(),
+                            Some(1),
+                            std::time::Duration::ZERO,
+                        ))),
+                        error: None,
+                        rows_affected: Some(1),
+                        is_script: false,
+                    });
+            });
+        });
+
+        let segments = window.update(|_, cx| document.read(cx).status_segments(cx));
+        let texts: Vec<String> = segments
+            .iter()
+            .map(|segment| format!("{}", segment.text))
+            .collect();
+
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Statement executed \u{b7} 1 row affected"),
+            "{texts:?}"
+        );
+    }
+
+    /// A batch that pairs a row-returning statement with one that returns no
+    /// result set reports the latter's outcome too: the SELECT is the primary
+    /// result set and the UPDATE rides in `additional_results`, so reading
+    /// only the primary would miss it.
+    #[gpui::test]
+    fn the_status_bar_reports_a_batch_statement_outcome(cx: &mut TestAppContext) {
+        let (document, window) = open_sql_document(cx);
+
+        window.update(|_, cx| {
+            document.update(cx, |document, _| {
+                let mut result = dbflux_core::QueryResult::table(
+                    vec![dbflux_core::ColumnMeta {
+                        name: "id".to_string(),
+                        type_name: "INTEGER".to_string(),
+                        kind: dbflux_core::ColumnKind::Integer,
+                        nullable: false,
+                        is_primary_key: true,
+                    }],
+                    Vec::new(),
+                    None,
+                    std::time::Duration::ZERO,
+                );
+                result.push_additional_result(dbflux_core::QueryResult::table(
+                    Vec::new(),
+                    Vec::new(),
+                    Some(1),
+                    std::time::Duration::ZERO,
+                ));
+                document
+                    .execution
+                    .execution_history
+                    .push(crate::code::ExecutionRecord {
+                        id: uuid::Uuid::new_v4(),
+                        started_at: std::time::Instant::now(),
+                        finished_at: Some(std::time::Instant::now()),
+                        result: Some(std::sync::Arc::new(result)),
+                        error: None,
+                        rows_affected: Some(1),
+                        is_script: false,
+                    });
+            });
+        });
+
+        let segments = window.update(|_, cx| document.read(cx).status_segments(cx));
+        let texts: Vec<String> = segments
+            .iter()
+            .map(|segment| format!("{}", segment.text))
+            .collect();
+
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Statement executed \u{b7} 1 row affected"),
+            "{texts:?}"
+        );
     }
 }
