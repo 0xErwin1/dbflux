@@ -737,7 +737,7 @@ impl CodeDocument {
     /// How the environment gates classify `query` on `conn_id`: the same
     /// classification as the read-only gate. `None` when the connection is not
     /// connected.
-    fn environment_classification(
+    pub(super) fn environment_classification(
         &self,
         conn_id: Uuid,
         query: &str,
@@ -1348,10 +1348,11 @@ impl CodeDocument {
             Some(pending) => match pending.typed.as_ref() {
                 None => None,
                 Some(typed) => {
-                    let Some(confirmation) = TypedConfirmation::confirm(
+                    let Some(confirmation) = TypedConfirmation::from_input(
                         &typed.connection_name,
-                        &typed.typed_text(cx),
+                        &typed.input,
                         pending.query.clone(),
+                        cx,
                     ) else {
                         return;
                     };
@@ -5646,6 +5647,16 @@ mod auto_refresh_tests {
         assert_eq!(executed(&driver).len(), 1);
     }
 
+    /// The confirmation a dialog gives for `subject` once "shop-prod" was typed.
+    fn typed_for(subject: &str) -> TypedConfirmation {
+        TypedConfirmation::from_dialog(
+            "shop-prod",
+            &dbflux_components::modals::TypedEntry::for_test("shop-prod"),
+            subject,
+        )
+        .expect("matching name")
+    }
+
     fn run_last_gate(
         window: &mut VisualTestContext,
         document: &Entity<CodeDocument>,
@@ -5700,8 +5711,7 @@ mod auto_refresh_tests {
             UPDATE_USERS,
             EnvironmentRule::TypedConfirmation,
         );
-        let other = TypedConfirmation::confirm("shop-prod", "shop-prod", "UPDATE users SET x = 1")
-            .expect("matching name");
+        let other = typed_for("UPDATE users SET x = 1");
 
         run_last_gate(window, &document, Some(other), UPDATE_USERS);
 
@@ -5717,8 +5727,7 @@ mod auto_refresh_tests {
             UPDATE_USERS,
             EnvironmentRule::TypedConfirmation,
         );
-        let token = TypedConfirmation::confirm("shop-prod", "shop-prod", UPDATE_USERS)
-            .expect("matching name");
+        let token = typed_for(UPDATE_USERS);
 
         run_last_gate(window, &document, Some(token), UPDATE_USERS);
 
@@ -5734,14 +5743,92 @@ mod auto_refresh_tests {
             UPDATE_USERS,
             EnvironmentRule::TypedConfirmation,
         );
-        let token = TypedConfirmation::confirm("shop-prod", "shop-prod", UPDATE_USERS)
-            .expect("matching name");
+        let token = typed_for(UPDATE_USERS);
         run_last_gate(window, &document, Some(token), UPDATE_USERS);
         assert_eq!(executed(&driver).len(), 1);
 
         run_last_gate(window, &document, None, UPDATE_USERS);
 
         assert_eq!(executed(&driver).len(), 1, "the second run is refused");
+    }
+
+    fn dialog_title(window: &mut VisualTestContext, document: &Entity<CodeDocument>) -> String {
+        window.update(|_, cx| {
+            document.update(cx, |document, cx| {
+                let pending = document.pending.dangerous_query.as_ref().expect("a dialog");
+                document.typed_dialog_title(pending, cx)
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn a_typed_statement_that_changes_the_data_is_titled_as_a_data_change(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+
+        run_query(window, &document);
+
+        assert_eq!(dialog_title(window, &document), "Confirm data change");
+    }
+
+    #[gpui::test]
+    fn a_typed_statement_that_changes_the_schema_is_titled_as_a_schema_change(
+        cx: &mut TestAppContext,
+    ) {
+        for statement in [
+            "CREATE TABLE t (id integer)",
+            "CREATE INDEX i ON users (id)",
+        ] {
+            let driver = FakeDriver::new(DbKind::SQLite);
+            let (document, _toasts, window) =
+                open_typed(cx, &driver, statement, EnvironmentRule::TypedConfirmation);
+
+            run_query(window, &document);
+
+            assert!(typed_prompt_is_open(window, &document), "{statement}");
+            assert_eq!(
+                dialog_title(window, &document),
+                "Confirm schema change",
+                "{statement}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn changing_the_connection_closes_the_typed_dialog_and_drops_its_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_typed(
+            cx,
+            &driver,
+            UPDATE_USERS,
+            EnvironmentRule::TypedConfirmation,
+        );
+        run_query(window, &document);
+        assert!(typed_prompt_is_open(window, &document));
+        window.update(|_, cx| {
+            document.update(cx, |document, _| {
+                document.execution.typed_confirmation = Some(typed_for(UPDATE_USERS));
+            })
+        });
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                let other = dbflux_components::controls::DropdownItem::new(
+                    uuid::Uuid::new_v4().to_string(),
+                );
+                document.on_connection_changed(&other, window, cx);
+            })
+        });
+
+        assert!(!has_pending_dangerous_query(window, &document));
+        assert!(window.update(|_, cx| document.read(cx).execution.typed_confirmation.is_none()));
     }
 
     fn dialog_notice(

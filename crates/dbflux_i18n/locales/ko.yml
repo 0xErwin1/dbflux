@@ -1570,6 +1570,7 @@ document:
       cancel: 취소
       run_anyway: 그래도 실행
       typed_title: "데이터 변경 확인"
+      typed_title_schema: "스키마 변경 확인"
       typed_body: "이 문은 %{connection}의 데이터를 변경합니다."
       typed_label: "확인하려면 %{name}을(를) 입력하세요"
       typed_placeholder: "연결 이름"

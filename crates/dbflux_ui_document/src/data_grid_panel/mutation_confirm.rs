@@ -270,6 +270,26 @@ pub(crate) fn format_value(value: &Value) -> String {
 }
 
 impl DataGridPanel {
+    /// The environment tag and rule line of the typed confirmation about to
+    /// open, or `None` when the dialog is not the environment rule's.
+    pub(super) fn typed_confirmation_environment(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<dbflux_components::modals::MutationConfirmEnvironment> {
+        let pending = self.pending_mutation_exec.as_ref()?;
+        pending.typed_connection_name.as_ref()?;
+
+        let notice = dbflux_ui_base::environment_gate::environment_notice(
+            self.app_state.read(cx),
+            pending.profile_id,
+        )?;
+
+        Some(dbflux_components::modals::MutationConfirmEnvironment {
+            definition: notice.definition,
+            rule_line: notice.rule_line,
+        })
+    }
+
     /// Applies the connection's environment safety rule to `spec` and returns
     /// whether it may go on. A refused or queued mutation has already been
     /// reported to the user.
@@ -596,17 +616,24 @@ impl DataGridPanel {
         };
 
         // The confirmation may have been open while the rule changed. The
-        // typed dialog only reports Confirmed once the connection name
-        // matches, and that is what the token records: it covers this
-        // mutation alone, so a run that never went through the dialog does
-        // not pass.
-        let confirmation = pending.typed_connection_name.as_deref().and_then(|name| {
-            dbflux_ui_base::environment_gate::TypedConfirmation::confirm(
-                name,
-                name,
-                mutation_subject(&pending.spec),
-            )
-        });
+        // token is made from the text the hard dialog captured when it
+        // confirmed, and covers this mutation alone, so a run that never went
+        // through the typed dialog does not pass.
+        let captured = self
+            .mutation_confirm
+            .mutation_confirm_hard
+            .update(cx, |modal, _| modal.take_confirmed_entry());
+        let confirmation = pending
+            .typed_connection_name
+            .as_deref()
+            .zip(captured.as_ref())
+            .and_then(|(name, captured)| {
+                dbflux_ui_base::environment_gate::TypedConfirmation::from_dialog(
+                    name,
+                    captured,
+                    mutation_subject(&pending.spec),
+                )
+            });
         match self.environment_rule_allows_mutation(
             pending.profile_id,
             &pending.spec,

@@ -33,8 +33,8 @@ pub use import_dashboard::{
 pub use json_report_preview::{JsonReportPreviewRequest, ModalJsonReportPreview};
 pub use modal::{MODAL_KEY_CONTEXT, Modal, ModalFocus, ModalVariant};
 pub use mutation_confirm::{
-    ModalMutationConfirm, ModalMutationConfirmHard, MutationConfirmHardRequest,
-    MutationConfirmOutcome, MutationConfirmRequest,
+    ModalMutationConfirm, ModalMutationConfirmHard, MutationConfirmEnvironment,
+    MutationConfirmHardRequest, MutationConfirmOutcome, MutationConfirmRequest, TypedEntry,
 };
 pub use parts::{
     inline_code, modal_code, modal_field, modal_form_row, modal_frame, modal_hint, modal_lead,

@@ -1570,6 +1570,7 @@ document:
       cancel: Cancel
       run_anyway: Run Anyway
       typed_title: "Confirm data change"
+      typed_title_schema: "Confirm schema change"
       typed_body: "This statement changes data on %{connection}."
       typed_label: "Type %{name} to confirm"
       typed_placeholder: "Connection name"

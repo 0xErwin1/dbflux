@@ -1570,6 +1570,7 @@ document:
       cancel: 取消
       run_anyway: 仍要执行
       typed_title: "确认数据更改"
+      typed_title_schema: "确认架构更改"
       typed_body: "该语句会修改 %{connection} 上的数据。"
       typed_label: "输入 %{name} 以确认"
       typed_placeholder: "连接名称"

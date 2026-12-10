@@ -1570,6 +1570,7 @@ document:
       cancel: Cancelar
       run_anyway: Ejecutar de todos modos
       typed_title: "Confirmar cambio de datos"
+      typed_title_schema: "Confirmar cambio de esquema"
       typed_body: "Esta sentencia modifica datos en %{connection}."
       typed_label: "Escribe %{name} para confirmar"
       typed_placeholder: "Nombre de la conexión"

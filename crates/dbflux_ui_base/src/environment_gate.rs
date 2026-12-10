@@ -21,17 +21,36 @@ use crate::user_error::{ErrorKind, UserFacingError, report_error};
 ///
 /// A gate lets a `ConfirmTyped` operation through only with a token that
 /// covers it, so the confirmation is enforced where the operation executes and
-/// not only by the dialog's button. The only way to get one is
-/// [`TypedConfirmation::confirm`] with text that matches.
+/// not only by the dialog's button. A token is made only from text a dialog
+/// captured ([`Self::from_dialog`], [`Self::from_input`]), never from a
+/// string the caller supplies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedConfirmation {
     subject: String,
 }
 
 impl TypedConfirmation {
-    /// The token for `subject` (the statement or mutation being confirmed), or
-    /// `None` unless `typed` is exactly `expected`.
-    pub fn confirm(expected: &str, typed: &str, subject: impl Into<String>) -> Option<Self> {
+    /// The token for `subject` (the statement or mutation being confirmed),
+    /// or `None` unless the hard dialog captured exactly `expected`.
+    pub fn from_dialog(
+        expected: &str,
+        captured: &dbflux_components::modals::TypedEntry,
+        subject: impl Into<String>,
+    ) -> Option<Self> {
+        Self::matching(expected, captured.as_str(), subject)
+    }
+
+    /// [`Self::from_dialog`] for a dialog that keeps its field as an input.
+    pub fn from_input(
+        expected: &str,
+        input: &Entity<dbflux_components::controls::InputState>,
+        subject: impl Into<String>,
+        cx: &App,
+    ) -> Option<Self> {
+        Self::matching(expected, input.read(cx).value().as_ref(), subject)
+    }
+
+    fn matching(expected: &str, typed: &str, subject: impl Into<String>) -> Option<Self> {
         typed_text_matches(expected, typed).then(|| Self {
             subject: subject.into(),
         })
@@ -342,29 +361,40 @@ pub fn connection_name(state: &dbflux_app::AppState, profile_id: Uuid) -> Option
 }
 
 /// The line a confirmation shows about the rule: "<Env> rule: <Rule>" when
-/// the environment has one, the connection's own rule when only that applies,
-/// and "<Env> has no safety rule." otherwise.
+/// the environment has one, followed by "Connection rule: <Rule>" when the
+/// connection overrides it with another rule; the connection's own rule when
+/// only that applies, and "<Env> has no safety rule." otherwise.
 pub fn environment_rule_line(
     definition: &EnvironmentDefinition,
     connection_rule: Option<EnvironmentRule>,
 ) -> String {
     let environment = environment_name(definition);
 
+    let connection_line = connection_rule
+        .filter(|rule| *rule != EnvironmentRule::None && *rule != definition.rule)
+        .map(|rule| {
+            dbflux_i18n::t!(
+                "environment_safety.connection_rule_line",
+                rule = rule_label(rule)
+            )
+        });
+
     if definition.rule != EnvironmentRule::None {
-        return dbflux_i18n::t!(
+        let environment_line = dbflux_i18n::t!(
             "environment_safety.environment_rule_line",
             environment = environment,
             rule = rule_label(definition.rule)
         );
+
+        return match connection_line {
+            Some(connection_line) => format!("{environment_line} · {connection_line}"),
+            None => environment_line,
+        };
     }
 
-    match connection_rule.filter(|rule| *rule != EnvironmentRule::None) {
-        Some(rule) => dbflux_i18n::t!(
-            "environment_safety.connection_rule_line",
-            rule = rule_label(rule)
-        ),
-        None => dbflux_i18n::t!("environment_safety.no_rule_line", environment = environment),
-    }
+    connection_line.unwrap_or_else(|| {
+        dbflux_i18n::t!("environment_safety.no_rule_line", environment = environment)
+    })
 }
 
 #[cfg(feature = "mcp")]
@@ -457,24 +487,29 @@ mod tests {
     use super::*;
     use dbflux_core::{ConnectionEnvironment, EnvironmentCatalog, EnvironmentTone};
 
+    fn entry(text: &str) -> dbflux_components::modals::TypedEntry {
+        dbflux_components::modals::TypedEntry::for_test(text)
+    }
+
     #[test]
     fn only_an_exact_match_of_the_connection_name_confirms() {
-        assert!(TypedConfirmation::confirm("shop-prod", "shop-prod", "q").is_some());
+        assert!(TypedConfirmation::from_dialog("shop-prod", &entry("shop-prod"), "q").is_some());
         for typed in ["", "shop-pro", "shop-prod ", "SHOP-PROD", "shop-pg"] {
             assert!(
-                TypedConfirmation::confirm("shop-prod", typed, "q").is_none(),
+                TypedConfirmation::from_dialog("shop-prod", &entry(typed), "q").is_none(),
                 "{typed:?} must not confirm"
             );
         }
         assert!(
-            TypedConfirmation::confirm("", "", "q").is_none(),
+            TypedConfirmation::from_dialog("", &entry(""), "q").is_none(),
             "an empty name cannot be confirmed by typing nothing"
         );
     }
 
     #[test]
     fn a_confirmation_covers_only_its_own_statement() {
-        let token = TypedConfirmation::confirm("a", "a", "DELETE FROM t").expect("match");
+        let token =
+            TypedConfirmation::from_dialog("a", &entry("a"), "DELETE FROM t").expect("match");
 
         assert!(token.covers("DELETE FROM t"));
         assert!(!token.covers("DELETE FROM u"));
@@ -519,6 +554,16 @@ mod tests {
         );
         assert_eq!(
             environment_rule_line(production, Some(EnvironmentRule::ReadOnly)),
+            "Production rule: Warn only · Connection rule: Read-only",
+            "a connection override that changes the rule is named"
+        );
+        assert_eq!(
+            environment_rule_line(production, Some(EnvironmentRule::WarnOnly)),
+            "Production rule: Warn only",
+            "an override equal to the environment's rule adds nothing"
+        );
+        assert_eq!(
+            environment_rule_line(production, Some(EnvironmentRule::None)),
             "Production rule: Warn only"
         );
     }
@@ -555,6 +600,7 @@ mod tests {
             "environment_safety.connection_rule_line",
             "environment_safety.no_rule_line",
             "document.code.dangerous_query.typed_title",
+            "document.code.dangerous_query.typed_title_schema",
             "document.code.dangerous_query.typed_body",
             "document.code.dangerous_query.typed_label",
             "document.code.dangerous_query.typed_placeholder",

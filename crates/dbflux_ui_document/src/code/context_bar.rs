@@ -851,7 +851,7 @@ impl CodeDocument {
 
     // === Event handlers for context changes ===
 
-    fn on_connection_changed(
+    pub(super) fn on_connection_changed(
         &mut self,
         item: &DropdownItem,
         window: &mut Window,
@@ -861,6 +861,13 @@ impl CodeDocument {
             log::warn!("Invalid connection id in dropdown: {}", item.value.as_ref());
             return;
         };
+
+        // A confirmation was asked for the connection that was selected, and
+        // its typed name is that connection's: it never carries over.
+        if self.pending.dangerous_query.take().is_some() {
+            self.dangerous_query_focus.restore(cx);
+        }
+        self.execution.typed_confirmation = None;
 
         self.invalidate_execution_session(cx);
         self.source.exec_ctx.connection_id = Some(new_conn_id);

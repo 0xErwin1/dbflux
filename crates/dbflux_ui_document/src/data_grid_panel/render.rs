@@ -490,10 +490,11 @@ impl DataGridPanel {
                         });
                 }
                 PendingMutationModal::Hard(req) => {
+                    let environment = self.typed_confirmation_environment(cx);
                     self.mutation_confirm
                         .mutation_confirm_hard
                         .update(cx, |modal, cx| {
-                            modal.open(req, window, cx);
+                            modal.open_in_environment(req, environment, window, cx);
                         });
                 }
             }

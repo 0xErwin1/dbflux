@@ -79,7 +79,10 @@ fn request(window: &mut VisualTestContext, panel: &gpui::Entity<DataGridPanel>, 
         MutationKind::Delete
     } else {
         MutationKind::Update {
-            assignments: Vec::new(),
+            assignments: vec![dbflux_core::Assignment {
+                column: "name".to_string(),
+                value: dbflux_core::AssignmentValue::Null,
+            }],
         }
     };
     let spec = dbflux_core::VisualMutationSpec {
@@ -276,15 +279,80 @@ fn cancelling_the_typed_confirmation_runs_nothing(cx: &mut TestAppContext) {
     );
 }
 
+/// Types `text` into the open typed dialog and confirms it, as a person does.
+fn type_and_confirm(
+    window: &mut VisualTestContext,
+    panel: &gpui::Entity<DataGridPanel>,
+    text: &str,
+) {
+    window.simulate_input(text);
+    window.update(|_, cx| {
+        let hard = panel
+            .read(cx)
+            .mutation_confirm
+            .mutation_confirm_hard
+            .clone();
+        hard.update(cx, |modal, cx| modal.confirm(cx));
+    });
+    window.run_until_parked();
+}
+
+#[gpui::test]
+fn the_typed_dialog_of_a_visual_mutation_shows_the_environment_tag_and_rule(
+    cx: &mut TestAppContext,
+) {
+    with_panel(
+        cx,
+        EnvironmentRule::TypedConfirmation,
+        |window, _, panel, _| {
+            request(window, panel, false);
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+
+            assert!(
+                window
+                    .debug_bounds("mutation-hard-environment-tag")
+                    .is_some(),
+                "the tag is drawn in the dialog"
+            );
+            assert!(
+                window
+                    .debug_bounds("mutation-hard-environment-rule")
+                    .is_some()
+            );
+            assert!(confirmation_is_pending(window, panel));
+        },
+    );
+}
+
+#[gpui::test]
+fn a_plain_confirmation_of_a_typed_visual_mutation_is_refused(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::TypedConfirmation,
+        |window, _, panel, executions| {
+            request(window, panel, false);
+
+            confirm(window, panel, true);
+
+            assert_eq!(mutations_run(executions), 0, "nothing was typed");
+            assert!(showed(window, "environment_safety.confirmation_missing"));
+        },
+    );
+}
+
 #[gpui::test]
 fn a_confirmed_typed_visual_mutation_runs_without_asking_again(cx: &mut TestAppContext) {
     with_panel(
         cx,
         EnvironmentRule::TypedConfirmation,
-        |window, _, panel, executions| {
-            request(window, panel, true);
+        |window, app_state, panel, executions| {
+            request(window, panel, false);
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
 
-            confirm(window, panel, true);
+            let name = panel_connection_name(window, app_state);
+            type_and_confirm(window, panel, &name);
             wait_for_mutation(window, executions);
 
             assert!(nothing_pending(window, panel));

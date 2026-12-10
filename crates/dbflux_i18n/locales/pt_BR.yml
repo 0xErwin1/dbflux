@@ -1567,6 +1567,7 @@ document:
       cancel: Cancelar
       run_anyway: Executar mesmo assim
       typed_title: "Confirmar alteração de dados"
+      typed_title_schema: "Confirmar alteração de esquema"
       typed_body: "Esta instrução altera dados em %{connection}."
       typed_label: "Digite %{name} para confirmar"
       typed_placeholder: "Nome da conexão"

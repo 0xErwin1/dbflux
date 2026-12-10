@@ -1094,6 +1094,28 @@ impl CodeDocument {
         )
     }
 
+    /// The title of the dialog that confirms a statement only because its
+    /// environment asks for typing the connection name: a statement that
+    /// changes the schema says so instead of "data change".
+    pub(super) fn typed_dialog_title(
+        &self,
+        pending: &PendingDangerousQuery,
+        cx: &Context<Self>,
+    ) -> String {
+        use dbflux_core::ExecutionClassification::{Admin, AdminDestructive, AdminSafe};
+
+        let changes_schema = self
+            .connection_id
+            .and_then(|conn_id| self.environment_classification(conn_id, &pending.query, cx))
+            .is_some_and(|class| matches!(class, AdminSafe | Admin | AdminDestructive));
+
+        if changes_schema {
+            dbflux_i18n::t!("document.code.dangerous_query.typed_title_schema")
+        } else {
+            dbflux_i18n::t!("document.code.dangerous_query.typed_title")
+        }
+    }
+
     fn render_dangerous_query_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let entity_run = cx.entity().clone();
         let entity_cancel = cx.entity().clone();
@@ -1119,8 +1141,8 @@ impl CodeDocument {
                 crate::labels::dangerous_query_title(*kind),
                 crate::labels::dangerous_query_body(*kind),
             ),
-            Some(_) => (
-                dbflux_i18n::t!("document.code.dangerous_query.typed_title"),
+            Some(pending) => (
+                self.typed_dialog_title(pending, cx),
                 dbflux_i18n::t!(
                     "document.code.dangerous_query.typed_body",
                     connection = typed
