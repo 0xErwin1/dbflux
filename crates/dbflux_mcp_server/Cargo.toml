@@ -53,8 +53,10 @@ dbflux_driver_duckdb = { workspace = true, optional = true }
 dbflux_aws = { workspace = true, optional = true }
 dbflux_ssm = { workspace = true, optional = true }
 
-# MCP SDK
-rmcp = { version = "2.0.0", features = ["server", "macros", "transport-io"] }
+# MCP SDK. `transport-async-rw` is what lets the daemon serve the same handler
+# over the agent socket instead of stdio: rmcp's transport only needs an
+# `AsyncRead`/`AsyncWrite` pair.
+rmcp = { version = "2.0.0", features = ["server", "macros", "transport-io", "transport-async-rw"] }
 schemars = "1.0"
 
 # Serialization

@@ -100,9 +100,44 @@ pub enum DaemonSocketError {
         path: PathBuf,
         listener_path: Option<PathBuf>,
     },
+    AdoptedSocketNotStream {
+        path: PathBuf,
+        socket_type: libc::c_int,
+    },
+    AdoptedSocketNotListening {
+        path: PathBuf,
+    },
+    AdoptedSocketOptionsUnavailable {
+        path: PathBuf,
+        source: io::Error,
+    },
     AdoptedSocketSetupFailed {
         path: PathBuf,
         source: io::Error,
+    },
+    ListenPidInvalid {
+        value: Option<String>,
+    },
+    ListenPidMismatch {
+        listen_pid: u32,
+        process_pid: u32,
+    },
+    ListenFdsInvalid {
+        value: Option<String>,
+    },
+    ListenFdNamesMissing,
+    ListenFdNamesMismatch {
+        descriptors: usize,
+        names: usize,
+    },
+    InvalidInheritedSocketName {
+        name: String,
+    },
+    DuplicateInheritedSocketName {
+        name: String,
+    },
+    InheritedSocketMissing {
+        name: String,
     },
     AcceptFailed {
         path: PathBuf,
@@ -283,11 +318,71 @@ impl fmt::Display for DaemonSocketError {
                     path.display()
                 ),
             },
+            Self::AdoptedSocketNotStream { path, socket_type } => write!(
+                formatter,
+                "cannot adopt {}: the descriptor is socket type {socket_type} instead of a \
+                 stream ({})",
+                path.display(),
+                libc::SOCK_STREAM
+            ),
+            Self::AdoptedSocketNotListening { path } => write!(
+                formatter,
+                "cannot adopt {}: the descriptor is a stream socket that is not listening",
+                path.display()
+            ),
+            Self::AdoptedSocketOptionsUnavailable { path, source } => write!(
+                formatter,
+                "cannot read the socket options of the adopted descriptor for {}: {source}",
+                path.display()
+            ),
             Self::AdoptedSocketSetupFailed { path, source } => write!(
                 formatter,
                 "cannot hand the adopted socket {} to the runtime: {source}",
                 path.display()
             ),
+            Self::ListenPidInvalid { value } => match value {
+                Some(value) => write!(formatter, "LISTEN_PID='{value}' is not a process id"),
+                None => write!(
+                    formatter,
+                    "LISTEN_PID is not set, so the inherited descriptors cannot belong to this \
+                     process"
+                ),
+            },
+            Self::ListenPidMismatch {
+                listen_pid,
+                process_pid,
+            } => write!(
+                formatter,
+                "LISTEN_PID is {listen_pid} but this process is pid {process_pid}, so the inherited \
+                 descriptors are refused"
+            ),
+            Self::ListenFdsInvalid { value } => match value {
+                Some(value) => write!(formatter, "LISTEN_FDS='{value}' is not a descriptor count"),
+                None => write!(
+                    formatter,
+                    "LISTEN_FDS is not set, so no descriptor was inherited"
+                ),
+            },
+            Self::ListenFdNamesMissing => write!(
+                formatter,
+                "LISTEN_FDNAMES is not set, so the inherited descriptors cannot be selected by name"
+            ),
+            Self::ListenFdNamesMismatch { descriptors, names } => write!(
+                formatter,
+                "LISTEN_FDS announces {descriptors} descriptors but LISTEN_FDNAMES names {names}"
+            ),
+            Self::InvalidInheritedSocketName { name } => write!(
+                formatter,
+                "LISTEN_FDNAMES contains an empty or padded name ('{name}'), which cannot be \
+                 selected"
+            ),
+            Self::DuplicateInheritedSocketName { name } => write!(
+                formatter,
+                "LISTEN_FDNAMES names '{name}' more than once, so selecting it is ambiguous"
+            ),
+            Self::InheritedSocketMissing { name } => {
+                write!(formatter, "no inherited descriptor is named '{name}'")
+            }
             Self::AcceptFailed { path, source } => write!(
                 formatter,
                 "cannot accept a connection on socket {}: {source}",
@@ -342,6 +437,7 @@ impl Error for DaemonSocketError {
             | Self::SocketBindFailed { source, .. }
             | Self::SocketModeFailed { source, .. }
             | Self::SocketGroupChangeFailed { source, .. }
+            | Self::AdoptedSocketOptionsUnavailable { source, .. }
             | Self::AdoptedSocketSetupFailed { source, .. }
             | Self::AcceptFailed { source, .. }
             | Self::PeerCredentialsUnavailable { source, .. }

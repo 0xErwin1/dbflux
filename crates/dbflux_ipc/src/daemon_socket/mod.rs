@@ -58,12 +58,17 @@
 //! 4. [`connect_daemon_socket`] verifies the server's uid on the client side and
 //!    drops the stream on a mismatch.
 
+mod activation;
 mod directory;
 mod error;
 mod identity;
 mod listener;
 mod peer;
 
+pub use activation::{
+    AGENT_SOCKET_NAME, FIRST_INHERITED_FD, InheritedSockets, inherited_sockets,
+    take_inherited_agent_listener,
+};
 pub use directory::{SocketDirectory, SocketDirectoryPolicy, verify_socket_directory};
 pub use error::DaemonSocketError;
 pub use identity::UidIdentityMap;
@@ -72,7 +77,9 @@ pub use listener::{
     SOCKET_FILE_MODE, adopt_daemon_listener, bind_daemon_listener, socket_file_path,
     validate_socket_name,
 };
-pub use peer::{AcceptOutcome, PeerConnection, PeerPolicy, PeerRefusal, connect_daemon_socket};
+pub use peer::{
+    AcceptOutcome, PeerConnection, PeerPolicy, PeerRefusal, connect_daemon_socket, current_uid,
+};
 
 #[cfg(test)]
 mod tests;

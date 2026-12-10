@@ -2693,6 +2693,7 @@ mod alter_table_integration_tests {
             detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
             secret_manager: Arc::new(SecretManager::new(Box::new(NoopSecretStore))),
             mcp_enabled_by_default: true,
+            hooks_enabled: true,
             profile_store_path: None,
         }
     }

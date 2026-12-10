@@ -2,19 +2,26 @@
 //!
 //! Parsing and command execution belong to `dbflux_cli`, which owns the argument
 //! shapes and runs `query`, `run`, `export` and `mcp` without a window. This
-//! crate only gives them a binary of their own, so a server or a container image
-//! never links GPUI, a display server or a font stack. The dependency contract
+//! crate gives them a binary of their own, so a server or a container image never
+//! links GPUI, a display server or a font stack, and it adds the one command the
+//! desktop binary has no use for: the long-lived daemon. The dependency contract
 //! is checked by `scripts/lint.py server-deps`.
 
 pub mod args;
+pub mod daemon;
 
 use clap::Parser;
 use dbflux_cli::{Command, Dispatch, Runnable};
 
-pub use args::ServerCli;
+pub use args::{DaemonArgs, ServerCli, ServerCommand};
 
-/// Runs a parsed command and returns the exit code the process exits with.
-pub fn run(command: Command) -> i32 {
+/// Runs a parsed invocation and returns the exit code the process exits with.
+pub fn run(command: ServerCommand) -> i32 {
+    command.run()
+}
+
+/// Runs one of the commands `dbflux_cli` owns.
+pub(crate) fn run_headless(command: Command) -> i32 {
     match command.run() {
         Dispatch::Exit(code) => code,
         // `dbflux_cli::Command` has no GUI arm: launching or focusing the

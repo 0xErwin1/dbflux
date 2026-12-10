@@ -81,6 +81,7 @@ pub(crate) fn create_test_state() -> ServerState {
             dbflux_core::NoopSecretStore,
         ))),
         mcp_enabled_by_default: true,
+        hooks_enabled: true,
         profile_store_path: None,
     }
 }
