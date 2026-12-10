@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 
 /// Every refusal of the daemon socket layer names the path and the problem it
@@ -113,6 +114,17 @@ pub enum DaemonSocketError {
     },
     AdoptedSocketSetupFailed {
         path: PathBuf,
+        source: io::Error,
+    },
+    InheritedSocketSetupFailed {
+        descriptor: RawFd,
+        source: io::Error,
+    },
+    UnknownGroup {
+        name: String,
+    },
+    GroupLookupFailed {
+        name: String,
         source: io::Error,
     },
     ListenPidInvalid {
@@ -340,6 +352,16 @@ impl fmt::Display for DaemonSocketError {
                 "cannot hand the adopted socket {} to the runtime: {source}",
                 path.display()
             ),
+            Self::InheritedSocketSetupFailed { descriptor, source } => write!(
+                formatter,
+                "cannot prepare the inherited descriptor {descriptor}: {source}"
+            ),
+            Self::UnknownGroup { name } => {
+                write!(formatter, "the group '{name}' does not exist on this host")
+            }
+            Self::GroupLookupFailed { name, source } => {
+                write!(formatter, "cannot look up the group '{name}': {source}")
+            }
             Self::ListenPidInvalid { value } => match value {
                 Some(value) => write!(formatter, "LISTEN_PID='{value}' is not a process id"),
                 None => write!(
@@ -426,6 +448,41 @@ impl fmt::Display for DaemonSocketError {
     }
 }
 
+impl DaemonSocketError {
+    /// Whether a failed `accept` is worth retrying (C11).
+    ///
+    /// The kernel reports some accept failures as transient: a connection that was
+    /// aborted between the handshake and the accept (`ECONNABORTED`), a signal
+    /// (`EINTR`), and running out of descriptors, buffers or memory
+    /// (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`). They say nothing about the
+    /// listener, so an accept loop backs off briefly and keeps serving instead of
+    /// taking the daemon down. Every other failure — a descriptor that is not a
+    /// socket, a listener that was closed, a permission the kernel refuses — is
+    /// permanent and stops the loop with the error.
+    pub fn is_transient_accept(&self) -> bool {
+        let Self::AcceptFailed { source, .. } = self else {
+            return false;
+        };
+        match source.raw_os_error() {
+            Some(code) => [
+                libc::ECONNABORTED,
+                libc::EINTR,
+                libc::EMFILE,
+                libc::ENFILE,
+                libc::ENOBUFS,
+                libc::ENOMEM,
+            ]
+            .contains(&code),
+            None => matches!(
+                source.kind(),
+                io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::OutOfMemory
+            ),
+        }
+    }
+}
+
 impl Error for DaemonSocketError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -439,6 +496,8 @@ impl Error for DaemonSocketError {
             | Self::SocketGroupChangeFailed { source, .. }
             | Self::AdoptedSocketOptionsUnavailable { source, .. }
             | Self::AdoptedSocketSetupFailed { source, .. }
+            | Self::InheritedSocketSetupFailed { source, .. }
+            | Self::GroupLookupFailed { source, .. }
             | Self::AcceptFailed { source, .. }
             | Self::PeerCredentialsUnavailable { source, .. }
             | Self::ConnectFailed { source, .. } => Some(source),

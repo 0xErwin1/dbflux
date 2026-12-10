@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,6 +145,28 @@ impl SocketFixture {
 
     fn socket_path(&self) -> &Path {
         self.listener.socket_path()
+    }
+}
+
+fn descriptor_is_open(descriptor: RawFd) -> bool {
+    // SAFETY: `fcntl` with `F_GETFD` only reads the descriptor's own flags.
+    #[expect(unsafe_code, reason = "libc FFI: `fcntl(F_GETFD)` reads one flag")]
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    flags != -1
+}
+
+fn is_close_on_exec(descriptor: RawFd) -> bool {
+    // SAFETY: `fcntl` with `F_GETFD` only reads the descriptor's own flags.
+    #[expect(unsafe_code, reason = "libc FFI: `fcntl(F_GETFD)` reads one flag")]
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    flags != -1 && flags & libc::FD_CLOEXEC != 0
+}
+
+/// An accept failure with the given errno, as the listener reports it.
+fn accept_failure(errno: libc::c_int) -> DaemonSocketError {
+    DaemonSocketError::AcceptFailed {
+        path: PathBuf::from("/run/dbflux/agent.sock"),
+        source: io::Error::from_raw_os_error(errno),
     }
 }
 
@@ -913,6 +935,157 @@ fn inherited_sockets_refuse_a_missing_or_invalid_listen_pid() {
 }
 
 #[test]
+fn inherited_sockets_refuse_a_listen_pid_that_is_not_plain_digits() {
+    // systemd writes the pid as decimal digits. A sign, padding or any other byte
+    // means the value was not written by systemd, so it is not this process's set.
+    for pid in ["+4242", " 4242", "4242 ", "0x1092", "4242\n", "٤٢٤٢"] {
+        let error = parse_inherited(Some("1"), Some(pid), Some("agent"))
+            .expect_err("only ASCII digits can be a pid");
+        assert!(
+            matches!(error, DaemonSocketError::ListenPidInvalid { .. }),
+            "{pid:?} gave {error}"
+        );
+    }
+}
+
+/// Descriptor numbers this test reserves for itself. The kernel hands out the
+/// lowest free descriptor, so a number this high is not given to another test's
+/// file in the window between the close and the check.
+const AGENT_DESCRIPTOR: RawFd = 900;
+const OTHER_DESCRIPTOR: RawFd = 901;
+
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `dup2` places one of this test's descriptors at a number it reserved"
+)]
+fn place_descriptor_at(descriptor: RawFd, reserved: RawFd) {
+    // SAFETY: `dup2` duplicates `descriptor` onto `reserved`, which this test
+    // reserved and owns for the duration of the test.
+    let placed = unsafe { libc::dup2(descriptor, reserved) };
+    assert_eq!(placed, reserved, "reserve descriptor {reserved}");
+}
+
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `close` releases the reserved descriptor this test placed"
+)]
+fn close_descriptor(descriptor: RawFd) {
+    // SAFETY: the number was placed by this test and is closed exactly once.
+    let closed = unsafe { libc::close(descriptor) };
+    assert_eq!(closed, 0, "close descriptor {descriptor}");
+}
+
+#[test]
+fn inherited_descriptors_are_closed_except_the_agent_one_and_marked_close_on_exec() {
+    let scratch = ScratchDirectory::create();
+    let agent = StdUnixListener::bind(scratch.join("agent.sock")).expect("bind the agent socket");
+    let other = StdUnixListener::bind(scratch.join("other.sock")).expect("bind another socket");
+    place_descriptor_at(agent.as_raw_fd(), AGENT_DESCRIPTOR);
+    place_descriptor_at(other.as_raw_fd(), OTHER_DESCRIPTOR);
+
+    prepare_inherited_fds(&[AGENT_DESCRIPTOR, OTHER_DESCRIPTOR], AGENT_DESCRIPTOR)
+        .expect("prepare the inherited descriptors");
+
+    assert!(
+        is_close_on_exec(AGENT_DESCRIPTOR),
+        "the listener the daemon keeps must not leak into an exec'd child"
+    );
+    assert!(
+        !descriptor_is_open(OTHER_DESCRIPTOR),
+        "an unclaimed descriptor is closed instead of left open"
+    );
+
+    close_descriptor(AGENT_DESCRIPTOR);
+    drop(agent);
+    drop(other);
+}
+
+#[test]
+fn the_activation_variables_are_cleared_and_nothing_else_is() {
+    // The rule is checked on a map instead of the process environment: mutating the
+    // environment while other tests run is unsafe, and what matters is which names
+    // are removed.
+    let mut environment: BTreeSet<&str> = BTreeSet::from([
+        "LISTEN_PID",
+        "LISTEN_FDS",
+        "LISTEN_FDNAMES",
+        "PATH",
+        "DBFLUX_TRACE",
+    ]);
+
+    clear_activation_variables(|name| {
+        environment.remove(name);
+    });
+
+    assert_eq!(
+        environment,
+        BTreeSet::from(["PATH", "DBFLUX_TRACE"]),
+        "the three activation variables are cleared and every other variable is kept"
+    );
+}
+
+#[test]
+fn the_activation_variable_names_are_the_ones_systemd_sets() {
+    assert_eq!(
+        ACTIVATION_VARIABLES,
+        ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
+    );
+}
+
+#[test]
+fn transient_accept_failures_are_retried_and_others_are_not() {
+    let transient = [
+        libc::ECONNABORTED,
+        libc::EINTR,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+    ];
+    for code in transient {
+        let error = accept_failure(code);
+        assert!(
+            error.is_transient_accept(),
+            "errno {code} is a transient accept failure"
+        );
+    }
+
+    let permanent = [libc::EBADF, libc::ENOTSOCK, libc::EACCES, libc::EINVAL];
+    for code in permanent {
+        let error = accept_failure(code);
+        assert!(
+            !error.is_transient_accept(),
+            "errno {code} must stop the accept loop"
+        );
+    }
+
+    // A failure that is not an accept at all is never transient.
+    assert!(
+        !DaemonSocketError::AdoptedSocketMissing {
+            path: PathBuf::from("/run/dbflux/agent.sock")
+        }
+        .is_transient_accept()
+    );
+}
+
+#[test]
+fn a_group_name_resolves_to_its_gid_and_an_unknown_one_is_refused() {
+    assert_eq!(
+        resolve_group_gid("root").expect("the root group exists on every unix"),
+        0
+    );
+
+    let error = resolve_group_gid("dbflux-group-that-does-not-exist")
+        .expect_err("an unknown group must be refused at startup");
+    match error {
+        DaemonSocketError::UnknownGroup { name } => {
+            assert_eq!(name, "dbflux-group-that-does-not-exist");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
 fn inherited_sockets_refuse_a_missing_agent_descriptor() {
     let sockets =
         parse_inherited(Some("1"), Some("4242"), Some("operator")).expect("one named descriptor");
@@ -1145,6 +1318,24 @@ fn identity_map_rejects_a_duplicate_client_id() {
         DaemonSocketError::DuplicateClientId { client_id } => assert_eq!(client_id, "alpha"),
         other => panic!("unexpected error: {other}"),
     }
+}
+
+#[test]
+fn identity_map_refuses_a_client_id_with_inner_whitespace() {
+    // A client id is a name the daemon logs and audits. Whitespace inside it makes
+    // one identity read as two, so it is refused like an empty one.
+    for client_id in ["agent one", "agent\ttwo", "agent\u{a0}three", "agent\nfour"] {
+        let error = UidIdentityMap::new([(1000u32, client_id)])
+            .expect_err("whitespace inside a client id is refused");
+        assert!(
+            matches!(error, DaemonSocketError::InvalidClientId { .. }),
+            "{client_id:?} gave {error}"
+        );
+    }
+
+    // A plain name still registers, and a hyphen is not whitespace.
+    let map = UidIdentityMap::new([(1000u32, "agent-one")]).expect("a valid client id");
+    assert_eq!(map.client_id_for(1000).expect("known uid"), "agent-one");
 }
 
 #[test]

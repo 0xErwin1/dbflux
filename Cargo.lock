@@ -3810,6 +3810,7 @@ dependencies = [
  "dbflux_test_support",
  "hex",
  "interprocess",
+ "libc",
  "log",
  "rmcp 2.2.0",
  "rusqlite",

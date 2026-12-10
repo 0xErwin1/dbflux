@@ -3177,6 +3177,173 @@ mod tests {
         assert!(state.detached_processes.connection_ids().is_empty());
     }
 
+    /// A detached pre-connect hook that reports ready on `HOOK_READY`, lives
+    /// `sleep_ms` and then writes `complete` to `trace`.
+    fn detached_pre_connect_hook(
+        trace: &std::path::Path,
+        sleep_ms: u64,
+    ) -> dbflux_core::ConnectionHook {
+        let mut hook = process_hook(trace, "pre_connect", false);
+        hook.execution_mode = dbflux_core::HookExecutionMode::Detached;
+        hook.ready_signal = Some("HOOK_READY".to_string());
+        hook.timeout_ms = Some(5_000);
+        hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_READY_SIGNAL".to_string(),
+            "HOOK_READY".to_string(),
+        );
+        hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_SLEEP_MS".to_string(),
+            sleep_ms.to_string(),
+        );
+        hook
+    }
+
+    fn profile_with_pre_connect_hook(hook: dbflux_core::ConnectionHook) -> ConnectionProfile {
+        let mut hooks = ConnectionHooks::default();
+        hooks.pre_connect.push(hook);
+        let mut profile = ConnectionProfile::new("detached-hook", DbConfig::default_postgres());
+        profile.hooks = Some(hooks);
+        profile
+    }
+
+    fn complete_events(trace: &std::path::Path) -> usize {
+        std::fs::read_to_string(trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|event| *event == "complete")
+            .count()
+    }
+
+    /// One agent's disconnect must not reach another agent's detached processes
+    /// (C2'): the processes belong to the sessions the kernel-attested identity
+    /// opened, not to the profile they happen to share.
+    #[tokio::test]
+    async fn one_agents_disconnect_does_not_kill_another_agents_detached_hook() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let trace = temp_dir.path().join("hook-events.log");
+        let driver =
+            RecordingDriver::new(FakeDriver::new(DbKind::Postgres)).with_event_trace(trace.clone());
+        let driver_handle = Arc::new(driver) as Arc<dyn DbDriver>;
+        let profile = profile_with_pre_connect_hook(detached_pre_connect_hook(&trace, 1_500));
+        let connection_id = profile.id.to_string();
+
+        let shared = test_state_with_driver("postgres", driver_handle, profile);
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+
+        // B connects through its own state; its detached hook keeps running.
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&connection_id, None)
+            .await
+            .expect("the ready signal permits the connection");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(connection_id.clone(), connection);
+
+        // A has no session at all, so its disconnect must be a no-op for B.
+        DbFluxServer::disconnect_impl(agent_a.clone(), &connection_id)
+            .await
+            .expect("A's disconnect has nothing of its own to stop");
+        tokio::time::sleep(Duration::from_millis(1_800)).await;
+
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&connection_id)
+                .is_some(),
+            "B keeps the session it opened"
+        );
+        assert_eq!(
+            complete_events(&trace),
+            1,
+            "B's detached hook ran to completion despite A's disconnect"
+        );
+
+        // The control, per client: B's own disconnect does stop its process.
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&connection_id, None)
+            .await
+            .expect("a second detached hook reports ready");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(connection_id.clone(), connection);
+        DbFluxServer::disconnect_impl(agent_b.clone(), &connection_id)
+            .await
+            .expect("B's own disconnect stops its detached hook");
+        tokio::time::sleep(Duration::from_millis(1_800)).await;
+
+        assert_eq!(
+            complete_events(&trace),
+            1,
+            "B's own disconnect stopped the second process before it completed"
+        );
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&connection_id)
+                .is_none(),
+            "B's own disconnect retired B's session"
+        );
+        assert!(
+            agent_b.detached_processes.connection_ids().is_empty(),
+            "B's own disconnect left no detached process behind"
+        );
+    }
+
+    /// The pending-session-shutdown set is per agent too: the cleanup a deadline
+    /// expiry runs for one agent must not claim another agent's sessions (C2').
+    #[tokio::test]
+    async fn one_agents_cleanup_does_not_claim_another_agents_pending_sessions() {
+        let driver = FakeDriver::new(DbKind::Postgres);
+        let profile = ConnectionProfile::new("pending-sessions", DbConfig::default_postgres());
+        let profile_id = profile.id.to_string();
+        let driver_handle = Arc::new(driver) as Arc<dyn DbDriver>;
+        let shared = test_state_with_driver("postgres", driver_handle, profile);
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&profile_id, None)
+            .await
+            .expect("B connects to the profile");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(profile_id.clone(), connection);
+        let retired = {
+            let mut cache = agent_b.connection_cache.write().await;
+            cache.drain_connection_variants_with_keys(&profile_id)
+        };
+        assert_eq!(retired.len(), 1, "B had one session to retire");
+        agent_b
+            .detached_processes
+            .pending_session_shutdowns()
+            .register(&retired);
+
+        // The deadline path for A, which has no session of its own.
+        let mut outcomes = TerminationOutcomes::default();
+        cleanup_connection_without_hooks(&agent_a, &profile_id, &mut outcomes).await;
+
+        let still_pending = agent_b
+            .detached_processes
+            .pending_session_shutdowns()
+            .take_variants(&profile_id);
+        assert_eq!(
+            still_pending.len(),
+            1,
+            "B's pending session shutdowns stay B's while A cleans up the same profile"
+        );
+    }
+
     #[tokio::test]
     async fn detached_pre_connect_timeout_names_hook_and_prevents_connection() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
