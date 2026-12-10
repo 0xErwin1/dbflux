@@ -30,7 +30,8 @@ use dbflux_components::tokens::{
 };
 use dbflux_components::typography::AppFonts;
 use dbflux_core::{
-    CancelToken, Connection, LogErr, OrderResult, TableRef, TaskId, TaskKind, TaskTarget,
+    CancelToken, Connection, ExecutionClassification, LogErr, OrderResult, TableRef, TaskId,
+    TaskKind, TaskTarget,
 };
 use dbflux_transfer::TableMappingMode;
 use dbflux_transfer::TableTransferStatus;
@@ -121,6 +122,24 @@ impl PlanSummary {
     pub fn has_destructive(&self) -> bool {
         self.rows.iter().any(|row| row.destructive)
     }
+}
+
+/// The classes the environment rule of the TARGET profile decides on: every
+/// table is written (`Write`), and a table the run creates or drops changes
+/// the schema (`Admin`) or one it empties discards data (`Destructive`).
+fn environment_classes_of(configs: &[TableMigrationConfig]) -> Vec<ExecutionClassification> {
+    let mut classes = vec![ExecutionClassification::Write];
+    for config in configs {
+        let class = match config.mapping_mode {
+            TableMappingMode::Create | TableMappingMode::Recreate => ExecutionClassification::Admin,
+            TableMappingMode::Truncate => ExecutionClassification::Destructive,
+            TableMappingMode::Existing | TableMappingMode::Skip => continue,
+        };
+        if !classes.contains(&class) {
+            classes.push(class);
+        }
+    }
+    classes
 }
 
 /// Assembles the Confirm summary from the mapping configs — the same
@@ -534,11 +553,28 @@ impl ConfirmRunPhase {
         // non-destructive plan leaves the flag `false` and needs no ack.
         self.confirmed_destructive = self.summary.has_destructive();
 
-        cx.emit(ConfirmRunEvent::RunStarted);
         self.start_migration(cx);
     }
 
     fn start_migration(&mut self, cx: &mut Context<Self>) {
+        let classes = environment_classes_of(&self.configs);
+        let target = format!(
+            "{} -> {}",
+            self.summary.source_container, self.summary.target_container
+        );
+        let allowed = crate::data_grid_panel::environment_write::environment_allows_classes(
+            &self.app_state,
+            self.target_profile_id,
+            &classes,
+            &target,
+            cx,
+        );
+        if !allowed {
+            return;
+        }
+
+        cx.emit(ConfirmRunEvent::RunStarted);
+
         let source_connection = Arc::clone(&self.source_connection);
         let target_connection = Arc::clone(&self.target_connection);
         let source_database = self.source_database.clone();
@@ -1686,3 +1722,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod environment_tests;

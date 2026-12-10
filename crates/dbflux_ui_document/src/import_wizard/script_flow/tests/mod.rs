@@ -1,5 +1,6 @@
 mod audit;
 mod configure;
+mod environment;
 mod interrupt;
 mod keyboard;
 mod messages;

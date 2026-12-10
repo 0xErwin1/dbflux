@@ -110,6 +110,56 @@ pub(crate) fn environment_allows_write(
     }
 }
 
+/// [`environment_allows_write`] for a run that holds statements of several
+/// classes (a script, a migration), which has no approval path.
+///
+/// The classes are not ordered by how strictly a rule treats them, so each is
+/// decided on its own: the run is gated by the first class a rule stops, or
+/// else by the first it warns about, so a warning shows once.
+pub(crate) fn environment_allows_classes(
+    app_state: &Entity<AppStateEntity>,
+    profile_id: Uuid,
+    classes: &[ExecutionClassification],
+    subject: &str,
+    cx: &mut App,
+) -> bool {
+    let decisions: Vec<_> = classes
+        .iter()
+        .map(|class| {
+            (
+                *class,
+                app_state.read(cx).environment_decision(profile_id, *class),
+            )
+        })
+        .collect();
+
+    let gating = decisions
+        .iter()
+        .find(|(_, decision)| {
+            !matches!(
+                decision,
+                EnvironmentDecision::Allow | EnvironmentDecision::Warn
+            )
+        })
+        .or_else(|| {
+            decisions
+                .iter()
+                .find(|(_, decision)| matches!(decision, EnvironmentDecision::Warn))
+        });
+
+    match gating {
+        Some((class, _)) => environment_allows_write(
+            app_state,
+            profile_id,
+            *class,
+            subject,
+            ApprovalPath::Unavailable,
+            cx,
+        ),
+        None => true,
+    }
+}
+
 impl super::DataGridPanel {
     /// [`environment_allows_write`] for one grid write, with an approval that
     /// covers that exact write: `operation` on `target` with the change

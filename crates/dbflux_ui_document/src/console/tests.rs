@@ -540,3 +540,61 @@ fn mongodb_run_command_script_always_prompts_for_admin_confirmation(cx: &mut Tes
     assert_eq!(pending.kind, Some(DangerousQueryKind::AdminScript));
     assert_eq!(harness.driver.stats().executed_requests.len(), 1);
 }
+
+fn set_production_rule(
+    harness: &Harness,
+    window: &mut VisualTestContext,
+    rule: dbflux_core::EnvironmentRule,
+) {
+    use dbflux_core::{ConnectionEnvironment, EnvironmentCatalog, EnvironmentRef};
+
+    window.update(|_, cx| {
+        harness.app_state.update(cx, |state, _| {
+            let mut catalog = EnvironmentCatalog::default();
+            catalog.set_rule(
+                EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                rule,
+            );
+            state.set_environment_catalog(catalog);
+            for connected in state.connections_mut().values_mut() {
+                connected.profile.environment = Some(ConnectionEnvironment::Production);
+            }
+        })
+    });
+}
+
+#[gpui::test]
+fn environment_rules_stop_a_console_write_before_it_reaches_the_driver(cx: &mut TestAppContext) {
+    use dbflux_core::EnvironmentRule;
+
+    for rule in [
+        EnvironmentRule::ReadOnly,
+        EnvironmentRule::TypedConfirmation,
+        EnvironmentRule::RequireApproval,
+    ] {
+        let (harness, window) = open(cx);
+        set_production_rule(&harness, window, rule);
+
+        type_and_submit(&harness, window, "SET greeting hi");
+
+        assert!(
+            harness.driver.stats().executed_requests.is_empty(),
+            "{rule:?} must stop the write"
+        );
+    }
+}
+
+#[gpui::test]
+fn environment_rules_let_a_console_read_and_a_warned_write_through(cx: &mut TestAppContext) {
+    use dbflux_core::EnvironmentRule;
+
+    let (harness, window) = open(cx);
+    set_production_rule(&harness, window, EnvironmentRule::ReadOnly);
+    type_and_submit(&harness, window, "GET greeting");
+    assert_eq!(harness.driver.stats().executed_requests.len(), 1);
+
+    let (harness, window) = open(cx);
+    set_production_rule(&harness, window, EnvironmentRule::WarnOnly);
+    type_and_submit(&harness, window, "SET greeting hi");
+    assert_eq!(harness.driver.stats().executed_requests.len(), 1);
+}

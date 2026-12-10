@@ -559,6 +559,18 @@ impl NativeConsole {
             }
         };
 
+        let allowed = crate::data_grid_panel::environment_write::environment_allows_classes(
+            &self.app_state,
+            self.target.profile_id,
+            &[classification],
+            &command,
+            cx,
+        );
+        if !allowed {
+            self.remember_unrecorded(&command);
+            return;
+        }
+
         self.running = true;
         cx.notify();
 
