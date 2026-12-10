@@ -60,7 +60,11 @@ export const DOCS_SECTIONS: readonly DocsSection[] = [
     title: 'Configuring',
     entries: ['settings', 'environments', 'lua', 'data_and_privacy', 'privacy'],
   },
-  { id: 'integrate', title: 'Integrations', entries: ['mcp_ai_integration', 'cli', 'headless_server', 'audit'] },
+  {
+    id: 'integrate',
+    title: 'Integrations',
+    entries: ['mcp_ai_integration', 'cli', 'headless_server', 'audit'],
+  },
   { id: 'reference', title: 'Reference', entries: ['keyboard', 'drivers', 'concepts'] },
   {
     id: 'drivers',
