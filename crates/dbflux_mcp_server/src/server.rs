@@ -3315,7 +3315,12 @@ mod tests {
         DbFluxServer::disconnect_impl(agent_a.clone(), &connection_id)
             .await
             .expect("A's disconnect has nothing of its own to stop");
-        tokio::time::sleep(Duration::from_millis(1_800)).await;
+        // The hook finishes 1.5 s after it starts; a loaded runner can take
+        // longer to get a core, so wait for the event instead of a fixed sleep.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while complete_events(&trace) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         assert!(
             agent_b
