@@ -339,6 +339,15 @@ impl ConnectionCache {
     }
 
     /// The key this cache stores `key` under.
+    ///
+    /// Test-only: it is the one difference between a daemon's per-client cache and
+    /// the stdio server's single one, and a test can only observe it from inside.
+    #[cfg(test)]
+    pub(crate) fn storage_key_for(&self, key: &str) -> String {
+        self.storage_key(key)
+    }
+
+    /// The key this cache stores `key` under.
     fn storage_key(&self, key: &str) -> String {
         match &self.namespace {
             Some(namespace) => format!("{namespace}{key}"),
