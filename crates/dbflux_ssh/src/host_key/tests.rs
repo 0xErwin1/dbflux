@@ -1,0 +1,481 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use std::fs;
+use tempfile::TempDir;
+
+const KEY_A: &[u8] = b"host-key-a";
+const KEY_B: &[u8] = b"host-key-b";
+const HOST: &str = "bastion.internal";
+const PORT: u16 = 22;
+
+/// A fresh known-hosts file in a temp directory, so no test touches the
+/// user's data directory.
+fn scratch_store() -> (TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ssh_known_hosts");
+    (dir, path)
+}
+
+fn fingerprint_of(key: &[u8]) -> String {
+    sha256_base64_fingerprint(key)
+}
+
+fn read_store(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// C1 policy: connect / changed / unknown / pinned
+// ---------------------------------------------------------------------------
+
+#[test]
+fn known_host_with_matching_key_connects() {
+    let (_dir, store) = scratch_store();
+    fs::write(&store, format!("{HOST}\t{PORT}\t{}", fingerprint_of(KEY_A))).unwrap();
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, None)
+        .expect("a known host with a matching key connects");
+}
+
+#[test]
+fn known_host_with_matching_key_leaves_the_store_unchanged() {
+    let (_dir, store) = scratch_store();
+    let before = format!("{HOST}\t{PORT}\t{}", fingerprint_of(KEY_A));
+    fs::write(&store, &before).unwrap();
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, None).unwrap();
+
+    assert_eq!(read_store(&store), before);
+}
+
+#[test]
+fn changed_key_refuses_with_a_typed_error_naming_the_host_and_the_change() {
+    let (_dir, store) = scratch_store();
+    fs::write(&store, format!("{HOST}\t{PORT}\t{}", fingerprint_of(KEY_A))).unwrap();
+
+    // The typed refusal.
+    assert_eq!(
+        decide_host_key(Some(&fingerprint_of(KEY_A)), KEY_B, None, HOST, PORT),
+        HostKeyDecision::Refuse(SshHostKeyError::Changed {
+            host: HOST.to_string(),
+            port: PORT,
+            recorded: fingerprint_of(KEY_A),
+            presented: fingerprint_of(KEY_B),
+        }),
+        "a changed key must refuse with the typed Changed error"
+    );
+
+    let message = verify_host_key_at(&store, HOST, PORT, KEY_B, None)
+        .expect_err("a changed key must refuse the connection")
+        .to_string();
+    assert!(
+        message.contains(&format!("{HOST}:{PORT}")),
+        "the refusal must name the host: {message}"
+    );
+    assert!(
+        message.contains("has changed"),
+        "the refusal must say the key changed: {message}"
+    );
+
+    // A refusal must leave the stored entry untouched.
+    assert!(read_store(&store).contains(&fingerprint_of(KEY_A)));
+}
+
+#[test]
+fn unknown_host_refuses_without_an_expected_key() {
+    let (_dir, store) = scratch_store();
+
+    // The typed refusal.
+    assert_eq!(
+        decide_host_key(None, KEY_A, None, HOST, PORT),
+        HostKeyDecision::Refuse(SshHostKeyError::Unknown {
+            host: HOST.to_string(),
+            port: PORT,
+            presented: fingerprint_of(KEY_A),
+        }),
+        "an unknown host must refuse with the typed Unknown error"
+    );
+
+    let message = verify_host_key_at(&store, HOST, PORT, KEY_A, None)
+        .expect_err("an unknown host must refuse without a pin")
+        .to_string();
+    assert!(
+        message.contains(&format!("{HOST}:{PORT}")),
+        "the refusal must name the host: {message}"
+    );
+    assert!(
+        message.contains("never trusted on first use"),
+        "the refusal must say first use is not trusted: {message}"
+    );
+
+    // Nothing was enrolled by the refused connection.
+    assert_eq!(read_store(&store), "", "no key may be stored by a refusal");
+}
+
+#[test]
+fn unknown_host_with_matching_expected_key_connects_and_records_the_verified_key() {
+    let (_dir, store) = scratch_store();
+
+    // The typed decision.
+    assert_eq!(
+        decide_host_key(None, KEY_A, Some(&fingerprint_of(KEY_A)), HOST, PORT),
+        HostKeyDecision::Record {
+            fingerprint: fingerprint_of(KEY_A),
+        },
+        "a matching pin connects and records the verified key"
+    );
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&fingerprint_of(KEY_A)))
+        .expect("an unknown host connects when the caller pinned the presented key");
+
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A)),
+        "the verified key is recorded so later changes are caught"
+    );
+}
+
+#[test]
+fn unknown_host_with_wrong_expected_key_refuses() {
+    let (_dir, store) = scratch_store();
+
+    // The typed refusal.
+    assert_eq!(
+        decide_host_key(None, KEY_A, Some(&fingerprint_of(KEY_B)), HOST, PORT),
+        HostKeyDecision::Refuse(SshHostKeyError::Mismatch {
+            host: HOST.to_string(),
+            port: PORT,
+            expected: fingerprint_of(KEY_B),
+            presented: fingerprint_of(KEY_A),
+        }),
+        "a pin that does not match must refuse with the typed Mismatch error"
+    );
+
+    let message = verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&fingerprint_of(KEY_B)))
+        .expect_err("a pin that does not match must refuse")
+        .to_string();
+    assert!(
+        message.contains(&format!("{HOST}:{PORT}")),
+        "the refusal must name the host: {message}"
+    );
+
+    assert_eq!(read_store(&store), "", "no key may be stored by a refusal");
+}
+
+#[test]
+fn expected_key_lets_a_rotated_key_replace_a_stale_recorded_entry() {
+    let (_dir, store) = scratch_store();
+    fs::write(&store, format!("{HOST}\t{PORT}\t{}", fingerprint_of(KEY_A))).unwrap();
+
+    // The operator re-pinned after a legitimate rotation: the pin, not the
+    // older store entry, is the trust anchor.
+    verify_host_key_at(&store, HOST, PORT, KEY_B, Some(&fingerprint_of(KEY_B)))
+        .expect("a matching pin connects even against a stale recorded entry");
+
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_B)),
+        "the recorded entry must be updated to the pinned key"
+    );
+}
+
+#[test]
+fn expected_fingerprint_comparison_ignores_whitespace_and_prefix_case() {
+    let (_dir, store) = scratch_store();
+    let pasted = format!(
+        "  sha256:{}  ",
+        fingerprint_of(KEY_A).trim_start_matches("SHA256:")
+    );
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&pasted))
+        .expect("a pasted fingerprint with a lowercase prefix and padding must match");
+}
+
+#[test]
+fn a_stale_recorded_entry_with_no_matching_pin_still_refuses_as_changed() {
+    let decision = decide_host_key(
+        Some(&fingerprint_of(KEY_A)),
+        KEY_B,
+        Some(&fingerprint_of(KEY_A)),
+        HOST,
+        PORT,
+    );
+
+    assert_eq!(
+        decision,
+        HostKeyDecision::Refuse(SshHostKeyError::Changed {
+            host: HOST.to_string(),
+            port: PORT,
+            recorded: fingerprint_of(KEY_A),
+            presented: fingerprint_of(KEY_B),
+        }),
+        "a presented key matching neither the pin nor the record must refuse as Changed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C1 explicit enrollment
+// ---------------------------------------------------------------------------
+
+#[test]
+fn explicit_enrollment_stores_the_key_and_the_next_connection_succeeds() {
+    let (_dir, store) = scratch_store();
+
+    let enrolled =
+        enroll_host_key_at(&store, HOST, PORT, KEY_A, None).expect("enrollment stores the key");
+
+    assert_eq!(enrolled.fingerprint, fingerprint_of(KEY_A));
+    assert_eq!(enrolled.host, HOST);
+    assert_eq!(enrolled.port, PORT);
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A))
+    );
+
+    // The "next connection" on the same store connects.
+    verify_host_key_at(&store, HOST, PORT, KEY_A, None)
+        .expect("the connection after enrollment succeeds");
+}
+
+#[test]
+fn enrollment_is_idempotent_for_the_same_key() {
+    let (_dir, store) = scratch_store();
+
+    enroll_host_key_at(&store, HOST, PORT, KEY_A, None).unwrap();
+    let enrolled = enroll_host_key_at(&store, HOST, PORT, KEY_A, None)
+        .expect("enrolling the same key again is a no-op");
+
+    assert_eq!(enrolled.fingerprint, fingerprint_of(KEY_A));
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A))
+    );
+}
+
+#[test]
+fn enrollment_refuses_to_replace_a_different_recorded_key() {
+    let (_dir, store) = scratch_store();
+    fs::write(&store, format!("{HOST}\t{PORT}\t{}", fingerprint_of(KEY_A))).unwrap();
+
+    let message = enroll_host_key_at(&store, HOST, PORT, KEY_B, None)
+        .expect_err("enrollment must never silently replace a different key")
+        .to_string();
+
+    assert!(
+        message.contains("has changed") && message.contains(&format!("{HOST}:{PORT}")),
+        "the refusal must be the typed Changed refusal naming the host: {message}"
+    );
+    assert!(read_store(&store).contains(&fingerprint_of(KEY_A)));
+}
+
+#[test]
+fn enrollment_with_a_wrong_expected_fingerprint_refuses_and_stores_nothing() {
+    let (_dir, store) = scratch_store();
+
+    let message = enroll_host_key_at(&store, HOST, PORT, KEY_A, Some(&fingerprint_of(KEY_B)))
+        .expect_err("an expected fingerprint that does not match must refuse enrollment")
+        .to_string();
+
+    assert!(
+        message.contains("does not match") && message.contains(&format!("{HOST}:{PORT}")),
+        "the refusal must be the typed Mismatch refusal naming the host: {message}"
+    );
+    assert_eq!(read_store(&store), "");
+}
+
+#[test]
+fn enrollment_with_a_matching_expected_fingerprint_stores_the_key() {
+    let (_dir, store) = scratch_store();
+
+    let enrolled = enroll_host_key_at(&store, HOST, PORT, KEY_A, Some(&fingerprint_of(KEY_A)))
+        .expect("an expected fingerprint that matches enrolls the key");
+
+    assert_eq!(enrolled.fingerprint, fingerprint_of(KEY_A));
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Preserved behavior: fingerprint format, legacy-hex migration, store layout
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sha256_base64_fingerprint_matches_ssh_keygen_format() {
+    // Known input: 4 zero bytes.  Expected: SHA256-base64-nopad of [0,0,0,0].
+    // base64-std-nopad of SHA256([0,0,0,0]) = 3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk
+    // (standard alphabet, no '=' padding)
+    let key: &[u8] = &[0u8; 4];
+    let fp = sha256_base64_fingerprint(key);
+    assert!(fp.starts_with("SHA256:"), "must start with 'SHA256:': {fp}");
+    assert!(!fp.contains('='), "must not contain '=' padding: {fp}");
+    assert_eq!(fp, "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk");
+}
+
+#[test]
+fn legacy_hex_entry_is_recognized_and_upgraded() {
+    const KEY: &[u8] = b"test-key-bytes";
+    let legacy = hex_encode(KEY);
+    let new_fp = sha256_base64_fingerprint(KEY);
+
+    assert_eq!(
+        host_key_matches_stored(&legacy, KEY),
+        HostKeyMatch::LegacyHex,
+        "stored legacy-hex of same key must be LegacyHex"
+    );
+    assert_eq!(
+        host_key_matches_stored(&new_fp, KEY),
+        HostKeyMatch::NewFormat,
+        "stored SHA256: of same key must be NewFormat"
+    );
+}
+
+#[test]
+fn genuine_key_change_is_mismatch() {
+    const KEY_A: &[u8] = b"key-a";
+    const KEY_B: &[u8] = b"key-b";
+
+    let legacy_a = hex_encode(KEY_A);
+    let new_a = sha256_base64_fingerprint(KEY_A);
+
+    assert_eq!(
+        host_key_matches_stored(&legacy_a, KEY_B),
+        HostKeyMatch::Mismatch,
+        "legacy hex of key_A must not match key_B"
+    );
+    assert_eq!(
+        host_key_matches_stored(&new_a, KEY_B),
+        HostKeyMatch::Mismatch,
+        "SHA256 fingerprint of key_A must not match key_B"
+    );
+}
+
+#[test]
+fn a_legacy_hex_known_host_still_connects_and_migrates_in_place() {
+    let (_dir, store) = scratch_store();
+    fs::write(&store, format!("{HOST}\t{PORT}\t{}", hex_encode(KEY_A))).unwrap();
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, None)
+        .expect("a legacy-hex entry for the same key still connects");
+
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A)),
+        "the legacy entry must be migrated to the fingerprint format"
+    );
+}
+
+#[test]
+fn known_hosts_path_parent_is_data_dir() {
+    let path = tofu_known_hosts_path().expect("must resolve known hosts path");
+    let data_dir = dbflux_storage::paths::data_dir().expect("must resolve data dir");
+
+    assert_eq!(
+        path.parent().expect("known hosts path must have a parent"),
+        data_dir,
+        "ssh_known_hosts must be located under the data directory"
+    );
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("ssh_known_hosts"),
+        "known hosts file must be named 'ssh_known_hosts'"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Known-hosts path + migration tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn migration_moves_old_file_to_new() {
+    let dir = tempfile::TempDir::new().expect("create temp dir");
+    let old_path = dir.path().join("old_known_hosts");
+    let new_path = dir.path().join("new_known_hosts");
+
+    let content = "host\t22\tSHA256:abc";
+    std::fs::write(&old_path, content).expect("write old file");
+
+    migrate_known_hosts_paths(&old_path, &new_path);
+
+    assert!(new_path.exists(), "new file must exist after migration");
+    assert!(
+        !old_path.exists(),
+        "old file must be removed after migration"
+    );
+    let new_content = std::fs::read_to_string(&new_path).expect("read new file");
+    assert_eq!(new_content, content, "new file must have the same content");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&new_path)
+            .expect("metadata readable")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "migrated file must be 0o600, got {:o}",
+            mode & 0o777
+        );
+    }
+}
+
+#[test]
+fn migration_noop_when_new_exists() {
+    let dir = tempfile::TempDir::new().expect("create temp dir");
+    let old_path = dir.path().join("old_known_hosts");
+    let new_path = dir.path().join("new_known_hosts");
+
+    std::fs::write(&old_path, "old content").expect("write old file");
+    std::fs::write(&new_path, "new content").expect("write new file");
+
+    migrate_known_hosts_paths(&old_path, &new_path);
+
+    let new_content = std::fs::read_to_string(&new_path).expect("read new file");
+    assert_eq!(
+        new_content, "new content",
+        "new file must remain unchanged when it already exists"
+    );
+    assert!(
+        old_path.exists(),
+        "old file must remain when new already exists"
+    );
+}
+
+#[test]
+fn migration_noop_when_old_absent() {
+    let dir = tempfile::TempDir::new().expect("create temp dir");
+    let old_path = dir.path().join("old_known_hosts");
+    let new_path = dir.path().join("new_known_hosts");
+
+    migrate_known_hosts_paths(&old_path, &new_path);
+
+    assert!(
+        !new_path.exists(),
+        "new file must not be created when old is absent"
+    );
+}
+
+#[test]
+fn migration_failure_tolerated() {
+    let dir = tempfile::TempDir::new().expect("create temp dir");
+    let old_path = dir.path().join("old_known_hosts");
+    // Point new_path at a location whose parent does not exist.
+    let new_path = dir
+        .path()
+        .join("nonexistent_parent")
+        .join("new_known_hosts");
+
+    std::fs::write(&old_path, "content").expect("write old file");
+
+    // Must not panic; rename and copy both fail due to missing parent.
+    migrate_known_hosts_paths(&old_path, &new_path);
+
+    assert!(
+        !new_path.exists(),
+        "new file must not exist after a failed migration"
+    );
+}

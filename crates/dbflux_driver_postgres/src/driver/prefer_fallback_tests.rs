@@ -96,6 +96,7 @@ fn connect_with_prefer(port: u16) -> String {
         database: "postgres",
         ssl_mode: "prefer",
         tls_files: &tls_files,
+        tunnel_local_port: None,
     };
 
     match connect_postgres(&params, &NoticeBuffer::default()) {

@@ -58,7 +58,14 @@ use rds_iam_profile::{RdsIam, RdsIamEndpoint, uses_rds_iam};
 mod selected_schema;
 
 use self::selected_schema::SelectedSchemaSession;
+use crate::tls::egress::EgressTlsPolicy;
+use crate::tls::egress::enforce_verified_tls;
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1'). Re-exported so the daemon references the
+/// exact keys instead of restating them.
+pub use crate::tls::egress::{STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -861,12 +868,17 @@ impl DbDriver for PostgresDriver {
             ));
         }
         let config = extract_postgres_config(&profile.config)?;
+        let egress_policy = EgressTlsPolicy::from_profile(profile);
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            return self.connect_with_uri(
+                config.uri.as_deref().unwrap_or(""),
+                password,
+                &egress_policy,
+            );
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -880,17 +892,22 @@ impl DbDriver for PostgresDriver {
                 password,
                 &config.ssl_mode,
                 &config.tls_files,
+                &egress_policy,
             )
         } else {
-            self.connect_direct(&PostgresConnectParams {
-                host: &config.host,
-                port: config.port,
-                user: &config.user,
-                password,
-                database: &config.database,
-                ssl_mode: &config.ssl_mode,
-                tls_files: &config.tls_files,
-            })
+            self.connect_direct(
+                &PostgresConnectParams {
+                    host: &config.host,
+                    port: config.port,
+                    user: &config.user,
+                    password,
+                    database: &config.database,
+                    ssl_mode: &config.ssl_mode,
+                    tls_files: &config.tls_files,
+                    tunnel_local_port: None,
+                },
+                &egress_policy,
+            )
         }
     }
 
@@ -1240,7 +1257,12 @@ fn extract_postgres_config(config: &DbConfig) -> Result<ExtractedPostgresConfig,
 }
 
 struct PostgresConnectParams<'a> {
+    /// Host name used for TLS verification (SNI and certificate identity) and
+    /// for error reporting: the profile's database host, also through a
+    /// tunnel. TCP dials [`Self::tunnel_local_port`] instead when it is set,
+    /// mirroring libpq's `hostaddr` split.
     host: &'a str,
+    /// The port error messages name: the profile's database port.
     port: u16,
     user: &'a str,
     password: Option<&'a str>,
@@ -1248,6 +1270,9 @@ struct PostgresConnectParams<'a> {
     /// Postgres native sslmode id (e.g. `"prefer"`, `"verify-ca"`).
     ssl_mode: &'a str,
     tls_files: &'a PgTlsFiles,
+    /// Local tunnel listener to dial instead of `host:port`, when the
+    /// connection goes through an SSH tunnel (C1' tunnel seam).
+    tunnel_local_port: Option<u16>,
 }
 
 /// Escapes a value for a libpq keyword/value connection string.
@@ -1277,18 +1302,32 @@ fn escape_keyword_value(value: &str) -> String {
 /// run, so a trailing empty `password=` swallows the following pair —
 /// `password= dbname=app` parses the password as `dbname=app` and leaves the
 /// database at its default (the user name).
+///
+/// `tunnel` names the local port of an SSH tunnel the connection dials: TCP
+/// then connects to `127.0.0.1:<tunnel>` through `hostaddr`, while `host`
+/// keeps supplying the TLS server name (C1' tunnel seam).
 fn build_keyword_conn_string(
     host: &str,
     port: u16,
     user: &str,
     password: Option<&str>,
     database: &str,
+    tunnel_local_port: Option<u16>,
 ) -> String {
-    let mut pairs = vec![
-        format!("host={}", escape_keyword_value(host)),
-        format!("port={}", port),
-        format!("user={}", escape_keyword_value(user)),
-    ];
+    let mut pairs = vec![format!("host={}", escape_keyword_value(host))];
+
+    match tunnel_local_port {
+        Some(local_port) => {
+            // libpq's hostaddr split (C1' tunnel seam): TCP dials the tunnel's
+            // loopback listener while `host` keeps supplying the TLS server
+            // name and certificate identity.
+            pairs.push("hostaddr=127.0.0.1".to_string());
+            pairs.push(format!("port={}", local_port));
+        }
+        None => pairs.push(format!("port={}", port)),
+    }
+
+    pairs.push(format!("user={}", escape_keyword_value(user)));
 
     if let Some(password) = password.filter(|password| !password.is_empty()) {
         pairs.push(format!("password={}", escape_keyword_value(password)));
@@ -1397,6 +1436,7 @@ fn connect_postgres(
             params.user,
             params.password,
             params.database,
+            params.tunnel_local_port,
         ),
         ssl_mode,
     ));
@@ -1451,9 +1491,17 @@ impl PostgresDriver {
         &self,
         base_uri: &str,
         password: Option<&str>,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
         let uri = inject_password_into_pg_uri(base_uri, password);
         let uri = with_client_identity(&uri);
+
+        // C1': strict egress applies to URI profiles too — only verify-full
+        // connects, and the bastion-loopback exception can never apply
+        // because a URI profile carries no tunnel.
+        let effective_mode = uri_sslmode_value(&uri).unwrap_or_else(|| "prefer".to_string());
+        enforce_verified_tls(egress_policy, &effective_mode, &pg_uri_host(&uri), false)
+            .map_err(DbError::from)?;
 
         let ssl_mode = parse_pg_uri_sslmode(&uri);
         let uri = with_protocol_sslmode(&uri);
@@ -1484,7 +1532,12 @@ impl PostgresDriver {
     fn connect_direct(
         &self,
         params: &PostgresConnectParams,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress requires verify-full on a direct connection.
+        enforce_verified_tls(egress_policy, params.ssl_mode, params.host, false)
+            .map_err(DbError::from)?;
+
         log::info!(
             "Connecting directly to PostgreSQL at {}:{} as {} (database: {})",
             params.host,
@@ -1525,7 +1578,13 @@ impl PostgresDriver {
         db_password: Option<&str>,
         ssl_mode: &str,
         tls_files: &PgTlsFiles,
+        egress_policy: &EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress requires verify-full through a tunnel unless the
+        // bastion-loopback exception was explicitly requested and applies.
+        // Enforced before the tunnel is opened, so a refusal never dials SSH.
+        enforce_verified_tls(egress_policy, ssl_mode, db_host, true).map_err(DbError::from)?;
+
         let total_start = Instant::now();
 
         let OpenedSshTunnel { tunnel, ssh_host } =
@@ -1538,13 +1597,14 @@ impl PostgresDriver {
         let notices = NoticeBuffer::default();
         let (mut client, cancel_tls) = connect_postgres(
             &PostgresConnectParams {
-                host: "127.0.0.1",
-                port: local_port,
+                host: db_host,
+                port: db_port,
                 user: db_user,
                 password: db_password,
                 database,
                 ssl_mode,
                 tls_files,
+                tunnel_local_port: Some(local_port),
             },
             &notices,
         )?;
@@ -1674,6 +1734,37 @@ fn parse_pg_uri_sslmode(uri: &str) -> PgSslMode {
         .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == "sslmode"))
         .map(|(_, value)| parse_pg_sslmode(value))
         .unwrap_or(PgSslMode::Prefer)
+}
+
+/// The raw `sslmode` query value a libpq URI declares, if any. The last
+/// occurrence wins, as in libpq. Strict egress names this raw value in its
+/// refusal, whatever the driver's own parser would map it to.
+fn uri_sslmode_value(uri: &str) -> Option<String> {
+    let query_start = uri.find('?')?;
+    uri[query_start + 1..]
+        .split('&')
+        .filter_map(|pair| pair.split_once('=').filter(|(key, _)| *key == "sslmode"))
+        .next_back()
+        .map(|(_, value)| value.to_string())
+}
+
+/// The host a postgres URI names, for error messages: the authority between
+/// the credentials and the path. Best effort — an unusual URI yields the
+/// empty string and the connect itself reports the real parse failure.
+fn pg_uri_host(uri: &str) -> String {
+    let Some(rest) = uri
+        .strip_prefix("postgresql://")
+        .or_else(|| uri.strip_prefix("postgres://"))
+    else {
+        return String::new();
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host_part = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let (host, _) = dbflux_core::split_uri_host_port(host_part);
+    host.to_string()
 }
 
 pub struct PostgresConnection {
@@ -8533,7 +8624,8 @@ mod tests {
 
     #[test]
     fn keyword_conn_string_omits_password_key_when_password_is_none() {
-        let conn_string = build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb");
+        let conn_string =
+            build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb", None);
 
         assert_eq!(
             conn_string,
@@ -8544,7 +8636,7 @@ mod tests {
     #[test]
     fn keyword_conn_string_omits_password_key_when_password_is_empty() {
         let conn_string =
-            build_keyword_conn_string("127.0.0.1", 5432, "testuser", Some(""), "testdb");
+            build_keyword_conn_string("127.0.0.1", 5432, "testuser", Some(""), "testdb", None);
 
         assert!(!conn_string.contains("password="));
         assert!(conn_string.contains("dbname=testdb"));
@@ -8552,8 +8644,14 @@ mod tests {
 
     #[test]
     fn keyword_conn_string_includes_password_key_when_password_is_set() {
-        let conn_string =
-            build_keyword_conn_string("127.0.0.1", 5432, "testuser", Some("secret"), "testdb");
+        let conn_string = build_keyword_conn_string(
+            "127.0.0.1",
+            5432,
+            "testuser",
+            Some("secret"),
+            "testdb",
+            None,
+        );
 
         assert_eq!(
             conn_string,
@@ -8569,6 +8667,7 @@ mod tests {
             "testuser",
             Some("pa ss'wo\\rd"),
             "testdb",
+            None,
         );
 
         assert!(conn_string.contains("password='pa ss\\'wo\\\\rd'"));
@@ -8579,7 +8678,8 @@ mod tests {
         // Regression: an empty `password=` used to be emitted between `user=`
         // and `dbname=`, and libpq's parser consumed `dbname=testdb` as the
         // password value, leaving the database at its default (the user name).
-        let conn_string = build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb");
+        let conn_string =
+            build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb", None);
         let config = postgres::Config::from_str(&conn_string)
             .expect("keyword string without password should parse");
 
@@ -8596,6 +8696,7 @@ mod tests {
             "testuser",
             Some("pa ss'wo\\rd"),
             "testdb",
+            None,
         );
         let config = postgres::Config::from_str(&conn_string)
             .expect("keyword string with quoted password should parse");
@@ -8606,7 +8707,7 @@ mod tests {
 
     #[test]
     fn keyword_conn_string_quotes_empty_values_so_pairs_survive_parsing() {
-        let conn_string = build_keyword_conn_string("", 5432, "", Some("secret"), "testdb");
+        let conn_string = build_keyword_conn_string("", 5432, "", Some("secret"), "testdb", None);
         let config = postgres::Config::from_str(&conn_string)
             .expect("keyword string with empty host and user should parse");
 
@@ -8780,7 +8881,7 @@ mod tests {
             ("prefer", SslMode::Prefer),
         ] {
             let conn_string = with_keyword_sslmode(
-                &build_keyword_conn_string("db.example.com", 5432, "app", None, "app"),
+                &build_keyword_conn_string("db.example.com", 5432, "app", None, "app", None),
                 parse_pg_sslmode(form_value),
             );
             let config: postgres::Config = conn_string.parse().expect("conn string should parse");
@@ -10266,6 +10367,9 @@ mod notice_buffer_tests {
 
 #[cfg(test)]
 mod prefer_fallback_tests;
+
+#[cfg(test)]
+mod egress_tls_tests;
 
 #[cfg(test)]
 mod constraint_codegen_tests;
