@@ -156,6 +156,15 @@ impl ApprovalService {
         Ok(self.store.consume_approved(plan)?)
     }
 
+    /// The approval [`Self::consume_approved`] would use for `plan`, without
+    /// using it.
+    pub fn find_approved(
+        &self,
+        plan: &ExecutionPlan,
+    ) -> Result<Option<PendingExecution>, ApprovalError> {
+        Ok(self.store.find_approved(plan)?)
+    }
+
     /// Removes rejected, consumed and expired rows from the store.
     pub fn purge_terminal_and_expired(&mut self, now_ms: i64) -> Result<usize, ApprovalError> {
         Ok(self.store.purge_terminal_and_expired(now_ms)?)

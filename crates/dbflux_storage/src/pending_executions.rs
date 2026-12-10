@@ -148,6 +148,46 @@ fn read_execution(
     }
 }
 
+/// The approved, unexpired entries that authorize `plan`, oldest first.
+fn approved_candidates(
+    conn: &Connection,
+    plan: &ExecutionPlan,
+) -> Result<Vec<PendingExecution>, PendingStoreError> {
+    let now = now_epoch_ms();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, tool_id, connection_id, actor_id, classification, payload_json,
+                    status, created_at, expires_at, rejection_reason
+             FROM app_pending_executions
+             WHERE status = 'approved'
+               AND actor_id = ?1
+               AND connection_id = ?2
+               AND tool_id = ?3
+               AND (expires_at IS NULL OR expires_at > ?4)
+             ORDER BY created_at",
+        )
+        .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+
+    let rows = stmt
+        .query_map(
+            rusqlite::params![plan.actor_id, plan.connection_id, plan.tool_id, now],
+            read_raw_row,
+        )
+        .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+
+    let mut matching = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+        let candidate = row_to_execution(raw)?;
+        if approval_matches_plan(&candidate.plan, plan) {
+            matching.push(candidate);
+        }
+    }
+
+    Ok(matching)
+}
+
 impl PendingExecutionStore for SqlitePendingExecutionStore {
     fn create_pending(
         &self,
@@ -368,41 +408,9 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
             .conn
             .lock()
             .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
-        let now = now_epoch_ms();
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, tool_id, connection_id, actor_id, classification, payload_json,
-                        status, created_at, expires_at, rejection_reason
-                 FROM app_pending_executions
-                 WHERE status = 'approved'
-                   AND actor_id = ?1
-                   AND connection_id = ?2
-                   AND tool_id = ?3
-                   AND (expires_at IS NULL OR expires_at > ?4)
-                 ORDER BY created_at",
-            )
-            .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
-
-        let rows = stmt
-            .query_map(
-                rusqlite::params![plan.actor_id, plan.connection_id, plan.tool_id, now],
-                read_raw_row,
-            )
-            .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
-
-        let mut candidates = Vec::new();
-        for row in rows {
-            let raw = row.map_err(|e| PendingStoreError::Backend(e.to_string()))?;
-            candidates.push(row_to_execution(raw)?);
-        }
-        drop(stmt);
+        let candidates = approved_candidates(&conn, plan)?;
 
         for mut candidate in candidates {
-            if !approval_matches_plan(&candidate.plan, plan) {
-                continue;
-            }
-
             // The status guard makes the transition atomic against another
             // process consuming the same approval between the read and here.
             let rows_changed = conn
@@ -420,6 +428,18 @@ impl PendingExecutionStore for SqlitePendingExecutionStore {
         }
 
         Ok(None)
+    }
+
+    fn find_approved(
+        &self,
+        plan: &ExecutionPlan,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| PendingStoreError::Backend(e.to_string()))?;
+
+        Ok(approved_candidates(&conn, plan)?.into_iter().next())
     }
 
     fn purge_terminal_and_expired(&self, now_ms: i64) -> Result<usize, PendingStoreError> {

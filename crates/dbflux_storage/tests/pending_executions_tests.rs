@@ -254,6 +254,57 @@ fn consume_approved_skips_pending_rejected_and_other_payloads() {
 }
 
 #[test]
+fn find_approved_reports_a_matching_approval_without_consuming_it() {
+    let rt = runtime();
+    let store = rt.pending_executions().expect("store should open");
+    let entry = store
+        .create_pending(&sample_plan(), None)
+        .expect("create_pending should succeed");
+
+    assert!(
+        store
+            .find_approved(&sample_plan())
+            .expect("find_approved should succeed")
+            .is_none(),
+        "a pending entry is not an approval"
+    );
+
+    store
+        .update_status(entry.id, PendingStatus::Approved)
+        .expect("update_status should succeed");
+
+    for _ in 0..2 {
+        let found = store
+            .find_approved(&sample_plan())
+            .expect("find_approved should succeed")
+            .expect("the approval matches");
+        assert_eq!(found.id, entry.id);
+        assert_eq!(found.status, PendingStatus::Approved);
+    }
+
+    let mut other = sample_plan();
+    other.payload = serde_json::json!({"table": "users", "where": "id = 2"});
+    assert!(
+        store
+            .find_approved(&other)
+            .expect("find_approved")
+            .is_none()
+    );
+
+    store
+        .consume_approved(&sample_plan())
+        .expect("consume_approved should succeed")
+        .expect("still approved after being found");
+    assert!(
+        store
+            .find_approved(&sample_plan())
+            .expect("find_approved should succeed")
+            .is_none(),
+        "a consumed approval is gone"
+    );
+}
+
+#[test]
 fn purge_keeps_live_approvals_and_drops_consumed_and_rejected_rows() {
     let rt = runtime();
     let store = rt.pending_executions().expect("store should open");

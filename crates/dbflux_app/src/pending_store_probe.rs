@@ -130,6 +130,14 @@ impl PendingExecutionStore for ProbedPendingStore {
         self.inner.consume_approved(plan)
     }
 
+    fn find_approved(
+        &self,
+        plan: &ExecutionPlan,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        self.note("find_approved");
+        self.inner.find_approved(plan)
+    }
+
     fn purge_terminal_and_expired(&self, now_ms: i64) -> Result<usize, PendingStoreError> {
         self.note("purge_terminal_and_expired");
         self.inner.purge_terminal_and_expired(now_ms)
