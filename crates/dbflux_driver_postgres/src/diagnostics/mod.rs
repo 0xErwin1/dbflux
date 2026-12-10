@@ -6,26 +6,25 @@ use crate::driver::format_pg_query_error;
 #[cfg(test)]
 mod tests;
 
-const TLS_QUERY: &str = "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+const TLS_QUERY: &str = "SELECT ssl, version, cipher FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()";
 
 const PRIVILEGE_QUERY: &str = "SELECT current_user::text, \
-     has_database_privilege(current_database(), 'CONNECT'), \
-     current_setting('search_path'), \
-     session_user::text";
+     pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CONNECT'), \
+     pg_catalog.current_setting('search_path')";
 
 // `current_schema()` and `current_schemas()` skip schemas without USAGE, so a
 // denied schema on the search path would never show up through them. The
 // configured entries are looked up by name instead; names that do not exist
 // are not returned.
-const SCHEMAS_WITHOUT_USAGE_QUERY: &str = "SELECT array_agg(namespace.nspname::text ORDER BY namespace.nspname) \
-       FROM pg_namespace namespace \
+const SCHEMAS_WITHOUT_USAGE_QUERY: &str = "SELECT pg_catalog.array_agg(namespace.nspname::text ORDER BY namespace.nspname) \
+       FROM pg_catalog.pg_namespace namespace \
       WHERE namespace.nspname::text = ANY($1::text[]) \
-        AND NOT has_schema_privilege(namespace.oid, 'USAGE')";
+        AND NOT pg_catalog.has_schema_privilege(namespace.oid, 'USAGE')";
 
 /// Splits a `search_path` setting into schema names the way PostgreSQL reads
 /// it: quoted names keep spaces, commas and doubled quotes, unquoted names are
-/// folded to lower case, and `$user` stands for the session user.
-pub(crate) fn parse_search_path(setting: &str, session_user: &str) -> Vec<String> {
+/// folded to lower case, and `$user` stands for the current user.
+pub(crate) fn parse_search_path(setting: &str, current_user: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -43,14 +42,14 @@ pub(crate) fn parse_search_path(setting: &str, session_user: &str) -> Vec<String
                 quoted = true;
             }
             ',' if !in_quotes => {
-                push_search_path_entry(&mut names, &mut current, &mut quoted, session_user)
+                push_search_path_entry(&mut names, &mut current, &mut quoted, current_user)
             }
             character if in_quotes => current.push(character),
             character if character.is_whitespace() => {}
             character => current.push(character.to_ascii_lowercase()),
         }
     }
-    push_search_path_entry(&mut names, &mut current, &mut quoted, session_user);
+    push_search_path_entry(&mut names, &mut current, &mut quoted, current_user);
 
     names
 }
@@ -59,7 +58,7 @@ fn push_search_path_entry(
     names: &mut Vec<String>,
     current: &mut String,
     quoted: &mut bool,
-    session_user: &str,
+    current_user: &str,
 ) {
     let entry = std::mem::take(current);
     let was_quoted = std::mem::take(quoted);
@@ -69,7 +68,7 @@ fn push_search_path_entry(
     }
 
     names.push(if entry == "$user" {
-        session_user.to_string()
+        current_user.to_string()
     } else {
         entry
     });
@@ -162,11 +161,7 @@ pub(crate) fn diagnose_privileges(
     let search_path: String = row
         .try_get(2)
         .map_err(|error| format_pg_query_error(&error))?;
-    let session_user: String = row
-        .try_get(3)
-        .map_err(|error| format_pg_query_error(&error))?;
-
-    let schema_names = parse_search_path(&search_path, &session_user);
+    let schema_names = parse_search_path(&search_path, user.as_deref().unwrap_or_default());
     let schemas_without_usage: Option<Vec<String>> = client
         .query_one(SCHEMAS_WITHOUT_USAGE_QUERY, &[&schema_names])
         .map_err(|error| format_pg_query_error(&error))?

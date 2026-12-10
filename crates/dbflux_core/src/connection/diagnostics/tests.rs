@@ -453,3 +453,10 @@ fn redact_text_keeps_authorization_and_bearer_prose() {
         assert_eq!(redact_text(text), text);
     }
 }
+
+#[test]
+fn repeated_bearer_words_without_a_token_are_kept() {
+    let text = "bearer".repeat(20_000);
+
+    assert_eq!(redact_text(&text), text);
+}

@@ -237,6 +237,40 @@ fn postgres_live_privilege_probe_reports_quoted_search_path_schema_without_usage
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn postgres_live_privilege_probe_resolves_user_schema_from_current_user() -> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (admin, _) = connect_postgres(uri.clone())?;
+
+        for statement in [
+            "CREATE ROLE effective_diag NOLOGIN",
+            "CREATE ROLE login_diag LOGIN PASSWORD 'limited' IN ROLE effective_diag",
+            "CREATE SCHEMA effective_diag",
+            "REVOKE ALL ON SCHEMA effective_diag FROM PUBLIC",
+            "ALTER ROLE login_diag SET role = effective_diag",
+            "ALTER ROLE login_diag SET search_path = \"$user\", public",
+        ] {
+            admin.execute(&QueryRequest::new(statement))?;
+        }
+
+        let limited_uri = uri.replacen("postgres:postgres@", "login_diag:limited@", 1);
+        let (limited, _) = connect_postgres(limited_uri)?;
+
+        match limited.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert_eq!(
+                    privileges.limitations,
+                    vec!["USAGE privilege on schema effective_diag is missing".to_string()]
+                );
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn postgres_live_keyword_mode_connects_without_password() -> Result<(), DbError> {
     containers::with_trust_postgres_port(|port| {
         // Regression: the keyword-mode connect string used to be built with a

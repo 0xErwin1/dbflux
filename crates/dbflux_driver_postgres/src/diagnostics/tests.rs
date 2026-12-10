@@ -83,7 +83,7 @@ fn unquoted_search_path_names_are_folded_and_trimmed() {
 }
 
 #[test]
-fn user_stands_for_the_session_user() {
+fn user_stands_for_the_current_user() {
     assert_eq!(names(r#""$user", public"#), vec!["alice", "public"]);
     assert_eq!(names("$user"), vec!["alice"]);
 }

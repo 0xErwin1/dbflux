@@ -77,16 +77,17 @@ fn redact_bearer_tokens(text: &str) -> String {
             .is_none_or(|character| !character.is_alphanumeric());
         let after_spaces = text[word_end..].trim_start_matches(is_horizontal_space);
         let token_start = text.len() - after_spaces.len();
+
+        if !starts_word || token_start == word_end {
+            continue;
+        }
+
         let token_length = after_spaces
             .find(|character: char| !is_token_character(character))
             .unwrap_or(after_spaces.len());
         let token = &after_spaces[..token_length];
 
-        if starts_word
-            && token_start > word_end
-            && looks_like_token(token)
-            && !token.eq_ignore_ascii_case(REDACTED)
-        {
+        if looks_like_token(token) && !token.eq_ignore_ascii_case(REDACTED) {
             output.push_str(&text[cursor..token_start]);
             output.push_str(REDACTED);
             cursor = token_start + token_length;
