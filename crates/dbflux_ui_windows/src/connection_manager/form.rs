@@ -2695,6 +2695,63 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn diagnostics_rereads_a_keyring_that_became_readable() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = ConnectionProfile::new("locked", DbConfig::default_postgres());
+        profile.save_password = true;
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = 1;
+        }
+        fixture.seed(&profile, "saved password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        fixture.read_fails.store(true, Ordering::SeqCst);
+        let window = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        fixture.read_fails.store(false, Ordering::SeqCst);
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Unreadable);
+                manager.start_diagnostics(window, cx);
+            })
+            .expect("the window stays available");
+        cx.run_until_parked();
+
+        window
+            .update(&mut cx, |manager, _window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Known);
+                assert_eq!(
+                    manager.form.input_password.read(cx).value().to_string(),
+                    "saved password"
+                );
+                let unreadable =
+                    dbflux_i18n::t!("connection_diagnostics.error.password_unreadable");
+                let failed_on_password = manager.diagnostics.report().is_some_and(|report| {
+                    report.checks.iter().any(|check| {
+                        matches!(&check.summary,
+                            dbflux_core::CheckSummary::Error { message } if *message == unreadable)
+                    })
+                });
+                assert!(!failed_on_password, "the rerun uses the readable password");
+                assert!(
+                    manager.diagnostics.is_running() || manager.diagnostics.report().is_some(),
+                    "the run started after the reread"
+                );
+            })
+            .expect("the window stays available");
+
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .expect("close the test window");
+    }
+
+    #[::core::prelude::v1::test]
     fn editing_with_an_unreadable_keyring_reports_once_and_marks_the_password_unreadable() {
         let mut cx = TestAppContext::single();
         let host = init_form_test_runtime(&mut cx);

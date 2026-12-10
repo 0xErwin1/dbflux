@@ -12,7 +12,7 @@ use dbflux_ui_base::keyboard_coverage::FrameCapture;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::super::keyboard_coverage_tests::open_manager;
-use super::super::{ActiveTab, ConnectionManagerWindow, FormFocus};
+use super::super::{ActiveTab, ConnectionManagerWindow, EditState, FormFocus};
 use super::view::{RowState, detail_lines, row_duration, row_summary, running_counts};
 use super::{DiagnosticsPhase, DiagnosticsState, RunMessage, TabBadge, UiReportText};
 
@@ -1188,4 +1188,50 @@ fn clicking_a_tab_resets_the_form_focus_like_the_keyboard_does(cx: &mut TestAppC
             "Run again does not survive a switch to Main"
         );
     });
+}
+
+#[gpui::test]
+fn focusing_go_to_authentication_scrolls_to_its_report_group(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    let (summary_action, report_action) = window.update(|_, cx| {
+        manager.update(cx, |manager, _| {
+            manager.diagnostics.show_report(failed_report());
+            manager.active_tab = ActiveTab::Diagnostics;
+            manager.form_focus = FormFocus::DiagCopy;
+            let summary_action = manager.focus_scroll_index();
+            manager.form_focus = FormFocus::DiagGoToAuth;
+            (summary_action, manager.focus_scroll_index())
+        })
+    });
+
+    assert_eq!(summary_action, 0, "summary actions stay at the top");
+    assert!(
+        report_action > 0,
+        "the action inside the report scrolls to its group"
+    );
+}
+
+#[gpui::test]
+fn clicking_a_tab_while_editing_leaves_edit_mode(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    for tab in [
+        ActiveTab::Diagnostics,
+        ActiveTab::Diagnostics,
+        ActiveTab::Main,
+    ] {
+        window.update(|window, cx| {
+            manager.update(cx, |manager, cx| {
+                manager.edit_state = EditState::Editing;
+                manager.click_tab(tab, window, cx);
+            })
+        });
+
+        window.update(|_, cx| {
+            let manager = manager.read(cx);
+            assert_eq!(manager.edit_state, EditState::Navigating, "clicked {tab:?}");
+            assert_eq!(manager.active_tab, tab);
+        });
+    }
 }

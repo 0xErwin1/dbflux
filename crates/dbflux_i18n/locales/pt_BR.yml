@@ -6885,7 +6885,7 @@ connection_diagnostics:
   footnote: "Não compatível e Ignorada nunca fazem um relatório falhar. Copiar como Markdown substitui senhas, tokens e credenciais em URIs por [REDACTED]."
   error:
     interrupted: "O diagnóstico foi interrompido inesperadamente"
-    password_unreadable: "Não foi possível ler a senha salva do chaveiro do sistema (ele pode estar bloqueado). Desbloqueie-o ou digite a senha e execute o diagnóstico novamente."
+    password_unreadable: "Não foi possível ler a senha salva do chaveiro do sistema (ele pode estar bloqueado). Desbloqueie-o e execute o diagnóstico novamente, ou digite a senha."
   label:
     title: "Diagnóstico de conexão"
     profile: "Perfil"

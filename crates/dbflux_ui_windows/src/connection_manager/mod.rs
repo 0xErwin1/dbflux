@@ -608,6 +608,9 @@ pub struct ConnectionManagerWindow {
     /// Both would otherwise evaluate a form that is still `Loading`; the
     /// request runs once the read has been applied.
     deferred_after_secrets_read: Option<DeferredAction>,
+    /// A diagnostics run already re-read an unreadable keyring entry, so the
+    /// run deferred behind that read must not start another one.
+    diagnostics_reread_keyring: bool,
     /// Secret inputs the user edited while the keyring read was pending. A
     /// cleared input looks untouched, so emptiness alone cannot tell "never
     /// typed" from "typed and deleted".
@@ -1126,6 +1129,7 @@ impl ConnectionManagerWindow {
             profile_save_in_flight: false,
             secrets_read_task: None,
             deferred_after_secrets_read: None,
+            diagnostics_reread_keyring: false,
             inputs_edited_during_read: HashSet::new(),
             validation_errors: Vec::new(),
             test_status: TestStatus::None,
@@ -1920,6 +1924,7 @@ impl ConnectionManagerWindow {
             Some(DeferredAction::Diagnose) => self.start_diagnostics(window, cx),
             None => {}
         }
+        self.diagnostics_reread_keyring = false;
     }
 
     fn note_edit_during_secrets_read(&mut self, input: EntityId) {

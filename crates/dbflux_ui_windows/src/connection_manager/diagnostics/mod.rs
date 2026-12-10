@@ -28,6 +28,7 @@ use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::{ClipboardItem, Context, Task, Window};
 
 pub(crate) use text::UiReportText;
+pub(super) use view::group_scroll_index;
 
 use super::{ActiveTab, ConnectionManagerWindow, DeferredAction, FormFocus, StoredPassword};
 
@@ -214,6 +215,10 @@ impl ConnectionManagerWindow {
             return;
         }
 
+        if self.reread_unreadable_password(window, cx) {
+            return;
+        }
+
         let Some(prepared) = self.prepare_diagnostics(window, cx) else {
             return;
         };
@@ -249,6 +254,38 @@ impl ConnectionManagerWindow {
         self.diagnostics.task = Some(self.follow_diagnostics(worker, inbox, cancel, cx));
 
         cx.notify();
+    }
+
+    /// The keyring may have been unlocked since the form first failed to read
+    /// the saved password, so a run reads it again before using the
+    /// `Unreadable` state. Returns true while that read is pending: the run
+    /// is deferred behind it and starts once it is applied. A read that fails
+    /// again leaves the state `Unreadable`, and the run reports it.
+    fn reread_unreadable_password(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.diagnostics_reread_keyring
+            || self.form.stored_password != StoredPassword::Unreadable
+            || !self.form.input_password.read(cx).value().is_empty()
+        {
+            return false;
+        }
+
+        let Some(profile_id) = self.editing_profile_id.or(self.saved_new_profile_id) else {
+            return false;
+        };
+        let Some(profile) = self
+            .app_state
+            .read(cx)
+            .profiles()
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+        else {
+            return false;
+        };
+
+        self.diagnostics_reread_keyring = true;
+        self.start_secrets_read(&profile, None, window, cx);
+        self.defer_until_secrets_read(DeferredAction::Diagnose)
     }
 
     /// Applies what the form needs before a run (pending profile pickers,

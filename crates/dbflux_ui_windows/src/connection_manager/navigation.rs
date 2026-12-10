@@ -6,10 +6,12 @@ use dbflux_components::controls::DropdownItem;
 use dbflux_core::FormFieldKind;
 use gpui::*;
 
+use super::diagnostics;
 use super::{
     AccessTabMode, ActiveTab, ConnectionManagerWindow, DismissEvent, DriverFocus, EditState,
     FormFocus, MainExtraStop, TestStatus, View,
 };
+use dbflux_core::DiagnosticStep;
 
 /// The environment chips of the Main tab, in display order; `None` is the
 /// chip that clears the environment.
@@ -1790,7 +1792,7 @@ impl ConnectionManagerWindow {
         false
     }
 
-    fn focus_scroll_index(&self) -> usize {
+    pub(super) fn focus_scroll_index(&self) -> usize {
         use FormFocus::*;
         match self.active_tab {
             ActiveTab::Main => match self.form_focus {
@@ -1860,7 +1862,14 @@ impl ConnectionManagerWindow {
                 SettingsDriverField(idx) => 2 + idx as usize,
                 _ => 0,
             },
-            ActiveTab::Mcp | ActiveTab::Diagnostics => 0,
+            ActiveTab::Mcp => 0,
+            // Children are the summary, then one block per report group, in
+            // the order `render_diagnostics_tab` pushes them. Only
+            // Go to Authentication sits inside the report.
+            ActiveTab::Diagnostics => match self.form_focus {
+                DiagGoToAuth => diagnostics::group_scroll_index(DiagnosticStep::Authentication),
+                _ => 0,
+            },
         }
     }
 
@@ -2193,6 +2202,19 @@ impl ConnectionManagerWindow {
         let has_access_tab = !self.uses_file_form();
 
         self.enter_tab(prev_active_tab(self.active_tab, has_access_tab), cx);
+    }
+
+    /// A click on a tab trigger leaves edit mode first, even on the active
+    /// tab, as keyboard tab switching does; otherwise commands keep going to
+    /// the editing handler.
+    pub(super) fn click_tab(
+        &mut self,
+        tab: ActiveTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.exit_edit_mode(window, cx);
+        self.enter_tab(tab, cx);
     }
 
     /// Shows `tab` with the cursor on its first stop, so Enter never targets

@@ -212,6 +212,19 @@ fn finished_subtitle(report: &DiagnosticReport) -> String {
     .join(" · ")
 }
 
+/// The report groups in the order the tab shows them, after the summary.
+const REPORT_GROUPS: [DiagnosticGroup; 2] =
+    [DiagnosticGroup::ReachServer, DiagnosticGroup::UseDatabase];
+
+/// The index, among the tab's top-level elements, of the block that holds
+/// `step`'s row. Element zero is the summary.
+pub(in super::super) fn group_scroll_index(step: DiagnosticStep) -> usize {
+    REPORT_GROUPS
+        .iter()
+        .position(|group| *group == step.group())
+        .map_or(0, |position| position + 1)
+}
+
 impl ConnectionManagerWindow {
     pub(in super::super) fn render_diagnostics_tab(
         &mut self,
@@ -259,7 +272,7 @@ impl ConnectionManagerWindow {
 
         let mut elements = vec![summary];
 
-        for group in [DiagnosticGroup::ReachServer, DiagnosticGroup::UseDatabase] {
+        for group in REPORT_GROUPS {
             let title = match group {
                 DiagnosticGroup::ReachServer => {
                     dbflux_i18n::t!("connection_diagnostics.group.reach_server")

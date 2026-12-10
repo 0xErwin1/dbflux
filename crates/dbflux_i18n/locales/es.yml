@@ -6937,7 +6937,7 @@ connection_diagnostics:
   footnote: "No compatible y Omitida nunca hacen fallar un informe. Copiar como Markdown reemplaza contraseñas, tokens y credenciales en URI por [REDACTED]."
   error:
     interrupted: "El diagnóstico se detuvo de forma inesperada"
-    password_unreadable: "No se pudo leer la contraseña guardada del llavero del sistema (puede estar bloqueado). Desbloquéalo o escribe la contraseña y vuelve a ejecutar el diagnóstico."
+    password_unreadable: "No se pudo leer la contraseña guardada del llavero del sistema (puede estar bloqueado). Desbloquéalo y vuelve a ejecutar el diagnóstico, o escribe la contraseña."
   label:
     title: "Diagnóstico de conexión"
     profile: "Perfil"
