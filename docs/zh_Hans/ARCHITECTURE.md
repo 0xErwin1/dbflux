@@ -134,6 +134,7 @@ crates/
     src/lib.rs              # `Cli` 解析器，分派到 GUI 或命令
     src/commands/           # 子命令（`mcp`、`mcp approvals`），受 `mcp` feature 控制
     src/launcher/           # 聚焦正在运行的实例或在其中打开脚本，启动 GUI
+  dbflux_server/            # 无 GPUI 的 `dbflux-server` 二进制：不依赖 UI crate 的无窗口命令
   dbflux_components/        # 与领域无关的叶子 crate：主题、设计令牌、图标、基础组件、复合组件、
     src/                    # 控件、排版、数据表格、文档树、树形导航、
       theme.rs              # 主题定义

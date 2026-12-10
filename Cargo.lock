@@ -3895,6 +3895,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_server"
+version = "0.13.0-dev.0"
+dependencies = [
+ "clap",
+ "dbflux_app",
+ "dbflux_cli",
+ "log",
+ "rustls",
+]
+
+[[package]]
 name = "dbflux_spreadsheet"
 version = "0.13.0-dev.0"
 dependencies = [
