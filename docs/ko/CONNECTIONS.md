@@ -45,6 +45,11 @@ MongoDB, DynamoDB, Redis, InfluxDB, CloudWatch Logs, Amazon S3, AWS Secrets가
 함수를 `SELECT`에서 호출하면 그대로 실행됩니다. 더 강한 경계는 여전히 데이터베이스의 읽기
 전용 자격 증명입니다.
 
+메인 탭에는 **환경** 선택기(개발, 스테이징, 운영, **없음** 또는 사용자 지정 환경)와,
+기본값이 **환경 규칙 사용**인 **안전 규칙** 행도 있습니다. 환경의 규칙은 데이터를
+변경하는 문을 실행하기 전에 DBFlux가 무엇을 할지 정하며, 연결 규칙은 이를 더
+엄격하게만 만들 수 있습니다. [환경과 안전 규칙](ENVIRONMENTS.md)을 참고하세요.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/connections/driver-picker-dark.webp">
   <img src="../images/connections/driver-picker-light.webp" alt="관계형, 문서, 키-값, 시계열, 오브젝트 스토리지로 드라이버를 묶어 보여 주는 연결 관리자의 드라이버 선택기">
@@ -502,6 +507,7 @@ Connection Manager의 **Import connections**는 연결 번들 파일을 읽습�
 
 - [시작하기](GETTING_STARTED.md) — 기본 연결/쿼리/결과 흐름.
 - [Settings & Hooks](SETTINGS.md) — SSH/프록시/인증 프로필과 훅 관리.
+- [환경과 안전 규칙](ENVIRONMENTS.md) — 환경, 태그, 변경을 제어하는 규칙.
 - [Data & Privacy](PRIVACY.md#이-컴퓨터에-저장되는-데이터) — 자격 증명과 데이터가 저장되는 위치.
 - [연결 진단](CONNECTION_DIAGNOSTICS.md) — 연결이 실패하는 이유를 단계별로 보여 주는 보고서.
 - [RPC Services](RPC_SERVICES_CONFIG.md) — 외부 드라이버와 인증 공급자.

@@ -2,8 +2,8 @@
 //! (read-only profile, dangerous-query settings, language validation).
 
 use dbflux_core::{
-    ConnectedProfile, DangerousAction, DangerousQueryKind, ExecutionClassification, MutationPolicy,
-    ReadOnlyEnforcement, ReadOnlyReason, ValidationResult,
+    ConnectedProfile, DangerousAction, DangerousQueryKind, EnvironmentDecision,
+    ExecutionClassification, MutationPolicy, ReadOnlyEnforcement, ReadOnlyReason, ValidationResult,
     classify_query_for_language_with_service,
 };
 use uuid::Uuid;
@@ -40,6 +40,7 @@ pub(super) fn gate_statement(
     confirm_dangerous: bool,
 ) -> Result<Cleared, GateFailure> {
     let read_only = check_mutation_policy(connected, query).map_err(GateFailure::Policy)?;
+    check_environment_rule(state, profile_id, connected, query).map_err(GateFailure::Policy)?;
     let mut cleared = check_dangerous(state, profile_id, connected, query, confirm_dangerous)
         .map_err(GateFailure::Policy)?;
     cleared.read_only = read_only;
@@ -86,6 +87,33 @@ fn check_mutation_policy(
             Ok(ReadOnlyEnforcement::None)
         }
         _ => Err(refusal),
+    }
+}
+
+/// Applies the environment's safety rule. There is no human to type a
+/// confirmation or to approve, so those outcomes refuse; a warning only logs,
+/// because nobody is watching a toast.
+fn check_environment_rule(
+    state: &AppState,
+    profile_id: Uuid,
+    connected: &ConnectedProfile,
+    query: &str,
+) -> Result<(), PolicyRefusal> {
+    let classification = classify_query_for_language_with_service(
+        &connected.connection.metadata().query_language,
+        query,
+        Some(connected.connection.language_service()),
+    );
+
+    match state.environment_decision(profile_id, classification) {
+        EnvironmentDecision::Allow => Ok(()),
+        EnvironmentDecision::Warn => {
+            log::warn!("Environment safety rule: running a statement that changes data");
+            Ok(())
+        }
+        EnvironmentDecision::ConfirmTyped => Err(PolicyRefusal::EnvironmentConfirmationRequired),
+        EnvironmentDecision::RequireApproval => Err(PolicyRefusal::EnvironmentApprovalRequired),
+        EnvironmentDecision::Refuse(refusal) => Err(PolicyRefusal::Environment(refusal)),
     }
 }
 

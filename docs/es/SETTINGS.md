@@ -13,6 +13,7 @@ lateral. La ventana está organizada en secciones a lo largo del lado izquierdo.
 | [Apariencia](#apariencia) | Theme, color de acento, densidad, idioma, fuentes y barras de desplazamiento. |
 | [Actualizaciones y privacidad](#actualizaciones-y-privacidad) | Comprobaciones de actualizaciones, el changelog y los niveles de telemetría opcionales. |
 | [Audit](#audit)                                     | Qué captura el audit log y cuánto tiempo se conserva.                        |
+| [Entornos](#entornos) | Nombres y tonos de los entornos, y la regla de seguridad de cada uno. |
 | [Keybindings](#keybindings)                         | Explora y cambia el keymap.                                                  |
 | [Snippets](#snippets) | Plantillas que se insertan en el editor de queries por prefijo o desde el selector. |
 | [Auth Profiles](#auth-profiles-proxies-ssh-tunnels) | Perfiles AWS SSO / shared-credentials.                                       |
@@ -502,6 +503,27 @@ los tuyos. Un snippet integrado que borras sigue borrado.
 
 ---
 
+## Entornos
+
+**Settings → Entornos** nombra dónde se ejecutan las conexiones y decide qué hace
+DBFlux antes de que un cambio las alcance. La página lista los entornos
+**Integrados** (Desarrollo, Staging, Producción) y los **Personalizados**, cada
+uno con una **Etiqueta**, un **Nombre**, un **Tono** y una **Regla de seguridad**.
+
+| Control | Qué hace |
+|---------|----------|
+| **Regla de seguridad** | **Sin regla** (el valor por defecto de todos los entornos, Producción incluido), **Solo advertir**, **Exigir confirmación escrita**, **Exigir aprobación**, **Bloquear operaciones destructivas** o **Solo lectura**. Se aplica a todas las conexiones del entorno. |
+| **Tono** | **Neutro**, **Info**, **Éxito**, **Advertencia** o **Peligro**: el color de la etiqueta. Los tonos salen de la paleta de la app. |
+| **Añadir entorno** | Crea un entorno personalizado con un **Nombre**, un **Tono** y una **Regla de seguridad**. Un nombre que ya existe se rechaza. |
+| **Eliminar entorno** | Elimina un entorno personalizado. Se rechaza mientras haya conexiones que lo usen: muévelas antes a otro entorno. Los entornos integrados no se pueden renombrar ni eliminar. |
+
+Una conexión puede añadir una regla propia más estricta en el Connection Manager.
+Qué hace cada regla y dónde se aplica está en
+[Entornos y reglas de seguridad](ENVIRONMENTS.md). Los ajustes de queries
+peligrosas de la sección Ejecución segura son independientes y siguen vigentes.
+
+---
+
 ## Auth Profiles, Proxies, Túneles SSH
 
 Estas tres secciones gestionan los perfiles reutilizables que luego seleccionas
@@ -665,6 +687,7 @@ tope de 4 MiB por hook.
 - [Referencia de teclado](KEYBOARD.md) — el keymap por defecto completo.
 - [Connecting → Advanced Setup](CONNECTIONS.md) — SSH, proxy, auth, fuentes de
   valores.
+- [Entornos y reglas de seguridad](ENVIRONMENTS.md) — qué hace cada regla de seguridad.
 - [Data & Privacy](PRIVACY.md#tus-datos-en-este-equipo) — dónde se almacenan los settings y
   secrets.
 - [Lua Scripting](LUA.md) — el runtime de Lua embebido para hooks.

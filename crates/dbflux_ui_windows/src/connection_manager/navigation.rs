@@ -7,42 +7,12 @@ use dbflux_core::FormFieldKind;
 use gpui::*;
 
 use super::diagnostics;
+use super::environment::step_environment_chip;
 use super::{
     AccessTabMode, ActiveTab, ConnectionManagerWindow, DismissEvent, DriverFocus, EditState,
     FormFocus, MainExtraStop, TestStatus, View,
 };
 use dbflux_core::DiagnosticStep;
-
-/// The environment chips of the Main tab, in display order; `None` is the
-/// chip that clears the environment.
-pub(super) const ENVIRONMENT_CHIPS: [Option<dbflux_core::ConnectionEnvironment>; 4] = [
-    Some(dbflux_core::ConnectionEnvironment::Production),
-    Some(dbflux_core::ConnectionEnvironment::Staging),
-    Some(dbflux_core::ConnectionEnvironment::Development),
-    None,
-];
-
-/// Index of the chip showing `environment`.
-pub(super) fn environment_chip_index(
-    environment: Option<dbflux_core::ConnectionEnvironment>,
-) -> usize {
-    ENVIRONMENT_CHIPS
-        .iter()
-        .position(|chip| *chip == environment)
-        .unwrap_or(ENVIRONMENT_CHIPS.len() - 1)
-}
-
-/// The chip the roving cursor lands on after one step left or right from
-/// `index`, wrapping at both ends.
-pub(super) fn step_environment_chip(index: usize, forward: bool) -> usize {
-    let count = ENVIRONMENT_CHIPS.len();
-
-    if forward {
-        (index + 1) % count
-    } else {
-        (index + count - 1) % count
-    }
-}
 
 fn next_active_tab(current: ActiveTab, has_access_tab: bool) -> ActiveTab {
     match current {
@@ -190,7 +160,8 @@ impl FormFocus {
         if state.uses_file_form {
             return match self {
                 Name => Environment,
-                Environment => Database,
+                Environment => SafetyRule,
+                SafetyRule => Database,
                 Database | FileBrowse => TestConnection,
                 TestConnection => Save,
                 Save => Name,
@@ -201,7 +172,8 @@ impl FormFocus {
         if state.has_uri_option && state.uri_mode_active {
             return match self {
                 Name => Environment,
-                Environment => UseUri,
+                Environment => SafetyRule,
+                SafetyRule => UseUri,
                 UseUri => HostValueSource,
                 HostValueSource | Host | Port => PasswordValueSource,
                 DatabaseValueSource | Database | UserValueSource | User => PasswordValueSource,
@@ -215,7 +187,8 @@ impl FormFocus {
         if state.has_uri_option {
             return match self {
                 Name => Environment,
-                Environment => UseUri,
+                Environment => SafetyRule,
+                SafetyRule => UseUri,
                 UseUri => HostValueSource,
                 HostValueSource | Host | Port => DatabaseValueSource,
                 DatabaseValueSource | Database => UserValueSource,
@@ -229,7 +202,8 @@ impl FormFocus {
 
         match self {
             Name => Environment,
-            Environment => HostValueSource,
+            Environment => SafetyRule,
+            SafetyRule => HostValueSource,
             HostValueSource | Host | Port => DatabaseValueSource,
             DatabaseValueSource | Database => UserValueSource,
             UserValueSource | User => PasswordValueSource,
@@ -247,7 +221,8 @@ impl FormFocus {
             return match self {
                 Name => Save,
                 Environment => Name,
-                Database | FileBrowse => Environment,
+                SafetyRule => Environment,
+                Database | FileBrowse => SafetyRule,
                 TestConnection => Database,
                 Save => TestConnection,
                 _ => Save,
@@ -258,7 +233,8 @@ impl FormFocus {
             return match self {
                 Name => Save,
                 Environment => Name,
-                UseUri => Environment,
+                SafetyRule => Environment,
+                UseUri => SafetyRule,
                 HostValueSource | Host | Port => UseUri,
                 DatabaseValueSource | Database | UserValueSource | User => HostValueSource,
                 PasswordValueSource | Password | PasswordToggle | PasswordSave => HostValueSource,
@@ -272,7 +248,8 @@ impl FormFocus {
             return match self {
                 Name => Save,
                 Environment => Name,
-                UseUri => Environment,
+                SafetyRule => Environment,
+                UseUri => SafetyRule,
                 HostValueSource | Host | Port => UseUri,
                 DatabaseValueSource | Database => HostValueSource,
                 UserValueSource | User => DatabaseValueSource,
@@ -286,7 +263,8 @@ impl FormFocus {
         match self {
             Name => Save,
             Environment => Name,
-            HostValueSource | Host | Port => Environment,
+            SafetyRule => Environment,
+            HostValueSource | Host | Port => SafetyRule,
             DatabaseValueSource | Database => HostValueSource,
             UserValueSource | User => DatabaseValueSource,
             PasswordValueSource | Password | PasswordToggle | PasswordSave => UserValueSource,
@@ -1091,6 +1069,12 @@ impl ConnectionManagerWindow {
             (_, command) => command,
         };
 
+        if self.form.safety_rule_dropdown.read(cx).is_open()
+            && self.handle_dropdown_command(&self.form.safety_rule_dropdown.clone(), command, cx)
+        {
+            return true;
+        }
+
         if self.access.proxy_dropdown.read(cx).is_open()
             && self.handle_proxy_dropdown_command(command, cx)
         {
@@ -1501,8 +1485,10 @@ impl ConnectionManagerWindow {
             }
             Command::FocusLeft | Command::FocusRight if on_environment_row => {
                 let forward = command == Command::FocusRight;
+                let count = self.environment_chips(cx).len();
                 self.form.environment_cursor = Some(step_environment_chip(
-                    self.environment_cursor_index(),
+                    count,
+                    self.environment_cursor_index(cx),
                     forward,
                 ));
                 cx.notify();
@@ -2122,12 +2108,15 @@ impl ConnectionManagerWindow {
         cx.notify();
     }
 
-    /// Chip under the environment row's roving cursor: the one moved to with
-    /// the arrow keys, or the selected one.
-    pub(super) fn environment_cursor_index(&self) -> usize {
-        self.form
-            .environment_cursor
-            .unwrap_or_else(|| environment_chip_index(self.form.environment))
+    /// Index of the chip under the environment row's roving cursor: the one
+    /// moved to with the arrow keys, or the selected one.
+    pub(super) fn environment_cursor_index(&self, cx: &App) -> usize {
+        self.form.environment_cursor.unwrap_or_else(|| {
+            super::environment::environment_chip_index(
+                &self.environment_chips(cx),
+                self.selected_environment_chip(),
+            )
+        })
     }
 
     fn focus_left(&mut self, cx: &mut Context<Self>) {
@@ -2444,16 +2433,18 @@ impl ConnectionManagerWindow {
                 self.browse_ssh_key(window, cx);
             }
 
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "`ENVIRONMENT_CHIPS` is a four-element array and \
-                          `environment_cursor_index()` is either the wrapped \
-                          `step_environment_chip` result or a `position()` hit \
-                          over the same array, both below its length"
-            )]
             FormFocus::Environment => {
-                self.form.environment = ENVIRONMENT_CHIPS[self.environment_cursor_index()];
-                self.form.environment_cursor = None;
+                let chips = self.environment_chips(cx);
+
+                if let Some(chip) = chips.get(self.environment_cursor_index(cx)).copied() {
+                    self.select_environment_chip(chip);
+                }
+            }
+
+            FormFocus::SafetyRule => {
+                self.form.safety_rule_dropdown.update(cx, |dropdown, cx| {
+                    dropdown.open(cx);
+                });
             }
 
             FormFocus::UseUri => {
@@ -2840,35 +2831,10 @@ impl ConnectionManagerWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccessTabMode, ActiveTab, ENVIRONMENT_CHIPS, FormFocus, MainNavState, ProxyNavState,
-        SshNavState, environment_chip_index, next_active_tab, prev_active_tab,
-        step_environment_chip,
+        AccessTabMode, ActiveTab, FormFocus, MainNavState, ProxyNavState, SshNavState,
+        next_active_tab, prev_active_tab,
     };
     use crate::ssh_shared::SshAuthSelection;
-    use dbflux_core::ConnectionEnvironment;
-
-    #[test]
-    fn environment_cursor_starts_on_the_selected_chip() {
-        assert_eq!(
-            environment_chip_index(Some(ConnectionEnvironment::Production)),
-            0
-        );
-        assert_eq!(
-            environment_chip_index(Some(ConnectionEnvironment::Development)),
-            2
-        );
-        assert_eq!(environment_chip_index(None), 3);
-    }
-
-    #[test]
-    fn environment_cursor_roves_both_ways_and_wraps() {
-        let last = ENVIRONMENT_CHIPS.len() - 1;
-
-        assert_eq!(step_environment_chip(0, true), 1);
-        assert_eq!(step_environment_chip(1, false), 0);
-        assert_eq!(step_environment_chip(last, true), 0);
-        assert_eq!(step_environment_chip(0, false), last);
-    }
 
     fn ssh_disabled() -> SshNavState {
         SshNavState::new(false, false, false, SshAuthSelection::PrivateKey, false)
@@ -2913,6 +2879,9 @@ mod tests {
         assert_eq!(focus, FormFocus::Environment);
 
         focus = focus.down_main(state);
+        assert_eq!(focus, FormFocus::SafetyRule);
+
+        focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::UseUri);
 
         focus = focus.down_main(state);
@@ -2929,6 +2898,42 @@ mod tests {
 
         focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::TestConnection);
+    }
+
+    /// The safety rule row sits right under the environment row on every
+    /// Main tab shape, both ways.
+    #[test]
+    fn the_safety_rule_row_follows_the_environment_row() {
+        let server = main_state(false, false, true, true);
+        let file = MainNavState {
+            uses_file_form: true,
+            ..server
+        };
+
+        assert_eq!(
+            FormFocus::Environment.down_main(server),
+            FormFocus::SafetyRule
+        );
+        assert_eq!(
+            FormFocus::SafetyRule.down_main(server),
+            FormFocus::HostValueSource
+        );
+        assert_eq!(
+            FormFocus::HostValueSource.up_main(server),
+            FormFocus::SafetyRule
+        );
+        assert_eq!(
+            FormFocus::SafetyRule.up_main(server),
+            FormFocus::Environment
+        );
+
+        assert_eq!(
+            FormFocus::Environment.down_main(file),
+            FormFocus::SafetyRule
+        );
+        assert_eq!(FormFocus::SafetyRule.down_main(file), FormFocus::Database);
+        assert_eq!(FormFocus::Database.up_main(file), FormFocus::SafetyRule);
+        assert_eq!(FormFocus::SafetyRule.up_main(file), FormFocus::Environment);
     }
 
     /// The extra stops sit between the named fields and Test connection,
@@ -2977,6 +2982,9 @@ mod tests {
         let mut focus = FormFocus::Name;
         focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::Environment);
+
+        focus = focus.down_main(state);
+        assert_eq!(focus, FormFocus::SafetyRule);
 
         focus = focus.down_main(state);
         assert_eq!(focus, FormFocus::UseUri);

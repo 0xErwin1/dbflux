@@ -963,6 +963,7 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
         SettingsSectionId::SshTunnels,
         SettingsSectionId::AuthProfiles,
         SettingsSectionId::Services,
+        SettingsSectionId::Environments,
         SettingsSectionId::Hooks,
         SettingsSectionId::Drivers,
         SettingsSectionId::About,
@@ -990,6 +991,82 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
             "{section:?}: {checked:?}"
         );
     }
+}
+
+/// The Environments page with a custom environment adds its name field, tone
+/// and rule dropdowns and the delete button to the built-in rows, the add
+/// form's tone chips and its button; each has a keyboard path.
+#[gpui::test]
+fn the_environments_page_with_a_custom_environment_is_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::General);
+    let capture = FrameCapture::observe(window);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.app_state.update(cx, |state, _| {
+                state
+                    .save_custom_environment(
+                        uuid::Uuid::new_v4(),
+                        "QA".to_string(),
+                        dbflux_core::EnvironmentTone::Success,
+                        dbflux_core::EnvironmentRule::None,
+                    )
+                    .expect("add a custom environment");
+            });
+            settings.set_active_section(SettingsSectionId::Environments, window, cx)
+        })
+    });
+    window.run_until_parked();
+
+    let checked = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+    for expected in [
+        "env-rule-production",
+        "env-tone-",
+        "env-delete-",
+        "env-new-tone-",
+        "env-new-rule",
+        "env-add",
+    ] {
+        assert!(
+            checked.iter().any(|id| id.starts_with(expected)),
+            "{expected} in {checked:?}"
+        );
+    }
+}
+
+/// Keys on the Environments page: J walks the ring, Enter opens a rule
+/// dropdown and picks from it, D deletes the custom environment under the
+/// cursor, and Escape gives the keys back to the navigation.
+#[gpui::test]
+fn the_environments_page_answers_the_form_keys(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx, SettingsSectionId::Environments);
+    focus_content(&settings, window);
+
+    let rule_of_production = |window: &mut VisualTestContext| {
+        window.update(|_, cx| {
+            settings
+                .read(cx)
+                .app_state
+                .read(cx)
+                .environment_catalog()
+                .rule_for(dbflux_core::EnvironmentRef::BuiltIn(
+                    dbflux_core::ConnectionEnvironment::Production,
+                ))
+        })
+    };
+
+    // Development, Staging, then Production.
+    window.simulate_keystrokes("j j");
+    window.simulate_keystrokes("enter j j enter");
+
+    assert_eq!(
+        rule_of_production(window),
+        dbflux_core::EnvironmentRule::TypedConfirmation,
+        "Enter opens the dropdown, J moves twice and Enter picks Require typed confirmation"
+    );
 }
 
 /// A new snippet's form adds the Cancel button, and each key it answers is

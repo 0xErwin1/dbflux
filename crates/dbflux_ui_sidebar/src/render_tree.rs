@@ -2,7 +2,7 @@ use super::*;
 use crate::connection_failure::{ConnectionFailure, parse_failure_row_id};
 use dbflux_components::controls::Button;
 use dbflux_components::icons::{AppIcon, DriverIconTone};
-use dbflux_components::primitives::{Icon, Status, StatusIndicator, Text};
+use dbflux_components::primitives::{EnvTag, Icon, Status, StatusIndicator, Text};
 use dbflux_components::tokens::{ChromeColors, ShellMetrics, SyntaxColors, TreeMetrics};
 use gpui::FontWeight;
 use std::time::Duration;
@@ -130,6 +130,8 @@ pub(super) struct TreeRenderParams {
     /// Tone of each profile's driver logo, resolved to a color when the row
     /// draws so that a theme change needs no new params.
     pub profile_icon_tones: HashMap<Uuid, DriverIconTone>,
+    /// Environment of each profile that has one, shown as a tag after its name.
+    pub profile_environments: HashMap<Uuid, dbflux_core::EnvironmentDefinition>,
     /// Round-trip latency of each connected profile, shown after its status
     /// diamond. A profile whose probe has not answered shows the diamond
     /// alone.
@@ -353,6 +355,9 @@ pub(super) fn render_tree_item(
         Some(SchemaNodeId::Profile { profile_id }) => Some(*profile_id),
         _ => None,
     };
+    let environment_tag = profile_id
+        .and_then(|id| params.profile_environments.get(&id))
+        .map(EnvTag::for_definition);
 
     // Icons read muted, the driver logo keeps its tone, and the selected row
     // takes the tint (DSApp "Tree").
@@ -625,13 +630,15 @@ pub(super) fn render_tree_item(
                     )
                 })
                 .when(!is_being_renamed, |el| {
+                    let has_environment_tag = environment_tag.is_some();
                     let error_tooltip =
                         is_error_retry_row(item_id.as_ref()).then(|| label_text.clone());
 
                     el.child(
                         div()
                             .id(SharedString::from(format!("row-label-{item_id}")))
-                            .flex_1()
+                            .when(!has_environment_tag, |label| label.flex_1())
+                            .when(has_environment_tag, |label| label.flex_shrink_1().min_w_0())
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -649,6 +656,16 @@ pub(super) fn render_tree_item(
                                 label_color,
                             )),
                     )
+                    .when_some(environment_tag.clone(), |el, tag| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("row-environment-{item_id}")))
+                                .flex_none()
+                                .ml(TreeMetrics::GAP)
+                                .child(tag),
+                        )
+                        .child(div().flex_1())
+                    })
                 })
                 .when_some(folder_count, |el, count| {
                     el.child(

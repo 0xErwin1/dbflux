@@ -251,11 +251,13 @@ impl AppState {
         ) = Self::build_viz_repositories(&storage_runtime)?;
 
         let update_settings = crate::updates::load_update_settings(&storage_runtime);
+        let environment_catalog = crate::config_loader::load_environment_catalog(&storage_runtime)?;
 
         let mut state = Self {
             facade,
             external_driver_diagnostics,
             general_settings,
+            environment_catalog,
             update_settings,
             update_check: crate::updates::UpdateCheckState::default(),
             #[cfg(feature = "telemetry")]
@@ -284,6 +286,8 @@ impl AppState {
             remote_dashboard_cache: crate::remote_dashboard_cache::RemoteDashboardCache::new(),
             #[cfg(feature = "mcp")]
             mcp_runtime,
+            #[cfg(feature = "mcp")]
+            environment_queued_approvals: Vec::new(),
             #[cfg(feature = "mcp")]
             pending_approvals_snapshot: Ok(Vec::new()),
             #[cfg(feature = "mcp")]

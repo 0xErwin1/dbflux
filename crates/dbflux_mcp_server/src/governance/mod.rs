@@ -278,6 +278,17 @@ impl GovernanceMiddleware {
             None => false,
         };
 
+        let (environment_decision, environment) = match connection_id {
+            Some(conn_id) => {
+                let evaluation = self
+                    .state
+                    .environment_evaluation(conn_id, classification)
+                    .await;
+                (evaluation.decision, evaluation.audit)
+            }
+            None => (dbflux_core::EnvironmentDecision::Allow, None),
+        };
+
         let mut runtime = self.state.runtime.write().await;
 
         let trusted_clients = trusted_client_registry(&runtime)?;
@@ -299,6 +310,8 @@ impl GovernanceMiddleware {
             classification,
             mcp_enabled_for_connection,
             read_only_connection,
+            environment_decision,
+            environment,
             correlation_id: Some(correlation_id.clone()),
         };
 
@@ -364,6 +377,14 @@ impl GovernanceMiddleware {
             .is_mcp_enabled_for_connection(connection_id)
             .await;
 
+        // This denial is not about the environment rule, so the event names the
+        // environment only: a read never applies a rule.
+        let environment = self
+            .state
+            .environment_evaluation(connection_id, ExecutionClassification::Read)
+            .await
+            .audit;
+
         let runtime = self.state.runtime.read().await;
         let trusted_clients = trusted_client_registry(&runtime)?;
         let policy_engine = dbflux_policy::PolicyEngine::new(
@@ -419,6 +440,8 @@ impl GovernanceMiddleware {
                 classification: first,
                 mcp_enabled_for_connection,
                 read_only_connection: false,
+                environment_decision: dbflux_core::EnvironmentDecision::Allow,
+                environment,
                 correlation_id: None,
             },
             now_epoch_ms(),
@@ -484,6 +507,7 @@ impl GovernanceMiddleware {
             .audit_execution_with_details(
                 tool_id,
                 connection_id,
+                classification,
                 &result,
                 outcome,
                 &audit_details,
@@ -574,15 +598,27 @@ impl GovernanceMiddleware {
     /// with the same `correlation_id` as the authorization event.
     /// When `audit_details.query` is `Some`, the SQL is included in `details_json`
     /// so the audit sink can fingerprint or store it per the capture-query-text setting.
+    #[allow(clippy::too_many_arguments)]
     async fn audit_execution_with_details(
         &self,
         tool_id: &str,
         connection_id: Option<&str>,
+        classification: ExecutionClassification,
         result: &Result<CallToolResult, McpError>,
         outcome: &AuthorizationOutcome,
         audit_details: &AuditDetails,
         target: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), McpError> {
+        let environment = match connection_id {
+            Some(conn_id) => {
+                self.state
+                    .environment_evaluation(conn_id, classification)
+                    .await
+                    .audit
+            }
+            None => None,
+        };
+
         let runtime = self.state.runtime.read().await;
         let audit_service = runtime.audit_service();
 
@@ -621,9 +657,11 @@ impl GovernanceMiddleware {
                 }
                 event = event.with_details_json(serde_json::Value::Object(map).to_string());
 
-                audit_service.record(event).map_err(|e| {
-                    McpError::internal_error(format!("Execution audit error: {}", e), None)
-                })?;
+                audit_service
+                    .record(event.with_environment(environment.as_ref()))
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Execution audit error: {}", e), None)
+                    })?;
             }
             Ok(call_result) => {
                 // Handler returned an error-structured result (is_error == true)
@@ -644,9 +682,11 @@ impl GovernanceMiddleware {
 
                 event = with_target_details(event.with_error("handler_error", &error_msg), target);
 
-                audit_service.record(event).map_err(|e| {
-                    McpError::internal_error(format!("Execution audit error: {}", e), None)
-                })?;
+                audit_service
+                    .record(event.with_environment(environment.as_ref()))
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Execution audit error: {}", e), None)
+                    })?;
             }
             Err(mcp_error) => {
                 // Handler returned an error
@@ -669,9 +709,11 @@ impl GovernanceMiddleware {
                     target,
                 );
 
-                audit_service.record(event).map_err(|e| {
-                    McpError::internal_error(format!("Execution audit error: {}", e), None)
-                })?;
+                audit_service
+                    .record(event.with_environment(environment.as_ref()))
+                    .map_err(|e| {
+                        McpError::internal_error(format!("Execution audit error: {}", e), None)
+                    })?;
             }
         }
 

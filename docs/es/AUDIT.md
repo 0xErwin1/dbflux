@@ -48,6 +48,17 @@ con estos campos:
 | `session_id`     | `Option<String>` | ID de correlación de sesión                                     |
 | `correlation_id` | `Option<String>` | ID de correlación entre componentes                             |
 
+### Entorno en `details_json`
+
+Los eventos sobre una conexión o una query registran el entorno de la conexión en
+`details_json`: `environment` (`development`, `staging`, `production` o
+`custom:<id>`) y `environment_name`. Cuando una regla de seguridad del entorno o
+la propia regla de la conexión cambió lo ocurrido, el evento incluye además
+`environment_rule` (por ejemplo `read_only`) y `environment_decision` (`warn`,
+`confirm_typed`, `require_approval` o `refuse`). Una conexión sin entorno y sin
+regla aplicada no añade nada. Ver
+[Entornos y reglas de seguridad](ENVIRONMENTS.md#audit).
+
 ### Categorías de eventos
 
 | Categoría       | String           | Qué captura                                                                                                        |

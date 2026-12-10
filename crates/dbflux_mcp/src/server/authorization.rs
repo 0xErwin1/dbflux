@@ -3,6 +3,7 @@ use dbflux_core::observability::{
     AuditContext, EventCategory, EventOrigin, EventOutcome, EventRecord, EventSeverity,
     actions::MCP_AUTHORIZE, new_correlation_id,
 };
+use dbflux_core::{EnvironmentAudit, EnvironmentDecision, EnvironmentRefusal};
 use dbflux_policy::{
     ClientIdentity, ExecutionClassification, PolicyDecision, PolicyDecisionReason, PolicyEngine,
     PolicyEngineError, PolicyEvaluationRequest, TrustedClientMatch, TrustedClientRegistry,
@@ -22,6 +23,14 @@ pub struct AuthorizationRequest {
     /// every classification above `Read` is denied before policies are
     /// evaluated, so neither a policy nor an approval can allow it.
     pub read_only_connection: bool,
+    /// What the connection's environment safety rule decides for this call's
+    /// classification, evaluated by the caller from the live profile and
+    /// environment settings. See [`EnvironmentDecision`].
+    pub environment_decision: EnvironmentDecision,
+    /// The connection's environment, and the rule that applied to this call,
+    /// as the audit events of the call record them. `None` for a connection
+    /// with no environment and no applied rule.
+    pub environment: Option<EnvironmentAudit>,
     /// Correlation ID that links the authorization event with the execution event.
     /// Generated once at the start of a request and shared across both events.
     pub correlation_id: Option<String>,
@@ -52,6 +61,14 @@ const APPROVAL_REQUIRED_REASON: &str = "classification requires approval by poli
 pub const READ_ONLY_CONNECTION_CODE: &str = "connection_read_only";
 
 const READ_ONLY_CONNECTION_REASON: &str = "the connection profile is set to read-only in DBFlux; only metadata and read operations are allowed";
+
+/// Deny code returned when the connection's environment rule refuses the call.
+pub const ENVIRONMENT_RULE_REFUSED_CODE: &str = "environment_rule_refused";
+
+/// Deny code returned when the connection's environment rule requires a typed
+/// confirmation, which an MCP client cannot give.
+pub const ENVIRONMENT_REQUIRES_TYPED_CONFIRMATION_CODE: &str =
+    "environment_requires_typed_confirmation";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationOutcome {
@@ -170,7 +187,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -205,7 +222,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -243,7 +260,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -254,6 +271,17 @@ pub fn authorize_request_with_approval(
             pending_execution_id: None,
             approved_execution_id: None,
         });
+    }
+
+    if let Some((code, reason)) = environment_denial(request.environment_decision) {
+        return deny_before_policy(
+            audit_service,
+            request,
+            code,
+            reason,
+            created_at_epoch_ms,
+            &correlation_id,
+        );
     }
 
     let identity = ClientIdentity {
@@ -281,7 +309,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event)?;
+        audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -302,6 +330,17 @@ pub fn authorize_request_with_approval(
     })?;
 
     match decision {
+        PolicyDecision::Allow
+            if request.environment_decision == EnvironmentDecision::RequireApproval =>
+        {
+            resolve_approval(
+                audit_service,
+                request,
+                approval_gate,
+                created_at_epoch_ms,
+                &correlation_id,
+            )
+        }
         PolicyDecision::Allow => {
             let event = build_authorization_event(
                 created_at_epoch_ms,
@@ -315,13 +354,16 @@ pub fn authorize_request_with_approval(
                 origin,
             )
             .with_details_json(
-                serde_json::json!({
-                    "classification": format!("{:?}", request.classification),
-                })
+                with_environment_decision(
+                    serde_json::json!({
+                        "classification": format!("{:?}", request.classification),
+                    }),
+                    request.environment_decision,
+                )
                 .to_string(),
             );
 
-            audit_service.record(event)?;
+            audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
             Ok(AuthorizationOutcome {
                 allowed: true,
@@ -362,7 +404,7 @@ pub fn authorize_request_with_approval(
                 .to_string(),
             );
 
-            audit_service.record(event)?;
+            audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
             Ok(AuthorizationOutcome {
                 allowed: false,
@@ -375,6 +417,90 @@ pub fn authorize_request_with_approval(
             })
         }
     }
+}
+
+/// The deny code and reason for an environment decision that refuses the call
+/// outright. Neither an approval nor a policy can lift it: a refusal is final,
+/// and an MCP client cannot type the confirmation a typed-confirmation rule
+/// asks for.
+fn environment_denial(decision: EnvironmentDecision) -> Option<(&'static str, &'static str)> {
+    match decision {
+        EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly) => Some((
+            ENVIRONMENT_RULE_REFUSED_CODE,
+            "the connection's environment rule in DBFlux is read-only; only metadata and read operations are allowed",
+        )),
+        EnvironmentDecision::Refuse(EnvironmentRefusal::DestructiveBlocked) => Some((
+            ENVIRONMENT_RULE_REFUSED_CODE,
+            "the connection's environment rule in DBFlux blocks destructive and administrative operations",
+        )),
+        EnvironmentDecision::ConfirmTyped => Some((
+            ENVIRONMENT_REQUIRES_TYPED_CONFIRMATION_CODE,
+            "the connection's environment rule in DBFlux requires a typed confirmation, which an MCP client cannot give; run the operation from DBFlux",
+        )),
+        EnvironmentDecision::Allow
+        | EnvironmentDecision::Warn
+        | EnvironmentDecision::RequireApproval => None,
+    }
+}
+
+/// `details` with the environment decision that shaped the call, when one did
+/// (a warning or a forced approval), so the audit event shows why.
+fn with_environment_decision(
+    mut details: serde_json::Value,
+    decision: EnvironmentDecision,
+) -> serde_json::Value {
+    let label = match decision {
+        EnvironmentDecision::Warn => "warn",
+        EnvironmentDecision::RequireApproval => "require_approval",
+        _ => return details,
+    };
+
+    if let Some(object) = details.as_object_mut() {
+        object.insert("environment_decision".to_string(), label.into());
+    }
+
+    details
+}
+
+/// Records and returns a denial decided before the policy engine ran.
+fn deny_before_policy(
+    audit_service: &AuditService,
+    request: &AuthorizationRequest,
+    code: &'static str,
+    reason: &str,
+    created_at_epoch_ms: i64,
+    correlation_id: &str,
+) -> Result<AuthorizationOutcome, AuthorizationError> {
+    let event = build_authorization_event(
+        created_at_epoch_ms,
+        EventSeverity::Info,
+        &request.identity.client_id,
+        &request.connection_id,
+        &request.tool_id,
+        request.classification,
+        EventOutcome::Failure,
+        correlation_id,
+        EventOrigin::mcp(),
+    )
+    .with_error(code, reason)
+    .with_details_json(
+        serde_json::json!({
+            "classification": format!("{:?}", request.classification),
+        })
+        .to_string(),
+    );
+
+    audit_service.record(event.with_environment(request.environment.as_ref()))?;
+
+    Ok(AuthorizationOutcome {
+        allowed: false,
+        deny_code: Some(code),
+        deny_reason: Some(reason.to_string()),
+        correlation_id: Some(correlation_id.to_string()),
+        actor_id: request.identity.client_id.clone(),
+        pending_execution_id: None,
+        approved_execution_id: None,
+    })
 }
 
 /// Resolves a `RequireApproval` decision and records its authorization event.
@@ -479,6 +605,8 @@ fn resolve_approval(
         ),
     };
 
+    let details = with_environment_decision(details, request.environment_decision);
+
     let mut event = build_authorization_event(
         created_at_epoch_ms,
         EventSeverity::Info,
@@ -496,7 +624,7 @@ fn resolve_approval(
         event = event.with_error(code, reason);
     }
 
-    audit_service.record(event)?;
+    audit_service.record(event.with_environment(request.environment.as_ref()))?;
 
     Ok(outcome)
 }

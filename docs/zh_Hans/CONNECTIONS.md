@@ -24,6 +24,8 @@
 
 主选项卡末尾的 **安全** 部分包含 **只读** 开关。开启后，DBFlux 会阻止在该连接上通过数据网格、可视化查询构建器和模式对比进行的更改，拒绝查询编辑器中会更改数据或模式的语句，并拒绝高于 `read` 类别的 MCP 调用（参见[只读连接](MCP_AI_INTEGRATION.md#只读连接)）。读取语句仍会执行。在应用中，开启该设置会立即作用于已打开的连接，关闭则在重新连接后生效。MCP 会在下一次调用时采用任一方向的更改。编辑器根据文本对语句分类，因此在 `SELECT` 中调用有副作用的函数（如 PostgreSQL 的 `setval`）仍会执行：数据库中的只读凭据仍是更强的边界。
 
+主选项卡还有一个 **环境** 选择器（开发、预发布、生产、**无** 或自定义环境）和一个默认为 **使用环境规则** 的 **安全规则** 行。环境的规则决定 DBFlux 在执行会更改数据的语句之前做什么，连接规则只能让它更严格。参见[环境与安全规则](ENVIRONMENTS.md)。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/connections/driver-picker-dark.webp">
   <img src="../images/connections/driver-picker-light.webp" alt="连接管理器的驱动选择器，驱动按关系型、文档、键值、时序与对象存储分组">
@@ -365,6 +367,7 @@ DBFlux 只读取文件。这些工具拥有并解密这些文件；DBFlux 从不
 
 - [快速开始](GETTING_STARTED.md) —— 基础的连接、查询与结果查看流程。
 - [设置与 Hooks](SETTINGS.md) —— 管理 SSH、代理、认证配置文件与 Hook。
+- [环境与安全规则](ENVIRONMENTS.md) —— 环境、标签，以及控制更改的规则。
 - [数据与隐私](PRIVACY.md#本机上的数据) —— 凭据和数据的保存位置。
 - [连接诊断](CONNECTION_DIAGNOSTICS.md) —— 逐步说明连接失败原因的报告。
 - [RPC 服务](RPC_SERVICES_CONFIG.md) —— 外部驱动程序与认证提供程序。

@@ -136,6 +136,11 @@ impl super::KeyValueDocument {
         }
         self.rebuild_document_tree(cx);
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            self.reload_selected_value(cx);
+            return;
+        }
+
         let Some(key) = self.selected_key() else {
             return;
         };

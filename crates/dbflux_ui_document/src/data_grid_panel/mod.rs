@@ -5,6 +5,7 @@ pub(crate) mod context_menu;
 mod document_view;
 mod documents;
 mod edit_guard;
+pub(crate) mod environment_write;
 mod export_all;
 mod expression_gate;
 mod facets;
@@ -142,6 +143,26 @@ impl DataSource {
         match self {
             DataSource::Table { table, .. } => Some(table),
             _ => None,
+        }
+    }
+
+    /// The target an approval for a write on this source covers: the
+    /// database, and the schema or container when the source has one, so an
+    /// approval granted for one database does not authorize the same write
+    /// on another. Queue-time and consume-time payloads are both built from
+    /// the source, so they stay identical.
+    pub fn approval_context(&self) -> serde_json::Value {
+        match self {
+            Self::Table {
+                database, table, ..
+            } => serde_json::json!({
+                "database": database,
+                "schema": table.schema,
+            }),
+            Self::Collection { collection, .. } => serde_json::json!({
+                "database": collection.database,
+            }),
+            Self::QueryResult { .. } => serde_json::Value::Null,
         }
     }
 
@@ -1012,6 +1033,9 @@ pub(crate) struct PendingMutationExec {
     pub(crate) opts: crate::data_grid_panel::mutation_executor::MutationExecOptions,
     pub(crate) profile_id: uuid::Uuid,
     pub(crate) intent: MutationIntent,
+    /// The connection name the confirmation asks the user to type, when the
+    /// environment rule requires typed confirmation.
+    pub(crate) typed_connection_name: Option<String>,
 }
 
 /// Why a visual-mutation run was started.

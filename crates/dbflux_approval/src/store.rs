@@ -113,6 +113,14 @@ pub trait PendingExecutionStore: Send + Sync {
         plan: &ExecutionPlan,
     ) -> Result<Option<PendingExecution>, PendingStoreError>;
 
+    /// The entry [`Self::consume_approved`] would use for `plan`, left
+    /// `Approved`: same matching, no status change. Lets a caller learn that
+    /// a run is authorized, after a restart too, before it commits to it.
+    fn find_approved(
+        &self,
+        plan: &ExecutionPlan,
+    ) -> Result<Option<PendingExecution>, PendingStoreError>;
+
     /// Removes rows that are rejected or consumed OR whose `expires_at` is at
     /// or before `now_ms`. Approved rows that have not expired are kept,
     /// because they still authorize the call they were approved for. Call
@@ -293,6 +301,24 @@ impl PendingExecutionStore for InMemoryPendingExecutionStore {
         }))
     }
 
+    fn find_approved(
+        &self,
+        plan: &ExecutionPlan,
+    ) -> Result<Option<PendingExecution>, PendingStoreError> {
+        let entries = self.lock()?;
+        let now = now_epoch_ms();
+
+        Ok(entries
+            .iter()
+            .filter(|entry| {
+                entry.status == PendingStatus::Approved
+                    && entry.expires_at.is_none_or(|exp| exp > now)
+                    && approval_matches_plan(&entry.plan, plan)
+            })
+            .min_by_key(|entry| entry.created_at)
+            .cloned())
+    }
+
     fn purge_terminal_and_expired(&self, now_ms: i64) -> Result<usize, PendingStoreError> {
         let mut entries = self.lock()?;
         let before = entries.len();
@@ -454,6 +480,51 @@ mod tests {
                 .expect("consume should succeed")
                 .is_none(),
             "an approval must authorize exactly one call"
+        );
+    }
+
+    #[test]
+    fn find_approved_finds_a_matching_approval_without_using_it() {
+        let store = InMemoryPendingExecutionStore::default();
+        let entry = store
+            .create_pending(&sample_plan(), None)
+            .expect("create should succeed");
+
+        assert!(
+            store
+                .find_approved(&sample_plan())
+                .expect("find should succeed")
+                .is_none(),
+            "a pending entry is not an approval"
+        );
+
+        store
+            .update_status(entry.id, PendingStatus::Approved)
+            .expect("update should succeed");
+
+        for _ in 0..2 {
+            let found = store
+                .find_approved(&sample_plan())
+                .expect("find should succeed")
+                .expect("the approved entry should match");
+            assert_eq!(found.id, entry.id);
+            assert_eq!(found.status, PendingStatus::Approved);
+        }
+
+        let mut other = sample_plan();
+        other.payload = serde_json::json!({ "different": true });
+        assert!(store.find_approved(&other).expect("find").is_none());
+
+        store
+            .consume_approved(&sample_plan())
+            .expect("consume should succeed")
+            .expect("still approved after being found");
+        assert!(
+            store
+                .find_approved(&sample_plan())
+                .expect("find should succeed")
+                .is_none(),
+            "a used approval is gone"
         );
     }
 

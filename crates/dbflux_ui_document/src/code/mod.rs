@@ -506,6 +506,10 @@ pub(super) struct Execution {
     /// drops the row limit and replaces that tab only when it runs the same
     /// query.
     pub(super) load_all_rows: Option<LoadAllRows>,
+    /// The typed confirmation a run carries to the gates. It covers one
+    /// statement and the next execution takes it, so a stale one never
+    /// confirms a later run.
+    pub(super) typed_confirmation: Option<dbflux_ui_base::environment_gate::TypedConfirmation>,
 }
 
 pub(super) struct LoadAllRows {
@@ -689,10 +693,36 @@ enum ExecutionOrigin {
 struct PendingDangerousQuery {
     origin: ExecutionOrigin,
     query: String,
-    kind: DangerousQueryKind,
+    /// The dangerous pattern the statement matched. `None` for a statement
+    /// that is only confirmed because its environment asks for typing the
+    /// connection name.
+    kind: Option<DangerousQueryKind>,
     in_new_tab: bool,
     /// The "Don't ask again" checkbox of the confirmation.
     suppress: bool,
+    /// The connection-name field, when the environment rule requires typed
+    /// confirmation.
+    typed: Option<TypedPrompt>,
+}
+
+/// The "type the connection name" field of a typed confirmation.
+struct TypedPrompt {
+    connection_name: String,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+impl TypedPrompt {
+    fn typed_text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    fn matches(&self, cx: &App) -> bool {
+        dbflux_ui_base::environment_gate::typed_text_matches(
+            &self.connection_name,
+            &self.typed_text(cx),
+        )
+    }
 }
 
 /// Pending confirmation for running a whole multi-statement script.
@@ -1247,6 +1277,7 @@ impl CodeDocument {
                 active_query_task: None,
                 query_origin: None,
                 load_all_rows: None,
+                typed_confirmation: None,
             },
             execution_session: ExecutionSessionBinding::new(),
             execution_session_context: None,
@@ -2199,6 +2230,14 @@ impl CodeDocument {
         // injected window) without requiring driver-id branching here.
         event.details_json = audit_details_json(query, metadata_extra);
 
+        if let Some(conn_id) = conn_id {
+            let environment = self
+                .app_state
+                .read(cx)
+                .environment_audit_for_query(conn_id, query);
+            event = event.with_environment(environment.as_ref());
+        }
+
         if let Some(duration) = duration_ms {
             event.duration_ms = Some(duration);
         }
@@ -2253,6 +2292,8 @@ impl CodeDocument {
         let mut e = event;
         e = e.with_origin(EventOrigin::local());
         e.details_json = Some(serde_json::json!({ "dangerous_kind": kind.message() }).to_string());
+        let environment = self.app_state.read(cx).environment_audit(conn_id, None);
+        let e = e.with_environment(environment.as_ref());
 
         if let Err(err) = self.app_state.read(cx).audit_service().record(e) {
             log::warn!("Failed to emit dangerous query audit event: {}", err);

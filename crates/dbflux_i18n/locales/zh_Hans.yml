@@ -149,6 +149,26 @@ components:
     development: "开发"
     staging: "预发"
     production: "生产"
+  environment_rule:
+    none: "无规则"
+    warn_only: "仅警告"
+    typed_confirmation: "要求输入确认"
+    require_approval: "要求审批"
+    block_destructive: "阻止破坏性操作"
+    read_only: "只读"
+  environment_rule_hint:
+    none: "无额外限制"
+    warn_only: "先警告,再执行"
+    typed_confirmation: "输入连接名称"
+    require_approval: "等待人工审批"
+    block_destructive: "普通写入照常执行"
+    read_only: "仅限读取"
+  environment_tone:
+    neutral: "中性"
+    info: "信息"
+    success: "成功"
+    warning: "警告"
+    danger: "危险"
   value_panel:
     empty: 未选择单元格
     error:
@@ -330,6 +350,12 @@ connection_manager:
     none: "无"
     help: "标明此连接指向的环境。"
     label: "环境"
+  safety_rule:
+    label: "安全规则"
+    inherit: "使用环境规则"
+    help: "%{environment} 使用“%{rule}”。连接规则在此基础上叠加：对每条语句，取两者中更严格的一个。"
+    help_no_rule: "%{environment} 没有规则，因此只适用连接规则。"
+    help_no_environment: "此连接没有环境，因此只适用连接规则。"
   enter_as:
     uri: "连接 URI"
     fields: "字段"
@@ -1543,6 +1569,12 @@ document:
       dont_ask_again: 不再询问
       cancel: 取消
       run_anyway: 仍要执行
+      typed_title: "确认数据更改"
+      typed_title_schema: "确认架构更改"
+      typed_body: "该语句会修改 %{connection} 上的数据。"
+      typed_label: "输入 %{name} 以确认"
+      typed_placeholder: "连接名称"
+      typed_mismatch: "输入的文本与连接名称不一致。"
       kind:
         delete_no_where:
           title: 不带 WHERE 的 DELETE
@@ -4529,6 +4561,21 @@ dump_analysis:
   error:
     no_dialog: 此环境中没有可用的文件选择器。
     unsupported_extension: "没有已注册的驱动能够分析扩展名为 .%{extension} 的文件。"
+environment_safety:
+  refused_read_only: "此连接根据其安全规则为只读。这里只会执行读取数据的语句。"
+  refused_destructive: "此连接的环境规则禁止破坏性操作。该语句未执行。"
+  queued: "此连接的环境规则要求审批。该语句已加入审批队列,未执行。获批后请再次运行。"
+  approval_requires_mcp: "此连接的环境规则要求审批,这需要 MCP 功能。该语句未执行。"
+  approval_unavailable: "此连接的环境规则要求审批,而此操作没有审批途径。该操作未执行。"
+  warning: "此连接的环境设有安全规则:该语句会修改数据。"
+  not_run_title: "语句未执行"
+  warning_title: "安全规则:%{rule}"
+  queued_title: "已加入审批队列"
+  rule_line: "规则:%{rule}"
+  confirmation_missing: "此连接的环境规则要求键入确认,而该语句未经确认。该语句未执行。"
+  environment_rule_line: "%{environment}规则:%{rule}"
+  connection_rule_line: "连接规则:%{rule}"
+  no_rule_line: "%{environment}没有安全规则。"
 errors:
   action:
     view_in_audit: 在审计中查看
@@ -4556,6 +4603,7 @@ form:
     dynamic_auth_profile_required: 动态值来源需要认证配置文件。请在访问标签页中选择一个。
     auth_profile_no_provider: "所选认证配置文件 %{name} 没有为动态值来源注册的提供程序。"
     unknown_hook: "未知的 %{label} Hook %{token}。请在 设置 > Hooks 中配置"
+    environment_not_found: "所选环境已不存在。请在“主要”标签页中选择一个环境。"
   action:
     updating: 正在更新
     saving: 正在保存
@@ -6146,6 +6194,40 @@ settings:
       save_failed_copy: "保存失败：%{error}"
     toast:
       saved: 审计设置已保存。
+  environments:
+    title: "环境"
+    subtitle: "为连接所在的位置命名，并决定变更到达它们之前 DBFlux 要做什么。"
+    built_in: "内置"
+    custom: "自定义"
+    column_tag: "标签"
+    column_name: "名称"
+    column_tone: "色调"
+    column_rule: "安全规则"
+    built_in_badge: "内置"
+    built_in_locked: "内置环境不能重命名或删除"
+    delete: "删除环境"
+    name_aria: "环境名称"
+    tone_aria: "%{name} 的色调"
+    rule_aria: "%{name} 的安全规则"
+    empty_title: "还没有自定义环境"
+    empty_body: "为不属于开发、预发布或生产的连接（例如 QA 或演示）在下方添加一个。"
+    add_title: "添加环境"
+    name_label: "名称"
+    name_placeholder: "例如：预生产"
+    name_help: "以简短标签显示在标签页、侧边栏行和状态栏上。"
+    tone_label: "色调"
+    tone_help: "色调来自应用调色板，因此标签在深色和浅色下都清晰可读。"
+    rule_label: "安全规则"
+    rule_help: "适用于此环境中的每个连接。"
+    add_button: "添加环境"
+    used_by_one: "%{name} 正被 1 个连接使用。"
+    used_by_many: "%{name} 正被 %{count} 个连接使用。"
+    used_hint: "请先将它们移到其他环境，再删除。"
+    name_required: "请输入环境名称。"
+    name_taken: "已存在名为 %{name} 的环境。"
+    save_failed: "无法保存环境：%{error}"
+    delete_failed: "无法删除环境：%{error}"
+    load_failed: "无法读取环境：%{error}"
   snippets:
     header:
       title: "代码片段"
@@ -6214,6 +6296,7 @@ settings:
     proxies: "代理"
     auth_profiles: "认证配置"
     connection: "连接"
+    environments: "环境"
     hooks: Hooks
     drivers: 驱动
     services: "RPC 服务"

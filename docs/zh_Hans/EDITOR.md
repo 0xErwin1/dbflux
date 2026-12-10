@@ -141,6 +141,8 @@ SQL Server 以及其他内置 SQL 驱动。脚本文档和其他查询语言的�
 
 DBFlux 会跨语言检测危险操作 — SQL 的 `DELETE`/`DROP`/`TRUNCATE` 以及不带 `WHERE` 的 `DELETE`/`UPDATE`、MongoDB 的 `deleteMany`/`drop`、Redis 的 `FLUSHALL`/`FLUSHDB`/`KEYS` — 并在执行前提示确认。该行为由设置控制：可以关闭 **确认危险查询**、可以要求 `DELETE`/`UPDATE` 必须带 `WHERE` 子句（**DELETE / UPDATE 需要 WHERE**），也可以完全禁用 Redis 的 `FLUSHALL`/`FLUSHDB`（此时这些命令会被直接阻止，而不是弹出确认）。
 
+连接的环境可以在此基础上再添加自己的规则：拒绝所有更改、拒绝破坏性语句、要求你输入连接名称，或把语句排入审批队列。即使关闭了危险查询确认，这些规则也依然生效。参见[环境与安全规则](ENVIRONMENTS.md)。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/editor/dangerous-query-dark.webp">
   <img src="../images/editor/dangerous-query-light.webp" alt="针对不带 WHERE 子句的 DELETE 的危险查询确认对话框">

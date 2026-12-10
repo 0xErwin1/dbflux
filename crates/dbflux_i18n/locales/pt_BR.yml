@@ -149,6 +149,26 @@ components:
     development: "Dev"
     staging: "Homolog."
     production: "Prod"
+  environment_rule:
+    none: "Sem regra"
+    warn_only: "Apenas avisar"
+    typed_confirmation: "Exigir confirmação digitada"
+    require_approval: "Exigir aprovação"
+    block_destructive: "Bloquear operações destrutivas"
+    read_only: "Somente leitura"
+  environment_rule_hint:
+    none: "sem controle extra"
+    warn_only: "avisa e depois executa"
+    typed_confirmation: "digite o nome da conexão"
+    require_approval: "aguarda uma pessoa"
+    block_destructive: "gravações simples são executadas"
+    read_only: "somente leituras"
+  environment_tone:
+    neutral: "Neutro"
+    info: "Info"
+    success: "Sucesso"
+    warning: "Aviso"
+    danger: "Perigo"
   value_panel:
     empty: Nenhuma célula selecionada
     error:
@@ -327,6 +347,12 @@ connection_manager:
     none: "Nenhum"
     help: "Indica a qual ambiente esta conexão aponta."
     label: "Ambiente"
+  safety_rule:
+    label: "Regra de segurança"
+    inherit: "Usar a regra do ambiente"
+    help: "%{environment} usa %{rule}. A regra da conexão se soma a ela: para cada instrução vale a mais rigorosa das duas."
+    help_no_rule: "%{environment} não tem regra, então só vale a regra da conexão."
+    help_no_environment: "Esta conexão não tem ambiente, então só vale a regra da conexão."
   enter_as:
     uri: "URI de conexão"
     fields: "Campos"
@@ -1540,6 +1566,12 @@ document:
       dont_ask_again: "Não perguntar novamente"
       cancel: Cancelar
       run_anyway: Executar mesmo assim
+      typed_title: "Confirmar alteração de dados"
+      typed_title_schema: "Confirmar alteração de esquema"
+      typed_body: "Esta instrução altera dados em %{connection}."
+      typed_label: "Digite %{name} para confirmar"
+      typed_placeholder: "Nome da conexão"
+      typed_mismatch: "O texto não corresponde ao nome da conexão."
       kind:
         delete_no_where:
           title: DELETE sem WHERE
@@ -4526,6 +4558,21 @@ dump_analysis:
   error:
     no_dialog: O seletor de arquivos não está disponível neste ambiente.
     unsupported_extension: "Nenhum driver registrado consegue analisar um arquivo “.%{extension}”."
+environment_safety:
+  refused_read_only: "Esta conexão é somente leitura por suas regras de segurança. Aqui só são executadas instruções que leem dados."
+  refused_destructive: "A regra de ambiente desta conexão bloqueia operações destrutivas. A instrução não foi executada."
+  queued: "A regra de ambiente desta conexão exige aprovação. A instrução foi enviada para aprovação e não foi executada. Execute-a novamente depois de aprovada."
+  approval_requires_mcp: "A regra de ambiente desta conexão exige aprovação, que requer o recurso MCP. A instrução não foi executada."
+  approval_unavailable: "A regra de ambiente desta conexão exige aprovação, e esta ação não tem um caminho de aprovação. A ação não foi executada."
+  warning: "O ambiente desta conexão tem uma regra de segurança: esta instrução altera dados."
+  not_run_title: "Instrução não executada"
+  warning_title: "Regra de segurança: %{rule}"
+  queued_title: "Enviada para aprovação"
+  rule_line: "Regra: %{rule}"
+  confirmation_missing: "A regra de ambiente desta conexão exige confirmação digitada e esta instrução não foi confirmada. A instrução não foi executada."
+  environment_rule_line: "Regra de %{environment}: %{rule}"
+  connection_rule_line: "Regra da conexão: %{rule}"
+  no_rule_line: "%{environment} não tem regra de segurança."
 errors:
   action:
     view_in_audit: Ver na Auditoria
@@ -4553,6 +4600,7 @@ form:
     dynamic_auth_profile_required: As origens de valor dinâmicas exigem um perfil de autenticação. Selecione um na aba Acesso.
     auth_profile_no_provider: "O perfil de autenticação selecionado '%{name}' não tem provedor registrado para origens de valor dinâmicas."
     unknown_hook: "Hook %{label} desconhecido '%{token}'. Configure-o em Configurações > Hooks"
+    environment_not_found: "O ambiente selecionado não existe mais. Escolha um ambiente na aba Principal."
   action:
     updating: Atualizando
     saving: Salvando
@@ -6139,6 +6187,40 @@ settings:
       save_failed_copy: "Falha ao salvar: %{error}"
     toast:
       saved: Configurações de auditoria salvas.
+  environments:
+    title: "Ambientes"
+    subtitle: "Dê nome a onde as conexões rodam e decida o que o DBFlux faz antes que uma alteração chegue até elas."
+    built_in: "Integrados"
+    custom: "Personalizados"
+    column_tag: "Etiqueta"
+    column_name: "Nome"
+    column_tone: "Tom"
+    column_rule: "Regra de segurança"
+    built_in_badge: "Integrado"
+    built_in_locked: "Ambientes integrados não podem ser renomeados nem excluídos"
+    delete: "Excluir ambiente"
+    name_aria: "Nome do ambiente"
+    tone_aria: "Tom de %{name}"
+    rule_aria: "Regra de segurança de %{name}"
+    empty_title: "Ainda não há ambientes personalizados"
+    empty_body: "Adicione um abaixo para conexões que não sejam Desenvolvimento, Homologação ou Produção, como QA ou uma demo."
+    add_title: "Adicionar ambiente"
+    name_label: "Nome"
+    name_placeholder: "Por exemplo, Pré-produção"
+    name_help: "Aparece como uma etiqueta curta nas abas, nas linhas da barra lateral e na barra de status."
+    tone_label: "Tom"
+    tone_help: "Os tons vêm da paleta do aplicativo, então as etiquetas continuam legíveis no escuro e no claro."
+    rule_label: "Regra de segurança"
+    rule_help: "Vale para todas as conexões deste ambiente."
+    add_button: "Adicionar ambiente"
+    used_by_one: "%{name} é usado por 1 conexão."
+    used_by_many: "%{name} é usado por %{count} conexões."
+    used_hint: "Mova-as para outro ambiente antes de excluí-lo."
+    name_required: "Digite um nome para o ambiente."
+    name_taken: "Já existe um ambiente chamado %{name}."
+    save_failed: "Não foi possível salvar o ambiente: %{error}"
+    delete_failed: "Não foi possível excluir o ambiente: %{error}"
+    load_failed: "Não foi possível ler os ambientes: %{error}"
   snippets:
     header:
       title: "Snippets"
@@ -6207,6 +6289,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Perfis de autenticação"
     connection: "Conexões"
+    environments: "Ambientes"
     hooks: Hooks
     drivers: Drivers
     services: "Serviços RPC"

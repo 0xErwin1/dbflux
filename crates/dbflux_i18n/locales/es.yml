@@ -149,6 +149,26 @@ components:
     development: "Dev"
     staging: "Staging"
     production: "Prod"
+  environment_rule:
+    none: "Sin regla"
+    warn_only: "Solo advertir"
+    typed_confirmation: "Exigir confirmación escrita"
+    require_approval: "Exigir aprobación"
+    block_destructive: "Bloquear operaciones destructivas"
+    read_only: "Solo lectura"
+  environment_rule_hint:
+    none: "sin control adicional"
+    warn_only: "avisa y luego ejecuta"
+    typed_confirmation: "escribe el nombre de la conexión"
+    require_approval: "espera a una persona"
+    block_destructive: "las escrituras simples se ejecutan"
+    read_only: "solo lecturas"
+  environment_tone:
+    neutral: "Neutro"
+    info: "Info"
+    success: "Éxito"
+    warning: "Advertencia"
+    danger: "Peligro"
   value_panel:
     empty: Ninguna celda seleccionada
     error:
@@ -330,6 +350,12 @@ connection_manager:
     none: "Ninguno"
     help: "Indica a qué entorno apunta esta conexión."
     label: "Entorno"
+  safety_rule:
+    label: "Regla de seguridad"
+    inherit: "Usar la regla del entorno"
+    help: "%{environment} usa %{rule}. La regla de la conexión se suma a ella: para cada sentencia se aplica la más estricta de las dos."
+    help_no_rule: "%{environment} no tiene regla, así que solo se aplica la regla de la conexión."
+    help_no_environment: "Esta conexión no tiene entorno, así que solo se aplica la regla de la conexión."
   enter_as:
     uri: "URI de conexión"
     fields: "Campos"
@@ -1543,6 +1569,12 @@ document:
       dont_ask_again: No volver a preguntar
       cancel: Cancelar
       run_anyway: Ejecutar de todos modos
+      typed_title: "Confirmar cambio de datos"
+      typed_title_schema: "Confirmar cambio de esquema"
+      typed_body: "Esta sentencia modifica datos en %{connection}."
+      typed_label: "Escribe %{name} para confirmar"
+      typed_placeholder: "Nombre de la conexión"
+      typed_mismatch: "El texto no coincide con el nombre de la conexión."
       kind:
         delete_no_where:
           title: DELETE sin WHERE
@@ -4529,6 +4561,21 @@ dump_analysis:
   error:
     no_dialog: El selector de archivos no está disponible en este entorno.
     unsupported_extension: "Ningún controlador registrado puede analizar un archivo “.%{extension}”."
+environment_safety:
+  refused_read_only: "Esta conexión es de solo lectura según sus reglas de seguridad. Aquí solo se ejecutan sentencias que leen datos."
+  refused_destructive: "La regla de entorno de esta conexión bloquea las operaciones destructivas. La sentencia no se ejecutó."
+  queued: "La regla de entorno de esta conexión exige aprobación. La sentencia se puso en cola para aprobación y no se ejecutó. Ejecútala de nuevo cuando esté aprobada."
+  approval_requires_mcp: "La regla de entorno de esta conexión exige aprobación, que requiere la función MCP. La sentencia no se ejecutó."
+  approval_unavailable: "La regla de entorno de esta conexión exige aprobación, y esta acción no tiene un flujo de aprobación. La acción no se ejecutó."
+  warning: "El entorno de esta conexión tiene una regla de seguridad: esta sentencia modifica datos."
+  not_run_title: "Sentencia no ejecutada"
+  warning_title: "Regla de seguridad: %{rule}"
+  queued_title: "En cola para aprobación"
+  rule_line: "Regla: %{rule}"
+  confirmation_missing: "La regla de entorno de esta conexión exige confirmación escrita y esta sentencia no se confirmó. La sentencia no se ejecutó."
+  environment_rule_line: "Regla de %{environment}: %{rule}"
+  connection_rule_line: "Regla de la conexión: %{rule}"
+  no_rule_line: "%{environment} no tiene regla de seguridad."
 errors:
   action:
     view_in_audit: Ver en auditoría
@@ -4556,6 +4603,7 @@ form:
     dynamic_auth_profile_required: Las fuentes de valores dinámicos requieren un perfil de autenticación. Selecciona uno en la pestaña Acceso.
     auth_profile_no_provider: "El perfil de autenticación seleccionado '%{name}' no tiene un proveedor registrado para fuentes de valores dinámicos."
     unknown_hook: "Hook de %{label} desconocido '%{token}'. Configúralo en Configuración > Hooks"
+    environment_not_found: "El entorno seleccionado ya no existe. Elige un entorno en la pestaña Principal."
   action:
     updating: Actualizando
     saving: Guardando
@@ -6146,6 +6194,40 @@ settings:
       save_failed_copy: "No se pudo guardar: %{error}"
     toast:
       saved: Ajustes de auditoría guardados.
+  environments:
+    title: "Entornos"
+    subtitle: "Nombra dónde se ejecutan las conexiones y decide qué hace DBFlux antes de que un cambio las alcance."
+    built_in: "Integrados"
+    custom: "Personalizados"
+    column_tag: "Etiqueta"
+    column_name: "Nombre"
+    column_tone: "Tono"
+    column_rule: "Regla de seguridad"
+    built_in_badge: "Integrado"
+    built_in_locked: "Los entornos integrados no se pueden renombrar ni eliminar"
+    delete: "Eliminar entorno"
+    name_aria: "Nombre del entorno"
+    tone_aria: "Tono de %{name}"
+    rule_aria: "Regla de seguridad de %{name}"
+    empty_title: "Aún no hay entornos personalizados"
+    empty_body: "Añade uno abajo para conexiones que no sean Desarrollo, Staging o Producción, como QA o una demo."
+    add_title: "Añadir entorno"
+    name_label: "Nombre"
+    name_placeholder: "Por ejemplo, Preproducción"
+    name_help: "Se muestra como una etiqueta corta en pestañas, filas de la barra lateral y la barra de estado."
+    tone_label: "Tono"
+    tone_help: "Los tonos salen de la paleta de la aplicación, así las etiquetas se leen bien en oscuro y claro."
+    rule_label: "Regla de seguridad"
+    rule_help: "Se aplica a todas las conexiones de este entorno."
+    add_button: "Añadir entorno"
+    used_by_one: "%{name} lo usa 1 conexión."
+    used_by_many: "%{name} lo usan %{count} conexiones."
+    used_hint: "Muévelas a otro entorno antes de eliminarlo."
+    name_required: "Escribe un nombre para el entorno."
+    name_taken: "Ya existe un entorno llamado %{name}."
+    save_failed: "No se pudo guardar el entorno: %{error}"
+    delete_failed: "No se pudo eliminar el entorno: %{error}"
+    load_failed: "No se pudieron leer los entornos: %{error}"
   snippets:
     header:
       title: "Fragmentos"
@@ -6214,6 +6296,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Perfiles de autenticación"
     connection: "Conexiones"
+    environments: "Entornos"
     hooks: Hooks
     drivers: Drivers
     services: "Servicios RPC"

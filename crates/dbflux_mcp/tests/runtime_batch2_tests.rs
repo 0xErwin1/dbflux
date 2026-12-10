@@ -94,6 +94,8 @@ fn authorization_denies_untrusted_and_audits_reason() {
             classification: ExecutionClassification::Read,
             mcp_enabled_for_connection: true,
             read_only_connection: false,
+            environment_decision: dbflux_core::EnvironmentDecision::Allow,
+            environment: None,
             correlation_id: None,
         },
         10,

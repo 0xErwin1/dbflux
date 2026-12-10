@@ -12,6 +12,35 @@ use gpui_component::ActiveTheme;
 /// Width of the hard (type-to-confirm) mutation dialog.
 const HARD_CONFIRM_WIDTH: gpui::Pixels = px(520.0);
 
+/// The text a person typed into the confirmation field of the hard dialog,
+/// as the dialog captured it when they confirmed.
+///
+/// Only the dialog creates one, so a gate that needs proof of typing can tell a
+/// confirmation a person gave from one a caller made up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedEntry(String);
+
+impl TypedEntry {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// An entry that no dialog captured, for tests of the code that checks
+    /// entries.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+}
+
+/// The environment a confirmation is about: its tag and the line naming the
+/// rule that asked for the confirmation.
+#[derive(Clone, Debug)]
+pub struct MutationConfirmEnvironment {
+    pub definition: dbflux_core::EnvironmentDefinition,
+    pub rule_line: String,
+}
+
 /// Outcome emitted by both mutation confirmation modals when resolved.
 #[derive(Clone, Debug)]
 pub enum MutationConfirmOutcome {
@@ -253,6 +282,11 @@ pub struct ModalMutationConfirmHard {
     confirm_input: Entity<InputState>,
     type_matches: bool,
     opt_in_checked: bool,
+    /// The environment of the connection the mutation runs on, when the
+    /// confirmation is the environment rule's.
+    environment: Option<MutationConfirmEnvironment>,
+    /// What was typed when the person last confirmed, until it is taken.
+    confirmed_entry: Option<TypedEntry>,
     focus: ModalFocus,
     _subscription: Option<Subscription>,
 }
@@ -270,6 +304,8 @@ impl ModalMutationConfirmHard {
             confirm_input,
             type_matches: false,
             opt_in_checked: false,
+            environment: None,
+            confirmed_entry: None,
             focus: ModalFocus::new(cx),
             _subscription: None,
         }
@@ -285,7 +321,21 @@ impl ModalMutationConfirmHard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_in_environment(request, None, window, cx);
+    }
+
+    /// [`Self::open`] for a confirmation an environment rule asks for: the
+    /// dialog shows the environment tag and the rule line.
+    pub fn open_in_environment(
+        &mut self,
+        request: MutationConfirmHardRequest,
+        environment: Option<MutationConfirmEnvironment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Reset state on every open (E-4).
+        self.environment = environment;
+        self.confirmed_entry = None;
         self.confirm_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
         });
@@ -326,6 +376,7 @@ impl ModalMutationConfirmHard {
         self.request = None;
         self.type_matches = false;
         self.opt_in_checked = false;
+        self.environment = None;
         self._subscription = None;
         self.focus.restore(cx);
         cx.notify();
@@ -338,8 +389,27 @@ impl ModalMutationConfirmHard {
             return;
         }
 
+        // The text is read again here: a change that raised no `Change` event
+        // (an IME commit) must not leave a stale match standing.
+        let typed = self.confirm_input.read(cx).value().to_string();
+        if self
+            .request
+            .as_ref()
+            .is_none_or(|request| request.type_to_confirm != typed)
+        {
+            return;
+        }
+
+        self.confirmed_entry = Some(TypedEntry(typed));
         cx.emit(MutationConfirmOutcome::Confirmed);
         self.close(cx);
+    }
+
+    /// What was typed when the person confirmed, once: a later call returns
+    /// `None` until the next confirmation, so a confirmation that did not come
+    /// through this dialog finds nothing.
+    pub fn take_confirmed_entry(&mut self) -> Option<TypedEntry> {
+        self.confirmed_entry.take()
     }
 
     /// Dismiss the modal without running the mutation.
@@ -389,6 +459,7 @@ impl Render for ModalMutationConfirmHard {
         let expected_text = request.type_to_confirm.clone();
         let confirm_enabled = self.confirm_enabled();
         let opt_in_checked = self.opt_in_checked;
+        let environment = self.environment.clone();
 
         let _ = window;
 
@@ -398,6 +469,17 @@ impl Render for ModalMutationConfirmHard {
             .gap(ModalMetrics::BODY_GAP)
             .child(modal_lead(summary, cx))
             .child(modal_code(sql, cx));
+
+        if let Some(environment) = &environment {
+            body = body.child(
+                div()
+                    .id("mutation-hard-environment-rule")
+                    .debug_selector(|| "mutation-hard-environment-rule".to_string())
+                    .text_size(FontSizes::XS)
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(environment.rule_line.clone())),
+            );
+        }
 
         // Sample rows preview
         match sample_rows {
@@ -500,12 +582,23 @@ impl Render for ModalMutationConfirmHard {
                 })),
             );
 
-        Modal::new(dbflux_i18n::t!("modals.mutation_confirm.title"))
+        let mut modal = Modal::new(dbflux_i18n::t!("modals.mutation_confirm.title"))
             .body(body)
             .footer(footer)
             .icon(AppIcon::TriangleAlert)
             .variant(ModalVariant::Danger)
-            .width(HARD_CONFIRM_WIDTH)
+            .width(HARD_CONFIRM_WIDTH);
+        if let Some(environment) = &environment {
+            modal = modal.header_extra(
+                div()
+                    .id("mutation-hard-environment-tag")
+                    .debug_selector(|| "mutation-hard-environment-tag".to_string())
+                    .child(crate::primitives::EnvTag::for_definition(
+                        &environment.definition,
+                    )),
+            );
+        }
+        modal
             .focus_handle(self.focus.handle())
             .on_close({
                 let entity = cx.entity().downgrade();
@@ -530,6 +623,123 @@ impl Render for ModalMutationConfirmHard {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn request(expected: &str) -> MutationConfirmHardRequest {
+        MutationConfirmHardRequest {
+            summary: "Delete rows".to_string(),
+            type_to_confirm: expected.to_string(),
+            sql_preview: "DELETE FROM t".to_string(),
+            sample_rows: None,
+            sample_columns: Vec::new(),
+            require_opt_in: false,
+        }
+    }
+
+    struct Opened {
+        modal: Entity<ModalMutationConfirmHard>,
+        outcomes: Rc<RefCell<Vec<MutationConfirmOutcome>>>,
+    }
+
+    fn open_hard<'a>(
+        cx: &'a mut TestAppContext,
+        expected: &'static str,
+    ) -> (Opened, &'a mut gpui::VisualTestContext) {
+        cx.update(crate::theme::init);
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let held: Rc<RefCell<Option<Entity<ModalMutationConfirmHard>>>> = Rc::default();
+        let (record, keep) = (outcomes.clone(), held.clone());
+        let (_, window) = cx.add_window_view(move |window, cx| {
+            let modal = cx.new(|cx| ModalMutationConfirmHard::new(window, cx));
+            modal.update(cx, |modal, cx| modal.open(request(expected), window, cx));
+            cx.subscribe(&modal, move |_, _, outcome: &MutationConfirmOutcome, _| {
+                record.borrow_mut().push(outcome.clone());
+            })
+            .detach();
+            *keep.borrow_mut() = Some(modal.clone());
+            gpui_component::Root::new(modal, window, cx)
+        });
+        let modal = held.borrow().clone().expect("modal");
+
+        (Opened { modal, outcomes }, window)
+    }
+
+    fn confirm(opened: &Opened, window: &mut gpui::VisualTestContext) {
+        window.update(|_, cx| opened.modal.update(cx, |modal, cx| modal.confirm(cx)));
+        window.run_until_parked();
+    }
+
+    fn taken(opened: &Opened, window: &mut gpui::VisualTestContext) -> Option<TypedEntry> {
+        window.update(|_, cx| {
+            opened
+                .modal
+                .update(cx, |modal, _| modal.take_confirmed_entry())
+        })
+    }
+
+    #[gpui::test]
+    fn the_hard_dialog_refuses_near_misses_and_reports_what_was_typed(cx: &mut TestAppContext) {
+        let (opened, window) = open_hard(cx, "shop-prod");
+
+        confirm(&opened, window);
+        assert!(opened.outcomes.borrow().is_empty(), "nothing typed");
+
+        window.simulate_input("shop-pro");
+        confirm(&opened, window);
+        assert!(opened.outcomes.borrow().is_empty(), "a prefix");
+
+        window.simulate_input("d ");
+        confirm(&opened, window);
+        assert!(opened.outcomes.borrow().is_empty(), "a trailing space");
+        assert_eq!(taken(&opened, window), None);
+
+        window.simulate_keystrokes("backspace");
+        confirm(&opened, window);
+
+        assert!(matches!(
+            opened.outcomes.borrow().as_slice(),
+            [MutationConfirmOutcome::Confirmed]
+        ));
+        let entry = taken(&opened, window).expect("the dialog reports what was typed");
+        assert_eq!(entry.as_str(), "shop-prod");
+        assert_eq!(taken(&opened, window), None, "an entry is reported once");
+    }
+
+    #[gpui::test]
+    fn another_case_does_not_confirm(cx: &mut TestAppContext) {
+        let (opened, window) = open_hard(cx, "shop-prod");
+
+        window.simulate_input("SHOP-PROD");
+        confirm(&opened, window);
+
+        assert!(opened.outcomes.borrow().is_empty());
+        assert_eq!(taken(&opened, window), None);
+    }
+
+    #[gpui::test]
+    fn the_hard_dialog_starts_empty_every_time_it_opens(cx: &mut TestAppContext) {
+        let (opened, window) = open_hard(cx, "shop-prod");
+        window.simulate_input("shop-prod");
+        window.update(|window, cx| {
+            opened.modal.update(cx, |modal, cx| {
+                modal.close(cx);
+                modal.open(request("shop-prod"), window, cx);
+            })
+        });
+        window.run_until_parked();
+
+        confirm(&opened, window);
+
+        assert!(
+            opened.outcomes.borrow().is_empty(),
+            "the text typed before does not confirm the reopened dialog"
+        );
+        assert_eq!(taken(&opened, window), None);
+    }
+
     #[test]
     fn mutation_confirm_keys_resolve_in_both_locales() {
         let keys = [

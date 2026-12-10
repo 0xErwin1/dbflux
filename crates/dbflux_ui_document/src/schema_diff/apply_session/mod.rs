@@ -19,8 +19,8 @@ pub use binding::{
     binding_is_current, confirmation_binding_for_outcome,
 };
 pub use policy::{
-    ApplyScope, PolicyGate, approval_unavailable_toast, error_toast, policy_gate,
-    read_only_toast_message,
+    ApplyScope, PolicyGate, approval_unavailable_toast, environment_allows_apply, error_toast,
+    policy_gate, read_only_toast_message,
 };
 pub use prepare::{
     ChangesetSelection, ManagedPreview, PreparedApply, prepare_changeset, split_refusal,

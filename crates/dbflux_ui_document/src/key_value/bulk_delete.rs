@@ -384,6 +384,18 @@ impl super::KeyValueDocument {
     pub(super) fn confirm_bulk_delete(&mut self, cx: &mut Context<Self>) {
         let typed = self.bulk_delete_typed_text(cx);
 
+        if !self
+            .bulk_delete
+            .as_ref()
+            .is_some_and(|state| state.can_delete(&typed))
+        {
+            return;
+        }
+
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            return;
+        }
+
         let Some(state) = self.bulk_delete.as_mut() else {
             return;
         };

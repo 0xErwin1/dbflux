@@ -177,6 +177,18 @@ impl ObjectBrowserDocument {
         state.error = None;
         cx.notify();
 
+        // The rename copies the object and then deletes the source, so the
+        // rules judge it by the delete: destructive.
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
+            self.apply_rename_outcome(
+                source_key,
+                new_key,
+                Err(dbflux_i18n::t!("environment_safety.not_run_title")),
+                cx,
+            );
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             let message = dbflux_i18n::t!("document.object_browser.error.connection_unavailable");
             report_error(

@@ -4,6 +4,7 @@ mod audit_section;
 mod auth_profiles_section;
 mod drivers;
 mod drivers_section;
+mod environments_section;
 mod form_nav;
 mod form_section;
 mod general;
@@ -43,6 +44,7 @@ use dbflux_components::components::tree_nav::TreeNav;
 use dbflux_components::modals::{ConfirmOutcome, ModalConfirm};
 use dbflux_ui_base::AppStateEntity;
 use drivers_section::DriversSection;
+use environments_section::EnvironmentsSection;
 use general_section::{GeneralPage, GeneralSection};
 use gpui::prelude::*;
 use gpui::*;
@@ -87,6 +89,7 @@ enum ActiveSettingsSection {
     Audit(Entity<AuditSection>),
     AuthProfiles(Entity<AuthProfilesSection>),
     Drivers(Entity<DriversSection>),
+    Environments(Entity<EnvironmentsSection>),
     General(Entity<GeneralSection>),
     /// The Appearance page shares the General page's entity type: both edit
     /// the same stored general settings, each showing its own fields.
@@ -140,6 +143,7 @@ impl ActiveSettingsSection {
             Self::Proxies(section) => AnyView::from(section.clone()),
             Self::Services(section) => AnyView::from(section.clone()),
             Self::Snippets(section) => AnyView::from(section.clone()),
+            Self::Environments(section) => AnyView::from(section.clone()),
             Self::SshTunnels(section) => AnyView::from(section.clone()),
             Self::Updates(section) => AnyView::from(section.clone()),
         }
@@ -208,6 +212,11 @@ impl ActiveSettingsSection {
                     section.handle_key_event(event, window, cx)
                 });
             }
+            Self::Environments(section) => {
+                section.update(cx, |section, cx| {
+                    section.handle_key_event(event, window, cx)
+                });
+            }
             Self::SshTunnels(section) => {
                 section.update(cx, |section, cx| {
                     section.handle_key_event(event, window, cx)
@@ -257,6 +266,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => {
                 section.update(cx, |section, cx| section.focus_in(window, cx));
             }
+            Self::Environments(section) => {
+                section.update(cx, |section, cx| section.focus_in(window, cx));
+            }
             Self::SshTunnels(section) => {
                 section.update(cx, |section, cx| section.focus_in(window, cx));
             }
@@ -302,6 +314,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => {
                 section.update(cx, |section, cx| section.focus_out(window, cx));
             }
+            Self::Environments(section) => {
+                section.update(cx, |section, cx| section.focus_out(window, cx));
+            }
             Self::SshTunnels(section) => {
                 section.update(cx, |section, cx| section.focus_out(window, cx));
             }
@@ -327,6 +342,7 @@ impl ActiveSettingsSection {
             Self::Proxies(section) => section.read(cx).is_dirty(cx),
             Self::Services(section) => section.read(cx).is_dirty(cx),
             Self::Snippets(section) => section.read(cx).is_dirty(cx),
+            Self::Environments(section) => section.read(cx).is_dirty(cx),
             Self::SshTunnels(section) => section.read(cx).is_dirty(cx),
             Self::Updates(section) => section.read(cx).is_dirty(cx),
         }
@@ -372,6 +388,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => {
                 section.update(cx, |section, cx| section.render_footer_actions(window, cx))
             }
+            Self::Environments(section) => {
+                section.update(cx, |section, cx| section.render_footer_actions(window, cx))
+            }
             Self::SshTunnels(section) => {
                 section.update(cx, |section, cx| section.render_footer_actions(window, cx))
             }
@@ -399,6 +418,7 @@ impl ActiveSettingsSection {
             Self::Proxies(section) => section.read(cx).unsaved_change_count(cx),
             Self::Services(section) => section.read(cx).unsaved_change_count(cx),
             Self::Snippets(section) => section.read(cx).unsaved_change_count(cx),
+            Self::Environments(section) => section.read(cx).unsaved_change_count(cx),
             Self::SshTunnels(section) => section.read(cx).unsaved_change_count(cx),
             Self::Updates(section) => section.read(cx).unsaved_change_count(cx),
         }
@@ -447,6 +467,9 @@ impl ActiveSettingsSection {
             Self::Snippets(section) => section.update(cx, |section, cx| {
                 section.render_footer_leading_actions(window, cx)
             }),
+            Self::Environments(section) => section.update(cx, |section, cx| {
+                section.render_footer_leading_actions(window, cx)
+            }),
             Self::SshTunnels(section) => section.update(cx, |section, cx| {
                 section.render_footer_leading_actions(window, cx)
             }),
@@ -490,6 +513,9 @@ impl ActiveSettingsSection {
                 section.update(cx, |section, cx| section.save_from_shortcut(window, cx));
             }
             Self::Snippets(section) => {
+                section.update(cx, |section, cx| section.save_from_shortcut(window, cx));
+            }
+            Self::Environments(section) => {
                 section.update(cx, |section, cx| section.save_from_shortcut(window, cx));
             }
             Self::SshTunnels(section) => {

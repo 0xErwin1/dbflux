@@ -149,6 +149,26 @@ components:
     development: "Dev"
     staging: "Staging"
     production: "Prod"
+  environment_rule:
+    none: "No rule"
+    warn_only: "Warn only"
+    typed_confirmation: "Require typed confirmation"
+    require_approval: "Require approval"
+    block_destructive: "Block destructive operations"
+    read_only: "Read-only"
+  environment_rule_hint:
+    none: "no extra gate"
+    warn_only: "warns, then runs"
+    typed_confirmation: "type the connection name"
+    require_approval: "waits for a person"
+    block_destructive: "plain writes still run"
+    read_only: "reads only"
+  environment_tone:
+    neutral: "Neutral"
+    info: "Info"
+    success: "Success"
+    warning: "Warning"
+    danger: "Danger"
   value_panel:
     empty: No cell selected
     error:
@@ -330,6 +350,12 @@ connection_manager:
     none: "None"
     help: "Marks which environment this connection points at."
     label: "Environment"
+  safety_rule:
+    label: "Safety rule"
+    inherit: "Use environment rule"
+    help: "%{environment} uses %{rule}. A connection rule adds to it: for each statement the stricter of the two applies."
+    help_no_rule: "%{environment} has no rule, so only the connection rule applies."
+    help_no_environment: "This connection has no environment, so only the connection rule applies."
   enter_as:
     uri: "Connection URI"
     fields: "Fields"
@@ -1543,6 +1569,12 @@ document:
       dont_ask_again: "Don't ask again"
       cancel: Cancel
       run_anyway: Run Anyway
+      typed_title: "Confirm data change"
+      typed_title_schema: "Confirm schema change"
+      typed_body: "This statement changes data on %{connection}."
+      typed_label: "Type %{name} to confirm"
+      typed_placeholder: "Connection name"
+      typed_mismatch: "The text does not match the connection name."
       kind:
         delete_no_where:
           title: DELETE without WHERE
@@ -4529,6 +4561,21 @@ dump_analysis:
   error:
     no_dialog: File picker is unavailable in this environment.
     unsupported_extension: "No registered driver can analyze a “.%{extension}” file."
+environment_safety:
+  refused_read_only: "This connection is read-only under its safety rules. Only statements that read data run here."
+  refused_destructive: "This connection's environment rule blocks destructive operations. The statement was not run."
+  queued: "This connection's environment rule requires approval. The statement was queued for approval and was not run. Run it again once it is approved."
+  approval_requires_mcp: "This connection's environment rule requires approval, which needs the MCP feature. The statement was not run."
+  approval_unavailable: "This connection's environment rule requires approval, and this action has no approval path. The action was not run."
+  warning: "This connection's environment has a safety rule: this statement changes data."
+  not_run_title: "Statement not run"
+  warning_title: "Safety rule: %{rule}"
+  queued_title: "Queued for approval"
+  rule_line: "Rule: %{rule}"
+  confirmation_missing: "This connection's environment rule requires typed confirmation, and this statement was not confirmed. The statement was not run."
+  environment_rule_line: "%{environment} rule: %{rule}"
+  connection_rule_line: "Connection rule: %{rule}"
+  no_rule_line: "%{environment} has no safety rule."
 errors:
   action:
     view_in_audit: View in Audit
@@ -4556,6 +4603,7 @@ form:
     dynamic_auth_profile_required: Dynamic value sources require an Auth Profile. Select one in Access tab.
     auth_profile_no_provider: "Selected Auth Profile '%{name}' has no registered provider for dynamic value sources."
     unknown_hook: "Unknown %{label} hook '%{token}'. Configure it in Settings > Hooks"
+    environment_not_found: "The selected environment no longer exists. Pick an environment on the Main tab."
   action:
     updating: Updating
     saving: Saving
@@ -6146,6 +6194,40 @@ settings:
       save_failed_copy: "Failed to save: %{error}"
     toast:
       saved: Audit settings saved.
+  environments:
+    title: "Environments"
+    subtitle: "Name where connections run and decide what DBFlux does before a change reaches them."
+    built_in: "Built-in"
+    custom: "Custom"
+    column_tag: "Tag"
+    column_name: "Name"
+    column_tone: "Tone"
+    column_rule: "Safety rule"
+    built_in_badge: "Built-in"
+    built_in_locked: "Built-in environments cannot be renamed or deleted"
+    delete: "Delete environment"
+    name_aria: "Environment name"
+    tone_aria: "Tone of %{name}"
+    rule_aria: "Safety rule of %{name}"
+    empty_title: "No custom environments yet"
+    empty_body: "Add one below for connections that are not Development, Staging or Production, such as QA or a demo."
+    add_title: "Add environment"
+    name_label: "Name"
+    name_placeholder: "For example, Pre-production"
+    name_help: "Shown as a short tag on tabs, sidebar rows and the status bar."
+    tone_label: "Tone"
+    tone_help: "Tones come from the app palette, so tags stay readable in dark and light."
+    rule_label: "Safety rule"
+    rule_help: "Applies to every connection in this environment."
+    add_button: "Add environment"
+    used_by_one: "%{name} is used by 1 connection."
+    used_by_many: "%{name} is used by %{count} connections."
+    used_hint: "Move them to another environment before you delete it."
+    name_required: "Enter a name for the environment."
+    name_taken: "An environment named %{name} already exists."
+    save_failed: "Could not save the environment: %{error}"
+    delete_failed: "Could not delete the environment: %{error}"
+    load_failed: "Could not read the environments: %{error}"
   snippets:
     header:
       title: "Snippets"
@@ -6214,6 +6296,7 @@ settings:
     proxies: "Proxies"
     auth_profiles: "Auth profiles"
     connection: "Connections"
+    environments: "Environments"
     hooks: Hooks
     drivers: Drivers
     services: "RPC services"

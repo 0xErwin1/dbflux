@@ -1,3 +1,4 @@
+use crate::environment_labels::environment_name;
 use crate::settings::layout;
 use crate::tokens::ConnectionFormMetrics;
 use dbflux_components::components::form_renderer;
@@ -9,22 +10,27 @@ use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::Label;
 use dbflux_components::primitives::{
     Badge, BadgeTone, Chamfer, FilePicker, Icon as AppIconElement, SegmentedControl, SegmentedItem,
-    Text, environment_badge_tone, environment_label, focus_underline, status_diamond,
+    Text, environment_badge_tone, environment_label, environment_tone_badge, focus_underline,
+    status_diamond,
 };
 use dbflux_components::tokens::ChamferCut;
 #[cfg(feature = "mcp")]
 use dbflux_components::tokens::Spacing;
 use dbflux_components::tokens::{ChromeColors, Widths};
 use dbflux_core::FormFieldKind;
-use dbflux_core::{ConnectionEnvironment, NavigatorView};
+use dbflux_core::NavigatorView;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
 #[cfg(feature = "mcp")]
 use gpui_component::scroll::ScrollableElement;
 
-use super::navigation::ENVIRONMENT_CHIPS;
+use super::environment::EnvironmentChip;
+
 use super::{ActiveTab, ConnectionManagerWindow, EditState, FormFocus, cm_setting_id};
+
+/// Width of the safety rule dropdown: wide enough for the longest rule name.
+const SAFETY_RULE_WIDTH: Rems = dbflux_components::tokens::ui(300.0);
 
 impl ConnectionManagerWindow {
     pub(super) fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -185,7 +191,7 @@ impl ConnectionManagerWindow {
             )
         });
 
-        let mut sections = vec![self.render_environment_row(show_focus, cx)];
+        let mut sections = vec![self.render_environment_rows(show_focus, ring_color, cx)];
 
         // Driver-specific form fields. The secret input takes the position of the
         // driver's `password` field when the form declares one.
@@ -328,33 +334,51 @@ impl ConnectionManagerWindow {
             .into_any_element()
     }
 
+    /// The environment row and the safety rule row under it, as one section
+    /// of the Main tab.
+    fn render_environment_rows(
+        &self,
+        show_focus: bool,
+        ring_color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .child(self.render_environment_row(show_focus, cx))
+            .child(self.render_safety_rule_row(show_focus, ring_color, cx))
+            .into_any_element()
+    }
+
     /// Environment row of the Main tab (P1ConnForm): one chip per
     /// environment, the selected one washed in its tone, plus a chip that
     /// clears it. The group draws no ring: while the row holds the keyboard
     /// cursor, the chip under the roving cursor carries the tint underline.
     fn render_environment_row(&self, show_focus: bool, cx: &mut Context<Self>) -> AnyElement {
         let row_focused = show_focus && self.form_focus == FormFocus::Environment;
-        let cursor = self.environment_cursor_index();
-        let current = self.form.environment;
+        let cursor = self.environment_cursor_index(cx);
+        let current = self.selected_environment_chip();
 
-        let chips: Vec<AnyElement> = ENVIRONMENT_CHIPS
+        let chips: Vec<AnyElement> = self
+            .environment_chips(cx)
             .into_iter()
             .enumerate()
-            .map(|(index, environment)| {
+            .map(|(index, chip)| {
                 self.render_environment_chip(
-                    environment,
-                    current == environment,
+                    chip,
+                    current == chip,
                     row_focused && index == cursor,
                     cx,
                 )
             })
             .collect();
 
-        let control = div().flex().child(
+        let control = div().flex().flex_wrap().child(
             div()
                 .id("cm-environment")
                 .role(Role::RadioGroup)
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(ConnectionFormMetrics::ENV_CHIPS_GAP)
                 .children(chips),
@@ -370,24 +394,65 @@ impl ConnectionManagerWindow {
         .into_any_element()
     }
 
+    /// Safety rule row: the connection's own rule, which adds to its
+    /// environment's.
+    fn render_safety_rule_row(
+        &self,
+        show_focus: bool,
+        ring_color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let control = div().flex().child(
+            self.render_focus_shell(
+                show_focus && self.form_focus == FormFocus::SafetyRule,
+                ring_color,
+                self.form.safety_rule_dropdown.clone(),
+                cx,
+            )
+            .min_w(SAFETY_RULE_WIDTH),
+        );
+
+        Self::field_row_cm(
+            dbflux_i18n::t!("connection_manager.safety_rule.label"),
+            false,
+            control,
+            Some(self.safety_rule_help(cx)),
+            cx,
+        )
+        .into_any_element()
+    }
+
     fn render_environment_chip(
         &self,
-        environment: Option<ConnectionEnvironment>,
+        chip: EnvironmentChip,
         selected: bool,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let tint = ChromeColors::tint(theme);
-        let (label, id, tone_color) = match environment {
-            Some(environment) => (
+        let catalog = self.app_state.read(cx).environment_catalog();
+        let (label, id, tone_color) = match chip {
+            EnvironmentChip::BuiltIn(environment) => (
                 environment_label(environment),
-                environment.as_str(),
+                environment.as_str().to_string(),
                 environment_badge_tone(environment).text_color(theme),
             ),
-            None => (
+            EnvironmentChip::Custom(custom_id) => {
+                let definition = catalog.definition(dbflux_core::EnvironmentRef::Custom(custom_id));
+
+                (
+                    definition.map(environment_name).unwrap_or_default(),
+                    format!("custom-{custom_id}"),
+                    definition
+                        .map(|definition| environment_tone_badge(definition.tone))
+                        .unwrap_or(BadgeTone::Neutral)
+                        .text_color(theme),
+                )
+            }
+            EnvironmentChip::None => (
                 dbflux_i18n::t!("connection_manager.environment.none"),
-                "none",
+                "none".to_string(),
                 theme.muted_foreground,
             ),
         };
@@ -428,10 +493,11 @@ impl ConnectionManagerWindow {
                 ConnectionFormMetrics::ENV_CHIP_DIAMOND,
             ))
             .child(label)
-            .when(focused, |chip| chip.child(focus_underline(tint)))
+            .when(focused, |chip_element| {
+                chip_element.child(focus_underline(tint))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.form.environment = environment;
-                this.form.environment_cursor = None;
+                this.select_environment_chip(chip);
                 this.form_focus = FormFocus::Environment;
                 cx.notify();
             }))

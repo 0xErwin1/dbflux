@@ -16,6 +16,7 @@ use crate::repositories::connection_profiles::ConnectionProfileRepository;
 use crate::repositories::driver_overrides::DriverOverridesRepository;
 use crate::repositories::driver_setting_values::DriverSettingValuesRepository;
 use crate::repositories::driver_settings::DriverSettingsRepository;
+use crate::repositories::environments::EnvironmentsRepository;
 use crate::repositories::general_settings::GeneralSettingsRepository;
 use crate::repositories::governance_settings::GovernanceSettingsRepository;
 use crate::repositories::hook_definitions::HookDefinitionRepository;
@@ -370,6 +371,11 @@ impl StorageRuntime {
     /// Creates a keybinding overrides repository.
     pub fn keybinding_overrides(&self) -> KeybindingOverridesRepository {
         KeybindingOverridesRepository::new(self.dbflux_db())
+    }
+
+    /// Creates the repository of environments and their safety rules.
+    pub fn environments(&self) -> EnvironmentsRepository {
+        EnvironmentsRepository::new(self.dbflux_db())
     }
 
     /// Creates the repository of external script folders.

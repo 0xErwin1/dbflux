@@ -258,6 +258,7 @@ fn start_chunked_delete(fixture: &Fixture, window: &mut VisualTestContext) {
                 opts: MutationExecOptions::chunked(1_000),
                 profile_id: Uuid::nil(),
                 intent: crate::data_grid_panel::MutationIntent::Direct,
+                typed_connection_name: None,
             });
             panel.handle_mutation_confirm_outcome(
                 dbflux_components::modals::MutationConfirmOutcome::Confirmed,
@@ -365,6 +366,84 @@ fn a_chunked_mutation_against_a_changed_key_does_not_start(cx: &mut TestAppConte
         "no statement reached the connection"
     );
     assert!(!mutation_finished(&fixture), "the run never started");
+}
+
+/// The approval of a chunked run is consumed only after its key check
+/// succeeded, so a guard that refuses the run leaves the approval for the
+/// next attempt.
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn a_failed_key_check_does_not_burn_the_approval_of_a_chunked_run(cx: &mut TestAppContext) {
+    use dbflux_components::modals::MutationConfirmOutcome;
+    use dbflux_core::{Assignment, AssignmentValue, MutationKind, VisualMutationSpec};
+
+    use super::environment_gate::{approve_pending, approved_count};
+
+    let (fixture, window) = fixture(cx, changed_key());
+    let app_state = window.update(|_, app| fixture.panel.read(app).app_state.clone());
+    window.update(|_, app| {
+        app_state.update(app, |state, _| {
+            let mut catalog = dbflux_core::EnvironmentCatalog::default();
+            catalog.set_rule(
+                dbflux_core::EnvironmentRef::BuiltIn(
+                    dbflux_core::ConnectionEnvironment::Production,
+                ),
+                dbflux_core::EnvironmentRule::RequireApproval,
+            );
+            state.set_environment_catalog(catalog);
+            if let Some(connected) = state.connections_mut().get_mut(&Uuid::nil()) {
+                connected.profile.environment =
+                    Some(dbflux_core::ConnectionEnvironment::Production);
+            }
+        });
+    });
+
+    // Queue the write the run below will confirm, and approve it.
+    let spec = VisualMutationSpec {
+        from: TableRef::with_schema("public", "orders"),
+        filter: None,
+        kind: MutationKind::Update {
+            assignments: vec![Assignment {
+                column: "name".to_string(),
+                value: AssignmentValue::Null,
+            }],
+        },
+    };
+    act(&fixture, window, |panel, window, cx| {
+        panel.on_mutation_run_requested(
+            spec.clone(),
+            MutationExecOptions::single_transaction(),
+            Some(0),
+            window,
+            cx,
+        )
+    });
+    approve_pending(window, &app_state);
+
+    // The same write as a chunked run whose key check refuses it.
+    act(&fixture, window, |panel, window, cx| {
+        panel.pending_mutation_exec = Some(PendingMutationExec {
+            #[cfg(feature = "telemetry")]
+            usage: None,
+            spec,
+            opts: MutationExecOptions::chunked(1_000),
+            profile_id: Uuid::nil(),
+            intent: crate::data_grid_panel::MutationIntent::Direct,
+            typed_connection_name: None,
+        });
+        panel.handle_mutation_confirm_outcome(MutationConfirmOutcome::Confirmed, window, cx);
+    });
+
+    assert!(
+        modal_visible(&fixture, window),
+        "the key check refused the run"
+    );
+    assert!(writes(&fixture.driver).is_empty());
+    assert_eq!(
+        approved_count(window, &app_state),
+        1,
+        "a guard that refuses the run does not burn its approval"
+    );
 }
 
 #[gpui::test]

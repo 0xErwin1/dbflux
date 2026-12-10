@@ -7,6 +7,7 @@ mod context_menu;
 mod dashboards;
 mod deletion;
 mod drag_drop;
+mod environment_write;
 mod expansion;
 mod labels;
 pub mod operations;

@@ -44,9 +44,9 @@ use super::apply_session::{
 };
 use super::apply_session::{
     ApplyScope, ApprovalRequest, ChangesetSelection, PolicyGate, PreparedApply, applied_toast,
-    apply_completion_disposition, approval_unavailable_toast, error_toast, execute_prepared,
-    highest_classification, policy_gate, prepare_changeset, report_apply_failure,
-    route_to_approval,
+    apply_completion_disposition, approval_unavailable_toast, environment_allows_apply,
+    error_toast, execute_prepared, highest_classification, policy_gate, prepare_changeset,
+    report_apply_failure, route_to_approval,
 };
 use super::changeset::qualified;
 use super::diff_source::{
@@ -1550,6 +1550,18 @@ impl SchemaDiffDocument {
                 cx.notify();
                 return;
             }
+        }
+        let classification =
+            highest_classification(self.selected_changes_by_table().iter().flat_map(|work| {
+                work.changes
+                    .iter()
+                    .map(|change| change.risk)
+                    .chain(work.table_action.as_ref().map(|(_, risk)| *risk))
+            }));
+        if !environment_allows_apply(&self.app_state, self.profile_id, classification, cx) {
+            self.invalidate_preparation();
+            cx.notify();
+            return;
         }
         let preparation = std::mem::replace(&mut self.preparation, PreparationState::Idle);
         let PreparationState::Ready(batch) = preparation else {

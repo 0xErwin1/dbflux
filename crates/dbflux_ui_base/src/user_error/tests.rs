@@ -317,3 +317,53 @@ fn error_kind_as_str_returns_lowercase() {
     assert_eq!(ErrorKind::User.as_str(), "user");
     assert_eq!(ErrorKind::Config.as_str(), "config");
 }
+
+fn environment_audit(rule: dbflux_core::EnvironmentRule) -> dbflux_core::EnvironmentAudit {
+    let mut catalog = dbflux_core::EnvironmentCatalog::default();
+    let production =
+        dbflux_core::EnvironmentRef::BuiltIn(dbflux_core::ConnectionEnvironment::Production);
+    catalog.set_rule(production, rule);
+
+    catalog
+        .audit(
+            Some(production),
+            None,
+            Some(dbflux_core::ExecutionClassification::Write),
+        )
+        .expect("production is an environment")
+}
+
+#[test]
+fn traced_event_carries_the_environment_and_the_rule_that_applied() {
+    let err = UserFacingError::new(ErrorKind::User, "Not run").with_environment(Some(
+        environment_audit(dbflux_core::EnvironmentRule::ReadOnly),
+    ));
+
+    let fields = traced_fields(&err);
+
+    assert_eq!(
+        fields.get("environment").map(String::as_str),
+        Some("production")
+    );
+    assert_eq!(
+        fields.get("environment_name").map(String::as_str),
+        Some("Production")
+    );
+    assert_eq!(
+        fields.get("environment_rule").map(String::as_str),
+        Some("read_only")
+    );
+    assert_eq!(
+        fields.get("environment_decision").map(String::as_str),
+        Some("refuse")
+    );
+}
+
+#[test]
+fn traced_event_without_an_environment_adds_no_environment_fields() {
+    let err = UserFacingError::new(ErrorKind::User, "Not run");
+
+    let fields = traced_fields(&err);
+
+    assert!(fields.keys().all(|key| !key.starts_with("environment")));
+}

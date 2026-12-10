@@ -42,6 +42,17 @@ Every audit event is an `EventRecord` (`dbflux_core/src/observability/types.rs`)
 | `session_id` | `Option<String>` | Session correlation ID |
 | `correlation_id` | `Option<String>` | Cross-component correlation ID |
 
+### Environment in `details_json`
+
+Events about a connection or a query record the connection's environment in
+`details_json`: `environment` (`development`, `staging`, `production` or
+`custom:<id>`) and `environment_name`. When an environment safety rule or the
+connection's own rule changed what happened, the event also has
+`environment_rule` (such as `read_only`) and `environment_decision` (`warn`,
+`confirm_typed`, `require_approval` or `refuse`). A connection with no
+environment and no applied rule adds nothing. See
+[Environments and safety rules](ENVIRONMENTS.md#audit).
+
 ### Event Categories
 
 | Category | String | What it captures |

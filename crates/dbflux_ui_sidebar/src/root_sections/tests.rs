@@ -243,6 +243,8 @@ struct SourceLog {
     declarations: usize,
     listings: Vec<(String, Option<String>)>,
     actions: Vec<(String, String, String)>,
+    /// Statements the connection was asked to execute, such as a `DROP`.
+    statements: Vec<String>,
 }
 
 /// A gate on the fixture's `list_items`: once armed, the next listing
@@ -611,8 +613,11 @@ impl Connection for SectionConnection {
 
     fn execute(
         &self,
-        _request: &dbflux_core::QueryRequest,
+        request: &dbflux_core::QueryRequest,
     ) -> Result<dbflux_core::QueryResult, DbError> {
+        if let Ok(mut log) = self.log.lock() {
+            log.statements.push(request.sql.clone());
+        }
         Err(DbError::NotSupported("root section fixture".into()))
     }
 
@@ -1618,4 +1623,155 @@ async fn a_single_click_on_a_retry_row_fetches_again(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(cached_ids(&sidebar, cx), vec!["alpha"]);
+}
+
+// --- environment safety rules ---
+
+fn set_environment_rule(
+    sidebar: &Entity<Sidebar>,
+    rule: Option<dbflux_core::EnvironmentRule>,
+    cx: &mut VisualTestContext,
+) {
+    let state = app_state(sidebar, cx);
+    state.update(cx, |state, _| {
+        let mut catalog = dbflux_core::EnvironmentCatalog::default();
+        if let Some(rule) = rule {
+            catalog.set_rule(
+                dbflux_core::EnvironmentRef::BuiltIn(
+                    dbflux_core::ConnectionEnvironment::Production,
+                ),
+                rule,
+            );
+        }
+        state.set_environment_catalog(catalog);
+        for profile in state.profiles_mut().iter_mut() {
+            profile.environment = Some(dbflux_core::ConnectionEnvironment::Production);
+        }
+    });
+}
+
+fn toast_titles(cx: &mut VisualTestContext) -> Option<String> {
+    last_toast(cx)
+}
+
+fn refused_title() -> String {
+    dbflux_i18n::t!("environment_safety.not_run_title")
+}
+
+fn run_delete_bucket(sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext) {
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.request_root_section_action(&item_node("alpha"), "delete_bucket", cx)
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.confirm_modal_delete(cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn a_blocked_environment_refuses_a_root_section_action(cx: &mut TestAppContext) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
+    set_environment_rule(
+        &sidebar,
+        Some(dbflux_core::EnvironmentRule::BlockDestructive),
+        cx,
+    );
+
+    run_delete_bucket(&sidebar, cx);
+
+    assert!(log.lock().expect("source log").actions.is_empty());
+    assert_eq!(toast_titles(cx), Some(refused_title()));
+}
+
+#[gpui::test]
+async fn a_typed_confirmation_environment_refuses_a_root_section_action(cx: &mut TestAppContext) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
+    set_environment_rule(
+        &sidebar,
+        Some(dbflux_core::EnvironmentRule::TypedConfirmation),
+        cx,
+    );
+
+    run_delete_bucket(&sidebar, cx);
+
+    assert!(log.lock().expect("source log").actions.is_empty());
+    assert_eq!(toast_titles(cx), Some(refused_title()));
+}
+
+#[gpui::test]
+async fn a_warn_environment_warns_and_runs_a_root_section_action(cx: &mut TestAppContext) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
+    set_environment_rule(&sidebar, Some(dbflux_core::EnvironmentRule::WarnOnly), cx);
+
+    run_delete_bucket(&sidebar, cx);
+
+    assert_eq!(log.lock().expect("source log").actions.len(), 1);
+}
+
+#[gpui::test]
+async fn an_environment_without_a_rule_runs_a_root_section_action_silently(
+    cx: &mut TestAppContext,
+) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
+    set_environment_rule(&sidebar, None, cx);
+
+    run_delete_bucket(&sidebar, cx);
+
+    assert_eq!(log.lock().expect("source log").actions.len(), 1);
+    assert_ne!(toast_titles(cx), Some(refused_title()));
+}
+
+fn drop_table(sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext) {
+    let node = SchemaNodeId::Table {
+        profile_id: PROFILE_ID,
+        database: None,
+        schema: "public".to_string(),
+        name: "users".to_string(),
+    }
+    .to_string();
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.execute_drop_ddl(&node, crate::operations::DropOptions::default(), cx)
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn a_blocked_environment_refuses_a_sidebar_drop(cx: &mut TestAppContext) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
+    set_environment_rule(
+        &sidebar,
+        Some(dbflux_core::EnvironmentRule::BlockDestructive),
+        cx,
+    );
+
+    drop_table(&sidebar, cx);
+
+    assert!(log.lock().expect("source log").statements.is_empty());
+    assert_eq!(toast_titles(cx), Some(refused_title()));
+}
+
+#[gpui::test]
+async fn a_warn_environment_warns_and_runs_a_sidebar_drop(cx: &mut TestAppContext) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
+    set_environment_rule(&sidebar, Some(dbflux_core::EnvironmentRule::WarnOnly), cx);
+
+    drop_table(&sidebar, cx);
+
+    assert_eq!(log.lock().expect("source log").statements.len(), 1);
+}
+
+#[gpui::test]
+async fn an_environment_without_a_rule_runs_a_sidebar_drop_as_before(cx: &mut TestAppContext) {
+    let log: Arc<Mutex<SourceLog>> = Arc::default();
+    let (sidebar, cx) = loaded_sidebar(SectionConnection::new(&log), cx);
+    set_environment_rule(&sidebar, None, cx);
+
+    drop_table(&sidebar, cx);
+
+    assert_eq!(log.lock().expect("source log").statements.len(), 1);
 }

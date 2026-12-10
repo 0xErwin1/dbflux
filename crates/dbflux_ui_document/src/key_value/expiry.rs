@@ -384,6 +384,10 @@ impl super::KeyValueDocument {
         let key = editor.key.clone();
         self.close_expiry_editor(window, cx);
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             self.report_connection_inactive(cx);
             return;

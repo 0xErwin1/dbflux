@@ -12,6 +12,7 @@ window is organized into sections down the left side.
 | [Appearance](#appearance) | Theme, accent color, density, language, fonts and scrollbars. |
 | [Updates & privacy](#updates--privacy) | Update checks, the changelog, and the optional telemetry levels. |
 | [Audit](#audit) | What the audit log captures and how long it's kept. |
+| [Environments](#environments) | Environment names, tones and the safety rule of each. |
 | [Keybindings](#keybindings) | Browse and change the keymap. |
 | [Snippets](#snippets) | Templates inserted into the query editor by prefix or from the picker. |
 | [Auth Profiles](#auth-profiles-proxies-ssh-tunnels) | AWS SSO / shared-credentials profiles. |
@@ -466,6 +467,28 @@ own. A built-in you delete stays deleted.
 
 ---
 
+## Environments
+
+**Settings → Environments** names where connections run and decides what DBFlux
+does before a change reaches them. The page lists the **Built-in** environments
+(Development, Staging, Production) and your **Custom** ones, each with a **Tag**,
+**Name**, **Tone** and **Safety rule**.
+
+| Control | What it does |
+|---------|--------------|
+| **Safety rule** | **No rule** (the default for every environment, Production included), **Warn only**, **Require typed confirmation**, **Require approval**, **Block destructive operations** or **Read-only**. It applies to every connection in the environment. |
+| **Tone** | **Neutral**, **Info**, **Success**, **Warning** or **Danger**: the color of the tag. Tones come from the app palette. |
+| **Add environment** | Creates a custom environment from a **Name**, a **Tone** and a **Safety rule**. A name that already exists is refused. |
+| **Delete environment** | Removes a custom environment. It is refused while connections use it: move them to another environment first. Built-in environments cannot be renamed or deleted. |
+
+A connection can add a stricter rule of its own in the Connection Manager. What
+each rule does, and where it applies, is in
+[Environments and safety rules](ENVIRONMENTS.md). The dangerous-query settings
+under [Execution safety](#execution-safety-dangerous-query-confirmation) are
+separate and stay in force.
+
+---
+
 ## Auth Profiles, Proxies, SSH Tunnels
 
 These three sections manage the reusable profiles you then select per connection
@@ -623,5 +646,6 @@ stdout/stderr in the Tasks panel; output is capped at 4 MiB per hook.
 - [Getting Started](GETTING_STARTED.md) — the core workflow.
 - [Keyboard Reference](KEYBOARD.md) — the full default keymap.
 - [Connecting → Advanced Setup](CONNECTIONS.md) — SSH, proxy, auth, value sources.
+- [Environments and safety rules](ENVIRONMENTS.md) — what each safety rule does.
 - [Data & Privacy](../PRIVACY.md#your-data-on-this-machine) — where settings and secrets are stored.
 - [Lua Scripting](LUA.md) — the embedded Lua runtime for hooks.

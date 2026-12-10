@@ -38,6 +38,9 @@ struct RunPlan {
     snippet: Arc<std::sync::Mutex<String>>,
     audit: AuditTarget,
     facts: RunFacts,
+    /// The classes of the script's statements, which the environment rule
+    /// decides on.
+    script_classes: Vec<(dbflux_core::ExecutionClassification, usize)>,
 }
 
 impl ImportWizard {
@@ -60,6 +63,26 @@ impl ImportWizard {
             cx.notify();
             return;
         };
+
+        let classes: Vec<_> = plan
+            .script_classes
+            .iter()
+            .map(|(class, _)| *class)
+            .collect();
+        let allowed = self.profile_id.is_none_or(|profile_id| {
+            crate::data_grid_panel::environment_write::environment_allows_classes(
+                &self.app_state,
+                profile_id,
+                &classes,
+                &plan.facts.file_name,
+                cx,
+            )
+        });
+        if !allowed {
+            self.return_to_configure();
+            cx.notify();
+            return;
+        }
 
         let (task_id, cancel_token) = self.begin_script_task(cx);
         self.step = WizardStep::Running;
@@ -87,6 +110,7 @@ impl ImportWizard {
                 statements: flow.summary.statement_count,
                 destructive_statements: flow.summary.destructive_count,
             },
+            script_classes: flow.summary.by_classification.clone(),
             script: Arc::clone(&flow.script),
             transaction_offered: rules.transactions_supported && rules.self_managed.is_none(),
             snippet: Arc::clone(&flow.snippet),
@@ -184,6 +208,7 @@ impl ImportWizard {
                 transaction_offered,
                 snippet,
                 audit,
+                script_classes: _,
                 facts,
             } = plan;
 

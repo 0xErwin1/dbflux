@@ -2788,4 +2788,170 @@ mod tests {
 
         doc
     }
+    /// The environment safety rules on object storage writes: a refused write
+    /// reports the rule, a warned or unruled one goes on to the connection
+    /// step, which this document has none of.
+    mod environment {
+        use super::super::ObjectBrowserDocument;
+        use super::super::delete::PendingObjectDelete;
+        use dbflux_core::{
+            ConnectionEnvironment, ConnectionProfile, DbConfig, EnvironmentCatalog, EnvironmentRef,
+            EnvironmentRule,
+        };
+        use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+        use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+
+        fn open(
+            cx: &mut TestAppContext,
+            rule: EnvironmentRule,
+        ) -> (Entity<ObjectBrowserDocument>, &mut VisualTestContext) {
+            cx.update(gpui_component::init);
+            cx.update(dbflux_components::theme::init);
+            cx.update(|cx| {
+                let host = cx.new(|_| ToastHost::new());
+                cx.set_global(ToastGlobal { host });
+            });
+
+            let mut profile = ConnectionProfile::new(
+                "bucket",
+                DbConfig::SQLite {
+                    path: std::path::PathBuf::from(":memory:"),
+                    connection_id: None,
+                },
+            );
+            profile.environment = Some(ConnectionEnvironment::Production);
+            let profile_id = profile.id;
+
+            let app_state: Entity<dbflux_ui_base::AppStateEntity> = cx.update(|cx| {
+                cx.new(|_| {
+                    let runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
+                        .expect("in-memory storage");
+                    dbflux_ui_base::AppStateEntity::new_with_storage_runtime(runtime)
+                        .expect("test storage setup")
+                })
+            });
+            cx.update(|cx| {
+                app_state.update(cx, |app, _| {
+                    let mut catalog = EnvironmentCatalog::default();
+                    catalog.set_rule(
+                        EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                        rule,
+                    );
+                    app.set_environment_catalog(catalog);
+                    app.profiles_mut().push(profile);
+                })
+            });
+
+            cx.add_window_view(move |window, cx| {
+                ObjectBrowserDocument::new(
+                    profile_id,
+                    "my-bucket".to_string(),
+                    app_state,
+                    window,
+                    cx,
+                )
+            })
+        }
+
+        /// Confirms the delete of one object and returns the last toast title.
+        fn delete_object(
+            window: &mut VisualTestContext,
+            document: &Entity<ObjectBrowserDocument>,
+        ) -> Option<String> {
+            window.update(|_, cx| {
+                document.update(cx, |document, cx| {
+                    document.pending_object_delete = Some(PendingObjectDelete {
+                        key: "logs/app.log".to_string(),
+                        size_bytes: None,
+                    });
+                    document.confirm_delete_object(cx)
+                })
+            });
+            window.run_until_parked();
+            window.update(|_, cx| cx.global::<ToastGlobal>().host.read(cx).last_toast_title())
+        }
+
+        fn not_run() -> Option<String> {
+            Some(dbflux_i18n::t!("environment_safety.not_run_title"))
+        }
+
+        fn no_connection() -> Option<String> {
+            Some(dbflux_i18n::t!(
+                "document.object_browser.error.connection_unavailable"
+            ))
+        }
+
+        #[gpui::test]
+        fn refusing_rules_stop_an_object_delete_before_the_connection(cx: &mut TestAppContext) {
+            for rule in [
+                EnvironmentRule::ReadOnly,
+                EnvironmentRule::BlockDestructive,
+                EnvironmentRule::TypedConfirmation,
+                EnvironmentRule::RequireApproval,
+            ] {
+                let (document, window) = open(cx, rule);
+
+                assert_eq!(delete_object(window, &document), not_run(), "{rule:?}");
+            }
+        }
+
+        #[gpui::test]
+        fn warn_only_and_no_rule_let_an_object_delete_reach_the_connection(
+            cx: &mut TestAppContext,
+        ) {
+            for rule in [EnvironmentRule::WarnOnly, EnvironmentRule::None] {
+                let (document, window) = open(cx, rule);
+
+                assert_eq!(
+                    delete_object(window, &document),
+                    no_connection(),
+                    "{rule:?}"
+                );
+            }
+        }
+
+        /// Submits the rename of one object and returns the rename overlay's
+        /// inline error. The rename copies the object and then deletes the
+        /// source, so it is a destructive operation for the rules.
+        fn rename_error(
+            window: &mut VisualTestContext,
+            document: &Entity<ObjectBrowserDocument>,
+        ) -> Option<String> {
+            window.update(|window, cx| {
+                document.update(cx, |document, cx| {
+                    document.open_rename_confirm_now("logs/app.log".to_string(), window, cx);
+                    let input = document
+                        .rename_object()
+                        .expect("the overlay is open")
+                        .name_input
+                        .clone();
+                    input.update(cx, |input, cx| input.set_value("app.log.new", window, cx));
+                    document.submit_rename_object(cx);
+                    document
+                        .rename_object()
+                        .and_then(|state| state.error.clone())
+                })
+            });
+            window.run_until_parked();
+            window.update(|_, cx| {
+                document
+                    .read(cx)
+                    .rename_object()
+                    .and_then(|state| state.error.clone())
+            })
+        }
+
+        #[gpui::test]
+        fn block_destructive_refuses_an_object_rename_because_it_deletes_the_source(
+            cx: &mut TestAppContext,
+        ) {
+            let (document, window) = open(cx, EnvironmentRule::BlockDestructive);
+
+            assert_eq!(
+                rename_error(window, &document),
+                not_run(),
+                "a rename deletes the source object, so it is destructive"
+            );
+        }
+    }
 }

@@ -429,6 +429,13 @@ impl ObjectBrowserDocument {
         let bytes = editor.line_ending.apply(&text).into_bytes();
         let byte_len = bytes.len() as u64;
 
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+            self.pending_navigation = None;
+            self.unsaved_confirm_focus.restore(cx);
+            self.report_save_outcome(false, cx);
+            return;
+        }
+
         let Some(connection) = self.get_connection(cx) else {
             self.pending_navigation = None;
             self.unsaved_confirm_focus.restore(cx);

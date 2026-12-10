@@ -5,7 +5,8 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::values::ValueRef;
 use dbflux_core::{
     AccessKind, CancelPolicy, ConnectionMcpGovernance, ConnectionOverrides, ConnectionProfile,
-    DbConfig, FormFieldKind, HookPhase, SshTunnelConfig, TaskKind, TaskRequest, TaskTarget,
+    DbConfig, EnvironmentRef, FormFieldKind, HookPhase, SshTunnelConfig, TaskKind, TaskRequest,
+    TaskTarget,
 };
 use dbflux_ui_base::hook_phase_runner::{DetachedHookScope, HookPhaseState, run_hook_phase};
 use dbflux_ui_base::toast::{Toast, now_hms};
@@ -264,6 +265,21 @@ impl ConnectionManagerWindow {
             }
         }
 
+        // A custom environment the catalog no longer has (deleted while this
+        // form was open) must not be saved onto the profile: the row the id
+        // points at is gone.
+        if let Some(custom_environment_id) = self.form.custom_environment_id
+            && self
+                .app_state
+                .read(cx)
+                .environment_catalog()
+                .definition(EnvironmentRef::Custom(custom_environment_id))
+                .is_none()
+        {
+            self.validation_errors
+                .push(dbflux_i18n::t!("form.validation.environment_not_found"));
+        }
+
         let retained_refs = self
             .build_profile(cx)
             .map(|p| p.value_refs)
@@ -473,6 +489,8 @@ impl ConnectionManagerWindow {
 
         profile.save_password = self.form.form_save_password;
         profile.environment = self.form.environment;
+        profile.custom_environment_id = self.form.custom_environment_id;
+        profile.environment_rule_override = self.form.environment_rule_override;
         profile.navigator_view = self.form.navigator_view;
         profile.show_all_databases = self.form.show_all_databases;
         profile.read_only_flag = self.form.read_only;
@@ -4532,6 +4550,307 @@ mod tests {
             Some("previous password")
         );
         assert!(window_is_closed(&form, &mut cx));
+    }
+
+    /// Editing a profile keeps its custom environment and rule override, which
+    /// the form has no control for yet; picking a built-in environment chip
+    /// replaces the custom environment but keeps the override.
+    #[::core::prelude::v1::test]
+    fn editing_keeps_custom_environment_and_rule_override() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let mut profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        let custom = uuid::Uuid::new_v4();
+        profile.custom_environment_id = Some(custom);
+        profile.environment_rule_override = Some(dbflux_core::EnvironmentRule::ReadOnly);
+
+        let app_state = window
+            .update(&mut cx, |manager, _, _| manager.app_state.clone())
+            .expect("window is open");
+        let edit_window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            })
+            .expect("connection manager edit window opens");
+
+        let rebuilt = edit_window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("edit window is open")
+            .expect("the edit form builds a profile");
+        assert_eq!(rebuilt.custom_environment_id, Some(custom));
+        assert_eq!(
+            rebuilt.environment_rule_override,
+            Some(dbflux_core::EnvironmentRule::ReadOnly)
+        );
+
+        edit_window
+            .update(&mut cx, |manager, _, _| {
+                manager.form_focus = FormFocus::Environment;
+                manager.form.environment_cursor = Some(0);
+            })
+            .expect("edit window is open");
+        cx.simulate_keystrokes(edit_window.into(), "enter");
+
+        let after_chip = edit_window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("edit window is open")
+            .expect("the edit form builds a profile");
+        assert_eq!(
+            after_chip.environment,
+            Some(dbflux_core::ConnectionEnvironment::Production)
+        );
+        assert_eq!(after_chip.custom_environment_id, None);
+        assert_eq!(
+            after_chip.environment_rule_override,
+            Some(dbflux_core::EnvironmentRule::ReadOnly)
+        );
+    }
+
+    /// A form whose selected custom environment no longer exists in the
+    /// catalog refuses to save, saying which field to fix.
+    #[::core::prelude::v1::test]
+    fn saving_refuses_a_custom_environment_that_no_longer_exists() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let not_found = || dbflux_i18n::t!("form.validation.environment_not_found").to_string();
+        window
+            .update(&mut cx, |manager, _, cx| {
+                let custom = uuid::Uuid::new_v4();
+                manager.app_state.update(cx, |state, _| {
+                    state
+                        .save_custom_environment(
+                            custom,
+                            "QA".to_string(),
+                            dbflux_core::EnvironmentTone::Success,
+                            dbflux_core::EnvironmentRule::None,
+                        )
+                        .expect("add the custom environment");
+                });
+
+                manager.form.custom_environment_id = Some(custom);
+                let _ = manager.validate_form(true, cx);
+                assert!(
+                    !manager.validation_errors.contains(&not_found()),
+                    "an environment the catalog still has is not a validation error"
+                );
+
+                manager.form.custom_environment_id = Some(uuid::Uuid::new_v4());
+
+                assert!(
+                    !manager.validate_form(true, cx),
+                    "the save is refused for an environment the catalog lost"
+                );
+                assert!(manager.validation_errors.contains(&not_found()));
+            })
+            .expect("window is open");
+    }
+
+    /// A custom environment is a chip after the built-in ones: picking it
+    /// sets `custom_environment_id` and no built-in environment, picking a
+    /// built-in chip clears it again.
+    #[::core::prelude::v1::test]
+    fn a_custom_environment_chip_sets_the_custom_environment() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let custom = uuid::Uuid::new_v4();
+        window
+            .update(&mut cx, |manager, _, cx| {
+                manager.app_state.update(cx, |state, _| {
+                    state
+                        .save_custom_environment(
+                            custom,
+                            "QA".to_string(),
+                            dbflux_core::EnvironmentTone::Success,
+                            dbflux_core::EnvironmentRule::None,
+                        )
+                        .expect("add the custom environment");
+                });
+                manager.form_focus = FormFocus::Environment;
+                // Production, Staging, Development, then the custom chip.
+                manager.form.environment_cursor = Some(3);
+            })
+            .expect("window is open");
+        cx.simulate_keystrokes(window.into(), "enter");
+
+        let profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        assert_eq!(profile.custom_environment_id, Some(custom));
+        assert_eq!(profile.environment, None);
+
+        window
+            .update(&mut cx, |manager, _, _| {
+                manager.form_focus = FormFocus::Environment;
+                manager.form.environment_cursor = Some(1);
+            })
+            .expect("window is open");
+        cx.simulate_keystrokes(window.into(), "enter");
+
+        let profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        assert_eq!(profile.custom_environment_id, None);
+        assert_eq!(
+            profile.environment,
+            Some(dbflux_core::ConnectionEnvironment::Staging)
+        );
+    }
+
+    /// The safety rule row is a ring stop: Enter opens the dropdown, J moves
+    /// to a rule, Enter picks it and the saved profile carries it; picking
+    /// "Use environment rule" clears the override again.
+    #[::core::prelude::v1::test]
+    fn the_safety_rule_dropdown_sets_and_clears_the_override() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let override_of = |window: WindowHandle<ConnectionManagerWindow>,
+                           cx: &mut TestAppContext| {
+            window
+                .update(cx, |manager, _, cx| manager.build_profile(cx))
+                .expect("window is open")
+                .expect("the form builds a profile")
+                .environment_rule_override
+        };
+
+        window
+            .update(&mut cx, |manager, _, _| {
+                manager.form_focus = FormFocus::SafetyRule;
+            })
+            .expect("window is open");
+        assert_eq!(override_of(window, &mut cx), None, "no override at first");
+
+        cx.simulate_keystrokes(window.into(), "enter j enter");
+        assert_eq!(
+            override_of(window, &mut cx),
+            Some(dbflux_core::EnvironmentRule::WarnOnly)
+        );
+
+        cx.simulate_keystrokes(window.into(), "enter j enter");
+        assert_eq!(
+            override_of(window, &mut cx),
+            Some(dbflux_core::EnvironmentRule::TypedConfirmation)
+        );
+
+        cx.simulate_keystrokes(window.into(), "enter k k enter");
+        assert_eq!(override_of(window, &mut cx), None);
+    }
+
+    /// Editing a profile shows its override in the dropdown, and the dropdown
+    /// lists "Use environment rule" first and never "No rule".
+    #[::core::prelude::v1::test]
+    fn editing_shows_the_override_and_offers_no_no_rule_row() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let mut profile = window
+            .update(&mut cx, |manager, _, cx| manager.build_profile(cx))
+            .expect("window is open")
+            .expect("the form builds a profile");
+        profile.environment_rule_override = Some(dbflux_core::EnvironmentRule::BlockDestructive);
+
+        let app_state = window
+            .update(&mut cx, |manager, _, _| manager.app_state.clone())
+            .expect("window is open");
+        let edit_window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            })
+            .expect("connection manager edit window opens");
+
+        let (value, labels) = edit_window
+            .update(&mut cx, |manager, _, cx| {
+                let dropdown = manager.form.safety_rule_dropdown.read(cx);
+                (
+                    dropdown.selected_value(),
+                    ConnectionManagerWindow::safety_rule_items()
+                        .into_iter()
+                        .map(|item| item.label.to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .expect("edit window is open");
+
+        assert_eq!(value.as_deref(), Some("block_destructive"));
+        assert_eq!(
+            labels,
+            vec![
+                "Use environment rule",
+                "Warn only",
+                "Require typed confirmation",
+                "Require approval",
+                "Block destructive operations",
+                "Read-only",
+            ]
+        );
+    }
+
+    /// The help under the safety rule names the environment's rule and says
+    /// the connection rule adds to it.
+    #[::core::prelude::v1::test]
+    fn the_safety_rule_help_names_the_environment_rule() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let help = |window: WindowHandle<ConnectionManagerWindow>, cx: &mut TestAppContext| {
+            window
+                .update(cx, |manager, _, cx| manager.safety_rule_help(cx))
+                .expect("window is open")
+        };
+
+        assert_eq!(
+            help(window, &mut cx),
+            "This connection has no environment, so only the connection rule applies."
+        );
+
+        window
+            .update(&mut cx, |manager, _, cx| {
+                manager.form.environment = Some(dbflux_core::ConnectionEnvironment::Production);
+                manager.app_state.update(cx, |state, _| {
+                    assert!(
+                        state
+                            .save_environment_rule(
+                                dbflux_core::EnvironmentRef::BuiltIn(
+                                    dbflux_core::ConnectionEnvironment::Production,
+                                ),
+                                dbflux_core::EnvironmentRule::TypedConfirmation,
+                            )
+                            .expect("save the rule")
+                    );
+                });
+            })
+            .expect("window is open");
+
+        assert_eq!(
+            help(window, &mut cx),
+            "Production uses Require typed confirmation. A connection rule adds to it: for each statement the stricter of the two applies."
+        );
+
+        window
+            .update(&mut cx, |manager, _, _| {
+                manager.form.environment = Some(dbflux_core::ConnectionEnvironment::Staging);
+            })
+            .expect("window is open");
+        assert_eq!(
+            help(window, &mut cx),
+            "Staging has no rule, so only the connection rule applies."
+        );
     }
 
     /// The read-only toggle is a ring stop: Enter flips it, the saved profile

@@ -4,7 +4,7 @@
 //! the `ConnectionEnvironment` type and the translated labels — are product
 //! concerns and stay here.
 
-use dbflux_core::ConnectionEnvironment;
+use dbflux_core::{ConnectionEnvironment, EnvironmentDefinition, EnvironmentRef, EnvironmentTone};
 use gpui::prelude::*;
 use gpui::{App, FontWeight, SharedString, Window, div};
 use gpui_component::ActiveTheme;
@@ -26,11 +26,33 @@ pub fn environment_badge_tone(environment: ConnectionEnvironment) -> BadgeTone {
     }
 }
 
+/// Badge tone of an environment tone. Total: custom environments are limited
+/// to the design-system tones.
+pub fn environment_tone_badge(tone: EnvironmentTone) -> BadgeTone {
+    match tone {
+        EnvironmentTone::Neutral => BadgeTone::Neutral,
+        EnvironmentTone::Info => BadgeTone::Info,
+        EnvironmentTone::Success => BadgeTone::Success,
+        EnvironmentTone::Warning => BadgeTone::Warning,
+        EnvironmentTone::Danger => BadgeTone::Danger,
+    }
+}
+
+/// Tag text of an environment definition: the short label of a built-in
+/// environment (PROD, STAGING, DEV) or the name of a custom one. The tag draws
+/// it upper-cased.
+pub fn environment_definition_tag_text(definition: &EnvironmentDefinition) -> String {
+    match definition.reference {
+        EnvironmentRef::BuiltIn(environment) => environment_short_label(environment),
+        EnvironmentRef::Custom(_) => definition.name.clone().unwrap_or_default(),
+    }
+}
+
 /// Environment tag (PROD, STAGING, ...) shown next to a connection name.
 ///
 /// Bold 10 px caps on a 4 px chamfer; Danger by default, the tone used for
 /// production.
-#[derive(IntoElement)]
+#[derive(IntoElement, Clone)]
 pub struct EnvTag {
     tone: BadgeTone,
     label: SharedString,
@@ -50,9 +72,21 @@ impl EnvTag {
         Self::new(environment_short_label(environment)).tone(environment_badge_tone(environment))
     }
 
+    /// The tag of any environment, built-in or custom, in the definition's tone.
+    pub fn for_definition(definition: &EnvironmentDefinition) -> Self {
+        Self::new(environment_definition_tag_text(definition))
+            .tone(environment_tone_badge(definition.tone))
+    }
+
     pub fn tone(mut self, tone: BadgeTone) -> Self {
         self.tone = tone;
         self
+    }
+
+    /// Fill behind the label: a wash of the tone's text colour at the tag
+    /// alpha, so the light theme derives it from the light text colour.
+    pub fn fill_color(&self, theme: &gpui_component::Theme) -> gpui::Hsla {
+        self.tone.fill(theme, Feedback::ENV_TAG_FILL_ALPHA)
     }
 }
 
@@ -79,7 +113,7 @@ pub fn environment_label(environment: ConnectionEnvironment) -> String {
 impl RenderOnce for EnvTag {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
-        let fill = self.tone.fill(theme, Feedback::ENV_TAG_FILL_ALPHA);
+        let fill = self.fill_color(theme);
         let text_color = self.tone.text_color(theme);
         let label: SharedString = self.label.to_uppercase().into();
 
@@ -128,6 +162,76 @@ mod tests {
             EnvTag::for_environment(ConnectionEnvironment::Staging).tone,
             BadgeTone::Warning
         );
+    }
+
+    fn custom(name: &str, tone: EnvironmentTone) -> EnvironmentDefinition {
+        EnvironmentDefinition {
+            reference: EnvironmentRef::Custom(uuid::Uuid::nil()),
+            name: Some(name.to_string()),
+            tone,
+            rule: dbflux_core::EnvironmentRule::None,
+        }
+    }
+
+    #[test]
+    fn built_in_definitions_show_their_short_label_and_tone() {
+        let catalog = dbflux_core::EnvironmentCatalog::default();
+
+        for environment in ConnectionEnvironment::ALL {
+            let definition = catalog
+                .definition(EnvironmentRef::BuiltIn(environment))
+                .expect("built-in definition");
+            let tag = EnvTag::for_definition(definition);
+
+            assert_eq!(tag.label, environment_short_label(environment));
+            assert_eq!(tag.tone, environment_badge_tone(environment));
+        }
+    }
+
+    #[test]
+    fn custom_definitions_show_their_name_in_their_tone() {
+        for tone in EnvironmentTone::ALL {
+            let tag = EnvTag::for_definition(&custom("qa-eu", tone));
+
+            assert_eq!(tag.label, "qa-eu");
+            assert_eq!(tag.tone, environment_tone_badge(tone));
+        }
+        assert_eq!(
+            environment_tone_badge(EnvironmentTone::Neutral),
+            BadgeTone::Neutral
+        );
+        assert_eq!(
+            environment_tone_badge(EnvironmentTone::Success),
+            BadgeTone::Success
+        );
+    }
+
+    #[test]
+    fn the_fill_is_the_text_colour_at_the_tag_alpha_in_both_themes() {
+        for dark in [true, false] {
+            let theme = gpui_component::Theme {
+                mode: if dark {
+                    gpui_component::ThemeMode::Dark
+                } else {
+                    gpui_component::ThemeMode::Light
+                },
+                ..Default::default()
+            };
+
+            for tone in [
+                EnvironmentTone::Info,
+                EnvironmentTone::Warning,
+                EnvironmentTone::Danger,
+            ] {
+                let tag = EnvTag::for_definition(&custom("x", tone));
+                let text = tag.tone.text_color(&theme);
+
+                assert_eq!(
+                    tag.fill_color(&theme),
+                    text.opacity(Feedback::ENV_TAG_FILL_ALPHA)
+                );
+            }
+        }
     }
 
     #[test]

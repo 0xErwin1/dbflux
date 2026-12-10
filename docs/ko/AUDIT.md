@@ -42,6 +42,15 @@ DBFlux는 모든 중요한 작업을 SQLite에 저장된 통합 감사 트레일
 | `session_id` | `Option<String>` | 세션 상관 관계 ID |
 | `correlation_id` | `Option<String>` | 구성 요소 간 상관 관계 ID |
 
+### `details_json`의 환경
+
+연결이나 쿼리에 대한 이벤트는 연결의 환경을 `details_json`에 기록합니다.
+`environment`(`development`, `staging`, `production` 또는 `custom:<id>`)와
+`environment_name`입니다. 환경 안전 규칙이나 연결 자체의 규칙이 결과를 바꾼 경우에는
+`environment_rule`(예: `read_only`)과 `environment_decision`(`warn`, `confirm_typed`,
+`require_approval` 또는 `refuse`)도 포함됩니다. 환경이 없고 적용된 규칙도 없는 연결은
+아무것도 추가하지 않습니다. [환경과 안전 규칙](ENVIRONMENTS.md#audit)을 참고하세요.
+
 ### 이벤트 카테고리
 
 | 카테고리 | 문자열 | 수집 내용 |

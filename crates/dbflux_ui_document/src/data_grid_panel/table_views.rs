@@ -812,6 +812,7 @@ impl DataGridPanel {
             .get(profile_id)
             .map(|connected| connected.profile.driver_id())
             .unwrap_or_default();
+        let environment = self.app_state.read(cx).environment_audit(*profile_id, None);
         let audit_template = EventRecord::new(
             now_ms(),
             EventSeverity::Info,
@@ -840,6 +841,7 @@ impl DataGridPanel {
                 &qualified,
                 &result,
                 started_at.elapsed().as_millis() as i64,
+                environment.as_ref(),
             );
             if let Err(error) = audit_service.record(event) {
                 log::warn!("Failed to emit the sample profile audit event: {error}");
@@ -1183,6 +1185,7 @@ fn sample_audit_event(
     table: &str,
     result: &Result<TableProfile, DbError>,
     duration_ms: i64,
+    environment: Option<&dbflux_core::EnvironmentAudit>,
 ) -> EventRecord {
     let mut event = template.with_origin(EventOrigin::local());
     event.ts_ms = now_ms();
@@ -1223,7 +1226,9 @@ fn sample_audit_event(
         }
     }
 
-    event.with_details_json(serde_json::Value::Object(details).to_string())
+    event
+        .with_details_json(serde_json::Value::Object(details).to_string())
+        .with_environment(environment)
 }
 
 fn now_ms() -> i64 {

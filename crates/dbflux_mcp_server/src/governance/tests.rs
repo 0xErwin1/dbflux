@@ -3,6 +3,8 @@ use dbflux_mcp::{McpRuntime, builtin_policies, builtin_roles};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+mod environment;
+
 /// Helper to create a test ServerState with minimal setup
 pub(crate) fn create_test_state() -> ServerState {
     // Use a temporary file for testing (in-memory does not work with the open pattern)
