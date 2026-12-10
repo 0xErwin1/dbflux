@@ -91,15 +91,72 @@ impl DaemonSocketOptions {
     }
 }
 
+/// The device and inode of a file, which is how a listener tells the socket it
+/// created from whatever is at the path later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+
+    /// The identity of the file at `path`, read without following a symlink.
+    fn of_path(path: &Path) -> Result<Self, DaemonSocketError> {
+        fs::symlink_metadata(path)
+            .map(|metadata| Self::of(&metadata))
+            .map_err(|source| DaemonSocketError::SocketPathUnreadable {
+                path: path.to_path_buf(),
+                source,
+            })
+    }
+}
+
 #[derive(Debug)]
 pub struct DaemonListener {
     listener: UnixListener,
     socket_path: PathBuf,
+    /// Set only when this call bound the socket: production adopts the unit's
+    /// descriptor, and the unit owns that file.
+    bound_identity: Option<FileIdentity>,
 }
 
 impl DaemonListener {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Removes the socket file this listener bound, and only that file.
+    ///
+    /// A development run must not leave its socket behind, but by the time it
+    /// stops something else may be at the path: an operator's file, or a socket
+    /// another process bound after this one's was removed. The device and inode
+    /// recorded at bind time are what says whether the file is still the one this
+    /// listener created, so nothing else is ever deleted. `Ok(false)` means there
+    /// was nothing of this listener's to remove; an adopted listener always
+    /// answers that, because the unit owns its socket.
+    pub fn remove_bound_socket(&self) -> io::Result<bool> {
+        let Some(bound) = self.bound_identity else {
+            return Ok(false);
+        };
+
+        let current = match fs::symlink_metadata(&self.socket_path) {
+            Ok(metadata) => FileIdentity::of(&metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if current != bound {
+            return Ok(false);
+        }
+
+        fs::remove_file(&self.socket_path)?;
+        Ok(true)
     }
 
     /// Accepts one connection and returns it only when the kernel-attested peer
@@ -182,9 +239,13 @@ pub async fn bind_daemon_listener(
         });
     }
 
+    // Recorded before the path is handed to the listener, so the identity is of
+    // the file this call created.
+    let bound_identity = Some(FileIdentity::of_path(&socket_path)?);
     Ok(DaemonListener {
         listener,
         socket_path,
+        bound_identity,
     })
 }
 
@@ -221,6 +282,22 @@ impl AdoptedSocketSpec {
 /// descriptor is only handed out when its file and its address are exactly the
 /// ones the spec describes; on any mismatch it is dropped.
 ///
+/// # It calls `listen` again, and that is a security requirement
+///
+/// `SO_PEERCRED` on a connected unix socket reports the process that called
+/// `listen`, not the one that calls `accept`. Socket activation has PID 1 call
+/// `listen`, so a daemon that only accepted would be credited to uid 0: every
+/// agent's `dbflux-agent` reads the socket's owner as `dbflux` and the peer as
+/// root, refuses the mismatch, and no agent can ever connect. Adopting therefore
+/// calls `listen` once more, after the checks, which hands the socket to this
+/// process and makes this process what peers are told they are talking to. The
+/// backlog only grows (`SOMAXCONN` is never smaller than the unit's), so a queue
+/// the unit already filled is kept — including the connection that triggered the
+/// activation. Those queued connections were accepted under the *first* listener,
+/// so the kernel keeps crediting them to it (PID 1 in production); only
+/// connections made after this call are credited to the daemon. `dbflux-agent`
+/// covers that by reconnecting when the peer it reaches is root.
+///
 /// [`bind_daemon_listener`] stays for development and tests.
 pub async fn adopt_daemon_listener(
     inherited: StdUnixListener,
@@ -233,6 +310,10 @@ pub async fn adopt_daemon_listener(
     verify_adopted_socket_kind(&inherited, &socket_path)?;
     verify_adopted_socket_file(&socket_path, spec)?;
     verify_adopted_address(&inherited, &socket_path)?;
+
+    // See above: without this, peers are credited to the process that listened,
+    // which under socket activation is PID 1.
+    listen_again(&inherited)?;
 
     inherited.set_nonblocking(true).map_err(|source| {
         DaemonSocketError::AdoptedSocketSetupFailed {
@@ -250,7 +331,31 @@ pub async fn adopt_daemon_listener(
     Ok(DaemonListener {
         listener,
         socket_path,
+        bound_identity: None,
     })
+}
+
+/// Hands the inherited listening socket to this process, so `SO_PEERCRED` reports
+/// it to peers instead of whoever called `listen` before.
+///
+/// `SOMAXCONN` is the kernel's maximum, never smaller than the backlog the unit
+/// bound with, so re-listening cannot shrink a queue that already holds
+/// connections.
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `listen` takes the descriptor this call owns and a backlog constant"
+)]
+fn listen_again(inherited: &StdUnixListener) -> Result<(), DaemonSocketError> {
+    // SAFETY: `inherited` owns an open stream socket, which `verify_adopted_socket_kind`
+    // has checked is listening, and `SOMAXCONN` is a backlog the kernel accepts.
+    let status = unsafe { libc::listen(inherited.as_raw_fd(), libc::SOMAXCONN) };
+    if status != 0 {
+        return Err(DaemonSocketError::InheritedSocketSetupFailed {
+            descriptor: inherited.as_raw_fd(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    Ok(())
 }
 
 fn remove_stale_socket(socket_path: &Path, expected_uid: u32) -> Result<(), DaemonSocketError> {

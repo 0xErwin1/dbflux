@@ -11,6 +11,7 @@ Usage:
     scripts/lint.py clippy [extra cargo arguments...]
     scripts/lint.py mouse-down
     scripts/lint.py server-deps [--crate NAME]
+    scripts/lint.py agent-deps [--crate NAME]
     scripts/lint.py storage-boundary [--root DIR]
 
 Arguments given to `clippy` are passed to cargo verbatim before `--`, for
@@ -27,6 +28,12 @@ machine with no window, so no GPUI, UI, display, font or dialog crate may reach
 its dependency tree, and per S7 neither may an embedded engine (SQLite, DuckDB,
 Parquet, CSV). `--crate NAME` inspects another package, which is how the check
 itself is exercised against a tree that does contain them.
+
+`agent-deps` runs `scripts/agent_deps.py`: `dbflux-agent` is the forced command an
+agent's SSH key runs, so it must stay a byte forwarder over tokio. No `dbflux_*`
+crate, no embedded engine and no GUI crate may reach its dependency tree (C3,
+S6). `--crate NAME` inspects another package, which is how the check itself is
+exercised against a tree that does contain them.
 
 `storage-boundary` keeps every SQLite access to the internal `dbflux.db` inside
 `crates/dbflux_storage`. Rule (a): `rusqlite` may not be a key in any section of
@@ -601,6 +608,11 @@ def main() -> int:
         help="Fail when dbflux_server links the desktop stack or an embedded engine (scripts/server_deps.py)",
     )
 
+    subcommands.add_parser(
+        "agent-deps",
+        help="Fail when dbflux_agent links a DBFlux, embedded-engine or GUI crate (scripts/agent_deps.py)",
+    )
+
     storage_parser = subcommands.add_parser(
         "storage-boundary",
         help="Fail on rusqlite outside crates/dbflux_storage and on public connection types inside it",
@@ -622,6 +634,9 @@ def main() -> int:
 
     if arguments.command == "server-deps":
         return run([sys.executable, str(ROOT / "scripts" / "server_deps.py"), *extra])
+
+    if arguments.command == "agent-deps":
+        return run([sys.executable, str(ROOT / "scripts" / "agent_deps.py"), *extra])
 
     packages = package_arguments(first_party_packages())
 

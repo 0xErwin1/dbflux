@@ -281,6 +281,7 @@ fn build_state(
         connection_cache: Arc::new(RwLock::new(ConnectionCache::new())),
         connection_setup_lock: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         detached_processes: Arc::new(dbflux_mcp_server::state::DetachedProcessRegistry::new()),
+        closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         secret_manager: Arc::new(SecretManager::new(Box::new(NoopSecretStore))),
         mcp_enabled_by_default: true,
         hooks_enabled: true,

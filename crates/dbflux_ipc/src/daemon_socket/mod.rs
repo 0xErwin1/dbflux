@@ -46,7 +46,10 @@
 //!    and adopt re-check it, so a directory that changed in between is refused.
 //! 2. [`adopt_daemon_listener`] requires the socket file to exist as a socket
 //!    (never a symlink) with exactly the expected owner, group and mode, and the
-//!    inherited descriptor to be bound to that same path.
+//!    inherited descriptor to be bound to that same path. It then calls `listen`
+//!    once more, because `SO_PEERCRED` credits the process that listened — PID 1
+//!    under socket activation — and every agent would otherwise refuse the daemon
+//!    as root.
 //!    [`bind_daemon_listener`] refuses an invalid socket name, probes a stale
 //!    path (a live listener is left alone, a non-socket or another uid's socket
 //!    is an error, only a dead socket of the expected uid is removed), sets
@@ -76,7 +79,7 @@ pub use error::DaemonSocketError;
 pub use group::resolve_group_gid;
 pub use identity::UidIdentityMap;
 pub use listener::{
-    AdoptedSocketSpec, DaemonListener, DaemonSocketOptions, SOCKET_DIRECTORY_MODE,
+    AdoptedSocketSpec, DaemonListener, DaemonSocketOptions, FileIdentity, SOCKET_DIRECTORY_MODE,
     SOCKET_FILE_MODE, adopt_daemon_listener, bind_daemon_listener, socket_file_path,
     validate_socket_name,
 };

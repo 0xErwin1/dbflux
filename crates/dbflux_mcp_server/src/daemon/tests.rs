@@ -10,13 +10,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dbflux_ipc::daemon_socket::DaemonSocketError;
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use super::refusals::{
     REFUSAL_AUDIT_ROWS_PER_WINDOW, REFUSAL_AUDIT_WINDOW, RefusalAudit, RefusalRecord,
     RefusalWindowClosed,
 };
 use super::{
     ACCEPT_BACKOFF, ACCEPT_ESCALATION_THRESHOLD, ACCEPT_MAX_BACKOFF, AcceptFailureMonitor,
-    AcceptStep, accept_step, suppressed_refusal_summary,
+    AcceptStep, ConnectionTasks, accept_escalation_summary, accept_step, errno_text,
+    suppressed_refusal_summary,
 };
 
 /// The refusal reason the daemon records, so the allowance is per reason too.
@@ -39,14 +43,27 @@ fn a_transient_accept_failure_backs_off_and_keeps_accepting() {
         libc::ENOBUFS,
         libc::ENOMEM,
     ] {
-        match accept_step(&accept_failure(errno)) {
-            AcceptStep::RetryAfter(backoff) => assert_eq!(
-                backoff, ACCEPT_BACKOFF,
-                "errno {errno} retries after the same short backoff"
-            ),
-            AcceptStep::Stop => panic!("errno {errno} must not stop the accept loop"),
-        }
+        assert!(
+            matches!(accept_step(&accept_failure(errno)), AcceptStep::Retry),
+            "errno {errno} must not stop the accept loop"
+        );
     }
+}
+
+#[test]
+fn the_accept_escalation_names_the_errno_as_a_number() {
+    assert_eq!(errno_text(Some(24)), "errno 24");
+    assert_eq!(errno_text(None), "no errno");
+
+    let summary = accept_escalation_summary(Some(24));
+    assert!(
+        summary.contains("errno 24"),
+        "an operator reads the errno, not its debug form: {summary}"
+    );
+    assert!(
+        !summary.contains("Some("),
+        "the summary is not a debug dump: {summary}"
+    );
 }
 
 #[test]
@@ -156,6 +173,17 @@ fn the_backoff_grows_to_its_cap_and_escalates_once() {
 }
 
 #[test]
+fn the_accept_backoff_caps_at_five_seconds() {
+    // The number is part of what an operator is told when the daemon cannot accept.
+    assert_eq!(ACCEPT_MAX_BACKOFF, Duration::from_secs(5));
+    assert_eq!(
+        super::backoff_after(1_000),
+        ACCEPT_MAX_BACKOFF,
+        "a run of failures long enough to notice is capped, not exponential forever"
+    );
+}
+
+#[test]
 fn a_successful_accept_clears_the_escalation() {
     let mut monitor = AcceptFailureMonitor::default();
     for _ in 0..=ACCEPT_ESCALATION_THRESHOLD {
@@ -210,6 +238,45 @@ fn suppressed_refusals_are_reported_when_the_audit_is_flushed() {
 }
 
 #[test]
+fn a_flushed_refusal_window_does_not_count_its_refusals_twice() {
+    let window = Duration::from_secs(3600);
+    let mut audit = RefusalAudit::new(1, window);
+    let opened = Instant::now();
+    assert_eq!(audit.decide(7, REASON, opened), RefusalRecord::Row);
+    for suppressed in 1..=3 {
+        assert_eq!(
+            audit.decide(7, REASON, opened + Duration::from_millis(suppressed)),
+            RefusalRecord::Suppressed
+        );
+    }
+
+    let flushed = audit.flush();
+    assert_eq!(flushed.len(), 1, "one entry per uid and reason");
+    assert_eq!(flushed[0].closed.suppressed, 3);
+    assert!(
+        audit.flush().is_empty(),
+        "a flushed count is not reported a second time"
+    );
+
+    // Refusals after the flush are new counts, and the next window reports only
+    // those: the flushed three are already in the audit log.
+    for suppressed in 4..=5 {
+        assert_eq!(
+            audit.decide(7, REASON, opened + Duration::from_millis(suppressed)),
+            RefusalRecord::Suppressed
+        );
+    }
+    let closed = match audit.decide(7, REASON, opened + window + Duration::from_secs(1)) {
+        RefusalRecord::RowAndSuppressed(closed) => closed,
+        other => panic!("the next window reports what it suppressed, got {other:?}"),
+    };
+    assert_eq!(
+        closed.suppressed, 2,
+        "the window counts only the refusals after the flush"
+    );
+}
+
+#[test]
 fn the_aggregated_row_names_the_window_it_covers() {
     let opened = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let closed = RefusalWindowClosed {
@@ -239,4 +306,57 @@ fn the_production_allowance_bounds_a_reconnect_loop() {
     // The numbers are part of the guarantee an operator reads in the docs.
     assert_eq!(REFUSAL_AUDIT_ROWS_PER_WINDOW, 5);
     assert_eq!(REFUSAL_AUDIT_WINDOW, Duration::from_secs(60));
+}
+
+/// Marks a connection task as ended however it ends: by returning, or by being
+/// aborted, which is how a shutdown stops one.
+struct EndedOnDrop(Arc<AtomicBool>);
+
+impl Drop for EndedOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_connections_ends_every_task_the_daemon_holds() {
+    let connections = ConnectionTasks::default();
+    let ended = Arc::new(AtomicBool::new(false));
+    for _ in 0..2 {
+        // The guard is created here, not inside the task: a task aborted before its
+        // first poll is dropped whole, and only what it captured is dropped with it.
+        let ended = EndedOnDrop(Arc::clone(&ended));
+        connections.remember(tokio::spawn(async move {
+            let _ended = ended;
+            std::future::pending::<()>().await;
+        }));
+    }
+    // A connection that already ended is not an error either.
+    connections.remember(tokio::spawn(async {}));
+
+    let errors = connections.stop_all(Duration::from_secs(5)).await;
+
+    assert!(
+        errors.is_empty(),
+        "stopping the connections reported {errors:?}"
+    );
+    assert!(
+        ended.load(std::sync::atomic::Ordering::SeqCst),
+        "a connection that was still serving is ended by the stop"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_connection_is_forgotten_when_the_next_one_is_remembered() {
+    let connections = ConnectionTasks::default();
+    connections.remember(tokio::spawn(async {}));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    connections.remember(tokio::spawn(std::future::pending::<()>()));
+
+    assert_eq!(
+        connections.len(),
+        1,
+        "the registry does not grow with connections that already ended"
+    );
 }

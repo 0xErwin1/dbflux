@@ -1,0 +1,39 @@
+[package]
+name = "dbflux_agent"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description = "The forced command an agent's SSH key runs: it forwards stdio to the DBFlux daemon's agent socket"
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+name = "dbflux_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dbflux-agent"
+path = "src/main.rs"
+
+[dependencies]
+# Tokio is the whole dependency tree on purpose. This binary runs inside an
+# agent's login account and must not link storage, a driver, governance or the
+# desktop stack; `scripts/lint.py agent-deps` fails when a `dbflux_*` crate, an
+# embedded engine or a GUI crate reaches it. The four features are what an
+# async connect plus a two-way copy needs.
+tokio = { version = "1", default-features = false, features = [
+    "rt",
+    "io-util",
+    "net",
+    "macros",
+] }
+
+[dev-dependencies]
+# Test-only: the forwarder's refusals include a FIFO at the socket path, and
+# creating one needs `mkfifo`. The shipped binary still links tokio and nothing
+# else, which `scripts/lint.py agent-deps` checks on the normal dependency tree.
+libc = "0.2"
+
+[lints]
+workspace = true

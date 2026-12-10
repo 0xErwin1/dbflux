@@ -10,13 +10,27 @@
 //! Startup is fail-closed and ordered: the configuration is validated (a refused
 //! configuration must leave no socket and no database behind), then the socket is
 //! adopted from systemd or bound for development, and only then is storage opened.
+//!
+//! Shutdown is the mirror image (C3, C11): SIGTERM or SIGINT stops the accept
+//! loop, every connection the daemon is serving ends, the refusals the audit
+//! allowance was only counting are written, every client's sessions are
+//! disconnected and its hooks cancelled and awaited within a bound, a development
+//! run removes the socket it bound (and only that file), and the process exits 0.
+//! A unit that stops the daemon therefore leaves an accurate audit trail behind
+//! and no socket file the next start has to work around. A second signal during
+//! the shutdown stops the daemon immediately with its own exit code, so an
+//! operator is never trapped behind a bound.
 
 mod config;
 
 use std::fmt;
+use std::io;
+use std::time::Duration;
+
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use dbflux_ipc::daemon_socket::{
-    DaemonSocketError, DaemonSocketOptions, PeerPolicy, SocketDirectoryPolicy,
+    DaemonListener, DaemonSocketError, DaemonSocketOptions, PeerPolicy, SocketDirectoryPolicy,
     adopt_daemon_listener, bind_daemon_listener, current_uid, take_inherited_agent_listener,
     verify_socket_directory,
 };
@@ -29,6 +43,19 @@ use crate::args::DaemonArgs;
 
 /// The name the agent socket has on disk and in socket activation.
 const AGENT_SOCKET_NAME: &str = "agent";
+
+/// How long the daemon waits for the sessions and hooks of every client it served
+/// once it has stopped accepting.
+///
+/// Long enough that a hook that is finishing gets to finish, short enough that a
+/// wedged client cannot keep a service unit from stopping.
+const CLIENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The exit code of a daemon a second signal stopped before its teardown finished.
+///
+/// Non-zero on purpose: the shutdown did not complete, so a unit or a script must
+/// not read it as a clean stop.
+const EXIT_FORCED_STOP: i32 = 3;
 
 /// Runs the daemon until it is told to stop, and returns the process exit code.
 pub fn run_and_report(args: DaemonArgs) -> i32 {
@@ -78,6 +105,12 @@ async fn serve(
     mode: DaemonMode,
     inherited: Option<std::os::unix::net::UnixListener>,
 ) -> Result<(), DaemonError> {
+    // Installed before anything is bound or opened: a daemon that could not be
+    // stopped gracefully must not start, and a failure here must leave nothing
+    // behind.
+    let mut signals =
+        ShutdownSignals::install().map_err(|source| DaemonError::Signal { source })?;
+
     let daemon_uid = current_uid();
     let directory_policy = match &mode {
         // C10': the unit owns the socket directory, so only root may own it.
@@ -129,10 +162,115 @@ async fn serve(
     let limits: DaemonLimits = settings.limits().clone();
     let server = DaemonServer::new(state, limits);
 
-    server
-        .accept_peers(&listener, &policy, settings.identities())
-        .await
-        .map_err(DaemonError::Socket)
+    let accept_error = tokio::select! {
+        result = server.accept_peers(&listener, &policy, settings.identities()) => {
+            match result {
+                Ok(()) => None,
+                Err(error) => {
+                    log::error!("the agent socket stopped accepting: {error}");
+                    Some(error)
+                }
+            }
+        }
+        signal = signals.wait() => {
+            log::info!("{signal} received: stopping the daemon");
+            None
+        }
+    };
+
+    let teardown = async {
+        // A client that is still connected can still call a tool or open a
+        // session, which is exactly what the teardown must not race with, so the
+        // connections end first.
+        for error in server.stop_connections(CLIENT_SHUTDOWN_TIMEOUT).await {
+            log::warn!("a connection did not stop cleanly: {error}");
+        }
+
+        // Whatever ended the accept loop, the refusals it counted and never
+        // reported are written before the process ends. On the signal path the
+        // accept future was dropped mid-loop, so this flush is the only one that
+        // will happen.
+        server.flush_refusals(listener.socket_path()).await;
+
+        // A client's sessions outlive a connection on purpose, so nothing has
+        // ended them: the daemon does it itself while it still can, each client
+        // within its own bound.
+        for error in server.shutdown_clients(CLIENT_SHUTDOWN_TIMEOUT).await {
+            log::warn!("a client was not torn down cleanly: {error}");
+        }
+
+        // A development run bound this socket itself, so it removes it; a
+        // production socket belongs to the unit's socket activation.
+        if matches!(mode, DaemonMode::Development { .. }) {
+            remove_development_socket(&listener);
+        }
+    };
+
+    // An operator who wants the daemon gone now sends a second signal. Biasing the
+    // select toward it means a second signal that is already pending is always
+    // honoured instead of losing a coin toss against the teardown.
+    tokio::select! {
+        biased;
+        signal = signals.wait() => {
+            eprintln!(
+                "dbflux-server: {signal} during the shutdown; stopping now without finishing it"
+            );
+            std::process::exit(EXIT_FORCED_STOP);
+        }
+        () = teardown => {}
+    }
+
+    match accept_error {
+        Some(error) => Err(DaemonError::Socket(error)),
+        None => Ok(()),
+    }
+}
+
+/// Removes the socket a development run bound, and only that file.
+///
+/// The path may hold something else by now — an operator's file, a socket another
+/// process bound — and the identity recorded at bind time is what tells the
+/// daemon's own file from it.
+fn remove_development_socket(listener: &DaemonListener) {
+    match listener.remove_bound_socket() {
+        Ok(true) => log::info!(
+            "removed the development agent socket {}",
+            listener.socket_path().display()
+        ),
+        Ok(false) => log::warn!(
+            "leaving {} alone: it is no longer the socket this run bound",
+            listener.socket_path().display()
+        ),
+        Err(error) => log::warn!(
+            "cannot remove the development agent socket {}: {error}",
+            listener.socket_path().display()
+        ),
+    }
+}
+
+/// The signals a unit or an operator stops the daemon with.
+struct ShutdownSignals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl ShutdownSignals {
+    /// Installs both handlers. `Err` means the daemon cannot be stopped the way a
+    /// service unit stops it, which is a reason not to start.
+    fn install() -> io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// Resolves with the name of the signal that arrived.
+    async fn wait(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.terminate.recv() => "SIGTERM",
+        }
+    }
 }
 
 /// Why the daemon could not start or could not keep serving.
@@ -141,6 +279,7 @@ async fn serve(
 pub enum DaemonError {
     Startup(DaemonStartupError),
     Runtime { source: std::io::Error },
+    Signal { source: std::io::Error },
     Socket(DaemonSocketError),
     Storage(String),
 }
@@ -164,6 +303,11 @@ impl fmt::Display for DaemonError {
             Self::Runtime { source } => {
                 write!(formatter, "cannot start the daemon runtime: {source}")
             }
+            Self::Signal { source } => write!(
+                formatter,
+                "cannot install the SIGTERM and SIGINT handlers a service unit stops the daemon \
+                 with: {source}"
+            ),
             Self::Socket(error) => write!(formatter, "the agent socket failed: {error}"),
             Self::Storage(message) => {
                 write!(formatter, "cannot open the daemon storage: {message}")

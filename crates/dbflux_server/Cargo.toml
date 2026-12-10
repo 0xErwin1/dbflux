@@ -23,7 +23,16 @@ serde.workspace = true
 # The daemon's identity map and limits are a declarative file, so the workspace's
 # TOML parser reads it.
 toml.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time"] }
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "time",
+    # `macros` is `tokio::select!` between the accept loop and the stop signal;
+    # `signal` is how a unit or an operator stops the daemon (C11).
+    "macros",
+    "signal",
+] }
 # Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
 # refuses to disable the defaults of an inherited workspace dependency, and the
 # defaults would put the embedded SQLite engine in the server's tree (S7).
@@ -41,6 +50,9 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 dbflux_audit.workspace = true
 dbflux_core.workspace = true
 dbflux_storage = { workspace = true, features = ["test-support"] }
+# `libc` sends SIGTERM to the daemon the shutdown tests start: an operator stops
+# a unit with a signal, and the test must do the same.
+libc = "0.2"
 rmcp = { version = "2.0.0", features = ["client", "transport-async-rw"] }
 serde_json.workspace = true
 tempfile = "3.10"

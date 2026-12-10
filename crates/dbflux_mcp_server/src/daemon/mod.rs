@@ -19,6 +19,7 @@
 mod idle;
 mod limits;
 mod refusals;
+mod shutdown;
 
 #[cfg(test)]
 mod tests;
@@ -26,7 +27,7 @@ mod tests;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbflux_core::observability::EventOrigin;
 use dbflux_core::observability::actions;
@@ -37,6 +38,7 @@ use dbflux_ipc::daemon_socket::{
     AcceptOutcome, DaemonListener, DaemonSocketError, PeerPolicy, PeerRefusal, UidIdentityMap,
 };
 use tokio::net::UnixStream;
+use tokio::task::JoinHandle;
 
 use crate::server::DbFluxServer;
 use crate::state::ServerState;
@@ -59,6 +61,73 @@ pub(crate) const ACCEPT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// writes one audit row: fifty retries at the base delay is about five seconds of a
 /// daemon that accepts nothing, which an operator must be able to see.
 pub(crate) const ACCEPT_ESCALATION_THRESHOLD: usize = 50;
+
+/// The tasks serving accepted connections (C3, C11).
+///
+/// A daemon's connections live until their peer leaves, so nothing ends them when
+/// the daemon decides to stop: they are aborted here, before the client state they
+/// may still be using is torn down. A task that already ended is forgotten when the
+/// next one is remembered, so the registry stays the size of the live connections.
+#[derive(Default)]
+struct ConnectionTasks {
+    handles: StdMutex<Vec<JoinHandle<()>>>,
+}
+
+impl ConnectionTasks {
+    /// Keeps a connection's task, dropping the handles of connections that ended.
+    fn remember(&self, handle: JoinHandle<()>) {
+        let mut handles = match self.handles.lock() {
+            Ok(handles) => handles,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handles.retain(|existing| !existing.is_finished());
+        handles.push(handle);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        let handles = match self.handles.lock() {
+            Ok(handles) => handles,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handles.len()
+    }
+
+    /// Aborts every connection, then waits for each one, bounded.
+    async fn stop_all(&self, timeout: Duration) -> Vec<String> {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut handles = match self.handles.lock() {
+                Ok(handles) => handles,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *handles)
+        };
+
+        for handle in &handles {
+            handle.abort();
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut errors = Vec::new();
+        for (index, handle) in handles.into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, handle).await {
+                Ok(Ok(())) => {}
+                // Aborting is how a connection is stopped, so a task that ends as
+                // cancelled is the expected outcome.
+                Ok(Err(join_error)) if join_error.is_cancelled() => {}
+                Ok(Err(join_error)) => errors.push(format!(
+                    "connection {index} failed while it was being stopped: {join_error}"
+                )),
+                Err(_) => errors.push(format!(
+                    "connection {index} did not stop within {}ms",
+                    timeout.as_millis()
+                )),
+            }
+        }
+        errors
+    }
+}
 
 /// What one transient accept failure asks of the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +181,25 @@ fn backoff_after(consecutive: usize) -> Duration {
     Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
 }
 
+/// What the escalation row says: how long the socket has failed and how far the
+/// loop backs off, which is what an operator needs to act on it.
+fn accept_escalation_summary(errno: Option<i32>) -> String {
+    format!(
+        "The agent socket has failed to accept for {ACCEPT_ESCALATION_THRESHOLD} consecutive \
+         attempts ({}); the daemon is still running and backing off to {ACCEPT_MAX_BACKOFF:?}",
+        errno_text(errno)
+    )
+}
+
+/// The errno of a failed accept, said the way an operator reads it: `errno 24`,
+/// not `Some(24)`.
+fn errno_text(errno: Option<i32>) -> String {
+    match errno {
+        Some(code) => format!("errno {code}"),
+        None => "no errno".to_string(),
+    }
+}
+
 /// The summary of the aggregated refusal row: the count and the window it covers.
 pub(crate) fn suppressed_refusal_summary(
     peer_uid: u32,
@@ -135,8 +223,10 @@ fn window_timestamp(at: std::time::SystemTime) -> String {
 /// What the accept loop does after `accept` failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AcceptStep {
-    /// The failure is transient: wait this long and accept again.
-    RetryAfter(Duration),
+    /// The failure is transient: back off and accept again. How long to wait is
+    /// the loop's own business: [`AcceptFailureMonitor`] grows the delay while the
+    /// listener keeps failing.
+    Retry,
     /// The failure says the listener is unusable: stop with the error.
     Stop,
 }
@@ -151,7 +241,7 @@ pub(crate) enum AcceptStep {
 /// is permanent and stops the loop with the error.
 pub(crate) fn accept_step(error: &DaemonSocketError) -> AcceptStep {
     if error.is_transient_accept() {
-        AcceptStep::RetryAfter(ACCEPT_BACKOFF)
+        AcceptStep::Retry
     } else {
         AcceptStep::Stop
     }
@@ -204,6 +294,9 @@ pub struct DaemonServer {
     /// Consecutive transient accept failures, so a resource exhaustion is reported
     /// once instead of spinning invisibly.
     accept_failures: Arc<StdMutex<AcceptFailureMonitor>>,
+    /// The tasks serving accepted connections, so a shutdown can stop them before
+    /// it tears down what they are still using.
+    connections: Arc<ConnectionTasks>,
 }
 
 impl DaemonServer {
@@ -216,6 +309,7 @@ impl DaemonServer {
             clients: Arc::new(StdMutex::new(HashMap::new())),
             refusals: Arc::new(StdMutex::new(RefusalAudit::production())),
             accept_failures: Arc::new(StdMutex::new(AcceptFailureMonitor::default())),
+            connections: Arc::new(ConnectionTasks::default()),
         }
     }
 
@@ -269,6 +363,55 @@ impl DaemonServer {
         Ok(())
     }
 
+    /// Stops everything the daemon's clients own, in a stable order.
+    ///
+    /// Per-client sessions outlive a connection on purpose: a reconnecting agent
+    /// returns to the sessions it opened. Nothing else ends them, so when the
+    /// daemon itself stops it must tear them down itself: each client's running
+    /// hooks are cancelled, its sessions disconnected and its hook processes
+    /// awaited, all bounded by `timeout` so one wedged client cannot keep the
+    /// daemon alive (C3, C11).
+    pub async fn shutdown_clients(&self, timeout: Duration) -> Vec<String> {
+        let errors = shutdown::tear_down_clients(
+            self.client_states(),
+            timeout,
+            shutdown::CLIENT_TEARDOWN_TIMEOUT,
+            |state| Box::pin(DbFluxServer::shutdown_client(state)),
+            |state| Box::pin(DbFluxServer::force_shutdown_client(state)),
+        )
+        .await;
+
+        for error in &errors {
+            log::error!("a client was not torn down cleanly: {error}");
+            self.record_teardown_failure(error).await;
+        }
+
+        errors
+    }
+
+    /// Stops every connection the daemon is serving, and waits for them, bounded.
+    ///
+    /// A client that is still connected is still a client that can call a tool or
+    /// open a session, which is exactly what a teardown must not race with.
+    pub async fn stop_connections(&self, timeout: Duration) -> Vec<String> {
+        self.connections.stop_all(timeout).await
+    }
+
+    /// One state per client that ever connected, in a stable order so a shutdown
+    /// reports the same way twice.
+    fn client_states(&self) -> Vec<(String, ServerState)> {
+        let clients = match self.clients.lock() {
+            Ok(clients) => clients,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut states: Vec<(String, ServerState)> = clients
+            .iter()
+            .map(|(client_id, state)| (client_id.clone(), state.clone()))
+            .collect();
+        states.sort_by(|left, right| left.0.cmp(&right.0));
+        states
+    }
+
     /// Accepts peers until the listener itself fails.
     ///
     /// A refused peer is logged, audited and dropped before a frame is read, and
@@ -302,7 +445,7 @@ impl DaemonServer {
                     outcome
                 }
                 Err(error) => match accept_step(&error) {
-                    AcceptStep::RetryAfter(_) => {
+                    AcceptStep::Retry => {
                         let step = self.transient_accept_failure();
                         log::warn!(
                             "transient accept failure on the agent socket, retrying in {:?}: {error}",
@@ -350,7 +493,7 @@ impl DaemonServer {
                     // The loop must not wait for one long-lived agent, so the
                     // connection runs in its own task. The slot it holds keeps the
                     // uid at its cap until that task ends.
-                    tokio::spawn(async move {
+                    let task = tokio::spawn(async move {
                         let _slot = slot;
                         if let Err(error) =
                             connection.serve_peer(peer.into_stream(), &client_id).await
@@ -361,6 +504,7 @@ impl DaemonServer {
                             );
                         }
                     });
+                    self.connections.remember(task);
                 }
             }
         }
@@ -503,6 +647,41 @@ impl DaemonServer {
         .await;
     }
 
+    /// Records that a client could not be torn down cleanly when the daemon stopped.
+    ///
+    /// The daemon is exiting, but a panicking or wedged teardown is something the
+    /// operator must be able to see afterwards: it means a session or a hook may
+    /// have been left behind.
+    async fn record_teardown_failure(&self, message: &str) {
+        let audit_service = {
+            let runtime = self.state.runtime.read().await;
+            runtime.audit_service().clone()
+        };
+
+        let event = EventRecord::new(
+            chrono::Utc::now().timestamp_millis(),
+            EventSeverity::Error,
+            EventCategory::System,
+            EventOutcome::Failure,
+        )
+        .with_action("system_client_teardown_failed")
+        .with_origin(EventOrigin::mcp())
+        .with_actor_id("system")
+        .with_object_ref("daemon", "client_teardown")
+        .with_summary(format!(
+            "A client was not torn down cleanly while the daemon stopped: {message}"
+        ))
+        .with_details_json(serde_json::json!({ "message": message }).to_string())
+        .with_error(
+            "client_teardown_failed",
+            "the client's sessions or hooks may be left behind",
+        );
+
+        if let Err(error) = audit_service.record(event) {
+            log::warn!("unable to record the failed client teardown: {error}");
+        }
+    }
+
     /// Records that the listener has been failing long enough that an operator must
     /// see it: the daemon keeps accepting, but it is not accepting anything.
     async fn record_accept_escalation(&self, error: &DaemonSocketError) {
@@ -528,11 +707,7 @@ impl DaemonServer {
         .with_origin(EventOrigin::mcp())
         .with_actor_id("system")
         .with_object_ref("agent_socket", "accept")
-        .with_summary(format!(
-            "The agent socket has failed to accept for {ACCEPT_ESCALATION_THRESHOLD} consecutive \
-             attempts ({errno:?}); the daemon is still running and backing off to \
-             {ACCEPT_MAX_BACKOFF:?}"
-        ))
+        .with_summary(accept_escalation_summary(errno))
         .with_details_json(
             serde_json::json!({
                 "consecutive_failures": ACCEPT_ESCALATION_THRESHOLD,

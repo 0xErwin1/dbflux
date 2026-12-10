@@ -2102,11 +2102,49 @@ impl DbFluxServer {
         }
     }
 
+    /// Ends everything one client's sessions own when the daemon itself stops.
+    ///
+    /// Running hooks are cancelled first, so a command a copied profile started
+    /// cannot outlive the process that owns it; then the sessions are disconnected
+    /// and their hook processes awaited, bounded by the drain timeout.
+    pub async fn shutdown_client(state: ServerState) -> Result<(), String> {
+        // Set first, under the cache lock: a connect that is already inside a driver
+        // either cached its session before this (the drain below sees it) or sees the
+        // flag and closes what it opened.
+        state.begin_closing().await;
+        state.detached_processes.cancel_running_hooks();
+        Self::disconnect_all(state.clone()).await?;
+        // Re-list after the drain: a session that reached the cache just before the
+        // flag was set, or that a hook phase cached again, is still closed.
+        Self::disconnect_all(state).await
+    }
+
+    /// Ends what a client still owns when its own teardown ran out of its bound.
+    ///
+    /// Nothing here can block on a session that will not answer: the hooks are
+    /// cancelled and every session is dropped with the cleanup a deadline expiry
+    /// already runs, without the disconnect hooks that could hang the same way.
+    pub async fn force_shutdown_client(state: ServerState) -> Result<(), String> {
+        // A teardown that panicked may not have got as far as setting the flag.
+        state.begin_closing().await;
+        state.detached_processes.cancel_running_hooks();
+        match Self::disconnect_all_with_timeout(state, Duration::ZERO).await {
+            Ok(()) => Ok(()),
+            // A zero bound is the point: every session takes the fallback path and
+            // is reported as exceeding it. That is this teardown working, not
+            // failing, so it is not handed back as an error.
+            Err(reported) => {
+                log::debug!("the forced teardown of a client reported: {reported}");
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn disconnect_all(state: ServerState) -> Result<(), String> {
         Self::disconnect_all_with_timeout(state, SHUTDOWN_DRAIN_TIMEOUT).await
     }
 
-    async fn disconnect_all_with_timeout(
+    pub(crate) async fn disconnect_all_with_timeout(
         state: ServerState,
         timeout: Duration,
     ) -> Result<(), String> {
@@ -2199,6 +2237,8 @@ impl DbFluxServer {
         connection_id: &str,
         database: Option<&str>,
     ) -> Result<Arc<dyn Connection>, String> {
+        state.refuse_if_closing()?;
+
         let cache_key = database
             .map(|database| format!("{}:{}", connection_id, database))
             .unwrap_or_else(|| connection_id.to_string());
@@ -2212,6 +2252,9 @@ impl DbFluxServer {
 
         let _setup_guard = lock_connection_setup(&state, connection_id).await;
 
+        // The client may have started closing while this waited for the lock.
+        state.refuse_if_closing()?;
+
         {
             let cache = state.connection_cache.read().await;
             if let Some(connection) = cache.get(&cache_key) {
@@ -2222,15 +2265,39 @@ impl DbFluxServer {
         let connection = McpConnectionFactory::new(state.clone())
             .connect(connection_id, database)
             .await?;
-        let trait_object = connection.connection();
 
         let mut cache = state.connection_cache.write().await;
+        if state.is_closing() {
+            // The daemon started stopping while this connect was inside a driver. The
+            // session must not survive the teardown it raced with, and nothing else
+            // holds this connection, so it is closed here.
+            drop(cache);
+            Self::close_unshared_session(connection).await?;
+            return Err(state.closing_refusal());
+        }
         if let Some(existing) = cache.get(&cache_key) {
             return Ok(existing.connection());
         }
 
+        let trait_object = connection.connection();
         cache.insert(cache_key, connection);
         Ok(trait_object)
+    }
+
+    /// Closes a session that was opened while its client was being torn down.
+    ///
+    /// The connection is not cached and nothing else holds it, so `Arc::get_mut`
+    /// still applies and the driver's own `close` runs instead of the connection
+    /// being dropped unclosed.
+    async fn close_unshared_session(mut connection: Arc<CachedConnection>) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || match Arc::get_mut(&mut connection) {
+            Some(cached) => cached
+                .close()
+                .map_err(|error| format!("closing the refused session failed: {error}")),
+            None => Err("the refused session is still shared".to_string()),
+        })
+        .await
+        .map_err(|error| format!("closing the refused session failed: {error}"))?
     }
 
     pub(crate) async fn connect_cached(
@@ -2298,6 +2365,7 @@ mod tests {
 
     #[cfg(feature = "aws")]
     mod access;
+    mod client_isolation;
     mod daemon_hooks;
     mod execution_cancellation;
     mod shutdown;
@@ -2551,6 +2619,7 @@ mod tests {
             ),
             connection_setup_lock: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             secret_manager: Arc::new(dbflux_core::SecretManager::new(secret_store)),
             mcp_enabled_by_default: true,
             hooks_enabled: true,

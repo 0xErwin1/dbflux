@@ -637,6 +637,87 @@ async fn failed_group_change_leaves_no_socket() {
 
 // --- adopting the socket systemd created (C10) ------------------------------
 
+// --- removing the socket a development run bound (C10') ---------------------
+
+/// A development daemon removes the socket it bound, and only that socket: by the
+/// time it stops, something else may be at the path, and deleting it would take a
+/// file the daemon never created.
+#[tokio::test]
+async fn only_the_socket_this_listener_bound_is_removed() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+
+    let listener = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect("bind the development socket");
+    let socket_path = listener.socket_path().to_path_buf();
+    assert!(socket_path.exists(), "the socket is on disk after the bind");
+
+    assert!(
+        listener
+            .remove_bound_socket()
+            .expect("remove the socket this listener bound"),
+        "the file at the path is still the one this listener created"
+    );
+    assert!(!socket_path.exists(), "and it is gone");
+    assert!(
+        !listener
+            .remove_bound_socket()
+            .expect("a second removal has nothing to do"),
+        "removing twice removes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_file_planted_at_the_socket_path_survives() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+
+    let listener = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect("bind the development socket");
+    let socket_path = listener.socket_path().to_path_buf();
+
+    // Something replaced the socket after the bind: an operator's file, a socket
+    // another process bound. Its device and inode are not the ones recorded.
+    fs::remove_file(&socket_path).expect("remove the bound socket");
+    fs::write(&socket_path, b"a file the daemon never created").expect("plant a file");
+
+    assert!(
+        !listener
+            .remove_bound_socket()
+            .expect("the check itself succeeds"),
+        "the path no longer holds the file this listener bound"
+    );
+    assert_eq!(
+        fs::read(&socket_path).expect("read the planted file"),
+        b"a file the daemon never created",
+        "a file the daemon did not create is not its to delete"
+    );
+}
+
+/// Production adopts the unit's socket; the unit owns the file, so the daemon
+/// never removes it.
+#[tokio::test]
+async fn an_adopted_socket_is_never_removed() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let listener = adopt_daemon_listener(inherited, &directory, &adopted_spec(&scratch))
+        .await
+        .expect("adopt the matching socket");
+
+    assert!(
+        !listener.remove_bound_socket().expect("nothing to remove"),
+        "an adopted socket belongs to the unit's socket activation"
+    );
+    assert!(socket_path.exists(), "and it is still there");
+}
+
 #[tokio::test]
 async fn adopt_accepts_a_matching_socket() {
     let scratch = ScratchDirectory::create();
@@ -661,6 +742,168 @@ async fn adopt_accepts_a_matching_socket() {
     );
     assert_eq!(peer.uid(), uid);
     drop(client);
+}
+
+/// A process other than the daemon calls `listen` on the socket, the way systemd's
+/// socket activation has PID 1 do it, and exits. Only async-signal-safe calls run
+/// in the child (`listen` and `_exit`), so the fork is safe under a threaded test
+/// harness and the test needs no nextest-only gate.
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `fork` and `waitpid` around a child that only calls `listen` and \
+              `_exit`, both async-signal-safe"
+)]
+fn listen_in_a_foreign_process(descriptor: RawFd) -> libc::pid_t {
+    // SAFETY: the child of this call does nothing but `listen` on the descriptor
+    // the parent owns and `_exit`.
+    let child = unsafe { libc::fork() };
+    assert!(
+        child >= 0,
+        "fork failed: {}",
+        std::io::Error::last_os_error()
+    );
+    if child == 0 {
+        // SAFETY: `listen` takes the descriptor the parent passed and a backlog.
+        let status = unsafe { libc::listen(descriptor, libc::SOMAXCONN) };
+        // SAFETY: `_exit` ends the child without running the parent's atexit
+        // handlers or flushing its buffers.
+        unsafe { libc::_exit(if status == 0 { 0 } else { 1 }) };
+    }
+    child
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `waitpid` reaps the child the fork test started and writes its status into \
+              a local this call owns"
+)]
+fn wait_for_exit(child: libc::pid_t) -> i32 {
+    let mut status: libc::c_int = 0;
+    // SAFETY: `waitpid` writes the status into a local this call owns.
+    let waited = unsafe { libc::waitpid(child, std::ptr::addr_of_mut!(status), 0) };
+    assert_eq!(
+        waited,
+        child,
+        "waiting for the listening stand-in failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert!(
+        libc::WIFEXITED(status),
+        "the stand-in did not exit normally"
+    );
+    libc::WEXITSTATUS(status)
+}
+
+/// `SO_PEERCRED` on a connected unix socket reports the process that called
+/// `listen`, not the one that calls `accept`. Socket activation has PID 1 call
+/// `listen`, so adopting must call it again: otherwise every agent is told the
+/// daemon is uid 0 and `dbflux-agent` refuses it (C10').
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn adopt_makes_this_process_the_one_peers_are_credited_to() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let stand_in = listen_in_a_foreign_process(inherited.as_raw_fd());
+    assert_eq!(wait_for_exit(stand_in), 0, "the stand-in listened");
+
+    let listener = adopt_daemon_listener(inherited, &directory, &adopted_spec(&scratch))
+        .await
+        .expect("adopt the matching socket");
+
+    let client = connect_daemon_socket(&socket_path, uid)
+        .await
+        .expect("connect to the adopted socket");
+    let credentials = client
+        .peer_cred()
+        .expect("read the credentials the kernel reports for the peer");
+    assert_eq!(
+        credentials.pid(),
+        Some(std::process::id() as i32),
+        "a peer of the adopted socket must be told this process, the one that serves it; \
+         the older process ({stand_in}) called `listen`, which is what SO_PEERCRED reports \
+         until this process calls it too"
+    );
+
+    let peer = authorized_peer(
+        listener
+            .accept_authorized(&peer_policy_for(uid))
+            .await
+            .expect("the adopted descriptor must accept"),
+    );
+    assert_eq!(peer.uid(), uid);
+    drop(client);
+}
+
+/// A connection that reached the queue before the daemon re-listened — the very
+/// connection that triggers socket activation — keeps the credentials of the
+/// process that listened first. Only connections made after adoption see the
+/// daemon, which is why `dbflux-agent` reconnects when the peer is root.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_queued_before_adoption_keeps_the_first_listeners_credentials() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let stand_in = listen_in_a_foreign_process(inherited.as_raw_fd());
+    assert_eq!(wait_for_exit(stand_in), 0, "the stand-in listened");
+
+    // The connection that wakes the daemon exists before the daemon has the socket.
+    let queued = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("a connection queues before the daemon adopts");
+
+    let listener = adopt_daemon_listener(inherited, &directory, &adopted_spec(&scratch))
+        .await
+        .expect("adopt the matching socket");
+
+    let later = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect after adoption");
+
+    let queued_pid = queued
+        .peer_cred()
+        .expect("the queued connection's credentials")
+        .pid();
+    let later_pid = later
+        .peer_cred()
+        .expect("the later connection's credentials")
+        .pid();
+    assert_eq!(
+        later_pid,
+        Some(std::process::id() as i32),
+        "a connection made after adoption is credited to the daemon"
+    );
+    assert_eq!(
+        queued_pid,
+        Some(stand_in),
+        "the queued connection keeps the first listener's credentials"
+    );
+
+    // The queue itself is kept: re-listening never drops what a unit already
+    // accepted, it only changes who later connections are credited to.
+    let first = authorized_peer(
+        listener
+            .accept_authorized(&peer_policy_for(uid))
+            .await
+            .expect("accept the queued connection"),
+    );
+    let second = authorized_peer(
+        listener
+            .accept_authorized(&peer_policy_for(uid))
+            .await
+            .expect("accept the later connection"),
+    );
+    assert_eq!(first.uid(), uid);
+    assert_eq!(second.uid(), uid);
 }
 
 #[tokio::test]

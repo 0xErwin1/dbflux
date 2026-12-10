@@ -3215,6 +3215,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_agent"
+version = "0.13.0-dev.0"
+dependencies = [
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "dbflux_app"
 version = "0.13.0-dev.0"
 dependencies = [
@@ -3908,6 +3916,7 @@ dependencies = [
  "dbflux_ipc",
  "dbflux_mcp_server",
  "dbflux_storage",
+ "libc",
  "log",
  "rmcp 2.2.0",
  "rustls",

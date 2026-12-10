@@ -12,8 +12,9 @@
 //! the log becoming one.
 //!
 //! The window closes lazily: the aggregated row is written by the first refusal of
-//! the next window. That needs no timer per connection, and a loop that stops
-//! leaves no aggregate because the log it would have reported on stopped growing.
+//! the next window, or by the flush the accept loop runs when it stops. That needs
+//! no timer per connection, and a daemon that exits still reports what it
+//! suppressed instead of dropping the count with the process.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
