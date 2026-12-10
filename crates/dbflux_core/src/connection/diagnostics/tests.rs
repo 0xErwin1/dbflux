@@ -177,8 +177,14 @@ fn markdown_redacts_secrets_everywhere() {
 
     let markdown = report.to_markdown(&EnglishReportText);
 
-    for secret in ["s3cr3t", "hunter2", "abc123", "long secret"] {
-        assert!(!markdown.contains(secret), "{secret} leaked:\n{markdown}");
+    for (index, secret) in ["s3cr3t", "hunter2", "abc123", "long secret"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            !markdown.contains(secret),
+            "test secret number {index} leaked"
+        );
     }
 
     assert!(markdown.contains("postgres://app:[REDACTED]@db:5432/main"));
@@ -245,7 +251,7 @@ fn quoted_secret_does_not_end_at_an_escaped_quote() {
     );
 
     let markdown = markdown_with_detail(r"password='a\'bsuffix' host=db");
-    assert!(!markdown.contains("bsuffix"), "{markdown}");
+    assert!(!markdown.contains("bsuffix"), "a test secret leaked");
 }
 
 #[test]
@@ -256,7 +262,7 @@ fn secret_with_spaces_around_the_separator_is_redacted() {
     assert_eq!(redact_text("api_key = 'a b' ok"), "api_key = [REDACTED] ok");
 
     let markdown = markdown_with_detail("password = hunter2");
-    assert!(!markdown.contains("hunter2"), "{markdown}");
+    assert!(!markdown.contains("hunter2"), "a test secret leaked");
 }
 
 #[test]
@@ -268,7 +274,7 @@ fn secret_after_a_colon_is_redacted() {
     );
 
     let markdown = markdown_with_detail("login failed, password: hunter2");
-    assert!(!markdown.contains("hunter2"), "{markdown}");
+    assert!(!markdown.contains("hunter2"), "a test secret leaked");
 }
 
 #[test]
@@ -283,7 +289,7 @@ fn assignments_nested_in_a_retained_quoted_value_are_redacted() {
     );
 
     let markdown = markdown_with_detail("dsn='host=db password=demo'");
-    assert!(!markdown.contains("demo"), "{markdown}");
+    assert!(!markdown.contains("demo"), "a test secret leaked");
 }
 
 #[test]
@@ -345,4 +351,105 @@ fn skips_that_are_not_a_stop_keep_the_verdict() {
     ]);
 
     assert_eq!(skipped.verdict(), DiagnosticVerdict::Passed);
+}
+
+#[test]
+fn authorization_headers_are_redacted() {
+    assert_eq!(
+        redact_text("Authorization: Bearer abc.def.ghi"),
+        "Authorization: [REDACTED]"
+    );
+    assert_eq!(
+        redact_text("authorization=Basic dXNlcjpwYXNz"),
+        "authorization=[REDACTED]"
+    );
+    assert_eq!(
+        redact_text("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+        "Proxy-Authorization: [REDACTED]"
+    );
+    assert_eq!(
+        redact_text("sent\nAuthorization: Bearer abc123\nnext line"),
+        "sent\nAuthorization: [REDACTED]\nnext line"
+    );
+
+    let markdown = markdown_with_detail("Proxy-Authorization: Basic dXNlcjpwYXNz");
+    assert!(!markdown.contains("dXNlcjpwYXNz"), "a test secret leaked");
+}
+
+#[test]
+fn bare_bearer_tokens_are_redacted() {
+    assert_eq!(
+        redact_text("rejected Bearer eyJhbGciOi.payload.sig by server"),
+        "rejected Bearer [REDACTED] by server"
+    );
+    assert_eq!(redact_text("bearer abc123"), "bearer [REDACTED]");
+
+    let markdown = markdown_with_detail("got Bearer tok-9f8e7d");
+    assert!(!markdown.contains("9f8e7d"), "a test secret leaked");
+}
+
+#[test]
+fn quoted_keys_are_recognized() {
+    assert_eq!(
+        redact_text(r#"{"authToken":"x1","host":"db"}"#),
+        r#"{"authToken":[REDACTED],"host":"db"}"#
+    );
+    assert_eq!(
+        redact_text(r#""password": "x""#),
+        r#""password": [REDACTED]"#
+    );
+    assert_eq!(redact_text("'token'='x'"), "'token'=[REDACTED]");
+    assert_eq!(
+        redact_text(r#"{"Authorization": "Bearer abc"}"#),
+        r#"{"Authorization": [REDACTED]}"#
+    );
+
+    let markdown = markdown_with_detail(r#"{"authToken":"sekret"}"#);
+    assert!(!markdown.contains("sekret"), "a test secret leaked");
+}
+
+#[test]
+fn an_ampersand_inside_a_value_stays_part_of_it() {
+    assert_eq!(redact_text("password=alpha&omega"), "password=[REDACTED]");
+    assert_eq!(
+        redact_text("password=alpha&omega host=db"),
+        "password=[REDACTED] host=db"
+    );
+
+    let markdown = markdown_with_detail("password=alpha&omega");
+    assert!(!markdown.contains("omega"), "a test secret leaked");
+}
+
+#[test]
+fn an_ampersand_before_a_new_pair_ends_the_value() {
+    assert_eq!(
+        redact_text("?user=app&password=hunter2&sslmode=require"),
+        "?user=app&password=[REDACTED]&sslmode=require"
+    );
+    assert_eq!(
+        redact_text("password=a;host=db"),
+        "password=[REDACTED];host=db"
+    );
+}
+
+#[test]
+fn an_unquoted_value_still_ends_at_whitespace() {
+    // Where an unquoted value ends cannot be known; documented limit.
+    assert_eq!(
+        redact_text("password=correct horse"),
+        "password=[REDACTED] horse"
+    );
+}
+
+#[test]
+fn redact_text_keeps_authorization_and_bearer_prose() {
+    for text in [
+        "Authorization failed for user app",
+        "authorization: failed for user app",
+        "bearer of bad news",
+        "Bearer authentication",
+        "Basic: not a header",
+    ] {
+        assert_eq!(redact_text(text), text);
+    }
 }

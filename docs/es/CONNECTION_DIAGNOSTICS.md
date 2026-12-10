@@ -71,7 +71,11 @@ El banner resume la ejecución como **Correcto** (**Todas las comprobaciones com
 **Copiar como Markdown** pone el informe en el portapapeles como Markdown. La redacción es un mejor esfuerzo. DBFlux reemplaza por `[REDACTED]`:
 
 - la contraseña de una URI (`esquema://usuario:contraseña@host`);
-- el valor de un par `clave=valor` o `clave: valor` cuya clave contiene `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key` o `credential`, con o sin espacios alrededor del separador y con o sin comillas, incluidos los pares anidados en un valor entre comillas.
+- el valor de un par `clave=valor` o `clave: valor` cuya clave contiene `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key` o `credential`, con o sin espacios alrededor del separador y con o sin comillas, incluidos los pares anidados en un valor entre comillas. La clave también puede ir entre comillas, como en `{"authToken":"x"}` o `'token'='x'`;
+- el valor de una cabecera `Authorization` o `Proxy-Authorization` que empieza por `Bearer`, `Basic`, `Digest`, `Negotiate` o `NTLM`, hasta el final de la línea;
+- el token que sigue a un `Bearer` suelto, cuando contiene un dígito o uno de `- . _ ~ + / =`, o tiene al menos 20 caracteres. Las palabras corrientes, como "bearer of bad news", se conservan.
+
+Un valor sin comillas termina en un espacio en blanco, en `;` o en un `&` seguido de un nuevo par `clave=`. DBFlux no puede saber dónde termina un valor sin comillas que contiene espacios: en `password=correct horse` solo se sustituye `correct` y `horse` permanece. Un `&` dentro de un valor, como en `password=alpha&omega`, forma parte de él.
 
 Todo lo demás se copia tal cual, por ejemplo un secreto que aparece sin una de esas claves o dentro de una frase. Lee el informe y quita lo que no quieras compartir antes de pegarlo.
 

@@ -89,7 +89,19 @@ best-effort. DBFlux replaces with `[REDACTED]`:
 - the value of a `key=value` or `key: value` pair whose key contains
   `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`,
   `private_key` or `credential`, with or without spaces around the separator
-  and with or without quotes, including pairs nested in a quoted value.
+  and with or without quotes, including pairs nested in a quoted value. The key
+  may itself be quoted, as in `{"authToken":"x"}` or `'token'='x'`;
+- the value of an `Authorization` or `Proxy-Authorization` header that starts
+  with `Bearer`, `Basic`, `Digest`, `Negotiate` or `NTLM`, up to the end of the
+  line;
+- the token after a bare `Bearer`, when it contains a digit or one of
+  `- . _ ~ + / =`, or is at least 20 characters long. Plain words such as
+  "bearer of bad news" are kept.
+
+An unquoted value ends at whitespace, at `;`, or at a `&` that is followed by a
+new `key=` pair. DBFlux cannot know where an unquoted value with spaces ends, so
+in `password=correct horse` only `correct` is replaced and `horse` stays. A `&`
+inside a value, as in `password=alpha&omega`, is part of it.
 
 Anything else is copied as it is, for example a secret that appears without one
 of those key names or inside a sentence. Read the report and remove what you do
