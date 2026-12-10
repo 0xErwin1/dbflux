@@ -36,7 +36,9 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 mod core_flows;
+#[cfg(unix)]
 mod daemon_isolation;
+#[cfg(unix)]
 mod daemon_socket;
 mod default_method_contracts;
 mod not_found_hints;
