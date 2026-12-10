@@ -257,9 +257,10 @@ stays denied. Each denial is an `mcp_authorize` audit event with outcome
 `failure`; a forced approval and a warning record `environment_decision`
 (`require_approval` or `warn`) in `details_json` with the environment. Like
 **Read-only**, the rule is read from `dbflux.db` on every call, so a change
-applies to the next call. An approval covers the exact call and arguments, and
-the app tracks approvals queued from its own windows in memory, so after a
-restart those need a new approval.
+applies to the next call. An approval covers the exact call and arguments.
+Approvals are stored in `dbflux.db` and survive a restart; they expire 24 hours
+after the call was queued, and when `dbflux.db` cannot be opened the queue
+falls back to memory, whose approvals are lost when the process closes.
 
 ### Cancelling a tool call
 

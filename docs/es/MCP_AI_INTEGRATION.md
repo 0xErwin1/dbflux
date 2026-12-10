@@ -355,9 +355,10 @@ políticas deniegan sigue denegada. Cada denegación es un evento de auditoría
 registran `environment_decision` (`require_approval` o `warn`) en `details_json`
 junto con el entorno. Igual que **Solo lectura**, la regla se lee de `dbflux.db` en
 cada llamada, así que un cambio se aplica a la siguiente llamada. Una aprobación
-cubre exactamente esa llamada y sus argumentos, y la app registra en memoria las
-aprobaciones puestas en cola desde sus propias ventanas, así que tras un reinicio
-esas necesitan una aprobación nueva.
+cubre exactamente esa llamada y sus argumentos. Las aprobaciones se guardan en
+`dbflux.db` y sobreviven a un reinicio; vencen 24 horas después de encolarse la
+llamada, y cuando `dbflux.db` no se puede abrir la cola pasa a memoria y sus
+aprobaciones se pierden al cerrar el proceso.
 
 ### Cancelar una llamada a una tool
 

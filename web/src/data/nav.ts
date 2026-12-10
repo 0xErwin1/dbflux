@@ -124,6 +124,7 @@ export const DOC_TITLES: Readonly<Record<string, string>> = {
   dashboards: 'Dashboards',
   dashboards_and_audit: 'Dashboards & audit',
   settings: 'Settings & hooks',
+  environments: 'Environments',
   lua: 'Lua scripting',
   data_and_privacy: 'Data & privacy',
   mcp_ai_integration: 'AI + MCP',

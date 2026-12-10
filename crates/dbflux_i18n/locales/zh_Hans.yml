@@ -4562,7 +4562,7 @@ dump_analysis:
     no_dialog: 此环境中没有可用的文件选择器。
     unsupported_extension: "没有已注册的驱动能够分析扩展名为 .%{extension} 的文件。"
 environment_safety:
-  refused_read_only: "此连接的环境规则为只读。这里只会执行读取数据的语句。"
+  refused_read_only: "此连接根据其安全规则为只读。这里只会执行读取数据的语句。"
   refused_destructive: "此连接的环境规则禁止破坏性操作。该语句未执行。"
   queued: "此连接的环境规则要求审批。该语句已加入审批队列,未执行。获批后请再次运行。"
   approval_requires_mcp: "此连接的环境规则要求审批,这需要 MCP 功能。该语句未执行。"

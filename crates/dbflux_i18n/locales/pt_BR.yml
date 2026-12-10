@@ -4559,7 +4559,7 @@ dump_analysis:
     no_dialog: O seletor de arquivos não está disponível neste ambiente.
     unsupported_extension: "Nenhum driver registrado consegue analisar um arquivo “.%{extension}”."
 environment_safety:
-  refused_read_only: "A regra de ambiente desta conexão é somente leitura. Aqui só são executadas instruções que leem dados."
+  refused_read_only: "Esta conexão é somente leitura por suas regras de segurança. Aqui só são executadas instruções que leem dados."
   refused_destructive: "A regra de ambiente desta conexão bloqueia operações destrutivas. A instrução não foi executada."
   queued: "A regra de ambiente desta conexão exige aprovação. A instrução foi enviada para aprovação e não foi executada. Execute-a novamente depois de aprovada."
   approval_requires_mcp: "A regra de ambiente desta conexão exige aprovação, que requer o recurso MCP. A instrução não foi executada."

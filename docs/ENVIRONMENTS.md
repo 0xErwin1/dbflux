@@ -45,13 +45,23 @@ at all.
 A rule only looks at statements that change data or schema. **Reads and metadata
 queries always run**, whatever the rule.
 
-| Rule | Reads | Plain writes (`INSERT`, `UPDATE`, scripts that write) | Safe DDL (create table or index, add column) | Destructive and risky statements (`DELETE`, `DROP`, `TRUNCATE`, drop or alter column) |
+DBFlux classifies a statement from its text with the same language service the
+dangerous-query confirmation uses, so the rules apply to every driver and query
+language. The classes it assigns are:
+
+- **Plain writes**: `INSERT`, `UPDATE`, `DELETE` (with or without a `WHERE`),
+  `MERGE`, data-modifying CTEs.
+- **Admin**: `CREATE` (including `CREATE TABLE` and `CREATE INDEX`), `GRANT`,
+  `REVOKE`, `SET`, `KILL`, `OPTIMIZE`, and other server and schema changes.
+- **Destructive**: `DROP`, `TRUNCATE`, `ALTER`, `RENAME`, `DETACH`.
+
+| Rule | Reads | Plain writes | Admin (`CREATE`, `GRANT`, …) | Destructive (`DROP`, `TRUNCATE`, `ALTER`) |
 |------|-------|------|------|------|
 | **No rule** | Run | Run | Run | Run |
 | **Warn only** | Run | Warn, then run | Warn, then run | Warn, then run |
 | **Require typed confirmation** | Run | Type to confirm | Type to confirm | Type to confirm |
 | **Require approval** | Run | Wait for approval | Wait for approval | Wait for approval |
-| **Block destructive operations** | Run | Run | Run | Refused |
+| **Block destructive operations** | Run | Run | Refused | Refused |
 | **Read-only** | Run | Refused | Refused | Refused |
 
 - **Warn only** shows a warning ("Safety rule: Warn only") and then runs the
@@ -61,13 +71,14 @@ queries always run**, whatever the rule.
   its run.
 - **Require approval** queues the statement for a person to approve, as
   described in [Approval](#approval).
-- **Block destructive operations** refuses destructive and risky statements and
-  lets plain writes and safe DDL through.
+- **Block destructive operations** refuses every class above a plain write, so
+  it also refuses `CREATE TABLE`, `CREATE INDEX` and `ALTER` — not only `DROP`
+  and `TRUNCATE` — while `INSERT`, `UPDATE` and `DELETE` still run.
 - **Read-only** refuses everything that is not a read.
 
-DBFlux classifies a statement from its text with the same language service the
-dangerous-query confirmation uses, so the rules apply to every driver and query
-language.
+A `DELETE` without a `WHERE` is a plain write for these rules; the separate
+**Require WHERE for DELETE/UPDATE** dangerous-query setting still asks its own
+confirmation for it, whatever the environment rule says.
 
 ## Combining with a connection rule
 
@@ -121,10 +132,15 @@ uses. Where it is available the flow is:
 3. Run the same statement again. DBFlux finds the approval, uses it up and runs
    the statement once. Running it a third time queues a new request.
 
-An approval covers the exact statement and the database it targets. Editing the
-statement, or running it on another database, needs a new approval. Approvals
-are stored, so an approval granted before you restart DBFlux still lets the
-statement run once afterwards.
+An approval covers the exact statement, the database it targets (and the schema
+or container when the statement has one). Editing the statement, or running it
+on another database, needs a new approval.
+
+Approvals are stored in `dbflux.db`, so an approval granted before you restart
+DBFlux still lets the statement run once afterwards. Two limits apply: an
+approval expires 24 hours after the statement was queued, and when DBFlux
+cannot open `dbflux.db` it falls back to an in-memory queue whose approvals are
+lost when the app closes.
 
 Approval needs the `mcp` feature, which is on by default. A build without it
 refuses a statement that requires approval and says so.

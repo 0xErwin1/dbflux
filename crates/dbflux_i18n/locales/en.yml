@@ -4562,7 +4562,7 @@ dump_analysis:
     no_dialog: File picker is unavailable in this environment.
     unsupported_extension: "No registered driver can analyze a “.%{extension}” file."
 environment_safety:
-  refused_read_only: "This connection's environment rule is read-only. Only statements that read data run here."
+  refused_read_only: "This connection is read-only under its safety rules. Only statements that read data run here."
   refused_destructive: "This connection's environment rule blocks destructive operations. The statement was not run."
   queued: "This connection's environment rule requires approval. The statement was queued for approval and was not run. Run it again once it is approved."
   approval_requires_mcp: "This connection's environment rule requires approval, which needs the MCP feature. The statement was not run."
