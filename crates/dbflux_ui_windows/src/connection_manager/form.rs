@@ -2379,15 +2379,33 @@ mod tests {
         /// A secret ref whose reads fail while every other read succeeds.
         failing_ref: Arc<Mutex<Option<String>>>,
         values: Arc<Mutex<HashMap<String, SecretString>>>,
+        reads: Arc<Mutex<Vec<String>>>,
     }
 
     impl SecretStoreFixture {
+        fn reads_of(&self, secret_ref: &str) -> usize {
+            self.reads
+                .lock()
+                .expect("test secret store reads lock poisoned")
+                .iter()
+                .filter(|read| read.as_str() == secret_ref)
+                .count()
+        }
+
+        fn clear_reads(&self) {
+            self.reads
+                .lock()
+                .expect("test secret store reads lock poisoned")
+                .clear();
+        }
+
         fn new(outcome: PasswordSaveOutcome) -> Self {
             Self {
                 outcome: Arc::new(Mutex::new(outcome)),
                 read_fails: Arc::new(AtomicBool::new(false)),
                 failing_ref: Arc::new(Mutex::new(None)),
                 values: Arc::new(Mutex::new(HashMap::new())),
+                reads: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -2448,6 +2466,10 @@ mod tests {
         }
 
         fn get(&self, secret_ref: &str) -> Result<Option<SecretString>, dbflux_core::DbError> {
+            self.reads
+                .lock()
+                .expect("test secret store reads lock poisoned")
+                .push(secret_ref.to_string());
             let failing_ref = self
                 .failing_ref
                 .lock()
@@ -2692,6 +2714,160 @@ mod tests {
             })
         })
         .expect("connection manager edit window opens")
+    }
+
+    #[::core::prelude::v1::test]
+    fn diagnostics_rereads_a_keyring_that_became_readable() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = ConnectionProfile::new("locked", DbConfig::default_postgres());
+        profile.save_password = true;
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = 1;
+        }
+        fixture.seed(&profile, "saved password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        fixture.read_fails.store(true, Ordering::SeqCst);
+        let window = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        fixture.read_fails.store(false, Ordering::SeqCst);
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Unreadable);
+                manager.start_diagnostics(window, cx);
+            })
+            .expect("the window stays available");
+        cx.run_until_parked();
+
+        window
+            .update(&mut cx, |manager, _window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Known);
+                assert_eq!(
+                    manager.form.input_password.read(cx).value().to_string(),
+                    "saved password"
+                );
+                let unreadable =
+                    dbflux_i18n::t!("connection_diagnostics.error.password_unreadable");
+                let failed_on_password = manager.diagnostics.report().is_some_and(|report| {
+                    report.checks.iter().any(|check| {
+                        matches!(&check.summary,
+                            dbflux_core::CheckSummary::Error { message } if *message == unreadable)
+                    })
+                });
+                assert!(!failed_on_password, "the rerun uses the readable password");
+                assert!(
+                    manager.diagnostics.is_running() || manager.diagnostics.report().is_some(),
+                    "the run started after the reread"
+                );
+            })
+            .expect("the window stays available");
+
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .expect("close the test window");
+    }
+
+    #[::core::prelude::v1::test]
+    fn diagnostics_reread_reads_only_the_database_password() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let profile = ssh_profile("locked ssh profile");
+        fixture.seed(&profile, "saved password");
+        fixture.seed_ssh(&profile, "saved ssh secret");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        fixture.read_fails.store(true, Ordering::SeqCst);
+        let window = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+        cx.run_until_parked();
+        fixture.read_fails.store(false, Ordering::SeqCst);
+        fixture.clear_reads();
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Unreadable);
+                assert_eq!(manager.form.stored_ssh_secret, StoredPassword::Unreadable);
+                manager.start_diagnostics(window, cx);
+            })
+            .expect("the window stays available");
+        cx.run_until_parked();
+
+        assert_eq!(fixture.reads_of(&profile.secret_ref()), 1);
+        assert_eq!(
+            fixture.reads_of(&profile.ssh_secret_ref()),
+            0,
+            "the SSH entry is not read again"
+        );
+        window
+            .update(&mut cx, |manager, _window, _cx| {
+                assert_eq!(manager.form.stored_password, StoredPassword::Known);
+                assert_eq!(manager.form.stored_ssh_secret, StoredPassword::Unreadable);
+            })
+            .expect("the window stays available");
+        assert_eq!(ssh_password_input(&window, &mut cx), "");
+
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .expect("close the test window");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_diagnose_deferred_behind_the_initial_read_rereads_once_then_runs() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture.clone());
+        let mut profile = ConnectionProfile::new("locked", DbConfig::default_postgres());
+        profile.save_password = true;
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = 1;
+        }
+        fixture.seed(&profile, "saved password");
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+        fixture.read_fails.store(true, Ordering::SeqCst);
+        let window = open_untouched_edit_window(app_state.clone(), profile.clone(), &mut cx);
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                manager.start_diagnostics(window, cx);
+            })
+            .expect("the window stays available");
+        for _ in 0..20 {
+            cx.run_until_parked();
+            if fixture.reads_of(&profile.secret_ref()) >= 2 {
+                break;
+            }
+        }
+        cx.run_until_parked();
+
+        assert_eq!(
+            fixture.reads_of(&profile.secret_ref()),
+            2,
+            "the initial read plus exactly one reread"
+        );
+        window
+            .update(&mut cx, |manager, _window, _cx| {
+                assert!(
+                    manager.diagnostics.is_running() || manager.diagnostics.report().is_some(),
+                    "the run started after the single reread"
+                );
+            })
+            .expect("the window stays available");
+
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .expect("close the test window");
     }
 
     #[::core::prelude::v1::test]
@@ -4037,7 +4213,7 @@ mod tests {
         let (_, edit_state, tab) = form_state(window, &mut cx);
         assert_eq!(
             (edit_state, tab),
-            (EditState::Navigating, ActiveTab::Mcp),
+            (EditState::Navigating, ActiveTab::Diagnostics),
             "Ctrl+H leaves the field for the previous tab"
         );
 
@@ -4523,9 +4699,16 @@ mod tests {
         );
 
         cx.simulate_keystrokes(window.into(), "l");
+        assert_eq!(
+            form_state(window, &mut cx).0,
+            FormFocus::Diagnose,
+            "Diagnose follows the Copy button"
+        );
+
+        cx.simulate_keystrokes(window.into(), "l");
         assert_eq!(form_state(window, &mut cx).0, FormFocus::Save);
 
-        cx.simulate_keystrokes(window.into(), "h h");
+        cx.simulate_keystrokes(window.into(), "h h h");
         assert_eq!(form_state(window, &mut cx).0, FormFocus::TestConnection);
 
         window

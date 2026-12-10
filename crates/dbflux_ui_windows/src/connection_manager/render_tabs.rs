@@ -50,6 +50,16 @@ impl ConnectionManagerWindow {
             )
         });
 
+        let diagnostics_badge = self.diagnostics.tab_badge().map(|badge| match badge {
+            super::diagnostics::TabBadge::Failed => (
+                dbflux_i18n::t!("connection_diagnostics.badge_failed"),
+                BadgeTone::Danger,
+            ),
+            super::diagnostics::TabBadge::Attention(count) => {
+                (count.to_string(), BadgeTone::Warning)
+            }
+        });
+
         inline_tab_bar(cx)
             .id("cm-tab-list")
             .role(Role::TabList)
@@ -91,6 +101,15 @@ impl ConnectionManagerWindow {
                 mcp_badge,
                 cx,
             ))
+            .child(self.render_tab_trigger(
+                "tab-diagnostics",
+                dbflux_i18n::t!("connection_diagnostics.tab"),
+                AppIcon::Activity,
+                ActiveTab::Diagnostics,
+                active_tab == ActiveTab::Diagnostics,
+                diagnostics_badge,
+                cx,
+            ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -114,10 +133,7 @@ impl ConnectionManagerWindow {
         inline_tab(id, is_active, cx)
             .role(Role::Tab)
             .aria_selected(is_active)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.active_tab = tab;
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.click_tab(tab, window, cx)))
             .child(AppIconElement::new(icon).small().color(color))
             .child(Text::body(label).color(color))
             .when_some(badge, |tab, (label, tone)| {

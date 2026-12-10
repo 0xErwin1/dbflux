@@ -4532,6 +4532,7 @@ dump_analysis:
 errors:
   action:
     view_in_audit: View in Audit
+    diagnose: Diagnose
   correlation:
     detail: "Correlation: %{id}"
     clipboard: "%{summary}\nCorrelation: %{id}"
@@ -6286,6 +6287,7 @@ sidebar:
     drop_collection: Drop collection
     connect: Connect
     retry_connect: Retry
+    diagnose: "Diagnose…"
     dismiss_error: Dismiss error
     disconnect: Disconnect
     edit: Edit
@@ -6890,3 +6892,122 @@ notifications:
     later: Later
   task:
     finished: "%{task} finished"
+connection_diagnostics:
+  tab: "Diagnostics"
+  badge_failed: "Failed"
+  action:
+    diagnose: "Diagnose"
+    stop: "Stop"
+    copy_markdown: "Copy as Markdown"
+    run_again: "Run again"
+    go_to_authentication: "Go to Authentication"
+  copied: "Diagnostics report copied as Markdown"
+  group:
+    reach_server: "Reach the server"
+    use_database: "Use the database"
+  title:
+    failed: "%{step} failed at step %{number} of 10"
+    passed: "All supported checks passed"
+    stopped: "Diagnostics stopped"
+    running: "Diagnosing %{name}…"
+    degraded:
+      one: "Connected, with 1 thing to look at"
+      many: "Connected, with %{count} things to look at"
+  idle:
+    title: "No diagnostics run yet"
+    body: "Diagnose checks the configuration, network, TLS, sign-in, permissions and a safe query, one step at a time. Every check is read-only."
+  subtitle:
+    read_only: "checks are read-only"
+    unsupported:
+      one: "1 check is not available for this driver"
+      many: "%{count} checks are not available for this driver"
+    running: "Step %{number} of 10 · each check is read-only · Stop keeps the finished steps"
+  count:
+    passed: "%{count} passed"
+    warning: "%{count} warning"
+    limited: "%{count} limited"
+    failed: "%{count} failed"
+    not_supported: "%{count} not supported"
+    skipped: "%{count} skipped"
+    pending: "%{count} pending"
+  row:
+    running: "Running…"
+  detail:
+    not_a_failure: "Not a failure"
+  footnote: "Not supported and Skipped never fail a report. Copy as Markdown replaces passwords, tokens and credentials in URIs with [REDACTED]."
+  error:
+    interrupted: "Diagnostics stopped unexpectedly"
+    password_unreadable: "The saved password could not be read from the system keyring (it may be locked). Unlock it and run the diagnostic again, or type the password."
+  label:
+    title: "Connection diagnostics"
+    profile: "Profile"
+    driver: "Driver"
+    verdict: "Verdict"
+    counts: "Checks"
+    total_duration: "Duration"
+    step: "Step"
+    outcome: "Outcome"
+    summary: "Summary"
+    duration: "Duration"
+    suggested_fix: "Suggested fix"
+  step:
+    configuration: "Configuration"
+    dns: "DNS"
+    tunnel_and_proxy: "Tunnel and proxy"
+    network_reachability: "Network reachability"
+    tls: "TLS"
+    authentication: "Authentication"
+    database_selection: "Database selection"
+    basic_permissions: "Basic permissions"
+    metadata_access: "Metadata access"
+    safe_query: "Safe query"
+  outcome:
+    passed: "Passed"
+    warning: "Warning"
+    limited: "Limited"
+    failed: "Failed"
+    not_supported: "Not supported"
+    skipped: "Skipped"
+  verdict:
+    passed: "Passed"
+    degraded: "Degraded"
+    failed: "Failed"
+    stopped: "Stopped"
+  summary:
+    unknown: "unknown"
+    configuration_valid: "Configuration is valid"
+    resolved: "Resolved to %{addresses}"
+    no_tunnel_or_proxy: "No tunnel or proxy configured"
+    tunnel_and_proxy_ready: "Tunnel and proxy are ready"
+    reachable: "Reached %{address} in %{latency}"
+    tls_negotiated: "%{version} with %{cipher}"
+    tls_not_used: "The connection is not encrypted"
+    authenticated:
+      both: "Signed in as %{user} on server %{server_version}"
+      user_only: "Signed in as %{user}"
+      version_only: "Signed in on server %{server_version}"
+      neither: "Signed in"
+    database_selected: "Using database %{database}"
+    privileges_writable: "%{user} can write"
+    privileges_read_only: "%{user} is read-only"
+    privileges_unknown: "Write privileges could not be determined"
+    metadata_listed:
+      one: "Listed 1 object"
+      many: "Listed %{count} objects"
+    query_answered: "Query answered in %{latency}"
+    slow_response: "Slow response: %{latency}"
+    skipped_needs_sign_in: "Needs a successful sign-in"
+    skipped_earlier_step_failed: "An earlier step failed"
+    skipped_cancelled: "Stopped before this step"
+    not_supported_by_driver: "Not supported by this driver"
+    not_applicable: "Does not apply to this connection"
+  fix:
+    check_configuration: "Review the connection settings."
+    check_host_name: "Check the host name and the DNS configuration."
+    check_network_path: "Check the port, the firewall and that the server is running."
+    check_tunnel_and_proxy: "Check the SSH tunnel and proxy settings."
+    check_tls_settings: "Check the TLS mode and the certificates."
+    check_credentials: "Check the user name, the password and the auth profile."
+    check_database_name: "Check that the database exists and is accessible."
+    request_privileges: "Ask an administrator to grant the missing privileges."
+    retry_later: "Retry later or check the server load."

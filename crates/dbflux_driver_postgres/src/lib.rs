@@ -9,6 +9,7 @@
     )
 )]
 
+mod diagnostics;
 pub mod driver;
 mod facets;
 pub mod instance_catalog;

@@ -247,6 +247,66 @@ fn report_error_still_queues_a_toast_next_to_the_same_record(cx: &mut gpui::Test
     assert_eq!(host.read_with(cx, |host, _| host.toast_count()), 1);
 }
 
+fn latest_toast_action_ids(
+    host: &gpui::Entity<bolt::toast::ToastHost>,
+    cx: &mut gpui::TestAppContext,
+) -> Vec<String> {
+    host.read_with(cx, |host, _| {
+        let id = host.latest_toast_id().expect("a toast is on screen");
+        host.toast_controls(id)
+            .expect("the toast has controls")
+            .actions
+            .into_iter()
+            .map(|action| action.id.to_string())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_toast_for_a_profile_offers_diagnose_that_requests_its_diagnostics(
+    cx: &mut gpui::TestAppContext,
+) {
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (app_state, host) = reporting_app(cx);
+    let profile_id = Uuid::new_v4();
+    let requested: std::rc::Rc<std::cell::RefCell<Vec<Uuid>>> = Default::default();
+    cx.update(|cx| {
+        let sink = requested.clone();
+        cx.subscribe(
+            &app_state,
+            move |_, event: &crate::OpenDiagnosticsRequested, _| {
+                sink.borrow_mut().push(event.profile_id);
+            },
+        )
+        .detach();
+        report_error(
+            UserFacingError::new(ErrorKind::Network, "connect refused")
+                .with_diagnose_profile(profile_id),
+            cx,
+        );
+    });
+
+    let actions = latest_toast_action_ids(&host, cx);
+    assert_eq!(actions, ["copy-error", "view-in-audit", "diagnose"]);
+
+    let toast_id = host.read_with(cx, |host, _| host.latest_toast_id().expect("toast"));
+    cx.update(|cx| bolt::toast::ToastHost::run_action(&host, toast_id, 2, cx));
+
+    assert_eq!(*requested.borrow(), [profile_id]);
+}
+
+#[gpui::test]
+fn a_toast_without_a_profile_offers_no_diagnose(cx: &mut gpui::TestAppContext) {
+    let _keymap_state = crate::keymap::keymap_state_test_guard();
+    let (_app_state, host) = reporting_app(cx);
+    cx.update(|cx| report_error(UserFacingError::new(ErrorKind::Storage, "disk full"), cx));
+
+    assert_eq!(
+        latest_toast_action_ids(&host, cx),
+        ["copy-error", "view-in-audit"]
+    );
+}
+
 #[test]
 fn error_kind_as_str_returns_lowercase() {
     assert_eq!(ErrorKind::Storage.as_str(), "storage");

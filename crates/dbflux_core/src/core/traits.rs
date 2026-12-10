@@ -1361,6 +1361,31 @@ pub trait Connection: Send + Sync {
         crate::connection::WritePrivilege::Unknown
     }
 
+    /// Reports the transport security of the live connection for the
+    /// diagnostics TLS step.
+    ///
+    /// Implementations must be read-only and low impact: ask the server about
+    /// the current session, never write or create anything. The default
+    /// reports the check as not supported.
+    fn diagnose_tls(
+        &self,
+    ) -> Result<crate::connection::DiagnosticProbe<crate::connection::TlsObservation>, DbError>
+    {
+        Ok(crate::connection::DiagnosticProbe::NotSupported)
+    }
+
+    /// Reports the signed-in role and its privileges for the diagnostics
+    /// permissions step, reusing `WritePrivilege` for the write answer.
+    ///
+    /// Same contract as `diagnose_tls`: read-only and low impact. The default
+    /// reports the check as not supported.
+    fn diagnose_privileges(
+        &self,
+    ) -> Result<crate::connection::DiagnosticProbe<crate::connection::PrivilegeObservation>, DbError>
+    {
+        Ok(crate::connection::DiagnosticProbe::NotSupported)
+    }
+
     /// Fetch tables and views for a database (without column details).
     /// Returns empty `columns`/`indexes`; use `table_details()` for full info.
     fn schema_for_database(&self, _database: &str) -> Result<DbSchemaInfo, DbError> {

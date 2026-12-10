@@ -266,6 +266,7 @@ fn prepare_connect_attempt(
                     ErrorKind::Storage,
                     "Could not read the connection password from the system keyring",
                 )
+                .with_diagnose_profile(profile_id)
                 .with_cause(error),
                 cx,
             );
@@ -551,7 +552,10 @@ pub(super) fn fail_connect(
         });
 
         sidebar.update(cx, |sidebar, cx| sidebar.refresh_tree(cx));
-        report_error(UserFacingError::new(kind, message), cx);
+        report_error(
+            UserFacingError::new(kind, message).with_diagnose_profile(attempt.profile_id()),
+            cx,
+        );
     });
 }
 
@@ -1328,7 +1332,7 @@ impl Sidebar {
         } = match prepared {
             Ok(prepared) => prepared,
             Err(stop) => {
-                self.settle_prepare_stop(stop, cx);
+                self.settle_prepare_stop(profile_id, stop, cx);
                 return;
             }
         };
@@ -1374,14 +1378,46 @@ impl Sidebar {
             .detach();
     }
 
+    /// Adds the "Diagnose" toast action when `profile_id` is a profile that
+    /// exists; a missing profile has nothing to diagnose.
+    pub(super) fn offer_diagnose_for_known_profile(
+        &self,
+        error: UserFacingError,
+        profile_id: Uuid,
+        cx: &Context<Self>,
+    ) -> UserFacingError {
+        let known = self
+            .app_state
+            .read(cx)
+            .profiles()
+            .iter()
+            .any(|profile| profile.id == profile_id);
+
+        if known {
+            error.with_diagnose_profile(profile_id)
+        } else {
+            error
+        }
+    }
+
     /// Tells the user why a connect did not start, when it is theirs to know.
-    pub(super) fn settle_prepare_stop(&mut self, stop: PrepareStop, cx: &mut Context<Self>) {
+    pub(super) fn settle_prepare_stop(
+        &mut self,
+        profile_id: Uuid,
+        stop: PrepareStop,
+        cx: &mut Context<Self>,
+    ) {
         match stop {
             // A real preparation failure is actionable (e.g. a missing auth
             // profile) and must reach the user, not just logs.
             PrepareStop::Failed(message) => {
                 log::warn!("Pipeline connect failed: {}", message);
-                report_error(UserFacingError::new(ErrorKind::Config, message), cx);
+                let error = self.offer_diagnose_for_known_profile(
+                    UserFacingError::new(ErrorKind::Config, message),
+                    profile_id,
+                    cx,
+                );
+                report_error(error, cx);
                 self.refresh_tree(cx);
                 cx.notify();
             }

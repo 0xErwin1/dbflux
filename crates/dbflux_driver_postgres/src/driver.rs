@@ -2239,6 +2239,26 @@ impl Connection for PostgresConnection {
             .unwrap_or(dbflux_core::WritePrivilege::Unknown)
     }
 
+    fn diagnose_tls(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::TlsObservation>, DbError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|error| DbError::QueryFailed(format!("Lock error: {}", error).into()))?;
+        crate::diagnostics::diagnose_tls(&mut client)
+    }
+
+    fn diagnose_privileges(
+        &self,
+    ) -> Result<dbflux_core::DiagnosticProbe<dbflux_core::PrivilegeObservation>, DbError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|error| DbError::QueryFailed(format!("Lock error: {}", error).into()))?;
+        crate::diagnostics::diagnose_privileges(&mut client)
+    }
+
     fn table_view_features(&self) -> dbflux_core::TableViewFeatures {
         dbflux_core::TableViewFeatures::COLUMN_PROFILE
             | dbflux_core::TableViewFeatures::COLUMN_PROJECTION

@@ -50,6 +50,7 @@ impl Workspace {
     pub(in crate::ui::views::workspace) fn open_connection_manager_for_edit(
         &self,
         profile_id: uuid::Uuid,
+        diagnose: bool,
         cx: &mut Context<Self>,
     ) {
         let app_state = self.app_state.clone();
@@ -91,6 +92,9 @@ impl Workspace {
 
             let manager =
                 cx.new(|cx| ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx));
+            if diagnose {
+                manager.update(cx, |manager, cx| manager.open_diagnostics(window, cx));
+            }
             cx.new(|cx| Root::new(manager, window, cx))
         }) {
             log::warn!("Failed to open connection editor window: {:?}", error);

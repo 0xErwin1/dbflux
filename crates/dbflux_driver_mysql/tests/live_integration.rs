@@ -8,9 +8,9 @@
 
 use dbflux_core::{
     ConnectionProfile, ConstraintKind, DbConfig, DbDriver, DbError, DbKind, DescribeRequest,
-    ExplainRequest, OrderByColumn, Pagination, QueryRequest, ReadOnlyEnforcement, RecordIdentity,
-    RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, TableBrowseRequest, TableCountRequest,
-    TableRef, TransactionStateNote, Value,
+    DiagnosticProbe, ExplainRequest, OrderByColumn, Pagination, QueryRequest, ReadOnlyEnforcement,
+    RecordIdentity, RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, TableBrowseRequest,
+    TableCountRequest, TableRef, TransactionStateNote, Value, WritePrivilege,
 };
 use dbflux_driver_mysql::MysqlDriver;
 use dbflux_test_support::containers;
@@ -50,6 +50,38 @@ fn connect_mysql(uri: String) -> Result<(Box<dyn dbflux_core::Connection>, Mysql
 // ---------------------------------------------------------------------------
 // Basic connectivity
 // ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn mysql_live_diagnostic_probes_report_tls_and_privileges() -> Result<(), DbError> {
+    containers::with_mysql_url(|uri| {
+        let (connection, _) = connect_mysql(uri)?;
+
+        match connection.diagnose_tls()? {
+            DiagnosticProbe::Supported(tls) => {
+                if tls.encrypted {
+                    assert!(tls.version.is_some());
+                }
+            }
+            DiagnosticProbe::NotSupported => panic!("TLS probe must be supported"),
+        }
+
+        match connection.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert!(
+                    privileges
+                        .user
+                        .as_deref()
+                        .is_some_and(|user| !user.is_empty())
+                );
+                assert_eq!(privileges.write, WritePrivilege::Writable);
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
+
+        Ok(())
+    })
+}
 
 #[test]
 #[ignore = "requires Docker daemon"]

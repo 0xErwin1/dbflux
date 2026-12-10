@@ -3737,10 +3737,95 @@ impl AppState {
         Ok((input, profile_name, driver))
     }
 
+    /// Collects what a diagnostic run needs for `profile`, the way Test
+    /// Connection prepares its probe. Failures to prepare the pipeline or read
+    /// the password stay in the input so the run reports them as findings.
+    pub fn prepare_diagnostics_input(
+        &self,
+        profile: ConnectionProfile,
+        driver: Arc<dyn DbDriver>,
+        password: Result<Option<SecretString>, String>,
+        ssh_secret: Option<SecretString>,
+        cancel: CancelToken,
+    ) -> crate::diagnostics::DiagnosticsInput {
+        let pipeline = if self.profile_uses_connect_pipeline(&profile) {
+            self.build_pipeline_input_with_access(profile.clone(), cancel, |context| {
+                self.lazy_access_manager(context)
+            })
+            .map(Some)
+        } else {
+            Ok(None)
+        };
+        let hooks = self.resolve_profile_hooks(&profile);
+        let skipped_hook_count = hooks.pre_connect.len()
+            + hooks.post_connect.len()
+            + hooks.pre_disconnect.len()
+            + hooks.post_disconnect.len();
+        let access_endpoint = crate::diagnostics::access_endpoint(
+            &profile,
+            &self.facade.ssh_tunnels.items,
+            &self.facade.proxies.items,
+        );
+
+        crate::diagnostics::DiagnosticsInput {
+            profile,
+            driver,
+            password,
+            ssh_secret,
+            pipeline,
+            access_endpoint,
+            skipped_hook_count,
+        }
+    }
+
+    /// The app's access manager with every tunnel and proxy credential read
+    /// now, on the calling thread (the connect path and Test connection).
+    fn eager_access_manager(
+        &self,
+        context: AccessManagerContext,
+    ) -> Arc<dyn dbflux_core::access::AccessManager> {
+        build_access_manager(
+            &self.facade.ssh_tunnels.items,
+            &self.facade.proxies.items,
+            &self.facade.secrets,
+            context,
+        )
+    }
+
+    /// The same manager, built when the first access is opened, which the
+    /// diagnostics run does on its own thread: the keyring reads (each can
+    /// block) never run on the thread that prepared the input.
+    fn lazy_access_manager(
+        &self,
+        context: AccessManagerContext,
+    ) -> Arc<dyn dbflux_core::access::AccessManager> {
+        let ssh_tunnels = self.facade.ssh_tunnels.items.clone();
+        let proxies = self.facade.proxies.items.clone();
+        let store = self.facade.secrets.secret_store_arc();
+
+        Arc::new(crate::diagnostics::LazyAccessManager::new(move || {
+            let manager = dbflux_core::SecretManager::new(Box::new(SharedSecretStore(store)));
+            build_access_manager(&ssh_tunnels, &proxies, &manager, context)
+        }))
+    }
+
     pub fn build_pipeline_input_for_profile(
+        &self,
+        profile: ConnectionProfile,
+        cancel: CancelToken,
+    ) -> Result<dbflux_core::PipelineInput, String> {
+        self.build_pipeline_input_with_access(profile, cancel, |context| {
+            self.eager_access_manager(context)
+        })
+    }
+
+    /// Builds the pipeline input with the access manager `make_access` returns.
+    /// Everything else is plain data collected from the app state.
+    fn build_pipeline_input_with_access(
         &self,
         mut profile: ConnectionProfile,
         cancel: CancelToken,
+        make_access: impl FnOnce(AccessManagerContext) -> Arc<dyn dbflux_core::access::AccessManager>,
     ) -> Result<dbflux_core::PipelineInput, String> {
         let selected_auth_profile_id = profile
             .access_kind
@@ -3825,47 +3910,10 @@ impl AppState {
             .as_ref()
             .and_then(|profile| profile.fields.get("profile_name").cloned());
 
-        let ssh_tunnels = self
-            .facade
-            .ssh_tunnels
-            .items
-            .iter()
-            .map(|tunnel| {
-                (
-                    tunnel.id,
-                    crate::access_manager::ResolvedSshTunnel {
-                        config: tunnel.config.clone(),
-                        secret: self.facade.secrets.get_ssh_tunnel_secret(tunnel),
-                    },
-                )
-            })
-            .collect();
-
-        let proxy_tunnels = self
-            .facade
-            .proxies
-            .items
-            .iter()
-            .map(|proxy| {
-                (
-                    proxy.id,
-                    dbflux_core::ResolvedProxy {
-                        profile: proxy.clone(),
-                        secret: self.facade.secrets.get_proxy_secret(proxy),
-                    },
-                )
-            })
-            .collect();
-
-        let access_manager: Arc<dyn dbflux_core::access::AccessManager> =
-            Arc::new(crate::access_manager::AppAccessManager::new(
-                ssh_tunnels,
-                proxy_tunnels,
-                #[cfg(feature = "aws")]
-                Some(Arc::new(dbflux_ssm::SsmTunnelFactory::new(
-                    aws_profile_name,
-                ))),
-            ));
+        let access_manager = make_access(AccessManagerContext {
+            #[cfg(feature = "aws")]
+            aws_profile_name,
+        });
 
         Ok(dbflux_core::PipelineInput {
             profile,
@@ -4088,6 +4136,87 @@ fn driver_cancel_hook_with(
             },
         }
     })
+}
+
+/// What the access manager needs from the pipeline input being built.
+struct AccessManagerContext {
+    #[cfg(feature = "aws")]
+    aws_profile_name: Option<String>,
+}
+
+/// Reads through the app's store, which `SecretManager` can wrap without
+/// owning it.
+struct SharedSecretStore(Arc<RwLock<Box<dyn dbflux_core::SecretStore>>>);
+
+impl SharedSecretStore {
+    fn store(&self) -> std::sync::RwLockReadGuard<'_, Box<dyn dbflux_core::SecretStore>> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl dbflux_core::SecretStore for SharedSecretStore {
+    fn is_available(&self) -> bool {
+        self.store().is_available()
+    }
+
+    fn get(&self, secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+        self.store().get(secret_ref)
+    }
+
+    fn set(&self, secret_ref: &str, value: &SecretString) -> Result<(), DbError> {
+        self.store().set(secret_ref, value)
+    }
+
+    fn delete(&self, secret_ref: &str) -> Result<(), DbError> {
+        self.store().delete(secret_ref)
+    }
+}
+
+fn build_access_manager(
+    ssh_tunnels: &[SshTunnelProfile],
+    proxies: &[dbflux_core::ProxyProfile],
+    manager: &dbflux_core::SecretManager,
+    context: AccessManagerContext,
+) -> Arc<dyn dbflux_core::access::AccessManager> {
+    #[cfg(not(feature = "aws"))]
+    let AccessManagerContext {} = context;
+
+    let ssh_tunnels = ssh_tunnels
+        .iter()
+        .map(|tunnel| {
+            (
+                tunnel.id,
+                crate::access_manager::ResolvedSshTunnel {
+                    config: tunnel.config.clone(),
+                    secret: manager.get_ssh_tunnel_secret(tunnel),
+                },
+            )
+        })
+        .collect();
+
+    let proxy_tunnels = proxies
+        .iter()
+        .map(|proxy| {
+            (
+                proxy.id,
+                dbflux_core::ResolvedProxy {
+                    profile: proxy.clone(),
+                    secret: manager.get_proxy_secret(proxy),
+                },
+            )
+        })
+        .collect();
+
+    Arc::new(crate::access_manager::AppAccessManager::new(
+        ssh_tunnels,
+        proxy_tunnels,
+        #[cfg(feature = "aws")]
+        Some(Arc::new(dbflux_ssm::SsmTunnelFactory::new(
+            context.aws_profile_name,
+        ))),
+    ))
 }
 
 #[cfg(test)]
@@ -4672,6 +4801,158 @@ mod tests {
             Some("example-sso-profile")
         );
         assert!(input.auth_provider.is_some());
+    }
+
+    // --- Diagnostics input preparation ---
+
+    fn aws_sso_cloudwatch_profile() -> ConnectionProfile {
+        ConnectionProfile::new(
+            "cloudwatch",
+            DbConfig::CloudWatchLogs {
+                region: "us-east-1".to_string(),
+                profile: Some("example-sso-profile".to_string()),
+                endpoint: None,
+            },
+        )
+    }
+
+    fn diagnostics_test_state(profile: &ConnectionProfile) -> AppState {
+        let mut state = test_state_with_profiles(HashMap::new(), vec![profile.clone()]);
+        state
+            .auth_provider_registry
+            .register(Arc::new(TestAuthProvider::with_importable_profile(
+                "aws-sso",
+                "example-sso-profile",
+            )));
+        state
+    }
+
+    fn diagnostics_test_driver() -> Arc<dyn DbDriver> {
+        password_test_drivers(false)
+            .remove("postgres")
+            .expect("the test driver")
+    }
+
+    #[test]
+    fn diagnostics_use_the_pipeline_when_the_auth_profile_is_only_inferred() {
+        let profile = aws_sso_cloudwatch_profile();
+        let state = diagnostics_test_state(&profile);
+        assert!(!profile.uses_pipeline());
+
+        let input = state.prepare_diagnostics_input(
+            profile,
+            diagnostics_test_driver(),
+            Ok(None),
+            None,
+            CancelToken::new(),
+        );
+
+        let pipeline = input.pipeline.expect("the pipeline input builds");
+        let pipeline = pipeline.expect("an inferred auth profile selects the pipeline");
+        assert_eq!(
+            pipeline.auth_profile.map(|auth| auth.provider_id),
+            Some("aws-sso".to_string())
+        );
+    }
+
+    struct ThreadRecordingStore {
+        reads: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+    }
+
+    impl dbflux_core::SecretStore for ThreadRecordingStore {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn get(&self, _secret_ref: &str) -> Result<Option<SecretString>, DbError> {
+            self.reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(std::thread::current().id());
+            Ok(None)
+        }
+
+        fn set(&self, _secret_ref: &str, _value: &SecretString) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn delete(&self, _secret_ref: &str) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn preparing_diagnostics_reads_no_tunnel_or_proxy_secret_on_the_calling_thread() {
+        let profile = aws_sso_cloudwatch_profile();
+        let mut state = diagnostics_test_state(&profile);
+        state
+            .facade
+            .ssh_tunnels
+            .items
+            .push(dbflux_core::SshTunnelProfile::new(
+                "bastion",
+                dbflux_core::SshTunnelConfig {
+                    host: "bastion.example.com".to_string(),
+                    port: 22,
+                    user: "ops".to_string(),
+                    auth_method: Default::default(),
+                    ssh_config_host: None,
+                },
+            ));
+        state.facade.proxies.items.push(dbflux_core::ProxyProfile {
+            id: Uuid::new_v4(),
+            name: "corp".to_string(),
+            kind: dbflux_core::ProxyKind::Http,
+            host: "proxy.example.com".to_string(),
+            port: 3128,
+            auth: dbflux_core::ProxyAuth::None,
+            no_proxy: None,
+            enabled: true,
+            save_secret: true,
+        });
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        *state.secret_store().write().expect("secret store lock") =
+            Box::new(ThreadRecordingStore {
+                reads: reads.clone(),
+            });
+
+        let input = state.prepare_diagnostics_input(
+            profile,
+            diagnostics_test_driver(),
+            Ok(None),
+            None,
+            CancelToken::new(),
+        );
+
+        let recorded = || {
+            reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        assert!(
+            recorded().is_empty(),
+            "the foreground read {:?}",
+            recorded()
+        );
+
+        let access_manager = input
+            .pipeline
+            .expect("the pipeline input builds")
+            .expect("the pipeline is used")
+            .access_manager;
+        let background = std::thread::spawn(move || {
+            futures::executor::block_on(access_manager.open(&AccessKind::Direct, "db", 5432))
+                .expect("a direct access opens");
+            std::thread::current().id()
+        })
+        .join()
+        .expect("the background thread finishes");
+
+        let recorded = recorded();
+        assert_eq!(recorded.len(), 2, "one read per tunnel and proxy");
+        assert!(recorded.iter().all(|thread| *thread == background));
+        assert_ne!(background, std::thread::current().id());
     }
 
     // --- Password prompt for profiles that do not save their password ---

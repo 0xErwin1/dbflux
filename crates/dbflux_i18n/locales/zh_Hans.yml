@@ -4532,6 +4532,7 @@ dump_analysis:
 errors:
   action:
     view_in_audit: 在审计中查看
+    diagnose: 诊断
   correlation:
     detail: "关联：%{id}"
     clipboard: "%{summary}\n关联：%{id}"
@@ -6284,6 +6285,7 @@ sidebar:
     drop_collection: 删除集合
     connect: 连接
     retry_connect: 重试
+    diagnose: "诊断…"
     dismiss_error: 忽略错误
     disconnect: 断开连接
     edit: 编辑
@@ -6888,3 +6890,122 @@ notifications:
     later: 稍后
   task:
     finished: "%{task} 已完成"
+connection_diagnostics:
+  tab: "诊断"
+  badge_failed: "失败"
+  action:
+    diagnose: "诊断"
+    stop: "停止"
+    copy_markdown: "复制为 Markdown"
+    run_again: "重新运行"
+    go_to_authentication: "前往身份验证"
+  copied: "诊断报告已复制为 Markdown"
+  group:
+    reach_server: "连接到服务器"
+    use_database: "使用数据库"
+  title:
+    failed: "第 %{number} 步（共 10 步）%{step}失败"
+    passed: "所有受支持的检查均已通过"
+    stopped: "诊断已停止"
+    running: "正在诊断 %{name}…"
+    degraded:
+      one: "已连接，有 1 项需要关注"
+      many: "已连接，有 %{count} 项需要关注"
+  idle:
+    title: "尚未运行诊断"
+    body: "诊断会逐步检查配置、网络、TLS、登录、权限和一次安全查询。所有检查均为只读。"
+  subtitle:
+    read_only: "检查均为只读"
+    unsupported:
+      one: "此驱动不支持 1 项检查"
+      many: "此驱动不支持 %{count} 项检查"
+    running: "第 %{number} 步，共 10 步 · 每项检查均为只读 · 停止后保留已完成的步骤"
+  count:
+    passed: "%{count} 项通过"
+    warning: "%{count} 项警告"
+    limited: "%{count} 项受限"
+    failed: "%{count} 项失败"
+    not_supported: "%{count} 项不支持"
+    skipped: "%{count} 项跳过"
+    pending: "%{count} 项待处理"
+  row:
+    running: "运行中…"
+  detail:
+    not_a_failure: "并非失败"
+  footnote: "“不支持”和“跳过”不会使报告失败。复制为 Markdown 时，密码、令牌和 URI 中的凭据会被替换为 [REDACTED]。"
+  error:
+    interrupted: "诊断意外中止"
+    password_unreadable: "无法从系统密钥环读取已保存的密码（密钥环可能已锁定）。请解锁密钥环后重新运行诊断，或输入密码。"
+  label:
+    title: "连接诊断"
+    profile: "配置"
+    driver: "驱动"
+    verdict: "结论"
+    counts: "检查"
+    total_duration: "耗时"
+    step: "步骤"
+    outcome: "结果"
+    summary: "摘要"
+    duration: "耗时"
+    suggested_fix: "建议的修复"
+  step:
+    configuration: "配置"
+    dns: "DNS"
+    tunnel_and_proxy: "隧道和代理"
+    network_reachability: "网络可达性"
+    tls: "TLS"
+    authentication: "身份验证"
+    database_selection: "数据库选择"
+    basic_permissions: "基本权限"
+    metadata_access: "元数据访问"
+    safe_query: "安全查询"
+  outcome:
+    passed: "通过"
+    warning: "警告"
+    limited: "受限"
+    failed: "失败"
+    not_supported: "不支持"
+    skipped: "已跳过"
+  verdict:
+    passed: "通过"
+    degraded: "需要注意"
+    failed: "失败"
+    stopped: "已停止"
+  summary:
+    unknown: "未知"
+    configuration_valid: "配置有效"
+    resolved: "解析为 %{addresses}"
+    no_tunnel_or_proxy: "未配置隧道或代理"
+    tunnel_and_proxy_ready: "隧道和代理已就绪"
+    reachable: "已在 %{latency} 内连接到 %{address}"
+    tls_negotiated: "%{version}，加密套件 %{cipher}"
+    tls_not_used: "连接未加密"
+    authenticated:
+      both: "已以 %{user} 登录服务器 %{server_version}"
+      user_only: "已以 %{user} 登录"
+      version_only: "已登录服务器 %{server_version}"
+      neither: "已登录"
+    database_selected: "正在使用数据库 %{database}"
+    privileges_writable: "%{user} 可以写入"
+    privileges_read_only: "%{user} 为只读"
+    privileges_unknown: "无法确定写入权限"
+    metadata_listed:
+      one: "已列出 1 个对象"
+      many: "已列出 %{count} 个对象"
+    query_answered: "查询在 %{latency} 内返回"
+    slow_response: "响应缓慢：%{latency}"
+    skipped_needs_sign_in: "需要先成功登录"
+    skipped_earlier_step_failed: "前面的步骤失败了"
+    skipped_cancelled: "在此步骤之前已停止"
+    not_supported_by_driver: "此驱动不支持"
+    not_applicable: "不适用于此连接"
+  fix:
+    check_configuration: "请检查连接设置。"
+    check_host_name: "请检查主机名和 DNS 配置。"
+    check_network_path: "请检查端口、防火墙，并确认服务器正在运行。"
+    check_tunnel_and_proxy: "请检查 SSH 隧道和代理设置。"
+    check_tls_settings: "请检查 TLS 模式和证书。"
+    check_credentials: "请检查用户名、密码和认证配置。"
+    check_database_name: "请检查数据库是否存在且可访问。"
+    request_privileges: "请让管理员授予缺少的权限。"
+    retry_later: "请稍后重试，或检查服务器负载。"

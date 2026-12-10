@@ -1,4 +1,5 @@
 mod access_tab;
+mod diagnostics;
 pub mod export_modal;
 mod form;
 mod hooks_tab;
@@ -222,6 +223,16 @@ enum FormFocus {
     /// The Copy button of a failed connection test's banner, between Test
     /// connection and Save while the banner shows.
     CopyTestError,
+    /// The footer's Diagnose button, right after Test connection.
+    Diagnose,
+    /// The Stop button of a running diagnostic run.
+    DiagStop,
+    /// Copy as Markdown in the summary of a finished report.
+    DiagCopy,
+    /// Run again in the summary of a finished report.
+    DiagRunAgain,
+    /// The Go to Authentication button of a failed Authentication step.
+    DiagGoToAuth,
     Save,
 }
 
@@ -242,6 +253,7 @@ enum ActiveTab {
     Access,
     Settings,
     Mcp,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -340,14 +352,18 @@ fn read_saved_secrets(
     profile: &dbflux_core::ConnectionProfile,
     tunnel: Option<&SshTunnelProfile>,
     read_password: bool,
+    password_only: bool,
 ) -> SavedSecrets {
     SavedSecrets {
         password: read_password.then(|| read_saved_secret(secret_store, &profile.secret_ref())),
         ssh: profile
             .config
             .ssh_tunnel()
+            .filter(|_| !password_only)
             .map(|_| read_saved_secret(secret_store, &profile.ssh_secret_ref())),
-        tunnel: tunnel.map(|tunnel| read_saved_secret(secret_store, &tunnel.secret_ref())),
+        tunnel: tunnel
+            .filter(|_| !password_only)
+            .map(|tunnel| read_saved_secret(secret_store, &tunnel.secret_ref())),
     }
 }
 
@@ -356,6 +372,7 @@ fn read_saved_secrets(
 pub(super) enum DeferredAction {
     Save,
     TestConnection,
+    Diagnose,
 }
 
 impl DeferredAction {
@@ -363,7 +380,7 @@ impl DeferredAction {
     /// cancel it, while a Save requested after a Test replaces it.
     fn merge(pending: Option<Self>, requested: Self) -> Self {
         match (pending, requested) {
-            (Some(Self::Save), Self::TestConnection) => Self::Save,
+            (Some(Self::Save), Self::TestConnection | Self::Diagnose) => Self::Save,
             (_, requested) => requested,
         }
     }
@@ -595,6 +612,9 @@ pub struct ConnectionManagerWindow {
     /// Both would otherwise evaluate a form that is still `Loading`; the
     /// request runs once the read has been applied.
     deferred_after_secrets_read: Option<DeferredAction>,
+    /// A diagnostics run already re-read an unreadable keyring entry, so the
+    /// run deferred behind that read must not start another one.
+    diagnostics_reread_keyring: bool,
     /// Secret inputs the user edited while the keyring read was pending. A
     /// cleared input looks untouched, so emptiness alone cannot tell "never
     /// typed" from "typed and deleted".
@@ -627,6 +647,7 @@ pub struct ConnectionManagerWindow {
     auth_profile: AuthProfileState,
     settings_tab: SettingsTabState,
     mcp_tab: McpTabState,
+    diagnostics: diagnostics::DiagnosticsState,
     pending: PendingActions,
 }
 
@@ -1112,6 +1133,7 @@ impl ConnectionManagerWindow {
             profile_save_in_flight: false,
             secrets_read_task: None,
             deferred_after_secrets_read: None,
+            diagnostics_reread_keyring: false,
             inputs_edited_during_read: HashSet::new(),
             validation_errors: Vec::new(),
             test_status: TestStatus::None,
@@ -1239,6 +1261,7 @@ impl ConnectionManagerWindow {
                 bindings: Vec::new(),
                 selected_actor_id: None,
             },
+            diagnostics: diagnostics::DiagnosticsState::default(),
             pending: PendingActions::default(),
         }
     }
@@ -1525,7 +1548,7 @@ impl ConnectionManagerWindow {
             }
         }
 
-        instance.start_secrets_read(profile, bound_tunnel, window, cx);
+        instance.start_secrets_read(profile, bound_tunnel, false, window, cx);
 
         instance.load_value_source_selectors(profile, window, cx);
         instance.sync_access_tab_mode_from_state();
@@ -1555,6 +1578,7 @@ impl ConnectionManagerWindow {
             .ssh_host_picker
             .update(cx, |picker, cx| picker.set_selected_alias(None, cx));
         self.active_tab = ActiveTab::Main;
+        self.reset_diagnostics();
         self.validation_errors.clear();
         self.test_status = TestStatus::None;
         self.test_error = None;
@@ -1740,18 +1764,20 @@ impl ConnectionManagerWindow {
     /// Reads the saved password and SSH secrets off the UI thread, because a
     /// locked keyring can block the call. Until it completes the form is
     /// `Loading`, which keeps saving from deleting an entry the form has not
-    /// seen.
-    fn start_secrets_read(
+    /// seen. With `password_only` the SSH and tunnel secrets are neither read
+    /// nor touched, so their form state stays as it is.
+    pub(super) fn start_secrets_read(
         &mut self,
         profile: &dbflux_core::ConnectionProfile,
         tunnel: Option<SshTunnelProfile>,
+        password_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.form.stored_password = StoredPassword::Loading;
         self.inputs_edited_during_read.clear();
         let read_auth_method = self.access.ssh_auth_method;
-        if profile.config.ssh_tunnel().is_some() {
+        if profile.config.ssh_tunnel().is_some() && !password_only {
             self.form.stored_ssh_secret = StoredPassword::Loading;
         }
 
@@ -1763,14 +1789,19 @@ impl ConnectionManagerWindow {
         let secret_store = self.app_state.read(cx).secret_store();
         let profile = profile.clone();
 
-        let read =
-            cx.background_executor().spawn({
-                let profile = profile.clone();
-                let tunnel = tunnel.clone();
-                async move {
-                    read_saved_secrets(&secret_store, &profile, tunnel.as_ref(), read_password)
-                }
-            });
+        let read = cx.background_executor().spawn({
+            let profile = profile.clone();
+            let tunnel = tunnel.clone();
+            async move {
+                read_saved_secrets(
+                    &secret_store,
+                    &profile,
+                    tunnel.as_ref(),
+                    read_password,
+                    password_only,
+                )
+            }
+        });
 
         self.secrets_read_task = Some(cx.spawn_in(window, async move |this, cx| {
             let secrets = read.await;
@@ -1799,6 +1830,9 @@ impl ConnectionManagerWindow {
         cx: &mut Context<Self>,
     ) {
         self.secrets_read_task = None;
+        // The flag belongs to the read that just completed; a run started
+        // below sets its own if it starts another read.
+        let was_reread = std::mem::take(&mut self.diagnostics_reread_keyring);
 
         let mut failures: Vec<(&str, dbflux_core::DbError)> = Vec::new();
 
@@ -1901,6 +1935,13 @@ impl ConnectionManagerWindow {
         match self.deferred_after_secrets_read.take() {
             Some(DeferredAction::Save) => self.save_profile(window, cx),
             Some(DeferredAction::TestConnection) => self.test_connection(window, cx),
+            Some(DeferredAction::Diagnose) if was_reread => {
+                // The run that asked for this reread must not ask again.
+                self.diagnostics_reread_keyring = true;
+                self.start_diagnostics(window, cx);
+                self.diagnostics_reread_keyring = false;
+            }
+            Some(DeferredAction::Diagnose) => self.start_diagnostics(window, cx),
             None => {}
         }
     }

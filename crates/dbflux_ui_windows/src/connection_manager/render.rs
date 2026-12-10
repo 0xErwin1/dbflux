@@ -260,6 +260,7 @@ impl ConnectionManagerWindow {
         let focus = self.form_focus;
         let test_focused = show_focus && focus == FormFocus::TestConnection;
         let save_focused = show_focus && focus == FormFocus::Save;
+        let diagnose_focused = show_focus && focus == FormFocus::Diagnose;
 
         let tab_bar = self.render_tab_bar(cx).into_any_element();
 
@@ -269,6 +270,7 @@ impl ConnectionManagerWindow {
             ActiveTab::Access => self.render_main_tab(cx),
             ActiveTab::Settings => self.render_settings_tab(cx),
             ActiveTab::Mcp => self.render_mcp_tab(cx),
+            ActiveTab::Diagnostics => self.render_diagnostics_tab(cx),
         };
 
         let test_banner = self.render_test_banner(cx);
@@ -344,6 +346,19 @@ impl ConnectionManagerWindow {
                         .disabled(self.test_status == TestStatus::Testing)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.test_connection(window, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            "conn-diagnose",
+                            dbflux_i18n::t!("connection_diagnostics.action.diagnose"),
+                        )
+                        .secondary()
+                        .icon(AppIcon::Activity)
+                        .focused(diagnose_focused)
+                        .disabled(self.diagnostics.is_running())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_diagnostics(window, cx);
                         })),
                     )
                     .child(div().flex_1())

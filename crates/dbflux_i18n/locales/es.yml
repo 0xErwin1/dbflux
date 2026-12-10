@@ -4532,6 +4532,7 @@ dump_analysis:
 errors:
   action:
     view_in_audit: Ver en auditoría
+    diagnose: Diagnosticar
   correlation:
     detail: "Correlación: %{id}"
     clipboard: "%{summary}\nCorrelación: %{id}"
@@ -6286,6 +6287,7 @@ sidebar:
     drop_collection: Eliminar colección
     connect: Conectar
     retry_connect: Reintentar
+    diagnose: "Diagnosticar…"
     dismiss_error: Descartar error
     disconnect: Desconectar
     edit: Editar
@@ -6890,3 +6892,122 @@ notifications:
     later: Más tarde
   task:
     finished: "%{task} terminó"
+connection_diagnostics:
+  tab: "Diagnóstico"
+  badge_failed: "Falló"
+  action:
+    diagnose: "Diagnosticar"
+    stop: "Detener"
+    copy_markdown: "Copiar como Markdown"
+    run_again: "Ejecutar de nuevo"
+    go_to_authentication: "Ir a Autenticación"
+  copied: "Informe de diagnóstico copiado como Markdown"
+  group:
+    reach_server: "Llegar al servidor"
+    use_database: "Usar la base de datos"
+  title:
+    failed: "%{step} falló en el paso %{number} de 10"
+    passed: "Todas las comprobaciones compatibles pasaron"
+    stopped: "Diagnóstico detenido"
+    running: "Diagnosticando %{name}…"
+    degraded:
+      one: "Conectado, con 1 cosa que revisar"
+      many: "Conectado, con %{count} cosas que revisar"
+  idle:
+    title: "Aún no se ha ejecutado ningún diagnóstico"
+    body: "Diagnosticar revisa la configuración, la red, TLS, el inicio de sesión, los permisos y una consulta segura, paso a paso. Todas las comprobaciones son de solo lectura."
+  subtitle:
+    read_only: "las comprobaciones son de solo lectura"
+    unsupported:
+      one: "1 comprobación no está disponible para este driver"
+      many: "%{count} comprobaciones no están disponibles para este driver"
+    running: "Paso %{number} de 10 · cada comprobación es de solo lectura · Detener conserva los pasos terminados"
+  count:
+    passed: "%{count} correctas"
+    warning: "%{count} con aviso"
+    limited: "%{count} limitadas"
+    failed: "%{count} fallidas"
+    not_supported: "%{count} no compatibles"
+    skipped: "%{count} omitidas"
+    pending: "%{count} pendientes"
+  row:
+    running: "En curso…"
+  detail:
+    not_a_failure: "No es un fallo"
+  footnote: "No compatible y Omitida nunca hacen fallar un informe. Copiar como Markdown reemplaza contraseñas, tokens y credenciales en URI por [REDACTED]."
+  error:
+    interrupted: "El diagnóstico se detuvo de forma inesperada"
+    password_unreadable: "No se pudo leer la contraseña guardada del llavero del sistema (puede estar bloqueado). Desbloquéalo y vuelve a ejecutar el diagnóstico, o escribe la contraseña."
+  label:
+    title: "Diagnóstico de conexión"
+    profile: "Perfil"
+    driver: "Driver"
+    verdict: "Veredicto"
+    counts: "Comprobaciones"
+    total_duration: "Duración"
+    step: "Paso"
+    outcome: "Resultado"
+    summary: "Resumen"
+    duration: "Duración"
+    suggested_fix: "Solución sugerida"
+  step:
+    configuration: "Configuración"
+    dns: "DNS"
+    tunnel_and_proxy: "Túnel y proxy"
+    network_reachability: "Alcance de red"
+    tls: "TLS"
+    authentication: "Autenticación"
+    database_selection: "Selección de base de datos"
+    basic_permissions: "Permisos básicos"
+    metadata_access: "Acceso a metadatos"
+    safe_query: "Consulta segura"
+  outcome:
+    passed: "Correcta"
+    warning: "Aviso"
+    limited: "Limitada"
+    failed: "Fallida"
+    not_supported: "No compatible"
+    skipped: "Omitida"
+  verdict:
+    passed: "Correcto"
+    degraded: "Degradado"
+    failed: "Fallido"
+    stopped: "Detenido"
+  summary:
+    unknown: "desconocido"
+    configuration_valid: "La configuración es válida"
+    resolved: "Resuelto a %{addresses}"
+    no_tunnel_or_proxy: "Sin túnel ni proxy configurado"
+    tunnel_and_proxy_ready: "El túnel y el proxy están listos"
+    reachable: "Se alcanzó %{address} en %{latency}"
+    tls_negotiated: "%{version} con %{cipher}"
+    tls_not_used: "La conexión no está cifrada"
+    authenticated:
+      both: "Sesión iniciada como %{user} en el servidor %{server_version}"
+      user_only: "Sesión iniciada como %{user}"
+      version_only: "Sesión iniciada en el servidor %{server_version}"
+      neither: "Sesión iniciada"
+    database_selected: "Usando la base de datos %{database}"
+    privileges_writable: "%{user} puede escribir"
+    privileges_read_only: "%{user} es de solo lectura"
+    privileges_unknown: "No se pudieron determinar los privilegios de escritura"
+    metadata_listed:
+      one: "Se listó 1 objeto"
+      many: "Se listaron %{count} objetos"
+    query_answered: "La consulta respondió en %{latency}"
+    slow_response: "Respuesta lenta: %{latency}"
+    skipped_needs_sign_in: "Requiere un inicio de sesión correcto"
+    skipped_earlier_step_failed: "Un paso anterior falló"
+    skipped_cancelled: "Detenido antes de este paso"
+    not_supported_by_driver: "No compatible con este driver"
+    not_applicable: "No aplica a esta conexión"
+  fix:
+    check_configuration: "Revisa los ajustes de la conexión."
+    check_host_name: "Comprueba el nombre del host y la configuración de DNS."
+    check_network_path: "Comprueba el puerto, el firewall y que el servidor esté en ejecución."
+    check_tunnel_and_proxy: "Comprueba los ajustes del túnel SSH y del proxy."
+    check_tls_settings: "Comprueba el modo TLS y los certificados."
+    check_credentials: "Comprueba el nombre de usuario, la contraseña y el perfil de autenticación."
+    check_database_name: "Comprueba que la base de datos exista y sea accesible."
+    request_privileges: "Pide a un administrador que otorgue los privilegios que faltan."
+    retry_later: "Reintenta más tarde o comprueba la carga del servidor."

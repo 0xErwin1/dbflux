@@ -4532,6 +4532,7 @@ dump_analysis:
 errors:
   action:
     view_in_audit: 감사에서 보기
+    diagnose: 진단
   correlation:
     detail: "상관 관계 ID: %{id}"
     clipboard: "%{summary}\n상관 관계 ID: %{id}"
@@ -6285,6 +6286,7 @@ sidebar:
     drop_collection: 컬렉션 삭제
     connect: 연결
     retry_connect: 다시 시도
+    diagnose: "진단…"
     dismiss_error: 오류 닫기
     disconnect: 연결 끊기
     edit: 편집
@@ -6889,3 +6891,122 @@ notifications:
     later: 나중에
   task:
     finished: "%{task} 완료"
+connection_diagnostics:
+  tab: "진단"
+  badge_failed: "실패"
+  action:
+    diagnose: "진단"
+    stop: "중지"
+    copy_markdown: "Markdown으로 복사"
+    run_again: "다시 실행"
+    go_to_authentication: "인증으로 이동"
+  copied: "진단 보고서를 Markdown으로 복사했습니다"
+  group:
+    reach_server: "서버에 도달"
+    use_database: "데이터베이스 사용"
+  title:
+    failed: "10단계 중 %{number}단계에서 %{step} 실패"
+    passed: "지원되는 모든 검사를 통과했습니다"
+    stopped: "진단이 중지되었습니다"
+    running: "%{name} 진단 중…"
+    degraded:
+      one: "연결됨, 확인할 항목 1개"
+      many: "연결됨, 확인할 항목 %{count}개"
+  idle:
+    title: "아직 진단을 실행하지 않았습니다"
+    body: "진단은 설정, 네트워크, TLS, 로그인, 권한, 안전한 쿼리를 한 단계씩 확인합니다. 모든 검사는 읽기 전용입니다."
+  subtitle:
+    read_only: "검사는 읽기 전용입니다"
+    unsupported:
+      one: "이 드라이버에서는 검사 1개를 사용할 수 없습니다"
+      many: "이 드라이버에서는 검사 %{count}개를 사용할 수 없습니다"
+    running: "%{number}/10단계 · 각 검사는 읽기 전용 · 중지해도 완료된 단계는 유지됩니다"
+  count:
+    passed: "통과 %{count}"
+    warning: "경고 %{count}"
+    limited: "제한 %{count}"
+    failed: "실패 %{count}"
+    not_supported: "미지원 %{count}"
+    skipped: "건너뜀 %{count}"
+    pending: "대기 %{count}"
+  row:
+    running: "실행 중…"
+  detail:
+    not_a_failure: "실패가 아닙니다"
+  footnote: "미지원과 건너뜀은 보고서를 실패로 만들지 않습니다. Markdown으로 복사하면 비밀번호, 토큰, URI의 자격 증명이 [REDACTED]로 바뀝니다."
+  error:
+    interrupted: "진단이 예기치 않게 중단되었습니다"
+    password_unreadable: "시스템 키링에서 저장된 비밀번호를 읽을 수 없습니다(잠겨 있을 수 있습니다). 잠금을 해제한 뒤 진단을 다시 실행하거나 비밀번호를 입력하세요."
+  label:
+    title: "연결 진단"
+    profile: "프로필"
+    driver: "드라이버"
+    verdict: "결과"
+    counts: "검사"
+    total_duration: "소요 시간"
+    step: "단계"
+    outcome: "결과"
+    summary: "요약"
+    duration: "소요 시간"
+    suggested_fix: "권장 해결 방법"
+  step:
+    configuration: "설정"
+    dns: "DNS"
+    tunnel_and_proxy: "터널 및 프록시"
+    network_reachability: "네트워크 도달성"
+    tls: "TLS"
+    authentication: "인증"
+    database_selection: "데이터베이스 선택"
+    basic_permissions: "기본 권한"
+    metadata_access: "메타데이터 접근"
+    safe_query: "안전한 쿼리"
+  outcome:
+    passed: "통과"
+    warning: "경고"
+    limited: "제한됨"
+    failed: "실패"
+    not_supported: "지원되지 않음"
+    skipped: "건너뜀"
+  verdict:
+    passed: "통과"
+    degraded: "주의 필요"
+    failed: "실패"
+    stopped: "중지됨"
+  summary:
+    unknown: "알 수 없음"
+    configuration_valid: "설정이 올바릅니다"
+    resolved: "%{addresses}(으)로 확인됨"
+    no_tunnel_or_proxy: "터널이나 프록시가 설정되지 않았습니다"
+    tunnel_and_proxy_ready: "터널과 프록시가 준비되었습니다"
+    reachable: "%{address}에 %{latency}에 도달했습니다"
+    tls_negotiated: "%{version}, %{cipher}"
+    tls_not_used: "연결이 암호화되지 않았습니다"
+    authenticated:
+      both: "서버 %{server_version}에 %{user}(으)로 로그인했습니다"
+      user_only: "%{user}(으)로 로그인했습니다"
+      version_only: "서버 %{server_version}에 로그인했습니다"
+      neither: "로그인했습니다"
+    database_selected: "데이터베이스 %{database} 사용 중"
+    privileges_writable: "%{user}은(는) 쓰기가 가능합니다"
+    privileges_read_only: "%{user}은(는) 읽기 전용입니다"
+    privileges_unknown: "쓰기 권한을 확인할 수 없습니다"
+    metadata_listed:
+      one: "객체 1개를 나열했습니다"
+      many: "객체 %{count}개를 나열했습니다"
+    query_answered: "쿼리가 %{latency}에 응답했습니다"
+    slow_response: "느린 응답: %{latency}"
+    skipped_needs_sign_in: "로그인에 성공해야 합니다"
+    skipped_earlier_step_failed: "이전 단계가 실패했습니다"
+    skipped_cancelled: "이 단계 전에 중지됨"
+    not_supported_by_driver: "이 드라이버에서 지원되지 않습니다"
+    not_applicable: "이 연결에는 해당되지 않습니다"
+  fix:
+    check_configuration: "연결 설정을 검토하세요."
+    check_host_name: "호스트 이름과 DNS 설정을 확인하세요."
+    check_network_path: "포트, 방화벽, 서버 실행 여부를 확인하세요."
+    check_tunnel_and_proxy: "SSH 터널과 프록시 설정을 확인하세요."
+    check_tls_settings: "TLS 모드와 인증서를 확인하세요."
+    check_credentials: "사용자 이름, 비밀번호, 인증 프로필을 확인하세요."
+    check_database_name: "데이터베이스가 존재하고 접근 가능한지 확인하세요."
+    request_privileges: "관리자에게 부족한 권한을 부여해 달라고 요청하세요."
+    retry_later: "나중에 다시 시도하거나 서버 부하를 확인하세요."

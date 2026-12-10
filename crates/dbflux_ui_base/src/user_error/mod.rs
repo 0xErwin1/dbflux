@@ -49,6 +49,9 @@ pub struct UserFacingError {
     pub cause: Option<String>,
     pub suggested_action: Option<String>,
     pub correlation_id: Uuid,
+    /// The connection profile the failure belongs to. When set, the toast
+    /// offers "Diagnose", which opens that profile's diagnostics.
+    pub diagnose_profile: Option<Uuid>,
 }
 
 impl UserFacingError {
@@ -62,6 +65,7 @@ impl UserFacingError {
             cause: None,
             suggested_action: None,
             correlation_id: Uuid::now_v7(),
+            diagnose_profile: None,
         }
     }
 
@@ -77,6 +81,13 @@ impl UserFacingError {
 
     pub fn with_suggested_action(mut self, action: impl Into<String>) -> Self {
         self.suggested_action = Some(action.into());
+        self
+    }
+
+    /// Marks the failure as a connect failure of `profile_id`, so the toast
+    /// carries a "Diagnose" action for that profile.
+    pub fn with_diagnose_profile(mut self, profile_id: Uuid) -> Self {
+        self.diagnose_profile = Some(profile_id);
         self
     }
 
@@ -102,6 +113,7 @@ impl UserFacingError {
             cause,
             suggested_action: None,
             correlation_id: Uuid::now_v7(),
+            diagnose_profile: None,
         }
     }
 }
@@ -153,6 +165,17 @@ pub fn report_error(err: UserFacingError, cx: &mut App) {
         }
     });
 
+    let diagnose = err.diagnose_profile.map(|profile_id| {
+        ToastAction::new("diagnose", dbflux_i18n::t!("errors.action.diagnose")).on_click(
+            move |cx: &mut App| {
+                if let Some(g) = cx.try_global::<AppStateGlobal>() {
+                    let entity = g.entity.clone();
+                    entity.update(cx, |s, cx| s.request_open_diagnostics(profile_id, cx));
+                }
+            },
+        )
+    });
+
     toast = toast
         .meta_right(now_hms())
         .details(dbflux_i18n::t!("errors.correlation.detail", id = id_str))
@@ -162,6 +185,10 @@ pub fn report_error(err: UserFacingError, cx: &mut App) {
             id = id_str
         )))
         .action(view_in_audit);
+
+    if let Some(diagnose) = diagnose {
+        toast = toast.action(diagnose);
+    }
 
     toast.push(cx);
 }
@@ -272,6 +299,7 @@ mod tests;
 mod i18n_tests {
     const USER_ERROR_KEYS: &[&str] = &[
         "errors.action.view_in_audit",
+        "errors.action.diagnose",
         "errors.correlation.detail",
         "errors.correlation.clipboard",
     ];
