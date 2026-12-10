@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The forwarder as the SSH forced command runs it: `dbflux-agent` (C2', C4, S6).
 //!
 //! These tests start the real binary with a stand-in daemon on the other end of
