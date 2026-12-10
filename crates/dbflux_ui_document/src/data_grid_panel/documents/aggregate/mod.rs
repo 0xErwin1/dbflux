@@ -438,6 +438,18 @@ impl DataGridPanel {
             )
         });
 
+        if let Some(class) = classification
+            && !crate::data_grid_panel::environment_write::environment_allows_classes(
+                &self.app_state,
+                profile_id,
+                &[class],
+                query_text.as_deref().unwrap_or_default(),
+                cx,
+            )
+        {
+            return;
+        }
+
         let gate = aggregate_gate(query_text.as_deref(), dangerous, classification, |kind| {
             let state = self.app_state.read(cx);
             let is_suppressed = state.dangerous_query_suppressions().is_suppressed(kind);
@@ -1147,6 +1159,10 @@ mod panel_tests {
     use std::time::Duration;
     use uuid::Uuid;
 
+    thread_local! {
+        static AGGREGATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     struct StubGenerator;
 
     impl QueryGenerator for StubGenerator {
@@ -1238,6 +1254,7 @@ mod panel_tests {
             &self,
             _request: &CollectionAggregateRequest,
         ) -> Result<QueryResult, DbError> {
+            AGGREGATE_CALLS.with(|calls| calls.set(calls.get() + 1));
             let column = |name: &str, kind| ColumnMeta {
                 name: name.to_string(),
                 type_name: String::new(),
@@ -1383,6 +1400,76 @@ mod panel_tests {
             });
         });
         window.run_until_parked();
+    }
+
+    /// Runs `pipeline` on a production collection whose environment carries
+    /// `rule` and returns how many times the driver ran an aggregate.
+    fn aggregate_calls_under(
+        cx: &mut TestAppContext,
+        rule: Option<dbflux_core::EnvironmentRule>,
+        pipeline: &str,
+    ) -> (usize, bool) {
+        let (panel, window) = collection_panel(
+            cx,
+            DocumentFeatures::QUERY_SLOTS | DocumentFeatures::AGGREGATE,
+        );
+        window.update(|_, app| {
+            let app_state = panel.read(app).app_state.clone();
+            app_state.update(app, |state, _| {
+                let mut catalog = dbflux_core::EnvironmentCatalog::default();
+                if let Some(rule) = rule {
+                    catalog.set_rule(
+                        dbflux_core::EnvironmentRef::BuiltIn(
+                            dbflux_core::ConnectionEnvironment::Production,
+                        ),
+                        rule,
+                    );
+                }
+                state.set_environment_catalog(catalog);
+                for connected in state.connections_mut().values_mut() {
+                    connected.profile.environment =
+                        Some(dbflux_core::ConnectionEnvironment::Production);
+                }
+            });
+        });
+        AGGREGATE_CALLS.with(|calls| calls.set(0));
+        run_pipeline(&panel, window, pipeline);
+        let confirming =
+            window.update(|_, app| panel.read(app).collection.aggregate.pending_run.is_some());
+        (AGGREGATE_CALLS.with(|calls| calls.get()), confirming)
+    }
+
+    const OUT_PIPELINE: &str = r#"[{"$match": {"a": 1}}, {"$out": "copy"}]"#;
+    const READ_PIPELINE: &str = r#"[{"$match": {"a": 1}}]"#;
+
+    #[gpui::test]
+    fn a_read_only_environment_refuses_an_out_pipeline(cx: &mut TestAppContext) {
+        use dbflux_core::EnvironmentRule;
+
+        assert_eq!(
+            aggregate_calls_under(cx, Some(EnvironmentRule::ReadOnly), OUT_PIPELINE),
+            (0, false),
+            "no run and no confirmation"
+        );
+    }
+
+    #[gpui::test]
+    fn a_read_only_environment_still_runs_a_read_pipeline(cx: &mut TestAppContext) {
+        use dbflux_core::EnvironmentRule;
+
+        assert_eq!(
+            aggregate_calls_under(cx, Some(EnvironmentRule::ReadOnly), READ_PIPELINE),
+            (1, false)
+        );
+    }
+
+    #[gpui::test]
+    fn an_environment_without_a_rule_runs_an_out_pipeline_as_before(cx: &mut TestAppContext) {
+        assert_eq!(
+            aggregate_calls_under(cx, None, OUT_PIPELINE),
+            (0, true),
+            "the dangerous-query confirmation opens, as before"
+        );
     }
 
     /// Both collection editors follow the Vim mode setting while open.

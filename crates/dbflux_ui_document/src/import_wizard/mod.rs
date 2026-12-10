@@ -26,7 +26,10 @@ use dbflux_components::composites::RailItem;
 use dbflux_components::controls::{Dropdown, DropdownItem, DropdownSelectionChanged};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::Modal;
-use dbflux_core::{CancelToken, Connection, DriverCapabilities, TaskId, TaskKind, TaskTarget};
+use dbflux_core::{
+    CancelToken, Connection, DriverCapabilities, ExecutionClassification, TaskId, TaskKind,
+    TaskTarget,
+};
 use dbflux_transfer::import::{
     ImportOptions, ImportOutcome, ImportTablePlan, ImportedTable, run_import,
 };
@@ -49,6 +52,36 @@ use column_mapping::mapping_mode_options;
 use errors::ErrorBlock;
 use file_flow::{FileImportState, FileInputs};
 use script_flow::ScriptFlow;
+
+/// Every class of statement the chosen mapping modes make the import run:
+/// the inserts, plus the table drop/creation or the truncate a mode implies.
+fn import_classes(
+    modes: impl Iterator<Item = dbflux_transfer::TableMappingMode>,
+) -> Vec<ExecutionClassification> {
+    use dbflux_transfer::TableMappingMode;
+
+    let mut classes = Vec::new();
+    for mode in modes {
+        let implied: &[ExecutionClassification] = match mode {
+            TableMappingMode::Skip => &[],
+            TableMappingMode::Existing => &[ExecutionClassification::Write],
+            TableMappingMode::Create | TableMappingMode::Recreate => &[
+                ExecutionClassification::Admin,
+                ExecutionClassification::Write,
+            ],
+            TableMappingMode::Truncate => &[
+                ExecutionClassification::Destructive,
+                ExecutionClassification::Write,
+            ],
+        };
+        for class in implied {
+            if !classes.contains(class) {
+                classes.push(*class);
+            }
+        }
+    }
+    classes
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WizardStep {
@@ -663,6 +696,21 @@ impl ImportWizard {
             self.return_to_configure();
             return;
         };
+        let classes = import_classes(self.rows.iter().map(|row| row.config.mapping_mode));
+        let allowed = self.profile_id.is_none_or(|profile_id| {
+            crate::data_grid_panel::environment_write::environment_allows_classes(
+                &self.app_state,
+                profile_id,
+                &classes,
+                &self.import_subject(),
+                cx,
+            )
+        });
+        if !allowed {
+            self.return_to_configure();
+            cx.notify();
+            return;
+        }
         let target_database = self.target_database(&connection);
         let profile_id = self.profile_id;
         let database = self.database.clone();
@@ -787,6 +835,15 @@ impl ImportWizard {
             .ok();
         })
         .detach();
+    }
+
+    /// What the typed-confirmation check names for this run.
+    fn import_subject(&self) -> String {
+        self.rows
+            .iter()
+            .map(|row| row.config.target_table.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn return_to_configure(&mut self) {
