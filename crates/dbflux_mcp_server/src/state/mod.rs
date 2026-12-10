@@ -295,15 +295,28 @@ impl ServerState {
         Ok(state)
     }
 
-    /// The per-connection view of a shared state.
+    /// The per-client view of a shared state.
     ///
-    /// Everything the MCP server needs is shared with the daemon — the governance
-    /// runtime, the approval store, the audit service, the profiles and the
-    /// connection cache — except the client id, which is the one the peer's uid
-    /// was mapped to. Nothing else can set it (C2').
+    /// What is shared is shared on purpose (C3): the governance runtime, the
+    /// approval store and the audit service, because a daemon runs one governance
+    /// stack for every agent, plus the profiles, the secret manager and the driver
+    /// registries, which are read-only configuration. The client id is the one the
+    /// peer's uid was mapped to and nothing else can set it (C2').
+    ///
+    /// Everything keyed by *session* is per client instead, because a session
+    /// carries state that belongs to one caller: its database sessions
+    /// (`SET ROLE`, `search_path`, temporary tables, an open transaction), the
+    /// detached hook processes those sessions own, and the shutdowns still pending
+    /// for them. Sharing those would let one agent's `disconnect`, or the cleanup
+    /// after its own deadline, close another agent's session or kill its hook
+    /// process.
     pub fn for_client(&self, client_id: impl Into<String>) -> Self {
+        let client_id = client_id.into();
         let mut state = self.clone();
-        state.client_id = client_id.into();
+        state.connection_cache = Arc::new(RwLock::new(ConnectionCache::for_client(&client_id)));
+        state.connection_setup_lock = Arc::new(Mutex::new(HashMap::new()));
+        state.detached_processes = Arc::new(DetachedProcessRegistry::new());
+        state.client_id = client_id;
         state
     }
 

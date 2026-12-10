@@ -73,12 +73,13 @@ impl UidIdentityMap {
 }
 
 /// A client id is a name the daemon logs and audits, so it must be printed as
-/// it was registered: no empty id, no padding to hide one, no control bytes.
+/// it was registered: no empty id, no whitespace that makes one identity read as
+/// two, no control bytes.
 fn client_id_problem(client_id: &str) -> Option<&'static str> {
     if client_id.is_empty() {
         Some("the client id is empty")
-    } else if client_id.trim() != client_id {
-        Some("the client id must not start or end with whitespace")
+    } else if client_id.chars().any(char::is_whitespace) {
+        Some("the client id must not contain whitespace")
     } else if client_id.chars().any(char::is_control) {
         Some("the client id must not contain control characters")
     } else {

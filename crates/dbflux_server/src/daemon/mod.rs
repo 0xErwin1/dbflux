@@ -14,10 +14,9 @@
 mod config;
 
 use std::fmt;
-use std::os::unix::fs::MetadataExt;
 
 use dbflux_ipc::daemon_socket::{
-    AdoptedSocketSpec, DaemonSocketError, DaemonSocketOptions, PeerPolicy, SocketDirectoryPolicy,
+    DaemonSocketError, DaemonSocketOptions, PeerPolicy, SocketDirectoryPolicy,
     adopt_daemon_listener, bind_daemon_listener, current_uid, take_inherited_agent_listener,
     verify_socket_directory,
 };
@@ -54,13 +53,31 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
 
     let settings = DaemonSettings::load(&args.config, &mode)?;
 
+    // The inherited descriptors are taken, marked close-on-exec, the unserved ones
+    // closed and the activation variables cleared *now*, while this is the only
+    // thread in the process: clearing the environment is unsafe once another thread
+    // could read it.
+    let inherited = match &mode {
+        DaemonMode::SocketActivated => {
+            Some(take_inherited_agent_listener().map_err(DaemonError::Socket)?)
+        }
+        DaemonMode::Development { .. } => None,
+    };
+
     let runtime =
         tokio::runtime::Runtime::new().map_err(|source| DaemonError::Runtime { source })?;
-    runtime.block_on(serve(settings, mode))
+    runtime.block_on(serve(settings, mode, inherited))
 }
 
 /// Serves the agent socket until the listener fails.
-async fn serve(settings: DaemonSettings, mode: DaemonMode) -> Result<(), DaemonError> {
+///
+/// `inherited` is the descriptor socket activation passed in, already prepared; it
+/// is `None` for a development run, which binds its own socket.
+async fn serve(
+    settings: DaemonSettings,
+    mode: DaemonMode,
+    inherited: Option<std::os::unix::net::UnixListener>,
+) -> Result<(), DaemonError> {
     let daemon_uid = current_uid();
     let directory_policy = match &mode {
         // C10': the unit owns the socket directory, so only root may own it.
@@ -73,24 +90,16 @@ async fn serve(settings: DaemonSettings, mode: DaemonMode) -> Result<(), DaemonE
 
     let listener = match &mode {
         DaemonMode::SocketActivated => {
-            let inherited = take_inherited_agent_listener().map_err(DaemonError::Socket)?;
-            // The unit chooses the socket's group (`SocketGroup=dbflux-agents`), so
-            // the group is read from the socket the unit created. What the daemon
-            // pins is the owner (itself) and the `0660` mode of C10'.
-            let socket_path =
-                dbflux_ipc::daemon_socket::socket_file_path(&directory, AGENT_SOCKET_NAME)?;
-            let socket_gid = std::fs::metadata(&socket_path)
-                .map_err(|source| DaemonError::SocketFile {
-                    path: socket_path.clone(),
-                    source,
-                })?
-                .gid();
-            adopt_daemon_listener(
-                inherited,
-                &directory,
-                &AdoptedSocketSpec::new(AGENT_SOCKET_NAME, daemon_uid, socket_gid),
-            )
-            .await?
+            let Some(inherited) = inherited else {
+                return Err(DaemonError::Startup(DaemonStartupError::MissingAgentGroup));
+            };
+            // The unit gives the socket its group and the configuration names that
+            // group, so adoption checks it against what the daemon was told instead
+            // of believing the socket file (C10').
+            let Some(spec) = settings.adopted_spec(daemon_uid) else {
+                return Err(DaemonError::Startup(DaemonStartupError::MissingAgentGroup));
+            };
+            adopt_daemon_listener(inherited, &directory, &spec).await?
         }
         DaemonMode::Development { .. } => {
             log::warn!(
@@ -131,14 +140,8 @@ async fn serve(settings: DaemonSettings, mode: DaemonMode) -> Result<(), DaemonE
 #[non_exhaustive]
 pub enum DaemonError {
     Startup(DaemonStartupError),
-    Runtime {
-        source: std::io::Error,
-    },
+    Runtime { source: std::io::Error },
     Socket(DaemonSocketError),
-    SocketFile {
-        path: std::path::PathBuf,
-        source: std::io::Error,
-    },
     Storage(String),
 }
 
@@ -162,11 +165,6 @@ impl fmt::Display for DaemonError {
                 write!(formatter, "cannot start the daemon runtime: {source}")
             }
             Self::Socket(error) => write!(formatter, "the agent socket failed: {error}"),
-            Self::SocketFile { path, source } => write!(
-                formatter,
-                "cannot read the socket file {}: {source}",
-                path.display()
-            ),
             Self::Storage(message) => {
                 write!(formatter, "cannot open the daemon storage: {message}")
             }
