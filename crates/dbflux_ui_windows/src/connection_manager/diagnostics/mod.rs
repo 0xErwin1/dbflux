@@ -284,7 +284,7 @@ impl ConnectionManagerWindow {
         };
 
         self.diagnostics_reread_keyring = true;
-        self.start_secrets_read(&profile, None, window, cx);
+        self.start_secrets_read(&profile, None, true, window, cx);
         self.defer_until_secrets_read(DeferredAction::Diagnose)
     }
 

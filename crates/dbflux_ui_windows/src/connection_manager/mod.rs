@@ -352,14 +352,18 @@ fn read_saved_secrets(
     profile: &dbflux_core::ConnectionProfile,
     tunnel: Option<&SshTunnelProfile>,
     read_password: bool,
+    password_only: bool,
 ) -> SavedSecrets {
     SavedSecrets {
         password: read_password.then(|| read_saved_secret(secret_store, &profile.secret_ref())),
         ssh: profile
             .config
             .ssh_tunnel()
+            .filter(|_| !password_only)
             .map(|_| read_saved_secret(secret_store, &profile.ssh_secret_ref())),
-        tunnel: tunnel.map(|tunnel| read_saved_secret(secret_store, &tunnel.secret_ref())),
+        tunnel: tunnel
+            .filter(|_| !password_only)
+            .map(|tunnel| read_saved_secret(secret_store, &tunnel.secret_ref())),
     }
 }
 
@@ -1544,7 +1548,7 @@ impl ConnectionManagerWindow {
             }
         }
 
-        instance.start_secrets_read(profile, bound_tunnel, window, cx);
+        instance.start_secrets_read(profile, bound_tunnel, false, window, cx);
 
         instance.load_value_source_selectors(profile, window, cx);
         instance.sync_access_tab_mode_from_state();
@@ -1760,18 +1764,20 @@ impl ConnectionManagerWindow {
     /// Reads the saved password and SSH secrets off the UI thread, because a
     /// locked keyring can block the call. Until it completes the form is
     /// `Loading`, which keeps saving from deleting an entry the form has not
-    /// seen.
-    fn start_secrets_read(
+    /// seen. With `password_only` the SSH and tunnel secrets are neither read
+    /// nor touched, so their form state stays as it is.
+    pub(super) fn start_secrets_read(
         &mut self,
         profile: &dbflux_core::ConnectionProfile,
         tunnel: Option<SshTunnelProfile>,
+        password_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.form.stored_password = StoredPassword::Loading;
         self.inputs_edited_during_read.clear();
         let read_auth_method = self.access.ssh_auth_method;
-        if profile.config.ssh_tunnel().is_some() {
+        if profile.config.ssh_tunnel().is_some() && !password_only {
             self.form.stored_ssh_secret = StoredPassword::Loading;
         }
 
@@ -1783,14 +1789,19 @@ impl ConnectionManagerWindow {
         let secret_store = self.app_state.read(cx).secret_store();
         let profile = profile.clone();
 
-        let read =
-            cx.background_executor().spawn({
-                let profile = profile.clone();
-                let tunnel = tunnel.clone();
-                async move {
-                    read_saved_secrets(&secret_store, &profile, tunnel.as_ref(), read_password)
-                }
-            });
+        let read = cx.background_executor().spawn({
+            let profile = profile.clone();
+            let tunnel = tunnel.clone();
+            async move {
+                read_saved_secrets(
+                    &secret_store,
+                    &profile,
+                    tunnel.as_ref(),
+                    read_password,
+                    password_only,
+                )
+            }
+        });
 
         self.secrets_read_task = Some(cx.spawn_in(window, async move |this, cx| {
             let secrets = read.await;
@@ -1819,6 +1830,9 @@ impl ConnectionManagerWindow {
         cx: &mut Context<Self>,
     ) {
         self.secrets_read_task = None;
+        // The flag belongs to the read that just completed; a run started
+        // below sets its own if it starts another read.
+        let was_reread = std::mem::take(&mut self.diagnostics_reread_keyring);
 
         let mut failures: Vec<(&str, dbflux_core::DbError)> = Vec::new();
 
@@ -1921,10 +1935,15 @@ impl ConnectionManagerWindow {
         match self.deferred_after_secrets_read.take() {
             Some(DeferredAction::Save) => self.save_profile(window, cx),
             Some(DeferredAction::TestConnection) => self.test_connection(window, cx),
+            Some(DeferredAction::Diagnose) if was_reread => {
+                // The run that asked for this reread must not ask again.
+                self.diagnostics_reread_keyring = true;
+                self.start_diagnostics(window, cx);
+                self.diagnostics_reread_keyring = false;
+            }
             Some(DeferredAction::Diagnose) => self.start_diagnostics(window, cx),
             None => {}
         }
-        self.diagnostics_reread_keyring = false;
     }
 
     fn note_edit_during_secrets_read(&mut self, input: EntityId) {
