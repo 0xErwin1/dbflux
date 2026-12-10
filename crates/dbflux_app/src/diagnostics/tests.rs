@@ -1462,3 +1462,76 @@ fn an_interactive_sign_in_is_never_started_and_fails_authentication() {
     );
     assert_eq!(behavior.connects.load(Ordering::SeqCst), 0);
 }
+
+fn path_override_input(
+    stored: &std::path::Path,
+    override_path: &std::path::Path,
+    behavior: &Arc<Behavior>,
+) -> DiagnosticsInput {
+    let mut profile = ConnectionProfile::new(
+        "local",
+        DbConfig::SQLite {
+            path: stored.to_path_buf(),
+            connection_id: None,
+        },
+    );
+    profile.value_refs.insert(
+        "path".to_string(),
+        dbflux_core::values::ValueRef::Literal {
+            value: override_path.display().to_string(),
+        },
+    );
+
+    let mut diagnostics_input = input(profile.clone(), behavior, 0);
+    diagnostics_input.pipeline = Ok(Some(dbflux_core::PipelineInput {
+        profile,
+        auth_provider: None,
+        auth_profile: None,
+        database_auth: None,
+        generated_password: None,
+        resolver: dbflux_core::values::CompositeValueResolver::new(Arc::new(
+            dbflux_core::values::ValueCache::new(Duration::from_secs(60)),
+        )),
+        access_manager: Arc::new(DirectAccess),
+        cancel: CancelToken::new(),
+    }));
+    diagnostics_input
+}
+
+#[test]
+fn a_resolved_path_override_is_validated_instead_of_the_stored_path() {
+    let scratch = ScratchDir::new();
+    let stored = scratch.0.join("stale.db");
+    let present = scratch.0.join("present.db");
+    std::fs::write(&present, b"").expect("create the database file");
+    let behavior = Arc::new(Behavior::default());
+
+    let report = run(path_override_input(&stored, &present, &behavior));
+
+    assert_eq!(
+        check(&report, DiagnosticStep::Configuration).outcome,
+        CheckOutcome::Passed
+    );
+    assert_eq!(behavior.connects.load(Ordering::SeqCst), 1);
+    assert!(!stored.exists());
+}
+
+#[test]
+fn a_resolved_path_override_that_is_absent_fails_and_is_never_created() {
+    let scratch = ScratchDir::new();
+    let stored = scratch.0.join("present.db");
+    std::fs::write(&stored, b"").expect("create the database file");
+    let absent = scratch.0.join("absent.db");
+    let behavior = Arc::new(Behavior::default());
+
+    let report = run(path_override_input(&stored, &absent, &behavior));
+
+    let configuration = check(&report, DiagnosticStep::Configuration);
+    assert_eq!(configuration.outcome, CheckOutcome::Failed);
+    assert!(matches!(
+        &configuration.summary,
+        CheckSummary::Error { message } if message.contains("absent.db")
+    ));
+    assert_eq!(behavior.connects.load(Ordering::SeqCst), 0);
+    assert!(!absent.exists());
+}

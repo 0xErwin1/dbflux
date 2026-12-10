@@ -204,6 +204,39 @@ fn postgres_live_privilege_probe_reports_search_path_schema_without_usage() -> R
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn postgres_live_privilege_probe_reports_quoted_search_path_schema_without_usage()
+-> Result<(), DbError> {
+    containers::with_postgres_url(|uri| {
+        let (admin, _) = connect_postgres(uri.clone())?;
+
+        for statement in [
+            "CREATE ROLE quoted_diag LOGIN PASSWORD 'limited'",
+            r#"CREATE SCHEMA "App Data""#,
+            r#"REVOKE ALL ON SCHEMA "App Data" FROM PUBLIC"#,
+            r#"ALTER ROLE quoted_diag SET search_path = "App Data", "$user", public, missing"#,
+        ] {
+            admin.execute(&QueryRequest::new(statement))?;
+        }
+
+        let limited_uri = uri.replacen("postgres:postgres@", "quoted_diag:limited@", 1);
+        let (limited, _) = connect_postgres(limited_uri)?;
+
+        match limited.diagnose_privileges()? {
+            DiagnosticProbe::Supported(privileges) => {
+                assert_eq!(
+                    privileges.limitations,
+                    vec!["USAGE privilege on schema App Data is missing".to_string()]
+                );
+            }
+            DiagnosticProbe::NotSupported => panic!("privilege probe must be supported"),
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn postgres_live_keyword_mode_connects_without_password() -> Result<(), DbError> {
     containers::with_trust_postgres_port(|port| {
         // Regression: the keyword-mode connect string used to be built with a

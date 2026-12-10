@@ -63,3 +63,33 @@ fn missing_connect_and_usage_are_named() {
         ]
     );
 }
+
+fn names(setting: &str) -> Vec<String> {
+    parse_search_path(setting, "alice")
+}
+
+#[test]
+fn quoted_search_path_names_keep_spaces_commas_and_quotes() {
+    assert_eq!(
+        names(r#""App Data", "a,b", "x""y""#),
+        vec!["App Data", "a,b", r#"x"y"#]
+    );
+}
+
+#[test]
+fn unquoted_search_path_names_are_folded_and_trimmed() {
+    assert_eq!(names("  Public ,  Audit"), vec!["public", "audit"]);
+    assert_eq!(names(r#""Public", Public"#), vec!["Public", "public"]);
+}
+
+#[test]
+fn user_stands_for_the_session_user() {
+    assert_eq!(names(r#""$user", public"#), vec!["alice", "public"]);
+    assert_eq!(names("$user"), vec!["alice"]);
+}
+
+#[test]
+fn empty_search_path_entries_are_ignored() {
+    assert!(names("").is_empty());
+    assert_eq!(names("a,,b,"), vec!["a", "b"]);
+}

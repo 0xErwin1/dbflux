@@ -278,7 +278,10 @@ impl Run {
             return Self::failed(step, message, fix);
         }
 
-        if let Some((message, fix)) = missing_database_file(&self.profile) {
+        // A `path` ValueRef overrides the stored path, so the file check waits
+        // for the resolved profile when the pipeline will provide one.
+        let path_is_resolved = self.profile.value_refs.contains_key("path");
+        if !path_is_resolved && let Some((message, fix)) = missing_database_file(&self.profile) {
             return Self::failed(step, message, fix);
         }
 
@@ -296,6 +299,13 @@ impl Run {
                 }
             }
             Ok(None) => {}
+        }
+
+        if path_is_resolved
+            && self.resolved_profile.is_some()
+            && let Some((message, fix)) = missing_database_file(self.effective_profile())
+        {
+            return Self::failed(step, message, fix);
         }
 
         if self.skipped_hook_count > 0 {

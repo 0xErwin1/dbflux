@@ -8,20 +8,72 @@ mod tests;
 
 const TLS_QUERY: &str = "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
 
-// `current_schema()` and `current_schemas()` skip schemas without USAGE, so a
-// denied schema on the search path would never show up through them. The
-// configured `search_path` is resolved by name instead; `$user` stands for the
-// session user and names that do not exist are ignored.
 const PRIVILEGE_QUERY: &str = "SELECT current_user::text, \
      has_database_privilege(current_database(), 'CONNECT'), \
-     (SELECT array_agg(namespace.nspname::text ORDER BY namespace.nspname) \
-        FROM pg_namespace namespace \
-       WHERE namespace.nspname IN ( \
-              SELECT CASE WHEN entry = '$user' THEN session_user::text ELSE entry END \
-                FROM unnest(string_to_array( \
-                       replace(regexp_replace(current_setting('search_path'), '\\s', '', 'g'), '\"', ''), \
-                       ',')) AS entry) \
-         AND NOT has_schema_privilege(namespace.oid, 'USAGE'))";
+     current_setting('search_path'), \
+     session_user::text";
+
+// `current_schema()` and `current_schemas()` skip schemas without USAGE, so a
+// denied schema on the search path would never show up through them. The
+// configured entries are looked up by name instead; names that do not exist
+// are not returned.
+const SCHEMAS_WITHOUT_USAGE_QUERY: &str = "SELECT array_agg(namespace.nspname::text ORDER BY namespace.nspname) \
+       FROM pg_namespace namespace \
+      WHERE namespace.nspname::text = ANY($1::text[]) \
+        AND NOT has_schema_privilege(namespace.oid, 'USAGE')";
+
+/// Splits a `search_path` setting into schema names the way PostgreSQL reads
+/// it: quoted names keep spaces, commas and doubled quotes, unquoted names are
+/// folded to lower case, and `$user` stands for the session user.
+pub(crate) fn parse_search_path(setting: &str, session_user: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut characters = setting.chars().peekable();
+
+    while let Some(character) = characters.next() {
+        match character {
+            '"' if in_quotes && characters.peek() == Some(&'"') => {
+                characters.next();
+                current.push('"');
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                quoted = true;
+            }
+            ',' if !in_quotes => {
+                push_search_path_entry(&mut names, &mut current, &mut quoted, session_user)
+            }
+            character if in_quotes => current.push(character),
+            character if character.is_whitespace() => {}
+            character => current.push(character.to_ascii_lowercase()),
+        }
+    }
+    push_search_path_entry(&mut names, &mut current, &mut quoted, session_user);
+
+    names
+}
+
+fn push_search_path_entry(
+    names: &mut Vec<String>,
+    current: &mut String,
+    quoted: &mut bool,
+    session_user: &str,
+) {
+    let entry = std::mem::take(current);
+    let was_quoted = std::mem::take(quoted);
+
+    if entry.is_empty() && !was_quoted {
+        return;
+    }
+
+    names.push(if entry == "$user" {
+        session_user.to_string()
+    } else {
+        entry
+    });
+}
 
 pub(crate) struct SslRow {
     pub(crate) ssl: bool,
@@ -107,8 +159,18 @@ pub(crate) fn diagnose_privileges(
     let can_connect: Option<bool> = row
         .try_get(1)
         .map_err(|error| format_pg_query_error(&error))?;
-    let schemas_without_usage: Option<Vec<String>> = row
+    let search_path: String = row
         .try_get(2)
+        .map_err(|error| format_pg_query_error(&error))?;
+    let session_user: String = row
+        .try_get(3)
+        .map_err(|error| format_pg_query_error(&error))?;
+
+    let schema_names = parse_search_path(&search_path, &session_user);
+    let schemas_without_usage: Option<Vec<String>> = client
+        .query_one(SCHEMAS_WITHOUT_USAGE_QUERY, &[&schema_names])
+        .map_err(|error| format_pg_query_error(&error))?
+        .try_get(0)
         .map_err(|error| format_pg_query_error(&error))?;
 
     let write = crate::instance_catalog::probe_postgres_write_privilege(client);
