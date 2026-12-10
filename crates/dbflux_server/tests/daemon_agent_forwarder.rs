@@ -41,10 +41,13 @@ fn wait_for_exit(child: &mut Child) -> ExitStatus {
 
 #[tokio::test]
 async fn the_forwarder_carries_an_mcp_session_to_the_daemon() {
+    let Some(forwarder) = forwarder_binary() else {
+        return;
+    };
     let uid = current_uid();
     let daemon = DaemonProcess::start(&[(uid, AGENT_CLIENT_ID)], seed_trusted_client);
 
-    let mut child = Command::new(forwarder_binary())
+    let mut child = Command::new(forwarder)
         .arg("--socket")
         .arg(daemon.socket_path())
         .arg("--dev")
