@@ -50,7 +50,7 @@ fn agent(uid: u32, client_id: &str) -> String {
 }
 
 fn config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
-    let mut body = format!("operator_uid = {operator_uid}\n\n");
+    let mut body = format!("operator_uid = {operator_uid}\nagents_group = \"root\"\n\n");
     for (uid, client_id) in agents {
         body.push_str(&agent(*uid, client_id));
     }
@@ -191,6 +191,227 @@ fn one_client_id_on_two_uids_is_refused() {
 }
 
 #[test]
+fn a_connection_cap_of_zero_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[limits]\nmax_connections_per_uid = 0\n\n[[agents]]\nuid = {}\n\
+         client_id = \"agent\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("a cap of zero would refuse every agent the configuration registers");
+
+    assert!(
+        matches!(error, DaemonStartupError::ZeroConnectionCap),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("max_connections_per_uid"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_idle_timeout_of_zero_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[limits]\nidle_timeout_seconds = 0\n\n[[agents]]\nuid = {}\n\
+         client_id = \"agent\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("an idle timeout of zero would cut every connection immediately");
+
+    assert!(
+        matches!(error, DaemonStartupError::ZeroIdleTimeout),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("idle_timeout_seconds"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_agent_uid_of_zero_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[[agents]]\nuid = 0\nclient_id = \"root-agent\"\n",
+        other_uid(daemon)
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("root is not an agent user: nothing separates it from the daemon or the host");
+
+    assert!(
+        matches!(error, DaemonStartupError::AgentUidIsRoot),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("uid 0"), "{error}");
+}
+
+#[test]
+fn a_client_id_with_whitespace_inside_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[[agents]]\nuid = {}\nclient_id = \"agent one\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("a client id with whitespace reads as two identities");
+
+    match error {
+        DaemonStartupError::IdentityMap { source } => {
+            assert!(source.to_string().contains("whitespace"), "{source}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn production_requires_the_agent_socket_group() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[[agents]]\nuid = {}\nclient_id = \"agent\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("adoption must pin the group the unit gave the socket");
+
+    assert!(
+        matches!(error, DaemonStartupError::MissingAgentGroup),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("agents_group"), "{error}");
+}
+
+#[test]
+fn the_agent_group_is_pinned_as_a_name_or_a_gid() {
+    let daemon = current_uid();
+    let agent = other_uid(other_uid(daemon));
+    let operator = other_uid(daemon);
+
+    let by_name = ConfigFixture::new();
+    let settings = by_name
+        .load(&format!(
+            "operator_uid = {operator}\nagents_group = \"root\"\n\n[[agents]]\nuid = {agent}\n\
+             client_id = \"agent\"\n"
+        ))
+        .expect("a group name pins the socket group");
+    assert_eq!(
+        settings
+            .adopted_spec(current_uid())
+            .expect("production adopts with the configured group")
+            .gid(),
+        0,
+        "the group name resolves to its gid"
+    );
+
+    let by_gid = ConfigFixture::new();
+    let settings = by_gid
+        .load(&format!(
+            "operator_uid = {operator}\nagents_gid = 4242\n\n[[agents]]\nuid = {agent}\n\
+             client_id = \"agent\"\n"
+        ))
+        .expect("a gid pins the socket group");
+    assert_eq!(
+        settings
+            .adopted_spec(current_uid())
+            .expect("production adopts with the configured group")
+            .gid(),
+        4242
+    );
+}
+
+#[test]
+fn a_group_name_and_a_gid_together_are_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\nagents_group = \"root\"\nagents_gid = 42\n\n[[agents]]\nuid = {}\n\
+         client_id = \"agent\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("two spellings of the group could disagree");
+
+    assert!(
+        matches!(error, DaemonStartupError::AmbiguousAgentGroup),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_unknown_agent_group_name_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\nagents_group = \"dbflux-group-that-does-not-exist\"\n\n[[agents]]\n\
+         uid = {}\nclient_id = \"agent\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("a group that does not exist cannot be pinned");
+
+    match error {
+        DaemonStartupError::UnknownAgentGroup { source } => {
+            assert!(
+                source
+                    .to_string()
+                    .contains("dbflux-group-that-does-not-exist")
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn a_development_run_needs_no_group() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[[agents]]\nuid = {}\nclient_id = \"agent\"\n",
+        other_uid(daemon),
+        daemon
+    );
+    let path = fixture.write(&body);
+
+    let settings = DaemonSettings::load(
+        &path,
+        &DaemonMode::Development {
+            socket_directory: fixture.directory().join("sockets"),
+        },
+    )
+    .expect("the development bind sets no group");
+
+    assert!(settings.adopted_spec(current_uid()).is_none());
+}
+
+#[test]
 fn a_missing_configuration_file_is_refused() {
     let fixture = ConfigFixture::new();
 
@@ -259,8 +480,9 @@ fn the_operator_can_turn_hooks_on_explicitly() {
     let fixture = ConfigFixture::new();
     let daemon = current_uid();
     let body = format!(
-        "operator_uid = {}\n\n[limits]\nhooks = true\nmax_connections_per_uid = 5\n\
-         idle_timeout_seconds = 60\n\n[[agents]]\nuid = {}\nclient_id = \"agent\"\n",
+        "operator_uid = {}\nagents_group = \"root\"\n\n[limits]\nhooks = true\n\
+         max_connections_per_uid = 5\nidle_timeout_seconds = 60\n\n[[agents]]\nuid = {}\n\
+         client_id = \"agent\"\n",
         other_uid(daemon),
         other_uid(other_uid(daemon))
     );

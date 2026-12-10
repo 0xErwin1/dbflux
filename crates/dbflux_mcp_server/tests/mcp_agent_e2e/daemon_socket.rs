@@ -80,6 +80,7 @@ struct DaemonFixture {
     scratch: ScratchDirectory,
     socket_path: PathBuf,
     runtime: Arc<RwLock<McpRuntime>>,
+    server: DaemonServer,
     _accept_loop: tokio::task::JoinHandle<()>,
 }
 
@@ -101,6 +102,7 @@ impl DaemonFixture {
         let runtime = state.runtime.clone();
         let policy = PeerPolicy::from_identity_map(&identities);
         let server = DaemonServer::new(state, limits);
+        let accepted_by = server.clone();
 
         let accept_loop = tokio::spawn(async move {
             if let Err(error) = server.accept_peers(&listener, &policy, &identities).await {
@@ -112,6 +114,7 @@ impl DaemonFixture {
             scratch,
             socket_path,
             runtime,
+            server: accepted_by,
             _accept_loop: accept_loop,
         }
     }
@@ -319,6 +322,114 @@ async fn a_peer_outside_the_identity_map_is_refused_and_the_loop_keeps_serving()
         fixture.scratch().path().join("agent.sock"),
         fixture.socket_path(),
         "the daemon keeps its socket where socket activation put it"
+    );
+}
+
+/// A reconnect loop cannot grow the audit log without bound: within one window a
+/// uid gets a fixed allowance of refusal rows, and the rest are only counted.
+#[tokio::test]
+async fn refusals_are_audited_at_most_the_window_allowance() {
+    let uid = current_uid();
+    let refusing = if uid == 0 { 1 } else { 0 };
+    let fixture = DaemonFixture::start(
+        DaemonLimits::new(8, Duration::from_secs(30)),
+        identities_for(refusing, "somebody-else"),
+    )
+    .await;
+
+    for attempt in 1..=8 {
+        assert!(
+            is_closed_without_an_answer(fixture.socket_path()).await,
+            "attempt {attempt} is refused"
+        );
+    }
+
+    let allowance = wait_for_refusal_rows(&fixture, 5).await;
+    // Let the daemon finish whatever it was about to write, then check it stopped.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_settling = refusal_rows(&fixture).await;
+    assert_eq!(
+        allowance, 5,
+        "the window allowance bounds the rows a reconnect loop writes"
+    );
+    assert_eq!(
+        after_settling, 5,
+        "the remaining refusals are suppressed, not written"
+    );
+}
+
+/// The refusal rows written so far.
+async fn refusal_rows(fixture: &DaemonFixture) -> usize {
+    fixture
+        .audit_events()
+        .await
+        .iter()
+        .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
+        .count()
+}
+
+/// Waits until at least `expected` refusal rows exist, or the daemon has stopped
+/// writing them at `expected`.
+async fn wait_for_refusal_rows(fixture: &DaemonFixture, expected: usize) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rows = refusal_rows(fixture).await;
+        if rows >= expected || tokio::time::Instant::now() >= deadline {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The counts a reconnect loop pushed past the allowance are not lost when the
+/// loop stops: one aggregated row says how many, and over which window.
+#[tokio::test]
+async fn stopping_the_accept_loop_reports_the_refusals_it_suppressed() {
+    let uid = current_uid();
+    let refusing = if uid == 0 { 1 } else { 0 };
+    let fixture = DaemonFixture::start(
+        DaemonLimits::new(8, Duration::from_secs(30)),
+        identities_for(refusing, "somebody-else"),
+    )
+    .await;
+
+    for _ in 0..8 {
+        assert!(is_closed_without_an_answer(fixture.socket_path()).await);
+    }
+    assert_eq!(
+        wait_for_refusal_rows(&fixture, 5).await,
+        5,
+        "the allowance wrote five rows"
+    );
+
+    fixture.server.flush_refusals(fixture.socket_path()).await;
+
+    let summaries: Vec<String> = fixture
+        .audit_events()
+        .await
+        .iter()
+        .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
+        .filter_map(|event| event.summary.clone())
+        .collect();
+    let flushed: Vec<&String> = summaries
+        .iter()
+        .filter(|summary| summary.contains("Suppressed"))
+        .collect();
+    assert_eq!(
+        flushed.len(),
+        1,
+        "the three refusals past the allowance are reported once: {summaries:?}"
+    );
+    assert!(flushed[0].contains("Suppressed 3"), "{}", flushed[0]);
+    assert!(
+        flushed[0].matches("T").count() >= 2,
+        "the row carries the window's start and end: {}",
+        flushed[0]
+    );
+    assert!(
+        !flushed[0].contains("the last audit window"),
+        "{}",
+        flushed[0]
     );
 }
 

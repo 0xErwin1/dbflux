@@ -206,6 +206,11 @@ impl AdoptedSocketSpec {
             gid,
         }
     }
+
+    /// The group the unit must have given the socket.
+    pub fn gid(&self) -> u32 {
+        self.gid
+    }
 }
 
 /// Adopts the listening socket systemd created for a daemon channel (C10).

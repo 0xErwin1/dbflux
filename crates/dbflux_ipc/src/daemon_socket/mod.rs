@@ -61,16 +61,19 @@
 mod activation;
 mod directory;
 mod error;
+mod group;
 mod identity;
 mod listener;
 mod peer;
 
 pub use activation::{
-    AGENT_SOCKET_NAME, FIRST_INHERITED_FD, InheritedSockets, inherited_sockets,
-    take_inherited_agent_listener,
+    ACTIVATION_VARIABLES, AGENT_SOCKET_NAME, FIRST_INHERITED_FD, InheritedSockets,
+    clear_activation_environment, clear_activation_variables, inherited_sockets,
+    prepare_inherited_fds, take_inherited_agent_listener,
 };
 pub use directory::{SocketDirectory, SocketDirectoryPolicy, verify_socket_directory};
 pub use error::DaemonSocketError;
+pub use group::resolve_group_gid;
 pub use identity::UidIdentityMap;
 pub use listener::{
     AdoptedSocketSpec, DaemonListener, DaemonSocketOptions, SOCKET_DIRECTORY_MODE,

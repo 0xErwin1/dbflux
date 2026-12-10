@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 mod core_flows;
+mod daemon_isolation;
 mod daemon_socket;
 mod default_method_contracts;
 mod not_found_hints;
@@ -44,6 +45,7 @@ mod select_data_column_check;
 mod select_data_joins;
 mod select_data_pseudo_columns;
 mod sqlite_name_resolution;
+mod t3a_probes;
 mod wait_for_approval;
 
 /// Actor id every call in this file runs as.
