@@ -460,3 +460,16 @@ fn repeated_bearer_words_without_a_token_are_kept() {
 
     assert_eq!(redact_text(&text), text);
 }
+
+/// Pins the documented limits in docs/CONNECTION_DIAGNOSTICS.md.
+#[test]
+fn documented_redaction_limits_hold() {
+    assert_eq!(
+        redact_text(r#""password (primary)"=hunter2"#),
+        r#""password (primary)"=hunter2"#
+    );
+    assert_eq!(
+        redact_text("bearer abc123!secret"),
+        "bearer [REDACTED]!secret"
+    );
+}

@@ -71,9 +71,9 @@
 **复制为 Markdown** 会把报告以 Markdown 形式放到剪贴板。脱敏只是尽力而为。DBFlux 会把以下内容替换为 `[REDACTED]`：
 
 - URI 中的密码（`scheme://user:password@host`）；
-- 键名包含 `password`、`passwd`、`pwd`、`secret`、`token`、`api_key`、`access_key`、`private_key` 或 `credential` 的 `key=value` 或 `key: value` 键值对的值，分隔符两侧有无空格、值有无引号均可，包括嵌套在被保留的带引号值中的键值对。用逗号与前一个键值对相连的键值对属于前者的值，不会被检查：在 `dsn='host=db,password=x'` 中，`password=x` 会保留。键名本身也可以带引号，如 `{"authToken":"x"}` 或 `'token'='x'`；
+- 键名包含 `password`、`passwd`、`pwd`、`secret`、`token`、`api_key`、`access_key`、`private_key` 或 `credential` 的 `key=value` 或 `key: value` 键值对的值，分隔符两侧有无空格、值有无引号均可，包括嵌套在被保留的带引号值中的键值对。用逗号与前一个键值对相连的键值对属于前者的值，不会被检查：在 `dsn='host=db,password=x'` 中，`password=x` 会保留。键名本身也可以带引号，如 `{"authToken":"x"}` 或 `'token'='x'`。只有由字母、数字、`_`、`-` 和 `.` 组成的键名才会被识别：在 `"password (primary)"=hunter2` 中，键名含有空格和括号，因此该值会保留；
 - 以 `Bearer`、`Basic`、`Digest`、`Negotiate` 或 `NTLM` 开头的 `Authorization` 或 `Proxy-Authorization` 请求头的值（到行尾）；
-- 单独的 `Bearer` 之后的令牌，条件是它含有数字或 `- . _ ~ + / =` 之一，或长度至少为 20 个字符。该检查只作用于由字母、数字和 `- . _ ~ + / =` 组成的第一段连续字符：在 `bearer ab!cd1234` 中只检查 `ab`，因此该值会保留。"bearer of bad news" 这类仅含字母的短词也会保留。
+- 单独的 `Bearer` 之后的令牌，条件是它含有数字或 `- . _ ~ + / =` 之一，或长度至少为 20 个字符。该检查只作用于由字母、数字和 `- . _ ~ + / =` 组成的第一段连续字符：在 `bearer ab!cd1234` 中只检查 `ab`，因此该值会保留。只有这第一段会被替换，其余部分可能仍然可见：`bearer abc123!secret` 会变成 `bearer [REDACTED]!secret`。"bearer of bad news" 这类仅含字母的短词也会保留。
 
 不带引号的值在空白、`;` 或后面跟着新的 `key=` 键值对的 `&` 处结束。DBFlux 无法知道含空格且不带引号的值在哪里结束：在 `password=correct horse` 中只有 `correct` 会被替换，`horse` 会保留。值内部的 `&`（如 `password=alpha&omega`）属于该值的一部分。
 

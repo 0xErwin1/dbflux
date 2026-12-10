@@ -71,9 +71,9 @@
 **Markdown으로 복사**은 보고서를 Markdown으로 클립보드에 넣습니다. 가림 처리는 최선의 노력입니다. DBFlux는 다음을 `[REDACTED]`로 바꿉니다.
 
 - URI의 비밀번호(`scheme://user:password@host`)
-- 키에 `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key`, `credential` 중 하나가 들어 있는 `key=value` 또는 `key: value` 쌍의 값. 구분자 주위의 공백이나 따옴표 유무와 관계없이, 유지되는 따옴표 값 안에 중첩된 쌍도 포함합니다. 쉼표로 앞의 쌍에 이어진 쌍은 그 쌍의 값의 일부로 취급되어 검사하지 않습니다. `dsn='host=db,password=x'`에서 `password=x`는 그대로 남습니다. 키 자체가 `{"authToken":"x"}`나 `'token'='x'`처럼 따옴표로 묶여 있어도 됩니다.
+- 키에 `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key`, `credential` 중 하나가 들어 있는 `key=value` 또는 `key: value` 쌍의 값. 구분자 주위의 공백이나 따옴표 유무와 관계없이, 유지되는 따옴표 값 안에 중첩된 쌍도 포함합니다. 쉼표로 앞의 쌍에 이어진 쌍은 그 쌍의 값의 일부로 취급되어 검사하지 않습니다. `dsn='host=db,password=x'`에서 `password=x`는 그대로 남습니다. 키 자체가 `{"authToken":"x"}`나 `'token'='x'`처럼 따옴표로 묶여 있어도 됩니다. 키는 문자, 숫자, `_`, `-`, `.`로만 이루어진 경우에만 인식됩니다. `"password (primary)"=hunter2`에서는 키에 공백과 괄호가 있으므로 값이 그대로 남습니다.
 - `Bearer`, `Basic`, `Digest`, `Negotiate`, `NTLM`으로 시작하는 `Authorization` 또는 `Proxy-Authorization` 헤더의 값(줄 끝까지).
-- 단독 `Bearer` 뒤의 토큰. 숫자나 `- . _ ~ + / =` 중 하나를 포함하거나 20자 이상인 경우입니다. 이 검사는 문자, 숫자, `- . _ ~ + / =`로 이루어진 첫 번째 연속 구간에만 적용됩니다. `bearer ab!cd1234`에서는 `ab`만 검사하므로 값이 그대로 남습니다. "bearer of bad news" 같은 짧은 알파벳 단어는 그대로 둡니다.
+- 단독 `Bearer` 뒤의 토큰. 숫자나 `- . _ ~ + / =` 중 하나를 포함하거나 20자 이상인 경우입니다. 이 검사는 문자, 숫자, `- . _ ~ + / =`로 이루어진 첫 번째 연속 구간에만 적용됩니다. `bearer ab!cd1234`에서는 `ab`만 검사하므로 값이 그대로 남습니다. 첫 번째 연속 구간만 대체되므로 나머지는 보일 수 있습니다. `bearer abc123!secret`은 `bearer [REDACTED]!secret`이 됩니다. "bearer of bad news" 같은 짧은 알파벳 단어는 그대로 둡니다.
 
 따옴표 없는 값은 공백, `;`, 또는 새 `key=` 쌍이 뒤따르는 `&`에서 끝납니다. 공백이 들어 있는 따옴표 없는 값이 어디서 끝나는지 DBFlux는 알 수 없으므로, `password=correct horse`에서는 `correct`만 바뀌고 `horse`는 남습니다. `password=alpha&omega`처럼 값 안의 `&`는 값의 일부입니다.
 
