@@ -1,0 +1,352 @@
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+/// Every refusal of the daemon socket layer names the path and the problem it
+/// found, so a caller can log or audit it without reconstructing the reason.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DaemonSocketError {
+    SocketDirectoryMissing {
+        path: PathBuf,
+        source: io::Error,
+    },
+    SocketDirectoryUnreadable {
+        path: PathBuf,
+        source: io::Error,
+    },
+    SocketDirectoryIsSymlink {
+        path: PathBuf,
+    },
+    SocketDirectoryNotADirectory {
+        path: PathBuf,
+    },
+    SocketDirectoryAccessibleByGroupOrOthers {
+        path: PathBuf,
+        mode: u32,
+    },
+    SocketDirectoryOwnerNotAllowed {
+        path: PathBuf,
+        owner_uid: u32,
+        allowed_uids: BTreeSet<u32>,
+    },
+    InvalidSocketName {
+        name: String,
+        problem: &'static str,
+    },
+    SocketPathOccupied {
+        path: PathBuf,
+        occupied_by: &'static str,
+    },
+    SocketPathUnreadable {
+        path: PathBuf,
+        source: io::Error,
+    },
+    SocketPathProbeFailed {
+        path: PathBuf,
+        source: io::Error,
+    },
+    SocketInUse {
+        path: PathBuf,
+    },
+    StaleSocketOwnerNotExpected {
+        path: PathBuf,
+        owner_uid: u32,
+        expected_uid: u32,
+    },
+    StaleSocketRemovalFailed {
+        path: PathBuf,
+        source: io::Error,
+    },
+    SocketBindFailed {
+        path: PathBuf,
+        source: io::Error,
+    },
+    SocketModeFailed {
+        path: PathBuf,
+        mode: u32,
+        source: io::Error,
+    },
+    SocketGroupChangeFailed {
+        path: PathBuf,
+        gid: u32,
+        source: io::Error,
+    },
+    AdoptedSocketMissing {
+        path: PathBuf,
+    },
+    AdoptedSocketNotASocket {
+        path: PathBuf,
+        actual: &'static str,
+    },
+    AdoptedSocketOwnerMismatch {
+        path: PathBuf,
+        expected_uid: u32,
+        actual_uid: u32,
+    },
+    AdoptedSocketGroupMismatch {
+        path: PathBuf,
+        expected_gid: u32,
+        actual_gid: u32,
+    },
+    AdoptedSocketModeMismatch {
+        path: PathBuf,
+        expected_mode: u32,
+        actual_mode: u32,
+    },
+    AdoptedSocketPathMismatch {
+        path: PathBuf,
+        listener_path: Option<PathBuf>,
+    },
+    AdoptedSocketSetupFailed {
+        path: PathBuf,
+        source: io::Error,
+    },
+    AcceptFailed {
+        path: PathBuf,
+        source: io::Error,
+    },
+    PeerCredentialsUnavailable {
+        path: PathBuf,
+        source: io::Error,
+    },
+    ServerUidMismatch {
+        path: PathBuf,
+        expected_uid: u32,
+        actual_uid: u32,
+    },
+    ConnectFailed {
+        path: PathBuf,
+        source: io::Error,
+    },
+    DuplicateUid {
+        uid: u32,
+    },
+    DuplicateClientId {
+        client_id: String,
+    },
+    InvalidClientId {
+        client_id: String,
+        problem: &'static str,
+    },
+    UnknownUid {
+        uid: u32,
+    },
+}
+
+impl fmt::Display for DaemonSocketError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SocketDirectoryMissing { path, source } => write!(
+                formatter,
+                "socket directory {} must exist: {source}",
+                path.display()
+            ),
+            Self::SocketDirectoryUnreadable { path, source } => write!(
+                formatter,
+                "cannot read socket directory {}: {source}",
+                path.display()
+            ),
+            Self::SocketDirectoryIsSymlink { path } => write!(
+                formatter,
+                "socket directory {} is a symlink, which is refused",
+                path.display()
+            ),
+            Self::SocketDirectoryNotADirectory { path } => write!(
+                formatter,
+                "socket directory {} is not a directory",
+                path.display()
+            ),
+            Self::SocketDirectoryAccessibleByGroupOrOthers { path, mode } => write!(
+                formatter,
+                "socket directory {} has mode {mode:04o}, which grants read or write access to \
+                 group or others",
+                path.display()
+            ),
+            Self::SocketDirectoryOwnerNotAllowed {
+                path,
+                owner_uid,
+                allowed_uids,
+            } => write!(
+                formatter,
+                "socket directory {} is owned by uid {owner_uid}, which is not one of \
+                 {allowed_uids:?}",
+                path.display()
+            ),
+            Self::InvalidSocketName { name, problem } => {
+                write!(formatter, "invalid socket name '{name}': {problem}")
+            }
+            Self::SocketPathOccupied { path, occupied_by } => write!(
+                formatter,
+                "socket path {} is already occupied by {occupied_by}, which is never removed",
+                path.display()
+            ),
+            Self::SocketPathUnreadable { path, source } => write!(
+                formatter,
+                "cannot inspect socket path {}: {source}",
+                path.display()
+            ),
+            Self::SocketPathProbeFailed { path, source } => write!(
+                formatter,
+                "cannot tell whether the socket at {} is still in use: {source}",
+                path.display()
+            ),
+            Self::SocketInUse { path } => write!(
+                formatter,
+                "the socket at {} is still in use by a live listener, so it is left in place",
+                path.display()
+            ),
+            Self::StaleSocketOwnerNotExpected {
+                path,
+                owner_uid,
+                expected_uid,
+            } => write!(
+                formatter,
+                "stale socket {} is owned by uid {owner_uid} instead of uid {expected_uid}, \
+                 so it is left in place",
+                path.display()
+            ),
+            Self::StaleSocketRemovalFailed { path, source } => write!(
+                formatter,
+                "cannot remove stale socket {}: {source}",
+                path.display()
+            ),
+            Self::SocketBindFailed { path, source } => {
+                write!(formatter, "cannot bind socket {}: {source}", path.display())
+            }
+            Self::SocketModeFailed { path, mode, source } => write!(
+                formatter,
+                "cannot set mode {mode:04o} on socket {}: {source}",
+                path.display()
+            ),
+            Self::SocketGroupChangeFailed { path, gid, source } => write!(
+                formatter,
+                "cannot give socket {} to group {gid}: {source}",
+                path.display()
+            ),
+            Self::AdoptedSocketMissing { path } => write!(
+                formatter,
+                "cannot adopt an inherited listener: {} does not exist",
+                path.display()
+            ),
+            Self::AdoptedSocketNotASocket { path, actual } => write!(
+                formatter,
+                "cannot adopt an inherited listener: {} is {actual}, not a socket",
+                path.display()
+            ),
+            Self::AdoptedSocketOwnerMismatch {
+                path,
+                expected_uid,
+                actual_uid,
+            } => write!(
+                formatter,
+                "cannot adopt {}: expected owner uid {expected_uid} but the socket is owned by \
+                 uid {actual_uid}",
+                path.display()
+            ),
+            Self::AdoptedSocketGroupMismatch {
+                path,
+                expected_gid,
+                actual_gid,
+            } => write!(
+                formatter,
+                "cannot adopt {}: expected group {expected_gid} but the socket belongs to group \
+                 {actual_gid}",
+                path.display()
+            ),
+            Self::AdoptedSocketModeMismatch {
+                path,
+                expected_mode,
+                actual_mode,
+            } => write!(
+                formatter,
+                "cannot adopt {}: expected mode {expected_mode:04o} but the socket has mode \
+                 {actual_mode:04o}",
+                path.display()
+            ),
+            Self::AdoptedSocketPathMismatch {
+                path,
+                listener_path,
+            } => match listener_path {
+                Some(listener_path) => write!(
+                    formatter,
+                    "cannot adopt the inherited listener: it is bound to {} instead of {}",
+                    listener_path.display(),
+                    path.display()
+                ),
+                None => write!(
+                    formatter,
+                    "cannot adopt the inherited listener: it is not bound to a filesystem path, \
+                     so it cannot be {}",
+                    path.display()
+                ),
+            },
+            Self::AdoptedSocketSetupFailed { path, source } => write!(
+                formatter,
+                "cannot hand the adopted socket {} to the runtime: {source}",
+                path.display()
+            ),
+            Self::AcceptFailed { path, source } => write!(
+                formatter,
+                "cannot accept a connection on socket {}: {source}",
+                path.display()
+            ),
+            Self::PeerCredentialsUnavailable { path, source } => write!(
+                formatter,
+                "cannot read the peer credentials of socket {}: {source}",
+                path.display()
+            ),
+            Self::ServerUidMismatch {
+                path,
+                expected_uid,
+                actual_uid,
+            } => write!(
+                formatter,
+                "refused server on socket {}: expected uid {expected_uid} but the peer is uid \
+                 {actual_uid}",
+                path.display()
+            ),
+            Self::ConnectFailed { path, source } => write!(
+                formatter,
+                "cannot connect to socket {}: {source}",
+                path.display()
+            ),
+            Self::DuplicateUid { uid } => write!(
+                formatter,
+                "uid {uid} is mapped to more than one client id, which is refused"
+            ),
+            Self::DuplicateClientId { client_id } => write!(
+                formatter,
+                "client id '{client_id}' is mapped to more than one uid, which is refused"
+            ),
+            Self::InvalidClientId { client_id, problem } => {
+                write!(formatter, "invalid client id '{client_id}': {problem}")
+            }
+            Self::UnknownUid { uid } => {
+                write!(formatter, "uid {uid} has no registered client id")
+            }
+        }
+    }
+}
+
+impl Error for DaemonSocketError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::SocketDirectoryMissing { source, .. }
+            | Self::SocketDirectoryUnreadable { source, .. }
+            | Self::SocketPathUnreadable { source, .. }
+            | Self::SocketPathProbeFailed { source, .. }
+            | Self::StaleSocketRemovalFailed { source, .. }
+            | Self::SocketBindFailed { source, .. }
+            | Self::SocketModeFailed { source, .. }
+            | Self::SocketGroupChangeFailed { source, .. }
+            | Self::AdoptedSocketSetupFailed { source, .. }
+            | Self::AcceptFailed { source, .. }
+            | Self::PeerCredentialsUnavailable { source, .. }
+            | Self::ConnectFailed { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

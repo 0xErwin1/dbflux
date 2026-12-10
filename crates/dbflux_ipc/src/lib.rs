@@ -3,6 +3,8 @@ pub mod audit;
 pub mod auth;
 pub mod auth_provider_client;
 pub mod auth_provider_protocol;
+#[cfg(unix)]
+pub mod daemon_socket;
 pub mod driver_protocol;
 pub mod envelope;
 pub mod framing;
