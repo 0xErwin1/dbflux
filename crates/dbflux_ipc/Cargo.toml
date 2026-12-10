@@ -26,6 +26,11 @@ serde_json.workspace = true
 secrecy = "0.10"
 async-trait = { workspace = true }
 log.workspace = true
+# `SO_TYPE`/`SO_ACCEPTCONN` of an adopted descriptor and the process uid have no
+# `std` API. The workspace's `libc` is already in this crate's dependency tree
+# through `dbflux_core`; declaring it here is the direct dependency the safety
+# comments name (advisory A1 of the T2 verify).
+libc = "0.2"
 
 [dev-dependencies]
 futures = "0.3"

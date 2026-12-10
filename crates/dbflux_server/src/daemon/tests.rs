@@ -1,0 +1,310 @@
+//! Startup refusals of the daemon (C2', C4, C10).
+//!
+//! Every case here is a configuration an operator could write and the daemon must
+//! not accept. What is observable is the typed refusal, its message, and — for a
+//! run that is refused — that nothing was created: no socket in the development
+//! directory and no contact with `dbflux.db`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dbflux_ipc::daemon_socket::current_uid;
+
+use super::config::{
+    DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_CONNECTIONS_PER_UID, DaemonMode, DaemonSettings,
+    DaemonStartupError,
+};
+use super::{DaemonError, run};
+use crate::args::DaemonArgs;
+
+/// A configuration file the test owns.
+struct ConfigFixture {
+    directory: tempfile::TempDir,
+}
+
+impl ConfigFixture {
+    fn new() -> Self {
+        Self {
+            directory: tempfile::tempdir().expect("create the configuration directory"),
+        }
+    }
+
+    fn directory(&self) -> &Path {
+        self.directory.path()
+    }
+
+    /// Writes `body` as the daemon configuration and returns its path.
+    fn write(&self, body: &str) -> PathBuf {
+        let path = self.directory().join("daemon.toml");
+        fs::write(&path, body).expect("write the daemon configuration");
+        path
+    }
+
+    fn load(&self, body: &str) -> Result<DaemonSettings, DaemonStartupError> {
+        DaemonSettings::load(&self.write(body), &DaemonMode::SocketActivated)
+    }
+}
+
+fn agent(uid: u32, client_id: &str) -> String {
+    format!("[[agents]]\nuid = {uid}\nclient_id = \"{client_id}\"\n")
+}
+
+fn config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
+    let mut body = format!("operator_uid = {operator_uid}\n\n");
+    for (uid, client_id) in agents {
+        body.push_str(&agent(*uid, client_id));
+    }
+    body
+}
+
+/// An uid that is not the daemon's and not used by these tests as the operator.
+fn other_uid(base: u32) -> u32 {
+    if base == u32::MAX { base - 1 } else { base + 1 }
+}
+
+#[test]
+fn an_empty_identity_map_is_refused() {
+    let fixture = ConfigFixture::new();
+
+    let error = fixture
+        .load(&format!("operator_uid = {}\n", other_uid(current_uid())))
+        .expect_err("a daemon with no agent uid could never serve anyone");
+
+    assert!(matches!(error, DaemonStartupError::EmptyIdentityMap));
+    assert!(error.to_string().contains("maps no agent uid"), "{error}");
+}
+
+#[test]
+fn an_agent_uid_that_is_the_operator_is_refused() {
+    let fixture = ConfigFixture::new();
+    let operator = other_uid(current_uid());
+
+    let error = fixture
+        .load(&config_with_agents(
+            operator,
+            &[(operator, "agent-that-is-the-operator")],
+        ))
+        .expect_err("an agent must never be able to act as the operator");
+
+    assert!(
+        matches!(error, DaemonStartupError::AgentUidIsOperatorUid { uid } if uid == operator),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("operator uid"), "{error}");
+}
+
+#[test]
+fn an_agent_uid_that_is_the_daemon_is_refused_in_production() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+
+    let error = fixture
+        .load(&config_with_agents(
+            other_uid(daemon),
+            &[(daemon, "agent-that-is-the-daemon")],
+        ))
+        .expect_err("an agent that runs as the daemon is not separated from it");
+
+    assert!(
+        matches!(error, DaemonStartupError::AgentUidIsDaemonUid { uid } if uid == daemon),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("daemon's own uid"), "{error}");
+}
+
+#[test]
+fn a_development_run_accepts_an_agent_that_is_the_calling_user() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = config_with_agents(other_uid(daemon), &[(daemon, "dev-agent")]);
+    let path = fixture.write(&body);
+    let directory = fixture.directory().join("sockets");
+
+    let settings = DaemonSettings::load(
+        &path,
+        &DaemonMode::Development {
+            socket_directory: directory.clone(),
+        },
+    )
+    .expect("a development machine has one user, so the daemon accepts its own uid");
+
+    assert_eq!(
+        settings
+            .identities()
+            .client_id_for(daemon)
+            .expect("the development agent uid is mapped"),
+        "dev-agent"
+    );
+    assert_eq!(
+        settings.socket_directory(),
+        directory,
+        "the development directory overrides the configured one"
+    );
+}
+
+#[test]
+fn two_agent_entries_on_one_uid_are_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let shared = other_uid(other_uid(daemon));
+
+    let error = fixture
+        .load(&config_with_agents(
+            other_uid(daemon),
+            &[(shared, "first-agent"), (shared, "second-agent")],
+        ))
+        .expect_err("one uid must stand for exactly one client id");
+
+    match error {
+        DaemonStartupError::IdentityMap { source } => {
+            assert!(
+                source.to_string().contains("more than one client id"),
+                "{source}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn one_client_id_on_two_uids_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let first = other_uid(other_uid(daemon));
+
+    let error = fixture
+        .load(&config_with_agents(
+            other_uid(daemon),
+            &[
+                (first, "shared-client"),
+                (other_uid(first), "shared-client"),
+            ],
+        ))
+        .expect_err("two agent users must never be one client");
+
+    match error {
+        DaemonStartupError::IdentityMap { source } => {
+            assert!(source.to_string().contains("more than one uid"), "{source}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_configuration_file_is_refused() {
+    let fixture = ConfigFixture::new();
+
+    let error = DaemonSettings::load(
+        &fixture.directory().join("absent.toml"),
+        &DaemonMode::SocketActivated,
+    )
+    .expect_err("the daemon cannot invent an identity map");
+
+    assert!(matches!(error, DaemonStartupError::ConfigUnreadable { .. }));
+}
+
+#[test]
+fn an_unknown_configuration_key_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[[agents]]\nuid = {}\nclient_id = \"agent\"\nhooks_enabled = true\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("a misspelled key must not be ignored");
+
+    assert!(
+        matches!(error, DaemonStartupError::ConfigInvalid { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("hooks_enabled"), "{error}");
+}
+
+#[test]
+fn hooks_are_off_and_the_limits_are_small_unless_the_operator_says_otherwise() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+
+    let settings = fixture
+        .load(&config_with_agents(
+            other_uid(daemon),
+            &[(other_uid(other_uid(daemon)), "agent")],
+        ))
+        .expect("a valid configuration");
+
+    assert!(
+        !settings.hooks_enabled(),
+        "hooks are commands, so daemon mode runs none by default"
+    );
+    assert_eq!(
+        settings.limits().max_connections_per_uid(),
+        DEFAULT_MAX_CONNECTIONS_PER_UID
+    );
+    assert_eq!(
+        settings.limits().idle_timeout(),
+        std::time::Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECONDS)
+    );
+    assert_eq!(
+        settings.socket_directory(),
+        Path::new(super::config::DEFAULT_SOCKET_DIRECTORY)
+    );
+}
+
+#[test]
+fn the_operator_can_turn_hooks_on_explicitly() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[limits]\nhooks = true\nmax_connections_per_uid = 5\n\
+         idle_timeout_seconds = 60\n\n[[agents]]\nuid = {}\nclient_id = \"agent\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let settings = fixture.load(&body).expect("a valid configuration");
+
+    assert!(settings.hooks_enabled());
+    assert_eq!(settings.limits().max_connections_per_uid(), 5);
+    assert_eq!(
+        settings.limits().idle_timeout(),
+        std::time::Duration::from_secs(60)
+    );
+}
+
+#[test]
+fn a_refused_configuration_binds_no_socket() {
+    let fixture = ConfigFixture::new();
+    let config = fixture.write(&format!("operator_uid = {}\n", other_uid(current_uid())));
+    let sockets = fixture.directory().join("sockets");
+    fs::create_dir(&sockets).expect("create the development socket directory");
+    fs::set_permissions(
+        &sockets,
+        std::os::unix::fs::PermissionsExt::from_mode(0o711),
+    )
+    .expect("the socket directory mode of C10'");
+
+    let error = run(DaemonArgs {
+        config,
+        dev_bind: Some(sockets.clone()),
+    })
+    .expect_err("an empty identity map must refuse to start");
+
+    assert!(
+        matches!(
+            error,
+            DaemonError::Startup(DaemonStartupError::EmptyIdentityMap)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&sockets)
+            .expect("read the development socket directory")
+            .count(),
+        0,
+        "a refused start must not bind a socket"
+    );
+}

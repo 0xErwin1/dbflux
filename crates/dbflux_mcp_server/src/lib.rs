@@ -1,6 +1,7 @@
 mod app_control;
 pub mod approvals_watch;
 pub mod connection_cache;
+pub mod daemon;
 mod error_messages;
 mod execution;
 pub mod governance;

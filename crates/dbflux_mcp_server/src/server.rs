@@ -786,6 +786,19 @@ async fn validate_connection_hook_phase(
         return Ok(Vec::new());
     }
 
+    // A hook is a command. Daemon mode runs none unless the operator enables
+    // them (M7), and the refusal names the profile and the phase so an operator
+    // who expected the hook to run can see why it did not.
+    if !state.hooks_enabled {
+        return Err(format!(
+            "{} hooks are disabled for this server: profile '{}' has {} configured hook(s) that \
+             will not run",
+            phase.label(),
+            profile.name,
+            configured_hooks.len()
+        ));
+    }
+
     if let Some((index, _)) = configured_hooks
         .iter()
         .enumerate()
@@ -2285,6 +2298,7 @@ mod tests {
 
     #[cfg(feature = "aws")]
     mod access;
+    mod daemon_hooks;
     mod execution_cancellation;
     mod shutdown;
 
@@ -2539,6 +2553,7 @@ mod tests {
             detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
             secret_manager: Arc::new(dbflux_core::SecretManager::new(secret_store)),
             mcp_enabled_by_default: true,
+            hooks_enabled: true,
             profile_store_path: None,
         }
     }

@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -783,6 +784,214 @@ async fn adopt_refuses_a_listener_bound_to_another_path() {
         fs::symlink_metadata(&agents_path).is_ok() && fs::symlink_metadata(&operator_path).is_ok(),
         "adopt must not remove either socket file"
     );
+}
+
+// --- descriptor kind of the adopted socket (A1) ----------------------------
+
+/// A raw socket of the requested kind, owned by this test.
+///
+/// `adopt_daemon_listener` takes a `StdUnixListener`, so a descriptor that is not
+/// a listening stream can only be handed in through `FromRawFd`. The adoption
+/// path decides on `SO_TYPE` and `SO_ACCEPTCONN` before it touches the
+/// descriptor in any other way, and a refused descriptor is only closed, never
+/// accepted on.
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `socket` and `FromRawFd` are the only way to hand a \
+              non-listening descriptor to the adoption path this test must refuse"
+)]
+fn raw_socket(socket_type: libc::c_int) -> StdUnixListener {
+    // SAFETY: `socket` has no preconditions but the constants it is given, and
+    // the returned descriptor is owned by the returned listener.
+    let descriptor = unsafe { libc::socket(libc::AF_UNIX, socket_type, 0) };
+    assert!(descriptor >= 0, "create a raw unix socket");
+    // SAFETY: `descriptor` is a fresh unix socket this test owns; moving it into
+    // `StdUnixListener` makes the listener close it exactly once.
+    unsafe { StdUnixListener::from_raw_fd(descriptor) }
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_descriptor_that_is_not_a_stream_socket() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+
+    let error = adopt_daemon_listener(
+        raw_socket(libc::SOCK_DGRAM),
+        &directory,
+        &adopted_spec(&scratch),
+    )
+    .await
+    .expect_err("adopt must refuse a datagram descriptor");
+
+    match error {
+        DaemonSocketError::AdoptedSocketNotStream { path, socket_type } => {
+            assert_eq!(path, scratch.join("agents.sock"));
+            assert_eq!(socket_type, libc::SOCK_DGRAM);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        scratch.entries(),
+        Vec::<PathBuf>::new(),
+        "a refused descriptor must not create a socket file"
+    );
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_stream_socket_that_is_not_listening() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+
+    let error = adopt_daemon_listener(
+        raw_socket(libc::SOCK_STREAM),
+        &directory,
+        &adopted_spec(&scratch),
+    )
+    .await
+    .expect_err("adopt must refuse a stream socket that is not listening");
+
+    match error {
+        DaemonSocketError::AdoptedSocketNotListening { path } => {
+            assert_eq!(path, scratch.join("agents.sock"));
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+// --- the descriptors systemd passed in (C10) -------------------------------
+
+const PID: u32 = 4242;
+
+fn parse_inherited(
+    descriptors: Option<&str>,
+    pid: Option<&str>,
+    names: Option<&str>,
+) -> Result<InheritedSockets, DaemonSocketError> {
+    InheritedSockets::parse(descriptors, pid, names, PID)
+}
+
+#[test]
+fn inherited_sockets_are_selected_by_their_systemd_name() {
+    let sockets = parse_inherited(Some("2"), Some("4242"), Some("operator:agent"))
+        .expect("two named descriptors");
+
+    assert_eq!(
+        sockets.names(),
+        ["operator".to_string(), "agent".to_string()]
+    );
+    assert_eq!(sockets.descriptor("operator").expect("operator"), 3);
+    assert_eq!(sockets.descriptor("agent").expect("agent"), 4);
+}
+
+#[test]
+fn inherited_sockets_refuse_a_listen_pid_that_is_another_process() {
+    let error = parse_inherited(Some("1"), Some("1"), Some("agent"))
+        .expect_err("a descriptor set of another process must be refused");
+
+    match error {
+        DaemonSocketError::ListenPidMismatch {
+            listen_pid,
+            process_pid,
+        } => {
+            assert_eq!(listen_pid, 1);
+            assert_eq!(process_pid, PID);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_a_missing_or_invalid_listen_pid() {
+    for pid in [None, Some(""), Some("not-a-pid"), Some("-1")] {
+        let error = parse_inherited(Some("1"), pid, Some("agent"))
+            .expect_err("a listener set without a usable LISTEN_PID must be refused");
+        assert!(
+            matches!(error, DaemonSocketError::ListenPidInvalid { .. }),
+            "{pid:?} gave {error}"
+        );
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_a_missing_agent_descriptor() {
+    let sockets =
+        parse_inherited(Some("1"), Some("4242"), Some("operator")).expect("one named descriptor");
+
+    let error = sockets
+        .descriptor(AGENT_SOCKET_NAME)
+        .expect_err("nothing is named agent");
+
+    match error {
+        DaemonSocketError::InheritedSocketMissing { name } => assert_eq!(name, AGENT_SOCKET_NAME),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_unnamed_descriptors() {
+    for names in [None, Some("")] {
+        let error = parse_inherited(Some("1"), Some("4242"), names)
+            .expect_err("a descriptor without a name cannot be selected");
+        assert!(
+            matches!(error, DaemonSocketError::ListenFdNamesMissing),
+            "{names:?} gave {error}"
+        );
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_a_missing_or_invalid_descriptor_count() {
+    for descriptors in [None, Some(""), Some("0"), Some("two")] {
+        let error = parse_inherited(descriptors, Some("4242"), Some("agent"))
+            .expect_err("a listener set without usable LISTEN_FDS must be refused");
+        assert!(
+            matches!(error, DaemonSocketError::ListenFdsInvalid { .. }),
+            "{descriptors:?} gave {error}"
+        );
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_names_that_do_not_match_the_descriptor_count() {
+    let error = parse_inherited(Some("2"), Some("4242"), Some("agent"))
+        .expect_err("one name cannot cover two descriptors");
+
+    match error {
+        DaemonSocketError::ListenFdNamesMismatch { descriptors, names } => {
+            assert_eq!(descriptors, 2);
+            assert_eq!(names, 1);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_a_name_that_appears_twice() {
+    let error = parse_inherited(Some("2"), Some("4242"), Some("agent:agent"))
+        .expect_err("a name that appears twice does not select one descriptor");
+
+    match error {
+        DaemonSocketError::DuplicateInheritedSocketName { name } => assert_eq!(name, "agent"),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_an_empty_name() {
+    let error = parse_inherited(Some("2"), Some("4242"), Some("agent:"))
+        .expect_err("an empty name cannot be selected");
+
+    match error {
+        DaemonSocketError::InvalidInheritedSocketName { name } => assert_eq!(name, ""),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn the_process_uid_is_the_owner_of_what_it_creates() {
+    let scratch = ScratchDirectory::create();
+
+    assert_eq!(current_uid(), scratch.current_uid());
 }
 
 // --- peer credentials (C2', C6) --------------------------------------------

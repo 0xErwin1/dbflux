@@ -6,8 +6,9 @@
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use dbflux_cli::{Cli, Command};
+use std::path::PathBuf;
 
-use super::ServerCli;
+use super::{ServerCli, ServerCommand};
 
 const BINARY: &str = "dbflux-server";
 
@@ -57,8 +58,12 @@ fn headless_invocations_parse_like_the_desktop_binary() {
 
     for invocation in invocations {
         let server = parse(invocation).expect("dbflux-server accepts the invocation");
+        let headless = server
+            .command
+            .into_headless()
+            .expect("every shared command maps to its dbflux_cli command");
         assert_eq!(
-            format!("{:?}", server.command),
+            format!("{headless:?}"),
             format!("{:?}", desktop(invocation)),
             "{invocation:?}"
         );
@@ -95,11 +100,61 @@ fn the_window_launcher_surfaces_are_rejected() {
 }
 
 #[test]
+fn the_daemon_takes_a_configuration_and_a_development_bind() {
+    let parsed = parse(&[
+        "daemon",
+        "--config",
+        "/etc/dbflux/daemon.toml",
+        "--dev-bind",
+        "/run/dbflux",
+    ])
+    .expect("dbflux-server accepts the daemon invocation");
+
+    let ServerCommand::Daemon(args) = parsed.command else {
+        panic!("the daemon is its own command");
+    };
+    assert_eq!(args.config, PathBuf::from("/etc/dbflux/daemon.toml"));
+    assert_eq!(args.dev_bind, Some(PathBuf::from("/run/dbflux")));
+}
+
+#[test]
+fn the_daemon_help_marks_development_binding_as_not_for_production() {
+    let help = ServerCli::command().render_help().to_string();
+    assert!(help.contains("daemon"), "{help}");
+
+    let daemon_help = ServerCli::command()
+        .find_subcommand_mut("daemon")
+        .expect("the daemon subcommand")
+        .render_long_help()
+        .to_string();
+
+    assert!(daemon_help.contains("--dev-bind"), "{daemon_help}");
+    assert!(
+        daemon_help.contains("NOT FOR PRODUCTION"),
+        "the development bind must say so in its help: {daemon_help}"
+    );
+    assert!(
+        daemon_help.contains("--config"),
+        "the daemon names the file it reads its identity map from: {daemon_help}"
+    );
+}
+
+#[test]
+fn a_daemon_invocation_is_not_a_dbflux_cli_command() {
+    let parsed = parse(&["daemon"]).expect("the daemon needs no arguments");
+
+    assert!(
+        parsed.command.into_headless().is_none(),
+        "the daemon is dbflux-server's own command, not the desktop binary's"
+    );
+}
+
+#[test]
 fn help_names_the_binary_and_lists_every_command() {
     let help = ServerCli::command().render_help().to_string();
 
     assert!(help.contains("dbflux-server"), "{help}");
-    for command in ["query", "run", "export", "mcp"] {
+    for command in ["daemon", "query", "run", "export", "mcp"] {
         assert!(help.contains(command), "{command} missing from: {help}");
     }
     assert!(!help.contains("--gui"), "{help}");
