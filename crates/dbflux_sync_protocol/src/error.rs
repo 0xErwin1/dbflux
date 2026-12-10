@@ -1,0 +1,116 @@
+//! The single error type of this crate. Every variant names the violated rule.
+
+use uuid::Uuid;
+
+/// A violated rule of the sync protocol.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("unknown suite id {0}")]
+    UnknownSuite(u8),
+
+    #[error("unknown device role {0}")]
+    UnknownDeviceRole(u8),
+
+    #[error("unknown key purpose {0}")]
+    UnknownKeyPurpose(u8),
+
+    #[error("invalid collection name {name:?}: it must match [a-z][a-z0-9_]{{0,63}}")]
+    InvalidCollectionName { name: String },
+
+    #[error("{what} must be {expected} bytes, got {actual}")]
+    WrongLength {
+        what: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+
+    #[error("invalid base64: {0}")]
+    InvalidBase64(#[from] base64::DecodeError),
+
+    #[error("invalid uuid {value:?}: it must be a lowercase hyphenated uuid")]
+    InvalidUuid { value: String },
+
+    #[error("a length of {len} does not fit the u32 length prefix")]
+    LengthOverflow { len: usize },
+
+    #[error("sequence number must be at least 1")]
+    SequenceZero,
+
+    #[error("the first entry must have a prev of 32 zero bytes")]
+    FirstPrevNotZero,
+
+    #[error("prev must not be 32 zero bytes after the first entry")]
+    PrevZeroAfterFirst,
+
+    #[error("a head with seq 0 is the empty feed, so its hash must be 32 zero bytes")]
+    EmptyFeedHeadHashNotZero,
+
+    #[error("{field} {value} is not below 2^53")]
+    IntegerOutOfRange { field: &'static str, value: u64 },
+
+    #[error("{field} {value} is not strictly between -2^53 and 2^53")]
+    TimestampOutOfRange { field: &'static str, value: i64 },
+
+    #[error("identity_seq must be at least 1")]
+    IdentitySeqZero,
+
+    #[error("a wrapped key must not be empty")]
+    WrappedKeyEmpty,
+
+    #[error("a commit must carry at least one record")]
+    EmptyCommit,
+
+    #[error("a commit carries {count} records, the limit is {limit}")]
+    TooManyRecords { count: usize, limit: usize },
+
+    #[error("record {collection}/{record_id} appears twice in one commit")]
+    DuplicateRecordRef { collection: String, record_id: Uuid },
+
+    #[error("a record version must be at least 1")]
+    VersionZero,
+
+    #[error("ciphertext of {len} bytes exceeds the limit of {limit}")]
+    CiphertextTooLarge { len: usize, limit: usize },
+
+    #[error("ciphertext of {len} bytes is not a 16-byte tag plus a non-zero multiple of 256 bytes")]
+    CiphertextBadLength { len: usize },
+
+    #[error("wrapped key of {len} bytes exceeds the limit of {limit}")]
+    WrappedKeyTooLarge { len: usize, limit: usize },
+
+    #[error("push carries {envelopes} record envelopes for {refs} record refs")]
+    PushRecordCountMismatch { envelopes: usize, refs: usize },
+
+    #[error("push has no record envelope for ref {collection}/{record_id}")]
+    PushMissingEnvelope { collection: String, record_id: Uuid },
+
+    #[error("record {collection}/{record_id} has version {envelope} but its ref says {reference}")]
+    PushVersionMismatch {
+        collection: String,
+        record_id: Uuid,
+        envelope: u64,
+        reference: u64,
+    },
+
+    #[error(
+        "record {collection}/{record_id} was written by device {envelope} but the commit's device is {commit}"
+    )]
+    PushDeviceMismatch {
+        collection: String,
+        record_id: Uuid,
+        envelope: Uuid,
+        commit: Uuid,
+    },
+
+    #[error("a genesis entry is only allowed at seq 1, found at seq {seq}")]
+    GenesisNotFirst { seq: u64 },
+
+    #[error("the entry at seq 1 must be a genesis entry")]
+    FirstEntryNotGenesis,
+
+    #[error("a genesis entry must be signed by the device it introduces")]
+    GenesisSignerMismatch,
+
+    #[error("the recovery signer is not allowed for {op}")]
+    RecoverySignerNotAllowed { op: &'static str },
+}
