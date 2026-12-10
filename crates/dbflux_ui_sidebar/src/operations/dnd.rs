@@ -237,6 +237,14 @@ enum DropExecutionOutcome {
         /// The driver refused to put its active database back.
         restore_error: Option<String>,
     },
+    /// The environment safety rule refused the statement after the release
+    /// step had already run. The refusal itself was reported where the rule
+    /// was read; only the task and the tree still need settling.
+    Refused {
+        release_applied: bool,
+        /// The driver refused to put its active database back.
+        restore_error: Option<String>,
+    },
 }
 
 /// Tells the user what a cancel that won after the release step left behind:
@@ -700,6 +708,34 @@ impl DropRun {
         active_release: Option<ActiveDatabaseRelease>,
         cx: &mut AsyncApp,
     ) -> DropExecutionOutcome {
+        // The rule is read again here, before the task passes its point of no
+        // return: the confirmation and the release step can outlive the gate
+        // that ran when the drop was asked for, and a rule that arrived in
+        // between refuses the statement. The refusal is reported by the gate.
+        let still_allowed = cx.update(|cx| {
+            crate::environment_write::environment_allows(
+                &self.app_state,
+                self.operation.profile_id,
+                dbflux_core::ExecutionClassification::AdminDestructive,
+                &self.operation.item_id,
+                cx,
+            )
+        });
+
+        if !still_allowed {
+            let restoration = cx
+                .background_executor()
+                .spawn(async move {
+                    undo_active_database_release(active_release, database_release_applied)
+                })
+                .await;
+
+            return DropExecutionOutcome::Refused {
+                release_applied: restoration.release_applied,
+                restore_error: restoration.error,
+            };
+        }
+
         let may_send = cx.update(|cx| {
             self.app_state.update(cx, |state, cx| {
                 let may_send = enter_drop_point_of_no_return(
@@ -763,6 +799,10 @@ impl DropRun {
                 release_applied,
                 restore_error,
             } => self.finish_cancelled(held_connection, release_applied, restore_error, cx),
+            DropExecutionOutcome::Refused {
+                release_applied,
+                restore_error,
+            } => self.finish_refused(release_applied, restore_error, cx),
         }
     }
 
@@ -842,6 +882,46 @@ impl DropRun {
         );
 
         self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.refresh_tree(cx);
+        });
+    }
+
+    /// A rule that arrived between the request and the statement refused the
+    /// drop. The refusal was already reported where the rule was read, so
+    /// here the task only fails (never as cancelled: the user asked for the
+    /// drop) and a released database connection is reported like a cancelled
+    /// drop's.
+    fn finish_refused(&self, release_applied: bool, restore_error: Option<String>, cx: &mut App) {
+        self.sidebar.update(cx, |sidebar, _cx| {
+            sidebar.clear_tracked_operation_task(self.task_id);
+        });
+
+        let details = build_drop_task_details(&self.operation.target, None);
+        let label = dbflux_i18n::t!("environment_safety.not_run_title");
+
+        self.app_state.update(cx, |state, cx| {
+            state.fail_task_with_details(self.task_id, label.to_string(), details);
+            cx.emit(AppStateChanged);
+        });
+
+        let notice = released_connection_notice(release_applied, &self.operation.target.name);
+        let restore_failed = restore_error.is_some();
+        if let (Some(message), Some(cause)) = (notice.as_ref(), restore_error) {
+            report_error(
+                UserFacingError::new(ErrorKind::Driver, message.clone()).with_cause(cause),
+                cx,
+            );
+        }
+
+        self.sidebar.update(cx, |sidebar, cx| {
+            if let Some(message) = notice
+                && !restore_failed
+            {
+                sidebar.pending_toast = Some(PendingToast {
+                    message,
+                    is_error: true,
+                });
+            }
             sidebar.refresh_tree(cx);
         });
     }
@@ -1315,7 +1395,17 @@ mod tests {
         sidebar: &gpui::Entity<Sidebar>,
         cx: &mut gpui::VisualTestContext,
     ) -> super::DropRun {
-        let profile_id = uuid::Uuid::new_v4();
+        drop_run_for(state, sidebar, cx, uuid::Uuid::new_v4())
+    }
+
+    /// [`drop_run`] for a profile the app state knows, so a rule saved on it
+    /// reaches the drop's re-check.
+    fn drop_run_for(
+        state: &gpui::Entity<AppStateEntity>,
+        sidebar: &gpui::Entity<Sidebar>,
+        cx: &mut gpui::VisualTestContext,
+        profile_id: uuid::Uuid,
+    ) -> super::DropRun {
         let handle = state.update(cx, |state, _| {
             state.start_task_handle(
                 dbflux_core::TaskRequest::new(
@@ -1367,6 +1457,58 @@ mod tests {
             assert!(
                 sidebar.pending_toast.is_none(),
                 "the central reporter owns the toast"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_rule_saved_while_the_release_ran_refuses_the_statement(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let state = crate::table_loading::object_tree_adapter_tests::test_app_state(cx);
+
+        let mut profile = ConnectionProfile::new("pg", DbConfig::default_postgres());
+        profile.environment = Some(dbflux_core::ConnectionEnvironment::Production);
+        let profile_id = profile.id;
+
+        state.update(cx, |state, _| {
+            state.apply_connect_profile(
+                profile,
+                ReleaseTestConnection::new(),
+                None,
+                None,
+                false,
+                WritePrivilege::Unknown,
+            );
+            let mut catalog = dbflux_core::EnvironmentCatalog::default();
+            catalog.set_rule(
+                dbflux_core::EnvironmentRef::BuiltIn(
+                    dbflux_core::ConnectionEnvironment::Production,
+                ),
+                dbflux_core::EnvironmentRule::ReadOnly,
+            );
+            state.set_environment_catalog(catalog);
+        });
+
+        let (sidebar, cx) =
+            cx.add_window_view(|window, cx| Sidebar::new(state.clone(), window, cx));
+        let run = drop_run_for(&state, &sidebar, cx, profile_id);
+        let task_id = run.task_id;
+
+        // The drop was allowed when it was asked for; the rule arrives while
+        // the release step runs, before the statement is sent.
+        cx.spawn(async move |mut cx| run.drive(&mut cx).await)
+            .detach();
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            let task = state.tasks().get(task_id).expect("the drop task");
+            assert_eq!(
+                task.status,
+                dbflux_core::TaskStatus::Failed(
+                    dbflux_i18n::t!("environment_safety.not_run_title").to_string()
+                ),
+                "the drop is refused by the rule, not failed by the driver"
             );
         });
     }

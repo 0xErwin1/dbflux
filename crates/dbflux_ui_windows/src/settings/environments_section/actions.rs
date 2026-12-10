@@ -3,6 +3,7 @@ use crate::environment_labels::environment_name;
 use dbflux_core::{EnvironmentCatalog, EnvironmentRef, EnvironmentRule, EnvironmentTone};
 use dbflux_storage::error::StorageError;
 use dbflux_storage::repositories::environments::{EnvironmentDeleteOutcome, KeptReason};
+use dbflux_ui_base::AppStateChanged;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
 use gpui::*;
@@ -70,6 +71,13 @@ fn report_delete_failed(error: &StorageError, cx: &mut App) {
 }
 
 impl EnvironmentsSection {
+    /// Tells the rest of the app the catalog changed, so the sidebar rows and
+    /// tab tags that show an environment refresh, as other settings writers
+    /// do.
+    fn notify_catalog_changed(&self, cx: &mut Context<Self>) {
+        self.app_state.update(cx, |_, cx| cx.emit(AppStateChanged));
+    }
+
     /// A rule was picked in the dropdown of `reference`. A failed write puts
     /// the dropdown back on the rule the catalog still has.
     pub(super) fn rule_picked(
@@ -94,9 +102,13 @@ impl EnvironmentsSection {
             .app_state
             .update(cx, |state, _| state.save_environment_rule(reference, rule));
 
-        if let Err(error) = result {
-            report_save_failed(&error, cx);
-            self.restore_rule_dropdown(reference, cx);
+        match result {
+            Ok(true) => self.notify_catalog_changed(cx),
+            Ok(false) => {}
+            Err(error) => {
+                report_save_failed(&error, cx);
+                self.restore_rule_dropdown(reference, cx);
+            }
         }
 
         cx.notify();
@@ -158,6 +170,8 @@ impl EnvironmentsSection {
                     dropdown.set_selected_index(Some(tone_row(definition.tone)), cx);
                 });
             }
+        } else {
+            self.notify_catalog_changed(cx);
         }
 
         cx.notify();
@@ -222,6 +236,7 @@ impl EnvironmentsSection {
                     Ok(()) => {
                         input.update(cx, |input, cx| input.set_value(name, window, cx));
                         self.drop_notice_of(id);
+                        self.notify_catalog_changed(cx);
                     }
                     Err(error) => {
                         report_save_failed(&error, cx);
@@ -284,6 +299,7 @@ impl EnvironmentsSection {
             Ok(EnvironmentDeleteOutcome::Deleted | EnvironmentDeleteOutcome::NotFound) => {
                 self.row_notice = None;
                 self.rebuild_rows(window, cx);
+                self.notify_catalog_changed(cx);
             }
             Err(error) => report_delete_failed(&error, cx),
         }
@@ -322,6 +338,7 @@ impl EnvironmentsSection {
                 });
                 self.new_name_error = None;
                 self.rebuild_rows(window, cx);
+                self.notify_catalog_changed(cx);
             }
             Err(error) => report_save_failed(&error, cx),
         }

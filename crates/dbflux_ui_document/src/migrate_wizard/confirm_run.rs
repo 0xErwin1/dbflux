@@ -125,10 +125,18 @@ impl PlanSummary {
 }
 
 /// The classes the environment rule of the TARGET profile decides on: every
-/// table is written (`Write`), and a table the run creates or drops changes
-/// the schema (`Admin`) or one it empties discards data (`Destructive`).
-fn environment_classes_of(configs: &[TableMigrationConfig]) -> Vec<ExecutionClassification> {
+/// table is written (`Write`), a table the run creates or drops changes the
+/// schema (`Admin`), one it empties discards data (`Destructive`), and
+/// disabling referential integrity drops the target's constraints for the
+/// run, which is destructive on its own.
+fn environment_classes_of(
+    configs: &[TableMigrationConfig],
+    disable_referential_integrity: bool,
+) -> Vec<ExecutionClassification> {
     let mut classes = vec![ExecutionClassification::Write];
+    if disable_referential_integrity {
+        classes.push(ExecutionClassification::Destructive);
+    }
     for config in configs {
         let class = match config.mapping_mode {
             TableMappingMode::Create | TableMappingMode::Recreate => ExecutionClassification::Admin,
@@ -557,7 +565,7 @@ impl ConfirmRunPhase {
     }
 
     fn start_migration(&mut self, cx: &mut Context<Self>) {
-        let classes = environment_classes_of(&self.configs);
+        let classes = environment_classes_of(&self.configs, self.disable_referential_integrity);
         let target = format!(
             "{} -> {}",
             self.summary.source_container, self.summary.target_container

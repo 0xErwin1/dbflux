@@ -493,6 +493,13 @@ impl DataGridPanel {
         };
         aggregate.confirm_focus.restore(cx);
 
+        // The confirmation can stay open long enough for a rule to arrive, so
+        // the rule is read again before anything runs. A rule that refuses
+        // has already been reported.
+        if !self.aggregate_still_allowed(&pending, cx) {
+            return;
+        }
+
         if let Some(kind) = pending.kind {
             if pending.suppress {
                 self.app_state.update(cx, |state, _| {
@@ -505,6 +512,44 @@ impl DataGridPanel {
         }
 
         self.execute_aggregate(pending.request, pending.from_builder, cx);
+    }
+
+    /// Re-reads the environment rule for a run whose confirmation was just
+    /// answered, using the classification the request computed.
+    fn aggregate_still_allowed(
+        &self,
+        pending: &PendingAggregateRun,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let DataSource::Collection { profile_id, .. } = &self.source else {
+            return true;
+        };
+        let profile_id = *profile_id;
+
+        let classification = pending.query_text.as_deref().and_then(|text| {
+            self.app_state
+                .read(cx)
+                .connections()
+                .get(&profile_id)
+                .map(|connected| {
+                    classify_query_for_language_with_service(
+                        &connected.connection.metadata().query_language,
+                        text,
+                        Some(connected.connection.language_service()),
+                    )
+                })
+        });
+
+        match classification {
+            Some(class) => crate::data_grid_panel::environment_write::environment_allows_classes(
+                &self.app_state,
+                profile_id,
+                &[class],
+                pending.query_text.as_deref().unwrap_or_default(),
+                cx,
+            ),
+            None => true,
+        }
     }
 
     /// "Cancel" in the confirmation: nothing runs.
@@ -1470,6 +1515,62 @@ mod panel_tests {
             (0, true),
             "the dangerous-query confirmation opens, as before"
         );
+    }
+
+    /// The rule is read again when the confirmation is answered, so a rule
+    /// saved while the confirmation was open refuses the confirmed run.
+    #[gpui::test]
+    fn a_rule_saved_while_the_aggregate_confirmation_was_open_refuses_the_run(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, window) = collection_panel(
+            cx,
+            DocumentFeatures::QUERY_SLOTS | DocumentFeatures::AGGREGATE,
+        );
+        let app_state = window.update(|_, app| panel.read(app).app_state.clone());
+        window.update(|_, app| {
+            app_state.update(app, |state, _| {
+                for connected in state.connections_mut().values_mut() {
+                    connected.profile.environment =
+                        Some(dbflux_core::ConnectionEnvironment::Production);
+                }
+            });
+        });
+
+        AGGREGATE_CALLS.with(|calls| calls.set(0));
+        run_pipeline(&panel, window, OUT_PIPELINE);
+        assert!(
+            window.update(|_, app| panel.read(app).collection.aggregate.pending_run.is_some()),
+            "with no rule the dangerous-query confirmation opens"
+        );
+
+        window.update(|_, app| {
+            app_state.update(app, |state, _| {
+                let mut catalog = dbflux_core::EnvironmentCatalog::default();
+                catalog.set_rule(
+                    dbflux_core::EnvironmentRef::BuiltIn(
+                        dbflux_core::ConnectionEnvironment::Production,
+                    ),
+                    dbflux_core::EnvironmentRule::ReadOnly,
+                );
+                state.set_environment_catalog(catalog);
+            });
+            panel.update(app, |panel, cx| panel.confirm_aggregate_run(cx));
+        });
+        window.run_until_parked();
+
+        window.update(|_, app| {
+            let aggregate = &panel.read(app).collection.aggregate;
+            assert!(
+                aggregate.results.is_none() && aggregate.result_count().is_none(),
+                "the confirmed run is refused by the rule that arrived meanwhile"
+            );
+            assert_eq!(
+                AGGREGATE_CALLS.with(|calls| calls.get()),
+                0,
+                "the driver is never reached"
+            );
+        });
     }
 
     /// Both collection editors follow the Vim mode setting while open.

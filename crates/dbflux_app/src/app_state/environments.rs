@@ -22,7 +22,13 @@ impl AppState {
         };
 
         let row = EnvironmentDto {
-            id: reference.storage_id(),
+            // A custom environment's row id is the bare uuid; the `custom:`
+            // prefix is only for references, and upserting under it would
+            // insert a second row the loader ignores.
+            id: match reference {
+                EnvironmentRef::BuiltIn(_) => reference.storage_id(),
+                EnvironmentRef::Custom(id) => id.to_string(),
+            },
             name: definition.name.clone(),
             tone: definition.tone.as_str().to_string(),
             rule: rule.as_str().to_string(),

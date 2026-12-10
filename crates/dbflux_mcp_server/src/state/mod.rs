@@ -1660,13 +1660,13 @@ impl ServerState {
                     Ok(Ok(settings)) => settings,
                     Ok(Err(error)) => {
                         log::warn!(
-                            "Failed to read the environment rules for profile {profile_uuid} from storage, treating the connection as read-only: {error}"
+                            "Failed to read the environment rules from storage, treating the connection as read-only: {error}"
                         );
                         return unreadable_environment(classification);
                     }
                     Err(error) => {
                         log::warn!(
-                            "Environment rule lookup for profile {profile_uuid} did not complete, treating the connection as read-only: {error}"
+                            "Environment rule lookup did not complete, treating the connection as read-only: {error}"
                         );
                         return unreadable_environment(classification);
                     }

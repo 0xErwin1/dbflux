@@ -346,6 +346,64 @@ fn renaming_stores_the_new_name_and_a_used_name_goes_back(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_rule_tone_or_name_save_notifies_the_app_state(cx: &mut TestAppContext) {
+    let (harness, window) = open(cx);
+    harness.add("QA", window);
+    let id = harness.custom_id("QA", window);
+
+    let notifications = Rc::new(RefCell::new(0usize));
+    let counter = notifications.clone();
+    let _subscription = window.update(|_, cx| {
+        cx.subscribe(
+            &harness.app_state,
+            move |_, _: &dbflux_ui_base::AppStateChanged, _| {
+                *counter.borrow_mut() += 1;
+            },
+        )
+    });
+
+    window.update(|_, cx| {
+        harness.section.update(cx, |section, cx| {
+            section.rule_picked(
+                EnvironmentRef::Custom(id),
+                row_of(EnvironmentRule::WarnOnly),
+                cx,
+            );
+        })
+    });
+    window.update(|_, cx| {
+        harness.section.update(cx, |section, cx| {
+            section.tone_picked(
+                id,
+                EnvironmentTone::ALL
+                    .iter()
+                    .position(|tone| *tone == EnvironmentTone::Danger)
+                    .expect("a known tone"),
+                cx,
+            );
+        })
+    });
+    window.update(|window, cx| {
+        harness.section.update(cx, |section, cx| {
+            let input = section
+                .rows
+                .iter()
+                .find(|row| row.custom_id() == Some(id))
+                .and_then(|row| row.name_input.clone())
+                .expect("the QA row has a name field");
+            input.update(cx, |input, cx| input.set_value("QA west", window, cx));
+            section.rename_from_input(id, window, cx);
+        })
+    });
+
+    assert_eq!(
+        *notifications.borrow(),
+        3,
+        "every save notifies the AppState entity, so sidebar rows and tab tags refresh"
+    );
+}
+
+#[gpui::test]
 fn deleting_an_unused_custom_environment_removes_it(cx: &mut TestAppContext) {
     let (harness, window) = open(cx);
     harness.add("QA", window);

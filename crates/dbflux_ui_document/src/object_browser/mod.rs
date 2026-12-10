@@ -2909,5 +2909,49 @@ mod tests {
                 );
             }
         }
+
+        /// Submits the rename of one object and returns the rename overlay's
+        /// inline error. The rename copies the object and then deletes the
+        /// source, so it is a destructive operation for the rules.
+        fn rename_error(
+            window: &mut VisualTestContext,
+            document: &Entity<ObjectBrowserDocument>,
+        ) -> Option<String> {
+            window.update(|window, cx| {
+                document.update(cx, |document, cx| {
+                    document.open_rename_confirm_now("logs/app.log".to_string(), window, cx);
+                    let input = document
+                        .rename_object()
+                        .expect("the overlay is open")
+                        .name_input
+                        .clone();
+                    input.update(cx, |input, cx| input.set_value("app.log.new", window, cx));
+                    document.submit_rename_object(cx);
+                    document
+                        .rename_object()
+                        .and_then(|state| state.error.clone())
+                })
+            });
+            window.run_until_parked();
+            window.update(|_, cx| {
+                document
+                    .read(cx)
+                    .rename_object()
+                    .and_then(|state| state.error.clone())
+            })
+        }
+
+        #[gpui::test]
+        fn block_destructive_refuses_an_object_rename_because_it_deletes_the_source(
+            cx: &mut TestAppContext,
+        ) {
+            let (document, window) = open(cx, EnvironmentRule::BlockDestructive);
+
+            assert_eq!(
+                rename_error(window, &document),
+                not_run(),
+                "a rename deletes the source object, so it is destructive"
+            );
+        }
     }
 }

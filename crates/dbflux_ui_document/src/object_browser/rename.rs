@@ -177,7 +177,9 @@ impl ObjectBrowserDocument {
         state.error = None;
         cx.notify();
 
-        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Write, cx) {
+        // The rename copies the object and then deletes the source, so the
+        // rules judge it by the delete: destructive.
+        if !self.environment_allows_write(dbflux_core::ExecutionClassification::Destructive, cx) {
             self.apply_rename_outcome(
                 source_key,
                 new_key,

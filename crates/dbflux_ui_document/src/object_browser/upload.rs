@@ -80,6 +80,21 @@ impl ObjectBrowserDocument {
             let mut failed = 0usize;
 
             for handle in handles {
+                // The rule is read again for every file: the picker can stay
+                // open long enough for a rule to arrive between two uploads,
+                // and a rule that refuses stops the rest of the batch.
+                let allowed = cx.update(|cx| {
+                    entity.update(cx, |doc, cx| {
+                        doc.environment_allows_write(
+                            dbflux_core::ExecutionClassification::Write,
+                            cx,
+                        )
+                    })
+                });
+                if !allowed {
+                    break;
+                }
+
                 let path = handle.path().to_path_buf();
                 let file_name = path
                     .file_name()
