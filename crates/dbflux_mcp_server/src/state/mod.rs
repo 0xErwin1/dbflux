@@ -256,6 +256,14 @@ pub struct ServerState {
     /// profile switched to read-only in the GUI takes effect without restarting
     /// the server. `None` keeps the gate on the profiles loaded at startup.
     pub profile_store_path: Option<PathBuf>,
+    /// Whether this client is being torn down (C3, C11).
+    ///
+    /// rmcp runs every request in its own task and never keeps the handle, so
+    /// aborting a connection task does not stop a `connect` that is already inside
+    /// a driver. The teardown sets this before it lists sessions, and every path
+    /// that can cache one checks it, so a session opened while the daemon stops
+    /// cannot outlive the teardown.
+    pub closing: Arc<AtomicBool>,
     /// Whether connection hooks may run.
     ///
     /// A hook is a command, so daemon mode turns them off unless the operator
@@ -314,10 +322,43 @@ impl ServerState {
         let client_id = client_id.into();
         let mut state = self.clone();
         state.connection_cache = Arc::new(RwLock::new(ConnectionCache::for_client(&client_id)));
+        state.closing = Arc::new(AtomicBool::new(false));
         state.connection_setup_lock = Arc::new(Mutex::new(HashMap::new()));
         state.detached_processes = Arc::new(DetachedProcessRegistry::new());
         state.client_id = client_id;
         state
+    }
+
+    /// Marks this client as closing, under its cache lock.
+    ///
+    /// Taking the cache lock is what closes the race with an opener: an opener
+    /// either inserts before this call (the drain that follows sees it) or takes the
+    /// lock afterwards and sees the flag.
+    pub async fn begin_closing(&self) {
+        let cache = self.connection_cache.write().await;
+        self.closing.store(true, Ordering::SeqCst);
+        drop(cache);
+    }
+
+    /// Whether this client is being torn down.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Why a closing client cannot open a session.
+    pub fn closing_refusal(&self) -> String {
+        format!(
+            "client '{}' is closing because the daemon is stopping; refusing to open a session",
+            self.client_id
+        )
+    }
+
+    /// Refuses to do work for a client that is closing.
+    pub fn refuse_if_closing(&self) -> Result<(), String> {
+        if self.is_closing() {
+            return Err(self.closing_refusal());
+        }
+        Ok(())
     }
 
     fn open(
@@ -361,6 +402,7 @@ impl ServerState {
             connection_cache: Arc::new(RwLock::new(ConnectionCache::new())),
             connection_setup_lock: Arc::new(Mutex::new(HashMap::new())),
             detached_processes: Arc::new(DetachedProcessRegistry::new()),
+            closing: Arc::new(AtomicBool::new(false)),
             secret_manager,
             mcp_enabled_by_default: governance_settings.mcp_enabled_by_default,
             profile_store_path: Some(storage_runtime.dbflux_db_path().to_path_buf()),

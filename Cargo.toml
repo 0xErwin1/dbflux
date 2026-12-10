@@ -4,6 +4,7 @@ members = [
     "crates/dbflux_app",
     "crates/dbflux_cli",
     "crates/dbflux_server",
+    "crates/dbflux_agent",
     "crates/dbflux_ui",
     "crates/dbflux_ui_base",
     "crates/dbflux_ui_document",
