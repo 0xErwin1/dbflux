@@ -1,0 +1,1027 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::io::Read;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixListener as StdUnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use crate::framing;
+
+/// Short scratch paths: `sun_path` is 108 bytes, so the suite must not depend on
+/// how long `TMPDIR` happens to be.
+fn scratch_path() -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    PathBuf::from("/tmp").join(format!("dbxd-{}-{sequence}", std::process::id()))
+}
+
+struct ScratchDirectory {
+    path: PathBuf,
+}
+
+impl ScratchDirectory {
+    fn create() -> Self {
+        let path = scratch_path();
+        if path.exists() {
+            fs::remove_dir_all(&path).expect("remove leftover scratch directory");
+        }
+        fs::create_dir(&path).expect("create scratch directory");
+        set_mode(&path, SOCKET_DIRECTORY_MODE);
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    /// The uid of a directory this test created, so an unprivileged run does not
+    /// have to ask the OS who it is.
+    fn current_uid(&self) -> u32 {
+        fs::metadata(&self.path).expect("scratch metadata").uid()
+    }
+
+    fn current_gid(&self) -> u32 {
+        fs::metadata(&self.path).expect("scratch metadata").gid()
+    }
+
+    fn entries(&self) -> Vec<PathBuf> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&self.path)
+            .expect("read scratch directory")
+            .map(|entry| entry.expect("scratch directory entry").path())
+            .collect();
+        entries.sort();
+        entries
+    }
+}
+
+impl Drop for ScratchDirectory {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            eprintln!(
+                "failed to remove scratch directory {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set permissions");
+}
+
+fn owner_uid(path: &Path) -> u32 {
+    fs::metadata(path).expect("metadata").uid()
+}
+
+/// A socket file as systemd would create it for a daemon channel: a socket with
+/// mode `0660`, owned by the caller with the caller's group.
+fn bind_std_socket(path: &Path) -> StdUnixListener {
+    let listener = StdUnixListener::bind(path).expect("bind socket");
+    set_mode(path, SOCKET_FILE_MODE);
+    listener
+}
+
+fn group_owned_policy(uid: u32) -> SocketDirectoryPolicy {
+    SocketDirectoryPolicy::new([uid])
+}
+
+fn identity_map_for(uid: u32) -> UidIdentityMap {
+    UidIdentityMap::new([(uid, "agent")]).expect("identity map for one agent user")
+}
+
+fn peer_policy_for(uid: u32) -> PeerPolicy {
+    PeerPolicy::from_identity_map(&identity_map_for(uid))
+}
+
+/// A policy whose only registered uid is some other user, so the test's own uid
+/// is refused.
+fn denying_policy_for(uid: u32) -> PeerPolicy {
+    PeerPolicy::from_identity_map(&identity_map_for(unique_other_uid(uid)))
+}
+
+fn unique_other_uid(uid: u32) -> u32 {
+    if uid == u32::MAX { uid - 1 } else { uid + 1 }
+}
+
+fn verified_directory(scratch: &ScratchDirectory) -> SocketDirectory {
+    verify_socket_directory(scratch.path(), &group_owned_policy(scratch.current_uid()))
+        .expect("scratch directory must pass the socket directory check")
+}
+
+fn adopted_spec(scratch: &ScratchDirectory) -> AdoptedSocketSpec {
+    AdoptedSocketSpec::new("agents", scratch.current_uid(), scratch.current_gid())
+}
+
+struct SocketFixture {
+    scratch: ScratchDirectory,
+    uid: u32,
+    policy: PeerPolicy,
+    listener: DaemonListener,
+}
+
+impl SocketFixture {
+    async fn start() -> Self {
+        let scratch = ScratchDirectory::create();
+        let uid = scratch.current_uid();
+        let directory = verified_directory(&scratch);
+        let listener = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+            .await
+            .expect("bind daemon listener");
+        Self {
+            scratch,
+            uid,
+            policy: peer_policy_for(uid),
+            listener,
+        }
+    }
+
+    fn socket_path(&self) -> &Path {
+        self.listener.socket_path()
+    }
+}
+
+fn authorized_peer(outcome: AcceptOutcome) -> PeerConnection {
+    match outcome {
+        AcceptOutcome::Authorized(peer) => peer,
+        AcceptOutcome::Refused(refusal) => panic!("allowlisted peer was refused: {refusal}"),
+    }
+}
+
+fn refused_peer(outcome: AcceptOutcome) -> PeerRefusal {
+    match outcome {
+        AcceptOutcome::Refused(refusal) => refusal,
+        AcceptOutcome::Authorized(peer) => {
+            panic!("peer uid {} was accepted but must be refused", peer.uid())
+        }
+    }
+}
+
+// --- socket directory check (C10') ------------------------------------------
+
+#[test]
+fn production_policy_allows_only_root() {
+    let policy = SocketDirectoryPolicy::root_owned();
+
+    assert!(policy.allows_owner(0), "C10' fixes the owner as root");
+    assert!(!policy.allows_owner(1000));
+}
+
+#[test]
+fn directory_with_group_write_is_refused() {
+    let scratch = ScratchDirectory::create();
+    set_mode(scratch.path(), 0o770);
+    let uid = owner_uid(scratch.path());
+
+    let error = verify_socket_directory(scratch.path(), &group_owned_policy(uid))
+        .expect_err("a group-writable socket directory must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryAccessibleByGroupOrOthers { path, mode } => {
+            assert_eq!(path, scratch.path());
+            assert_ne!(mode & 0o066, 0);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        scratch.entries(),
+        Vec::<PathBuf>::new(),
+        "a refused directory must not gain files"
+    );
+}
+
+#[test]
+fn directory_with_other_write_is_refused() {
+    let scratch = ScratchDirectory::create();
+    set_mode(scratch.path(), 0o707);
+    let uid = owner_uid(scratch.path());
+
+    let error = verify_socket_directory(scratch.path(), &group_owned_policy(uid))
+        .expect_err("an other-writable socket directory must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryAccessibleByGroupOrOthers { path, mode } => {
+            assert_eq!(path, scratch.path());
+            assert_ne!(mode & 0o066, 0);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn directory_with_group_read_is_refused() {
+    let scratch = ScratchDirectory::create();
+    set_mode(scratch.path(), 0o750);
+    let uid = owner_uid(scratch.path());
+
+    let error = verify_socket_directory(scratch.path(), &group_owned_policy(uid))
+        .expect_err("a group-readable socket directory must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryAccessibleByGroupOrOthers { path, mode } => {
+            assert_eq!(path, scratch.path());
+            assert_eq!(mode, 0o750);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn directory_with_other_read_is_refused() {
+    let scratch = ScratchDirectory::create();
+    set_mode(scratch.path(), 0o755);
+    let uid = owner_uid(scratch.path());
+
+    let error = verify_socket_directory(scratch.path(), &group_owned_policy(uid))
+        .expect_err("an other-readable socket directory must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryAccessibleByGroupOrOthers { path, mode } => {
+            assert_eq!(path, scratch.path());
+            assert_eq!(mode, 0o755);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn directory_without_any_group_or_other_access_is_accepted() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+
+    for accepted_mode in [SOCKET_DIRECTORY_MODE, 0o700] {
+        set_mode(scratch.path(), accepted_mode);
+        let directory = verify_socket_directory(scratch.path(), &group_owned_policy(uid))
+            .unwrap_or_else(|error| {
+                panic!("a {accepted_mode:04o} directory must pass, got: {error}")
+            });
+
+        assert_eq!(directory.path(), scratch.path());
+        assert_eq!(directory.owner_uid(), uid);
+        assert_eq!(directory.mode(), accepted_mode);
+    }
+}
+
+#[test]
+fn symlinked_directory_is_refused() {
+    let scratch = ScratchDirectory::create();
+    let real = scratch.join("real");
+    fs::create_dir(&real).expect("create real directory");
+    set_mode(&real, SOCKET_DIRECTORY_MODE);
+    let link = scratch.join("link");
+    symlink(&real, &link).expect("create directory symlink");
+    let uid = owner_uid(&real);
+
+    let error = verify_socket_directory(&link, &group_owned_policy(uid))
+        .expect_err("a symlinked socket directory must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryIsSymlink { path } => assert_eq!(path, link),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn directory_owned_by_a_uid_outside_the_allowed_set_is_refused() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let foreign_uid = unique_other_uid(uid);
+
+    let error = verify_socket_directory(scratch.path(), &group_owned_policy(foreign_uid))
+        .expect_err("a directory owned by a uid outside the allowed set must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryOwnerNotAllowed {
+            path,
+            owner_uid,
+            allowed_uids,
+        } => {
+            assert_eq!(path, scratch.path());
+            assert_eq!(owner_uid, uid);
+            assert_eq!(allowed_uids, BTreeSet::from([foreign_uid]));
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn missing_directory_is_refused() {
+    let scratch = ScratchDirectory::create();
+    let absent = scratch.join("absent");
+
+    let error = verify_socket_directory(&absent, &group_owned_policy(scratch.current_uid()))
+        .expect_err("a missing socket directory must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryMissing { path, .. } => assert_eq!(path, absent),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+// --- binding a listener (development and tests) -----------------------------
+
+#[test]
+fn invalid_socket_names_are_refused() {
+    for name in [
+        "",
+        "agents/operator",
+        "..",
+        "../operator",
+        "agents..sock",
+        "/etc/passwd",
+        "agents\n",
+        "agents\0",
+    ] {
+        let error = validate_socket_name(name).expect_err("an invalid socket name must be refused");
+        match error {
+            DaemonSocketError::InvalidSocketName {
+                name: refused,
+                problem,
+            } => {
+                assert_eq!(refused, name);
+                assert!(!problem.is_empty());
+            }
+            other => panic!("unexpected error for '{name}': {other}"),
+        }
+    }
+}
+
+#[test]
+fn valid_socket_name_maps_into_the_checked_directory() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+
+    let path = socket_file_path(&directory, "agents").expect("a plain name is valid");
+
+    assert_eq!(path, scratch.join("agents.sock"));
+}
+
+#[tokio::test]
+async fn created_socket_has_mode_0660() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+
+    let listener = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect("bind daemon listener");
+
+    assert_eq!(listener.socket_path(), scratch.join("agents.sock"));
+    let metadata = fs::symlink_metadata(listener.socket_path()).expect("socket metadata");
+    assert!(metadata.file_type().is_socket(), "expected a socket file");
+    assert_eq!(metadata.mode() & 0o777, SOCKET_FILE_MODE);
+}
+
+#[tokio::test]
+async fn socket_is_handed_to_the_requested_group() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let gid = scratch.current_gid();
+    let directory = verified_directory(&scratch);
+
+    let listener = bind_daemon_listener(
+        &directory,
+        &DaemonSocketOptions::new("agents", uid).with_socket_gid(gid),
+    )
+    .await
+    .expect("bind with an explicit socket group");
+
+    let metadata = fs::symlink_metadata(listener.socket_path()).expect("socket metadata");
+    assert_eq!(metadata.gid(), gid);
+    assert_eq!(metadata.mode() & 0o777, SOCKET_FILE_MODE);
+}
+
+#[tokio::test]
+async fn stale_socket_owned_by_the_expected_uid_is_replaced() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let stale = bind_std_socket(&socket_path);
+    drop(stale);
+
+    let listener = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect("a dead socket owned by the expected uid must be replaced");
+
+    let client = connect_daemon_socket(listener.socket_path(), uid)
+        .await
+        .expect("connect to the replacement listener");
+    let peer = authorized_peer(
+        listener
+            .accept_authorized(&peer_policy_for(uid))
+            .await
+            .expect("the replacement listener must accept"),
+    );
+    assert_eq!(peer.uid(), uid);
+    drop(client);
+}
+
+#[tokio::test]
+async fn live_socket_is_not_taken_over() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let live = bind_std_socket(&socket_path);
+
+    let error = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect_err("a live socket must not be taken over");
+
+    match error {
+        DaemonSocketError::SocketInUse { path } => assert_eq!(path, socket_path),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        fs::symlink_metadata(&socket_path).is_ok(),
+        "a live socket must be left in place"
+    );
+    let connected = std::os::unix::net::UnixStream::connect(&socket_path)
+        .expect("the live listener still accepts connections");
+    let (accepted, _address) = live.accept().expect("the live listener accepted");
+    drop(accepted);
+    drop(connected);
+}
+
+#[tokio::test]
+async fn stale_socket_of_another_uid_is_not_removed() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let stale = bind_std_socket(&socket_path);
+    drop(stale);
+    let expected_uid = unique_other_uid(uid);
+
+    let error = bind_daemon_listener(
+        &directory,
+        &DaemonSocketOptions::new("agents", expected_uid),
+    )
+    .await
+    .expect_err("a socket owned by another uid must not be replaced");
+
+    match error {
+        DaemonSocketError::StaleSocketOwnerNotExpected {
+            path,
+            owner_uid: stale_owner,
+            expected_uid: refused_expected,
+        } => {
+            assert_eq!(path, socket_path);
+            assert_eq!(stale_owner, uid);
+            assert_eq!(refused_expected, expected_uid);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        fs::symlink_metadata(&socket_path).is_ok(),
+        "another uid's socket must never be removed"
+    );
+}
+
+#[tokio::test]
+async fn regular_file_at_the_socket_path_is_not_removed() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let content = b"not a socket".to_vec();
+    fs::write(&socket_path, &content).expect("create the file in the socket path");
+
+    let error = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect_err("a regular file at the socket path must be refused");
+
+    match error {
+        DaemonSocketError::SocketPathOccupied { path, occupied_by } => {
+            assert_eq!(path, socket_path);
+            assert!(occupied_by.contains("regular file"), "got '{occupied_by}'");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        fs::read(&socket_path).expect("the regular file must survive"),
+        content
+    );
+}
+
+#[tokio::test]
+async fn symlink_to_a_socket_is_refused_and_both_paths_survive() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let real_path = scratch.join("real.sock");
+    let real = bind_std_socket(&real_path);
+    let link_path = socket_file_path(&directory, "agents").expect("socket path");
+    symlink("real.sock", &link_path).expect("create the socket symlink");
+
+    let error = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect_err("a symlink at the socket path must be refused");
+
+    match error {
+        DaemonSocketError::SocketPathOccupied { path, occupied_by } => {
+            assert_eq!(path, link_path);
+            assert!(occupied_by.contains("symlink"), "got '{occupied_by}'");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        fs::symlink_metadata(&link_path).is_ok(),
+        "the symlink must not be removed"
+    );
+
+    let error = adopt_daemon_listener(real, &directory, &adopted_spec(&scratch))
+        .await
+        .expect_err("adopt must refuse a symlink at the socket path");
+    match error {
+        DaemonSocketError::AdoptedSocketNotASocket { path, actual } => {
+            assert_eq!(path, link_path);
+            assert!(actual.contains("symlink"), "got '{actual}'");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        fs::symlink_metadata(&link_path).is_ok() && fs::symlink_metadata(&real_path).is_ok(),
+        "both the symlink and its target must survive"
+    );
+}
+
+#[tokio::test]
+async fn directory_that_became_writable_after_the_check_is_refused() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    set_mode(scratch.path(), 0o777);
+
+    let error = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect_err("bind must re-check the directory");
+
+    match error {
+        DaemonSocketError::SocketDirectoryAccessibleByGroupOrOthers { path, .. } => {
+            assert_eq!(path, scratch.path());
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        scratch.entries(),
+        Vec::<PathBuf>::new(),
+        "a refused bind must not create a socket"
+    );
+}
+
+#[tokio::test]
+async fn failed_group_change_leaves_no_socket() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    if uid == 0 {
+        eprintln!("skipped: root can give a socket to any group, so the chown cannot fail");
+        return;
+    }
+    let directory = verified_directory(&scratch);
+
+    let error = bind_daemon_listener(
+        &directory,
+        &DaemonSocketOptions::new("agents", uid).with_socket_gid(0),
+    )
+    .await
+    .expect_err("giving the socket to group 0 must fail for an unprivileged caller");
+
+    match error {
+        DaemonSocketError::SocketGroupChangeFailed {
+            path,
+            gid: refused_gid,
+            ..
+        } => {
+            assert_eq!(path, scratch.join("agents.sock"));
+            assert_eq!(refused_gid, 0);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        scratch.entries(),
+        Vec::<PathBuf>::new(),
+        "a socket that could not get its group must not be left behind"
+    );
+}
+
+// --- adopting the socket systemd created (C10) ------------------------------
+
+#[tokio::test]
+async fn adopt_accepts_a_matching_socket() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let listener = adopt_daemon_listener(inherited, &directory, &adopted_spec(&scratch))
+        .await
+        .expect("adopt the matching socket");
+
+    assert_eq!(listener.socket_path(), socket_path);
+    let client = connect_daemon_socket(&socket_path, uid)
+        .await
+        .expect("connect to the adopted socket");
+    let peer = authorized_peer(
+        listener
+            .accept_authorized(&peer_policy_for(uid))
+            .await
+            .expect("the adopted descriptor must accept"),
+    );
+    assert_eq!(peer.uid(), uid);
+    drop(client);
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_socket_owned_by_another_uid() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let gid = scratch.current_gid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+    let foreign_uid = unique_other_uid(uid);
+
+    let error = adopt_daemon_listener(
+        inherited,
+        &directory,
+        &AdoptedSocketSpec::new("agents", foreign_uid, gid),
+    )
+    .await
+    .expect_err("adopt must refuse a socket with another owner");
+
+    match error {
+        DaemonSocketError::AdoptedSocketOwnerMismatch {
+            path,
+            expected_uid,
+            actual_uid,
+        } => {
+            assert_eq!(path, socket_path);
+            assert_eq!(expected_uid, foreign_uid);
+            assert_eq!(actual_uid, uid);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        fs::symlink_metadata(&socket_path).is_ok(),
+        "adopt must never remove the socket file"
+    );
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_socket_in_another_group() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let foreign_gid = unique_other_uid(scratch.current_gid());
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let error = adopt_daemon_listener(
+        inherited,
+        &directory,
+        &AdoptedSocketSpec::new("agents", uid, foreign_gid),
+    )
+    .await
+    .expect_err("adopt must refuse a socket in another group");
+
+    match error {
+        DaemonSocketError::AdoptedSocketGroupMismatch {
+            path,
+            expected_gid,
+            actual_gid,
+        } => {
+            assert_eq!(path, socket_path);
+            assert_eq!(expected_gid, foreign_gid);
+            assert_ne!(actual_gid, foreign_gid);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_socket_with_another_mode() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "agents").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+    set_mode(&socket_path, 0o600);
+
+    let error = adopt_daemon_listener(inherited, &directory, &adopted_spec(&scratch))
+        .await
+        .expect_err("adopt must refuse a socket that is not 0660");
+
+    match error {
+        DaemonSocketError::AdoptedSocketModeMismatch {
+            path,
+            expected_mode,
+            actual_mode,
+        } => {
+            assert_eq!(path, socket_path);
+            assert_eq!(expected_mode, SOCKET_FILE_MODE);
+            assert_eq!(actual_mode, 0o600);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_socket_file_that_is_missing() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+    let inherited = bind_std_socket(&scratch.join("elsewhere.sock"));
+
+    let error = adopt_daemon_listener(inherited, &directory, &adopted_spec(&scratch))
+        .await
+        .expect_err("adopt must refuse a missing socket file");
+
+    match error {
+        DaemonSocketError::AdoptedSocketMissing { path } => {
+            assert_eq!(path, scratch.join("agents.sock"));
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_listener_bound_to_another_path() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+    let agents_path = socket_file_path(&directory, "agents").expect("agents path");
+    let operator_path = socket_file_path(&directory, "operator").expect("operator path");
+    let agents = bind_std_socket(&agents_path);
+    let operator = bind_std_socket(&operator_path);
+
+    let error = adopt_daemon_listener(
+        agents,
+        &directory,
+        &AdoptedSocketSpec::new("operator", scratch.current_uid(), scratch.current_gid()),
+    )
+    .await
+    .expect_err("adopt must refuse a descriptor bound to another path");
+
+    match error {
+        DaemonSocketError::AdoptedSocketPathMismatch {
+            path,
+            listener_path,
+        } => {
+            assert_eq!(path, operator_path);
+            assert_eq!(listener_path.as_deref(), Some(agents_path.as_path()));
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    drop(operator);
+    assert!(
+        fs::symlink_metadata(&agents_path).is_ok() && fs::symlink_metadata(&operator_path).is_ok(),
+        "adopt must not remove either socket file"
+    );
+}
+
+// --- peer credentials (C2', C6) --------------------------------------------
+
+#[tokio::test]
+async fn allowlisted_peer_is_accepted_and_round_trips_a_frame() {
+    let fixture = SocketFixture::start().await;
+
+    let client = connect_daemon_socket(fixture.socket_path(), fixture.uid)
+        .await
+        .expect("connect to the daemon socket");
+    let peer = authorized_peer(
+        fixture
+            .listener
+            .accept_authorized(&fixture.policy)
+            .await
+            .expect("an allowlisted peer must be accepted"),
+    );
+    assert_eq!(peer.uid(), fixture.uid);
+
+    let client = client.into_std().expect("client into std stream");
+    let server = peer
+        .into_stream()
+        .into_std()
+        .expect("accepted stream into std stream");
+    framing::send_msg(&client, &"ping".to_string()).expect("send a frame to the daemon");
+    let received: String = framing::recv_msg(&server).expect("receive the frame");
+    assert_eq!(received, "ping");
+    framing::send_msg(&server, &"pong".to_string()).expect("send a frame to the client");
+    let reply: String = framing::recv_msg(&client).expect("receive the reply");
+    assert_eq!(reply, "pong");
+}
+
+#[tokio::test]
+async fn peer_outside_the_allowlist_is_refused_and_dropped() {
+    let fixture = SocketFixture::start().await;
+
+    let client = connect_daemon_socket(fixture.socket_path(), fixture.uid)
+        .await
+        .expect("connect to the daemon socket");
+    let denying = denying_policy_for(fixture.uid);
+
+    let outcome = fixture
+        .listener
+        .accept_authorized(&denying)
+        .await
+        .expect("refusing a peer is not an accept failure");
+
+    let refusal = refused_peer(outcome);
+    assert_eq!(refusal.socket_path(), fixture.socket_path());
+    assert_eq!(refusal.peer_uid(), fixture.uid);
+    assert!(!refusal.allowed_uids().contains(&fixture.uid));
+
+    // The refused stream is dropped before any frame is read, so the client sees
+    // end of stream instead of a readable connection.
+    let mut client = client.into_std().expect("client into std stream");
+    let mut buffer = [0u8; 8];
+    assert_eq!(
+        client.read(&mut buffer).expect("read on a closed stream"),
+        0,
+        "a refused peer must be closed without reading a frame"
+    );
+}
+
+#[tokio::test]
+async fn refused_peer_with_pending_bytes_gets_a_connection_reset() {
+    let fixture = SocketFixture::start().await;
+
+    let client = connect_daemon_socket(fixture.socket_path(), fixture.uid)
+        .await
+        .expect("connect to the daemon socket");
+    let mut client = client.into_std().expect("client into std stream");
+    framing::send_msg(&client, &"ping".to_string())
+        .expect("send a frame the daemon must never read");
+
+    let outcome = fixture
+        .listener
+        .accept_authorized(&denying_policy_for(fixture.uid))
+        .await
+        .expect("refusing a peer is not an accept failure");
+    let refusal = refused_peer(outcome);
+    assert_eq!(refusal.peer_uid(), fixture.uid);
+
+    // Unread bytes plus a close reset the connection: proof that the daemon read
+    // nothing before dropping the peer.
+    let mut buffer = [0u8; 8];
+    let error = client
+        .read(&mut buffer)
+        .expect_err("a dropped peer with pending bytes must reset the connection");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+}
+
+#[tokio::test]
+async fn client_refuses_a_server_with_a_different_uid() {
+    let fixture = SocketFixture::start().await;
+    let expected_uid = unique_other_uid(fixture.uid);
+
+    let error = connect_daemon_socket(fixture.socket_path(), expected_uid)
+        .await
+        .expect_err("the client must refuse a server with another uid");
+
+    match error {
+        DaemonSocketError::ServerUidMismatch {
+            path,
+            expected_uid: refused_expected,
+            actual_uid,
+        } => {
+            assert_eq!(path, fixture.socket_path());
+            assert_eq!(refused_expected, expected_uid);
+            assert_eq!(actual_uid, fixture.uid);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        fixture.scratch.entries(),
+        vec![fixture.socket_path().to_path_buf()],
+        "a refused connection must not create or remove anything"
+    );
+}
+
+// --- uid to client id (C2') -------------------------------------------------
+
+#[test]
+fn identity_map_maps_each_uid_to_its_client_id() {
+    let map =
+        UidIdentityMap::new([(1000u32, "alpha"), (1001, "beta")]).expect("valid identity map");
+
+    assert_eq!(map.client_id_for(1000).expect("known uid"), "alpha");
+    assert_eq!(map.client_id_for(1001).expect("known uid"), "beta");
+    assert_eq!(map.len(), 2);
+    assert!(!map.is_empty());
+}
+
+#[test]
+fn identity_map_rejects_a_duplicate_uid() {
+    let error = UidIdentityMap::new([(1000u32, "alpha"), (1000, "beta")])
+        .expect_err("two client ids for one uid must be refused");
+
+    match error {
+        DaemonSocketError::DuplicateUid { uid } => assert_eq!(uid, 1000),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn identity_map_rejects_a_duplicate_client_id() {
+    let error = UidIdentityMap::new([(1000u32, "alpha"), (1001, "alpha")])
+        .expect_err("one client id for two uids must be refused");
+
+    match error {
+        DaemonSocketError::DuplicateClientId { client_id } => assert_eq!(client_id, "alpha"),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn identity_map_refuses_empty_and_whitespace_client_ids() {
+    for client_id in ["", " alpha", "alpha ", "alpha\n", "\talpha", "al pha\t"] {
+        let error = UidIdentityMap::new([(1000u32, client_id)])
+            .expect_err("an empty or padded client id must be refused");
+        match error {
+            DaemonSocketError::InvalidClientId {
+                client_id: refused,
+                problem,
+            } => {
+                assert_eq!(refused, client_id);
+                assert!(!problem.is_empty());
+            }
+            other => panic!("unexpected error for '{client_id}': {other}"),
+        }
+    }
+}
+
+#[test]
+fn identity_map_registration_refuses_a_second_client_for_the_same_uid() {
+    let mut map = UidIdentityMap::new([(1000u32, "alpha")]).expect("valid identity map");
+
+    let error = map
+        .register(1000, "beta")
+        .expect_err("registration must refuse a second id for one uid");
+
+    match error {
+        DaemonSocketError::DuplicateUid { uid } => assert_eq!(uid, 1000),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(map.client_id_for(1000).expect("known uid"), "alpha");
+    assert_eq!(
+        map.len(),
+        1,
+        "a refused registration must not change the map"
+    );
+}
+
+#[test]
+fn identity_map_registration_refuses_an_invalid_id_and_keeps_the_map() {
+    let mut map = UidIdentityMap::new([(1000u32, "alpha")]).expect("valid identity map");
+
+    let error = map
+        .register(1001, " beta")
+        .expect_err("registration must refuse a padded client id");
+    match error {
+        DaemonSocketError::InvalidClientId { client_id, .. } => assert_eq!(client_id, " beta"),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        map.len(),
+        1,
+        "a refused registration must not change the map"
+    );
+    assert!(
+        map.client_id_for(1001).is_err(),
+        "a refused registration must not add the uid"
+    );
+
+    let error = map
+        .register(1001, "alpha")
+        .expect_err("registration must refuse an id another uid already owns");
+    match error {
+        DaemonSocketError::DuplicateClientId { client_id } => assert_eq!(client_id, "alpha"),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(
+        map.len(),
+        1,
+        "a refused registration must not change the map"
+    );
+    assert!(map.client_id_for(1001).is_err());
+}
+
+#[test]
+fn identity_map_lookup_of_an_unknown_uid_fails() {
+    let map = UidIdentityMap::new([(1000u32, "alpha")]).expect("valid identity map");
+
+    let error = map
+        .client_id_for(4242)
+        .expect_err("an unknown uid has no client id");
+
+    match error {
+        DaemonSocketError::UnknownUid { uid } => assert_eq!(uid, 4242),
+        other => panic!("unexpected error: {other}"),
+    }
+}
