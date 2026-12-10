@@ -2468,8 +2468,11 @@ mod tests {
     use dbflux_core::{
         ConnectionHooks, ConnectionOverrides, ConnectionProfile, DbConfig, DbDriver, DbError,
         DbKind, FormValues, HookFailureMode, HookKind, NoopSecretStore, QueryHandle, QueryRequest,
-        QueryResult, SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, ValueRef,
+        SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, ValueRef,
     };
+    // Only the unix-only drain tests read a query result.
+    #[cfg(unix)]
+    use dbflux_core::QueryResult;
     use dbflux_mcp::McpRuntime;
     use dbflux_test_support::FakeDriver;
     use std::io::Write;
