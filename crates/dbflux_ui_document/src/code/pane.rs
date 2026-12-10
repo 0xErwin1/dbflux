@@ -62,7 +62,7 @@ impl CodeDocument {
         result
             .iter_result_sets()
             .last()
-            .filter(|set| set.is_statement_without_result_set())
+            .filter(|set| Self::statement_has_no_surface(set))
             .map(|set| crate::labels::statement_outcome_label(set.affected_rows))
     }
 
