@@ -60,7 +60,7 @@ export const DOCS_SECTIONS: readonly DocsSection[] = [
     title: 'Configuring',
     entries: ['settings', 'environments', 'lua', 'data_and_privacy', 'privacy'],
   },
-  { id: 'integrate', title: 'Integrations', entries: ['mcp_ai_integration', 'cli', 'audit'] },
+  { id: 'integrate', title: 'Integrations', entries: ['mcp_ai_integration', 'cli', 'headless_server', 'audit'] },
   { id: 'reference', title: 'Reference', entries: ['keyboard', 'drivers', 'concepts'] },
   {
     id: 'drivers',
@@ -128,6 +128,7 @@ export const DOC_TITLES: Readonly<Record<string, string>> = {
   lua: 'Lua scripting',
   data_and_privacy: 'Data & privacy',
   mcp_ai_integration: 'AI + MCP',
+  headless_server: 'Headless server',
   audit: 'Audit events',
   keyboard: 'Keyboard reference',
   drivers: 'Drivers',

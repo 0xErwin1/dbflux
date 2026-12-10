@@ -1,0 +1,81 @@
+[package]
+name = "dbflux_server"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+
+[[bin]]
+name = "dbflux-server"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+# Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
+# refuses to disable the defaults of an inherited workspace dependency, and the
+# defaults would put the embedded SQLite engine in the server's tree (S7).
+dbflux_app = { path = "../dbflux_app", default-features = false }
+dbflux_cli.workspace = true
+log.workspace = true
+# rustls 0.23 refuses to auto-select a crypto provider when more than one
+# backend is linked. The workspace links several (the AWS SDK pulls `ring`,
+# reqwest and the TLS drivers pull `aws-lc-rs`), so this binary installs a
+# process-wide default in `lib::run` for the same reason `crates/dbflux` does.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+
+[features]
+# Driver features mirror `crates/dbflux` for the drivers a server can reach over
+# the network. Driver registration lives in `dbflux_app`; this crate only
+# forwards the flags. The embedded engines (SQLite, DuckDB, Parquet, CSV) are
+# deliberately absent: per S7 they are outside v1 and unavailable in daemon
+# mode, so `dbflux-server` never offers them. `dbflux.db` still uses rusqlite
+# inside `dbflux_storage`, which is the app's own storage, not the SQLite
+# driver.
+default = [
+    "postgres",
+    "mysql",
+    "mongodb",
+    "redis",
+    "dynamodb",
+    "cloudwatch",
+    "influxdb",
+    "mssql",
+    "redshift",
+    "clickhouse",
+    "turso",
+    "s3",
+    "aws_secrets",
+    "aws",
+    "mcp",
+    "telemetry",
+]
+postgres = ["dbflux_app/postgres"]
+mysql = ["dbflux_app/mysql"]
+mongodb = ["dbflux_app/mongodb"]
+redis = ["dbflux_app/redis"]
+dynamodb = ["dbflux_app/dynamodb"]
+cloudwatch = ["dbflux_app/cloudwatch"]
+influxdb = ["dbflux_app/influxdb"]
+mssql = ["dbflux_app/mssql"]
+redshift = ["dbflux_app/redshift"]
+clickhouse = ["dbflux_app/clickhouse"]
+turso = ["dbflux_app/turso"]
+s3 = ["dbflux_app/s3"]
+aws_secrets = ["dbflux_app/aws_secrets"]
+aws = ["dbflux_app/aws"]
+mcp = ["dbflux_app/mcp", "dbflux_cli/mcp"]
+telemetry = ["dbflux_app/telemetry"]
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# `dbflux_app` is a declared dependency so that its driver features can be
+# turned on; the code that reaches it lives in `dbflux_cli`, and `dbflux_server`
+# only dispatches to that crate's commands.
+ignored = ["dbflux_app"]

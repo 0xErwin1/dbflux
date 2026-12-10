@@ -13,7 +13,12 @@ license.workspace = true
 [dependencies]
 serde_json.workspace = true
 clap.workspace = true
-dbflux_app.workspace = true
+# Path instead of `workspace = true`: Cargo refuses to let a member turn off the
+# defaults of an inherited workspace dependency, and this crate must not carry
+# `dbflux_app`'s default driver set (SQLite and the rest). Drivers are enabled by
+# the binary that owns the feature set: `crates/dbflux` turns on each one, and
+# `dbflux-server` turns on the network set it serves (S7).
+dbflux_app = { path = "../dbflux_app", default-features = false }
 dbflux_core.workspace = true
 dbflux_driver_ipc.workspace = true
 dbflux_export.workspace = true
@@ -23,6 +28,13 @@ dbflux_ipc.workspace = true
 
 [dev-dependencies]
 dbflux_storage = { workspace = true, features = ["test-support"] }
+# The headless command tests open SQLite profiles and connect to a PostgreSQL
+# host, so the test build needs those two drivers; production builds take their
+# drivers from the binary that owns the feature set.
+dbflux_app = { path = "../dbflux_app", default-features = false, features = [
+    "sqlite",
+    "postgres",
+] }
 
 [features]
 mcp = ["dbflux_app/mcp"]
