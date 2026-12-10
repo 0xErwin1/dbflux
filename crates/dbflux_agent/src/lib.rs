@@ -42,6 +42,8 @@
 //! when the daemon is unreachable or refused, [`EXIT_USAGE`] for an invocation
 //! the forced command never makes.
 
+#![cfg(unix)]
+
 mod args;
 mod verify;
 
