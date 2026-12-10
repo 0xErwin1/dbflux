@@ -4603,6 +4603,7 @@ form:
     dynamic_auth_profile_required: Dynamic value sources require an Auth Profile. Select one in Access tab.
     auth_profile_no_provider: "Selected Auth Profile '%{name}' has no registered provider for dynamic value sources."
     unknown_hook: "Unknown %{label} hook '%{token}'. Configure it in Settings > Hooks"
+    environment_not_found: "The selected environment no longer exists. Pick an environment on the Main tab."
   action:
     updating: Updating
     saving: Saving

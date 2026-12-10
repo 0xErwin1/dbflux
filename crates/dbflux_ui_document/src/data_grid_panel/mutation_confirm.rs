@@ -270,6 +270,17 @@ pub(crate) fn format_value(value: &Value) -> String {
 }
 
 impl DataGridPanel {
+    /// The approval payload of a visual mutation: the spec plus the target it
+    /// runs on, so an approval for one database does not authorize the same
+    /// mutation on another. Every queue and consume site builds it from
+    /// here, so their payloads stay identical.
+    fn mutation_approval_payload(&self, spec: &VisualMutationSpec) -> serde_json::Value {
+        serde_json::json!({
+            "spec": serde_json::to_value(spec).unwrap_or_default(),
+            "context": self.source.approval_context(),
+        })
+    }
+
     /// The environment tag and rule line of the typed confirmation about to
     /// open, or `None` when the dialog is not the environment rule's.
     pub(super) fn typed_confirmation_environment(
@@ -302,7 +313,7 @@ impl DataGridPanel {
         confirmation: Option<&dbflux_ui_base::environment_gate::TypedConfirmation>,
         cx: &mut Context<Self>,
     ) -> dbflux_ui_base::environment_gate::EnvironmentGate {
-        let payload = serde_json::to_value(spec).unwrap_or_default();
+        let payload = self.mutation_approval_payload(spec);
         let subject = mutation_subject(spec);
 
         dbflux_ui_base::environment_gate::enforce_environment_rule(
@@ -417,7 +428,7 @@ impl DataGridPanel {
                         MutationKind::Delete => ExecutionClassification::Destructive,
                         MutationKind::Update { .. } => ExecutionClassification::Write,
                     };
-                    let spec_json = serde_json::to_value(&spec).unwrap_or_default();
+                    let spec_json = self.mutation_approval_payload(&spec);
                     let connection_id = profile_id.to_string();
                     let enqueue_result = self.app_state.update(cx, |app, _| {
                         app.request_mcp_execution(
@@ -634,11 +645,22 @@ impl DataGridPanel {
                     mutation_subject(&pending.spec),
                 )
             });
+        // A chunked run is guarded by a key check that can still refuse it,
+        // so its approval is only peeked at here and consumed once the guard
+        // has passed, inside the closure below.
+        let is_chunked = matches!(
+            pending.opts.mode,
+            crate::data_grid_panel::mutation_executor::ExecutionMode::ChunkedTransaction
+        );
         match self.environment_rule_allows_mutation(
             pending.profile_id,
             &pending.spec,
             false,
-            dbflux_ui_base::environment_gate::ApprovalStage::Request,
+            if is_chunked {
+                dbflux_ui_base::environment_gate::ApprovalStage::Peek
+            } else {
+                dbflux_ui_base::environment_gate::ApprovalStage::Request
+            },
             confirmation.as_ref(),
             cx,
         ) {
@@ -663,7 +685,7 @@ impl DataGridPanel {
                 MutationKind::Delete => ExecutionClassification::Destructive,
                 MutationKind::Update { .. } => ExecutionClassification::Write,
             };
-            let spec_json = serde_json::to_value(&pending.spec).unwrap_or_default();
+            let spec_json = self.mutation_approval_payload(&pending.spec);
             let connection_id = pending.profile_id.to_string();
             let enqueue_result = self.app_state.update(cx, |app, _| {
                 app.request_mcp_execution(
@@ -707,11 +729,8 @@ impl DataGridPanel {
         let spec = pending.spec;
         let mut opts = pending.opts;
         let intent = pending.intent;
-
-        let is_chunked = matches!(
-            opts.mode,
-            crate::data_grid_panel::mutation_executor::ExecutionMode::ChunkedTransaction
-        );
+        let guard_profile_id = pending.profile_id;
+        let guard_confirmation = confirmation.clone();
 
         let table_name = spec.from.name.clone();
 
@@ -845,6 +864,30 @@ impl DataGridPanel {
                     if let Some(reason) = panel.chunked_run_drift(&start, cx) {
                         panel.report_guard_failure(&reason, on_stop, cx);
                         return;
+                    }
+                    // The guard passed, so the approval is consumed only now:
+                    // a guard that refuses the run leaves it for the next
+                    // attempt. The rule is read again too, so a rule that
+                    // arrived while the check ran still refuses the run.
+                    match panel.environment_rule_allows_mutation(
+                        guard_profile_id,
+                        &start.spec,
+                        false,
+                        dbflux_ui_base::environment_gate::ApprovalStage::Request,
+                        guard_confirmation.as_ref(),
+                        cx,
+                    ) {
+                        EnvironmentGate::Proceed | EnvironmentGate::ProceedApproved => {}
+                        EnvironmentGate::Stop => return,
+                        EnvironmentGate::NeedsTypedConfirmation => {
+                            dbflux_ui_base::environment_gate::report_unconfirmed(
+                                &panel.app_state,
+                                guard_profile_id,
+                                Some(environment_classification(&start.spec.kind)),
+                                cx,
+                            );
+                            return;
+                        }
                     }
                     panel.start_mutation_run(start, cx);
                 },

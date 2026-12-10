@@ -4600,6 +4600,7 @@ form:
     dynamic_auth_profile_required: As origens de valor dinâmicas exigem um perfil de autenticação. Selecione um na aba Acesso.
     auth_profile_no_provider: "O perfil de autenticação selecionado '%{name}' não tem provedor registrado para origens de valor dinâmicas."
     unknown_hook: "Hook %{label} desconhecido '%{token}'. Configure-o em Configurações > Hooks"
+    environment_not_found: "O ambiente selecionado não existe mais. Escolha um ambiente na aba Principal."
   action:
     updating: Atualizando
     saving: Salvando

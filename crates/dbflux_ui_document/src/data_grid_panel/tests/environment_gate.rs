@@ -483,7 +483,10 @@ fn a_rule_saved_after_the_confirmation_opened_refuses_the_confirmed_run(cx: &mut
 }
 
 #[cfg(feature = "mcp")]
-fn approve_pending(window: &mut VisualTestContext, app_state: &gpui::Entity<AppStateEntity>) {
+pub(super) fn approve_pending(
+    window: &mut VisualTestContext,
+    app_state: &gpui::Entity<AppStateEntity>,
+) {
     window.update(|_, cx| {
         app_state.update(cx, |app, _| {
             for item in app.list_mcp_pending_executions().expect("pending") {
@@ -620,7 +623,7 @@ fn set_policy(
 }
 
 #[cfg(feature = "mcp")]
-fn approved_count(
+pub(super) fn approved_count(
     window: &mut VisualTestContext,
     app_state: &gpui::Entity<AppStateEntity>,
 ) -> usize {
@@ -918,6 +921,42 @@ fn an_approved_inline_write_queues_then_runs_once(cx: &mut TestAppContext) {
             insert_row(window, app_state, panel);
             assert_eq!(writes_reached(executions), 1, "it authorizes one run only");
             assert_eq!(pending_count(window, app_state), 1);
+        },
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[gpui::test]
+fn an_approval_binds_to_the_database_of_the_write(cx: &mut TestAppContext) {
+    with_panel(
+        cx,
+        EnvironmentRule::RequireApproval,
+        |window, app_state, panel, executions| {
+            insert_row(window, app_state, panel);
+            assert_eq!(pending_count(window, app_state), 1);
+            approve_pending(window, app_state);
+
+            // The same insert on another database is a different write: the
+            // approval for the first database must not authorize it.
+            window.update(|_, cx| {
+                panel.update(cx, |panel, _| {
+                    if let DataSource::Table { database, .. } = &mut panel.source {
+                        *database = Some("other".to_string());
+                    }
+                })
+            });
+            insert_row(window, app_state, panel);
+
+            assert_eq!(
+                writes_reached(executions),
+                0,
+                "the approval for one database does not run the write on another"
+            );
+            assert_eq!(
+                pending_count(window, app_state),
+                1,
+                "the write on the other database queues its own approval"
+            );
         },
     );
 }

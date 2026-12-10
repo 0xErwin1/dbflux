@@ -4603,6 +4603,7 @@ form:
     dynamic_auth_profile_required: 动态值来源需要认证配置文件。请在访问标签页中选择一个。
     auth_profile_no_provider: "所选认证配置文件 %{name} 没有为动态值来源注册的提供程序。"
     unknown_hook: "未知的 %{label} Hook %{token}。请在 设置 > Hooks 中配置"
+    environment_not_found: "所选环境已不存在。请在“主要”标签页中选择一个环境。"
   action:
     updating: 正在更新
     saving: 正在保存

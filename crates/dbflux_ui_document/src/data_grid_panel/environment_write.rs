@@ -162,8 +162,9 @@ pub(crate) fn environment_allows_classes(
 
 impl super::DataGridPanel {
     /// [`environment_allows_write`] for one grid write, with an approval that
-    /// covers that exact write: `operation` on `target` with the change
-    /// `detail`.
+    /// covers that exact write on its exact target: `operation` on `target`
+    /// (with its schema or container) in the source's database, with the
+    /// change `detail`.
     pub(super) fn environment_allows_grid_write(
         &self,
         profile_id: Uuid,
@@ -173,7 +174,10 @@ impl super::DataGridPanel {
         detail: &impl std::fmt::Debug,
         cx: &mut App,
     ) -> bool {
-        let payload = write_payload(operation, target, detail);
+        let mut payload = write_payload(operation, target, detail);
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("context".to_string(), self.source.approval_context());
+        }
         let subject = payload.to_string();
 
         environment_allows_write(

@@ -5,7 +5,8 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::values::ValueRef;
 use dbflux_core::{
     AccessKind, CancelPolicy, ConnectionMcpGovernance, ConnectionOverrides, ConnectionProfile,
-    DbConfig, FormFieldKind, HookPhase, SshTunnelConfig, TaskKind, TaskRequest, TaskTarget,
+    DbConfig, EnvironmentRef, FormFieldKind, HookPhase, SshTunnelConfig, TaskKind, TaskRequest,
+    TaskTarget,
 };
 use dbflux_ui_base::hook_phase_runner::{DetachedHookScope, HookPhaseState, run_hook_phase};
 use dbflux_ui_base::toast::{Toast, now_hms};
@@ -262,6 +263,21 @@ impl ConnectionManagerWindow {
 
                 _ => {}
             }
+        }
+
+        // A custom environment the catalog no longer has (deleted while this
+        // form was open) must not be saved onto the profile: the row the id
+        // points at is gone.
+        if let Some(custom_environment_id) = self.form.custom_environment_id
+            && self
+                .app_state
+                .read(cx)
+                .environment_catalog()
+                .definition(EnvironmentRef::Custom(custom_environment_id))
+                .is_none()
+        {
+            self.validation_errors
+                .push(dbflux_i18n::t!("form.validation.environment_not_found"));
         }
 
         let retained_refs = self
@@ -4596,6 +4612,46 @@ mod tests {
             after_chip.environment_rule_override,
             Some(dbflux_core::EnvironmentRule::ReadOnly)
         );
+    }
+
+    /// A form whose selected custom environment no longer exists in the
+    /// catalog refuses to save, saying which field to fix.
+    #[::core::prelude::v1::test]
+    fn saving_refuses_a_custom_environment_that_no_longer_exists() {
+        let mut cx = TestAppContext::single();
+
+        let window = open_postgres_form(&mut cx);
+        let not_found = || dbflux_i18n::t!("form.validation.environment_not_found").to_string();
+        window
+            .update(&mut cx, |manager, _, cx| {
+                let custom = uuid::Uuid::new_v4();
+                manager.app_state.update(cx, |state, _| {
+                    state
+                        .save_custom_environment(
+                            custom,
+                            "QA".to_string(),
+                            dbflux_core::EnvironmentTone::Success,
+                            dbflux_core::EnvironmentRule::None,
+                        )
+                        .expect("add the custom environment");
+                });
+
+                manager.form.custom_environment_id = Some(custom);
+                let _ = manager.validate_form(true, cx);
+                assert!(
+                    !manager.validation_errors.contains(&not_found()),
+                    "an environment the catalog still has is not a validation error"
+                );
+
+                manager.form.custom_environment_id = Some(uuid::Uuid::new_v4());
+
+                assert!(
+                    !manager.validate_form(true, cx),
+                    "the save is refused for an environment the catalog lost"
+                );
+                assert!(manager.validation_errors.contains(&not_found()));
+            })
+            .expect("window is open");
     }
 
     /// A custom environment is a chip after the built-in ones: picking it

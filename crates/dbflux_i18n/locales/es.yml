@@ -4603,6 +4603,7 @@ form:
     dynamic_auth_profile_required: Las fuentes de valores dinámicos requieren un perfil de autenticación. Selecciona uno en la pestaña Acceso.
     auth_profile_no_provider: "El perfil de autenticación seleccionado '%{name}' no tiene un proveedor registrado para fuentes de valores dinámicos."
     unknown_hook: "Hook de %{label} desconocido '%{token}'. Configúralo en Configuración > Hooks"
+    environment_not_found: "El entorno seleccionado ya no existe. Elige un entorno en la pestaña Principal."
   action:
     updating: Actualizando
     saving: Guardando

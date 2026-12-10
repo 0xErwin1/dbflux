@@ -146,6 +146,26 @@ impl DataSource {
         }
     }
 
+    /// The target an approval for a write on this source covers: the
+    /// database, and the schema or container when the source has one, so an
+    /// approval granted for one database does not authorize the same write
+    /// on another. Queue-time and consume-time payloads are both built from
+    /// the source, so they stay identical.
+    pub fn approval_context(&self) -> serde_json::Value {
+        match self {
+            Self::Table {
+                database, table, ..
+            } => serde_json::json!({
+                "database": database,
+                "schema": table.schema,
+            }),
+            Self::Collection { collection, .. } => serde_json::json!({
+                "database": collection.database,
+            }),
+            Self::QueryResult { .. } => serde_json::Value::Null,
+        }
+    }
+
     pub fn collection_ref(&self) -> Option<&CollectionRef> {
         match self {
             DataSource::Collection { collection, .. } => Some(collection),
