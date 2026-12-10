@@ -44,29 +44,22 @@ fn empty_tls_details_are_dropped() {
 
 #[test]
 fn full_privileges_have_no_limitations() {
-    assert!(privilege_limitations(Some(true), Some("public"), Some(true)).is_empty());
+    assert!(privilege_limitations(Some(true), &[]).is_empty());
 }
 
 #[test]
 fn unknown_answers_are_not_limitations() {
-    assert!(privilege_limitations(None, None, None).is_empty());
+    assert!(privilege_limitations(None, &[]).is_empty());
 }
 
 #[test]
 fn missing_connect_and_usage_are_named() {
     assert_eq!(
-        privilege_limitations(Some(false), Some("app"), Some(false)),
+        privilege_limitations(Some(false), &["app".to_string(), "audit".to_string()]),
         vec![
             "CONNECT privilege on the current database is missing".to_string(),
             "USAGE privilege on schema app is missing".to_string(),
+            "USAGE privilege on schema audit is missing".to_string(),
         ]
-    );
-}
-
-#[test]
-fn missing_usage_without_schema_name_uses_generic_wording() {
-    assert_eq!(
-        privilege_limitations(Some(true), None, Some(false)),
-        vec!["USAGE privilege on the current schema is missing".to_string()]
     );
 }

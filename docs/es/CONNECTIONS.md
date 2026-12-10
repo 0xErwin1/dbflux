@@ -110,7 +110,7 @@ leer el error. Elige **Reintentar** en el menú contextual de la fila, o presion
 sobre la fila, para volver a conectar. La marca se borra cuando empieza un nuevo
 intento, cuando la conexión tiene éxito o cuando editas la conexión.
 
-Para saber qué paso falló y por qué, ejecuta **Diagnose** desde el menú contextual de la fila (**Diagnose…**) o desde el toast del error. Consulta [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md).
+Para saber qué paso falló y por qué, ejecuta **Diagnosticar** desde el menú contextual de la fila (**Diagnosticar…**) o desde el toast del error. Consulta [Diagnóstico de conexión](CONNECTION_DIAGNOSTICS.md).
 
 ## Desconectar con una consulta en ejecución
 

@@ -219,3 +219,82 @@ fn listed_objects_text_agrees_with_the_count() {
     assert_eq!(text(1), "Listed 1 object");
     assert_eq!(text(12), "Listed 12 objects");
 }
+
+fn markdown_with_detail(detail: &str) -> String {
+    let report = report(vec![
+        check(DiagnosticStep::Authentication, CheckOutcome::Failed)
+            .with_details(vec![detail.to_string()]),
+    ]);
+
+    report.to_markdown(&EnglishReportText)
+}
+
+#[test]
+fn quoted_secret_does_not_end_at_an_escaped_quote() {
+    assert_eq!(
+        redact_text(r"password='a\'b' host=db"),
+        "password=[REDACTED] host=db"
+    );
+    assert_eq!(
+        redact_text(r#"password="a\"b" host=db"#),
+        "password=[REDACTED] host=db"
+    );
+    assert_eq!(
+        redact_text("password='a''b' host=db"),
+        "password=[REDACTED] host=db"
+    );
+
+    let markdown = markdown_with_detail(r"password='a\'bsuffix' host=db");
+    assert!(!markdown.contains("bsuffix"), "{markdown}");
+}
+
+#[test]
+fn secret_with_spaces_around_the_separator_is_redacted() {
+    assert_eq!(redact_text("password = hunter2"), "password = [REDACTED]");
+    assert_eq!(redact_text("password= hunter2 x"), "password= [REDACTED] x");
+    assert_eq!(redact_text("password =hunter2"), "password =[REDACTED]");
+    assert_eq!(redact_text("api_key = 'a b' ok"), "api_key = [REDACTED] ok");
+
+    let markdown = markdown_with_detail("password = hunter2");
+    assert!(!markdown.contains("hunter2"), "{markdown}");
+}
+
+#[test]
+fn secret_after_a_colon_is_redacted() {
+    assert_eq!(redact_text("password: hunter2"), "password: [REDACTED]");
+    assert_eq!(
+        redact_text("token : abc123 host: db"),
+        "token : [REDACTED] host: db"
+    );
+
+    let markdown = markdown_with_detail("login failed, password: hunter2");
+    assert!(!markdown.contains("hunter2"), "{markdown}");
+}
+
+#[test]
+fn assignments_nested_in_a_retained_quoted_value_are_redacted() {
+    assert_eq!(
+        redact_text("dsn='host=db password=demo' ok"),
+        "dsn='host=db password=[REDACTED]' ok"
+    );
+    assert_eq!(
+        redact_text(r#"options="user=a token: xyz""#),
+        r#"options="user=a token: [REDACTED]""#
+    );
+
+    let markdown = markdown_with_detail("dsn='host=db password=demo'");
+    assert!(!markdown.contains("demo"), "{markdown}");
+}
+
+#[test]
+fn redact_text_keeps_text_that_only_resembles_a_secret() {
+    for text in [
+        "host=db port=5432",
+        "passwordless login",
+        "the password was rejected: try again",
+        "host: db port: 5432",
+        "dsn='host=db port=5432'",
+    ] {
+        assert_eq!(redact_text(text), text);
+    }
+}

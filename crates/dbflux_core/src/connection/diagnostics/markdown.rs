@@ -28,7 +28,7 @@ fn needs_detail_section(check: &CheckResult) -> bool {
 
 impl DiagnosticReport {
     /// Renders the report as Markdown. Every free-text value goes through
-    /// redaction, so the result is safe to copy or share.
+    /// redaction; the user should still review it before sharing.
     pub fn to_markdown(&self, text: &dyn ReportText) -> String {
         let counts = self.counts();
         let mut output = String::new();

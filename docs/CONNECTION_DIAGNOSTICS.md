@@ -9,8 +9,9 @@ broke, what it saw and what to try. Every check is read-only.
 1. Open the connection in the [Connection Manager](CONNECTIONS.md#opening-the-connection-manager).
 2. Press **Diagnose** in the footer, next to **Test connection**. The
    **Diagnostics** tab opens and the steps run in order.
-3. Read the banner at the top: it names the failing step, or says that every
-   supported check passed.
+3. Read the banner at the top. It names the failing step, says **Connected, with
+   N things to look at** when the run is degraded, says **All supported checks
+   passed**, or says **Diagnostics stopped** when you pressed **Stop**.
 4. Press **Copy as Markdown** to paste the report into a ticket or a chat.
 
 ## Diagnose or Test connection
@@ -64,8 +65,11 @@ panel.
 
 **Limited**, **Not supported** and **Skipped** never fail the report.
 
-The banner summarises the run as **Passed**, **Degraded** (connected, with
-things to look at) or **Failed**. Counts under the banner show how many steps
+The banner summarises the run as **Passed** (**All supported checks passed**),
+**Degraded** (**Connected, with N things to look at**) or **Failed** (**<step>
+failed at step N of 10**). A run that you end with **Stop** shows **Diagnostics
+stopped**: the finished steps keep their outcome and the steps it did not reach
+read **Stopped before this step**. Counts under the banner show how many steps
 ended in each outcome.
 
 ## What Diagnose does to your database
@@ -78,9 +82,18 @@ ended in each outcome.
 
 ## Copy as Markdown
 
-**Copy as Markdown** puts the report on the clipboard as Markdown. Passwords,
-tokens and credentials inside URIs are replaced with `[REDACTED]`, so the text
-is safe to share.
+**Copy as Markdown** puts the report on the clipboard as Markdown. Redaction is
+best-effort. DBFlux replaces with `[REDACTED]`:
+
+- the password in a URI (`scheme://user:password@host`);
+- the value of a `key=value` or `key: value` pair whose key contains
+  `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`,
+  `private_key` or `credential`, with or without spaces around the separator
+  and with or without quotes, including pairs nested in a quoted value.
+
+Anything else is copied as it is, for example a secret that appears without one
+of those key names or inside a sentence. Read the report and remove what you do
+not want to share before you paste it.
 
 ## Driver support
 

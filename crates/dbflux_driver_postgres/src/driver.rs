@@ -2245,7 +2245,7 @@ impl Connection for PostgresConnection {
         let mut client = self
             .client
             .lock()
-            .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
+            .map_err(|error| DbError::QueryFailed(format!("Lock error: {}", error).into()))?;
         crate::diagnostics::diagnose_tls(&mut client)
     }
 
@@ -2255,7 +2255,7 @@ impl Connection for PostgresConnection {
         let mut client = self
             .client
             .lock()
-            .map_err(|e| DbError::QueryFailed(format!("Lock error: {}", e).into()))?;
+            .map_err(|error| DbError::QueryFailed(format!("Lock error: {}", error).into()))?;
         crate::diagnostics::diagnose_privileges(&mut client)
     }
 
