@@ -347,9 +347,15 @@ pub(crate) fn forwarder_binary() -> Option<PathBuf> {
     if forwarder.exists() {
         return Some(forwarder);
     }
-    eprintln!(
-        "skipped: the forwarder binary is not in this target directory; \
-         build both packages (cargo build -p dbflux_agent -p dbflux_server)"
+    // A single-package run does not build the forwarder; CI always builds the
+    // workspace, so a missing binary there means the coverage would silently
+    // disappear and the run must fail instead.
+    let reason = format!(
+        "the forwarder binary is missing at {}; build both packages \
+         (cargo build -p dbflux_agent -p dbflux_server)",
+        forwarder.display()
     );
+    assert!(std::env::var_os("CI").is_none(), "{reason}");
+    eprintln!("skipped: {reason}");
     None
 }
