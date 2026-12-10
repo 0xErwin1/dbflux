@@ -61,6 +61,8 @@ pub struct DaemonSettings {
     identities: UidIdentityMap,
     limits: DaemonLimits,
     hooks_enabled: bool,
+    /// Where the daemon's encrypted secret store lives (S4).
+    store_path: PathBuf,
     /// The group the unit must have given the agent socket (C10'). It is resolved
     /// once here, so adoption checks a number instead of reading whatever the
     /// socket file happens to say.
@@ -103,7 +105,9 @@ impl DaemonSettings {
         )?;
         let agents_gid = agent_group(raw.agents_group, raw.agents_gid, mode)?;
 
-        Ok(settings.with_agents_gid(agents_gid))
+        Ok(settings
+            .with_agents_gid(agents_gid)
+            .with_store_path(raw.store_path))
     }
 
     /// The part of [`Self::load`] that has no filesystem in it: every uid-collapse
@@ -151,12 +155,18 @@ impl DaemonSettings {
             identities,
             limits: DaemonLimits::new(max_connections_per_uid, idle_timeout),
             hooks_enabled: limits.hooks,
+            store_path: PathBuf::from(crate::store::DEFAULT_STORE_PATH),
             agents_gid: None,
         })
     }
 
     fn with_agents_gid(mut self, agents_gid: Option<u32>) -> Self {
         self.agents_gid = agents_gid;
+        self
+    }
+
+    fn with_store_path(mut self, store_path: PathBuf) -> Self {
+        self.store_path = store_path;
         self
     }
 
@@ -185,6 +195,11 @@ impl DaemonSettings {
     /// Whether profiles copied into the daemon may run their hooks (M7).
     pub fn hooks_enabled(&self) -> bool {
         self.hooks_enabled
+    }
+
+    /// Where the daemon's encrypted secret store lives (S4).
+    pub fn store_path(&self) -> &Path {
+        &self.store_path
     }
 }
 
@@ -217,6 +232,15 @@ pub enum DaemonStartupError {
     AmbiguousAgentGroup,
     UnknownAgentGroup {
         source: DaemonSocketError,
+    },
+    /// The unit's store credential did not unlock the store (C9').
+    StoreUnlock {
+        source: crate::store::StoreError,
+    },
+    /// A profile resolves a secret through a value source daemon mode refuses
+    /// (C5).
+    ForbiddenValueSource {
+        source: crate::store::ForbiddenValueSource,
     },
 }
 
@@ -280,6 +304,13 @@ impl fmt::Display for DaemonStartupError {
             Self::UnknownAgentGroup { source } => {
                 write!(formatter, "the agent socket group is refused: {source}")
             }
+            Self::StoreUnlock { source } => write!(
+                formatter,
+                "the unit's store credential did not unlock the secret store: {source}"
+            ),
+            Self::ForbiddenValueSource { source } => {
+                write!(formatter, "a profile is refused in daemon mode: {source}")
+            }
         }
     }
 }
@@ -289,6 +320,8 @@ impl std::error::Error for DaemonStartupError {
         match self {
             Self::ConfigUnreadable { source, .. } => Some(source),
             Self::IdentityMap { source } | Self::UnknownAgentGroup { source } => Some(source),
+            Self::StoreUnlock { source } => Some(source),
+            Self::ForbiddenValueSource { source } => Some(source),
             _ => None,
         }
     }
@@ -301,6 +334,9 @@ struct RawDaemonConfig {
     /// Kept so an operator does not have to edit the file for a development run.
     #[serde(default = "default_socket_directory")]
     socket_directory: PathBuf,
+    /// Where the daemon's encrypted secret store lives (S4).
+    #[serde(default = "default_store_path")]
+    store_path: PathBuf,
     operator_uid: u32,
     /// The group the unit gave the agent socket, by name (`SocketGroup=`).
     agents_group: Option<String>,
@@ -314,6 +350,10 @@ struct RawDaemonConfig {
 
 fn default_socket_directory() -> PathBuf {
     PathBuf::from(DEFAULT_SOCKET_DIRECTORY)
+}
+
+fn default_store_path() -> PathBuf {
+    PathBuf::from(crate::store::DEFAULT_STORE_PATH)
 }
 
 #[derive(Debug, Deserialize)]

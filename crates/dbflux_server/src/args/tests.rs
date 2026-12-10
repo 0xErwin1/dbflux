@@ -171,3 +171,115 @@ fn help_names_the_binary_and_lists_every_command() {
     }
     assert!(!help.contains("--gui"), "{help}");
 }
+
+// ---------------------------------------------------------------------------
+// The encrypted store commands (S4)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn store_init_parses_with_its_default_path() {
+    let parsed = parse(&["store", "init"]).expect("init needs no arguments");
+
+    let ServerCommand::Store(arguments) = parsed.command else {
+        panic!("the store is its own command");
+    };
+    let super::StoreCommand::Init(arguments) = arguments.command else {
+        panic!("init is a store subcommand");
+    };
+    assert_eq!(
+        arguments.store,
+        PathBuf::from(crate::store::DEFAULT_STORE_PATH)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_init_accepts_an_explicit_path() {
+    let parsed = parse(&["store", "init", "--store", "/srv/dbflux/store.db"])
+        .expect("the store path is configurable");
+
+    let ServerCommand::Store(arguments) = parsed.command else {
+        panic!("the store is its own command");
+    };
+    let super::StoreCommand::Init(arguments) = arguments.command else {
+        panic!("init is a store subcommand");
+    };
+    assert_eq!(arguments.store, PathBuf::from("/srv/dbflux/store.db"));
+}
+
+#[cfg(unix)]
+#[test]
+fn store_set_parses_its_name_profile_and_descriptor() {
+    let parsed = parse(&[
+        "store",
+        "set",
+        "alpha",
+        "--profile",
+        "11111111-1111-1111-1111-111111111111",
+        "--store",
+        "/srv/dbflux/store.db",
+        "--fd",
+        "3",
+    ])
+    .expect("set takes a name, a profile binding and where the secret is read from");
+
+    let ServerCommand::Store(arguments) = parsed.command else {
+        panic!("the store is its own command");
+    };
+    let super::StoreCommand::Set(arguments) = arguments.command else {
+        panic!("set is a store subcommand");
+    };
+    assert_eq!(arguments.name, "alpha");
+    assert_eq!(arguments.profile, "11111111-1111-1111-1111-111111111111");
+    assert_eq!(arguments.store, PathBuf::from("/srv/dbflux/store.db"));
+    assert_eq!(arguments.fd, Some(3));
+}
+
+#[cfg(unix)]
+#[test]
+fn store_set_never_accepts_the_secret_itself_as_an_argument() {
+    // A secret on the command line lands in the process list and the shell's
+    // history; the parser must not even have a way to accept one.
+    let error = parse(&[
+        "store",
+        "set",
+        "alpha",
+        "--profile",
+        "11111111-1111-1111-1111-111111111111",
+        "the-secret-value",
+    ])
+    .expect_err("a trailing secret is a usage error");
+
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::UnknownArgument | ErrorKind::TooManyValues
+        ),
+        "passing the secret as an argument must be a usage error, got {:?}",
+        error.kind()
+    );
+
+    let error = parse(&[
+        "store",
+        "set",
+        "alpha",
+        "--profile",
+        "11111111-1111-1111-1111-111111111111",
+        "--value",
+        "the-secret-value",
+    ])
+    .expect_err("there is no value flag either");
+    assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_invocation_is_not_a_dbflux_cli_command() {
+    let parsed = parse(&["store", "init"]).expect("the store needs its own binary");
+
+    assert!(
+        parsed.command.into_headless().is_none(),
+        "the store is dbflux-server's own command, not the desktop binary's"
+    );
+}

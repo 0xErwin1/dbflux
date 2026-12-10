@@ -13,6 +13,14 @@ pub mod args;
 #[cfg(unix)]
 pub mod daemon;
 
+/// The encrypted secret store and its unlock (S4, C5, C9', C11).
+#[cfg(unix)]
+pub mod store;
+
+/// Process-level memory hardening the store's key material needs (C11).
+#[cfg(unix)]
+pub mod hardening;
+
 use clap::Parser;
 use dbflux_cli::{Command, Dispatch, Runnable};
 

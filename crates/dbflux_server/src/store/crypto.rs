@@ -1,0 +1,110 @@
+//! The store's cryptography: one Argon2id run per unlock, split into a verifier
+//! key and an entry key, and ChaCha20-Poly1305 with detached tags.
+
+use argon2::Algorithm;
+use argon2::Argon2;
+use argon2::Params;
+use argon2::Version;
+use chacha20poly1305::ChaCha20Poly1305;
+use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::KeyInit;
+use chacha20poly1305::{Nonce, Tag};
+use zeroize::Zeroizing;
+
+use super::format::{NONCE_LEN, TAG_LEN};
+use super::{Argon2Params, Passphrase, StoreError};
+
+/// The two subkeys one Argon2id run produces: the first seals (and proves) the
+/// header, the second seals every entry. Splitting one 64-byte output keeps the
+/// two uses from sharing a key without a second KDF run.
+pub(super) struct DerivedKeys {
+    pub verifier_key: Zeroizing<[u8; 32]>,
+    pub entry_key: Zeroizing<[u8; 32]>,
+}
+
+/// Derives the subkeys for `passphrase` under the header's salt and parameters.
+pub(super) fn derive_keys(
+    passphrase: &Passphrase,
+    salt: &[u8; 16],
+    params: &Argon2Params,
+) -> Result<DerivedKeys, StoreError> {
+    params.validate()?;
+
+    let argon_params =
+        Params::new(params.m_kib, params.t, params.p, Some(64)).map_err(|error| {
+            StoreError::Kdf {
+                reason: error.to_string(),
+            }
+        })?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
+
+    let mut output = Zeroizing::new([0u8; 64]);
+    argon
+        .hash_password_into(passphrase.as_bytes(), salt, output.as_mut())
+        .map_err(|error| StoreError::Kdf {
+            reason: error.to_string(),
+        })?;
+
+    let (verifier_half, entry_half) = output.split_at(32);
+    let mut verifier_key = Zeroizing::new([0u8; 32]);
+    verifier_key.copy_from_slice(verifier_half);
+    let mut entry_key = Zeroizing::new([0u8; 32]);
+    entry_key.copy_from_slice(entry_half);
+
+    Ok(DerivedKeys {
+        verifier_key,
+        entry_key,
+    })
+}
+
+/// Fills a fixed buffer from the operating system's randomness.
+pub(super) fn random_bytes<const N: usize>() -> Result<[u8; N], StoreError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|error| StoreError::Entropy {
+        reason: error.to_string(),
+    })?;
+    Ok(bytes)
+}
+
+/// Seals `plaintext` under `key` and `nonce` with `aad`, returning the
+/// ciphertext and the detached tag.
+pub(super) fn seal(
+    key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(Zeroizing<Vec<u8>>, [u8; TAG_LEN]), StoreError> {
+    let cipher = ChaCha20Poly1305::new(key.as_slice().into());
+    let nonce = Nonce::from_slice(nonce);
+
+    let mut buffer = Zeroizing::new(plaintext.to_vec());
+    let tag = cipher
+        .encrypt_in_place_detached(nonce, aad, buffer.as_mut())
+        .map_err(|_| StoreError::InvalidEntry {
+            reason: "the secret is too large for the AEAD to seal".to_string(),
+        })?;
+    let mut tag_bytes = [0u8; TAG_LEN];
+    tag_bytes.copy_from_slice(tag.as_slice());
+    Ok((buffer, tag_bytes))
+}
+
+/// Opens a detached-tag ciphertext, refusing anything that does not
+/// authenticate.
+pub(super) fn open(
+    key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; TAG_LEN],
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let cipher = ChaCha20Poly1305::new(key.as_slice().into());
+    let nonce = Nonce::from_slice(nonce);
+
+    let mut buffer = Zeroizing::new(ciphertext.to_vec());
+    cipher
+        .decrypt_in_place_detached(nonce, aad, buffer.as_mut(), &Tag::clone_from_slice(tag))
+        .map_err(|_| StoreError::Corrupted {
+            reason: "a sealed blob failed its authentication tag".to_string(),
+        })?;
+    Ok(buffer)
+}

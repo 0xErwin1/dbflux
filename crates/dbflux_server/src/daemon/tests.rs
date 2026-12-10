@@ -530,3 +530,40 @@ fn a_refused_configuration_binds_no_socket() {
         "a refused start must not bind a socket"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The secret store's place in the configuration (S4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_store_path_defaults_to_the_state_directory() {
+    let fixture = ConfigFixture::new();
+    let body = config_with_agents(
+        other_uid(current_uid()),
+        &[(other_uid(other_uid(current_uid())), "a")],
+    );
+
+    let settings = fixture.load(&body).expect("a valid configuration");
+
+    assert_eq!(
+        settings.store_path(),
+        Path::new(crate::store::DEFAULT_STORE_PATH),
+        "the store lives with the daemon's state by default"
+    );
+}
+
+#[test]
+fn the_store_path_is_configurable() {
+    let fixture = ConfigFixture::new();
+    let body = format!(
+        "store_path = \"/srv/dbflux/secrets.db\"\n\n{}",
+        config_with_agents(
+            other_uid(current_uid()),
+            &[(other_uid(other_uid(current_uid())), "a")],
+        )
+    );
+
+    let settings = fixture.load(&body).expect("a valid configuration");
+
+    assert_eq!(settings.store_path(), Path::new("/srv/dbflux/secrets.db"));
+}

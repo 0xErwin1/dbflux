@@ -19,11 +19,27 @@ path = "src/main.rs"
 clap.workspace = true
 dbflux_ipc.workspace = true
 dbflux_mcp_server.workspace = true
+dbflux_core.workspace = true
 log.workspace = true
 serde.workspace = true
 # The daemon's identity map and limits are a declarative file, so the workspace's
 # TOML parser reads it.
 toml.workspace = true
+# The store provider implements `DynSecretProvider`, whose methods are `async`
+# despite dispatching over `dyn`.
+async-trait.workspace = true
+# Secret values handed to callers are `SecretString`, so they are zeroized on
+# drop and never print through `Debug`.
+secrecy.workspace = true
+# The encrypted store's KDF and AEAD (S4). `argon2` is the only package new to
+# the lock (`blake2` rides along with it); `chacha20poly1305`, `zeroize`,
+# `getrandom` and `libc` were already locked through `age`, `secrecy` and this
+# crate's own dev-dependencies, so they add no second copy.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = "0.10"
+zeroize = "1.8"
+getrandom = "0.3"
+libc = "0.2"
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "net",
@@ -58,6 +74,9 @@ rmcp = { version = "2.0.0", features = ["client", "transport-async-rw"] }
 serde_json.workspace = true
 tempfile = "3.10"
 tokio = { workspace = true, features = ["macros", "process"] }
+# The store acceptance tests seed profiles into the daemon's own `dbflux.db`
+# through the public storage API, which keys them by UUID.
+uuid.workspace = true
 
 [features]
 # Driver features mirror `crates/dbflux` for the drivers a server can reach over

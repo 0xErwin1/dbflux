@@ -31,6 +31,10 @@ pub enum ServerCommand {
     /// Run the long-lived daemon that owns dbflux.db and serves agents.
     Daemon(DaemonArgs),
 
+    /// Manage the daemon's encrypted secret store.
+    #[cfg(unix)]
+    Store(StoreArgs),
+
     /// Run DBFlux as an MCP (Model Context Protocol) server for AI clients.
     #[cfg(feature = "mcp")]
     Mcp(McpArgs),
@@ -58,6 +62,8 @@ impl ServerCommand {
                 );
                 1
             }
+            #[cfg(unix)]
+            Self::Store(arguments) => crate::store::run_store_command(arguments.command),
             #[cfg(feature = "mcp")]
             Self::Mcp(arguments) => crate::run_headless(Command::Mcp(arguments)),
             Self::Query(arguments) => crate::run_headless(Command::Query(arguments)),
@@ -75,6 +81,8 @@ impl ServerCommand {
     pub fn into_headless(self) -> Option<Command> {
         match self {
             Self::Daemon(_) => None,
+            #[cfg(unix)]
+            Self::Store(_) => None,
             #[cfg(feature = "mcp")]
             Self::Mcp(arguments) => Some(Command::Mcp(arguments)),
             Self::Query(arguments) => Some(Command::Query(arguments)),
@@ -107,3 +115,50 @@ pub const DEFAULT_DAEMON_CONFIG: &str = "/etc/dbflux/daemon.toml";
 
 #[cfg(test)]
 mod tests;
+
+/// `dbflux-server store`: the encrypted secret store's own commands.
+#[derive(Debug, Args)]
+pub struct StoreArgs {
+    #[command(subcommand)]
+    pub command: StoreCommand,
+}
+
+/// One command over the encrypted secret store. The secret itself is never an
+/// argument: it is read from a terminal or from a named file descriptor.
+#[derive(Debug, Subcommand)]
+pub enum StoreCommand {
+    /// Create an empty encrypted store, asking for the passphrase on a
+    /// terminal.
+    Init(StoreInitArgs),
+
+    /// Add or replace one named secret, bound to the profile it belongs to.
+    Set(StoreSetArgs),
+}
+
+/// Arguments of `dbflux-server store init`.
+#[derive(Debug, Args)]
+pub struct StoreInitArgs {
+    /// Path of the store file to create.
+    #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]
+    pub store: PathBuf,
+}
+
+/// Arguments of `dbflux-server store set`.
+#[derive(Debug, Args)]
+pub struct StoreSetArgs {
+    /// Name of the secret entry.
+    pub name: String,
+
+    /// The profile id the entry is bound to; an entry moved to another profile
+    /// does not open.
+    #[arg(long, value_name = "ID")]
+    pub profile: String,
+
+    /// Read the secret from file descriptor FD instead of the terminal.
+    #[arg(long, value_name = "FD")]
+    pub fd: Option<i32>,
+
+    /// Path of the store file.
+    #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]
+    pub store: PathBuf,
+}

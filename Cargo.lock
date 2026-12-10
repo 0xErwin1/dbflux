@@ -337,6 +337,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+ "zeroize",
+]
+
+[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1915,6 +1928,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake2"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+dependencies = [
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "block"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3025,6 +3047,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -3908,6 +3931,9 @@ dependencies = [
 name = "dbflux_server"
 version = "0.13.0-dev.0"
 dependencies = [
+ "argon2",
+ "async-trait",
+ "chacha20poly1305",
  "clap",
  "dbflux_app",
  "dbflux_audit",
@@ -3916,15 +3942,19 @@ dependencies = [
  "dbflux_ipc",
  "dbflux_mcp_server",
  "dbflux_storage",
+ "getrandom 0.3.4",
  "libc",
  "log",
  "rmcp 2.2.0",
  "rustls",
+ "secrecy",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml 1.1.3+spec-1.1.0",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -9716,6 +9746,17 @@ dependencies = [
  "regex-syntax",
  "structmeta",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]

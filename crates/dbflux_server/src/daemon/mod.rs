@@ -25,6 +25,7 @@ mod config;
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -118,6 +119,11 @@ async fn serve(
     mode: DaemonMode,
     inherited: Option<std::os::unix::net::UnixListener>,
 ) -> Result<(), DaemonError> {
+    // C11: the daemon holds the store's derived key and every secret it
+    // resolves, so its memory must not be dumpable before any of that exists.
+    crate::hardening::make_process_non_dumpable()
+        .map_err(|source| DaemonError::Hardening { source })?;
+
     // Installed before anything is bound or opened: a daemon that could not be
     // stopped gracefully must not start, and a failure here must leave nothing
     // behind.
@@ -168,6 +174,45 @@ async fn serve(
     // configuration or a foreign socket creates nothing to clean up.
     let mut state = ServerState::for_daemon(None).map_err(DaemonError::Storage)?;
     state.hooks_enabled = settings.hooks_enabled();
+
+    // The store (S4, C9', C5) is opened before the daemon serves anyone: an
+    // unlock the unit declared must work, and the value sources the daemon
+    // refuses must be refused, before a single agent connects.
+    let store = crate::store::SecretStoreHandle::open(settings.store_path());
+    let credentials_directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    match crate::store::unlock_from_credentials_directory(&store, credentials_directory.as_deref())
+    {
+        Ok(crate::store::CredentialUnlock::Unlocked) => log::info!(
+            "the secret store {} was unlocked by the unit's credential",
+            store.path().display()
+        ),
+        Ok(crate::store::CredentialUnlock::NoCredential) => log::info!(
+            "no store credential was provided; the secret store starts locked and the operator unlocks it over the operator channel"
+        ),
+        Ok(crate::store::CredentialUnlock::NothingToUnlock) => log::warn!(
+            "the unit provides a store credential but {} does not exist; run dbflux-server store init",
+            store.path().display()
+        ),
+        Err(source) => {
+            return Err(DaemonError::Startup(DaemonStartupError::StoreUnlock {
+                source,
+            }));
+        }
+    }
+
+    // C5: daemon mode resolves secrets only through the encrypted store and
+    // the unit's credentials directory, so a profile that reaches for env,
+    // dotenv or an arbitrary file is refused, with the profile and the source
+    // named.
+    let profiles = state.profile_manager.read().await.profiles.clone();
+    crate::store::enforce_daemon_value_sources(&profiles, credentials_directory.as_deref())
+        .map_err(|source| {
+            DaemonError::Startup(DaemonStartupError::ForbiddenValueSource { source })
+        })?;
+
+    // The store is the secret provider the MCP layer resolves through; the
+    // layer never learns the file format.
+    crate::store::register_store_provider(&mut state, store);
 
     let policy = PeerPolicy::from_identity_map(settings.identities());
     let limits: DaemonLimits = settings.limits().clone();
@@ -291,6 +336,7 @@ pub enum DaemonError {
     Startup(DaemonStartupError),
     Runtime { source: std::io::Error },
     Signal { source: std::io::Error },
+    Hardening { source: std::io::Error },
     Socket(DaemonSocketError),
     Storage(String),
 }
@@ -318,6 +364,11 @@ impl fmt::Display for DaemonError {
                 formatter,
                 "cannot install the SIGTERM and SIGINT handlers a service unit stops the daemon \
                  with: {source}"
+            ),
+            Self::Hardening { source } => write!(
+                formatter,
+                "cannot mark the daemon non-dumpable, so its memory could be read from a core \
+                 dump: {source}"
             ),
             Self::Socket(error) => write!(formatter, "the agent socket failed: {error}"),
             Self::Storage(message) => {

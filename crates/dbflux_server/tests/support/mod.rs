@@ -48,6 +48,22 @@ impl DaemonProcess {
     /// Starts `dbflux-server daemon --dev-bind` for `agents` (`uid`, client id),
     /// with `seed` run against its fresh `dbflux.db` first.
     pub(crate) fn start(agents: &[(u32, &str)], seed: impl FnOnce(&StorageRuntime)) -> Self {
+        Self::start_configured(agents, seed, &[], "")
+    }
+
+    /// Starts the daemon with extra environment variables and extra
+    /// configuration lines, for the tests that change where the daemon reads its
+    /// secrets from (the store's path, the unit's credentials directory).
+    ///
+    /// The process is *not* expected to come up: a startup refusal is one of the
+    /// outcomes these tests observe, so the happy-path assertion that the daemon
+    /// started cleanly lives in `start` only.
+    pub(crate) fn start_configured(
+        agents: &[(u32, &str)],
+        seed: impl FnOnce(&StorageRuntime),
+        environment: &[(String, String)],
+        extra_config: &str,
+    ) -> Self {
         let directory = tempfile::tempdir().expect("create the daemon directory");
         let data_home = directory.path().join("data");
         let sockets = directory.path().join("sockets");
@@ -67,8 +83,10 @@ impl DaemonProcess {
 
         let operator_uid = other_uid(current_uid());
         let config = directory.path().join("daemon.toml");
+        // Top-level keys (the store path) must precede the first table header,
+        // or TOML would read them as keys of that table.
         let mut body = format!(
-            "operator_uid = {operator_uid}\n\n[limits]\nmax_connections_per_uid = 4\n\
+            "operator_uid = {operator_uid}\n{extra_config}\n[limits]\nmax_connections_per_uid = 4\n\
              idle_timeout_seconds = 60\n\n"
         );
         for (uid, client_id) in agents {
@@ -79,7 +97,8 @@ impl DaemonProcess {
         std::fs::write(&config, body).expect("write the daemon configuration");
 
         let stderr = directory.path().join("daemon.stderr");
-        let child = Command::new(env!("CARGO_BIN_EXE_dbflux-server"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dbflux-server"));
+        command
             .arg("daemon")
             .arg("--config")
             .arg(&config)
@@ -89,7 +108,11 @@ impl DaemonProcess {
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_STATE_HOME", directory.path().join("state"))
             .env("XDG_CACHE_HOME", directory.path().join("cache"))
-            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_DISPLAY");
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(
@@ -98,10 +121,20 @@ impl DaemonProcess {
             .spawn()
             .expect("start the daemon");
 
-        let process = Self { directory, child };
+        Self { directory, child }
+    }
+
+    /// Starts the daemon expecting it to serve, and asserts it came up cleanly.
+    pub(crate) fn start_serving(
+        agents: &[(u32, &str)],
+        seed: impl FnOnce(&StorageRuntime),
+        environment: &[(String, String)],
+        extra_config: &str,
+    ) -> Self {
+        let process = Self::start_configured(agents, seed, environment, extra_config);
         process.wait_for_socket();
 
-        let log = std::fs::read_to_string(&stderr).unwrap_or_default();
+        let log = std::fs::read_to_string(process.stderr_log_path()).unwrap_or_default();
         assert!(
             log.is_empty() || !log.contains("dbflux-server:"),
             "the daemon must start without an error: {log}"
@@ -134,7 +167,13 @@ impl DaemonProcess {
     }
 
     pub(crate) fn stderr_log(&self) -> String {
-        std::fs::read_to_string(self.directory.path().join("daemon.stderr")).unwrap_or_default()
+        std::fs::read_to_string(self.stderr_log_path()).unwrap_or_default()
+    }
+
+    /// The path of the daemon's redirected stderr, for callers that need the
+    /// file itself.
+    pub(crate) fn stderr_log_path(&self) -> PathBuf {
+        self.directory.path().join("daemon.stderr")
     }
 
     /// Every audit row in the daemon's own database.
