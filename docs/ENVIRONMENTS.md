@@ -100,6 +100,10 @@ and the message names the rule.
 |---------|-----------|--------------------|------------------|---------|
 | SQL and query editor | Warning, then runs | Dialog asking for the connection name | Queued; run it again once approved | Error naming the rule |
 | Data grid and visual query builder mutations | Warning, then runs | Dialog asking for the connection name | Queued; run it again once approved | Error naming the rule |
+| Grid inline edits, inserts and row deletes | Warning, then runs | Refused: these confirms have no name field | Queued; run it again once approved | Error naming the rule |
+| Key-value writes, object storage writes, bucket create and delete | Warning, then runs | Refused | Refused: no approval path | Error naming the rule |
+| Schema diff and schema designer apply, sidebar drops, root-section and inspector actions | Warning, then runs | Refused | Refused: no approval path | Error naming the rule |
+| Import and migration wizards (migration checks the target connection), console | Warning, then runs | Refused | Refused: no approval path | Error naming the rule |
 | [Command line](CLI.md) (`dbflux query`, `run`, `export`) | Runs | Refused: nobody can type a confirmation | Refused: nobody can approve it during the run | Refused (exit code 3) |
 | [MCP](MCP_AI_INTEGRATION.md#environment-safety-rules) | Allowed and audited | Denied: `environment_requires_typed_confirmation` | Needs approval even when the policy allows the call | Denied: `environment_rule_refused` |
 
@@ -118,9 +122,9 @@ uses. Where it is available the flow is:
    the statement once. Running it a third time queues a new request.
 
 An approval covers the exact statement and the database it targets. Editing the
-statement, or running it on another database, needs a new approval. The app
-tracks queued approvals in memory, so after a restart an approved statement is
-not recognized and running it queues a new request.
+statement, or running it on another database, needs a new approval. Approvals
+are stored, so an approval granted before you restart DBFlux still lets the
+statement run once afterwards.
 
 Approval needs the `mcp` feature, which is on by default. A build without it
 refuses a statement that requires approval and says so.
@@ -129,11 +133,11 @@ Rules decided as a refusal are checked first. A statement that a rule refuses is
 never queued, and a rule you saved after queuing a statement still applies when
 you run it again.
 
-### What is not covered yet
+### Script runs
 
-The rules do not yet cover inline edits, inserts and row deletes in the data
-grid, applying a schema diff, or the `dbflux` database API in Lua scripts. Use
-the connection's **Read-only** switch or database permissions for those.
+Lua, Python and Bash scripts run as processes and do not open a database
+connection through DBFlux, so the rules do not apply to them. Use database
+permissions to limit what a script's own client can do.
 
 ## Audit
 
