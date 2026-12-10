@@ -1,0 +1,361 @@
+#![cfg(unix)]
+//! The harness the daemon acceptance tests share: one real `dbflux-server daemon`.
+//!
+//! These tests start the real binary, with its own `dbflux.db` and its own agent
+//! socket, and talk to it as an agent or an operator does. What they observe is
+//! what an operator can check afterwards: the MCP protocol over the socket, the
+//! rows in the daemon's own audit table, and a refused connection that is closed
+//! without a frame.
+//!
+//! The socket is bound with `--dev-bind`, the documented development path: the
+//! tests run unprivileged, so they cannot reproduce systemd's root-owned socket
+//! activation, but they exercise everything after it.
+
+#![allow(
+    dead_code,
+    reason = "each integration test binary uses the part of the harness it needs"
+)]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "the harness's helpers abort when a temp directory, socket or daemon start cannot \
+              happen: the test cannot run, and aborting is the intended signal"
+)]
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use dbflux_audit::AuditEventDto;
+use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::repositories::governance_settings::TrustedClientDto as StorageTrustedClient;
+use rmcp::RoleClient;
+use rmcp::model::ClientInfo;
+use rmcp::service::RunningService;
+
+/// The trusted client the daemon's database knows in these tests.
+pub(crate) const AGENT_CLIENT_ID: &str = "test-agent";
+
+/// One daemon process with its own data directory, socket directory and
+/// configuration.
+pub(crate) struct DaemonProcess {
+    directory: tempfile::TempDir,
+    child: Child,
+}
+
+impl DaemonProcess {
+    /// Starts `dbflux-server daemon --dev-bind` for `agents` (`uid`, client id),
+    /// with `seed` run against its fresh `dbflux.db` first.
+    pub(crate) fn start(agents: &[(u32, &str)], seed: impl FnOnce(&StorageRuntime)) -> Self {
+        let directory = tempfile::tempdir().expect("create the daemon directory");
+        let data_home = directory.path().join("data");
+        let sockets = directory.path().join("sockets");
+        std::fs::create_dir_all(&sockets).expect("create the socket directory");
+        std::fs::set_permissions(
+            &sockets,
+            std::os::unix::fs::PermissionsExt::from_mode(0o711),
+        )
+        .expect("the socket directory mode of C10'");
+
+        // The daemon opens dbflux.db itself; seeding it here is what an operator
+        // does before starting it, through the same public storage API.
+        std::fs::create_dir_all(data_home.join("dbflux")).expect("create the data directory");
+        let runtime = StorageRuntime::for_path(daemon_database_path(&data_home))
+            .expect("open the daemon database");
+        seed(&runtime);
+
+        let operator_uid = other_uid(current_uid());
+        let config = directory.path().join("daemon.toml");
+        let mut body = format!(
+            "operator_uid = {operator_uid}\n\n[limits]\nmax_connections_per_uid = 4\n\
+             idle_timeout_seconds = 60\n\n"
+        );
+        for (uid, client_id) in agents {
+            body.push_str(&format!(
+                "[[agents]]\nuid = {uid}\nclient_id = \"{client_id}\"\n"
+            ));
+        }
+        std::fs::write(&config, body).expect("write the daemon configuration");
+
+        let stderr = directory.path().join("daemon.stderr");
+        let child = Command::new(env!("CARGO_BIN_EXE_dbflux-server"))
+            .arg("daemon")
+            .arg("--config")
+            .arg(&config)
+            .arg("--dev-bind")
+            .arg(&sockets)
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(
+                std::fs::File::create(&stderr).expect("create the daemon log"),
+            ))
+            .spawn()
+            .expect("start the daemon");
+
+        let process = Self { directory, child };
+        process.wait_for_socket();
+
+        let log = std::fs::read_to_string(&stderr).unwrap_or_default();
+        assert!(
+            log.is_empty() || !log.contains("dbflux-server:"),
+            "the daemon must start without an error: {log}"
+        );
+
+        process
+    }
+
+    pub(crate) fn socket_path(&self) -> PathBuf {
+        self.directory.path().join("sockets").join("agent.sock")
+    }
+
+    pub(crate) fn database_path(&self) -> PathBuf {
+        daemon_database_path(&self.directory.path().join("data"))
+    }
+
+    fn wait_for_socket(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if self.socket_path().exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = self.stderr_log();
+        panic!(
+            "the daemon did not bind {} within 15s: {log}",
+            self.socket_path().display()
+        );
+    }
+
+    pub(crate) fn stderr_log(&self) -> String {
+        std::fs::read_to_string(self.directory.path().join("daemon.stderr")).unwrap_or_default()
+    }
+
+    /// Every audit row in the daemon's own database.
+    pub(crate) fn audit_events(&self) -> Vec<AuditEventDto> {
+        let path = self.database_path();
+        let audit = dbflux_audit::AuditService::new_sqlite(&path).expect("open the daemon audit");
+        audit
+            .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+            .expect("read the daemon audit log")
+    }
+
+    /// The refusal rows the daemon has written so far, once it has written
+    /// `expected` of them.
+    ///
+    /// A refused peer is dropped before the audit row is written, so the client
+    /// can see the close first; the row lands a moment later in the daemon's own
+    /// database.
+    pub(crate) fn wait_for_refusals(&self, expected: usize) -> Vec<AuditEventDto> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let refusals: Vec<AuditEventDto> = self
+                .audit_events()
+                .into_iter()
+                .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
+                .filter(|event| !is_suppressed_aggregate(event))
+                .collect();
+            if refusals.len() >= expected || Instant::now() >= deadline {
+                return refusals;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The aggregated rows that report refusals the audit allowance suppressed.
+    pub(crate) fn suppressed_refusal_aggregates(&self) -> Vec<AuditEventDto> {
+        self.audit_events()
+            .into_iter()
+            .filter(is_suppressed_aggregate)
+            .collect()
+    }
+
+    /// Connects to the agent socket, which a refused peer is closed on before any
+    /// frame is read.
+    pub(crate) fn refuse_once(&self) {
+        let stream = std::os::unix::net::UnixStream::connect(self.socket_path())
+            .expect("connect to the agent socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("a refused peer is closed instead of left hanging");
+
+        let mut stream = stream;
+        let mut buffer = [0u8; 64];
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => {}
+            Ok(read) => {
+                panic!("a refused peer must be closed without an answer, read {read} bytes")
+            }
+        }
+    }
+
+    /// The process id, for the signals a test sends and the checks that follow.
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Sends one signal to the daemon this test started.
+    pub(crate) fn send_signal(&self, signal: libc::c_int) {
+        #[expect(
+            unsafe_code,
+            reason = "libc FFI: `kill` takes the pid this process started and a signal number, \
+                      and its result is checked"
+        )]
+        let status = unsafe { libc::kill(self.pid() as libc::pid_t, signal) };
+        assert_eq!(
+            status,
+            0,
+            "sending signal {signal} to the daemon failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    /// Sends SIGTERM, the signal a systemd unit stops the daemon with.
+    pub(crate) fn send_sigterm(&self) {
+        self.send_signal(libc::SIGTERM);
+    }
+
+    /// Sends SIGINT, what an operator's terminal sends.
+    pub(crate) fn send_sigint(&self) {
+        self.send_signal(libc::SIGINT);
+    }
+
+    /// Whether the daemon process still exists. A signalled process that was
+    /// reaped by [`Self::wait_for_exit`] is gone.
+    pub(crate) fn is_running(&self) -> bool {
+        #[expect(
+            unsafe_code,
+            reason = "libc FFI: `kill` with signal 0 only checks whether the pid exists"
+        )]
+        let status = unsafe { libc::kill(self.pid() as libc::pid_t, 0) };
+        status == 0
+    }
+
+    /// Waits for the daemon to exit on its own and returns its status.
+    pub(crate) fn wait_for_exit(&mut self) -> ExitStatus {
+        self.wait_for_exit_within(Duration::from_secs(30))
+    }
+
+    /// Waits for the daemon to exit within `bound` and returns its status.
+    pub(crate) fn wait_for_exit_within(&mut self, bound: Duration) -> ExitStatus {
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.child.try_wait().expect("poll the daemon") {
+                Some(status) => return status,
+                None if Instant::now() >= deadline => {
+                    let log = self.stderr_log();
+                    panic!("the daemon did not exit within {bound:?}: {log}");
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        client_info: ClientInfo,
+    ) -> Result<RunningService<RoleClient, ClientInfo>, String> {
+        let stream = tokio::net::UnixStream::connect(self.socket_path())
+            .await
+            .map_err(|error| format!("connect to the agent socket: {error}"))?;
+        let (read, write) = tokio::io::split(stream);
+        rmcp::serve_client(client_info, (read, write))
+            .await
+            .map_err(|error| format!("complete the MCP handshake: {error}"))
+    }
+}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        let _stopped = self.child.kill();
+        let _status = self.child.wait();
+    }
+}
+
+fn is_suppressed_aggregate(event: &AuditEventDto) -> bool {
+    event.summary.as_deref().is_some_and(|summary| {
+        summary.contains("Suppressed") && summary.contains("refusals from uid")
+    })
+}
+
+pub(crate) fn current_uid() -> u32 {
+    dbflux_ipc::daemon_socket::current_uid()
+}
+
+pub(crate) fn other_uid(uid: u32) -> u32 {
+    if uid == u32::MAX { uid - 1 } else { uid + 1 }
+}
+
+/// The database the daemon opens under an isolated `XDG_DATA_HOME`.
+pub(crate) fn daemon_database_path(data_home: &Path) -> PathBuf {
+    data_home
+        .join("dbflux")
+        .join(dbflux_core::ReleaseChannel::current().db_file_name())
+}
+
+pub(crate) fn client_info(name: &str) -> ClientInfo {
+    let mut info = ClientInfo::default();
+    info.client_info.name = name.to_string();
+    info
+}
+
+pub(crate) fn seed_trusted_client(runtime: &StorageRuntime) {
+    runtime
+        .governance_settings()
+        .replace_trusted_clients(&[StorageTrustedClient {
+            id: "trusted-client-1".to_string(),
+            governance_id: 1,
+            client_id: AGENT_CLIENT_ID.to_string(),
+            name: "Daemon acceptance agent".to_string(),
+            issuer: None,
+            active: 1,
+        }])
+        .expect("register the trusted client the daemon serves");
+}
+
+/// The trusted clients the daemon's own database knows, as the daemon reads them.
+pub(crate) fn trusted_clients(runtime: &StorageRuntime) -> Vec<String> {
+    runtime
+        .governance_settings()
+        .get_trusted_clients()
+        .expect("read the trusted clients")
+        .into_iter()
+        .map(|client| client.client_id)
+        .collect()
+}
+
+/// The forwarder binary, from the same target directory as the daemon's.
+///
+/// Cargo sets `CARGO_BIN_EXE_<name>` only for the binaries of the package a test
+/// belongs to, so the forwarder is looked up beside the daemon's binary. Both are
+/// built by `cargo nextest run -p dbflux_agent -p dbflux_server` and by any
+/// workspace-wide run.
+///
+/// A run of this package alone does not build the forwarder, so a test that needs
+/// it skips with the reason instead of failing on what the target directory
+/// happens to hold. Any workspace-wide run builds both, which is where CI
+/// exercises this path.
+pub(crate) fn forwarder_binary() -> Option<PathBuf> {
+    let daemon = PathBuf::from(env!("CARGO_BIN_EXE_dbflux-server"));
+    let forwarder = daemon.with_file_name("dbflux-agent");
+    if forwarder.exists() {
+        return Some(forwarder);
+    }
+    // A single-package run does not build the forwarder; CI always builds the
+    // workspace, so a missing binary there means the coverage would silently
+    // disappear and the run must fail instead.
+    let reason = format!(
+        "the forwarder binary is missing at {}; build both packages \
+         (cargo build -p dbflux_agent -p dbflux_server)",
+        forwarder.display()
+    );
+    assert!(std::env::var_os("CI").is_none(), "{reason}");
+    eprintln!("skipped: {reason}");
+    None
+}

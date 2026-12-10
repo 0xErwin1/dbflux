@@ -53,8 +53,10 @@ dbflux_driver_duckdb = { workspace = true, optional = true }
 dbflux_aws = { workspace = true, optional = true }
 dbflux_ssm = { workspace = true, optional = true }
 
-# MCP SDK
-rmcp = { version = "2.0.0", features = ["server", "macros", "transport-io"] }
+# MCP SDK. `transport-async-rw` is what lets the daemon serve the same handler
+# over the agent socket instead of stdio: rmcp's transport only needs an
+# `AsyncRead`/`AsyncWrite` pair.
+rmcp = { version = "2.0.0", features = ["server", "macros", "transport-io", "transport-async-rw"] }
 schemars = "1.0"
 
 # Serialization
@@ -93,6 +95,8 @@ rmcp = { version = "2.0.0", features = ["client", "transport-async-rw"] }
 dbflux_driver_sqlite = { workspace = true }
 
 tempfile = "3.10"
+# The accept-loop tests build the transient errno set the kernel reports.
+libc = "0.2"
 
 # Async test runtime
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }

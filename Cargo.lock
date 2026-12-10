@@ -3215,6 +3215,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_agent"
+version = "0.13.0-dev.0"
+dependencies = [
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "dbflux_app"
 version = "0.13.0-dev.0"
 dependencies = [
@@ -3736,6 +3744,7 @@ dependencies = [
  "dbflux_storage",
  "futures",
  "interprocess",
+ "libc",
  "log",
  "postcard",
  "secrecy",
@@ -3809,6 +3818,7 @@ dependencies = [
  "dbflux_test_support",
  "hex",
  "interprocess",
+ "libc",
  "log",
  "rmcp 2.2.0",
  "rusqlite",
@@ -3892,6 +3902,29 @@ dependencies = [
  "log",
  "petgraph",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "dbflux_server"
+version = "0.13.0-dev.0"
+dependencies = [
+ "clap",
+ "dbflux_app",
+ "dbflux_audit",
+ "dbflux_cli",
+ "dbflux_core",
+ "dbflux_ipc",
+ "dbflux_mcp_server",
+ "dbflux_storage",
+ "libc",
+ "log",
+ "rmcp 2.2.0",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.1.3+spec-1.1.0",
 ]
 
 [[package]]

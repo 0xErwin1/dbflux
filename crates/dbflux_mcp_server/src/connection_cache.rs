@@ -290,7 +290,22 @@ impl Connection for CachedConnection {
 ///
 /// Connections are established lazily on first use and reused for subsequent calls.
 /// The cache is single-threaded and lives for the lifetime of the server process.
+///
+/// # One cache per agent in daemon mode (C2')
+///
+/// A database session carries state that belongs to one caller: `SET ROLE`,
+/// `search_path`, temporary tables, an open transaction. A daemon serves several
+/// agent users at once, so a cache shared between them would leak that state from
+/// one agent to another, and one agent's `disconnect` would close the other's
+/// session underneath it. [`ConnectionCache::for_client`] fixes that by putting the
+/// client id into every storage key of the entry, while every key the cache
+/// *returns* is the plain one, so the rest of the server keeps keying by profile
+/// and database only.
+///
+/// The stdio server has one client per process and keeps the shared cache.
 pub struct ConnectionCache {
+    /// The client id these sessions belong to, prefixed to every stored key.
+    namespace: Option<String>,
     inner: HashMap<String, Arc<CachedConnection>>,
 }
 
@@ -300,16 +315,57 @@ impl Default for ConnectionCache {
     }
 }
 
+/// The separator between the client id and the key it namespaces. A control
+/// character no profile id, database name or client id can contain.
+const NAMESPACE_SEPARATOR: char = '\u{1f}';
+
 impl ConnectionCache {
     pub fn new() -> Self {
         Self {
+            namespace: None,
             inner: HashMap::new(),
+        }
+    }
+
+    /// A cache whose sessions belong to one client id.
+    ///
+    /// Two agents asking for the same profile get two sessions, and `disconnect`
+    /// only reaches the sessions of the cache it runs against.
+    pub fn for_client(client_id: impl Into<String>) -> Self {
+        Self {
+            namespace: Some(format!("{}{NAMESPACE_SEPARATOR}", client_id.into())),
+            inner: HashMap::new(),
+        }
+    }
+
+    /// The key this cache stores `key` under.
+    ///
+    /// Test-only: it is the one difference between a daemon's per-client cache and
+    /// the stdio server's single one, and a test can only observe it from inside.
+    #[cfg(test)]
+    pub(crate) fn storage_key_for(&self, key: &str) -> String {
+        self.storage_key(key)
+    }
+
+    /// The key this cache stores `key` under.
+    fn storage_key(&self, key: &str) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}{key}"),
+            None => key.to_string(),
+        }
+    }
+
+    /// The key a caller knows, stripped of this cache's namespace.
+    fn exposed_key<'a>(&'a self, stored: &'a str) -> &'a str {
+        match &self.namespace {
+            Some(namespace) => stored.strip_prefix(namespace.as_str()).unwrap_or(stored),
+            None => stored,
         }
     }
 
     /// Returns the cached connection for `connection_id`, or `None` if not yet established.
     pub fn get(&self, connection_id: &str) -> Option<Arc<CachedConnection>> {
-        self.inner.get(connection_id).cloned()
+        self.inner.get(&self.storage_key(connection_id)).cloned()
     }
 
     /// Inserts or replaces the connection for `connection_id`.
@@ -321,13 +377,16 @@ impl ConnectionCache {
         connection_id: String,
         connection: Arc<CachedConnection>,
     ) -> Option<Arc<CachedConnection>> {
-        self.inner.insert(connection_id, connection)
+        self.inner
+            .insert(self.storage_key(&connection_id), connection)
     }
 
     /// Removes the connection for `connection_id` from the cache.
     /// Returns `true` if a connection was removed, `false` if it was not cached.
     pub fn remove(&mut self, connection_id: &str) -> bool {
-        self.inner.remove(connection_id).is_some()
+        self.inner
+            .remove(&self.storage_key(connection_id))
+            .is_some()
     }
 
     /// Drains the base connection entry and all per-database variants.
@@ -346,16 +405,22 @@ impl ConnectionCache {
         &mut self,
         connection_id: &str,
     ) -> Vec<(String, Arc<CachedConnection>)> {
-        let prefix = format!("{}:", connection_id);
+        let base = self.storage_key(connection_id);
+        let prefix = format!("{base}:");
         let mut keys: Vec<String> = self
             .inner
             .keys()
-            .filter(|key| *key == connection_id || key.starts_with(&prefix))
+            .filter(|key| **key == base || key.starts_with(&prefix))
             .cloned()
             .collect();
         keys.sort_unstable();
         keys.into_iter()
-            .filter_map(|key| self.inner.remove(&key).map(|connection| (key, connection)))
+            .filter_map(|key| {
+                let exposed = self.exposed_key(&key).to_string();
+                self.inner
+                    .remove(&key)
+                    .map(|connection| (exposed, connection))
+            })
             .collect()
     }
 
@@ -367,7 +432,8 @@ impl ConnectionCache {
     /// Returns the profile IDs represented by the base and per-database keys.
     pub fn connection_ids(&self) -> Vec<String> {
         let mut ids = std::collections::BTreeSet::new();
-        for key in self.inner.keys() {
+        for stored in self.inner.keys() {
+            let key = self.exposed_key(stored);
             ids.insert(key.split(':').next().unwrap_or(key).to_string());
         }
         ids.into_iter().collect()
@@ -414,6 +480,41 @@ mod tests {
         assert_eq!(
             retrieved.connection().active_database(),
             Some("app".to_string())
+        );
+    }
+
+    /// A key that itself contains the namespace separator must still come back the
+    /// way it went in: the strip is a prefix, not "everything before the last
+    /// separator", so a database name cannot smuggle a client id into a key.
+    #[test]
+    fn namespaced_cache_returns_plain_keys_even_with_separator_in_database() {
+        let driver = FakeDriver::new(DbKind::Postgres);
+        let profile = ConnectionProfile::new("test", DbConfig::default_postgres());
+        let profile_id = profile.id.to_string();
+        let connection = Arc::new(CachedConnection::new(
+            Arc::from(driver.connect(&profile).unwrap()),
+            None,
+        ));
+
+        // A database named after another client, separator included.
+        let database = format!("db\u{1f}agent-b\u{1f}{profile_id}");
+        let key = format!("{profile_id}:{database}");
+
+        let mut agent_a = ConnectionCache::for_client("agent-a");
+        let agent_b = ConnectionCache::for_client("agent-b");
+        agent_a.insert(key.clone(), connection);
+
+        assert!(agent_a.get(&key).is_some(), "A sees the key it stored");
+        assert!(
+            agent_b.get(&key).is_none(),
+            "B's cache never sees A's session, whatever the key says"
+        );
+
+        let drained = agent_a.drain_connection_variants_with_keys(&profile_id);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            drained[0].0, key,
+            "the cache hands back the plain key it was given"
         );
     }
 

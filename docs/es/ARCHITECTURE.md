@@ -161,6 +161,8 @@ crates/
     src/lib.rs              # `Cli` parser and dispatch to the GUI or a command
     src/commands/           # Subcommands (`mcp`, `mcp approvals`), gated by the `mcp` feature
     src/launcher/           # Focus or open scripts in the running instance, spawn the GUI
+  dbflux_server/            # Binario `dbflux-server` sin GPUI: los comandos sin ventana, sin las crates de UI
+  dbflux_agent/             # `dbflux-agent`: el comando forzado que ejecuta la clave SSH de un agente; reenvía stdio al socket de agentes del daemon solo con tokio
   dbflux_components/        # Domain-free leaf: theme, tokens, icons, primitives, composites,
     src/                    # controls, typography, data_table, document_tree, tree_nav,
       theme.rs              # Theme definitions

@@ -1,0 +1,112 @@
+[package]
+name = "dbflux_server"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "dbflux-server"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+dbflux_ipc.workspace = true
+dbflux_mcp_server.workspace = true
+log.workspace = true
+serde.workspace = true
+# The daemon's identity map and limits are a declarative file, so the workspace's
+# TOML parser reads it.
+toml.workspace = true
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "time",
+    # `macros` is `tokio::select!` between the accept loop and the stop signal;
+    # `signal` is how a unit or an operator stops the daemon (C11).
+    "macros",
+    "signal",
+] }
+# Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
+# refuses to disable the defaults of an inherited workspace dependency, and the
+# defaults would put the embedded SQLite engine in the server's tree (S7).
+dbflux_app = { path = "../dbflux_app", default-features = false }
+dbflux_cli.workspace = true
+# rustls 0.23 refuses to auto-select a crypto provider when more than one
+# backend is linked. The workspace links several (the AWS SDK pulls `ring`,
+# reqwest and the TLS drivers pull `aws-lc-rs`), so this binary installs a
+# process-wide default in `lib::run` for the same reason `crates/dbflux` does.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+
+[dev-dependencies]
+# The agent-socket acceptance test drives the daemon binary with a real MCP
+# client and reads the audit rows the daemon wrote through the public storage API.
+dbflux_audit.workspace = true
+dbflux_core.workspace = true
+dbflux_storage = { workspace = true, features = ["test-support"] }
+# `libc` sends SIGTERM to the daemon the shutdown tests start: an operator stops
+# a unit with a signal, and the test must do the same.
+libc = "0.2"
+rmcp = { version = "2.0.0", features = ["client", "transport-async-rw"] }
+serde_json.workspace = true
+tempfile = "3.10"
+tokio = { workspace = true, features = ["macros", "process"] }
+
+[features]
+# Driver features mirror `crates/dbflux` for the drivers a server can reach over
+# the network. Driver registration lives in `dbflux_app`; this crate only
+# forwards the flags. The embedded engines (SQLite, DuckDB, Parquet, CSV) are
+# deliberately absent: per S7 they are outside v1 and unavailable in daemon
+# mode, so `dbflux-server` never offers them. `dbflux.db` still uses rusqlite
+# inside `dbflux_storage`, which is the app's own storage, not the SQLite
+# driver.
+default = [
+    "postgres",
+    "mysql",
+    "mongodb",
+    "redis",
+    "dynamodb",
+    "cloudwatch",
+    "influxdb",
+    "mssql",
+    "redshift",
+    "clickhouse",
+    "turso",
+    "s3",
+    "aws_secrets",
+    "aws",
+    "mcp",
+    "telemetry",
+]
+postgres = ["dbflux_app/postgres"]
+mysql = ["dbflux_app/mysql"]
+mongodb = ["dbflux_app/mongodb"]
+redis = ["dbflux_app/redis"]
+dynamodb = ["dbflux_app/dynamodb"]
+cloudwatch = ["dbflux_app/cloudwatch"]
+influxdb = ["dbflux_app/influxdb"]
+mssql = ["dbflux_app/mssql"]
+redshift = ["dbflux_app/redshift"]
+clickhouse = ["dbflux_app/clickhouse"]
+turso = ["dbflux_app/turso"]
+s3 = ["dbflux_app/s3"]
+aws_secrets = ["dbflux_app/aws_secrets"]
+aws = ["dbflux_app/aws"]
+mcp = ["dbflux_app/mcp", "dbflux_cli/mcp"]
+telemetry = ["dbflux_app/telemetry"]
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# `dbflux_app` is a declared dependency so that its driver features can be
+# turned on; the code that reaches it lives in `dbflux_cli`, and `dbflux_server`
+# only dispatches to that crate's commands.
+ignored = ["dbflux_app"]

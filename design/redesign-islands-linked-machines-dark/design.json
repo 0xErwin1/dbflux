@@ -1,0 +1,42 @@
+{
+  "title": "DBFlux redesign: Linked machines · dark",
+  "brief": "Headless VPS server, T8: a group per linked machine in the sidebar with connected/unreachable/locked states, the enrollment and host-key flow, copying a connection to a machine, the unlock prompt and the approvals a machine's agents raise. Every state is shown after the security design (C7, C9', C10, C11).",
+  "feature": "odd/tasks/headless-server.md",
+  "artboards": [
+    {
+      "file": "01-isl-machines-sidebar.html",
+      "title": "Sidebar with linked machines and a remote query in the editor",
+      "tradeoff": "Machine state lives in the tree, so it is visible without opening anything; an unreachable or locked machine takes four rows and pushes local connections down.",
+      "width": 1920,
+      "height": 1040
+    },
+    {
+      "file": "02-isl-link-machine.html",
+      "title": "Link a machine: details, host key, mismatch",
+      "tradeoff": "Two steps and a fingerprint read from the host console before the link exists: slower to enroll, and the only way to pin a key without trusting the channel.",
+      "width": 1360,
+      "height": 1340
+    },
+    {
+      "file": "03-isl-copy-connection.html",
+      "title": "Copy a connection to a machine",
+      "tradeoff": "One review dialog that lists what travels, what stays and what blocks; it is wide, and it repeats the connection's settings instead of hiding them.",
+      "width": 1920,
+      "height": 960
+    },
+    {
+      "file": "04-isl-unlock-secrets.html",
+      "title": "Unlock a machine's secrets",
+      "tradeoff": "A passphrase after every restart: the operator stays in the loop and a stolen disk or snapshot yields ciphertext, at the cost of a manual step before agents resume.",
+      "width": 1920,
+      "height": 1060
+    },
+    {
+      "file": "05-isl-approvals-from-machine.html",
+      "title": "Pending approvals from a machine",
+      "tradeoff": "The existing approvals view with the machine and the agent user named per item; one shared queue keeps it familiar, so a busy machine can bury another machine's calls.",
+      "width": 1920,
+      "height": 1040
+    }
+  ]
+}

@@ -256,7 +256,29 @@ pub struct ServerState {
     /// profile switched to read-only in the GUI takes effect without restarting
     /// the server. `None` keeps the gate on the profiles loaded at startup.
     pub profile_store_path: Option<PathBuf>,
+    /// Whether this client is being torn down (C3, C11).
+    ///
+    /// rmcp runs every request in its own task and never keeps the handle, so
+    /// aborting a connection task does not stop a `connect` that is already inside
+    /// a driver. The teardown sets this before it lists sessions, and every path
+    /// that can cache one checks it, so a session opened while the daemon stops
+    /// cannot outlive the teardown.
+    pub closing: Arc<AtomicBool>,
+    /// Whether connection hooks may run.
+    ///
+    /// A hook is a command, so daemon mode turns them off unless the operator
+    /// enables them (M7): a profile copied to the daemon can carry hooks, and
+    /// running them there is a decision the operator makes, not one a copy
+    /// implies.
+    pub hooks_enabled: bool,
 }
+
+/// The client id the daemon's shared state carries.
+///
+/// Daemon mode never serves it: every connection is a [`ServerState::for_client`]
+/// with the id its peer uid mapped to. It is not a trusted client, so governance
+/// denies every call if it ever leaked into one.
+pub const SHARED_DAEMON_CLIENT_ID: &str = "dbflux-daemon";
 
 impl ServerState {
     /// Loads config and governance from disk, builds the driver registry,
@@ -265,6 +287,85 @@ impl ServerState {
     /// `config_dir` is accepted for CLI compatibility but runtime state is loaded
     /// exclusively from `dbflux.db`.
     pub fn new(client_id: String, config_dir: Option<PathBuf>) -> Result<Self, String> {
+        Self::open(client_id, config_dir, true)
+    }
+
+    /// Loads the state a daemon serves its peers from (C2', C3).
+    ///
+    /// The daemon owns `dbflux.db`, so it opens it once; the id is not known yet
+    /// because it comes from the kernel for each connection. Serve
+    /// [`Self::for_client`], never this value itself.
+    pub fn for_daemon(config_dir: Option<PathBuf>) -> Result<Self, String> {
+        let mut state = Self::open(SHARED_DAEMON_CLIENT_ID.to_string(), config_dir, false)?;
+        // Hooks are commands, so daemon mode starts with them off and only the
+        // operator's configuration turns them on (M7).
+        state.hooks_enabled = false;
+        Ok(state)
+    }
+
+    /// The per-client view of a shared state.
+    ///
+    /// What is shared is shared on purpose (C3): the governance runtime, the
+    /// approval store and the audit service, because a daemon runs one governance
+    /// stack for every agent, plus the profiles, the secret manager and the driver
+    /// registries, which are read-only configuration. The client id is the one the
+    /// peer's uid was mapped to and nothing else can set it (C2').
+    ///
+    /// Everything keyed by *session* is per client instead, because a session
+    /// carries state that belongs to one caller: its database sessions
+    /// (`SET ROLE`, `search_path`, temporary tables, an open transaction), the
+    /// detached hook processes those sessions own, and the shutdowns still pending
+    /// for them. Sharing those would let one agent's `disconnect`, or the cleanup
+    /// after its own deadline, close another agent's session or kill its hook
+    /// process.
+    pub fn for_client(&self, client_id: impl Into<String>) -> Self {
+        let client_id = client_id.into();
+        let mut state = self.clone();
+        state.connection_cache = Arc::new(RwLock::new(ConnectionCache::for_client(&client_id)));
+        state.closing = Arc::new(AtomicBool::new(false));
+        state.connection_setup_lock = Arc::new(Mutex::new(HashMap::new()));
+        state.detached_processes = Arc::new(DetachedProcessRegistry::new());
+        state.client_id = client_id;
+        state
+    }
+
+    /// Marks this client as closing, under its cache lock.
+    ///
+    /// Taking the cache lock is what closes the race with an opener: an opener
+    /// either inserts before this call (the drain that follows sees it) or takes the
+    /// lock afterwards and sees the flag.
+    pub async fn begin_closing(&self) {
+        let cache = self.connection_cache.write().await;
+        self.closing.store(true, Ordering::SeqCst);
+        drop(cache);
+    }
+
+    /// Whether this client is being torn down.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Why a closing client cannot open a session.
+    pub fn closing_refusal(&self) -> String {
+        format!(
+            "client '{}' is closing because the daemon is stopping; refusing to open a session",
+            self.client_id
+        )
+    }
+
+    /// Refuses to do work for a client that is closing.
+    pub fn refuse_if_closing(&self) -> Result<(), String> {
+        if self.is_closing() {
+            return Err(self.closing_refusal());
+        }
+        Ok(())
+    }
+
+    fn open(
+        client_id: String,
+        config_dir: Option<PathBuf>,
+        require_trusted_client: bool,
+    ) -> Result<Self, String> {
         let storage_runtime = open_storage_runtime()?;
         let (profiles, profile_load_errors) = load_profiles(&storage_runtime)?;
         let stored_auth_profiles = load_auth_profiles(&storage_runtime)?;
@@ -272,8 +373,12 @@ impl ServerState {
         let (runtime, governance_settings) =
             build_runtime(&storage_runtime, config_dir.as_deref())?;
 
-        // Validate that the client_id exists as a trusted client
-        validate_client_id(&runtime, &client_id, config_dir.as_deref())?;
+        // Daemon mode derives an id per connection, so only the stdio entry point
+        // has one to validate here; an id no trust entry names is denied by
+        // governance on every call.
+        if require_trusted_client {
+            validate_client_id(&runtime, &client_id, config_dir.as_deref())?;
+        }
 
         let profile_manager =
             ProfileManager::with_profiles_and_errors(profiles, profile_load_errors);
@@ -297,9 +402,11 @@ impl ServerState {
             connection_cache: Arc::new(RwLock::new(ConnectionCache::new())),
             connection_setup_lock: Arc::new(Mutex::new(HashMap::new())),
             detached_processes: Arc::new(DetachedProcessRegistry::new()),
+            closing: Arc::new(AtomicBool::new(false)),
             secret_manager,
             mcp_enabled_by_default: governance_settings.mcp_enabled_by_default,
             profile_store_path: Some(storage_runtime.dbflux_db_path().to_path_buf()),
+            hooks_enabled: true,
         };
 
         // Load connection policy assignments

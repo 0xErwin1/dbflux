@@ -555,6 +555,73 @@ async fn cleanup_connection_without_hooks(
     );
 }
 
+/// What a bounded teardown found, split by what each line means.
+///
+/// A deadline that ran out is the teardown working under its bound: the
+/// sessions it did not reach take the forced cleanup path instead. A failure
+/// says something was left behind. The whole-teardown report folds both into
+/// one message; the forced teardown reports only the failures, because there a
+/// zero bound makes the notices the expected outcome.
+#[derive(Debug, Default)]
+struct TeardownFindings {
+    lines: Vec<(TeardownLine, String)>,
+}
+
+/// One line of a teardown report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownLine {
+    /// A deadline ran out; the bound is the point of the call.
+    DeadlineNotice,
+    /// Something did not clean up.
+    Failure,
+}
+
+impl TeardownFindings {
+    fn notice(&mut self, message: String) {
+        self.lines.push((TeardownLine::DeadlineNotice, message));
+    }
+
+    fn failure(&mut self, message: String) {
+        self.lines.push((TeardownLine::Failure, message));
+    }
+
+    fn extend_failures(&mut self, messages: impl IntoIterator<Item = String>) {
+        for message in messages {
+            self.failure(message);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Every line in order, the way a whole teardown reports itself.
+    fn joined(&self) -> String {
+        self.lines
+            .iter()
+            .map(|(_, message)| message.as_str())
+            .collect::<Vec<&str>>()
+            .join("; ")
+    }
+
+    /// The lines that are failures rather than deadline notices.
+    fn failures(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|(kind, _)| *kind == TeardownLine::Failure)
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+
+    /// The lines that only say a deadline ran out.
+    fn notices(&self) -> impl Iterator<Item = &str> {
+        self.lines
+            .iter()
+            .filter(|(kind, _)| *kind == TeardownLine::DeadlineNotice)
+            .map(|(_, message)| message.as_str())
+    }
+}
+
 /// Termination outcomes recorded by the deadline-cleanup attempts. Handles are
 /// tracked by identity, not error text, so distinct handles with identical
 /// messages stay separate.
@@ -784,6 +851,19 @@ async fn validate_connection_hook_phase(
         .unwrap_or_default();
     if configured_hooks.is_empty() {
         return Ok(Vec::new());
+    }
+
+    // A hook is a command. Daemon mode runs none unless the operator enables
+    // them (M7), and the refusal names the profile and the phase so an operator
+    // who expected the hook to run can see why it did not.
+    if !state.hooks_enabled {
+        return Err(format!(
+            "{} hooks are disabled for this server: profile '{}' has {} configured hook(s) that \
+             will not run",
+            phase.label(),
+            profile.name,
+            configured_hooks.len()
+        ));
     }
 
     if let Some((index, _)) = configured_hooks
@@ -2089,14 +2169,78 @@ impl DbFluxServer {
         }
     }
 
+    /// Ends everything one client's sessions own when the daemon itself stops.
+    ///
+    /// Running hooks are cancelled first, so a command a copied profile started
+    /// cannot outlive the process that owns it; then the sessions are disconnected
+    /// and their hook processes awaited, bounded by the drain timeout.
+    pub async fn shutdown_client(state: ServerState) -> Result<(), String> {
+        // Set first, under the cache lock: a connect that is already inside a driver
+        // either cached its session before this (the drain below sees it) or sees the
+        // flag and closes what it opened.
+        state.begin_closing().await;
+        state.detached_processes.cancel_running_hooks();
+        Self::disconnect_all(state.clone()).await?;
+        // Re-list after the drain: a session that reached the cache just before the
+        // flag was set, or that a hook phase cached again, is still closed.
+        Self::disconnect_all(state).await
+    }
+
+    /// Ends what a client still owns when its own teardown ran out of its bound.
+    ///
+    /// Nothing here can block on a session that will not answer: the hooks are
+    /// cancelled and every session is dropped with the cleanup a deadline expiry
+    /// already runs, without the disconnect hooks that could hang the same way.
+    pub async fn force_shutdown_client(state: ServerState) -> Result<(), String> {
+        // A teardown that panicked may not have got as far as setting the flag.
+        state.begin_closing().await;
+        state.detached_processes.cancel_running_hooks();
+        match Self::disconnect_all_findings(state, Duration::ZERO).await {
+            Ok(()) => Ok(()),
+            Err(findings) => {
+                // A zero bound is the point: every session takes the fallback
+                // path and reports its deadline notice. That is this teardown
+                // working, not failing, so a notice is not handed back as an
+                // error. A real cleanup failure is different: it says something
+                // was left behind, and the shutdown that forced the teardown
+                // must report it instead of logging it away.
+                for notice in findings.notices() {
+                    log::debug!("the forced teardown of a client reported: {notice}");
+                }
+                let failures = findings.failures();
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(failures.join("; "))
+                }
+            }
+        }
+    }
+
     pub(crate) async fn disconnect_all(state: ServerState) -> Result<(), String> {
         Self::disconnect_all_with_timeout(state, SHUTDOWN_DRAIN_TIMEOUT).await
     }
 
-    async fn disconnect_all_with_timeout(
+    pub(crate) async fn disconnect_all_with_timeout(
         state: ServerState,
         timeout: Duration,
     ) -> Result<(), String> {
+        Self::disconnect_all_findings(state, timeout)
+            .await
+            .map_err(|findings| findings.joined())
+    }
+
+    /// Drains and cleans up every session, reporting what the bounded teardown
+    /// found with deadline notices and cleanup failures kept apart.
+    ///
+    /// [`disconnect_all_with_timeout`] folds both into one message, which is
+    /// what a whole-teardown report wants; [`force_shutdown_client`] runs at a
+    /// zero bound, where the notices are expected and only the failures are
+    /// errors.
+    async fn disconnect_all_findings(
+        state: ServerState,
+        timeout: Duration,
+    ) -> Result<(), TeardownFindings> {
         let deadline = Instant::now() + timeout;
         let mut connection_ids = {
             let cache = state.connection_cache.read().await;
@@ -2106,12 +2250,12 @@ impl DbFluxServer {
         connection_ids.sort_unstable();
         connection_ids.dedup();
 
-        let mut errors = Vec::new();
+        let mut findings = TeardownFindings::default();
         let mut termination_outcomes = TerminationOutcomes::default();
         for connection_id in connection_ids {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                errors.push(format!(
+                findings.notice(format!(
                     "{connection_id}: shutdown drain exceeded {}ms",
                     timeout.as_millis()
                 ));
@@ -2134,9 +2278,9 @@ impl DbFluxServer {
             .await
             {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(format!("{connection_id}: {error}")),
+                Ok(Err(error)) => findings.failure(format!("{connection_id}: {error}")),
                 Err(_) => {
-                    errors.push(format!(
+                    findings.notice(format!(
                         "{connection_id}: shutdown drain exceeded {}ms",
                         timeout.as_millis()
                     ));
@@ -2172,12 +2316,12 @@ impl DbFluxServer {
                 terminate_shared_detached_process,
             );
         }
-        errors.extend(termination_outcomes.into_final_errors());
+        findings.extend_failures(termination_outcomes.into_final_errors());
 
-        if errors.is_empty() {
+        if findings.is_empty() {
             Ok(())
         } else {
-            Err(errors.join("; "))
+            Err(findings)
         }
     }
 
@@ -2186,6 +2330,8 @@ impl DbFluxServer {
         connection_id: &str,
         database: Option<&str>,
     ) -> Result<Arc<dyn Connection>, String> {
+        state.refuse_if_closing()?;
+
         let cache_key = database
             .map(|database| format!("{}:{}", connection_id, database))
             .unwrap_or_else(|| connection_id.to_string());
@@ -2199,6 +2345,9 @@ impl DbFluxServer {
 
         let _setup_guard = lock_connection_setup(&state, connection_id).await;
 
+        // The client may have started closing while this waited for the lock.
+        state.refuse_if_closing()?;
+
         {
             let cache = state.connection_cache.read().await;
             if let Some(connection) = cache.get(&cache_key) {
@@ -2209,15 +2358,39 @@ impl DbFluxServer {
         let connection = McpConnectionFactory::new(state.clone())
             .connect(connection_id, database)
             .await?;
-        let trait_object = connection.connection();
 
         let mut cache = state.connection_cache.write().await;
+        if state.is_closing() {
+            // The daemon started stopping while this connect was inside a driver. The
+            // session must not survive the teardown it raced with, and nothing else
+            // holds this connection, so it is closed here.
+            drop(cache);
+            Self::close_unshared_session(connection).await?;
+            return Err(state.closing_refusal());
+        }
         if let Some(existing) = cache.get(&cache_key) {
             return Ok(existing.connection());
         }
 
+        let trait_object = connection.connection();
         cache.insert(cache_key, connection);
         Ok(trait_object)
+    }
+
+    /// Closes a session that was opened while its client was being torn down.
+    ///
+    /// The connection is not cached and nothing else holds it, so `Arc::get_mut`
+    /// still applies and the driver's own `close` runs instead of the connection
+    /// being dropped unclosed.
+    async fn close_unshared_session(mut connection: Arc<CachedConnection>) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || match Arc::get_mut(&mut connection) {
+            Some(cached) => cached
+                .close()
+                .map_err(|error| format!("closing the refused session failed: {error}")),
+            None => Err("the refused session is still shared".to_string()),
+        })
+        .await
+        .map_err(|error| format!("closing the refused session failed: {error}"))?
     }
 
     pub(crate) async fn connect_cached(
@@ -2285,15 +2458,21 @@ mod tests {
 
     #[cfg(feature = "aws")]
     mod access;
+    mod client_isolation;
+    mod daemon_hooks;
     mod execution_cancellation;
+    #[cfg(unix)]
     mod shutdown;
 
     use dbflux_core::secrecy::{ExposeSecret, SecretString};
     use dbflux_core::{
         ConnectionHooks, ConnectionOverrides, ConnectionProfile, DbConfig, DbDriver, DbError,
         DbKind, FormValues, HookFailureMode, HookKind, NoopSecretStore, QueryHandle, QueryRequest,
-        QueryResult, SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, ValueRef,
+        SchemaLoadingStrategy, SchemaSnapshot, SqlDialect, ValueRef,
     };
+    // Only the unix-only drain tests read a query result.
+    #[cfg(unix)]
+    use dbflux_core::QueryResult;
     use dbflux_mcp::McpRuntime;
     use dbflux_test_support::FakeDriver;
     use std::io::Write;
@@ -2312,6 +2491,39 @@ mod tests {
         invocations: Arc<Mutex<Vec<ConnectInvocation>>>,
         event_trace: Option<std::path::PathBuf>,
         connect_delay: Option<Duration>,
+        connect_gate: Option<ConnectGate>,
+    }
+
+    /// A gate that holds a driver connect inside `record_connection` until the
+    /// test releases it, so a test can synchronize on the connect being in
+    /// progress instead of sleeping and hoping the delay was long enough.
+    #[derive(Clone)]
+    struct ConnectGate {
+        entered: Arc<tokio::sync::watch::Sender<bool>>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ConnectGate {
+        /// The gate, and the receiver its entry is observed through.
+        fn new() -> (Self, tokio::sync::watch::Receiver<bool>) {
+            let (entered, entered_receiver) = tokio::sync::watch::channel(false);
+            (
+                Self {
+                    entered: Arc::new(entered),
+                    release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                },
+                entered_receiver,
+            )
+        }
+
+        /// Releases the connect the gate is holding.
+        fn release(&self) {
+            let (lock, changed) = &*self.release;
+            let mut released = lock.lock().expect("connect gate lock");
+            *released = true;
+            drop(released);
+            changed.notify_all();
+        }
     }
 
     impl RecordingDriver {
@@ -2321,11 +2533,17 @@ mod tests {
                 invocations: Arc::new(Mutex::new(Vec::new())),
                 event_trace: None,
                 connect_delay: None,
+                connect_gate: None,
             }
         }
 
         fn with_connect_delay(mut self, delay: Duration) -> Self {
             self.connect_delay = Some(delay);
+            self
+        }
+
+        fn with_connect_gate(mut self, gate: ConnectGate) -> Self {
+            self.connect_gate = Some(gate);
             self
         }
 
@@ -2335,6 +2553,16 @@ mod tests {
         }
 
         fn record_connection(&self) {
+            if let Some(gate) = &self.connect_gate {
+                // The entry signal is sent even if no one watches: what matters
+                // is that a watcher never misses the entry.
+                let _ = gate.entered.send(true);
+                let (lock, changed) = &*gate.release;
+                let mut released = lock.lock().expect("connect gate lock");
+                while !*released {
+                    released = changed.wait(released).expect("connect gate wait");
+                }
+            }
             if let Some(delay) = self.connect_delay {
                 std::thread::sleep(delay);
             }
@@ -2537,8 +2765,10 @@ mod tests {
             ),
             connection_setup_lock: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
+            closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             secret_manager: Arc::new(dbflux_core::SecretManager::new(secret_store)),
             mcp_enabled_by_default: true,
+            hooks_enabled: true,
             profile_store_path: None,
         }
     }
@@ -3160,6 +3390,195 @@ mod tests {
         assert!(events.lines().any(|event| event == "pre_connect"));
         assert!(!events.lines().any(|event| event == "complete"));
         assert!(state.detached_processes.connection_ids().is_empty());
+    }
+
+    /// A detached pre-connect hook that reports ready on `HOOK_READY`, lives
+    /// `sleep_ms` and then writes `complete` to `trace`.
+    fn detached_pre_connect_hook(
+        trace: &std::path::Path,
+        sleep_ms: u64,
+    ) -> dbflux_core::ConnectionHook {
+        let mut hook = process_hook(trace, "pre_connect", false);
+        hook.execution_mode = dbflux_core::HookExecutionMode::Detached;
+        hook.ready_signal = Some("HOOK_READY".to_string());
+        hook.timeout_ms = Some(5_000);
+        hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_READY_SIGNAL".to_string(),
+            "HOOK_READY".to_string(),
+        );
+        hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_SLEEP_MS".to_string(),
+            sleep_ms.to_string(),
+        );
+        hook
+    }
+
+    fn profile_with_pre_connect_hook(
+        hook: dbflux_core::ConnectionHook,
+        endpoint_port: u16,
+    ) -> ConnectionProfile {
+        let mut hooks = ConnectionHooks::default();
+        hooks.pre_connect.push(hook);
+        let mut profile = ConnectionProfile::new("detached-hook", DbConfig::default_postgres());
+        // The pre-connect machinery probes the profile's host and port before
+        // the fake driver runs; pointing it at a listener the test owns keeps a
+        // clean machine — nothing on localhost:5432 — behaving like one that
+        // happens to run a database there.
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = endpoint_port;
+        }
+        profile.hooks = Some(hooks);
+        profile
+    }
+
+    fn complete_events(trace: &std::path::Path) -> usize {
+        std::fs::read_to_string(trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|event| *event == "complete")
+            .count()
+    }
+
+    /// One agent's disconnect must not reach another agent's detached processes
+    /// (C2'): the processes belong to the sessions the kernel-attested identity
+    /// opened, not to the profile they happen to share.
+    #[tokio::test]
+    async fn one_agents_disconnect_does_not_kill_another_agents_detached_hook() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let trace = temp_dir.path().join("hook-events.log");
+        let driver =
+            RecordingDriver::new(FakeDriver::new(DbKind::Postgres)).with_event_trace(trace.clone());
+        let driver_handle = Arc::new(driver) as Arc<dyn DbDriver>;
+        // The listener the pre-connect endpoint probe targets, alive for the
+        // whole test so both of B's connects find it listening.
+        let endpoint =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind the hook endpoint");
+        let endpoint_port = endpoint.local_addr().expect("hook endpoint address").port();
+        let profile =
+            profile_with_pre_connect_hook(detached_pre_connect_hook(&trace, 1_500), endpoint_port);
+        let connection_id = profile.id.to_string();
+
+        let shared = test_state_with_driver("postgres", driver_handle, profile);
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+
+        // B connects through its own state; its detached hook keeps running.
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&connection_id, None)
+            .await
+            .expect("the ready signal permits the connection");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(connection_id.clone(), connection);
+
+        // A has no session at all, so its disconnect must be a no-op for B.
+        DbFluxServer::disconnect_impl(agent_a.clone(), &connection_id)
+            .await
+            .expect("A's disconnect has nothing of its own to stop");
+        // The hook finishes 1.5 s after it starts; a loaded runner can take
+        // longer to get a core, so wait for the event instead of a fixed sleep.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while complete_events(&trace) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&connection_id)
+                .is_some(),
+            "B keeps the session it opened"
+        );
+        assert_eq!(
+            complete_events(&trace),
+            1,
+            "B's detached hook ran to completion despite A's disconnect"
+        );
+
+        // The control, per client: B's own disconnect does stop its process.
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&connection_id, None)
+            .await
+            .expect("a second detached hook reports ready");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(connection_id.clone(), connection);
+        DbFluxServer::disconnect_impl(agent_b.clone(), &connection_id)
+            .await
+            .expect("B's own disconnect stops its detached hook");
+        tokio::time::sleep(Duration::from_millis(1_800)).await;
+
+        assert_eq!(
+            complete_events(&trace),
+            1,
+            "B's own disconnect stopped the second process before it completed"
+        );
+        assert!(
+            agent_b
+                .connection_cache
+                .read()
+                .await
+                .get(&connection_id)
+                .is_none(),
+            "B's own disconnect retired B's session"
+        );
+        assert!(
+            agent_b.detached_processes.connection_ids().is_empty(),
+            "B's own disconnect left no detached process behind"
+        );
+    }
+
+    /// The pending-session-shutdown set is per agent too: the cleanup a deadline
+    /// expiry runs for one agent must not claim another agent's sessions (C2').
+    #[tokio::test]
+    async fn one_agents_cleanup_does_not_claim_another_agents_pending_sessions() {
+        let driver = FakeDriver::new(DbKind::Postgres);
+        let profile = ConnectionProfile::new("pending-sessions", DbConfig::default_postgres());
+        let profile_id = profile.id.to_string();
+        let driver_handle = Arc::new(driver) as Arc<dyn DbDriver>;
+        let shared = test_state_with_driver("postgres", driver_handle, profile);
+        let agent_a = shared.for_client("agent-a");
+        let agent_b = shared.for_client("agent-b");
+
+        let connection = McpConnectionFactory::new(agent_b.clone())
+            .connect(&profile_id, None)
+            .await
+            .expect("B connects to the profile");
+        agent_b
+            .connection_cache
+            .write()
+            .await
+            .insert(profile_id.clone(), connection);
+        let retired = {
+            let mut cache = agent_b.connection_cache.write().await;
+            cache.drain_connection_variants_with_keys(&profile_id)
+        };
+        assert_eq!(retired.len(), 1, "B had one session to retire");
+        agent_b
+            .detached_processes
+            .pending_session_shutdowns()
+            .register(&retired);
+
+        // The deadline path for A, which has no session of its own.
+        let mut outcomes = TerminationOutcomes::default();
+        cleanup_connection_without_hooks(&agent_a, &profile_id, &mut outcomes).await;
+
+        let still_pending = agent_b
+            .detached_processes
+            .pending_session_shutdowns()
+            .take_variants(&profile_id);
+        assert_eq!(
+            still_pending.len(),
+            1,
+            "B's pending session shutdowns stay B's while A cleans up the same profile"
+        );
     }
 
     #[tokio::test]
