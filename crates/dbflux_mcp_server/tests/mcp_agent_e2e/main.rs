@@ -47,6 +47,7 @@ mod select_data_column_check;
 mod select_data_joins;
 mod select_data_pseudo_columns;
 mod sqlite_name_resolution;
+#[cfg(unix)]
 mod t3a_probes;
 mod wait_for_approval;
 

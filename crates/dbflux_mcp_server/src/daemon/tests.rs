@@ -13,15 +13,28 @@ use dbflux_ipc::daemon_socket::DaemonSocketError;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use super::frame::MAX_FRAME_BYTES;
 use super::refusals::{
     REFUSAL_AUDIT_ROWS_PER_WINDOW, REFUSAL_AUDIT_WINDOW, RefusalAudit, RefusalRecord,
     RefusalWindowClosed,
 };
 use super::{
     ACCEPT_BACKOFF, ACCEPT_ESCALATION_THRESHOLD, ACCEPT_MAX_BACKOFF, AcceptFailureMonitor,
-    AcceptStep, ConnectionTasks, accept_escalation_summary, accept_step, errno_text,
-    suppressed_refusal_summary,
+    AcceptStep, ConnectionTasks, DaemonLimits, DaemonServer, accept_escalation_summary,
+    accept_step, agent_transport, errno_text, suppressed_refusal_summary,
 };
+
+use crate::connection_cache::ConnectionCache;
+use crate::state::ServerState;
+use dbflux_approval::InMemoryPendingExecutionStore;
+use dbflux_ipc::daemon_socket::{
+    DaemonSocketOptions, PeerPolicy, SocketDirectoryPolicy, UidIdentityMap, bind_daemon_listener,
+    current_uid, verify_socket_directory,
+};
+use dbflux_mcp::McpRuntime;
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use tokio::sync::RwLock;
 
 /// The refusal reason the daemon records, so the allowance is per reason too.
 const REASON: &str = "peer_not_authorized";
@@ -358,5 +371,203 @@ async fn a_finished_connection_is_forgotten_when_the_next_one_is_remembered() {
         connections.len(),
         1,
         "the registry does not grow with connections that already ended"
+    );
+}
+
+/// A uid the test process is not, so a connection it makes is refused.
+fn other_uid() -> u32 {
+    let uid = current_uid();
+    if uid == u32::MAX { uid - 1 } else { uid + 1 }
+}
+
+/// The state a daemon test serves from: one audit service of the test's choosing
+/// and nothing else configured.
+fn daemon_state_with_audit(audit_service: dbflux_audit::AuditService) -> ServerState {
+    ServerState {
+        client_id: "daemon-test".to_string(),
+        runtime: Arc::new(RwLock::new(McpRuntime::new(
+            audit_service,
+            Arc::new(InMemoryPendingExecutionStore::default()),
+        ))),
+        profile_manager: Arc::new(RwLock::new(
+            dbflux_core::ProfileManager::with_profiles_and_errors(Vec::new(), HashMap::new()),
+        )),
+        auth_profile_manager: Arc::new(RwLock::new(dbflux_core::AuthProfileManager::default())),
+        driver_registry: Arc::new(HashMap::new()),
+        auth_provider_registry: Arc::new(HashMap::new()),
+        secret_provider_registry: Arc::new(HashMap::new()),
+        driver_settings: Arc::new(HashMap::new()),
+        connection_cache: Arc::new(RwLock::new(ConnectionCache::new())),
+        connection_setup_lock: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        detached_processes: Arc::new(crate::state::DetachedProcessRegistry::new()),
+        secret_manager: Arc::new(dbflux_core::SecretManager::new(Box::new(
+            dbflux_core::NoopSecretStore,
+        ))),
+        mcp_enabled_by_default: true,
+        profile_store_path: None,
+        closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hooks_enabled: true,
+    }
+}
+
+/// Binds the agent socket in a short scratch directory the test owns, returning
+/// the listener and the path to connect to.
+async fn bound_agent_socket() -> (
+    dbflux_ipc::daemon_socket::DaemonListener,
+    std::path::PathBuf,
+) {
+    let directory = tempfile::Builder::new()
+        .prefix("dbxd-daemon-")
+        .tempdir_in("/tmp")
+        .expect("scratch directory");
+    // Keep the directory alive as long as the listener: the socket lives in it.
+    let directory = directory.keep();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+        .expect("the scratch directory is private to this test");
+    let policy = SocketDirectoryPolicy::new([current_uid()]);
+    let verified = verify_socket_directory(&directory, &policy)
+        .expect("the scratch directory passes the socket directory check");
+    let listener = bind_daemon_listener(
+        &verified,
+        &DaemonSocketOptions::new("agents", current_uid()),
+    )
+    .await
+    .expect("bind the agent socket");
+    let path = listener.socket_path().to_path_buf();
+    (listener, path)
+}
+
+/// Holds an audit database's write lock for a little over three seconds, the
+/// way a contended database would: an exclusive transaction that stays busy.
+/// The hold is calibrated on this machine, so it is the same seconds
+/// everywhere, and it is taken through the public test-support seam — no code
+/// outside `dbflux_storage` opens SQLite itself.
+///
+/// The thread is detached on purpose: the lock only has to outlive the test's
+/// assertions, and it ends with the test process.
+fn hold_audit_write_lock(path: impl Into<std::path::PathBuf>) {
+    let path = path.into();
+    // One million recursive-CTE rows, timed, is this machine's rate.
+    let calibration = "WITH RECURSIVE rate(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM rate \
+                       WHERE x < 1000000) SELECT count(*) FROM rate";
+    let started = Instant::now();
+    dbflux_storage::test_support::execute_batch_at(&path, calibration)
+        .expect("calibrate the audit write lock hold");
+    let per_million_seconds = started.elapsed().as_secs_f64().max(1e-6);
+
+    // Enough rows to hold a little over three seconds at that rate — past the
+    // two seconds the responsiveness assertion allows, below the five-second
+    // busy timeout the storage layer gives the waiting write.
+    let rows = ((3.5 / per_million_seconds).ceil() as u64).saturating_mul(1_000_000);
+    std::thread::spawn(move || {
+        let hold = format!(
+            "BEGIN EXCLUSIVE; \
+             WITH RECURSIVE hold(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM hold WHERE x < {rows}) \
+             SELECT count(*) FROM hold;"
+        );
+        // The hold ends when the transaction does; a failure to take it makes
+        // the responsiveness assertion below fail for the wrong reason, so it
+        // is surfaced here instead.
+        if let Err(error) = dbflux_storage::test_support::execute_batch_at(&path, &hold) {
+            panic!("hold the audit database: {error}");
+        }
+    });
+}
+
+/// A refusal whose audit row cannot be written must not stop the daemon's
+/// runtime: the write runs on the blocking pool, so the executor thread the
+/// accept loop and its signal select share keeps making progress while SQLite
+/// waits out its busy timeout.
+#[tokio::test(flavor = "current_thread")]
+async fn a_blocked_audit_write_does_not_stop_the_daemons_runtime() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_blocked_audit_write.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(60)),
+    );
+
+    // The identity map holds another uid, so the connection this test makes is
+    // refused — the refusal is what writes an audit row.
+    let identities = UidIdentityMap::new([(other_uid(), "someone-else")]).expect("identity map");
+    let peer_policy = PeerPolicy::from_identity_map(&identities);
+
+    // Hold the audit database's write lock, so the refusal's INSERT waits
+    // instead of completing.
+    hold_audit_write_lock(&audit_path);
+
+    let (listener, socket_path) = bound_agent_socket().await;
+    let accepting = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .accept_peers(&listener, &peer_policy, &identities)
+                .await
+        }
+    });
+    let client = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect as a refused peer");
+
+    // While the refusal's audit write waits on the wedged database, the runtime
+    // this test shares with the accept loop must still make progress: a timer on
+    // the same executor fires on time.
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the executor stayed responsive while the audit write was blocked, \
+         but the sleep took {}ms",
+        started.elapsed().as_millis()
+    );
+
+    accepting.abort();
+    drop(client);
+    // The write lock ends with the detached hold thread — or with this
+    // process, whichever comes first.
+}
+
+/// One frame past the byte cap fails the read half, which is what closes an
+/// oversized connection: rmcp's transport would otherwise buffer the line it is
+/// reading without a bound of its own, while the peer keeps trickling bytes and
+/// refreshing the idle deadline.
+#[tokio::test]
+async fn a_frame_past_the_cap_fails_the_agent_transport_read() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_side, daemon_side) = tokio::io::duplex(64 * 1024);
+    let (_client_read, mut client_write) = tokio::io::split(client_side);
+    let (daemon_read, daemon_write) = tokio::io::split(daemon_side);
+    let (mut transport_read, _transport_write) =
+        agent_transport(daemon_read, daemon_write, Duration::from_secs(60));
+
+    // One frame larger than the cap, with no newline in it.
+    let payload = vec![b'x'; MAX_FRAME_BYTES + 1];
+    let writer = tokio::spawn(async move {
+        client_write
+            .write_all(&payload)
+            .await
+            .expect("write the oversized frame");
+    });
+
+    let mut buffer = [0u8; 64 * 1024];
+    let refused = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match transport_read.read(&mut buffer).await {
+                Ok(0) => panic!("the oversized frame was accepted to the end of the stream"),
+                Ok(_) => continue,
+                Err(error) => return error,
+            }
+        }
+    })
+    .await
+    .expect("the oversized frame is refused within the deadline");
+    writer.await.expect("the writer task");
+
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::InvalidData,
+        "the refusal says what happened: {refused}"
     );
 }

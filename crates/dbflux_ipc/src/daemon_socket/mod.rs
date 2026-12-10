@@ -10,12 +10,11 @@
 //! no directory that could protect it. Any local process can connect to it by
 //! name, and any local process can bind the same name first and answer in the
 //! daemon's place, because there is nothing to check before the kernel hands
-//! the connection over. There is no permission bit that can fail closed, the
-//! name is not released when the owner crashes, and the transport does not
-//! exist on macOS at all. Daemon mode therefore uses a socket file inside a
-//! directory this module verifies: C10' fixes that directory at `0711 root:root`,
-//! each socket at `0660` with the daemon as owner and a dedicated group, and
-//! each socket keeps a uid allowlist.
+//! the connection over. There is no permission bit that can fail closed, and
+//! the transport does not exist on macOS at all. Daemon mode therefore uses a
+//! socket file inside a directory this module verifies: C10' fixes that directory
+//! at `0711 root:root`, each socket at `0660` with the daemon as owner and a
+//! dedicated group, and each socket keeps a uid allowlist.
 //!
 //! # Production adopts the socket, it never binds one
 //!

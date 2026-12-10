@@ -16,7 +16,7 @@
 //! Parsing is a separate function from taking the descriptor so every refusal is
 //! testable without a pid, a unit or a live systemd.
 
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener as StdUnixListener;
 
 use super::DaemonSocketError;
@@ -158,45 +158,70 @@ pub fn inherited_sockets() -> Result<InheritedSockets, DaemonSocketError> {
 /// are closed here; the three activation variables are cleared so nothing later in
 /// the process mistakes a stale announcement for descriptors it still holds.
 ///
-/// Call it before the process starts any thread: clearing the environment is unsafe
-/// once another thread could read it.
-pub fn take_inherited_agent_listener() -> Result<StdUnixListener, DaemonSocketError> {
+/// # Safety
+///
+/// The caller must guarantee that no other thread can read or write the process
+/// environment while this runs: clearing the `LISTEN_*` variables is undefined
+/// behavior otherwise. The daemon calls this during startup, before its runtime
+/// starts any thread.
+#[expect(
+    unsafe_code,
+    reason = "the announced descriptor numbers become owned descriptors through `FromRawFd`, \
+              and the activation variables are cleared; both are safe only under the \
+              single-threaded startup precondition this `unsafe fn` documents"
+)]
+pub unsafe fn take_inherited_agent_listener() -> Result<StdUnixListener, DaemonSocketError> {
     let sockets = inherited_sockets()?;
     let descriptor = sockets.descriptor(AGENT_SOCKET_NAME)?;
-    let inherited: Vec<RawFd> = sockets.descriptors().collect();
-    prepare_inherited_fds(&inherited, descriptor)?;
-    clear_activation_environment();
-
-    // SAFETY: `LISTEN_PID` matched this process, so `descriptor` is one of the
-    // listeners systemd created for it, it is marked close-on-exec, and nothing
-    // else in the process owns it.
-    #[expect(
-        unsafe_code,
-        reason = "`FromRawFd` is the only API that turns the descriptor systemd passed in into a \
-                  listener; `prepare_inherited_fds` closed every other inherited descriptor and \
-                  this is the single owner of the agent one"
-    )]
-    Ok(unsafe { StdUnixListener::from_raw_fd(descriptor) })
+    // The announced numbers become owned descriptors here, and only here. A
+    // matching `LISTEN_PID` is what carries the ownership precondition: systemd
+    // created these descriptors for this process and passed them to it alone, so
+    // taking them cannot invalidate another owner.
+    //
+    // SAFETY: `LISTEN_PID` matched this process, so every descriptor in the set
+    // is one systemd handed to this process and nothing else owns; moving each
+    // into an `OwnedFd` makes that ownership explicit instead of leaving the
+    // numbers bare for any caller to close.
+    let inherited: Vec<OwnedFd> = sockets
+        .descriptors()
+        .map(|number| unsafe { OwnedFd::from_raw_fd(number) })
+        .collect();
+    let agent = prepare_inherited_fds(inherited, descriptor)?;
+    // SAFETY: the caller of this `unsafe fn` upholds the documented
+    // single-threaded startup precondition `clear_activation_environment`
+    // requires.
+    unsafe { clear_activation_environment() };
+    Ok(StdUnixListener::from(agent))
 }
 
 /// Marks every inherited descriptor close-on-exec and closes the ones the daemon
-/// does not claim.
+/// does not claim, returning the one it keeps.
 ///
-/// The daemon never execs, but a descriptor that is not close-on-exec would leak
-/// into any child it starts (a hook process runs as a child), where it would keep
-/// the socket alive and let the child accept agent connections. A descriptor this
-/// process does not serve is closed outright.
+/// The descriptors are owned from the moment they are passed in: the conversion
+/// from the numbers the environment announces happens once, at the activation
+/// boundary, under the ownership precondition documented there. A caller cannot
+/// hand over a number a `File` or socket still owns, because there is no number
+/// to hand over — only values that close exactly once. The daemon never execs, but
+/// a descriptor that is not close-on-exec would leak into any child it starts (a
+/// hook process runs as a child), where it would keep the socket alive and let
+/// the child accept agent connections. A descriptor this process does not serve
+/// is closed by dropping it here.
 pub fn prepare_inherited_fds(
-    inherited: &[RawFd],
+    inherited: Vec<OwnedFd>,
     agent_descriptor: RawFd,
-) -> Result<(), DaemonSocketError> {
+) -> Result<OwnedFd, DaemonSocketError> {
+    let mut claimed: Option<OwnedFd> = None;
     for descriptor in inherited {
-        set_close_on_exec(*descriptor)?;
-        if *descriptor != agent_descriptor {
-            close_inherited_descriptor(*descriptor);
+        set_close_on_exec(descriptor.as_raw_fd())?;
+        if descriptor.as_raw_fd() == agent_descriptor {
+            claimed = Some(descriptor);
         }
+        // Every other descriptor is dropped here, which closes it: the set was
+        // owned outright, so nothing else can be holding these numbers.
     }
-    Ok(())
+    claimed.ok_or_else(|| DaemonSocketError::InheritedSocketMissing {
+        name: AGENT_SOCKET_NAME.to_string(),
+    })
 }
 
 /// The variables socket activation announces its descriptors in.
@@ -219,16 +244,25 @@ pub fn clear_activation_variables(mut remove: impl FnMut(&'static str)) {
 /// thread: a stale `LISTEN_*` set is what a later [`inherited_sockets`] would
 /// otherwise believe, and the variables would be inherited by every child — a hook
 /// process would find fds that are not its own.
+///
+/// # Safety
+///
+/// The caller must guarantee that no other thread can read or write the process
+/// environment while this runs: `remove_var` on a shared environment is undefined
+/// behavior otherwise. The daemon calls this during startup, before its runtime
+/// starts any thread.
 #[expect(
     unsafe_code,
     reason = "`remove_var` is unsafe in edition 2024 because another thread could read the \
-              environment concurrently; the daemon calls this during startup, before its \
-              runtime starts any thread"
+              environment concurrently; the function is `unsafe` so every caller states the \
+              single-threaded startup precondition instead of the daemon's call site being \
+              the only thing that makes the export safe"
 )]
-pub fn clear_activation_environment() {
+pub unsafe fn clear_activation_environment() {
     clear_activation_variables(|name| {
-        // SAFETY: see the reason above: the daemon calls this while it is still
-        // single-threaded.
+        // SAFETY: the caller of this `unsafe fn` upholds the documented
+        // precondition: no other thread is running that could read the
+        // environment.
         unsafe { std::env::remove_var(name) };
     });
 }
@@ -256,21 +290,4 @@ fn set_close_on_exec(descriptor: RawFd) -> Result<(), DaemonSocketError> {
         });
     }
     Ok(())
-}
-
-/// Closes one inherited descriptor this process does not serve.
-#[expect(
-    unsafe_code,
-    reason = "libc FFI: `close` releases an inherited descriptor this process owns"
-)]
-fn close_inherited_descriptor(descriptor: RawFd) {
-    // SAFETY: the descriptor came from the activation set and this is its only
-    // owner, so it is closed exactly once.
-    let closed = unsafe { libc::close(descriptor) };
-    if closed != 0 {
-        log::warn!(
-            "could not close the inherited descriptor {descriptor}: {}",
-            std::io::Error::last_os_error()
-        );
-    }
 }

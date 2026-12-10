@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 use crate::framing;
 
-/// Short scratch paths: `sun_path` is 108 bytes, so the suite must not depend on
+/// The scratch path number `sequence` would use, so a test can predict the path
+/// the fixture will try first.
+///
+/// Short on purpose: `sun_path` is 108 bytes, so the suite must not depend on
 /// how long `TMPDIR` happens to be.
-fn scratch_path() -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+fn scratch_directory_path(sequence: u64) -> PathBuf {
     PathBuf::from("/tmp").join(format!("dbxd-{}-{sequence}", std::process::id()))
 }
 
@@ -25,13 +26,24 @@ struct ScratchDirectory {
 
 impl ScratchDirectory {
     fn create() -> Self {
-        let path = scratch_path();
-        if path.exists() {
-            fs::remove_dir_all(&path).expect("remove leftover scratch directory");
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let mut sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let path = scratch_directory_path(sequence);
+            // `create_dir` is exclusive: a path that already exists — a leftover
+            // of a run whose pid was reused — is never deleted to make room, the
+            // fixture takes the next number instead.
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    set_mode(&path, SOCKET_DIRECTORY_MODE);
+                    return Self { path };
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => panic!("create scratch directory {}: {error}", path.display()),
+            }
         }
-        fs::create_dir(&path).expect("create scratch directory");
-        set_mode(&path, SOCKET_DIRECTORY_MODE);
-        Self { path }
     }
 
     fn path(&self) -> &Path {
@@ -71,6 +83,32 @@ impl Drop for ScratchDirectory {
             );
         }
     }
+}
+
+/// The fixture acquires its directory exclusively: a path a previous run (or a
+/// reused pid) left behind is not deleted to make room, the fixture takes a
+/// different one, and only the directory it created is cleaned up.
+#[test]
+fn the_scratch_directory_does_not_take_over_an_existing_path() {
+    // The first candidate of a fresh test process, which is what a nextest run
+    // (one process per test) always starts from.
+    let occupied = scratch_directory_path(0);
+    fs::create_dir(&occupied).expect("create the leftover directory");
+    fs::write(occupied.join("leftover"), b"a file this run did not create")
+        .expect("create a leftover file");
+
+    let scratch = ScratchDirectory::create();
+
+    assert_ne!(
+        scratch.path(),
+        &occupied,
+        "the fixture must acquire its own path, not reuse the leftover's"
+    );
+    assert_eq!(
+        fs::read(occupied.join("leftover")).expect("the leftover file survives"),
+        b"a file this run did not create",
+        "a directory this run did not create is not the fixture's to delete"
+    );
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -308,6 +346,36 @@ fn symlinked_directory_is_refused() {
         DaemonSocketError::SocketDirectoryIsSymlink { path } => assert_eq!(path, link),
         other => panic!("unexpected error: {other}"),
     }
+}
+
+/// The leaf of the path can be exactly what the check wants while a symlinked
+/// ancestor redirects or disconnects the whole pathname, so every component on
+/// the way to the leaf is refused too.
+#[test]
+fn directory_reached_through_a_symlinked_ancestor_is_refused() {
+    let scratch = ScratchDirectory::create();
+    let real = scratch.join("real");
+    fs::create_dir(&real).expect("create real directory");
+    let socket_directory = real.join("run");
+    fs::create_dir(&socket_directory).expect("create socket directory");
+    set_mode(&socket_directory, SOCKET_DIRECTORY_MODE);
+    let link = scratch.join("link");
+    symlink(&real, &link).expect("create directory symlink");
+    let uid = owner_uid(&socket_directory);
+
+    let error = verify_socket_directory(socket_directory_path(&link), &group_owned_policy(uid))
+        .expect_err("a socket directory reached through a symlinked ancestor must be refused");
+
+    match error {
+        DaemonSocketError::SocketDirectoryIsSymlink { path } => assert_eq!(path, link),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// The path of the socket directory when the daemon's socket directory is
+/// reached through `ancestor`.
+fn socket_directory_path(ancestor: &Path) -> PathBuf {
+    ancestor.join("run")
 }
 
 #[test]
@@ -609,22 +677,23 @@ async fn failed_group_change_leaves_no_socket() {
         return;
     }
     let directory = verified_directory(&scratch);
+    let refused_gid = group_gid_outside_the_process_groups();
 
     let error = bind_daemon_listener(
         &directory,
-        &DaemonSocketOptions::new("agents", uid).with_socket_gid(0),
+        &DaemonSocketOptions::new("agents", uid).with_socket_gid(refused_gid),
     )
     .await
-    .expect_err("giving the socket to group 0 must fail for an unprivileged caller");
+    .expect_err(
+        "giving the socket to a group the caller is not in must fail for an unprivileged caller",
+    );
 
     match error {
         DaemonSocketError::SocketGroupChangeFailed {
-            path,
-            gid: refused_gid,
-            ..
+            path, gid: refused, ..
         } => {
             assert_eq!(path, scratch.join("agents.sock"));
-            assert_eq!(refused_gid, 0);
+            assert_eq!(refused, refused_gid);
         }
         other => panic!("unexpected error: {other}"),
     }
@@ -633,6 +702,53 @@ async fn failed_group_change_leaves_no_socket() {
         Vec::<PathBuf>::new(),
         "a socket that could not get its group must not be left behind"
     );
+}
+
+/// A gid this process does not belong to, so an unprivileged `chown` of a socket
+/// to it must fail.
+///
+/// Group 0 is not a safe pick: a non-root process can be a member of it, and then
+/// the group change succeeds and the test fails even though the listener behaved
+/// correctly. The candidate starts well above the gids a test host hands out and
+/// skips every group the process is in; it does not need to exist as a group,
+/// because an unprivileged `chown` refuses any group the caller is not a member
+/// of either way.
+fn group_gid_outside_the_process_groups() -> u32 {
+    // SAFETY: `getgroups` with a null buffer only reports the count.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `getgroups` with a null buffer reports the supplementary group count"
+    )]
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    assert!(
+        count >= 0,
+        "count the process groups: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: `getgroups` fills the buffer this call sized and owns.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `getgroups` fills the buffer this call sized and owns"
+    )]
+    let filled = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    assert_eq!(
+        filled,
+        count,
+        "list the process groups: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `getgid` only reads the process's primary group id.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `getgid` reads the process's primary group id"
+    )]
+    let primary = unsafe { libc::getgid() };
+    let mut candidate = 60_000;
+    while candidate == primary || groups.contains(&(candidate as libc::gid_t)) {
+        candidate += 1;
+    }
+    candidate
 }
 
 // --- adopting the socket systemd created (C10) ------------------------------
@@ -1191,56 +1307,36 @@ fn inherited_sockets_refuse_a_listen_pid_that_is_not_plain_digits() {
     }
 }
 
-/// Descriptor numbers this test reserves for itself. The kernel hands out the
-/// lowest free descriptor, so a number this high is not given to another test's
-/// file in the window between the close and the check.
-const AGENT_DESCRIPTOR: RawFd = 900;
-const OTHER_DESCRIPTOR: RawFd = 901;
-
-#[expect(
-    unsafe_code,
-    reason = "libc FFI: `dup2` places one of this test's descriptors at a number it reserved"
-)]
-fn place_descriptor_at(descriptor: RawFd, reserved: RawFd) {
-    // SAFETY: `dup2` duplicates `descriptor` onto `reserved`, which this test
-    // reserved and owns for the duration of the test.
-    let placed = unsafe { libc::dup2(descriptor, reserved) };
-    assert_eq!(placed, reserved, "reserve descriptor {reserved}");
-}
-
-#[expect(
-    unsafe_code,
-    reason = "libc FFI: `close` releases the reserved descriptor this test placed"
-)]
-fn close_descriptor(descriptor: RawFd) {
-    // SAFETY: the number was placed by this test and is closed exactly once.
-    let closed = unsafe { libc::close(descriptor) };
-    assert_eq!(closed, 0, "close descriptor {descriptor}");
+/// Descriptors the kernel allocated, owned outright by this test.
+///
+/// Fixed high numbers are not reserved (`dup2` to them fails under a low
+/// `RLIMIT_NOFILE`), and nothing else in a nextest process opens descriptors
+/// concurrently, so the number of a closed descriptor is not reused between the
+/// close and the check.
+fn owned_scratch_descriptor(path: &Path) -> (std::os::unix::io::OwnedFd, RawFd) {
+    let file = fs::File::create(path).expect("open a scratch descriptor");
+    let number = file.as_raw_fd();
+    (std::os::unix::io::OwnedFd::from(file), number)
 }
 
 #[test]
 fn inherited_descriptors_are_closed_except_the_agent_one_and_marked_close_on_exec() {
     let scratch = ScratchDirectory::create();
-    let agent = StdUnixListener::bind(scratch.join("agent.sock")).expect("bind the agent socket");
-    let other = StdUnixListener::bind(scratch.join("other.sock")).expect("bind another socket");
-    place_descriptor_at(agent.as_raw_fd(), AGENT_DESCRIPTOR);
-    place_descriptor_at(other.as_raw_fd(), OTHER_DESCRIPTOR);
+    let (agent, agent_number) = owned_scratch_descriptor(&scratch.join("agent-fd"));
+    let (other, other_number) = owned_scratch_descriptor(&scratch.join("other-fd"));
 
-    prepare_inherited_fds(&[AGENT_DESCRIPTOR, OTHER_DESCRIPTOR], AGENT_DESCRIPTOR)
+    let kept = prepare_inherited_fds(vec![agent, other], agent_number)
         .expect("prepare the inherited descriptors");
 
     assert!(
-        is_close_on_exec(AGENT_DESCRIPTOR),
+        is_close_on_exec(kept.as_raw_fd()),
         "the listener the daemon keeps must not leak into an exec'd child"
     );
     assert!(
-        !descriptor_is_open(OTHER_DESCRIPTOR),
+        !descriptor_is_open(other_number),
         "an unclaimed descriptor is closed instead of left open"
     );
-
-    close_descriptor(AGENT_DESCRIPTOR);
-    drop(agent);
-    drop(other);
+    drop(kept);
 }
 
 #[test]
@@ -1313,9 +1409,13 @@ fn transient_accept_failures_are_retried_and_others_are_not() {
 
 #[test]
 fn a_group_name_resolves_to_its_gid_and_an_unknown_one_is_refused() {
+    // The positive case uses a group this host actually names: gid 0 is `root` on
+    // Linux but `wheel` on macOS, so the name is resolved from the process's own
+    // primary group instead of being assumed.
+    let (primary_name, primary_gid) = primary_group_name_and_gid();
     assert_eq!(
-        resolve_group_gid("root").expect("the root group exists on every unix"),
-        0
+        resolve_group_gid(&primary_name).expect("the process's primary group exists"),
+        primary_gid
     );
 
     let error = resolve_group_gid("dbflux-group-that-does-not-exist")
@@ -1326,6 +1426,35 @@ fn a_group_name_resolves_to_its_gid_and_an_unknown_one_is_refused() {
         }
         other => panic!("unexpected error: {other}"),
     }
+}
+
+/// The name and number of the process's primary group, as this host resolves it.
+fn primary_group_name_and_gid() -> (String, u32) {
+    // SAFETY: `getgid` only reads the process's primary group id.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `getgid` reads the process's primary group id"
+    )]
+    let gid = unsafe { libc::getgid() };
+    // SAFETY: `getgrgid` returns a pointer into the NSS storage libc owns; the
+    // name is copied out immediately, before any other group call can replace
+    // the entry.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `getgrgid` returns the group entry NSS storage owns; the name is \
+                  copied out before another group lookup can replace it"
+    )]
+    let entry = unsafe { libc::getgrgid(gid) };
+    assert!(!entry.is_null(), "the primary group of this process exists");
+    // SAFETY: `entry` is non-null and `gr_name` is the entry's own name pointer.
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: reading `gr_name` from the non-null entry `getgrgid` returned"
+    )]
+    let name = unsafe { std::ffi::CStr::from_ptr((*entry).gr_name) }
+        .to_string_lossy()
+        .into_owned();
+    (name, gid)
 }
 
 #[test]
@@ -1491,13 +1620,27 @@ async fn refused_peer_with_pending_bytes_gets_a_connection_reset() {
     let refusal = refused_peer(outcome);
     assert_eq!(refusal.peer_uid(), fixture.uid);
 
-    // Unread bytes plus a close reset the connection: proof that the daemon read
-    // nothing before dropping the peer.
+    // Unread bytes plus a close end the connection. Linux resets a stream that is
+    // closed while it still holds unread bytes — proof the daemon read nothing
+    // before dropping the peer. Other unixes (macOS among them) can deliver a
+    // clean end of stream instead, which still proves the connection closed
+    // without a frame ever being answered.
     let mut buffer = [0u8; 8];
-    let error = client
-        .read(&mut buffer)
-        .expect_err("a dropped peer with pending bytes must reset the connection");
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    #[cfg(target_os = "linux")]
+    {
+        let error = client
+            .read(&mut buffer)
+            .expect_err("a dropped peer with pending bytes must reset the connection");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match client.read(&mut buffer) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("the connection must close without exposing a stream: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

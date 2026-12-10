@@ -433,6 +433,73 @@ fn register_seam_sleeper(
     shared
 }
 
+/// The forced teardown reports a cleanup failure it could not fix, but not the
+/// deadline notices that are the point of its zero bound: an operator must see
+/// what was left behind, and must not be told the teardown failed when it
+/// worked.
+#[tokio::test]
+async fn the_forced_teardown_reports_a_cleanup_failure_but_not_a_deadline_notice() {
+    let profile = ConnectionProfile::new("forced-report", DbConfig::default_postgres());
+    let state = test_state_with_driver(
+        "postgres",
+        Arc::new(FakeDriver::new(DbKind::Postgres)),
+        profile.clone(),
+    );
+    let connection_id = profile.id.to_string();
+    let directory = tempfile::tempdir().expect("tempdir");
+    let trace = directory.path().join("short-lived-child.log");
+
+    // A detached handle whose child was reaped outside `std`: the handle's
+    // `Child` still believes the process is unwaited, so terminating it fails —
+    // its `wait` gets `ECHILD` — which is a real cleanup failure no retry fixes.
+    // The pid cannot be recycled into the handle's own `kill` in between: the
+    // kernel allocates pids sequentially, so a just-freed number is not handed
+    // out again until the whole space wraps, far beyond this test's window.
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable path"))
+        .args(["mcp_hook_child", "--nocapture"])
+        .env("DBFLUX_MCP_HOOK_TEST_TRACE", &trace)
+        .env("DBFLUX_MCP_HOOK_TEST_PHASE", "gone")
+        .env("DBFLUX_MCP_HOOK_TEST_SLEEP_MS", "0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the short-lived child");
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `waitpid` reaps the test's own child outside `std`, so the \
+                  handle's later `wait` fails with `ECHILD` — the cleanup failure \
+                  this test needs"
+    )]
+    let reaped = unsafe {
+        let mut status: libc::c_int = 0;
+        libc::waitpid(child.id() as libc::pid_t, std::ptr::addr_of_mut!(status), 0)
+    };
+    assert_eq!(
+        reaped as u32,
+        child.id(),
+        "reap the short-lived child outside std"
+    );
+    let handle =
+        DetachedProcessHandle::new(child, "already reaped".to_string(), None, None, None, None);
+    state.detached_processes.register(
+        &connection_id,
+        vec![Arc::new(SharedDetachedProcess::new(handle))],
+    );
+
+    let reported = DbFluxServer::force_shutdown_client(state).await;
+
+    let error = reported.expect_err("a cleanup failure must not be reported as success");
+    assert!(
+        error.contains("Failed to terminate detached MCP hook"),
+        "the failure names what could not be terminated: {error}"
+    );
+    assert!(
+        !error.contains("shutdown drain exceeded"),
+        "a zero-bound deadline notice is the forced teardown working, not a \
+         failure: {error}"
+    );
+}
+
 // S1: the deadline expiry branch and the hook-free cleanup each run one
 // termination pass over the same detached handles, and only each handle's
 // final outcome may surface — once per handle, with distinct handles kept

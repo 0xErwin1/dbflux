@@ -16,6 +16,7 @@
 //! the daemon's single [`ServerState`], so the policy engine, the pending
 //! execution store and the audit trail are the daemon's own `dbflux.db` (C3).
 
+mod frame;
 mod idle;
 mod limits;
 mod refusals;
@@ -48,6 +49,8 @@ pub use limits::ConnectionBudget;
 
 use refusals::{RefusalAudit, RefusalRecord, RefusalWindowClosed, SuppressedRefusals};
 
+use frame::FrameLimit;
+
 /// How long the accept loop waits after the first transient accept failure before
 /// trying again. Short enough that a connection arriving in the meantime is not
 /// lost for long, long enough that a persistent `EMFILE` does not spin.
@@ -61,6 +64,13 @@ pub(crate) const ACCEPT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// writes one audit row: fifty retries at the base delay is about five seconds of a
 /// daemon that accepts nothing, which an operator must be able to see.
 pub(crate) const ACCEPT_ESCALATION_THRESHOLD: usize = 50;
+
+/// How long the daemon waits for one audit row to be written.
+///
+/// The storage layer's own busy timeout is five seconds, so a row that can be
+/// written resolves within this bound; a database wedged longer than that must
+/// not hold the accept loop, the signal select or the shutdown with it.
+pub(crate) const AUDIT_WRITE_BOUND: Duration = Duration::from_secs(6);
 
 /// The tasks serving accepted connections (C3, C11).
 ///
@@ -273,6 +283,31 @@ impl DaemonLimits {
     }
 }
 
+/// The transport one agent connection is served over.
+///
+/// One deadline is shared by both halves of the connection: a peer that keeps
+/// reading while the server has nothing to say is still working, so its next
+/// write is not cut for the write half's sake. Any read or write on either half
+/// moves the deadline forward. The reading half is frame-capped
+/// ([`frame::MAX_FRAME_BYTES`]): rmcp's transport buffers the line it is reading
+/// without a bound of its own, so the cap is what stops a peer that streams
+/// bytes without ever finishing one.
+fn agent_transport<R, W>(
+    read: R,
+    write: W,
+    idle_timeout: Duration,
+) -> (IdleTimeout<FrameLimit<R>>, IdleTimeout<W>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let deadline = IdleDeadline::new(idle_timeout);
+    (
+        IdleTimeout::shared(FrameLimit::new(read), deadline.clone()),
+        IdleTimeout::shared(write, deadline),
+    )
+}
+
 /// Serves the MCP server to authorized peers over the agent socket.
 ///
 /// The `state` is the daemon's shared state: it opened `dbflux.db` once and every
@@ -339,14 +374,7 @@ impl DaemonServer {
         let server = DbFluxServer::new(state);
 
         let (read, write) = tokio::io::split(stream);
-        // One deadline for the connection: a peer that keeps reading while the
-        // server has nothing to say is still working, so its next write is not cut
-        // for the write half's sake.
-        let deadline = IdleDeadline::new(self.limits.idle_timeout());
-        let transport = (
-            IdleTimeout::shared(read, deadline.clone()),
-            IdleTimeout::shared(write, deadline),
-        );
+        let transport = agent_transport(read, write, self.limits.idle_timeout());
 
         let service = server
             .serve(transport)
@@ -473,14 +501,16 @@ impl DaemonServer {
                         // The policy is built from the same map, so this cannot
                         // happen; treat it as a refusal rather than guessing.
                         Err(error) => {
-                            log::error!("authorized peer uid {uid} has no client id: {error}");
+                            log::error!(
+                                "an authorized peer has no client id; refusing it: {error}"
+                            );
                             continue;
                         }
                     };
 
                     let Some(slot) = self.budget.acquire(uid) else {
                         log::warn!(
-                            "uid {uid} is at the per-uid cap of {} connections; refusing",
+                            "a peer is at the per-uid cap of {} connections; refusing",
                             self.limits.max_connections_per_uid()
                         );
                         self.record_capped(peer.uid(), listener.socket_path()).await;
@@ -647,17 +677,43 @@ impl DaemonServer {
         .await;
     }
 
+    /// Writes one audit row off the async task, bounded.
+    ///
+    /// `record` reaches a blocking mutex and a SQLite `INSERT`, which under
+    /// contention waits out the storage layer's five-second busy timeout. Run
+    /// inline it would block the executor thread the accept loop and its signal
+    /// select share, and during teardown it would delay the second-signal
+    /// handler; on the blocking pool it only delays the row. `failure` names the
+    /// row in the warning a failed write logs.
+    async fn write_audit_row(&self, event: EventRecord, failure: &'static str) {
+        let audit_service = {
+            let runtime = self.state.runtime.read().await;
+            runtime.audit_service().clone()
+        };
+        let written = tokio::time::timeout(
+            AUDIT_WRITE_BOUND,
+            tokio::task::spawn_blocking(move || audit_service.record(event)),
+        )
+        .await;
+        match written {
+            Ok(Ok(Ok(_record))) => {}
+            Ok(Ok(Err(error))) => log::warn!("{failure}: {error}"),
+            Ok(Err(join_error)) => {
+                log::warn!("{failure}: the write did not finish cleanly ({join_error})")
+            }
+            Err(_) => log::warn!(
+                "{failure}: the write did not finish within {}ms",
+                AUDIT_WRITE_BOUND.as_millis()
+            ),
+        }
+    }
+
     /// Records that a client could not be torn down cleanly when the daemon stopped.
     ///
     /// The daemon is exiting, but a panicking or wedged teardown is something the
     /// operator must be able to see afterwards: it means a session or a hook may
     /// have been left behind.
     async fn record_teardown_failure(&self, message: &str) {
-        let audit_service = {
-            let runtime = self.state.runtime.read().await;
-            runtime.audit_service().clone()
-        };
-
         let event = EventRecord::new(
             chrono::Utc::now().timestamp_millis(),
             EventSeverity::Error,
@@ -677,9 +733,8 @@ impl DaemonServer {
             "the client's sessions or hooks may be left behind",
         );
 
-        if let Err(error) = audit_service.record(event) {
-            log::warn!("unable to record the failed client teardown: {error}");
-        }
+        self.write_audit_row(event, "unable to record the failed client teardown")
+            .await;
     }
 
     /// Records that the listener has been failing long enough that an operator must
@@ -688,10 +743,6 @@ impl DaemonServer {
         let errno = match error {
             DaemonSocketError::AcceptFailed { source, .. } => source.raw_os_error(),
             _ => None,
-        };
-        let audit_service = {
-            let runtime = self.state.runtime.read().await;
-            runtime.audit_service().clone()
         };
 
         let event = EventRecord::new(
@@ -718,9 +769,8 @@ impl DaemonServer {
         )
         .with_error("accept_escalated", "the agent socket is not accepting");
 
-        if let Err(error) = audit_service.record(event) {
-            log::warn!("unable to record the accept escalation: {error}");
-        }
+        self.write_audit_row(event, "unable to record the accept escalation")
+            .await;
     }
 
     /// Records one refusal in the daemon's audit trail.
@@ -736,11 +786,6 @@ impl DaemonServer {
         summary: String,
         details_reason: &'static str,
     ) {
-        let audit_service = {
-            let runtime = self.state.runtime.read().await;
-            runtime.audit_service().clone()
-        };
-
         let event = EventRecord::new(
             chrono::Utc::now().timestamp_millis(),
             EventSeverity::Warn,
@@ -762,8 +807,7 @@ impl DaemonServer {
         )
         .with_error(error_code, "the agent connection was refused");
 
-        if let Err(error) = audit_service.record(event) {
-            log::warn!("unable to record the refused agent connection: {error}");
-        }
+        self.write_audit_row(event, "unable to record the refused agent connection")
+            .await;
     }
 }

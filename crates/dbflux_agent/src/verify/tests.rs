@@ -166,7 +166,10 @@ fn a_symlink_is_refused_instead_of_being_followed() {
 
     match socket_owner_uid(&link) {
         Err(Refusal::SocketPathIsSymlink { path }) => assert_eq!(path, link),
-        other => panic!("a symlink must be refused, got {other:?}"),
+        other => panic!(
+            "a symlink must be refused, not allowed: {:?}",
+            other.is_ok()
+        ),
     }
 }
 
@@ -180,7 +183,10 @@ fn a_path_that_is_not_a_socket_is_refused() {
         Err(Refusal::SocketPathIsNotASocket { actual, .. }) => {
             assert_eq!(actual, "a regular file");
         }
-        other => panic!("a regular file must be refused, got {other:?}"),
+        other => panic!(
+            "a regular file must be refused, not allowed: {:?}",
+            other.is_ok()
+        ),
     }
 }
 

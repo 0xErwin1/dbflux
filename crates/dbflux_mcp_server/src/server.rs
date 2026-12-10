@@ -555,6 +555,73 @@ async fn cleanup_connection_without_hooks(
     );
 }
 
+/// What a bounded teardown found, split by what each line means.
+///
+/// A deadline that ran out is the teardown working under its bound: the
+/// sessions it did not reach take the forced cleanup path instead. A failure
+/// says something was left behind. The whole-teardown report folds both into
+/// one message; the forced teardown reports only the failures, because there a
+/// zero bound makes the notices the expected outcome.
+#[derive(Debug, Default)]
+struct TeardownFindings {
+    lines: Vec<(TeardownLine, String)>,
+}
+
+/// One line of a teardown report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownLine {
+    /// A deadline ran out; the bound is the point of the call.
+    DeadlineNotice,
+    /// Something did not clean up.
+    Failure,
+}
+
+impl TeardownFindings {
+    fn notice(&mut self, message: String) {
+        self.lines.push((TeardownLine::DeadlineNotice, message));
+    }
+
+    fn failure(&mut self, message: String) {
+        self.lines.push((TeardownLine::Failure, message));
+    }
+
+    fn extend_failures(&mut self, messages: impl IntoIterator<Item = String>) {
+        for message in messages {
+            self.failure(message);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Every line in order, the way a whole teardown reports itself.
+    fn joined(&self) -> String {
+        self.lines
+            .iter()
+            .map(|(_, message)| message.as_str())
+            .collect::<Vec<&str>>()
+            .join("; ")
+    }
+
+    /// The lines that are failures rather than deadline notices.
+    fn failures(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|(kind, _)| *kind == TeardownLine::Failure)
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+
+    /// The lines that only say a deadline ran out.
+    fn notices(&self) -> impl Iterator<Item = &str> {
+        self.lines
+            .iter()
+            .filter(|(kind, _)| *kind == TeardownLine::DeadlineNotice)
+            .map(|(_, message)| message.as_str())
+    }
+}
+
 /// Termination outcomes recorded by the deadline-cleanup attempts. Handles are
 /// tracked by identity, not error text, so distinct handles with identical
 /// messages stay separate.
@@ -2128,14 +2195,24 @@ impl DbFluxServer {
         // A teardown that panicked may not have got as far as setting the flag.
         state.begin_closing().await;
         state.detached_processes.cancel_running_hooks();
-        match Self::disconnect_all_with_timeout(state, Duration::ZERO).await {
+        match Self::disconnect_all_findings(state, Duration::ZERO).await {
             Ok(()) => Ok(()),
-            // A zero bound is the point: every session takes the fallback path and
-            // is reported as exceeding it. That is this teardown working, not
-            // failing, so it is not handed back as an error.
-            Err(reported) => {
-                log::debug!("the forced teardown of a client reported: {reported}");
-                Ok(())
+            Err(findings) => {
+                // A zero bound is the point: every session takes the fallback
+                // path and reports its deadline notice. That is this teardown
+                // working, not failing, so a notice is not handed back as an
+                // error. A real cleanup failure is different: it says something
+                // was left behind, and the shutdown that forced the teardown
+                // must report it instead of logging it away.
+                for notice in findings.notices() {
+                    log::debug!("the forced teardown of a client reported: {notice}");
+                }
+                let failures = findings.failures();
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(failures.join("; "))
+                }
             }
         }
     }
@@ -2148,6 +2225,22 @@ impl DbFluxServer {
         state: ServerState,
         timeout: Duration,
     ) -> Result<(), String> {
+        Self::disconnect_all_findings(state, timeout)
+            .await
+            .map_err(|findings| findings.joined())
+    }
+
+    /// Drains and cleans up every session, reporting what the bounded teardown
+    /// found with deadline notices and cleanup failures kept apart.
+    ///
+    /// [`disconnect_all_with_timeout`] folds both into one message, which is
+    /// what a whole-teardown report wants; [`force_shutdown_client`] runs at a
+    /// zero bound, where the notices are expected and only the failures are
+    /// errors.
+    async fn disconnect_all_findings(
+        state: ServerState,
+        timeout: Duration,
+    ) -> Result<(), TeardownFindings> {
         let deadline = Instant::now() + timeout;
         let mut connection_ids = {
             let cache = state.connection_cache.read().await;
@@ -2157,12 +2250,12 @@ impl DbFluxServer {
         connection_ids.sort_unstable();
         connection_ids.dedup();
 
-        let mut errors = Vec::new();
+        let mut findings = TeardownFindings::default();
         let mut termination_outcomes = TerminationOutcomes::default();
         for connection_id in connection_ids {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                errors.push(format!(
+                findings.notice(format!(
                     "{connection_id}: shutdown drain exceeded {}ms",
                     timeout.as_millis()
                 ));
@@ -2185,9 +2278,9 @@ impl DbFluxServer {
             .await
             {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(format!("{connection_id}: {error}")),
+                Ok(Err(error)) => findings.failure(format!("{connection_id}: {error}")),
                 Err(_) => {
-                    errors.push(format!(
+                    findings.notice(format!(
                         "{connection_id}: shutdown drain exceeded {}ms",
                         timeout.as_millis()
                     ));
@@ -2223,12 +2316,12 @@ impl DbFluxServer {
                 terminate_shared_detached_process,
             );
         }
-        errors.extend(termination_outcomes.into_final_errors());
+        findings.extend_failures(termination_outcomes.into_final_errors());
 
-        if errors.is_empty() {
+        if findings.is_empty() {
             Ok(())
         } else {
-            Err(errors.join("; "))
+            Err(findings)
         }
     }
 
@@ -2394,6 +2487,39 @@ mod tests {
         invocations: Arc<Mutex<Vec<ConnectInvocation>>>,
         event_trace: Option<std::path::PathBuf>,
         connect_delay: Option<Duration>,
+        connect_gate: Option<ConnectGate>,
+    }
+
+    /// A gate that holds a driver connect inside `record_connection` until the
+    /// test releases it, so a test can synchronize on the connect being in
+    /// progress instead of sleeping and hoping the delay was long enough.
+    #[derive(Clone)]
+    struct ConnectGate {
+        entered: Arc<tokio::sync::watch::Sender<bool>>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ConnectGate {
+        /// The gate, and the receiver its entry is observed through.
+        fn new() -> (Self, tokio::sync::watch::Receiver<bool>) {
+            let (entered, entered_receiver) = tokio::sync::watch::channel(false);
+            (
+                Self {
+                    entered: Arc::new(entered),
+                    release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                },
+                entered_receiver,
+            )
+        }
+
+        /// Releases the connect the gate is holding.
+        fn release(&self) {
+            let (lock, changed) = &*self.release;
+            let mut released = lock.lock().expect("connect gate lock");
+            *released = true;
+            drop(released);
+            changed.notify_all();
+        }
     }
 
     impl RecordingDriver {
@@ -2403,11 +2529,17 @@ mod tests {
                 invocations: Arc::new(Mutex::new(Vec::new())),
                 event_trace: None,
                 connect_delay: None,
+                connect_gate: None,
             }
         }
 
         fn with_connect_delay(mut self, delay: Duration) -> Self {
             self.connect_delay = Some(delay);
+            self
+        }
+
+        fn with_connect_gate(mut self, gate: ConnectGate) -> Self {
+            self.connect_gate = Some(gate);
             self
         }
 
@@ -2417,6 +2549,16 @@ mod tests {
         }
 
         fn record_connection(&self) {
+            if let Some(gate) = &self.connect_gate {
+                // The entry signal is sent even if no one watches: what matters
+                // is that a watcher never misses the entry.
+                let _ = gate.entered.send(true);
+                let (lock, changed) = &*gate.release;
+                let mut released = lock.lock().expect("connect gate lock");
+                while !*released {
+                    released = changed.wait(released).expect("connect gate wait");
+                }
+            }
             if let Some(delay) = self.connect_delay {
                 std::thread::sleep(delay);
             }
@@ -3267,10 +3409,21 @@ mod tests {
         hook
     }
 
-    fn profile_with_pre_connect_hook(hook: dbflux_core::ConnectionHook) -> ConnectionProfile {
+    fn profile_with_pre_connect_hook(
+        hook: dbflux_core::ConnectionHook,
+        endpoint_port: u16,
+    ) -> ConnectionProfile {
         let mut hooks = ConnectionHooks::default();
         hooks.pre_connect.push(hook);
         let mut profile = ConnectionProfile::new("detached-hook", DbConfig::default_postgres());
+        // The pre-connect machinery probes the profile's host and port before
+        // the fake driver runs; pointing it at a listener the test owns keeps a
+        // clean machine — nothing on localhost:5432 — behaving like one that
+        // happens to run a database there.
+        if let DbConfig::Postgres { host, port, .. } = &mut profile.config {
+            *host = "127.0.0.1".to_string();
+            *port = endpoint_port;
+        }
         profile.hooks = Some(hooks);
         profile
     }
@@ -3293,7 +3446,13 @@ mod tests {
         let driver =
             RecordingDriver::new(FakeDriver::new(DbKind::Postgres)).with_event_trace(trace.clone());
         let driver_handle = Arc::new(driver) as Arc<dyn DbDriver>;
-        let profile = profile_with_pre_connect_hook(detached_pre_connect_hook(&trace, 1_500));
+        // The listener the pre-connect endpoint probe targets, alive for the
+        // whole test so both of B's connects find it listening.
+        let endpoint =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind the hook endpoint");
+        let endpoint_port = endpoint.local_addr().expect("hook endpoint address").port();
+        let profile =
+            profile_with_pre_connect_hook(detached_pre_connect_hook(&trace, 1_500), endpoint_port);
         let connection_id = profile.id.to_string();
 
         let shared = test_state_with_driver("postgres", driver_handle, profile);

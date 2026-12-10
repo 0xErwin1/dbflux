@@ -238,8 +238,11 @@ async fn stopping_the_daemon_ends_a_clients_session_and_cancels_its_hooks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_opened_while_the_client_closes_is_refused_and_closed() {
     let fake = FakeDriver::new(DbKind::Postgres);
-    let driver = RecordingDriver::new(fake.clone())
-        .with_connect_delay(std::time::Duration::from_millis(300));
+    // The connect is held inside the driver until the test releases it, so the
+    // shutdown provably overlaps the in-flight connect instead of racing a
+    // fixed delay the scheduler may or may not honor.
+    let (gate, mut connect_entered) = ConnectGate::new();
+    let driver = RecordingDriver::new(fake.clone()).with_connect_gate(gate.clone());
     let profile = ConnectionProfile::new("closing-race", DbConfig::default_postgres());
     let connection_id = profile.id.to_string();
     let shared = test_state_with_driver("postgres", Arc::new(driver) as Arc<dyn DbDriver>, profile);
@@ -251,7 +254,10 @@ async fn a_session_opened_while_the_client_closes_is_refused_and_closed() {
         let connection_id = connection_id.clone();
         async move { DbFluxServer::connect_cached(agent, &connection_id).await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), connect_entered.changed())
+        .await
+        .expect("the entry signal survives until the test observes it")
+        .expect("the connect enters the driver");
 
     let teardown = tokio::spawn(DbFluxServer::shutdown_client(agent.clone()));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -262,6 +268,9 @@ async fn a_session_opened_while_the_client_closes_is_refused_and_closed() {
         agent.is_closing(),
         "the teardown marks the client as closing before it lists sessions"
     );
+    // The connect is provably still inside the driver here; release it so the
+    // teardown and the raced session can both finish.
+    gate.release();
     teardown
         .await
         .expect("the teardown task")

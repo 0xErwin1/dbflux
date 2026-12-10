@@ -13,14 +13,14 @@ use super::{ServerCli, ServerCommand};
 const BINARY: &str = "dbflux-server";
 
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
-fn parse(args: &[&str]) -> Result<ServerCli, clap::Error> {
-    ServerCli::try_parse_from(std::iter::once(BINARY).chain(args.iter().copied()))
+fn parse(arguments: &[&str]) -> Result<ServerCli, clap::Error> {
+    ServerCli::try_parse_from(std::iter::once(BINARY).chain(arguments.iter().copied()))
 }
 
 /// The same invocation through the desktop binary's parser.
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
-fn desktop(args: &[&str]) -> Command {
-    Cli::try_parse_from(std::iter::once("dbflux").chain(args.iter().copied()))
+fn desktop(arguments: &[&str]) -> Command {
+    Cli::try_parse_from(std::iter::once("dbflux").chain(arguments.iter().copied()))
         .expect("the desktop binary accepts this invocation")
         .command
         .expect("a subcommand")
@@ -28,9 +28,9 @@ fn desktop(args: &[&str]) -> Command {
 
 #[test]
 fn headless_invocations_parse_like_the_desktop_binary() {
-    let invocations: [&[&str]; 6] = [
-        &["query", "--profile", "p", "--execute", "SELECT 1"],
-        &[
+    let mut invocations: Vec<&[&str]> = vec![
+        ["query", "--profile", "p", "--execute", "SELECT 1"].as_slice(),
+        [
             "query",
             "--profile",
             "p",
@@ -41,9 +41,10 @@ fn headless_invocations_parse_like_the_desktop_binary() {
             "--confirm-dangerous",
             "--password-env",
             "PW",
-        ],
-        &["run", "--profile", "p", "script.sql"],
-        &[
+        ]
+        .as_slice(),
+        ["run", "--profile", "p", "script.sql"].as_slice(),
+        [
             "export",
             "--profile",
             "p",
@@ -51,10 +52,14 @@ fn headless_invocations_parse_like_the_desktop_binary() {
             "SELECT 1",
             "--output",
             "out.csv",
-        ],
-        &["mcp", "--client-id", "agent"],
-        &["mcp", "approvals", "watch", "--pending-id", "abc"],
+        ]
+        .as_slice(),
     ];
+    #[cfg(feature = "mcp")]
+    invocations.extend([
+        ["mcp", "--client-id", "agent"].as_slice(),
+        ["mcp", "approvals", "watch", "--pending-id", "abc"].as_slice(),
+    ]);
 
     for invocation in invocations {
         let server = parse(invocation).expect("dbflux-server accepts the invocation");
@@ -85,9 +90,9 @@ fn a_missing_subcommand_is_a_usage_error() {
 
 #[test]
 fn the_window_launcher_surfaces_are_rejected() {
-    for args in [&["--gui"][..], &["--bogus"][..]] {
-        let error = parse(args).expect_err("dbflux-server never launches the GUI");
-        assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{args:?}");
+    for arguments in [&["--gui"][..], &["--bogus"][..]] {
+        let error = parse(arguments).expect_err("dbflux-server never launches the GUI");
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{arguments:?}");
     }
 
     // A bare path is how the desktop binary opens a script in a running window.
@@ -110,11 +115,11 @@ fn the_daemon_takes_a_configuration_and_a_development_bind() {
     ])
     .expect("dbflux-server accepts the daemon invocation");
 
-    let ServerCommand::Daemon(args) = parsed.command else {
+    let ServerCommand::Daemon(arguments) = parsed.command else {
         panic!("the daemon is its own command");
     };
-    assert_eq!(args.config, PathBuf::from("/etc/dbflux/daemon.toml"));
-    assert_eq!(args.dev_bind, Some(PathBuf::from("/run/dbflux")));
+    assert_eq!(arguments.config, PathBuf::from("/etc/dbflux/daemon.toml"));
+    assert_eq!(arguments.dev_bind, Some(PathBuf::from("/run/dbflux")));
 }
 
 #[test]
@@ -154,7 +159,14 @@ fn help_names_the_binary_and_lists_every_command() {
     let help = ServerCli::command().render_help().to_string();
 
     assert!(help.contains("dbflux-server"), "{help}");
-    for command in ["daemon", "query", "run", "export", "mcp"] {
+    for command in [
+        "daemon",
+        "query",
+        "run",
+        "export",
+        #[cfg(feature = "mcp")]
+        "mcp",
+    ] {
         assert!(help.contains(command), "{command} missing from: {help}");
     }
     assert!(!help.contains("--gui"), "{help}");
