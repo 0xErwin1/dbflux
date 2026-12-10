@@ -454,8 +454,29 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "telemetry")]
-    #[tokio::test]
-    async fn telemetry_discarded_destructive_results_reject_semantic_failure() {
+    #[test]
+    fn telemetry_discarded_destructive_results_reject_semantic_failure() {
+        // A workspace build unifies features, and with telemetry enabled this
+        // fixture's future is large enough to overflow the default test stack.
+        // Its own thread makes the headroom explicit instead of depending on
+        // what else the build enabled.
+        std::thread::Builder::new()
+            .name("destructive-telemetry".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(telemetry_discarded_destructive_results_body())
+            })
+            .expect("test thread")
+            .join()
+            .expect("test thread");
+    }
+
+    #[cfg(feature = "telemetry")]
+    async fn telemetry_discarded_destructive_results_body() {
         use crate::{
             connection_cache::CachedConnection,
             governance::tests::{create_test_state, with_usage_owner},
