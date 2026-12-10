@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -224,6 +225,7 @@ pub async fn adopt_daemon_listener(
     let directory = verify_socket_directory(directory.path(), directory.policy())?;
     let socket_path = socket_file_path(&directory, &spec.name)?;
 
+    verify_adopted_socket_kind(&inherited, &socket_path)?;
     verify_adopted_socket_file(&socket_path, spec)?;
     verify_adopted_address(&inherited, &socket_path)?;
 
@@ -331,6 +333,83 @@ fn discard_failed_socket(socket_path: &Path) {
             socket_path.display()
         );
     }
+}
+
+/// `SO_ACCEPTCONN` is not bound in `libc` for Linux targets, where every DBFlux
+/// target uses the asm-generic value (mips and sparc differ and are not targets).
+#[cfg(target_os = "linux")]
+const SO_ACCEPTCONN: libc::c_int = 30;
+#[cfg(not(target_os = "linux"))]
+const SO_ACCEPTCONN: libc::c_int = libc::SO_ACCEPTCONN;
+
+/// The length `getsockopt` expects for an integer option.
+const INT_OPTION_SIZE: libc::socklen_t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+
+/// The inherited descriptor must be a listening stream socket (A1).
+///
+/// The file checks below describe what a socket *should* look like; this one
+/// describes what the descriptor *is*. A descriptor systemd never bound to an
+/// accept loop, or one of the wrong socket kind, fails at `accept` instead —
+/// after the daemon has already reported itself ready and started opening its
+/// storage. Refusing here keeps that failure at startup, where it is visible.
+fn verify_adopted_socket_kind(
+    inherited: &StdUnixListener,
+    socket_path: &Path,
+) -> Result<(), DaemonSocketError> {
+    let descriptor = inherited.as_raw_fd();
+
+    let socket_type = socket_option(descriptor, libc::SO_TYPE).map_err(|source| {
+        DaemonSocketError::AdoptedSocketOptionsUnavailable {
+            path: socket_path.to_path_buf(),
+            source,
+        }
+    })?;
+    if socket_type != libc::SOCK_STREAM {
+        return Err(DaemonSocketError::AdoptedSocketNotStream {
+            path: socket_path.to_path_buf(),
+            socket_type,
+        });
+    }
+
+    let accepting = socket_option(descriptor, SO_ACCEPTCONN).map_err(|source| {
+        DaemonSocketError::AdoptedSocketOptionsUnavailable {
+            path: socket_path.to_path_buf(),
+            source,
+        }
+    })?;
+    if accepting == 0 {
+        return Err(DaemonSocketError::AdoptedSocketNotListening {
+            path: socket_path.to_path_buf(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Reads one integer socket option of `descriptor`.
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `getsockopt` writes into a buffer this function owns and its length, \
+              and the descriptor is the caller's open socket"
+)]
+fn socket_option(descriptor: RawFd, option: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut length: libc::socklen_t = INT_OPTION_SIZE;
+    // SAFETY: `value` and `length` are owned locals the kernel writes into, and
+    // their sizes match what `getsockopt` expects for an `int` option.
+    let status = unsafe {
+        libc::getsockopt(
+            descriptor,
+            libc::SOL_SOCKET,
+            option,
+            std::ptr::addr_of_mut!(value).cast(),
+            std::ptr::addr_of_mut!(length),
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
 }
 
 /// The file of an adopted socket must be exactly what socket activation

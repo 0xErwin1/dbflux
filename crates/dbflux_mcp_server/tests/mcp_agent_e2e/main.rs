@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 mod core_flows;
+mod daemon_socket;
 mod default_method_contracts;
 mod not_found_hints;
 mod root_sections;
@@ -280,6 +281,7 @@ fn build_state(
         detached_processes: Arc::new(dbflux_mcp_server::state::DetachedProcessRegistry::new()),
         secret_manager: Arc::new(SecretManager::new(Box::new(NoopSecretStore))),
         mcp_enabled_by_default: true,
+        hooks_enabled: true,
         profile_store_path: None,
     }
 }

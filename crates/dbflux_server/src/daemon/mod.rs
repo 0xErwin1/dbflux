@@ -1,0 +1,180 @@
+//! `dbflux-server daemon`: the long-lived process that owns `dbflux.db` (C2', C3, C10).
+//!
+//! The daemon is the only process that opens its `dbflux.db`, and it serves agents
+//! the MCP tools over the agent socket. What it serves is the existing MCP server
+//! with the existing governance stack: the policy engine, the approval queue and
+//! the audit trail all run here, against this database (C3). The one thing the
+//! daemon adds is identity: the client id of a connection is the one its
+//! kernel-attested uid maps to, never one the client states (C2').
+//!
+//! Startup is fail-closed and ordered: the configuration is validated (a refused
+//! configuration must leave no socket and no database behind), then the socket is
+//! adopted from systemd or bound for development, and only then is storage opened.
+
+mod config;
+
+use std::fmt;
+use std::os::unix::fs::MetadataExt;
+
+use dbflux_ipc::daemon_socket::{
+    AdoptedSocketSpec, DaemonSocketError, DaemonSocketOptions, PeerPolicy, SocketDirectoryPolicy,
+    adopt_daemon_listener, bind_daemon_listener, current_uid, take_inherited_agent_listener,
+    verify_socket_directory,
+};
+use dbflux_mcp_server::daemon::{DaemonLimits, DaemonServer};
+use dbflux_mcp_server::state::ServerState;
+
+pub use config::{DaemonMode, DaemonSettings, DaemonStartupError};
+
+use crate::args::DaemonArgs;
+
+/// The name the agent socket has on disk and in socket activation.
+const AGENT_SOCKET_NAME: &str = "agent";
+
+/// Runs the daemon until it is told to stop, and returns the process exit code.
+pub fn run_and_report(args: DaemonArgs) -> i32 {
+    match run(args) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("dbflux-server: {error}");
+            2
+        }
+    }
+}
+
+/// Runs the daemon. Returns only when the accept loop fails or the runtime cannot
+/// be built.
+pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
+    let mode = match &args.dev_bind {
+        Some(directory) => DaemonMode::Development {
+            socket_directory: directory.clone(),
+        },
+        None => DaemonMode::SocketActivated,
+    };
+
+    let settings = DaemonSettings::load(&args.config, &mode)?;
+
+    let runtime =
+        tokio::runtime::Runtime::new().map_err(|source| DaemonError::Runtime { source })?;
+    runtime.block_on(serve(settings, mode))
+}
+
+/// Serves the agent socket until the listener fails.
+async fn serve(settings: DaemonSettings, mode: DaemonMode) -> Result<(), DaemonError> {
+    let daemon_uid = current_uid();
+    let directory_policy = match &mode {
+        // C10': the unit owns the socket directory, so only root may own it.
+        DaemonMode::SocketActivated => SocketDirectoryPolicy::root_owned(),
+        // A development machine has one user, which owns the directory it binds.
+        DaemonMode::Development { .. } => SocketDirectoryPolicy::new([daemon_uid]),
+    };
+
+    let directory = verify_socket_directory(settings.socket_directory(), &directory_policy)?;
+
+    let listener = match &mode {
+        DaemonMode::SocketActivated => {
+            let inherited = take_inherited_agent_listener().map_err(DaemonError::Socket)?;
+            // The unit chooses the socket's group (`SocketGroup=dbflux-agents`), so
+            // the group is read from the socket the unit created. What the daemon
+            // pins is the owner (itself) and the `0660` mode of C10'.
+            let socket_path =
+                dbflux_ipc::daemon_socket::socket_file_path(&directory, AGENT_SOCKET_NAME)?;
+            let socket_gid = std::fs::metadata(&socket_path)
+                .map_err(|source| DaemonError::SocketFile {
+                    path: socket_path.clone(),
+                    source,
+                })?
+                .gid();
+            adopt_daemon_listener(
+                inherited,
+                &directory,
+                &AdoptedSocketSpec::new(AGENT_SOCKET_NAME, daemon_uid, socket_gid),
+            )
+            .await?
+        }
+        DaemonMode::Development { .. } => {
+            log::warn!(
+                "binding the agent socket in {} for development; this mode is not for production",
+                settings.socket_directory().display()
+            );
+            bind_daemon_listener(
+                &directory,
+                &DaemonSocketOptions::new(AGENT_SOCKET_NAME, daemon_uid),
+            )
+            .await?
+        }
+    };
+
+    log::info!(
+        "dbflux-server daemon listening on {} for {} agent uid(s)",
+        listener.socket_path().display(),
+        settings.identities().len()
+    );
+
+    // Storage is opened only now that the socket is verified, so a refused
+    // configuration or a foreign socket creates nothing to clean up.
+    let mut state = ServerState::for_daemon(None).map_err(DaemonError::Storage)?;
+    state.hooks_enabled = settings.hooks_enabled();
+
+    let policy = PeerPolicy::from_identity_map(settings.identities());
+    let limits: DaemonLimits = settings.limits().clone();
+    let server = DaemonServer::new(state, limits);
+
+    server
+        .accept_peers(&listener, &policy, settings.identities())
+        .await
+        .map_err(DaemonError::Socket)
+}
+
+/// Why the daemon could not start or could not keep serving.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DaemonError {
+    Startup(DaemonStartupError),
+    Runtime {
+        source: std::io::Error,
+    },
+    Socket(DaemonSocketError),
+    SocketFile {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    Storage(String),
+}
+
+impl From<DaemonStartupError> for DaemonError {
+    fn from(error: DaemonStartupError) -> Self {
+        Self::Startup(error)
+    }
+}
+
+impl From<DaemonSocketError> for DaemonError {
+    fn from(error: DaemonSocketError) -> Self {
+        Self::Socket(error)
+    }
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Startup(error) => write!(formatter, "{error}"),
+            Self::Runtime { source } => {
+                write!(formatter, "cannot start the daemon runtime: {source}")
+            }
+            Self::Socket(error) => write!(formatter, "the agent socket failed: {error}"),
+            Self::SocketFile { path, source } => write!(
+                formatter,
+                "cannot read the socket file {}: {source}",
+                path.display()
+            ),
+            Self::Storage(message) => {
+                write!(formatter, "cannot open the daemon storage: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DaemonError {}
+
+#[cfg(test)]
+mod tests;

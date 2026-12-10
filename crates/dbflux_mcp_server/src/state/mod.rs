@@ -256,7 +256,21 @@ pub struct ServerState {
     /// profile switched to read-only in the GUI takes effect without restarting
     /// the server. `None` keeps the gate on the profiles loaded at startup.
     pub profile_store_path: Option<PathBuf>,
+    /// Whether connection hooks may run.
+    ///
+    /// A hook is a command, so daemon mode turns them off unless the operator
+    /// enables them (M7): a profile copied to the daemon can carry hooks, and
+    /// running them there is a decision the operator makes, not one a copy
+    /// implies.
+    pub hooks_enabled: bool,
 }
+
+/// The client id the daemon's shared state carries.
+///
+/// Daemon mode never serves it: every connection is a [`ServerState::for_client`]
+/// with the id its peer uid mapped to. It is not a trusted client, so governance
+/// denies every call if it ever leaked into one.
+pub const SHARED_DAEMON_CLIENT_ID: &str = "dbflux-daemon";
 
 impl ServerState {
     /// Loads config and governance from disk, builds the driver registry,
@@ -265,6 +279,39 @@ impl ServerState {
     /// `config_dir` is accepted for CLI compatibility but runtime state is loaded
     /// exclusively from `dbflux.db`.
     pub fn new(client_id: String, config_dir: Option<PathBuf>) -> Result<Self, String> {
+        Self::open(client_id, config_dir, true)
+    }
+
+    /// Loads the state a daemon serves its peers from (C2', C3).
+    ///
+    /// The daemon owns `dbflux.db`, so it opens it once; the id is not known yet
+    /// because it comes from the kernel for each connection. Serve
+    /// [`Self::for_client`], never this value itself.
+    pub fn for_daemon(config_dir: Option<PathBuf>) -> Result<Self, String> {
+        let mut state = Self::open(SHARED_DAEMON_CLIENT_ID.to_string(), config_dir, false)?;
+        // Hooks are commands, so daemon mode starts with them off and only the
+        // operator's configuration turns them on (M7).
+        state.hooks_enabled = false;
+        Ok(state)
+    }
+
+    /// The per-connection view of a shared state.
+    ///
+    /// Everything the MCP server needs is shared with the daemon — the governance
+    /// runtime, the approval store, the audit service, the profiles and the
+    /// connection cache — except the client id, which is the one the peer's uid
+    /// was mapped to. Nothing else can set it (C2').
+    pub fn for_client(&self, client_id: impl Into<String>) -> Self {
+        let mut state = self.clone();
+        state.client_id = client_id.into();
+        state
+    }
+
+    fn open(
+        client_id: String,
+        config_dir: Option<PathBuf>,
+        require_trusted_client: bool,
+    ) -> Result<Self, String> {
         let storage_runtime = open_storage_runtime()?;
         let (profiles, profile_load_errors) = load_profiles(&storage_runtime)?;
         let stored_auth_profiles = load_auth_profiles(&storage_runtime)?;
@@ -272,8 +319,12 @@ impl ServerState {
         let (runtime, governance_settings) =
             build_runtime(&storage_runtime, config_dir.as_deref())?;
 
-        // Validate that the client_id exists as a trusted client
-        validate_client_id(&runtime, &client_id, config_dir.as_deref())?;
+        // Daemon mode derives an id per connection, so only the stdio entry point
+        // has one to validate here; an id no trust entry names is denied by
+        // governance on every call.
+        if require_trusted_client {
+            validate_client_id(&runtime, &client_id, config_dir.as_deref())?;
+        }
 
         let profile_manager =
             ProfileManager::with_profiles_and_errors(profiles, profile_load_errors);
@@ -300,6 +351,7 @@ impl ServerState {
             secret_manager,
             mcp_enabled_by_default: governance_settings.mcp_enabled_by_default,
             profile_store_path: Some(storage_runtime.dbflux_db_path().to_path_buf()),
+            hooks_enabled: true,
         };
 
         // Load connection policy assignments

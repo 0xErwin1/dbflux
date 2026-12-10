@@ -134,6 +134,20 @@ impl PeerConnection {
     }
 }
 
+/// The uid this process runs as.
+///
+/// Daemon mode compares it against the operator and agent uids at startup (C4):
+/// an agent that runs as the daemon's own user proves nothing about identity and
+/// could open the daemon's storage itself.
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `getuid` takes no arguments, has no preconditions and cannot fail"
+)]
+pub fn current_uid() -> u32 {
+    // SAFETY: `getuid` only reads the process credentials.
+    unsafe { libc::getuid() }
+}
+
 /// Connects to a daemon socket and verifies the server's uid before handing the
 /// stream to the caller (C10'). A mismatch is an error and the stream is
 /// dropped, so nothing is written to an impostor.
