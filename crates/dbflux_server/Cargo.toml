@@ -9,6 +9,7 @@ homepage.workspace = true
 license.workspace = true
 
 [lib]
+path = "src/lib.rs"
 
 [[bin]]
 name = "dbflux-server"

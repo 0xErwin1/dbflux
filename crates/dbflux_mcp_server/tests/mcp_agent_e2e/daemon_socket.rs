@@ -139,6 +139,26 @@ impl DaemonFixture {
     }
 
     /// Every audit row the daemon has recorded so far.
+    /// Waits for the daemon's refusal rows to reach the audit log.
+    ///
+    /// The daemon writes them off the accept loop, so a row lands a moment after
+    /// the peer is closed; polling keeps the assertion independent of that
+    /// scheduling instead of relying on a fixed delay.
+    async fn wait_for_refusals(&self, expected: usize) -> Vec<AuditEventDto> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = self.audit_events().await;
+            let count = events
+                .iter()
+                .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
+                .count();
+            if count >= expected || std::time::Instant::now() >= deadline {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn audit_events(&self) -> Vec<AuditEventDto> {
         self.runtime
             .read()
@@ -286,7 +306,7 @@ async fn a_peer_outside_the_identity_map_is_refused_and_the_loop_keeps_serving()
         is_closed_without_an_answer(fixture.socket_path()).await,
         "a peer outside the identity map must be closed without a frame"
     );
-    let after_first = fixture.audit_events().await;
+    let after_first = fixture.wait_for_refusals(1).await;
     let refusals: Vec<_> = after_first
         .iter()
         .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
@@ -309,7 +329,7 @@ async fn a_peer_outside_the_identity_map_is_refused_and_the_loop_keeps_serving()
         is_closed_without_an_answer(fixture.socket_path()).await,
         "the accept loop must keep serving after a refusal"
     );
-    let after_second = fixture.audit_events().await;
+    let after_second = fixture.wait_for_refusals(2).await;
     assert_eq!(
         after_second
             .iter()

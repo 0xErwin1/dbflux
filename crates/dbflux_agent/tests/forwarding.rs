@@ -541,8 +541,7 @@ fn a_socket_owned_by_root_is_refused_without_dev() {
 
     if owner != 0 {
         eprintln!(
-            "skipped: {} is owned by uid {owner}, not root, so it cannot show the root refusal",
-            root_socket.display()
+            "skipped: the socket is owned by uid {owner}, not root, so it cannot show the root refusal"
         );
         return;
     }

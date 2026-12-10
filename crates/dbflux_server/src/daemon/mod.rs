@@ -84,9 +84,22 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
     // closed and the activation variables cleared *now*, while this is the only
     // thread in the process: clearing the environment is unsafe once another thread
     // could read it.
+    //
+    // The `unsafe fn`'s precondition is upheld here: the runtime that could start
+    // threads is built only after this call returns.
+    #[expect(
+        unsafe_code,
+        reason = "`take_inherited_agent_listener` converts the descriptors systemd passed \
+                  in and clears the activation variables, which is safe only before any \
+                  thread exists; this startup boundary is the one place the daemon \
+                  guarantees that"
+    )]
     let inherited = match &mode {
         DaemonMode::SocketActivated => {
-            Some(take_inherited_agent_listener().map_err(DaemonError::Socket)?)
+            // SAFETY: this is the single-threaded startup boundary the `unsafe fn`
+            // requires — the runtime that could start threads is built only after
+            // this call returns.
+            Some(unsafe { take_inherited_agent_listener() }.map_err(DaemonError::Socket)?)
         }
         DaemonMode::Development { .. } => None,
     };
@@ -136,8 +149,7 @@ async fn serve(
         }
         DaemonMode::Development { .. } => {
             log::warn!(
-                "binding the agent socket in {} for development; this mode is not for production",
-                settings.socket_directory().display()
+                "binding the agent socket in a development directory; this mode is not for production"
             );
             bind_daemon_listener(
                 &directory,
@@ -148,8 +160,7 @@ async fn serve(
     };
 
     log::info!(
-        "dbflux-server daemon listening on {} for {} agent uid(s)",
-        listener.socket_path().display(),
+        "dbflux-server daemon listening for {} agent uid(s)",
         settings.identities().len()
     );
 

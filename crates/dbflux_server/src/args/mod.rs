@@ -1,7 +1,9 @@
 //! Argument parsing for `dbflux-server`.
 
 use clap::{Args, Parser, Subcommand};
-use dbflux_cli::{Command, ExportArgs, McpArgs, QueryArgs, RunArgs};
+#[cfg(feature = "mcp")]
+use dbflux_cli::McpArgs;
+use dbflux_cli::{Command, ExportArgs, QueryArgs, RunArgs};
 use std::path::PathBuf;
 
 /// Top-level arguments of `dbflux-server`.
@@ -47,12 +49,12 @@ impl ServerCommand {
     /// Runs the invocation and returns the process exit code.
     pub fn run(self) -> i32 {
         match self {
-            Self::Daemon(args) => crate::daemon::run_and_report(args),
+            Self::Daemon(arguments) => crate::daemon::run_and_report(arguments),
             #[cfg(feature = "mcp")]
-            Self::Mcp(args) => crate::run_headless(Command::Mcp(args)),
-            Self::Query(args) => crate::run_headless(Command::Query(args)),
-            Self::Run(args) => crate::run_headless(Command::Run(args)),
-            Self::Export(args) => crate::run_headless(Command::Export(args)),
+            Self::Mcp(arguments) => crate::run_headless(Command::Mcp(arguments)),
+            Self::Query(arguments) => crate::run_headless(Command::Query(arguments)),
+            Self::Run(arguments) => crate::run_headless(Command::Run(arguments)),
+            Self::Export(arguments) => crate::run_headless(Command::Export(arguments)),
         }
     }
 
@@ -66,10 +68,10 @@ impl ServerCommand {
         match self {
             Self::Daemon(_) => None,
             #[cfg(feature = "mcp")]
-            Self::Mcp(args) => Some(Command::Mcp(args)),
-            Self::Query(args) => Some(Command::Query(args)),
-            Self::Run(args) => Some(Command::Run(args)),
-            Self::Export(args) => Some(Command::Export(args)),
+            Self::Mcp(arguments) => Some(Command::Mcp(arguments)),
+            Self::Query(arguments) => Some(Command::Query(arguments)),
+            Self::Run(arguments) => Some(Command::Run(arguments)),
+            Self::Export(arguments) => Some(Command::Export(arguments)),
         }
     }
 }

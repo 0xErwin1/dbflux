@@ -121,10 +121,36 @@ pub fn verify_socket_directory(
         });
     }
 
+    reject_symlinked_ancestors(path)?;
+
     Ok(SocketDirectory {
         path: path.to_path_buf(),
         owner_uid,
         mode,
         policy: policy.clone(),
     })
+}
+
+/// Refuses a socket directory whose pathname travels through a symlink.
+///
+/// The checks above describe the leaf itself; a symlinked ancestor can redirect
+/// or disconnect the whole pathname while the leaf keeps passing them, so every
+/// component on the way to the leaf is refused too. Only the symlink is checked
+/// on ancestors: their owner and mode are not the daemon's to demand, and the
+/// peer-uid check stays the authority on who may talk.
+fn reject_symlinked_ancestors(path: &Path) -> Result<(), DaemonSocketError> {
+    for ancestor in path.ancestors().skip(1) {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|source| {
+            DaemonSocketError::SocketDirectoryUnreadable {
+                path: ancestor.to_path_buf(),
+                source,
+            }
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(DaemonSocketError::SocketDirectoryIsSymlink {
+                path: ancestor.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
 }
