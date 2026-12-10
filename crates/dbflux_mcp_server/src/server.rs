@@ -2461,6 +2461,7 @@ mod tests {
     mod client_isolation;
     mod daemon_hooks;
     mod execution_cancellation;
+    #[cfg(unix)]
     mod shutdown;
 
     use dbflux_core::secrecy::{ExposeSecret, SecretString};
