@@ -1,7 +1,7 @@
 use dbflux_core::access::AccessKind;
-use dbflux_core::{ConnectionProfile, ProxyProfile, SshTunnelProfile};
+use dbflux_core::{ConnectionProfile, ProxyProfile, SshTunnelConfig, SshTunnelProfile};
 
-use super::AccessEndpoint;
+use super::{AccessEndpoint, AccessEndpointKind};
 
 /// The SSH or proxy server the profile is tunnelled through, if any.
 ///
@@ -26,17 +26,11 @@ pub fn access_endpoint(
     if let Some(id) = ssh_tunnel_id
         && let Some(tunnel) = ssh_tunnels.iter().find(|tunnel| tunnel.id == id)
     {
-        return Some(AccessEndpoint {
-            host: tunnel.config.host.clone(),
-            port: tunnel.config.port,
-        });
+        return Some(ssh_endpoint(&tunnel.config));
     }
 
     if let Some(config) = profile.config.ssh_tunnel() {
-        return Some(AccessEndpoint {
-            host: config.host.clone(),
-            port: config.port,
-        });
+        return Some(ssh_endpoint(config));
     }
 
     let proxy_id = proxy_id?;
@@ -46,5 +40,19 @@ pub fn access_endpoint(
         .map(|proxy| AccessEndpoint {
             host: proxy.host.clone(),
             port: proxy.port,
+            kind: AccessEndpointKind::Proxy {
+                enabled: proxy.enabled,
+                no_proxy: proxy.no_proxy.clone(),
+            },
         })
+}
+
+fn ssh_endpoint(config: &SshTunnelConfig) -> AccessEndpoint {
+    AccessEndpoint {
+        host: config.host.clone(),
+        port: config.port,
+        kind: AccessEndpointKind::Ssh {
+            config_alias: config.ssh_config_host.clone(),
+        },
+    }
 }

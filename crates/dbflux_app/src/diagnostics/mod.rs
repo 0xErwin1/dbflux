@@ -13,6 +13,7 @@ mod cancellable;
 mod config;
 mod endpoint;
 mod input;
+mod lazy_access;
 mod network;
 mod run;
 mod session;
@@ -25,7 +26,8 @@ use std::time::Duration;
 use dbflux_core::{CancelToken, CheckResult, DiagnosticReport, DiagnosticStep};
 
 pub use endpoint::access_endpoint;
-pub use input::{AccessEndpoint, DiagnosticsInput};
+pub use input::{AccessEndpoint, AccessEndpointKind, DiagnosticsInput};
+pub use lazy_access::LazyAccessManager;
 pub use run::cancelled_result;
 
 /// How many times the safe-query step pings the server.
@@ -48,12 +50,15 @@ pub enum DiagnosticProgress {
 }
 
 /// Tunable limits of a run. `Default` carries the production values.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct RunSettings {
     pub(crate) ping_attempts: usize,
     pub(crate) slow_response_threshold: Duration,
     pub(crate) reachability_timeout: Duration,
     pub(crate) dns_timeout: Duration,
+    /// Home directory whose `.ssh/config` resolves SSH config aliases; `None`
+    /// uses the current user's, as the SSH dial does.
+    pub(crate) ssh_home: Option<std::path::PathBuf>,
 }
 
 impl Default for RunSettings {
@@ -63,6 +68,7 @@ impl Default for RunSettings {
             slow_response_threshold: SLOW_RESPONSE_THRESHOLD,
             reachability_timeout: REACHABILITY_TIMEOUT,
             dns_timeout: DNS_TIMEOUT,
+            ssh_home: None,
         }
     }
 }

@@ -2,10 +2,15 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use dbflux_core::access::{AccessHandle, AccessKind, AccessManager};
+use dbflux_core::auth::{AuthSessionState, DynAuthProvider};
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
-    CancelToken, ConnectionProfile, DbError, PipelineInput, PipelineOutput, run_pipeline,
+    AuthProfile, CancelToken, ConnectionProfile, DbError, PipelineError, PipelineInput,
+    PipelineOutput, run_pipeline,
 };
+
+/// The stage name of an outcome that needs the user to sign in first.
+pub(super) const INTERACTIVE_SIGN_IN_STAGE: &str = "interactive_sign_in";
 
 /// What the pipeline asked its access manager to open.
 #[derive(Debug, Clone)]
@@ -65,12 +70,18 @@ pub(super) fn run_pipeline_deferred(mut input: PipelineInput) -> PipelineRun {
     });
 
     let (state_tx, _state_rx) = dbflux_core::pipeline_state_channel();
-    let outcome = block_on_with_tokio(async move { run_pipeline(input, &state_tx).await }).map(
-        |output: PipelineOutput| PipelineSuccess {
-            resolved_profile: output.resolved_profile,
-            resolved_password: output.resolved_password,
-        },
-    );
+    let outcome = block_on_with_tokio(async move {
+        // The pipeline would start the provider's login (a browser or device
+        // flow the user cannot see from here) when the session is gone.
+        if let Some(provider_name) = sign_in_needed(&input).await {
+            return Err(interactive_sign_in_required(&provider_name));
+        }
+        run_pipeline(input, &state_tx).await
+    })
+    .map(|output: PipelineOutput| PipelineSuccess {
+        resolved_profile: output.resolved_profile,
+        resolved_password: output.resolved_password,
+    });
 
     let request = requested
         .lock()
@@ -81,6 +92,44 @@ pub(super) fn run_pipeline_deferred(mut input: PipelineInput) -> PipelineRun {
         outcome,
         request,
         real_manager,
+    }
+}
+
+/// The display name of the first auth provider whose session needs an
+/// interactive sign-in. A provider that cannot tell is left to the pipeline,
+/// which reports its error.
+async fn sign_in_needed(input: &PipelineInput) -> Option<String> {
+    let database_auth = input
+        .database_auth
+        .as_ref()
+        .map(|auth| (&*auth.provider, &auth.profile));
+    let primary = input
+        .auth_provider
+        .as_deref()
+        .zip(input.auth_profile.as_ref());
+
+    for (provider, profile) in primary.into_iter().chain(database_auth) {
+        if session_needs_sign_in(provider, profile).await {
+            return Some(provider.display_name().to_string());
+        }
+    }
+
+    None
+}
+
+async fn session_needs_sign_in(provider: &dyn DynAuthProvider, profile: &AuthProfile) -> bool {
+    matches!(
+        provider.validate_session(profile).await,
+        Ok(AuthSessionState::Expired | AuthSessionState::LoginRequired)
+    )
+}
+
+fn interactive_sign_in_required(provider_name: &str) -> PipelineError {
+    PipelineError {
+        stage: INTERACTIVE_SIGN_IN_STAGE.to_string(),
+        source: DbError::auth_failed(format!(
+            "{provider_name} needs you to sign in first. Diagnostics never start an interactive sign-in: connect from the sidebar to sign in, then run diagnostics again."
+        )),
     }
 }
 

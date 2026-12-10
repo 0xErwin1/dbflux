@@ -41,6 +41,8 @@ struct Behavior {
     /// TCP connection and never answers does.
     connect_release: Option<Arc<AtomicBool>>,
     version: Option<&'static str>,
+    /// The TLS probe panics, as a driver bug on the helper thread would.
+    panic_in_tls: bool,
     connects: AtomicUsize,
     closes: AtomicUsize,
     pings: AtomicUsize,
@@ -56,6 +58,7 @@ impl Default for Behavior {
             ping_delay: Duration::ZERO,
             connect_release: None,
             version: None,
+            panic_in_tls: false,
             connects: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             pings: AtomicUsize::new(0),
@@ -186,6 +189,7 @@ impl Connection for FakeConnection {
     }
 
     fn diagnose_tls(&self) -> Result<DiagnosticProbe<TlsObservation>, DbError> {
+        assert!(!self.behavior.panic_in_tls, "the driver probe panicked");
         Ok(self.behavior.tls.clone())
     }
 
@@ -792,7 +796,8 @@ fn access_endpoint_uses_the_referenced_ssh_tunnel() {
         endpoint,
         Some(super::AccessEndpoint {
             host: "bastion.example.com".to_string(),
-            port: 2222
+            port: 2222,
+            kind: super::AccessEndpointKind::Ssh { config_alias: None },
         })
     );
     assert_eq!(
@@ -1031,4 +1036,429 @@ fn steps_that_did_not_run_or_are_unsupported_carry_no_duration() {
             assert!(check.duration.is_some(), "{:?}", check.step);
         }
     }
+}
+
+// --- Review findings (#1522) ---
+
+fn run_with(input: DiagnosticsInput, settings: RunSettings) -> DiagnosticReport {
+    run_diagnostics_with_settings(input, &CancelToken::new(), settings, |_| {})
+}
+
+/// A scratch home directory that removes itself.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("dbflux-diag-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create the scratch directory");
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn dns_addresses(report: &DiagnosticReport) -> Vec<String> {
+    match &check(report, DiagnosticStep::Dns).summary {
+        CheckSummary::Resolved { addresses } => addresses.clone(),
+        other => panic!("DNS did not resolve: {other:?}"),
+    }
+}
+
+#[test]
+fn ssh_config_alias_is_resolved_before_dns_and_reachability() {
+    let (_listener, port) = listening_port();
+    let home = ScratchDir::new();
+    std::fs::create_dir_all(home.0.join(".ssh")).expect("create .ssh");
+    std::fs::write(
+        home.0.join(".ssh/config"),
+        format!("Host bastion\n  HostName 127.0.0.1\n  Port {port}\n"),
+    )
+    .expect("write the ssh config");
+
+    let tunnel = dbflux_core::SshTunnelProfile {
+        id: uuid::Uuid::new_v4(),
+        name: "bastion".to_string(),
+        config: dbflux_core::SshTunnelConfig {
+            host: String::new(),
+            port: 22,
+            user: String::new(),
+            auth_method: Default::default(),
+            ssh_config_host: Some("bastion".to_string()),
+        },
+        save_secret: false,
+    };
+    let mut profile = postgres_profile(5432);
+    if let DbConfig::Postgres {
+        ssh_tunnel_profile_id,
+        ..
+    } = &mut profile.config
+    {
+        *ssh_tunnel_profile_id = Some(tunnel.id);
+    }
+    let behavior = Arc::new(Behavior::default());
+    let mut diagnostics_input = input(profile.clone(), &behavior, 0);
+    diagnostics_input.access_endpoint = super::access_endpoint(&profile, &[tunnel], &[]);
+
+    let report = run_with(
+        diagnostics_input,
+        RunSettings {
+            ssh_home: Some(home.0.clone()),
+            ..RunSettings::default()
+        },
+    );
+
+    assert_eq!(dns_addresses(&report), vec!["127.0.0.1".to_string()]);
+    assert_eq!(
+        check(&report, DiagnosticStep::NetworkReachability).outcome,
+        CheckOutcome::Passed
+    );
+}
+
+fn unresolvable_proxy(enabled: bool, no_proxy: Option<&str>) -> dbflux_core::ProxyProfile {
+    dbflux_core::ProxyProfile {
+        id: uuid::Uuid::new_v4(),
+        name: "corp".to_string(),
+        kind: dbflux_core::ProxyKind::Http,
+        host: "proxy.invalid".to_string(),
+        port: 3128,
+        auth: dbflux_core::ProxyAuth::None,
+        no_proxy: no_proxy.map(str::to_string),
+        enabled,
+        save_secret: false,
+    }
+}
+
+fn proxied_report(proxy: dbflux_core::ProxyProfile, port: u16) -> DiagnosticReport {
+    let mut profile = postgres_profile(port);
+    profile.proxy_profile_id = Some(proxy.id);
+    let behavior = Arc::new(Behavior::default());
+    let mut diagnostics_input = input(profile.clone(), &behavior, 0);
+    diagnostics_input.access_endpoint = super::access_endpoint(&profile, &[], &[proxy]);
+    run(diagnostics_input)
+}
+
+#[test]
+fn a_disabled_proxy_is_not_the_dns_and_reachability_target() {
+    let (_listener, port) = listening_port();
+
+    let report = proxied_report(unresolvable_proxy(false, None), port);
+
+    assert_eq!(dns_addresses(&report), vec!["127.0.0.1".to_string()]);
+    assert_eq!(
+        check(&report, DiagnosticStep::NetworkReachability).outcome,
+        CheckOutcome::Passed
+    );
+}
+
+#[test]
+fn a_no_proxy_match_makes_dns_target_the_database_host() {
+    let (_listener, port) = listening_port();
+
+    let report = proxied_report(unresolvable_proxy(true, Some("127.0.0.1")), port);
+
+    assert_eq!(dns_addresses(&report), vec!["127.0.0.1".to_string()]);
+}
+
+#[test]
+fn an_active_proxy_is_still_the_dns_target() {
+    let (_listener, port) = listening_port();
+
+    let report = proxied_report(unresolvable_proxy(true, Some("other.example.com")), port);
+
+    let dns = check(&report, DiagnosticStep::Dns);
+    assert_eq!(dns.outcome, CheckOutcome::Failed);
+    assert!(
+        dns.details
+            .iter()
+            .any(|line| line.contains("proxy.invalid")),
+        "{:?}",
+        dns.details
+    );
+}
+
+#[test]
+fn a_unix_socket_host_is_not_resolved_or_dialled() {
+    let behavior = Arc::new(Behavior::default());
+    let mut profile = postgres_profile(5432);
+    if let DbConfig::Postgres { host, .. } = &mut profile.config {
+        *host = "/var/run/postgresql".to_string();
+    }
+
+    let report = run(input(profile, &behavior, 0));
+
+    for step in [DiagnosticStep::Dns, DiagnosticStep::NetworkReachability] {
+        let skipped = check(&report, step);
+        assert_eq!(skipped.outcome, CheckOutcome::Skipped, "{step:?}");
+        assert_eq!(skipped.summary, CheckSummary::NotApplicable, "{step:?}");
+        assert!(
+            skipped.details.iter().any(|line| line.contains("socket")),
+            "{step:?}: {:?}",
+            skipped.details
+        );
+    }
+    assert_eq!(behavior.connects.load(Ordering::SeqCst), 1);
+    assert_eq!(report.verdict(), DiagnosticVerdict::Passed);
+}
+
+#[test]
+fn a_lost_helper_thread_fails_its_step_instead_of_skipping_it() {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        panic_in_tls: true,
+        ..Behavior::default()
+    });
+
+    let report = run(input(postgres_profile(port), &behavior, 0));
+
+    let tls = check(&report, DiagnosticStep::Tls);
+    assert_eq!(tls.outcome, CheckOutcome::Failed);
+    assert!(matches!(&tls.summary, CheckSummary::Error { .. }));
+    assert_eq!(tls.suggested_fix, Some(SuggestedFix::RetryLater));
+    assert_eq!(
+        check(&report, DiagnosticStep::Authentication).summary,
+        CheckSummary::SkippedEarlierStepFailed
+    );
+    assert_eq!(report.verdict(), DiagnosticVerdict::Failed);
+}
+
+fn connect_failure_report(message: &'static str) -> DiagnosticReport {
+    let (_listener, port) = listening_port();
+    let behavior = Arc::new(Behavior {
+        connect_error: Some(match message {
+            "tls_test" => || DbError::connection_failed("database \"tls_test\" does not exist"),
+            _ => || {
+                DbError::connection_failed(
+                    "Database or user does not exist: database \"orders\" does not exist",
+                )
+            },
+        }),
+        ..Behavior::default()
+    });
+
+    run(input(postgres_profile(port), &behavior, 0))
+}
+
+#[test]
+fn a_database_named_like_a_tls_term_is_not_a_tls_failure() {
+    let report = connect_failure_report("tls_test");
+
+    assert_ne!(
+        check(&report, DiagnosticStep::Tls).outcome,
+        CheckOutcome::Failed
+    );
+    let authentication = check(&report, DiagnosticStep::Authentication);
+    assert_eq!(
+        authentication.suggested_fix,
+        Some(SuggestedFix::CheckDatabaseName)
+    );
+}
+
+#[test]
+fn tls_wording_in_the_message_still_fails_the_tls_step() {
+    for message in [
+        "SSL error: certificate verify failed",
+        "tls handshake eof",
+        "server does not support SSL, but SSL was required (sslmode=require)",
+        "self-signed certificate in certificate chain",
+    ] {
+        let (_listener, port) = listening_port();
+        let behavior = Arc::new(Behavior {
+            connect_error: Some(match message {
+                "SSL error: certificate verify failed" => {
+                    || DbError::connection_failed("SSL error: certificate verify failed")
+                }
+                "tls handshake eof" => || DbError::connection_failed("tls handshake eof"),
+                "self-signed certificate in certificate chain" => {
+                    || DbError::connection_failed("self-signed certificate in certificate chain")
+                }
+                _ => || {
+                    DbError::connection_failed(
+                        "server does not support SSL, but SSL was required (sslmode=require)",
+                    )
+                },
+            }),
+            ..Behavior::default()
+        });
+
+        let report = run(input(postgres_profile(port), &behavior, 0));
+
+        assert_eq!(
+            check(&report, DiagnosticStep::Tls).outcome,
+            CheckOutcome::Failed,
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn the_formatter_prefix_does_not_hide_a_missing_database() {
+    let report = connect_failure_report("prefixed");
+
+    let authentication = check(&report, DiagnosticStep::Authentication);
+    assert_eq!(
+        authentication.suggested_fix,
+        Some(SuggestedFix::CheckDatabaseName)
+    );
+}
+
+#[test]
+fn a_missing_database_file_is_reported_and_never_created() {
+    let scratch = ScratchDir::new();
+    let missing = scratch.0.join("absent.db");
+    let behavior = Arc::new(Behavior::default());
+    let profile = ConnectionProfile::new(
+        "local",
+        DbConfig::SQLite {
+            path: missing.clone(),
+            connection_id: None,
+        },
+    );
+
+    let report = run(input(profile, &behavior, 0));
+
+    let configuration = check(&report, DiagnosticStep::Configuration);
+    assert_eq!(configuration.outcome, CheckOutcome::Failed);
+    assert_eq!(
+        configuration.suggested_fix,
+        Some(SuggestedFix::CheckConfiguration)
+    );
+    assert!(matches!(
+        &configuration.summary,
+        CheckSummary::Error { message } if message.contains("absent.db")
+    ));
+    assert_eq!(behavior.connects.load(Ordering::SeqCst), 0);
+    assert!(!missing.exists());
+}
+
+#[test]
+fn an_existing_database_file_still_connects() {
+    let scratch = ScratchDir::new();
+    let file = scratch.0.join("present.db");
+    std::fs::write(&file, b"").expect("create the database file");
+    let behavior = Arc::new(Behavior::default());
+    let profile = ConnectionProfile::new(
+        "local",
+        DbConfig::SQLite {
+            path: file,
+            connection_id: None,
+        },
+    );
+
+    let report = run(input(profile, &behavior, 0));
+
+    assert_eq!(report.verdict(), DiagnosticVerdict::Passed);
+    assert_eq!(behavior.connects.load(Ordering::SeqCst), 1);
+}
+
+struct SignedOutProvider {
+    logins: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl dbflux_core::auth::DynAuthProvider for SignedOutProvider {
+    fn provider_id(&self) -> &str {
+        "signed-out"
+    }
+
+    fn display_name(&self) -> &str {
+        "Corp SSO"
+    }
+
+    fn form_def(&self) -> &dbflux_core::auth::AuthFormDef {
+        static FORM: std::sync::OnceLock<dbflux_core::auth::AuthFormDef> =
+            std::sync::OnceLock::new();
+        FORM.get_or_init(|| dbflux_core::auth::AuthFormDef { tabs: vec![] })
+    }
+
+    async fn validate_session(
+        &self,
+        _profile: &dbflux_core::AuthProfile,
+    ) -> Result<dbflux_core::auth::AuthSessionState, DbError> {
+        Ok(dbflux_core::auth::AuthSessionState::LoginRequired)
+    }
+
+    async fn login(
+        &self,
+        profile: &dbflux_core::AuthProfile,
+        _url_callback: dbflux_core::auth::UrlCallback,
+    ) -> Result<dbflux_core::auth::AuthSession, DbError> {
+        self.logins.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(dbflux_core::auth::AuthSession {
+            provider_id: "signed-out".to_string(),
+            profile_id: profile.id,
+            expires_at: None,
+            data: None,
+        })
+    }
+
+    async fn resolve_credentials(
+        &self,
+        _profile: &dbflux_core::AuthProfile,
+    ) -> Result<dbflux_core::auth::ResolvedCredentials, DbError> {
+        Ok(dbflux_core::auth::ResolvedCredentials::default())
+    }
+}
+
+struct DirectAccess;
+
+#[async_trait::async_trait]
+impl dbflux_core::access::AccessManager for DirectAccess {
+    async fn open(
+        &self,
+        _kind: &dbflux_core::access::AccessKind,
+        _host: &str,
+        _port: u16,
+    ) -> Result<dbflux_core::access::AccessHandle, DbError> {
+        Ok(dbflux_core::access::AccessHandle::direct())
+    }
+}
+
+#[test]
+fn an_interactive_sign_in_is_never_started_and_fails_authentication() {
+    let (_listener, port) = listening_port();
+    let logins = Arc::new(AtomicUsize::new(0));
+    let profile = postgres_profile(port);
+    let behavior = Arc::new(Behavior::default());
+    let mut diagnostics_input = input(profile.clone(), &behavior, 0);
+    diagnostics_input.pipeline = Ok(Some(dbflux_core::PipelineInput {
+        profile,
+        auth_provider: Some(Box::new(SignedOutProvider {
+            logins: logins.clone(),
+        })),
+        auth_profile: Some(dbflux_core::AuthProfile::new(
+            "corp",
+            "signed-out",
+            Default::default(),
+        )),
+        database_auth: None,
+        generated_password: None,
+        resolver: dbflux_core::values::CompositeValueResolver::new(Arc::new(
+            dbflux_core::values::ValueCache::new(Duration::from_secs(60)),
+        )),
+        access_manager: Arc::new(DirectAccess),
+        cancel: CancelToken::new(),
+    }));
+
+    let started = std::time::Instant::now();
+    let report = run(diagnostics_input);
+
+    assert_eq!(logins.load(Ordering::SeqCst), 0, "no login was started");
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    let authentication = check(&report, DiagnosticStep::Authentication);
+    assert_eq!(authentication.outcome, CheckOutcome::Failed);
+    assert!(
+        matches!(&authentication.summary, CheckSummary::Error { message } if message.contains("Corp SSO") && message.contains("sign in")),
+        "{:?}",
+        authentication.summary
+    );
+    assert_eq!(
+        check(&report, DiagnosticStep::SafeQuery).outcome,
+        CheckOutcome::Skipped
+    );
+    assert_eq!(behavior.connects.load(Ordering::SeqCst), 0);
 }

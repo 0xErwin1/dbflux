@@ -76,17 +76,17 @@ pub(super) struct ConnectFailure {
 impl ConnectFailure {
     /// A TLS or certificate problem, recognised from the driver's message
     /// because drivers report them through the general connection error.
+    /// Quoted text is skipped (a database may be named `tls_test`) and the
+    /// markers are whole words.
     fn is_tls(&self) -> bool {
-        const MARKERS: [&str; 6] = [
-            "tls",
-            "ssl",
-            "certificate",
-            "x509",
-            "self signed",
-            "self-signed",
-        ];
+        const MARKERS: [&str; 5] = ["tls", "ssl", "sslmode", "x509", "certificate"];
         let message = self.error.to_string().to_lowercase();
-        MARKERS.iter().any(|marker| message.contains(marker))
+        let words = unquoted_words(&message);
+
+        words.iter().any(|word| MARKERS.contains(&word.as_str()))
+            || words.windows(2).any(
+                |pair| matches!(pair, [first, second] if first == "self" && second == "signed"),
+            )
     }
 
     /// The server got past sign-in far enough to say the database is missing.
@@ -109,12 +109,20 @@ impl ConnectFailure {
         MARKERS.iter().any(|marker| message.contains(marker))
     }
 
-    /// The server's answer names a missing database, not a missing user.
+    /// The server's answer names a missing database, not a missing user. The
+    /// PostgreSQL formatter prefixes it with "Database or user does not
+    /// exist", so the specific phrase decides before the generic words do.
     fn names_missing_database(&self) -> bool {
         let message = self.error.to_string().to_lowercase();
-        let names_database = (message.contains("database") && message.contains("does not exist"))
-            || message.contains("unknown database");
-        names_database && !message.contains("user") && !message.contains("role")
+
+        if message.contains("unknown database") || names_quoted_missing_database(&message) {
+            return true;
+        }
+
+        message.contains("database")
+            && message.contains("does not exist")
+            && !message.contains("user")
+            && !message.contains("role")
     }
 
     /// `reachable` is whether the network step already reached the endpoint:
@@ -137,6 +145,60 @@ impl ConnectFailure {
             _ => SuggestedFix::CheckCredentials,
         }
     }
+}
+
+/// The words of `message` outside quotes, so a database or user named like a
+/// keyword does not read as one. Underscores stay inside a word. A quote that
+/// never closes, or an apostrophe inside a word ("doesn't"), is plain text.
+fn unquoted_words(message: &str) -> Vec<String> {
+    let mut outside = String::new();
+    let mut previous: Option<char> = None;
+    let mut characters = message.char_indices();
+
+    while let Some((index, character)) = characters.next() {
+        let opens = match character {
+            '"' => true,
+            '\'' => previous.is_none_or(|before| !before.is_alphanumeric()),
+            _ => false,
+        };
+        let closing = opens
+            .then(|| message[index + 1..].find(character))
+            .flatten();
+
+        match closing {
+            Some(offset) => {
+                outside.push(' ');
+                let skip_to = index + 1 + offset + 1;
+                while characters
+                    .clone()
+                    .next()
+                    .is_some_and(|(next, _)| next < skip_to)
+                {
+                    characters.next();
+                }
+                previous = Some(' ');
+            }
+            None => {
+                outside.push(character);
+                previous = Some(character);
+            }
+        }
+    }
+
+    outside
+        .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `database "name" does not exist`, the server's own phrase.
+fn names_quoted_missing_database(message: &str) -> bool {
+    message.match_indices("database \"").any(|(index, phrase)| {
+        let rest = &message[index + phrase.len()..];
+        rest.split_once('"')
+            .is_some_and(|(_, after)| after.starts_with(" does not exist"))
+    })
 }
 
 fn error_result(

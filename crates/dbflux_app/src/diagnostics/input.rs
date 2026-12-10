@@ -9,6 +9,21 @@ use dbflux_core::{ConnectionProfile, DbDriver, PipelineInput};
 pub struct AccessEndpoint {
     pub host: String,
     pub port: u16,
+    pub kind: AccessEndpointKind,
+}
+
+/// What the endpoint is, with the data the run needs to decide whether DBFlux
+/// dials it and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessEndpointKind {
+    /// An SSH server. `config_alias` is set when `host` and `port` are
+    /// placeholders and the SSH config entry of that name says where to dial.
+    Ssh { config_alias: Option<String> },
+    /// A proxy, with the rules that make a connection skip it.
+    Proxy {
+        enabled: bool,
+        no_proxy: Option<String>,
+    },
 }
 
 /// Everything a run needs, prepared on the foreground the way Test Connection

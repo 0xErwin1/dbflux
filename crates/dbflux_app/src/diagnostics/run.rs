@@ -11,10 +11,12 @@ use dbflux_core::{
 
 use super::access::{AccessRequest, PipelineRun, open_access, run_pipeline_deferred};
 use super::cancellable::{Interrupted, run_cancellable};
-use super::config::{access_kind_of, validate_profile};
+use super::config::{access_kind_of, missing_database_file, validate_profile};
 use super::network::{connect_first_reachable, resolve_with_timeout};
 use super::session::{ConnectFailure, SessionFacts};
-use super::{AccessEndpoint, DiagnosticProgress, DiagnosticsInput, RunSettings};
+use super::{
+    AccessEndpoint, AccessEndpointKind, DiagnosticProgress, DiagnosticsInput, RunSettings,
+};
 
 /// Why the remaining steps are skipped after a failure.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,28 @@ pub(super) struct Run {
     pub(super) reachable: bool,
     /// A blocking step was abandoned because the run was stopped.
     interrupted: bool,
+    /// A helper thread could not start or died during the current step.
+    worker_lost: bool,
+}
+
+/// Where DBFlux itself dials first.
+enum DialTarget {
+    /// The SSH or proxy server in front of the database.
+    AccessServer {
+        host: String,
+        port: u16,
+        note: String,
+    },
+    /// The database host, directly.
+    Database {
+        host: String,
+        port: u16,
+        note: Option<String>,
+    },
+    /// Nothing to resolve or dial; the detail says why.
+    NotApplicable(String),
+    /// The target could not be worked out.
+    Unresolvable(String),
 }
 
 /// The report row of a step the user's Stop kept from finishing.
@@ -91,6 +115,14 @@ pub(super) fn run(
 
             if run.interrupted {
                 cancelled_result(step)
+            } else if run.worker_lost && result.outcome != CheckOutcome::Failed {
+                run.worker_lost = false;
+                Run::failed(
+                    step,
+                    "This check stopped unexpectedly before it could answer.",
+                    SuggestedFix::RetryLater,
+                )
+                .with_duration(step_started.elapsed())
             } else if matches!(
                 result.outcome,
                 CheckOutcome::Skipped | CheckOutcome::NotSupported
@@ -150,13 +182,15 @@ impl Run {
             session_facts: None,
             reachable: false,
             interrupted: false,
+            worker_lost: false,
         }
     }
 
     /// Records why a blocking step ended without a value.
     pub(super) fn note_interrupted(&mut self, interrupted: Interrupted) {
-        if interrupted == Interrupted::Cancelled {
-            self.interrupted = true;
+        match interrupted {
+            Interrupted::Cancelled => self.interrupted = true,
+            Interrupted::WorkerLost => self.worker_lost = true,
         }
     }
 
@@ -244,6 +278,10 @@ impl Run {
             return Self::failed(step, message, fix);
         }
 
+        if let Some((message, fix)) = missing_database_file(&self.profile) {
+            return Self::failed(step, message, fix);
+        }
+
         if let Err(message) = &self.password {
             return Self::failed(step, message.clone(), SuggestedFix::CheckCredentials);
         }
@@ -322,29 +360,19 @@ impl Run {
         let step = DiagnosticStep::Dns;
         let mut details = Vec::new();
 
-        let target = match &self.access_endpoint {
-            Some(endpoint) => {
-                details.push(format!(
-                    "DBFlux connects to {}; the database host is resolved remotely by it.",
-                    endpoint.host
-                ));
-                Some((endpoint.host.clone(), endpoint.port))
+        let (host, port) = match self.dial_target() {
+            DialTarget::AccessServer { host, port, note } => {
+                details.push(note);
+                (host, port)
             }
-            None if self.uses_remote_access() => {
-                return Self::not_applicable(
-                    step,
-                    "The database host is resolved remotely by the access method.",
-                );
+            DialTarget::Database { host, port, note } => {
+                details.extend(note);
+                (host, port)
             }
-            None => self
-                .effective_profile()
-                .config
-                .host_port()
-                .map(|(host, port)| (host.to_string(), port)),
-        };
-
-        let Some((host, port)) = target else {
-            return Self::not_applicable(step, "This profile has no network host to resolve.");
+            DialTarget::NotApplicable(detail) => return Self::not_applicable(step, &detail),
+            DialTarget::Unresolvable(message) => {
+                return Self::failed(step, message, SuggestedFix::CheckTunnelAndProxy);
+            }
         };
 
         let timeout = self.settings.dns_timeout;
@@ -380,6 +408,95 @@ impl Run {
                 Self::failed(step, message, SuggestedFix::CheckHostName).with_details(details)
             }
         }
+    }
+
+    /// Where the first connection goes: the SSH or proxy server when the
+    /// profile is tunnelled, as the connect path does, otherwise the database
+    /// host. A proxy the connect path skips (disabled, or `no_proxy` matching
+    /// the database host) is not the target.
+    fn dial_target(&self) -> DialTarget {
+        let database = self
+            .effective_profile()
+            .config
+            .host_port()
+            .map(|(host, port)| (host.to_string(), port));
+
+        let Some(endpoint) = &self.access_endpoint else {
+            if self.uses_remote_access() {
+                return DialTarget::NotApplicable(
+                    "The database host is resolved remotely by the access method.".to_string(),
+                );
+            }
+            return Self::direct_target(database, None);
+        };
+
+        if let AccessEndpointKind::Proxy { enabled, no_proxy } = &endpoint.kind {
+            let matched =
+                database
+                    .as_ref()
+                    .zip(no_proxy.as_deref())
+                    .is_some_and(|((host, _), patterns)| {
+                        dbflux_core::host_matches_no_proxy(host, patterns)
+                    });
+
+            if !enabled || matched {
+                let reason = if *enabled {
+                    "The proxy is skipped for this host (no_proxy)."
+                } else {
+                    "The proxy is disabled, so DBFlux connects directly."
+                };
+                return Self::direct_target(database, Some(reason.to_string()));
+            }
+        }
+
+        match self.endpoint_address(endpoint) {
+            Ok((host, port)) => {
+                let note = format!(
+                    "DBFlux connects to {host}; the database host is resolved remotely by it."
+                );
+                DialTarget::AccessServer { host, port, note }
+            }
+            Err(message) => DialTarget::Unresolvable(message),
+        }
+    }
+
+    fn direct_target(database: Option<(String, u16)>, note: Option<String>) -> DialTarget {
+        match database {
+            None => DialTarget::NotApplicable(
+                "This profile has no network host to resolve.".to_string(),
+            ),
+            Some((host, _)) if host.starts_with('/') => DialTarget::NotApplicable(format!(
+                "{host} is a Unix socket directory, not a network host: there is nothing to resolve or dial."
+            )),
+            Some((host, port)) => DialTarget::Database { host, port, note },
+        }
+    }
+
+    /// The host and port DBFlux dials for `endpoint`. An SSH server picked by
+    /// an SSH config alias is dialled where that entry says, as the tunnel
+    /// does; the stored host and port are placeholders then.
+    fn endpoint_address(&self, endpoint: &AccessEndpoint) -> Result<(String, u16), String> {
+        let AccessEndpointKind::Ssh {
+            config_alias: Some(alias),
+        } = &endpoint.kind
+        else {
+            return Ok((endpoint.host.clone(), endpoint.port));
+        };
+
+        let config = dbflux_core::SshTunnelConfig {
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+            user: String::new(),
+            auth_method: Default::default(),
+            ssh_config_host: Some(alias.clone()),
+        };
+        let resolved = match &self.settings.ssh_home {
+            Some(home) => dbflux_ssh::resolve_for_dial_in(&config, "diagnostics", home),
+            None => dbflux_ssh::resolve_for_dial(&config),
+        }
+        .map_err(|error| error.to_string())?;
+
+        Ok((resolved.host, resolved.port))
     }
 
     pub(super) fn uses_remote_access(&self) -> bool {
@@ -470,7 +587,11 @@ impl Run {
         };
 
         if addresses.is_empty() {
-            return Self::not_applicable(step, "This profile has no network address to reach.");
+            let detail = match self.dial_target() {
+                DialTarget::NotApplicable(detail) => detail,
+                _ => "This profile has no network address to reach.".to_string(),
+            };
+            return Self::not_applicable(step, &detail);
         }
 
         let timeout = self.settings.reachability_timeout;
