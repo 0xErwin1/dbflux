@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The harness the daemon acceptance tests share: one real `dbflux-server daemon`.
 //!
 //! These tests start the real binary, with its own `dbflux.db` and its own agent

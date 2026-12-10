@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The daemon stops when a unit or an operator stops it (C3, C11).
 //!
 //! A daemon that is killed leaves two things behind: an audit trail that says

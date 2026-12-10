@@ -49,7 +49,15 @@ impl ServerCommand {
     /// Runs the invocation and returns the process exit code.
     pub fn run(self) -> i32 {
         match self {
+            #[cfg(unix)]
             Self::Daemon(arguments) => crate::daemon::run_and_report(arguments),
+            #[cfg(not(unix))]
+            Self::Daemon(_) => {
+                eprintln!(
+                    "dbflux-server daemon requires a unix system: the agent socket is a unix domain socket"
+                );
+                1
+            }
             #[cfg(feature = "mcp")]
             Self::Mcp(arguments) => crate::run_headless(Command::Mcp(arguments)),
             Self::Query(arguments) => crate::run_headless(Command::Query(arguments)),
