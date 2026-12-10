@@ -3,9 +3,10 @@
 //! Parsing and command execution belong to `dbflux_cli`, which owns the argument
 //! shapes and runs `query`, `run`, `export` and `mcp` without a window. This
 //! crate gives them a binary of their own, so a server or a container image never
-//! links GPUI, a display server or a font stack, and it adds the one command the
-//! desktop binary has no use for: the long-lived daemon. The dependency contract
-//! is checked by `scripts/lint.py server-deps`.
+//! links GPUI, a display server or a font stack, and it adds the commands the
+//! desktop binary has no use for: the long-lived daemon and the encrypted
+//! secret store's management commands, both of which require a unix system. The
+//! dependency contract is checked by `scripts/lint.py server-deps`.
 
 pub mod args;
 

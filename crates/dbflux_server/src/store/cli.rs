@@ -72,18 +72,32 @@ fn set(arguments: &StoreSetArgs) -> Result<(), StoreError> {
     let unlocked = Store::unlock(&arguments.store, &Passphrase::new(passphrase.to_vec()))?;
 
     let secret = match arguments.fd {
-        Some(fd) => tty::read_secret_from_fd(fd)?.to_vec(),
-        None => read_sensitive_line("Secret: ")?.to_vec(),
+        Some(file_descriptor) => tty::read_secret_from_fd(file_descriptor)?,
+        None => read_sensitive_line("Secret: ")?,
     };
-    let secret = String::from_utf8(secret.to_vec()).map_err(|_| StoreError::InvalidEntry {
-        reason: "the secret is not valid UTF-8".to_string(),
-    })?;
+    let secret = secret_string(secret)?;
 
-    unlocked.set(
-        &arguments.profile,
-        &arguments.name,
-        &SecretString::from(secret),
-    )
+    unlocked.set(&arguments.profile, &arguments.name, &secret)
+}
+
+/// Moves the secret the reader returned into the [`SecretString`] the store
+/// seals, with no plain copy in between (C11).
+///
+/// The bytes stay in zeroizing memory from the read to the seal: the reader
+/// returns a zeroizing buffer, [`String::from_utf8`] reuses that buffer's
+/// allocation instead of copying it, and the [`SecretString`] the string moves
+/// into zeroizes it on drop. An invalid secret is refused by handing its bytes
+/// back to a zeroizing buffer, so not even the refusal leaks them.
+fn secret_string(mut secret: zeroize::Zeroizing<Vec<u8>>) -> Result<SecretString, StoreError> {
+    match String::from_utf8(std::mem::take(&mut *secret)) {
+        Ok(text) => Ok(SecretString::from(text)),
+        Err(error) => {
+            let _invalid = zeroize::Zeroizing::new(error.into_bytes());
+            Err(StoreError::InvalidEntry {
+                reason: "the secret is not valid UTF-8".to_string(),
+            })
+        }
+    }
 }
 
 /// Prompts and reads one sensitive line, without echo.

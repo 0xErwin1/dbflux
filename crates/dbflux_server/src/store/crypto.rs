@@ -3,6 +3,7 @@
 
 use argon2::Algorithm;
 use argon2::Argon2;
+use argon2::Block;
 use argon2::Params;
 use argon2::Version;
 use chacha20poly1305::ChaCha20Poly1305;
@@ -36,11 +37,26 @@ pub(super) fn derive_keys(
                 reason: error.to_string(),
             }
         })?;
+    // Read before the params move into the Argon2 instance: it sizes the
+    // workspace below.
+    let block_count = argon_params.block_count();
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
 
     let mut output = Zeroizing::new([0u8; 64]);
+
+    // The workspace is the KDF's working memory, and every block of it holds
+    // state derived from the passphrase. argon2's `zeroize` feature clears the
+    // hashes the crate owns, not this memory, so the daemon owns the blocks
+    // itself and zeroes them on drop (C11): the tens of megabytes the
+    // derivation touched do not outlive it as readable freed memory.
+    let mut workspace = Zeroizing::new(vec![Block::default(); block_count]);
     argon
-        .hash_password_into(passphrase.as_bytes(), salt, output.as_mut())
+        .hash_password_into_with_memory(
+            passphrase.as_bytes(),
+            salt,
+            output.as_mut(),
+            &mut *workspace,
+        )
         .map_err(|error| StoreError::Kdf {
             reason: error.to_string(),
         })?;
