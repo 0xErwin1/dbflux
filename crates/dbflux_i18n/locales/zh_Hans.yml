@@ -6935,6 +6935,7 @@ connection_diagnostics:
   footnote: "“不支持”和“跳过”不会使报告失败。复制为 Markdown 时，密码、令牌和 URI 中的凭据会被替换为 [REDACTED]。"
   error:
     interrupted: "诊断意外中止"
+    password_unreadable: "无法从系统密钥环读取已保存的密码（密钥环可能已锁定）。请解锁密钥环或输入密码，然后重新运行诊断。"
   label:
     title: "连接诊断"
     profile: "配置"
@@ -6967,8 +6968,9 @@ connection_diagnostics:
     skipped: "已跳过"
   verdict:
     passed: "通过"
-    degraded: "降级"
+    degraded: "需要注意"
     failed: "失败"
+    stopped: "已停止"
   summary:
     unknown: "未知"
     configuration_valid: "配置有效"

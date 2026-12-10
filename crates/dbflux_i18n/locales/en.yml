@@ -6937,6 +6937,7 @@ connection_diagnostics:
   footnote: "Not supported and Skipped never fail a report. Copy as Markdown replaces passwords, tokens and credentials in URIs with [REDACTED]."
   error:
     interrupted: "Diagnostics stopped unexpectedly"
+    password_unreadable: "The saved password could not be read from the system keyring (it may be locked). Unlock it or type the password, then run the diagnostic again."
   label:
     title: "Connection diagnostics"
     profile: "Profile"
@@ -6971,6 +6972,7 @@ connection_diagnostics:
     passed: "Passed"
     degraded: "Degraded"
     failed: "Failed"
+    stopped: "Stopped"
   summary:
     unknown: "unknown"
     configuration_valid: "Configuration is valid"

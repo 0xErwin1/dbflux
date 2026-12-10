@@ -12,13 +12,16 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-use std::sync::mpsc::{self, TryRecvError};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use dbflux_app::diagnostics::{DiagnosticProgress, cancelled_result, run_diagnostics};
 use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
-    CancelToken, CheckResult, DiagnosticReport, DiagnosticStep, DiagnosticVerdict, LogErr,
+    CancelToken, CheckResult, ConnectionProfile, DbDriver, DiagnosticReport, DiagnosticStep,
+    DiagnosticVerdict, LogErr,
 };
 use dbflux_ui_base::toast::Toast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -26,13 +29,13 @@ use gpui::{ClipboardItem, Context, Task, Window};
 
 pub(crate) use text::UiReportText;
 
-use super::{ActiveTab, ConnectionManagerWindow, DeferredAction, FormFocus};
+use super::{ActiveTab, ConnectionManagerWindow, DeferredAction, FormFocus, StoredPassword};
 
 /// How often the foreground drains the progress channel while a run is live.
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// What the worker sends to the foreground.
-enum RunMessage {
+pub(super) enum RunMessage {
     Progress(DiagnosticProgress),
     Finished(DiagnosticReport),
 }
@@ -45,6 +48,9 @@ pub(super) struct RunningDiagnostics {
     finished: Vec<CheckResult>,
     current: Option<DiagnosticStep>,
     started: Instant,
+    /// What the worker has sent and the foreground has not applied yet. Stop
+    /// drains it so results that were already sent are not lost.
+    inbox: Rc<Receiver<RunMessage>>,
 }
 
 impl RunningDiagnostics {
@@ -78,18 +84,14 @@ impl RunningDiagnostics {
     }
 }
 
-/// A run that ended, completely or stopped by the user.
-pub(super) struct FinishedDiagnostics {
-    report: DiagnosticReport,
-    stopped: bool,
-}
-
 #[derive(Default)]
 enum DiagnosticsPhase {
     #[default]
     Idle,
     Running(RunningDiagnostics),
-    Finished(FinishedDiagnostics),
+    /// A run that ended. A stopped run is recognised by its report
+    /// ([`DiagnosticVerdict::Stopped`]).
+    Finished(DiagnosticReport),
 }
 
 /// What the tab trigger shows beside its label.
@@ -109,6 +111,16 @@ pub(super) struct DiagnosticsState {
     task: Option<Task<()>>,
 }
 
+impl Drop for DiagnosticsState {
+    /// A run must not outlive the window that shows it: the worker checks the
+    /// token between steps, and nobody is left to read what it finds.
+    fn drop(&mut self) {
+        if let DiagnosticsPhase::Running(running) = &self.phase {
+            running.cancel.cancel();
+        }
+    }
+}
+
 impl DiagnosticsState {
     pub(super) fn is_running(&self) -> bool {
         matches!(self.phase, DiagnosticsPhase::Running(_))
@@ -116,7 +128,7 @@ impl DiagnosticsState {
 
     pub(super) fn report(&self) -> Option<&DiagnosticReport> {
         match &self.phase {
-            DiagnosticsPhase::Finished(finished) => Some(&finished.report),
+            DiagnosticsPhase::Finished(report) => Some(report),
             _ => None,
         }
     }
@@ -130,7 +142,7 @@ impl DiagnosticsState {
                 let counts = report.counts();
                 Some(TabBadge::Attention(counts.warning + counts.limited))
             }
-            DiagnosticVerdict::Passed => None,
+            DiagnosticVerdict::Passed | DiagnosticVerdict::Stopped => None,
         }
     }
 
@@ -146,13 +158,24 @@ impl DiagnosticsState {
     }
 
     #[cfg(test)]
-    pub(super) fn show_report(&mut self, report: DiagnosticReport, stopped: bool) {
-        self.phase = DiagnosticsPhase::Finished(FinishedDiagnostics { report, stopped });
+    pub(super) fn show_report(&mut self, report: DiagnosticReport) {
+        self.phase = DiagnosticsPhase::Finished(report);
     }
 
     #[cfg(test)]
     pub(super) fn show_running(&mut self, profile_name: &str) -> CancelToken {
+        self.show_running_with_inbox(profile_name).0
+    }
+
+    /// Like [`Self::show_running`], and hands back the sending end of the
+    /// run's inbox, so a test can play the worker.
+    #[cfg(test)]
+    pub(super) fn show_running_with_inbox(
+        &mut self,
+        profile_name: &str,
+    ) -> (CancelToken, Sender<RunMessage>) {
         let cancel = CancelToken::new();
+        let (sender, receiver) = mpsc::channel();
         self.phase = DiagnosticsPhase::Running(RunningDiagnostics {
             profile_name: profile_name.to_string(),
             driver_name: String::new(),
@@ -160,8 +183,9 @@ impl DiagnosticsState {
             finished: Vec::new(),
             current: None,
             started: Instant::now(),
+            inbox: Rc::new(receiver),
         });
-        cancel
+        (cancel, sender)
     }
 }
 
@@ -190,40 +214,23 @@ impl ConnectionManagerWindow {
             return;
         }
 
-        self.apply_pending_auth_profile(window, cx);
-        self.apply_pending_ssm_auth_profile();
-
-        if !self.validate_form(false, cx) {
-            cx.notify();
-            return;
-        }
-
-        let Some(profile) = self.build_profile(cx) else {
-            self.validation_errors = vec![dbflux_i18n::t!("form.error.build_profile_failed")];
-            cx.notify();
+        let Some(prepared) = self.prepare_diagnostics(window, cx) else {
             return;
         };
-
-        let Some(driver) = self.form.selected_driver.clone() else {
-            self.validation_errors = vec![dbflux_i18n::t!("form.validation.no_driver_selected")];
-            cx.notify();
-            return;
-        };
-
-        let password = self.form.input_password.read(cx).value().to_string();
-        let password = (!password.is_empty()).then(|| SecretString::from(password));
-        let ssh_secret = self.get_ssh_secret(cx).map(SecretString::from);
 
         let cancel = CancelToken::new();
-        let profile_name = profile.name.clone();
-        let driver_name = driver.metadata().display_name.to_string();
+        let profile_name = prepared.profile.name.clone();
+        let driver_name = prepared.driver.metadata().display_name.to_string();
         let input = self.app_state.read(cx).prepare_diagnostics_input(
-            profile,
-            driver,
-            Ok(password),
-            ssh_secret,
+            prepared.profile,
+            prepared.driver,
+            prepared.password,
+            prepared.ssh_secret,
             cancel.clone(),
         );
+
+        let (sender, receiver) = mpsc::channel::<RunMessage>();
+        let inbox = Rc::new(receiver);
 
         self.validation_errors.clear();
         self.active_tab = ActiveTab::Diagnostics;
@@ -235,61 +242,104 @@ impl ConnectionManagerWindow {
             finished: Vec::new(),
             current: None,
             started: Instant::now(),
+            inbox: inbox.clone(),
         });
 
-        let (sender, receiver) = mpsc::channel::<RunMessage>();
-        let worker = cx.background_executor().spawn({
-            let cancel = cancel.clone();
-            async move {
-                let progress_sender = sender.clone();
-                let report = run_diagnostics(input, &cancel, move |progress| {
-                    progress_sender
-                        .send(RunMessage::Progress(progress))
-                        .log_err();
-                });
-                sender.send(RunMessage::Finished(report)).log_err();
-            }
-        });
+        let worker = spawn_diagnostics_worker(input, cancel.clone(), sender, cx);
+        self.diagnostics.task = Some(self.follow_diagnostics(worker, inbox, cancel, cx));
 
-        self.diagnostics.task = Some(cx.spawn(async move |this, cx| {
+        cx.notify();
+    }
+
+    /// Applies what the form needs before a run (pending profile pickers,
+    /// validation) and collects the profile, the driver and the credentials
+    /// the form already holds in memory. Nothing here reads the keyring: the
+    /// tunnel and proxy credentials are read by the run itself, on its own
+    /// thread.
+    fn prepare_diagnostics(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PreparedDiagnostics> {
+        self.apply_pending_auth_profile(window, cx);
+        self.apply_pending_ssm_auth_profile();
+
+        if !self.validate_form(false, cx) {
+            cx.notify();
+            return None;
+        }
+
+        let Some(profile) = self.build_profile(cx) else {
+            self.validation_errors = vec![dbflux_i18n::t!("form.error.build_profile_failed")];
+            cx.notify();
+            return None;
+        };
+
+        let Some(driver) = self.form.selected_driver.clone() else {
+            self.validation_errors = vec![dbflux_i18n::t!("form.validation.no_driver_selected")];
+            cx.notify();
+            return None;
+        };
+
+        let password = self.diagnostics_password(&profile, &driver, cx);
+        let ssh_secret = self.get_ssh_secret(cx).map(SecretString::from);
+
+        Some(PreparedDiagnostics {
+            profile,
+            driver,
+            password,
+            ssh_secret,
+        })
+    }
+
+    /// The password the run signs in with: what the field holds, else none.
+    /// A saved password the keyring refused to give back is not "no
+    /// password": it reaches the run as an error, so Configuration fails on
+    /// the real cause instead of Authentication failing without it. A
+    /// password typed into the field replaces the unreadable one.
+    fn diagnostics_password(
+        &self,
+        profile: &ConnectionProfile,
+        driver: &Arc<dyn DbDriver>,
+        cx: &Context<Self>,
+    ) -> Result<Option<SecretString>, String> {
+        let entered = self.form.input_password.read(cx).value().to_string();
+
+        if !entered.is_empty() {
+            return Ok(Some(SecretString::from(entered)));
+        }
+
+        if self.form.stored_password == StoredPassword::Unreadable
+            && driver.requires_password()
+            && dbflux_core::password_lives_in_keyring(profile)
+        {
+            return Err(dbflux_i18n::t!(
+                "connection_diagnostics.error.password_unreadable"
+            ));
+        }
+
+        Ok(None)
+    }
+
+    /// Follows the worker's progress on the foreground: rows update live, and
+    /// the run is cancelled if the window goes away first.
+    fn follow_diagnostics(
+        &self,
+        worker: Task<()>,
+        inbox: Rc<Receiver<RunMessage>>,
+        cancel: CancelToken,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
             let _worker = worker;
 
             loop {
-                let mut messages = Vec::new();
-                let mut disconnected = false;
-
-                loop {
-                    match receiver.try_recv() {
-                        Ok(message) => messages.push(message),
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-
-                let window_open = this
-                    .update(cx, |this, cx| {
-                        for message in messages {
-                            match message {
-                                RunMessage::Progress(progress) => {
-                                    this.apply_diagnostic_progress(progress, cx)
-                                }
-                                RunMessage::Finished(report) => this.finish_diagnostics(report, cx),
-                            }
-                        }
-
-                        if disconnected {
-                            this.fail_interrupted_diagnostics(cx);
-                        }
-                    })
-                    .is_ok();
-
-                if !window_open {
+                let Ok(disconnected) =
+                    this.update(cx, |this, cx| this.pump_diagnostics(&inbox, cx))
+                else {
                     cancel.cancel();
                     return;
-                }
+                };
 
                 if disconnected {
                     return;
@@ -297,9 +347,35 @@ impl ConnectionManagerWindow {
 
                 cx.background_executor().timer(PROGRESS_POLL_INTERVAL).await;
             }
-        }));
+        })
+    }
 
-        cx.notify();
+    /// Applies everything the worker has sent. True when the worker is gone.
+    fn pump_diagnostics(&mut self, inbox: &Receiver<RunMessage>, cx: &mut Context<Self>) -> bool {
+        let disconnected = self.apply_pending_run_messages(inbox, cx);
+
+        if disconnected {
+            self.fail_interrupted_diagnostics(cx);
+        }
+
+        disconnected
+    }
+
+    fn apply_pending_run_messages(
+        &mut self,
+        inbox: &Receiver<RunMessage>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (messages, disconnected) = drain_run_messages(inbox);
+
+        for message in messages {
+            match message {
+                RunMessage::Progress(progress) => self.apply_diagnostic_progress(progress, cx),
+                RunMessage::Finished(report) => self.finish_diagnostics(report, cx),
+            }
+        }
+
+        disconnected
     }
 
     fn apply_diagnostic_progress(&mut self, progress: DiagnosticProgress, cx: &mut Context<Self>) {
@@ -319,13 +395,11 @@ impl ConnectionManagerWindow {
     }
 
     fn finish_diagnostics(&mut self, report: DiagnosticReport, cx: &mut Context<Self>) {
-        let DiagnosticsPhase::Running(running) = &self.diagnostics.phase else {
+        if !self.diagnostics.is_running() {
             return;
-        };
+        }
 
-        let stopped = running.cancel.is_cancelled();
-        self.diagnostics.phase =
-            DiagnosticsPhase::Finished(FinishedDiagnostics { report, stopped });
+        self.diagnostics.phase = DiagnosticsPhase::Finished(report);
         self.keep_diagnostics_focus_valid();
         cx.notify();
     }
@@ -349,32 +423,34 @@ impl ConnectionManagerWindow {
         cx.notify();
     }
 
-    /// Stops a live run: the finished steps are kept, the step in flight and
-    /// the ones not yet started are reported as skipped, and the report shows
-    /// at once. The worker is not waited for: a step blocked on the network
-    /// ends on its own and closes what it opened, and what it reports after
-    /// this is ignored.
+    /// Stops a live run: what the worker had already sent is kept, the step in
+    /// flight and the ones not yet started are reported as stopped, and the
+    /// report shows at once. The worker is not waited for: a step blocked on
+    /// the network ends on its own and closes what it opened, and what it
+    /// reports after this is ignored.
     pub(super) fn stop_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let DiagnosticsPhase::Running(running) = &self.diagnostics.phase else {
+            return;
+        };
+
+        let inbox = running.inbox.clone();
+        self.apply_pending_run_messages(&inbox, cx);
+
+        // The worker may have delivered its report while the inbox drained.
         let DiagnosticsPhase::Running(running) = &self.diagnostics.phase else {
             return;
         };
 
         running.cancel.cancel();
         let report = running.stopped_report();
-        self.diagnostics.phase = DiagnosticsPhase::Finished(FinishedDiagnostics {
-            report,
-            stopped: true,
-        });
+        self.diagnostics.phase = DiagnosticsPhase::Finished(report);
         self.keep_diagnostics_focus_valid();
         cx.notify();
     }
 
-    /// Cancels a live run and clears the report, for a form that starts over.
+    /// Clears the report for a form that starts over; dropping the old state
+    /// cancels a live run.
     pub(super) fn reset_diagnostics(&mut self) {
-        if let DiagnosticsPhase::Running(running) = &self.diagnostics.phase {
-            running.cancel.cancel();
-        }
-
         self.diagnostics = DiagnosticsState::default();
     }
 
@@ -390,10 +466,18 @@ impl ConnectionManagerWindow {
     }
 
     /// Takes the user to the fields that hold the credentials.
+    ///
+    /// In URI mode the User field is disabled and the credentials live in the
+    /// URI, so the cursor lands on the URI field instead.
     pub(super) fn go_to_authentication(&mut self, cx: &mut Context<Self>) {
         self.active_tab = ActiveTab::Main;
-        self.form_focus = FormFocus::User;
+        self.form_focus = if self.main_nav_state(cx).uri_mode_active {
+            FormFocus::Host
+        } else {
+            FormFocus::User
+        };
         self.normalize_focus_for_state(cx);
+        self.scroll_to_focused();
         cx.notify();
     }
 
@@ -467,6 +551,46 @@ impl ConnectionManagerWindow {
             FormFocus::DiagCopy => self.copy_diagnostics_markdown(cx),
             FormFocus::DiagGoToAuth => self.go_to_authentication(cx),
             _ => {}
+        }
+    }
+}
+
+/// What a run needs from the form, before the app prepares its input.
+struct PreparedDiagnostics {
+    profile: ConnectionProfile,
+    driver: Arc<dyn DbDriver>,
+    password: Result<Option<SecretString>, String>,
+    ssh_secret: Option<SecretString>,
+}
+
+/// Runs the diagnostic on the background executor, sending its progress and
+/// then its report through `sender`.
+fn spawn_diagnostics_worker(
+    input: dbflux_app::diagnostics::DiagnosticsInput,
+    cancel: CancelToken,
+    sender: Sender<RunMessage>,
+    cx: &mut Context<ConnectionManagerWindow>,
+) -> Task<()> {
+    cx.background_executor().spawn(async move {
+        let progress_sender = sender.clone();
+        let report = run_diagnostics(input, &cancel, move |progress| {
+            progress_sender
+                .send(RunMessage::Progress(progress))
+                .log_err();
+        });
+        sender.send(RunMessage::Finished(report)).log_err();
+    })
+}
+
+/// Everything waiting in the inbox, and whether the worker has hung up.
+fn drain_run_messages(inbox: &Receiver<RunMessage>) -> (Vec<RunMessage>, bool) {
+    let mut messages = Vec::new();
+
+    loop {
+        match inbox.try_recv() {
+            Ok(message) => messages.push(message),
+            Err(TryRecvError::Empty) => return (messages, false),
+            Err(TryRecvError::Disconnected) => return (messages, true),
         }
     }
 }

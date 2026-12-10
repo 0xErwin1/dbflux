@@ -8,19 +8,19 @@ use dbflux_components::semantic::BannerColors;
 use dbflux_components::tokens::{ChromeColors, Heights, Spacing, ui};
 use dbflux_core::{
     CheckOutcome, CheckResult, DiagnosticGroup, DiagnosticReport, DiagnosticStep,
-    DiagnosticVerdict, OutcomeCounts, ReportText,
+    DiagnosticVerdict, OutcomeCounts, ReportText, redact_diagnostic_text,
 };
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
 
 use super::text::{UiReportText, format_duration};
-use super::{DiagnosticsPhase, FinishedDiagnostics, RunningDiagnostics};
+use super::{DiagnosticsPhase, RunningDiagnostics};
 
 use super::super::{ConnectionManagerWindow, EditState, FormFocus};
 
 /// What one row shows: a result, the step running now, or a step still waiting.
-enum RowState<'a> {
+pub(super) enum RowState<'a> {
     Result(&'a CheckResult),
     Running,
     Pending,
@@ -179,16 +179,14 @@ fn unsupported_note(count: usize) -> String {
     }
 }
 
-fn finished_title(finished: &FinishedDiagnostics) -> String {
-    let report = &finished.report;
-
+fn finished_title(report: &DiagnosticReport) -> String {
     match (report.verdict(), report.failing_step()) {
         (DiagnosticVerdict::Failed, Some(failing)) => dbflux_i18n::t!(
             "connection_diagnostics.title.failed",
             step = UiReportText.step_name(failing.step),
             number = failing.step.number()
         ),
-        _ if finished.stopped => dbflux_i18n::t!("connection_diagnostics.title.stopped"),
+        (DiagnosticVerdict::Stopped, _) => dbflux_i18n::t!("connection_diagnostics.title.stopped"),
         (DiagnosticVerdict::Degraded, _) => {
             let counts = report.counts();
             degraded_title(counts.warning + counts.limited)
@@ -246,16 +244,16 @@ impl ConnectionManagerWindow {
                 running_states(running),
                 false,
             ),
-            DiagnosticsPhase::Finished(finished) => (
+            DiagnosticsPhase::Finished(report) => (
                 self.render_finished_summary(
-                    finished,
+                    report,
                     focused(FormFocus::DiagCopy),
                     focused(FormFocus::DiagRunAgain),
                     &banners,
                     cx,
                 ),
-                finished_states(&finished.report),
-                finished.report.counts().not_supported + finished.report.counts().skipped > 0,
+                finished_states(report),
+                report.counts().not_supported + report.counts().skipped > 0,
             ),
         };
 
@@ -356,17 +354,14 @@ impl ConnectionManagerWindow {
 
     fn render_finished_summary(
         &self,
-        finished: &FinishedDiagnostics,
+        report: &DiagnosticReport,
         copy_focused: bool,
         run_again_focused: bool,
         banners: &BannerColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let report = &finished.report;
         let (variant, icon, color) = match report.verdict() {
-            DiagnosticVerdict::Degraded | DiagnosticVerdict::Passed if finished.stopped => {
-                (BannerVariant::Info, AppIcon::Info, banners.info_fg)
-            }
+            DiagnosticVerdict::Stopped => (BannerVariant::Info, AppIcon::Info, banners.info_fg),
             DiagnosticVerdict::Failed => {
                 (BannerVariant::Danger, AppIcon::CircleX, banners.error_fg)
             }
@@ -382,7 +377,7 @@ impl ConnectionManagerWindow {
             ),
         };
 
-        let banner = BannerBlock::new(variant, finished_title(finished))
+        let banner = BannerBlock::new(variant, finished_title(report))
             .with_icon(
                 AppIconElement::new(icon)
                     .size(Heights::ICON_SM)
@@ -430,124 +425,23 @@ impl ConnectionManagerWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let strong = ChromeColors::strong(theme);
-        let body = theme.foreground;
-        let text = UiReportText;
-
-        let (icon, icon_color, summary, summary_color, chip, duration, tint) = match state {
-            RowState::Result(result) => {
-                let tint = (result.outcome == CheckOutcome::Failed).then_some(banners.error_bg);
-                let summary_color = match result.outcome {
-                    CheckOutcome::Failed => strong,
-                    CheckOutcome::Skipped | CheckOutcome::NotSupported => muted,
-                    _ => body,
-                };
-                let chip = (!matches!(result.outcome, CheckOutcome::Passed)).then(|| {
-                    Badge::new(
-                        text.outcome_label(result.outcome),
-                        outcome_tone(result.outcome),
-                    )
-                });
-
-                (
-                    outcome_icon(result.outcome),
-                    outcome_color(result.outcome, muted, banners),
-                    text.summary(&result.summary),
-                    summary_color,
-                    chip,
-                    row_duration(result),
-                    tint,
-                )
-            }
-            RowState::Running => (
-                AppIcon::Loader,
-                ChromeColors::tint(theme),
-                dbflux_i18n::t!("connection_diagnostics.row.running"),
-                body,
-                None,
-                String::new(),
-                None,
-            ),
-            RowState::Pending => (
-                AppIcon::Clock,
-                muted,
-                String::new(),
-                muted,
-                None,
-                String::new(),
-                None,
-            ),
+        let palette = RowPalette {
+            muted: theme.muted_foreground,
+            strong: ChromeColors::strong(theme),
+            body: theme.foreground,
+            running: ChromeColors::tint(theme),
         };
-
-        let name_color = if matches!(state, RowState::Pending) {
-            muted
-        } else {
-            strong
-        };
-        let number = step.number();
-
-        let row = div()
-            .id(SharedString::from(format!("diag-row-{number}")))
-            .role(Role::Row)
-            .flex()
-            .items_center()
-            .gap(Spacing::SM)
-            .min_h(ui(31.0))
-            .px(Spacing::MD)
-            .when_some(tint, |row, tint| row.bg(tint))
-            .child(
-                div()
-                    .w(ui(22.0))
-                    .flex()
-                    .justify_end()
-                    .child(Text::code(number.to_string()).color(muted)),
-            )
-            .child(
-                div().w(ui(22.0)).flex().child(
-                    AppIconElement::new(icon)
-                        .size(Heights::ICON_SM)
-                        .color(icon_color),
-                ),
-            )
-            .child(
-                div().w(ui(170.0)).flex_shrink_0().child(
-                    Text::body(text.step_name(step))
-                        .color(name_color)
-                        .font_weight(FontWeight::BOLD),
-                ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(Text::body(summary).color(summary_color)),
-            )
-            .when_some(chip, |row, chip| row.child(chip))
-            .child(
-                div()
-                    .w(ui(64.0))
-                    .flex()
-                    .justify_end()
-                    .child(Text::code(duration).color(muted)),
-            );
+        let presentation = row_presentation(state, &palette, banners);
+        let row = row_layout(step, presentation, &palette);
 
         let detail = match state {
-            RowState::Result(result)
-                if matches!(
-                    result.outcome,
-                    CheckOutcome::Failed | CheckOutcome::Warning | CheckOutcome::Limited
-                ) && (!result.details.is_empty() || result.suggested_fix.is_some()) =>
-            {
-                Some(self.render_diagnostic_detail(
-                    result,
-                    show_go_to_auth && result.step == DiagnosticStep::Authentication,
-                    go_to_auth_focused,
-                    banners,
-                    cx,
-                ))
-            }
+            RowState::Result(result) if has_detail(result) => Some(self.render_diagnostic_detail(
+                result,
+                show_go_to_auth && result.step == DiagnosticStep::Authentication,
+                go_to_auth_focused,
+                banners,
+                cx,
+            )),
             _ => None,
         };
 
@@ -575,6 +469,7 @@ impl ConnectionManagerWindow {
         };
         let strong = ChromeColors::strong(theme);
         let body = theme.foreground;
+        let details = detail_lines(result);
         let fix_title = if result.outcome == CheckOutcome::Limited {
             dbflux_i18n::t!("connection_diagnostics.detail.not_a_failure")
         } else {
@@ -596,14 +491,12 @@ impl ConnectionManagerWindow {
             .bg(theme.background)
             .border_l(px(3.0))
             .border_color(edge)
-            .when(!result.details.is_empty(), |block| {
+            .when(!details.is_empty(), |block| {
                 block.child(
-                    div().flex().flex_col().children(
-                        result
-                            .details
-                            .iter()
-                            .map(|line| Text::code(line.clone()).color(body)),
-                    ),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(details.into_iter().map(|line| Text::code(line).color(body))),
                 )
             })
             .when_some(result.suggested_fix, |block, fix| {
@@ -700,4 +593,158 @@ fn finished_states(report: &DiagnosticReport) -> Vec<(DiagnosticStep, RowState<'
             (*step, state)
         })
         .collect()
+}
+
+/// The colors a row draws with, taken from the theme once per row.
+struct RowPalette {
+    muted: Hsla,
+    strong: Hsla,
+    body: Hsla,
+    running: Hsla,
+}
+
+/// Everything one row shows, decided from its state before any layout.
+struct RowPresentation {
+    icon: AppIcon,
+    icon_color: Hsla,
+    summary: String,
+    summary_color: Hsla,
+    chip: Option<Badge>,
+    duration: String,
+    tint: Option<Hsla>,
+    name_color: Hsla,
+}
+
+/// The summary a row shows. Raw error text can carry a secret, so it is
+/// redacted exactly as the copied Markdown is.
+pub(super) fn row_summary(state: &RowState<'_>) -> String {
+    match state {
+        RowState::Result(result) => redact_diagnostic_text(&UiReportText.summary(&result.summary)),
+        RowState::Running => dbflux_i18n::t!("connection_diagnostics.row.running"),
+        RowState::Pending => String::new(),
+    }
+}
+
+/// The raw observed lines of a result, redacted like the copied Markdown.
+pub(super) fn detail_lines(result: &CheckResult) -> Vec<String> {
+    result
+        .details
+        .iter()
+        .map(|line| redact_diagnostic_text(line))
+        .collect()
+}
+
+fn has_detail(result: &CheckResult) -> bool {
+    matches!(
+        result.outcome,
+        CheckOutcome::Failed | CheckOutcome::Warning | CheckOutcome::Limited
+    ) && (!result.details.is_empty() || result.suggested_fix.is_some())
+}
+
+fn row_presentation(
+    state: &RowState<'_>,
+    palette: &RowPalette,
+    banners: &BannerColors,
+) -> RowPresentation {
+    let summary = row_summary(state);
+
+    match state {
+        RowState::Result(result) => {
+            let summary_color = match result.outcome {
+                CheckOutcome::Failed => palette.strong,
+                CheckOutcome::Skipped | CheckOutcome::NotSupported => palette.muted,
+                _ => palette.body,
+            };
+
+            RowPresentation {
+                icon: outcome_icon(result.outcome),
+                icon_color: outcome_color(result.outcome, palette.muted, banners),
+                summary,
+                summary_color,
+                chip: (result.outcome != CheckOutcome::Passed).then(|| {
+                    Badge::new(
+                        UiReportText.outcome_label(result.outcome),
+                        outcome_tone(result.outcome),
+                    )
+                }),
+                duration: row_duration(result),
+                tint: (result.outcome == CheckOutcome::Failed).then_some(banners.error_bg),
+                name_color: palette.strong,
+            }
+        }
+        RowState::Running => RowPresentation {
+            icon: AppIcon::Loader,
+            icon_color: palette.running,
+            summary,
+            summary_color: palette.body,
+            chip: None,
+            duration: String::new(),
+            tint: None,
+            name_color: palette.strong,
+        },
+        RowState::Pending => RowPresentation {
+            icon: AppIcon::Clock,
+            icon_color: palette.muted,
+            summary,
+            summary_color: palette.muted,
+            chip: None,
+            duration: String::new(),
+            tint: None,
+            name_color: palette.muted,
+        },
+    }
+}
+
+fn row_layout(
+    step: DiagnosticStep,
+    presentation: RowPresentation,
+    palette: &RowPalette,
+) -> Stateful<Div> {
+    let number = step.number();
+
+    div()
+        .id(SharedString::from(format!("diag-row-{number}")))
+        .role(Role::Row)
+        .flex()
+        .items_center()
+        .gap(Spacing::SM)
+        .min_h(ui(31.0))
+        .px(Spacing::MD)
+        .when_some(presentation.tint, |row, tint| row.bg(tint))
+        .child(
+            div()
+                .w(ui(22.0))
+                .flex()
+                .justify_end()
+                .child(Text::code(number.to_string()).color(palette.muted)),
+        )
+        .child(
+            div().w(ui(22.0)).flex().child(
+                AppIconElement::new(presentation.icon)
+                    .size(Heights::ICON_SM)
+                    .color(presentation.icon_color),
+            ),
+        )
+        .child(
+            div().w(ui(170.0)).flex_shrink_0().child(
+                Text::body(UiReportText.step_name(step))
+                    .color(presentation.name_color)
+                    .font_weight(FontWeight::BOLD),
+            ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(Text::body(presentation.summary).color(presentation.summary_color)),
+        )
+        .when_some(presentation.chip, |row, chip| row.child(chip))
+        .child(
+            div()
+                .w(ui(64.0))
+                .flex()
+                .justify_end()
+                .child(Text::code(presentation.duration).color(palette.muted)),
+        )
 }

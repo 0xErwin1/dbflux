@@ -99,6 +99,9 @@ impl ReportText for UiReportText {
                 dbflux_i18n::t!("connection_diagnostics.verdict.degraded")
             }
             DiagnosticVerdict::Failed => dbflux_i18n::t!("connection_diagnostics.verdict.failed"),
+            DiagnosticVerdict::Stopped => {
+                dbflux_i18n::t!("connection_diagnostics.verdict.stopped")
+            }
         }
     }
 

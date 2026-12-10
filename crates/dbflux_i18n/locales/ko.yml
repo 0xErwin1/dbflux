@@ -6936,6 +6936,7 @@ connection_diagnostics:
   footnote: "미지원과 건너뜀은 보고서를 실패로 만들지 않습니다. Markdown으로 복사하면 비밀번호, 토큰, URI의 자격 증명이 [REDACTED]로 바뀝니다."
   error:
     interrupted: "진단이 예기치 않게 중단되었습니다"
+    password_unreadable: "시스템 키링에서 저장된 비밀번호를 읽을 수 없습니다(잠겨 있을 수 있습니다). 잠금을 해제하거나 비밀번호를 입력한 뒤 진단을 다시 실행하세요."
   label:
     title: "연결 진단"
     profile: "프로필"
@@ -6968,8 +6969,9 @@ connection_diagnostics:
     skipped: "건너뜀"
   verdict:
     passed: "통과"
-    degraded: "성능 저하"
+    degraded: "주의 필요"
     failed: "실패"
+    stopped: "중지됨"
   summary:
     unknown: "알 수 없음"
     configuration_valid: "설정이 올바릅니다"

@@ -1,12 +1,14 @@
 use std::time::Duration;
 
-use super::{CheckOutcome, CheckResult};
+use super::{CheckOutcome, CheckResult, CheckSummary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticVerdict {
     Passed,
     Degraded,
     Failed,
+    /// The run was stopped before every step finished, and nothing failed.
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,13 +30,21 @@ pub struct DiagnosticReport {
 }
 
 impl DiagnosticReport {
-    /// `Failed` if any check failed, else `Degraded` if any check warned or
-    /// was limited, else `Passed`. Unsupported and skipped checks never count.
+    /// `Failed` if any check failed, else `Stopped` if the run was stopped
+    /// (a check ended as `SkippedCancelled`), else `Degraded` if any check
+    /// warned or was limited, else `Passed`. Unsupported and other skipped
+    /// checks never count.
     pub fn verdict(&self) -> DiagnosticVerdict {
         let counts = self.counts();
 
         if counts.failed > 0 {
             DiagnosticVerdict::Failed
+        } else if self
+            .checks
+            .iter()
+            .any(|check| check.summary == CheckSummary::SkippedCancelled)
+        {
+            DiagnosticVerdict::Stopped
         } else if counts.warning > 0 || counts.limited > 0 {
             DiagnosticVerdict::Degraded
         } else {

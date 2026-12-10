@@ -298,3 +298,51 @@ fn redact_text_keeps_text_that_only_resembles_a_secret() {
         assert_eq!(redact_text(text), text);
     }
 }
+
+fn cancelled(step: DiagnosticStep) -> CheckResult {
+    CheckResult::new(step, CheckOutcome::Skipped, CheckSummary::SkippedCancelled)
+}
+
+#[test]
+fn a_stopped_report_keeps_stopped_in_its_verdict_and_markdown() {
+    let stopped = report(vec![
+        check(DiagnosticStep::Configuration, CheckOutcome::Passed),
+        cancelled(DiagnosticStep::Dns),
+    ]);
+
+    assert_eq!(stopped.verdict(), DiagnosticVerdict::Stopped);
+
+    let markdown = stopped.to_markdown(&EnglishReportText);
+    assert!(markdown.contains("- **Verdict:** Stopped\n"), "{markdown}");
+    assert!(!markdown.contains("Verdict:** Passed"), "{markdown}");
+
+    let stopped_with_warning = report(vec![
+        check(DiagnosticStep::Configuration, CheckOutcome::Warning),
+        cancelled(DiagnosticStep::Dns),
+    ]);
+    assert_eq!(stopped_with_warning.verdict(), DiagnosticVerdict::Stopped);
+}
+
+#[test]
+fn a_failure_outranks_a_stop_in_the_verdict() {
+    let failed_then_stopped = report(vec![
+        check(DiagnosticStep::Dns, CheckOutcome::Failed),
+        cancelled(DiagnosticStep::Tls),
+    ]);
+
+    assert_eq!(failed_then_stopped.verdict(), DiagnosticVerdict::Failed);
+}
+
+#[test]
+fn skips_that_are_not_a_stop_keep_the_verdict() {
+    let skipped = report(vec![
+        check(DiagnosticStep::Configuration, CheckOutcome::Passed),
+        CheckResult::new(
+            DiagnosticStep::Tls,
+            CheckOutcome::Skipped,
+            CheckSummary::SkippedNeedsSignIn,
+        ),
+    ]);
+
+    assert_eq!(skipped.verdict(), DiagnosticVerdict::Passed);
+}

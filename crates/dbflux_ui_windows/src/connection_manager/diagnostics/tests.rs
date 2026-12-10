@@ -13,8 +13,8 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::super::keyboard_coverage_tests::open_manager;
 use super::super::{ActiveTab, ConnectionManagerWindow, FormFocus};
-use super::view::{row_duration, running_counts};
-use super::{DiagnosticsPhase, TabBadge, UiReportText};
+use super::view::{RowState, detail_lines, row_duration, row_summary, running_counts};
+use super::{DiagnosticsPhase, DiagnosticsState, RunMessage, TabBadge, UiReportText};
 
 fn open_postgres_form(
     cx: &mut TestAppContext,
@@ -363,7 +363,7 @@ fn the_tab_badge_follows_the_last_report(cx: &mut TestAppContext) {
         window.update(|_, cx| {
             manager.update(cx, |manager, cx| {
                 match report {
-                    Some(report) => manager.diagnostics.show_report(report, false),
+                    Some(report) => manager.diagnostics.show_report(report),
                     None => manager.reset_diagnostics(),
                 }
                 cx.notify();
@@ -411,7 +411,7 @@ fn the_report_shows_its_summary_groups_rows_and_actions(cx: &mut TestAppContext)
 
     window.update(|_, cx| {
         manager.update(cx, |manager, cx| {
-            manager.diagnostics.show_report(failed_report(), false);
+            manager.diagnostics.show_report(failed_report());
             manager.active_tab = ActiveTab::Diagnostics;
             cx.notify();
         })
@@ -446,7 +446,7 @@ fn the_report_shows_its_summary_groups_rows_and_actions(cx: &mut TestAppContext)
 
     window.update(|_, cx| {
         manager.update(cx, |manager, cx| {
-            manager.diagnostics.show_report(degraded_report(), false);
+            manager.diagnostics.show_report(degraded_report());
             cx.notify();
         })
     });
@@ -473,7 +473,7 @@ fn copy_as_markdown_writes_the_redacted_report_to_the_clipboard(cx: &mut TestApp
 
     window.update(|_, cx| {
         manager.update(cx, |manager, cx| {
-            manager.diagnostics.show_report(failed_report(), false);
+            manager.diagnostics.show_report(failed_report());
             manager.copy_diagnostics_markdown(cx);
         })
     });
@@ -579,7 +579,7 @@ fn the_diagnostics_ring_reaches_every_button_of_the_report(cx: &mut TestAppConte
 
     window.update(|_, cx| {
         manager.update(cx, |manager, cx| {
-            manager.diagnostics.show_report(failed_report(), false);
+            manager.diagnostics.show_report(failed_report());
             manager.active_tab = ActiveTab::Diagnostics;
             cx.notify();
             assert_eq!(
@@ -595,7 +595,7 @@ fn the_diagnostics_ring_reaches_every_button_of_the_report(cx: &mut TestAppConte
                 ]
             );
 
-            manager.diagnostics.show_report(passed_report(), false);
+            manager.diagnostics.show_report(passed_report());
             assert!(
                 !manager
                     .diagnostics_stops()
@@ -616,7 +616,7 @@ fn go_to_authentication_moves_to_the_credentials(cx: &mut TestAppContext) {
 
     window.update(|_, cx| {
         manager.update(cx, |manager, cx| {
-            manager.diagnostics.show_report(failed_report(), false);
+            manager.diagnostics.show_report(failed_report());
             manager.active_tab = ActiveTab::Diagnostics;
             manager.go_to_authentication(cx);
             assert_eq!(manager.active_tab, ActiveTab::Main);
@@ -820,9 +820,372 @@ fn stop_leaves_the_running_phase_even_when_the_worker_never_returns(cx: &mut Tes
             assert_eq!(check.outcome, CheckOutcome::Skipped, "{:?}", check.step);
             assert_eq!(check.duration, None, "{:?}", check.step);
         }
-        assert!(matches!(
-            &diagnostics.phase,
-            DiagnosticsPhase::Finished(finished) if finished.stopped
-        ));
+        assert_eq!(report.verdict(), DiagnosticVerdict::Stopped);
+    });
+}
+
+fn fill_unreachable_local_form(
+    manager: &Entity<ConnectionManagerWindow>,
+    window: &mut VisualTestContext,
+) {
+    window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            for (field, value) in [("host", "127.0.0.1"), ("port", "1")] {
+                manager
+                    .form
+                    .driver_inputs
+                    .get(field)
+                    .expect("the Postgres form has the field")
+                    .clone()
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+            manager
+                .form
+                .input_name
+                .update(cx, |input, cx| input.set_value("local", window, cx));
+        })
+    });
+}
+
+fn wait_for_the_run_to_end(
+    manager: &Entity<ConnectionManagerWindow>,
+    window: &mut VisualTestContext,
+) {
+    for _ in 0..200 {
+        window.executor().advance_clock(Duration::from_millis(100));
+        window.run_until_parked();
+
+        if !window.update(|_, cx| manager.read(cx).diagnostics.is_running()) {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_stopped_report_says_stopped_in_the_ui_text_and_the_markdown() {
+    let stopped = report(vec![
+        passed(DiagnosticStep::Configuration),
+        CheckResult::new(
+            DiagnosticStep::Dns,
+            CheckOutcome::Skipped,
+            CheckSummary::SkippedCancelled,
+        ),
+    ]);
+
+    assert_eq!(stopped.verdict(), DiagnosticVerdict::Stopped);
+    assert_eq!(
+        UiReportText.verdict_label(DiagnosticVerdict::Stopped),
+        "Stopped"
+    );
+
+    let markdown = stopped.to_markdown(&UiReportText);
+    assert!(markdown.contains("Stopped"), "{markdown}");
+    assert!(!markdown.contains("Passed\n"), "{markdown}");
+}
+
+#[gpui::test]
+fn copy_as_markdown_after_stop_exports_stopped_not_passed(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.diagnostics.show_running("shop-prod");
+            manager.stop_diagnostics(cx);
+            manager.copy_diagnostics_markdown(cx);
+        })
+    });
+
+    let markdown = window
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("the report reached the clipboard");
+
+    assert!(markdown.contains("- **Verdict:** Stopped\n"), "{markdown}");
+    assert!(!markdown.contains("Verdict:** Passed"), "{markdown}");
+}
+
+#[test]
+fn dropping_the_diagnostics_state_cancels_a_live_run() {
+    let mut state = DiagnosticsState::default();
+    let cancel = state.show_running("shop-prod");
+    assert!(!cancel.is_cancelled());
+
+    drop(state);
+
+    assert!(cancel.is_cancelled());
+}
+
+#[test]
+fn dropping_a_finished_state_cancels_nothing() {
+    let mut state = DiagnosticsState::default();
+    let cancel = state.show_running("shop-prod");
+    state.show_report(passed_report());
+
+    drop(state);
+
+    assert!(!cancel.is_cancelled(), "the run was already over");
+}
+
+#[gpui::test]
+fn closing_the_window_cancels_the_live_run(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    let cancel = window.update(|_, cx| {
+        manager.update(cx, |manager, _| {
+            manager.diagnostics.show_running("shop-prod")
+        })
+    });
+    assert!(!cancel.is_cancelled());
+
+    window.update(|window, _| window.remove_window());
+    drop(manager);
+    // Released entities are dropped when the app next flushes its effects.
+    cx.update(|_| {});
+
+    assert!(cancel.is_cancelled(), "the run ends with its window");
+}
+
+#[gpui::test]
+fn an_unreadable_saved_password_fails_the_configuration_step(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+    fill_unreachable_local_form(&manager, window);
+
+    window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.form.form_save_password = true;
+            manager.form.stored_password = super::super::StoredPassword::Unreadable;
+            manager.start_diagnostics(window, cx);
+        })
+    });
+    wait_for_the_run_to_end(&manager, window);
+
+    window.update(|_, cx| {
+        let report = manager
+            .read(cx)
+            .diagnostics
+            .report()
+            .expect("the run ended with a report");
+        let configuration = &report.checks[0];
+
+        assert_eq!(configuration.step, DiagnosticStep::Configuration);
+        assert_eq!(configuration.outcome, CheckOutcome::Failed);
+        assert_eq!(
+            configuration.summary,
+            CheckSummary::Error {
+                message: dbflux_i18n::t!("connection_diagnostics.error.password_unreadable")
+            }
+        );
+        assert_eq!(
+            configuration.suggested_fix,
+            Some(SuggestedFix::CheckCredentials)
+        );
+    });
+}
+
+#[gpui::test]
+fn a_typed_password_overrides_an_unreadable_saved_one(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+    fill_unreachable_local_form(&manager, window);
+
+    window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.form.form_save_password = true;
+            manager.form.stored_password = super::super::StoredPassword::Unreadable;
+            manager
+                .form
+                .input_password
+                .update(cx, |input, cx| input.set_value("typed", window, cx));
+            manager.start_diagnostics(window, cx);
+        })
+    });
+    wait_for_the_run_to_end(&manager, window);
+
+    window.update(|_, cx| {
+        let report = manager.read(cx).diagnostics.report().expect("a report");
+
+        assert_ne!(
+            report.checks[0].outcome,
+            CheckOutcome::Failed,
+            "Configuration passes with a password the user typed: {:?}",
+            report.checks[0]
+        );
+    });
+}
+
+#[gpui::test]
+fn stop_keeps_the_results_already_sent_by_the_worker(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    let (cancel, sender) = window.update(|_, cx| {
+        manager.update(cx, |manager, _| {
+            manager.diagnostics.show_running_with_inbox("shop-prod")
+        })
+    });
+    sender
+        .send(RunMessage::Progress(DiagnosticProgress::StepFinished(
+            passed(DiagnosticStep::Configuration),
+        )))
+        .expect("the inbox is open");
+    sender
+        .send(RunMessage::Progress(DiagnosticProgress::StepFinished(
+            passed(DiagnosticStep::Dns),
+        )))
+        .expect("the inbox is open");
+
+    window.update(|_, cx| manager.update(cx, |manager, cx| manager.stop_diagnostics(cx)));
+
+    assert!(cancel.is_cancelled());
+    window.update(|_, cx| {
+        let report = manager
+            .read(cx)
+            .diagnostics
+            .report()
+            .expect("stopped report");
+
+        assert_eq!(report.checks[0].outcome, CheckOutcome::Passed);
+        assert_eq!(report.checks[1].step, DiagnosticStep::Dns);
+        assert_eq!(
+            report.checks[1].outcome,
+            CheckOutcome::Passed,
+            "a result already in the channel survives Stop"
+        );
+        assert_eq!(report.checks[2].summary, CheckSummary::SkippedCancelled);
+        assert_eq!(report.verdict(), DiagnosticVerdict::Stopped);
+    });
+}
+
+#[gpui::test]
+fn stop_shows_the_report_that_was_already_in_the_channel(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    let (_cancel, sender) = window.update(|_, cx| {
+        manager.update(cx, |manager, _| {
+            manager.diagnostics.show_running_with_inbox("shop-prod")
+        })
+    });
+    sender
+        .send(RunMessage::Finished(passed_report()))
+        .expect("the inbox is open");
+
+    window.update(|_, cx| manager.update(cx, |manager, cx| manager.stop_diagnostics(cx)));
+
+    window.update(|_, cx| {
+        assert_eq!(
+            manager
+                .read(cx)
+                .diagnostics
+                .report()
+                .map(DiagnosticReport::verdict),
+            Some(DiagnosticVerdict::Passed),
+            "a run that had finished is not relabelled as stopped"
+        );
+    });
+}
+
+#[gpui::test]
+fn go_to_authentication_in_uri_mode_lands_on_an_enabled_field(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.set_uri_mode(true, window, cx);
+            manager.diagnostics.show_report(failed_report());
+            manager.active_tab = ActiveTab::Diagnostics;
+            manager.go_to_authentication(cx);
+
+            assert_eq!(manager.active_tab, ActiveTab::Main);
+            assert_eq!(
+                manager.form_focus,
+                FormFocus::Host,
+                "the URI field carries the credentials; User is disabled in URI mode"
+            );
+            assert!(
+                manager.main_nav_state(cx).uri_mode_active,
+                "the form is in URI mode"
+            );
+        })
+    });
+}
+
+#[test]
+fn secrets_in_details_and_error_summaries_are_redacted_on_screen() {
+    let failed = failed_report();
+    let authentication = &failed.checks[5];
+
+    let lines = detail_lines(authentication);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("[REDACTED]"), "{lines:?}");
+    assert!(!lines[0].contains("hunter2"), "{lines:?}");
+
+    let error = CheckResult::new(
+        DiagnosticStep::Authentication,
+        CheckOutcome::Failed,
+        CheckSummary::Error {
+            message: "sign in failed for postgres://app:hunter2@db/shop".to_string(),
+        },
+    );
+    let summary = row_summary(&RowState::Result(&error));
+    assert!(!summary.contains("hunter2"), "{summary}");
+    assert!(summary.contains("[REDACTED]"), "{summary}");
+
+    assert_eq!(
+        row_summary(&RowState::Result(&passed(DiagnosticStep::Configuration))),
+        "Configuration is valid"
+    );
+}
+
+#[gpui::test]
+fn clicking_a_tab_resets_the_form_focus_like_the_keyboard_does(cx: &mut TestAppContext) {
+    let (manager, window) = open_postgres_form(cx);
+
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.form_focus = FormFocus::Host;
+            cx.notify();
+        })
+    });
+    window.run_until_parked();
+
+    let diagnostics_tab = window
+        .debug_bounds("tab-diagnostics")
+        .expect("the tab trigger is drawn");
+    window.simulate_click(diagnostics_tab.center(), gpui::Modifiers::default());
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let manager = manager.read(cx);
+
+        assert_eq!(manager.active_tab, ActiveTab::Diagnostics);
+        assert_eq!(
+            manager.form_focus,
+            FormFocus::Name,
+            "Enter must not target Host of the hidden Main tab"
+        );
+    });
+
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.diagnostics.show_report(passed_report());
+            manager.form_focus = FormFocus::DiagRunAgain;
+            cx.notify();
+        })
+    });
+    window.run_until_parked();
+
+    let main_tab = window
+        .debug_bounds("tab-main")
+        .expect("the Main trigger is drawn");
+    window.simulate_click(main_tab.center(), gpui::Modifiers::default());
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        let manager = manager.read(cx);
+
+        assert_eq!(manager.active_tab, ActiveTab::Main);
+        assert_eq!(
+            manager.form_focus,
+            FormFocus::Name,
+            "Run again does not survive a switch to Main"
+        );
     });
 }

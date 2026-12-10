@@ -91,6 +91,7 @@ impl ReportText for EnglishReportText {
             DiagnosticVerdict::Passed => "Passed",
             DiagnosticVerdict::Degraded => "Degraded",
             DiagnosticVerdict::Failed => "Failed",
+            DiagnosticVerdict::Stopped => "Stopped",
         }
         .to_string()
     }

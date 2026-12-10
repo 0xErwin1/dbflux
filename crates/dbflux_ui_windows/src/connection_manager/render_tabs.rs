@@ -133,10 +133,7 @@ impl ConnectionManagerWindow {
         inline_tab(id, is_active, cx)
             .role(Role::Tab)
             .aria_selected(is_active)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.active_tab = tab;
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.enter_tab(tab, cx)))
             .child(AppIconElement::new(icon).small().color(color))
             .child(Text::body(label).color(color))
             .when_some(badge, |tab, (label, tone)| {

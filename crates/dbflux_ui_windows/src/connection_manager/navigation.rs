@@ -1864,7 +1864,7 @@ impl ConnectionManagerWindow {
         }
     }
 
-    fn scroll_to_focused(&mut self) {
+    pub(super) fn scroll_to_focused(&mut self) {
         let index = self.focus_scroll_index();
         self.form_scroll_handle.scroll_to_item(index);
     }
@@ -2186,21 +2186,25 @@ impl ConnectionManagerWindow {
     fn next_tab(&mut self, cx: &mut Context<Self>) {
         let has_access_tab = !self.uses_file_form();
 
-        self.active_tab = next_active_tab(self.active_tab, has_access_tab);
-
-        self.form_focus = self.initial_focus_for_tab(cx);
-
-        self.scroll_to_focused();
-        cx.notify();
+        self.enter_tab(next_active_tab(self.active_tab, has_access_tab), cx);
     }
 
     fn prev_tab(&mut self, cx: &mut Context<Self>) {
         let has_access_tab = !self.uses_file_form();
 
-        self.active_tab = prev_active_tab(self.active_tab, has_access_tab);
+        self.enter_tab(prev_active_tab(self.active_tab, has_access_tab), cx);
+    }
 
+    /// Shows `tab` with the cursor on its first stop, so Enter never targets
+    /// a control of the tab that was left. Keyboard tab switching and a click
+    /// on a tab trigger both come here.
+    pub(super) fn enter_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+
+        self.active_tab = tab;
         self.form_focus = self.initial_focus_for_tab(cx);
-
         self.scroll_to_focused();
         cx.notify();
     }
