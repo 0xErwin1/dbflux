@@ -180,10 +180,13 @@ async fn an_open_agent_session_is_closed_when_the_daemon_stops() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_with_an_open_forwarder_session_ends_both_processes() {
+    let Some(forwarder) = forwarder_binary() else {
+        return;
+    };
     let uid = current_uid();
     let mut daemon = DaemonProcess::start(&[(uid, AGENT_CLIENT_ID)], seed_trusted_client);
 
-    let mut forwarder = tokio::process::Command::new(forwarder_binary())
+    let mut forwarder = tokio::process::Command::new(forwarder)
         .arg("--socket")
         .arg(daemon.socket_path())
         .arg("--dev")

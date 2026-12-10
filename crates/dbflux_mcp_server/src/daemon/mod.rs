@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use dbflux_core::observability::EventOrigin;
+use dbflux_core::observability::EventSink;
 use dbflux_core::observability::actions;
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use rmcp::ServiceExt;
@@ -686,13 +687,16 @@ impl DaemonServer {
     /// handler; on the blocking pool it only delays the row. `failure` names the
     /// row in the warning a failed write logs.
     async fn write_audit_row(&self, event: EventRecord, failure: &'static str) {
-        let audit_service = {
+        // The row only needs `record`, so this path depends on the sink the
+        // governance services emit through, not on the audit implementation.
+        let sink: Arc<dyn EventSink> = {
             let runtime = self.state.runtime.read().await;
-            runtime.audit_service().clone()
+            // `AuditService` is `Clone` over shared state, so this is a handle.
+            Arc::new(runtime.audit_service().clone())
         };
         let written = tokio::time::timeout(
             AUDIT_WRITE_BOUND,
-            tokio::task::spawn_blocking(move || audit_service.record(event)),
+            tokio::task::spawn_blocking(move || sink.record(event)),
         )
         .await;
         match written {
