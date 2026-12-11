@@ -591,3 +591,190 @@ fn a_refused_pin_leaves_the_host_untrusted() {
         "the host is unknown after the refused pin: {next}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The pin outranks a stored match
+// ---------------------------------------------------------------------------
+
+/// A pin that names a different key than the peer presented refuses even
+/// when a recorded key matches the peer: the pin — what the caller verified
+/// out of band — is the connection's trust anchor, and a stored match must
+/// never override it. The legacy-hex record is refused the same way, before
+/// its in-place migration could accept the key.
+#[test]
+fn a_conflicting_pin_refuses_even_when_the_recorded_key_matches() {
+    let refusal = HostKeyDecision::Refuse(SshHostKeyError::Mismatch {
+        host: HOST.to_string(),
+        port: PORT,
+        expected: fingerprint_of(KEY_B),
+        presented: fingerprint_of(KEY_A),
+    });
+
+    assert_eq!(
+        decide_host_key(
+            Some(&fingerprint_of(KEY_A)),
+            KEY_A,
+            Some(&fingerprint_of(KEY_B)),
+            HOST,
+            PORT
+        ),
+        refusal,
+        "a new-format stored match must not override a conflicting pin"
+    );
+
+    assert_eq!(
+        decide_host_key(
+            Some(&hex_encode(KEY_A)),
+            KEY_A,
+            Some(&fingerprint_of(KEY_B)),
+            HOST,
+            PORT
+        ),
+        refusal,
+        "a legacy-hex stored match must not override a conflicting pin"
+    );
+
+    // Through the store: the typed refusal leaves the recorded key in place.
+    let (_dir, store) = scratch_store();
+    let before = format!("{HOST}\t{PORT}\t{}", fingerprint_of(KEY_A));
+    fs::write(&store, &before).unwrap();
+
+    let message = verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&fingerprint_of(KEY_B)))
+        .expect_err("a conflicting pin must refuse even against a stored match")
+        .to_string();
+    assert!(
+        message.contains("does not match"),
+        "the refusal must say the pin does not match: {message}"
+    );
+    assert_eq!(read_store(&store), before, "the refusal stores nothing");
+}
+
+/// Rotation stays possible: a pin that matches the peer still replaces a
+/// stale record (covered by `expected_key_lets_a_rotated_key_replace_a_stale_
+/// recorded_entry`), and a stored match with no pin still connects.
+#[test]
+fn a_matching_pin_still_rotates_a_stale_record_and_an_unpinned_match_still_connects() {
+    let (_dir, store) = scratch_store();
+    fs::write(&store, format!("{HOST}\t{PORT}\t{}", fingerprint_of(KEY_A))).unwrap();
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, None)
+        .expect("an unpinned stored match still connects");
+
+    verify_host_key_at(&store, HOST, PORT, KEY_B, Some(&fingerprint_of(KEY_B)))
+        .expect("a matching pin rotates the stale record");
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_B)),
+        "the record now carries the pinned key"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The store survives a failed write
+// ---------------------------------------------------------------------------
+
+/// A replacement that cannot be prepared leaves the recorded keys intact:
+/// the write goes to a temporary sibling and the live store is replaced
+/// only after that write succeeds. A squatter on the temporary name makes
+/// the preparation fail the way a full disk or a full quota does.
+#[test]
+fn a_failed_store_write_leaves_the_recorded_keys_intact() {
+    let (_dir, store) = scratch_store();
+    let before = format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A));
+    fs::write(&store, &before).unwrap();
+
+    let temp = store.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::create_dir(&temp).expect("squat the temporary store name");
+
+    let error = remove_recorded_host_key_at(&store, HOST, PORT)
+        .expect_err("a failed replacement must surface its error");
+    assert!(
+        error.to_string().contains("known hosts"),
+        "the error must name the store: {error}"
+    );
+    assert_eq!(
+        read_store(&store),
+        before,
+        "the store must survive a failed write without losing a key"
+    );
+
+    // Once the failure is gone, the next mutation works again.
+    std::fs::remove_dir(&temp).expect("release the temporary name");
+    remove_recorded_host_key_at(&store, HOST, PORT).expect("the next write succeeds");
+    assert_eq!(
+        read_store(&store),
+        "",
+        "the entry is gone once writes work again"
+    );
+}
+
+/// The replacement keeps the store's file mode, so a store the platform or
+/// the user restricted stays restricted.
+#[cfg(unix)]
+#[test]
+fn a_store_replacement_preserves_the_files_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, store) = scratch_store();
+    fs::write(&store, "").unwrap();
+    let restricted = std::fs::Permissions::from_mode(0o600);
+    fs::set_permissions(&store, restricted).unwrap();
+
+    enroll_host_key_at(&store, HOST, PORT, KEY_A, None).expect("enrollment writes the store");
+
+    let mode = fs::metadata(&store).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "the replacement must keep the store's mode"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mutations of one store are serialized within the process
+// ---------------------------------------------------------------------------
+
+/// Concurrent mutations of one store all land: each mutation holds the
+/// store's lock from its read through its commit, so one thread's write can
+/// no longer resurrect entries another thread already removed, or drop
+/// entries another thread enrolled.
+#[test]
+fn concurrent_mutations_of_one_store_all_land() {
+    let (_dir, store) = scratch_store();
+    let initial: String = (0..10)
+        .map(|index| format!("host{index}\t{PORT}\t{}\n", fingerprint_of(KEY_A)))
+        .collect();
+    fs::write(&store, &initial).unwrap();
+
+    let threads: Vec<_> = (0..8)
+        .map(|index| {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                for _ in 0..3 {
+                    remove_recorded_host_key_at(&store, &format!("host{index}"), PORT).unwrap();
+                    enroll_host_key_at(&store, &format!("extra{index}"), PORT, KEY_B, None)
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("no thread panics");
+    }
+
+    let mut listed: Vec<String> = list_recorded_host_keys_at(&store)
+        .expect("the store stays readable")
+        .into_iter()
+        .map(|key| key.host)
+        .collect();
+    listed.sort();
+    let mut expected: Vec<String> = (8..10)
+        .map(|index| format!("host{index}"))
+        .chain((0..8).map(|index| format!("extra{index}")))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        listed, expected,
+        "no removal or enrollment may be lost to an interleaved write"
+    );
+}

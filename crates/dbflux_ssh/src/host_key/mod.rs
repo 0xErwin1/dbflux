@@ -12,8 +12,9 @@
 //! Enrollment — writing a key for a host — is a separate, explicit decision
 //! ([`enroll_host_key_at`]); no connect path stores a key on first use.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -154,6 +155,10 @@ pub(crate) fn remove_recorded_host_key_at(
     host: &str,
     port: u16,
 ) -> Result<bool, DbError> {
+    let store_lock = known_hosts_lock(known_hosts);
+    let _store = store_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut entries = load_tofu_known_hosts(known_hosts)?;
     let entry_key = format!("{host}\t{port}");
     let removed = entries.remove(&entry_key).is_some();
@@ -229,10 +234,12 @@ pub(crate) fn tofu_known_hosts_path() -> Result<PathBuf, DbError> {
 /// config directory (`~/.config/dbflux/ssh_known_hosts`) into the data directory.
 ///
 /// Runs at most once per process via `Once`. Never blocks startup and never
-/// errors out: any failure leaves the new path absent, which simply triggers a
-/// fresh TOFU acceptance on the next SSH connect (the pre-existing clean-break
-/// behavior). All best-effort failures are logged with `log::warn!`, never
-/// silently dropped via `let _ =`.
+/// errors out: any failure leaves the new path absent, so every previously
+/// trusted host refuses until the known-hosts file is restored from where it
+/// was, or each host's key is enrolled again (Settings > SSH tunnels: test,
+/// then trust) — host keys are never trusted on first use. All best-effort
+/// failures are logged with `log::warn!`, never silently dropped via
+/// `let _ =`.
 fn migrate_legacy_known_hosts(new_path: &Path) {
     static MIGRATED: std::sync::Once = std::sync::Once::new();
     MIGRATED.call_once(|| {
@@ -288,7 +295,9 @@ fn migrate_known_hosts_paths(old_path: &Path, new_path: &Path) {
             Err(copy_err) => {
                 log::warn!(
                     "Could not migrate SSH known_hosts (rename: {rename_err}; copy: {copy_err}); \
-                         a fresh TOFU prompt will occur on next connect"
+                         connections to every previously trusted host will refuse until the \
+                         known-hosts file is restored or each host's key is enrolled again \
+                         (Settings > SSH tunnels: test, then trust)"
                 );
             }
         },
@@ -329,6 +338,41 @@ fn load_tofu_known_hosts(path: &Path) -> Result<BTreeMap<String, String>, DbErro
     Ok(entries)
 }
 
+/// Serializes known-hosts mutations on one store file within this process.
+/// Keyed by the canonical path, so every spelling of the same file shares
+/// one lock; a store that does not exist yet (first enrollment) is keyed by
+/// its given path.
+///
+/// Every mutator holds its store's lock from the read through the commit,
+/// so two mutations cannot interleave: a removal that read `{A, B}` can no
+/// longer overwrite the enrollment or removal another thread committed in
+/// between.
+///
+/// Processes that share the store file (the desktop app and a headless
+/// server) are **not** serialized by this lock — that needs `flock`, which
+/// std does not expose and the workspace carries no file-locking crate for.
+/// Adding one is a dependency decision that belongs to the workspace owner;
+/// until then, run one process per store file.
+static KNOWN_HOSTS_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The mutation lock of the store at `path`, held by every read-modify-write
+/// caller. A poisoned lock keeps guarding: the store is only rewritten from
+/// a fresh read, so a panic in one mutation cannot corrupt a later one.
+fn known_hosts_lock(path: &Path) -> Arc<Mutex<()>> {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut registry = KNOWN_HOSTS_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.entry(key).or_default().clone()
+}
+
+/// Writes `entries` to the store at `path` as an atomic replacement: the
+/// new content goes to a private temporary sibling first, and the live store
+/// is replaced only after that write and its sync succeeded. A failure at
+/// any point leaves the recorded keys untouched — an in-place `fs::write`
+/// would truncate the store first and lose every recorded key to a full
+/// disk, a full quota, or a failing directory.
 fn save_tofu_known_hosts(path: &Path, entries: &BTreeMap<String, String>) -> Result<(), DbError> {
     let mut output = String::new();
 
@@ -349,9 +393,109 @@ fn save_tofu_known_hosts(path: &Path, entries: &BTreeMap<String, String>) -> Res
         output.push('\n');
     }
 
-    std::fs::write(path, output).map_err(|error| {
-        DbError::connection_failed(format!("Failed to write SSH known hosts: {}", error))
-    })
+    let temp_path = replacement_temp_path(path);
+
+    // The temporary write and its sync must both succeed before the live
+    // store is touched; any failure cleans the temporary up and leaves
+    // the recorded keys exactly as they were.
+    let file = match write_temp_store(&temp_path, path, &output) {
+        Ok(file) => file,
+        Err(error) => {
+            discard_temp_store(&temp_path);
+            return Err(store_write_error(&error));
+        }
+    };
+    if let Err(error) = file.sync_all() {
+        drop(file);
+        discard_temp_store(&temp_path);
+        return Err(store_write_error(&error));
+    }
+    // Release the handle before the rename: on Windows the replacement
+    // cannot move over an open file.
+    drop(file);
+
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        discard_temp_store(&temp_path);
+        return Err(store_write_error(&error));
+    }
+
+    Ok(())
+}
+
+/// The name of the private temporary sibling a replacement is prepared in.
+/// Deterministic per store file and process, so a previous crashed attempt
+/// is cleaned up and retried instead of blocking every later write.
+fn replacement_temp_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("tmp-{}", std::process::id()))
+}
+
+/// The mode a replacement must preserve: the live store's own mode when it
+/// exists, the platform default for a first write.
+#[cfg(unix)]
+fn preserved_mode_of(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn preserved_mode_of(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Creates the temporary store file, writing `contents` and syncing it. A
+/// leftover temporary from a crashed process is removed and retried once.
+fn write_temp_store(
+    temp_path: &Path,
+    live_path: &Path,
+    contents: &str,
+) -> std::io::Result<std::fs::File> {
+    fn create(temp_path: &Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        options.open(temp_path)
+    }
+
+    let mode = preserved_mode_of(live_path);
+    let mut file = match create(temp_path, mode) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A previous attempt of this process crashed before its rename.
+            discard_temp_store(temp_path);
+            create(temp_path, mode)?
+        }
+        Err(error) => return Err(error),
+    };
+
+    std::io::Write::write_all(&mut file, contents.as_bytes())?;
+    Ok(file)
+}
+
+/// Best-effort removal of a leftover temporary store file; `NotFound` means
+/// there was nothing to remove, and anything else is logged.
+fn discard_temp_store(temp_path: &Path) {
+    match std::fs::remove_file(temp_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::warn!(
+            "Failed to remove the temporary SSH known-hosts file {}: {}",
+            temp_path.display(),
+            error
+        ),
+    }
+}
+
+fn store_write_error(error: &std::io::Error) -> DbError {
+    DbError::connection_failed(format!("Failed to write SSH known hosts: {}", error))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -395,10 +539,12 @@ pub(crate) enum HostKeyDecision {
 
 /// The C1 host-key policy as a pure decision: no I/O, no store.
 ///
-/// - a recorded key that matches the presented key connects;
-/// - a matching supplied pin connects and records the verified key — the pin,
-///   not an older store entry, is the trust anchor, so a rotated key replaces
-///   a stale record;
+/// - a recorded key that matches the presented key connects, unless the
+///   caller supplied a pin: a pin naming a different key refuses with
+///   [`SshHostKeyError::Mismatch`] — the pin, not an older store entry, is
+///   the trust anchor;
+/// - a matching supplied pin connects and records the verified key, so a
+///   rotated key replaces a stale record;
 /// - a recorded key that does not match refuses with
 ///   [`SshHostKeyError::Changed`];
 /// - a supplied pin that does not match refuses with
@@ -413,6 +559,26 @@ pub(crate) fn decide_host_key(
 ) -> HostKeyDecision {
     let presented = sha256_base64_fingerprint(presented_key);
     let expected = expected.map(normalize_fingerprint);
+
+    // A pin that names a different key than the peer presented refuses
+    // even when a stored key matches the peer: the caller verified the
+    // pinned fingerprint out of band, so the store must not override it —
+    // and the legacy-hex record must not migrate its way around it either.
+    // A stored key that does not match the peer keeps its own refusal
+    // below (`Changed`), which names what the record held.
+    if let Some(expected) = expected.as_deref()
+        && expected != presented
+        && recorded.is_some_and(|stored| {
+            host_key_matches_stored(stored, presented_key) != HostKeyMatch::Mismatch
+        })
+    {
+        return HostKeyDecision::Refuse(SshHostKeyError::Mismatch {
+            host: host.to_string(),
+            port,
+            expected: expected.to_string(),
+            presented,
+        });
+    }
 
     if let Some(recorded) = recorded {
         match host_key_matches_stored(recorded, presented_key) {
@@ -459,8 +625,9 @@ pub(crate) fn decide_host_key(
     })
 }
 
-/// Verifies like [`verify_host_key`], but keeps a policy refusal typed so
-/// a caller can render its fingerprints without parsing the message.
+/// Verifies like [`decide_host_key`] decides, but keeps a policy refusal
+/// typed so a caller can render its fingerprints without parsing the
+/// message.
 pub(crate) fn verify_host_key_typed(
     session: &Session,
     host: &str,
@@ -487,6 +654,10 @@ pub(crate) fn verify_host_key_at_typed(
     presented_key: &[u8],
     expected: Option<&str>,
 ) -> Result<Result<(), SshHostKeyError>, DbError> {
+    let store_lock = known_hosts_lock(known_hosts);
+    let _store = store_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut entries = load_tofu_known_hosts(known_hosts)?;
     let entry_key = format!("{}\t{}", host, port);
     let recorded = entries.get(&entry_key).map(String::as_str);
@@ -530,6 +701,10 @@ pub(crate) fn enroll_host_key_at(
     presented_key: &[u8],
     expected: Option<&str>,
 ) -> Result<EnrolledHostKey, DbError> {
+    let store_lock = known_hosts_lock(known_hosts);
+    let _store = store_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut entries = load_tofu_known_hosts(known_hosts)?;
     let entry_key = format!("{}\t{}", host, port);
     let recorded = entries.get(&entry_key).map(String::as_str);

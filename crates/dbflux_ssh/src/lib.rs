@@ -359,8 +359,10 @@ pub fn establish_session(
     flatten_establish_error(establish_session_with_expected_key(config, secret, None))
 }
 
-/// Like [`establish_session`], but an unknown host only connects when the
-/// server presents the key `pinned_fingerprint` names (C1).
+/// Like [`establish_session`], but the server must present the key
+/// `pinned_fingerprint` names (C1) — on every connection, known host or not:
+/// the pin, not the recorded store, is the trust anchor, so a stored match
+/// never overrides a conflicting pin.
 ///
 /// Daemon and headless callers pass the pinned key and never enroll: there
 /// is no one to confirm a first-use key, so anything that does not match the
@@ -1404,29 +1406,37 @@ mod tests {
     }
 
     /// Any other failure of the test connection is reported as `Failed`
-    /// with its message, never misread as a host-key state.
+    /// with its message, never misread as a host-key state. The failure is
+    /// produced by a controlled peer: the listener stays bound for the
+    /// whole dial, accepts the connection and closes it immediately, so
+    /// the handshake fails deterministically — nothing can reclaim the
+    /// port the way a dropped listener's port can be.
     #[test]
     fn test_tunnel_connection_reports_other_failures_as_failed() {
-        let closed_port = TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|listener| listener.local_addr())
-            .map(|address| address.port())
-            .expect("bind an ephemeral port");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
+        let port = listener.local_addr().expect("bound address").port();
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("the test dials the peer");
+            drop(stream);
+        });
+
         let config = SshTunnelConfig {
             host: "127.0.0.1".to_string(),
-            port: closed_port,
+            port,
             user: "tester".to_string(),
             auth_method: SshAuthMethod::Password,
             ssh_config_host: None,
         };
 
         let outcome = test_tunnel_connection(&config, None);
+        peer.join().expect("the peer served its connection");
 
         let SshTestOutcome::Failed(message) = outcome else {
-            panic!("a dial failure must be Failed, not a host-key state");
+            panic!("a handshake failure must be Failed, not a host-key state");
         };
         assert!(
-            message.contains(&format!("127.0.0.1:{closed_port}")),
-            "the failure names the target: {message}"
+            message.contains("SSH handshake failed"),
+            "the failure carries the handshake's message: {message}"
         );
     }
 }
