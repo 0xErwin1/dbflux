@@ -993,6 +993,59 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
     }
 }
 
+/// The SSH tunnels section's host-key states: the unknown-host banner's
+/// Trust this host button and the recorded-host-key rows' Remove buttons
+/// each have a keyboard path.
+#[gpui::test]
+fn the_ssh_host_key_states_are_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_ssh::RecordedHostKey;
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::SshTunnels);
+    let capture = FrameCapture::observe(window);
+
+    let section = window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::SshTunnels(section) => section.clone(),
+        _ => unreachable!("the SSH section is open"),
+    });
+
+    window.update(|_, cx| {
+        section.update(cx, |section, cx| {
+            section.ssh_test_status = super::ssh_tunnels_section::SshTestStatus::UnknownHostKey;
+            section.ssh_host_key_refusal = Some(super::ssh_tunnels_section::SshHostKeyRefusal {
+                host: "bastion-lab.example.com".to_string(),
+                port: 22,
+                recorded: None,
+                presented: "SHA256:nK5wR8tY3uJm7xQzP2vBc9dF1hG4eA6sL0oZiXwCqVb".to_string(),
+            });
+            section.ssh_host_keys = vec![
+                RecordedHostKey {
+                    host: "bastion.example.com".to_string(),
+                    port: 22,
+                    fingerprint: "SHA256:q3n7Wc2vJm8pLxT4bR6sYd1kHf5aEgUoZ9rPiNv0XwQ".to_string(),
+                },
+                RecordedHostKey {
+                    host: "jump.us.example.com".to_string(),
+                    port: 2222,
+                    fingerprint: "SHA256:tR8x2mWq5nB7cJd4Kf9gHs1eL6pZa3vXyCu0MoNwQzI".to_string(),
+                },
+            ];
+            cx.notify();
+        })
+    });
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let covered = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+    for expected in ["trust-ssh-host-key", "ssh-host-key-remove-"] {
+        assert!(
+            covered.iter().any(|id| id.starts_with(expected)),
+            "{expected} in {covered:?}"
+        );
+    }
+}
+
 /// The Environments page with a custom environment adds its name field, tone
 /// and rule dropdowns and the delete button to the built-in rows, the add
 /// form's tone chips and its button; each has a keyboard path.

@@ -12,14 +12,18 @@ use crate::tokens::{FormMetrics, SettingsMetrics};
 use dbflux_components::controls::{Button, Checkbox, DropdownSelectionChanged, Input, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
-    BannerBlock, BannerVariant, SegmentedControl, SegmentedItem, Text,
+    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, SegmentedControl, SegmentedItem,
+    Text,
 };
+use dbflux_components::tokens::{ChamferCut, ChromeColors, Feedback, Spacing, ui};
 use dbflux_core::SshTunnelProfile;
+use dbflux_ssh::RecordedHostKey;
 use dbflux_ui_base::{AppStateChanged, AppStateEntity};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
 use gpui_component::dialog::{Dialog, DialogButtonProps};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -46,6 +50,11 @@ pub(super) enum SshFormField {
     DeleteButton,
     TestButton,
     SaveButton,
+    /// The Trust this host action of the unknown-host-key banner: a ring
+    /// stop only while that banner shows.
+    TrustButton,
+    /// The Remove button of the recorded-host-keys row `index`.
+    HostKeyRemove(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +63,34 @@ pub(super) enum SshTestStatus {
     Testing,
     Success,
     Failed,
+    /// The Trust this host action itself failed; `ssh_test_error` says why.
+    TrustFailed,
+    /// The tested host is not recorded; the banner shows the presented
+    /// fingerprint and the trust action.
+    UnknownHostKey,
+    /// The tested host presented a different key than the recorded one; the
+    /// banner shows both fingerprints and offers no trust action.
+    ChangedHostKey,
+}
+
+/// A host-key refusal carried by the test banner: the host, the fingerprint
+/// the server presented, and — when the recorded key changed — the recorded
+/// fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SshHostKeyRefusal {
+    pub(super) host: String,
+    pub(super) port: u16,
+    /// The recorded fingerprint; `None` while the host is unknown.
+    pub(super) recorded: Option<String>,
+    /// The fingerprint the server presented.
+    pub(super) presented: String,
+}
+
+impl SshHostKeyRefusal {
+    /// `host:port` of the refusal, shown as the banner's chip.
+    pub(super) fn host_port(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
 }
 
 /// Manual host/port/user the user had typed before picking an SSH config
@@ -85,6 +122,16 @@ pub(super) struct SshTunnelsSection {
     pub(super) ssh_editing_field: bool,
     pub(super) ssh_test_status: SshTestStatus,
     pub(super) ssh_test_error: Option<String>,
+    /// The host-key refusal the banner shows, set for the unknown-host and
+    /// changed-key states.
+    pub(super) ssh_host_key_refusal: Option<SshHostKeyRefusal>,
+    /// The recorded host keys the group below the form lists.
+    pub(super) ssh_host_keys: Vec<RecordedHostKey>,
+    /// Load or removal failure of the recorded-host-keys group.
+    pub(super) ssh_host_keys_error: Option<String>,
+    /// Test seam (S7): read the recorded host keys from this file instead of
+    /// the user's data directory. Production always reads the real store.
+    pub(super) ssh_known_hosts_path: Option<PathBuf>,
     pub(super) content_focused: bool,
     pub(super) switching_input: bool,
     pub(super) pending_ssh_key_path: Option<String>,
@@ -173,6 +220,8 @@ impl FormSection for SshTunnelsSection {
         let nav = SshFormNav::new(
             self.ssh_auth_method,
             self.editing_tunnel_id,
+            self.ssh_test_status == SshTestStatus::UnknownHostKey,
+            self.ssh_host_keys.len(),
             self.ssh_form_field,
         );
         nav.form_rows()
@@ -260,6 +309,12 @@ impl FormSection for SshTunnelsSection {
             SshFormField::ExportButton => {
                 self.request_export(cx);
             }
+            SshFormField::TrustButton => {
+                self.trust_ssh_host_key(cx);
+            }
+            SshFormField::HostKeyRemove(index) => {
+                self.remove_ssh_host_key_at(index, cx);
+            }
             field if Self::is_input_field(field) => {
                 self.focus_current_field(window, cx);
             }
@@ -330,7 +385,7 @@ impl SshTunnelsSection {
             },
         );
 
-        Self {
+        let mut section = Self {
             app_state,
             editing_tunnel_id: None,
             input_tunnel_name,
@@ -350,6 +405,10 @@ impl SshTunnelsSection {
             ssh_editing_field: false,
             ssh_test_status: SshTestStatus::None,
             ssh_test_error: None,
+            ssh_host_key_refusal: None,
+            ssh_host_keys: Vec::new(),
+            ssh_host_keys_error: None,
+            ssh_known_hosts_path: None,
             content_focused: false,
             switching_input: false,
             pending_ssh_key_path: None,
@@ -370,7 +429,14 @@ impl SshTunnelsSection {
                 picker_loaded_subscription,
                 picker_subscription,
             ],
-        }
+        };
+
+        // The recorded host keys load off the foreground thread; the loader
+        // itself stays empty under cfg(test) until a fixture is injected
+        // (S7, like SshHostPicker::load_default).
+        section.refresh_host_keys(cx);
+
+        section
     }
 
     /// Eye button inside a secret field that shows or hides its value.
@@ -745,7 +811,7 @@ impl SshTunnelsSection {
         layout::master_list_panel("ssh-tunnel-list", toolbar, body, cx)
     }
 
-    fn render_test_status(&self) -> Option<AnyElement> {
+    fn render_test_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = match self.ssh_test_status {
             SshTestStatus::None => return None,
             SshTestStatus::Testing => {
@@ -759,6 +825,25 @@ impl SshTunnelsSection {
                 BannerBlock::new(BannerVariant::Danger, dbflux_i18n::t!("access.ssh_failed"))
                     .with_body(self.ssh_test_error.clone().unwrap_or_default())
             }
+            SshTestStatus::TrustFailed => BannerBlock::new(
+                BannerVariant::Danger,
+                dbflux_i18n::t!("settings.ssh_tunnels.host_key.trust_failed_title"),
+            )
+            .with_body(self.ssh_test_error.clone().unwrap_or_default()),
+            SshTestStatus::UnknownHostKey => {
+                let refusal = self.ssh_host_key_refusal.as_ref()?;
+                return Some(
+                    self.render_unknown_host_key_banner(refusal, cx)
+                        .into_any_element(),
+                );
+            }
+            SshTestStatus::ChangedHostKey => {
+                let refusal = self.ssh_host_key_refusal.as_ref()?;
+                return Some(
+                    self.render_changed_host_key_banner(refusal, cx)
+                        .into_any_element(),
+                );
+            }
         };
 
         Some(
@@ -766,6 +851,241 @@ impl SshTunnelsSection {
                 .mt(FormMetrics::ROW_GAP)
                 .child(banner)
                 .into_any_element(),
+        )
+    }
+
+    /// The unknown-host-key banner: the presented fingerprint and the
+    /// Trust this host action, which pins exactly that fingerprint (the
+    /// approved artboard 01-isl-ssh-unknown-host).
+    fn render_unknown_host_key_banner(
+        &self,
+        refusal: &SshHostKeyRefusal,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(Spacing::XS)
+            .child(
+                Text::caption(dbflux_i18n::t!(
+                    "settings.ssh_tunnels.host_key.presented_fingerprint"
+                ))
+                .muted_foreground(),
+            )
+            .child(fingerprint_block(
+                "ssh-host-key-presented",
+                &refusal.presented,
+                false,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(Spacing::SM)
+                    .child(
+                        Button::new(
+                            "trust-ssh-host-key",
+                            dbflux_i18n::t!("settings.ssh_tunnels.host_key.trust"),
+                        )
+                        .primary()
+                        .icon(AppIcon::Check)
+                        .focused(self.is_cursor_on(SshFormField::TrustButton))
+                        .disabled(self.ssh_test_status == SshTestStatus::Testing)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trust_ssh_host_key(cx);
+                        })),
+                    )
+                    .child(
+                        Text::caption(dbflux_i18n::t!("settings.ssh_tunnels.host_key.trust_hint"))
+                            .muted_foreground(),
+                    ),
+            );
+
+        host_key_banner_shell(
+            cx,
+            dbflux_i18n::t!("settings.ssh_tunnels.host_key.unknown_title"),
+            refusal.host_port(),
+            dbflux_i18n::t!("settings.ssh_tunnels.host_key.unknown_body"),
+            content,
+        )
+    }
+
+    /// The changed-host-key banner: both fingerprints as full-width rows —
+    /// recorded first, presented now below it with the mismatch badge on its
+    /// label — and the attack warning, with no trust action: a changed key is
+    /// a hard stop (the approved artboard 02-isl-ssh-changed-key). Each value
+    /// takes the banner's width so neither is ever clipped for the comparison.
+    fn render_changed_host_key_banner(
+        &self,
+        refusal: &SshHostKeyRefusal,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let recorded = refusal.recorded.clone().unwrap_or_default();
+
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(Spacing::XS)
+            .child(
+                Text::caption(dbflux_i18n::t!("settings.ssh_tunnels.host_key.recorded"))
+                    .muted_foreground(),
+            )
+            .child(fingerprint_block(
+                "ssh-host-key-recorded",
+                &recorded,
+                false,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(Spacing::XS)
+                    .child(
+                        Text::caption(dbflux_i18n::t!(
+                            "settings.ssh_tunnels.host_key.presented_now"
+                        ))
+                        .danger(),
+                    )
+                    .child(Badge::new(
+                        dbflux_i18n::t!("settings.ssh_tunnels.host_key.mismatch"),
+                        BadgeTone::Danger,
+                    )),
+            )
+            .child(fingerprint_block(
+                "ssh-host-key-presented",
+                &refusal.presented,
+                true,
+                cx,
+            ))
+            .child(
+                div().pt(Spacing::XS).child(
+                    BannerBlock::new(
+                        BannerVariant::Warning,
+                        dbflux_i18n::t!("settings.ssh_tunnels.host_key.attack_title"),
+                    )
+                    .with_body(dbflux_i18n::t!("settings.ssh_tunnels.host_key.attack_body")),
+                ),
+            );
+
+        host_key_banner_shell(
+            cx,
+            dbflux_i18n::t!("settings.ssh_tunnels.host_key.changed_title"),
+            refusal.host_port(),
+            dbflux_i18n::t!("settings.ssh_tunnels.host_key.changed_body"),
+            content,
+        )
+    }
+
+    /// The Recorded host keys group below the form: every host key this
+    /// desktop has pinned for SSH tunnels, with removal (the approved
+    /// artboard 03-isl-ssh-host-keys).
+    fn render_host_keys_group(&self, cx: &mut Context<Self>) -> Div {
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .mt(FormMetrics::ROW_GAP)
+            .child(dbflux_components::composites::section_header(
+                dbflux_i18n::t!("settings.ssh_tunnels.host_keys.title"),
+                Some(AppIcon::FingerprintPattern.into()),
+                cx,
+            ))
+            .child(
+                div().pt(Spacing::XS).pb(Spacing::XS).child(
+                    Text::caption(dbflux_i18n::t!("settings.ssh_tunnels.host_keys.hint"))
+                        .muted_foreground(),
+                ),
+            );
+
+        if let Some(error) = self.ssh_host_keys_error.clone() {
+            group = group.child(
+                Text::caption(dbflux_i18n::t!(
+                    "settings.ssh_tunnels.host_keys.load_failed",
+                    error = error
+                ))
+                .danger(),
+            );
+        }
+
+        if self.ssh_host_keys.is_empty() {
+            group.child(layout::master_list_empty(dbflux_i18n::t!(
+                "settings.ssh_tunnels.host_keys.empty"
+            )))
+        } else {
+            let rows = self
+                .ssh_host_keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| self.render_host_key_row(index, key, cx))
+                .collect::<Vec<_>>();
+            group.child(div().flex().flex_col().children(rows))
+        }
+    }
+
+    /// One recorded host key: the host:port, its fingerprint, and Remove.
+    fn render_host_key_row(
+        &self,
+        index: usize,
+        key: &RecordedHostKey,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let host_port = format!("{}:{}", key.host, key.port);
+        let row_id = SharedString::from(format!(
+            "ssh-host-key-remove-{}-{}",
+            key.host.replace(['.', ':'], "-"),
+            key.port
+        ));
+
+        layout::cursor_ring(
+            self.is_cursor_on(SshFormField::HostKeyRemove(index)),
+            div()
+                .flex()
+                .items_center()
+                .gap(Spacing::SM)
+                .min_w_0()
+                .py(Spacing::SM)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Icon::new(AppIcon::Lock)
+                        .size(ui(14.0))
+                        .color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(Spacing::XXS)
+                        .min_w_0()
+                        .flex_1()
+                        .child(Text::code(host_port.clone()))
+                        .child(
+                            div()
+                                .truncate()
+                                .child(Text::code(&key.fingerprint).muted_foreground()),
+                        ),
+                )
+                .child(
+                    Button::new(
+                        row_id,
+                        dbflux_i18n::t!("settings.ssh_tunnels.host_keys.remove"),
+                    )
+                    .danger()
+                    .inline()
+                    .icon(AppIcon::X)
+                    .aria_label(dbflux_i18n::t!(
+                        "settings.ssh_tunnels.host_keys.remove_aria",
+                        host = host_port
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ssh_form_field = SshFormField::HostKeyRemove(index);
+                        this.remove_ssh_host_key_at(index, cx);
+                    })),
+                ),
+            cx,
         )
     }
 
@@ -856,7 +1176,8 @@ impl SshTunnelsSection {
                         .render_password_fields(keyring_available, cx)
                         .into_any_element(),
                 })
-                .children(self.render_test_status()),
+                .children(self.render_test_status(cx))
+                .child(self.render_host_keys_group(cx)),
             None,
             &theme,
         )
@@ -950,6 +1271,100 @@ fn ssh_field_id(field: SshFormField) -> &'static str {
         SshFormField::Password => "password",
         _ => "control",
     }
+}
+
+/// The banner shell the two host-key states share: the chamfered field,
+/// danger stripe, icon, title and host:port chip of the approved artboards.
+/// Built from the same tokens and cut BannerBlock uses, because its slots
+/// (trailing actions, unlabeled pre) do not cover the artboards' layout:
+/// the chip on the title row, the labeled fingerprint blocks and the action
+/// row under them.
+fn host_key_banner_shell(
+    cx: &App,
+    title: impl Into<SharedString>,
+    host_port: String,
+    body: impl Into<SharedString>,
+    content: Div,
+) -> Div {
+    let theme = cx.theme();
+    let accent = theme.danger;
+    let field = accent.opacity(Feedback::BANNER_FILL_ALPHA);
+
+    let head = div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .gap(Spacing::XS)
+        .child(
+            Icon::new(AppIcon::TriangleAlert)
+                .size(Feedback::BANNER_ICON)
+                .color(accent),
+        )
+        .child(
+            Text::body(title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ChromeColors::strong(theme)),
+        )
+        .child(div().flex_1())
+        .child(Badge::new(host_port, BadgeTone::Neutral));
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap(Spacing::XS)
+        .py(Feedback::BANNER_PADDING_Y)
+        .px(Feedback::BANNER_PADDING_X)
+        .child(
+            Chamfer::new(ChamferCut::INPUT)
+                .fill(field)
+                .left_edge(accent, Feedback::BANNER_STRIPE),
+        )
+        .child(head)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(Spacing::XS)
+                .child(Text::body(body))
+                .child(content),
+        )
+}
+
+/// The monospace fingerprint block of the host-key banners, in the shape
+/// of BannerBlock's pre block; danger-tinted for the presented-now key.
+/// The value spans the banner's full width and wraps when it cannot fit —
+/// a fingerprint the user cannot read in full is useless for the
+/// out-of-band comparison, so it is never truncated with an ellipsis.
+/// The block's accessible label carries the full value, so automation and
+/// assistive technology read the same fingerprint the banner draws.
+fn fingerprint_block(id: &'static str, fingerprint: &str, danger: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let block = if danger {
+        Text::code(fingerprint).danger()
+    } else {
+        Text::code(fingerprint)
+    };
+
+    div()
+        .id(id)
+        .role(Role::Label)
+        .aria_label(fingerprint)
+        .w_full()
+        .min_w_0()
+        .px(Spacing::SM)
+        .py(Spacing::XS)
+        .bg(if danger {
+            theme.danger.opacity(Feedback::BANNER_FILL_ALPHA)
+        } else {
+            theme.background
+        })
+        .child(block)
 }
 
 impl SettingsSection for SshTunnelsSection {
@@ -1110,6 +1525,25 @@ mod tests {
         "settings.ssh_tunnels.action.export",
         "settings.ssh_tunnels.action.delete",
         "settings.ssh_tunnels.error.host_and_user_required",
+        "settings.ssh_tunnels.host_key.unknown_title",
+        "settings.ssh_tunnels.host_key.unknown_body",
+        "settings.ssh_tunnels.host_key.presented_fingerprint",
+        "settings.ssh_tunnels.host_key.trust",
+        "settings.ssh_tunnels.host_key.trust_hint",
+        "settings.ssh_tunnels.host_key.changed_title",
+        "settings.ssh_tunnels.host_key.changed_body",
+        "settings.ssh_tunnels.host_key.recorded",
+        "settings.ssh_tunnels.host_key.presented_now",
+        "settings.ssh_tunnels.host_key.mismatch",
+        "settings.ssh_tunnels.host_key.attack_title",
+        "settings.ssh_tunnels.host_key.attack_body",
+        "settings.ssh_tunnels.host_key.trust_failed_title",
+        "settings.ssh_tunnels.host_keys.title",
+        "settings.ssh_tunnels.host_keys.hint",
+        "settings.ssh_tunnels.host_keys.empty",
+        "settings.ssh_tunnels.host_keys.remove",
+        "settings.ssh_tunnels.host_keys.load_failed",
+        "settings.ssh_tunnels.host_keys.remove_failed",
     ];
 
     // Reused from the shared `ssh.*` vocabulary (slice S10, `access_tab.rs`).

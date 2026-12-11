@@ -6094,6 +6094,28 @@ settings:
       host_and_user_required: 主机和用户为必填项
       save_failed: "保存 SSH 隧道配置失败：%{error}"
       delete_failed: "删除 SSH 隧道配置失败：%{error}"
+    host_key:
+      unknown_title: "主机密钥未知"
+      unknown_body: "此主机尚未登记。在信任该主机之前，请通过你已经信任的渠道——主机商控制台，而不是这条连接——核对此指纹。"
+      presented_fingerprint: "出示的指纹"
+      trust: "信任此主机"
+      trust_hint: "只记录这个指纹。点击前密钥若发生变化则拒绝。"
+      changed_title: "主机密钥已更改"
+      changed_body: "此主机出示的密钥与登记的密钥不同。它可能是重建过的服务器，也可能是有人在冒充应答。未发送任何内容：没有密码、没有密钥、没有查询。"
+      recorded: "已登记"
+      presented_now: "现在出示的"
+      mismatch: "不匹配"
+      attack_title: "这可能是攻击"
+      attack_body: "此处没有信任操作。如果你重建了此主机，请在“已记录的主机密钥”下移除它的密钥并再次测试以比对新密钥。如果没有，请将此连接视为已被拦截。"
+      trust_failed_title: "信任此主机失败"
+    host_keys:
+      title: "已记录的主机密钥"
+      hint: "此桌面在 SSH 隧道中信任的主机。移除密钥后，下次连接会拒绝该主机，直到你再次信任它。"
+      empty: "没有已记录的主机密钥"
+      remove: "移除"
+      remove_aria: "移除 %{host} 的已记录密钥"
+      load_failed: "读取已记录的主机密钥失败：%{error}"
+      remove_failed: "移除已记录的主机密钥失败：%{error}"
   proxies:
     group:
       authentication: "认证"

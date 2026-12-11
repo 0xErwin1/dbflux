@@ -1,16 +1,20 @@
 use crate::ssh_shared::{self, SshAuthSelection};
 use dbflux_app::keymap::Modifiers;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
-use dbflux_core::{SshAuthMethod, SshTunnelProfile};
+use dbflux_core::{LogErr, SshAuthMethod, SshTunnelProfile};
 use dbflux_ui_base::AppStateChanged;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
 use gpui::*;
 use uuid::Uuid;
 
+/// The recorded-host-keys fixture seam is test-only (S7).
+#[cfg(test)]
+use std::path::PathBuf;
+
 use super::form_nav::FormGridNav;
 use super::form_section::FormSection;
 use super::ssh_tunnels_section::{
-    SshFocus, SshFormField, SshManualValues, SshTestStatus, SshTunnelsSection,
+    SshFocus, SshFormField, SshHostKeyRefusal, SshManualValues, SshTestStatus, SshTunnelsSection,
 };
 
 /// SSH form navigation. Wraps `FormGridNav` with auth/editing context
@@ -19,6 +23,12 @@ use super::ssh_tunnels_section::{
 pub(super) struct SshFormNav {
     pub(super) auth_method: SshAuthSelection,
     pub(super) editing_id: Option<Uuid>,
+    /// Whether the unknown-host banner's Trust this host action is on the
+    /// ring (only while that banner shows).
+    pub(super) host_key_trust_visible: bool,
+    /// How many recorded host keys the group below the form lists; each
+    /// row's Remove button is a ring stop.
+    pub(super) host_key_count: usize,
     nav: FormGridNav<SshFormField>,
 }
 
@@ -26,11 +36,15 @@ impl SshFormNav {
     pub(super) fn new(
         auth_method: SshAuthSelection,
         editing_id: Option<Uuid>,
+        host_key_trust_visible: bool,
+        host_key_count: usize,
         field: SshFormField,
     ) -> Self {
         Self {
             auth_method,
             editing_id,
+            host_key_trust_visible,
+            host_key_count,
             nav: FormGridNav::new(field),
         }
     }
@@ -61,6 +75,13 @@ impl SshFormNav {
             SshAuthSelection::Password => {
                 rows.push(vec![SshFormField::Password, SshFormField::SaveSecret]);
             }
+        }
+
+        if self.host_key_trust_visible {
+            rows.push(vec![SshFormField::TrustButton]);
+        }
+        for index in 0..self.host_key_count {
+            rows.push(vec![SshFormField::HostKeyRemove(index)]);
         }
 
         if self.editing_id.is_some() {
@@ -136,6 +157,7 @@ impl SshTunnelsSection {
         self.ssh_editing_field = false;
         self.ssh_test_status = SshTestStatus::None;
         self.ssh_test_error = None;
+        self.ssh_host_key_refusal = None;
         self.ssh_manual_backup = None;
         self.pending_ssh_config_host_index = None;
         self.ssh_host_picker
@@ -170,6 +192,7 @@ impl SshTunnelsSection {
         self.ssh_editing_field = false;
         self.ssh_test_status = SshTestStatus::None;
         self.ssh_test_error = None;
+        self.ssh_host_key_refusal = None;
         self.ssh_manual_backup = None;
 
         self.input_tunnel_name
@@ -357,11 +380,12 @@ impl SshTunnelsSection {
         self.clear_form(window, cx);
     }
 
-    pub(super) fn test_ssh_tunnel(&mut self, cx: &mut Context<Self>) {
+    /// The tunnel config and secret the form currently describes, shared by
+    /// the test and trust actions so both dial what the form shows.
+    fn form_ssh_config(&self, cx: &App) -> (dbflux_core::SshTunnelConfig, Option<String>) {
         let host = self.input_ssh_host.read(cx).value().trim().to_string();
         let port_str = self.input_ssh_port.read(cx).value().trim().to_string();
         let user = self.input_ssh_user.read(cx).value().trim().to_string();
-
         let key_path_str = self.input_ssh_key_path.read(cx).value().trim().to_string();
         let passphrase = self.input_ssh_key_passphrase.read(cx).value().to_string();
         let password = self.input_ssh_password.read(cx).value().to_string();
@@ -371,17 +395,6 @@ impl SshTunnelsSection {
             .selected_alias()
             .map(str::to_string);
 
-        // With an alias the alias is the only source of the target (A7);
-        // the manual host and user stay empty and are not required.
-        if ssh_config_host.is_none() && (host.is_empty() || user.is_empty()) {
-            self.ssh_test_status = SshTestStatus::Failed;
-            self.ssh_test_error = Some(dbflux_i18n::t!(
-                "settings.ssh_tunnels.error.host_and_user_required"
-            ));
-            cx.notify();
-            return;
-        }
-
         let config = ssh_shared::build_ssh_config_with_alias(
             &host,
             &port_str,
@@ -390,8 +403,114 @@ impl SshTunnelsSection {
             &key_path_str,
             ssh_config_host.as_deref(),
         );
-
         let secret = ssh_shared::get_ssh_secret(self.ssh_auth_method, &passphrase, &password);
+        (config, secret)
+    }
+
+    pub(super) fn test_ssh_tunnel(&mut self, cx: &mut Context<Self>) {
+        // With an alias the alias is the only source of the target (A7);
+        // the manual host and user stay empty and are not required.
+        if self.ssh_host_picker.read(cx).selected_alias().is_none()
+            && (self.input_ssh_host.read(cx).value().trim().is_empty()
+                || self.input_ssh_user.read(cx).value().trim().is_empty())
+        {
+            self.ssh_test_status = SshTestStatus::Failed;
+            self.ssh_test_error = Some(dbflux_i18n::t!(
+                "settings.ssh_tunnels.error.host_and_user_required"
+            ));
+            cx.notify();
+            return;
+        }
+
+        let (config, secret) = self.form_ssh_config(cx);
+
+        self.ssh_test_status = SshTestStatus::Testing;
+        self.ssh_test_error = None;
+        self.ssh_host_key_refusal = None;
+        cx.notify();
+
+        let this = cx.entity().clone();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { dbflux_ssh::test_tunnel_connection(&config, secret.as_deref()) });
+
+        cx.spawn(async move |_this, cx| {
+            let outcome = task.await;
+
+            cx.update(|cx| {
+                this.update(cx, |this, cx| {
+                    this.apply_test_outcome(outcome);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Applies a test outcome to the banner state, carrying the fingerprints
+    /// the host-key refusals show.
+    fn apply_test_outcome(&mut self, outcome: dbflux_ssh::SshTestOutcome) {
+        use dbflux_ssh::SshTestOutcome;
+
+        match outcome {
+            SshTestOutcome::Connected => {
+                self.ssh_test_status = SshTestStatus::Success;
+                self.ssh_test_error = None;
+                self.ssh_host_key_refusal = None;
+            }
+            SshTestOutcome::UnknownHostKey {
+                host,
+                port,
+                presented,
+            } => {
+                self.ssh_test_status = SshTestStatus::UnknownHostKey;
+                self.ssh_test_error = None;
+                self.ssh_host_key_refusal = Some(SshHostKeyRefusal {
+                    host,
+                    port,
+                    recorded: None,
+                    presented,
+                });
+            }
+            SshTestOutcome::ChangedHostKey {
+                host,
+                port,
+                recorded,
+                presented,
+            } => {
+                self.ssh_test_status = SshTestStatus::ChangedHostKey;
+                self.ssh_test_error = None;
+                self.ssh_host_key_refusal = Some(SshHostKeyRefusal {
+                    host,
+                    port,
+                    recorded: Some(recorded),
+                    presented,
+                });
+            }
+            SshTestOutcome::Failed(message) => {
+                self.ssh_test_status = SshTestStatus::Failed;
+                self.ssh_test_error = Some(message);
+                self.ssh_host_key_refusal = None;
+            }
+        }
+    }
+
+    /// The Trust this host action of the unknown-host banner: pins the host
+    /// key, accepting only the fingerprint the banner showed (C1's
+    /// show-then-pin flow). On success the recorded-keys group refreshes and
+    /// the test runs again to prove the tunnel now connects; on failure the
+    /// banner says why and the host stays untrusted.
+    pub(super) fn trust_ssh_host_key(&mut self, cx: &mut Context<Self>) {
+        let Some(refusal) = self.ssh_host_key_refusal.clone() else {
+            return;
+        };
+        if self.ssh_test_status != SshTestStatus::UnknownHostKey {
+            return;
+        }
+
+        let (config, _secret) = self.form_ssh_config(cx);
+        let shown = refusal.presented.clone();
 
         self.ssh_test_status = SshTestStatus::Testing;
         self.ssh_test_error = None;
@@ -399,10 +518,55 @@ impl SshTunnelsSection {
 
         let this = cx.entity().clone();
 
+        let task = cx
+            .background_executor()
+            .spawn(async move { dbflux_ssh::trust_presented_host_key(&config, &shown) });
+
+        cx.spawn(async move |_this, cx| {
+            let result = task.await;
+
+            cx.update(|cx| {
+                this.update(cx, |this, cx| {
+                    match result {
+                        Ok(_enrolled) => {
+                            this.refresh_host_keys(cx);
+                            this.test_ssh_tunnel(cx);
+                        }
+                        Err(error) => {
+                            this.ssh_test_status = SshTestStatus::TrustFailed;
+                            this.ssh_test_error = Some(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Removes the recorded host key of the group row `index`, through the
+    /// store the group reads; the group refreshes from the store afterwards.
+    pub(super) fn remove_ssh_host_key_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(key) = self.ssh_host_keys.get(index).cloned() else {
+            return;
+        };
+
+        // No test may write the user's known-hosts store (S7): removal only
+        // runs against an injected fixture path under cfg(test).
+        #[cfg(test)]
+        if self.ssh_known_hosts_path.is_none() {
+            return;
+        }
+
+        let store_path = self.ssh_known_hosts_path.clone();
+        let host = key.host.clone();
+        let port = key.port;
+
+        let this = cx.entity().clone();
         let task = cx.background_executor().spawn(async move {
-            match dbflux_ssh::establish_session(&config, secret.as_deref()) {
-                Ok(_session) => Ok(()),
-                Err(error) => Err(format!("{:?}", error)),
+            match &store_path {
+                Some(path) => dbflux_ssh::remove_recorded_host_key_in(path, &host, port),
+                None => dbflux_ssh::remove_recorded_host_key(&host, port),
             }
         });
 
@@ -412,13 +576,12 @@ impl SshTunnelsSection {
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
                     match result {
-                        Ok(()) => {
-                            this.ssh_test_status = SshTestStatus::Success;
-                            this.ssh_test_error = None;
-                        }
+                        Ok(_removed) => this.refresh_host_keys(cx),
                         Err(error) => {
-                            this.ssh_test_status = SshTestStatus::Failed;
-                            this.ssh_test_error = Some(error);
+                            this.ssh_host_keys_error = Some(dbflux_i18n::t!(
+                                "settings.ssh_tunnels.host_keys.remove_failed",
+                                error = error.to_string()
+                            ));
                         }
                     }
                     cx.notify();
@@ -426,6 +589,57 @@ impl SshTunnelsSection {
             });
         })
         .detach();
+    }
+
+    /// Reloads the recorded host keys off the foreground thread. Production
+    /// reads the user's known-hosts store; under cfg(test) only an injected
+    /// fixture path loads, so no test reads the user's data directory (S7,
+    /// like `SshHostPicker::load_default`).
+    pub(super) fn refresh_host_keys(&mut self, cx: &mut Context<Self>) {
+        let store_path = self.ssh_known_hosts_path.clone();
+        #[cfg(test)]
+        let store_path = match store_path {
+            Some(path) => Some(path),
+            None => return,
+        };
+
+        let task = cx.background_executor().spawn(async move {
+            match &store_path {
+                Some(path) => dbflux_ssh::list_recorded_host_keys_in(path),
+                None => dbflux_ssh::list_recorded_host_keys(),
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+
+            this.update(cx, |section, cx| {
+                match result {
+                    Ok(keys) => {
+                        section.ssh_host_keys = keys;
+                        section.ssh_host_keys_error = None;
+                    }
+                    Err(error) => {
+                        section.ssh_host_keys_error = Some(dbflux_i18n::t!(
+                            "settings.ssh_tunnels.host_keys.load_failed",
+                            error = error.to_string()
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    /// Points the recorded-host-keys group at `known_hosts` instead of the
+    /// user's data directory, and loads it. Test seam for fixtures (S7);
+    /// production always reads the real store.
+    #[cfg(test)]
+    pub(super) fn use_host_key_store(&mut self, known_hosts: PathBuf, cx: &mut Context<Self>) {
+        self.ssh_known_hosts_path = Some(known_hosts);
+        self.refresh_host_keys(cx);
     }
 
     pub(super) fn request_delete_tunnel(&mut self, tunnel_id: Uuid, cx: &mut Context<Self>) {
@@ -672,6 +886,13 @@ impl SshTunnelsSection {
                     self.tab_prev();
                     cx.notify();
                 }
+                // D removes the recorded host key under the cursor, as the
+                // Environments page's D removes a custom environment.
+                ("d", modifiers) if modifiers == Modifiers::none() => {
+                    if let SshFormField::HostKeyRemove(index) = self.ssh_form_field {
+                        self.remove_ssh_host_key_at(index, cx);
+                    }
+                }
                 ("g", modifiers) if modifiers == Modifiers::none() => {
                     self.move_first();
                     cx.notify();
@@ -792,6 +1013,8 @@ impl SshTunnelsSection {
         let mut nav = SshFormNav::new(
             self.ssh_auth_method,
             self.editing_tunnel_id,
+            self.ssh_test_status == SshTestStatus::UnknownHostKey,
+            self.ssh_host_keys.len(),
             self.ssh_form_field,
         );
         nav.validate_field();
@@ -803,7 +1026,9 @@ impl SshTunnelsSection {
 mod tests {
     use super::SshFormNav;
     use crate::settings::ssh_tunnels_section::SshFormField;
-    use crate::settings::ssh_tunnels_section::SshTunnelsSection;
+    use crate::settings::ssh_tunnels_section::{
+        SshHostKeyRefusal, SshTestStatus, SshTunnelsSection,
+    };
     use crate::ssh_host_picker::load_ssh_hosts;
     use crate::ssh_shared::SshAuthSelection;
     use dbflux_core::{SshAuthMethod, SshTunnelConfig, SshTunnelProfile};
@@ -812,7 +1037,7 @@ mod tests {
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::keymap::init_keymap;
     use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
-    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px};
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -1074,17 +1299,31 @@ mod tests {
     }
 
     fn nav_private_key_new() -> SshFormNav {
-        SshFormNav::new(SshAuthSelection::PrivateKey, None, SshFormField::Name)
+        SshFormNav::new(
+            SshAuthSelection::PrivateKey,
+            None,
+            false,
+            0,
+            SshFormField::Name,
+        )
     }
 
     fn nav_password_new() -> SshFormNav {
-        SshFormNav::new(SshAuthSelection::Password, None, SshFormField::Name)
+        SshFormNav::new(
+            SshAuthSelection::Password,
+            None,
+            false,
+            0,
+            SshFormField::Name,
+        )
     }
 
     fn nav_private_key_editing() -> SshFormNav {
         SshFormNav::new(
             SshAuthSelection::PrivateKey,
             Some(Uuid::new_v4()),
+            false,
+            0,
             SshFormField::Name,
         )
     }
@@ -1168,14 +1407,26 @@ mod tests {
 
     #[test]
     fn validate_resets_orphaned_private_key() {
-        let mut nav = SshFormNav::new(SshAuthSelection::PrivateKey, None, SshFormField::Password);
+        let mut nav = SshFormNav::new(
+            SshAuthSelection::PrivateKey,
+            None,
+            false,
+            0,
+            SshFormField::Password,
+        );
         nav.validate_field();
         assert_eq!(nav.field(), SshFormField::KeyPath);
     }
 
     #[test]
     fn validate_resets_orphaned_password() {
-        let mut nav = SshFormNav::new(SshAuthSelection::Password, None, SshFormField::KeyPath);
+        let mut nav = SshFormNav::new(
+            SshAuthSelection::Password,
+            None,
+            false,
+            0,
+            SshFormField::KeyPath,
+        );
         nav.validate_field();
         assert_eq!(nav.field(), SshFormField::Password);
     }
@@ -1216,5 +1467,371 @@ mod tests {
         assert!(!SshFormNav::is_input_field(SshFormField::TestButton));
         assert!(!SshFormNav::is_input_field(SshFormField::SaveButton));
         assert!(!SshFormNav::is_input_field(SshFormField::DeleteButton));
+        assert!(!SshFormNav::is_input_field(SshFormField::TrustButton));
+        assert!(!SshFormNav::is_input_field(SshFormField::HostKeyRemove(0)));
+    }
+
+    // ---------------------------------------------------------------------------
+    // T5b tests: host-key states, the trust action, and the recorded-keys group
+    // ---------------------------------------------------------------------------
+
+    /// The unknown-host state renders the Trust this host action, and the
+    /// changed-key state renders none: a changed key is a hard stop, so it must
+    /// offer no one-click trust.
+    #[gpui::test]
+    fn the_unknown_host_state_offers_the_trust_action_and_the_changed_state_offers_none(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+        let result = with_ssh_section_harness(cx, |_app_state, section, window| {
+            let capture = FrameCapture::observe(window);
+            let has_trust_button = |window: &mut VisualTestContext| {
+                let frame = capture.frame(window);
+                frame
+                    .nodes()
+                    .any(|(_, node)| node.id() == "trust-ssh-host-key")
+            };
+
+            // The unknown-host refusal: the banner shows the fingerprint and
+            // the trust action.
+            window.update(|_, cx| {
+                section.update(cx, |section, cx| {
+                    section.ssh_test_status = SshTestStatus::UnknownHostKey;
+                    section.ssh_host_key_refusal = Some(SshHostKeyRefusal {
+                        host: "bastion-lab.example.com".to_string(),
+                        port: 22,
+                        recorded: None,
+                        presented: "SHA256:nK5wR8tY3uJm7xQzP2vBc9dF1hG4eA6sL0oZiXwCqVb".to_string(),
+                    });
+                    cx.notify();
+                })
+            });
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+            let unknown_has_trust = has_trust_button(window);
+
+            // The changed-key refusal: both fingerprints and no trust action.
+            window.update(|_, cx| {
+                section.update(cx, |section, cx| {
+                    section.ssh_test_status = SshTestStatus::ChangedHostKey;
+                    section.ssh_host_key_refusal = Some(SshHostKeyRefusal {
+                        host: "bastion.example.com".to_string(),
+                        port: 22,
+                        recorded: Some(
+                            "SHA256:q3n7Wc2vJm8pLxT4bR6sYd1kHf5aEgUoZ9rPiNv0XwQ".to_string(),
+                        ),
+                        presented: "SHA256:8Yb2sKd0pRzVn6mQf4tLx1uHj7cWgEi3aT9oNs5rBdPk"
+                            .to_string(),
+                    });
+                    cx.notify();
+                })
+            });
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+            let changed_has_trust = has_trust_button(window);
+
+            (unknown_has_trust, changed_has_trust)
+        });
+
+        assert!(result.0, "the unknown-host banner offers Trust this host");
+        assert!(
+            !result.1,
+            "the changed-key banner must offer no trust action"
+        );
+    }
+
+    /// The host-key banners never clip a fingerprint: the changed-key banner
+    /// renders both values in full, stacked as full-width rows rather than
+    /// side-by-side columns, and the unknown-host banner's single value is in
+    /// full too. A fingerprint the user cannot read in full is useless for the
+    /// out-of-band comparison the banners exist for.
+    #[gpui::test]
+    fn the_host_key_banners_show_fingerprints_in_full(cx: &mut gpui::TestAppContext) {
+        use dbflux_ui_base::keyboard_coverage::FrameCapture;
+
+        let recorded = "SHA256:lnBig5qVdZUUI80PEj3eEpSChos8u/GfLDnSsv8ixI0";
+        let presented = "SHA256:aPMq8vwaHqi5GvS0glVGVWnWUxJNZfu4NRKbKBfnAoM";
+
+        let (changed, unknown, wrapped, over_long) =
+            with_ssh_section_harness(cx, |_app_state, section, window| {
+                let capture = FrameCapture::observe(window);
+                let node = |window: &mut VisualTestContext, id: &str| {
+                    let frame = capture.frame(window);
+                    let label = dbflux_components::accessibility::accessible_name(&frame, id);
+                    frame
+                        .nodes()
+                        .find(|(_, node)| node.id() == id)
+                        .map(|(_, node)| (node.content_text().to_owned(), node.bounds(), label))
+                        .unwrap_or_else(|| panic!("the node {id} exists in the frame"))
+                };
+
+                // The changed-key refusal: both fingerprints, no trust action.
+                window.update(|_, cx| {
+                    section.update(cx, |section, cx| {
+                        section.ssh_test_status = SshTestStatus::ChangedHostKey;
+                        section.ssh_host_key_refusal = Some(SshHostKeyRefusal {
+                            host: "bastion.example.com".to_string(),
+                            port: 22,
+                            recorded: Some(recorded.to_string()),
+                            presented: presented.to_string(),
+                        });
+                        cx.notify();
+                    })
+                });
+                let changed = (
+                    node(window, "ssh-host-key-recorded"),
+                    node(window, "ssh-host-key-presented"),
+                );
+
+                // The unknown-host refusal: the single fingerprint.
+                window.update(|_, cx| {
+                    section.update(cx, |section, cx| {
+                        section.ssh_test_status = SshTestStatus::UnknownHostKey;
+                        section.ssh_host_key_refusal = Some(SshHostKeyRefusal {
+                            host: "bastion.example.com".to_string(),
+                            port: 22,
+                            recorded: None,
+                            presented: presented.to_string(),
+                        });
+                        cx.notify();
+                    })
+                });
+                let unknown = node(window, "ssh-host-key-presented");
+
+                // A value longer than the banner can hold on a single line (a
+                // future hash format or a hostile server can present one): it
+                // must wrap onto more lines, not clip.
+                // Long enough to exceed any window the harness can open, so the
+                // block cannot fit it on a single line and must wrap.
+                let over_long = format!("SHA256:{}", "a".repeat(600));
+                window.update(|_, cx| {
+                    section.update(cx, |section, cx| {
+                        section.ssh_test_status = SshTestStatus::ChangedHostKey;
+                        section.ssh_host_key_refusal = Some(SshHostKeyRefusal {
+                            host: "bastion.example.com".to_string(),
+                            port: 22,
+                            recorded: Some(over_long.clone()),
+                            presented: presented.to_string(),
+                        });
+                        cx.notify();
+                    })
+                });
+                let wrapped = node(window, "ssh-host-key-recorded");
+
+                (changed, unknown, wrapped, over_long)
+            });
+
+        assert_eq!(
+            changed.0.0, recorded,
+            "the recorded fingerprint must render in full, never an ellipsis"
+        );
+        assert_eq!(
+            changed.1.0, presented,
+            "the presented fingerprint must render in full, never an ellipsis"
+        );
+
+        // Stacked full-width rows, not two columns sharing the banner width.
+        let recorded_bounds = changed.0.1;
+        let presented_bounds = changed.1.1;
+        assert_eq!(
+            recorded_bounds.origin.x, presented_bounds.origin.x,
+            "both fingerprint rows start at the banner's left edge"
+        );
+        assert!(
+            presented_bounds.origin.y > recorded_bounds.origin.y,
+            "the presented fingerprint renders below the recorded one"
+        );
+        assert_eq!(
+            recorded_bounds.size.width, presented_bounds.size.width,
+            "both fingerprint rows span the banner's full width"
+        );
+
+        assert_eq!(
+            unknown.0, presented,
+            "the unknown-host banner's fingerprint must render in full too"
+        );
+
+        // The blocks announce their full value to automation and assistive
+        // technology through their accessible label, the way the element tree
+        // reads them: a truncated or unnamed block is unverifiable.
+        assert_eq!(
+            changed.0.2.as_deref(),
+            Some(recorded),
+            "the recorded block's accessible label must be the full fingerprint"
+        );
+        assert_eq!(
+            changed.1.2.as_deref(),
+            Some(presented),
+            "the presented block's accessible label must be the full fingerprint"
+        );
+        assert_eq!(
+            unknown.2.as_deref(),
+            Some(presented),
+            "the unknown-host block's accessible label must be the full fingerprint"
+        );
+        assert_eq!(
+            wrapped.2.as_deref(),
+            Some(over_long.as_str()),
+            "the wrapped block's accessible label must be the full fingerprint"
+        );
+
+        // The over-long value wrapped onto more than one line — its block is
+        // taller than the one-line block by at least a line height — and its
+        // text is complete, never clipped with an ellipsis.
+        assert_eq!(
+            wrapped.0, over_long,
+            "an over-long fingerprint must stay complete in the tree"
+        );
+        assert!(
+            wrapped.1.size.height > changed.0.1.size.height + px(10.),
+            "an over-long fingerprint must wrap onto more lines, not clip: \
+             one line is {:?} tall, the wrapped block is {:?}",
+            changed.0.1.size.height,
+            wrapped.1.size.height
+        );
+    }
+
+    /// A scratch known-hosts file the section reads its recorded keys from, so
+    /// no test touches the user's data directory (S7).
+    struct HostKeyStoreFixture(PathBuf);
+
+    impl HostKeyStoreFixture {
+        fn new(entries: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "dbflux-ssh-host-keys-ui-{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create fixture dir");
+            let store = dir.join("ssh_known_hosts");
+            std::fs::write(&store, entries).expect("write fixture store");
+            Self(dir)
+        }
+
+        fn store(&self) -> PathBuf {
+            self.0.join("ssh_known_hosts")
+        }
+
+        fn content(&self) -> String {
+            std::fs::read_to_string(self.store()).unwrap_or_default()
+        }
+    }
+
+    impl Drop for HostKeyStoreFixture {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("fixture cleanup failed: {error}");
+            }
+        }
+    }
+
+    /// The recorded-host-keys group lists the store's keys, and Remove deletes
+    /// exactly the named entry from the store the group reads.
+    #[gpui::test]
+    fn the_recorded_keys_group_removes_a_key_from_the_store(cx: &mut gpui::TestAppContext) {
+        let fixture = HostKeyStoreFixture::new(
+            "alpha.internal\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+         omega.internal\t2222\tSHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        );
+
+        with_ssh_section_harness(cx, |_app_state, section, window| {
+            let store = fixture.store();
+            window.update(|_, cx| {
+                section.update(cx, |section, cx| section.use_host_key_store(store, cx));
+            });
+            window.run_until_parked();
+
+            let listed = window
+                .update(|_, cx| section.update(cx, |section, _| section.ssh_host_keys.clone()));
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|key| key.host.as_str())
+                    .collect::<Vec<_>>(),
+                ["alpha.internal", "omega.internal"],
+                "the group lists the store's keys in order"
+            );
+
+            window.update(|_, cx| {
+                section.update(cx, |section, cx| section.remove_ssh_host_key_at(0, cx));
+            });
+            window.run_until_parked();
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+
+            let listed = window
+                .update(|_, cx| section.update(cx, |section, _| section.ssh_host_keys.clone()));
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|key| key.host.as_str())
+                    .collect::<Vec<_>>(),
+                ["omega.internal"],
+                "only the removed key is gone from the group"
+            );
+
+            let content = fixture.content();
+            assert!(
+                !content.contains("alpha.internal"),
+                "the removal reached the store: {content}"
+            );
+            assert!(
+                content.contains("omega.internal\t2222"),
+                "the other entry stays: {content}"
+            );
+        });
+    }
+
+    #[test]
+    fn form_rows_add_the_trust_stop_only_for_the_unknown_host_state() {
+        let mut nav = SshFormNav::new(
+            SshAuthSelection::PrivateKey,
+            None,
+            false,
+            0,
+            SshFormField::Name,
+        );
+        let rows = nav.form_rows();
+        let all_fields: Vec<_> = rows.iter().flatten().collect();
+        assert!(
+            !all_fields.contains(&&SshFormField::TrustButton),
+            "no trust stop without the unknown-host state"
+        );
+
+        nav.host_key_trust_visible = true;
+        let rows = nav.form_rows();
+        let all_fields: Vec<_> = rows.iter().flatten().collect();
+        assert!(all_fields.contains(&&SshFormField::TrustButton));
+    }
+
+    #[test]
+    fn form_rows_add_one_remove_stop_per_recorded_key_after_the_trust_stop() {
+        let nav = SshFormNav::new(
+            SshAuthSelection::PrivateKey,
+            None,
+            true,
+            2,
+            SshFormField::Name,
+        );
+        let rows = nav.form_rows();
+        let all_fields: Vec<_> = rows.iter().flatten().collect();
+        assert!(all_fields.contains(&&SshFormField::TrustButton));
+        assert!(all_fields.contains(&&SshFormField::HostKeyRemove(0)));
+        assert!(all_fields.contains(&&SshFormField::HostKeyRemove(1)));
+        assert!(!all_fields.contains(&&SshFormField::HostKeyRemove(2)));
+
+        let trust_index = all_fields
+            .iter()
+            .position(|field| **field == SshFormField::TrustButton)
+            .expect("the trust stop exists");
+        let first_remove_index = all_fields
+            .iter()
+            .position(|field| **field == SshFormField::HostKeyRemove(0))
+            .expect("the first remove stop exists");
+        assert!(
+            trust_index < first_remove_index,
+            "the trust stop comes before the recorded-key rows"
+        );
     }
 }

@@ -273,6 +273,18 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
         ("browse-ssh-key", KeyboardPath::Command(Command::Execute)),
         ("ssh-save-secret", KeyboardPath::Command(Command::Execute)),
         ("test-ssh-tunnel", KeyboardPath::Command(Command::Execute)),
+        // The unknown-host banner's trust action: a stop of the SSH form
+        // ring, worked with Enter or Space.
+        (
+            "trust-ssh-host-key",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        // The recorded-host-keys rows: J and K walk the ring, D removes the
+        // key under the cursor (as the Environments page's D does).
+        (
+            "ssh-host-key-remove-*",
+            KeyboardPath::Command(Command::Delete),
+        ),
         (
             "toggle-ssh-passphrase",
             KeyboardPath::Command(Command::Execute),

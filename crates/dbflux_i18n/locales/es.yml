@@ -6094,6 +6094,28 @@ settings:
       host_and_user_required: El host y el usuario son obligatorios
       save_failed: "No se pudieron guardar los perfiles de túnel SSH: %{error}"
       delete_failed: "No se pudo eliminar el perfil de túnel SSH: %{error}"
+    host_key:
+      unknown_title: "Clave de host desconocida"
+      unknown_body: "Este host aún no está registrado. Compara esta huella por un canal en el que ya confíes — la consola del proveedor, no esta conexión — antes de confiar en el host."
+      presented_fingerprint: "Huella presentada"
+      trust: "Confiar en este host"
+      trust_hint: "Registra exactamente esta huella. Una clave que cambie antes de que hagas clic se rechaza."
+      changed_title: "La clave de host cambió"
+      changed_body: "Este host presentó una clave distinta de la registrada. Puede ser un servidor reconstruido, o alguien respondiendo en su lugar. No se envió nada: ni contraseña, ni clave, ni consulta."
+      recorded: "Registrada"
+      presented_now: "Presentada ahora"
+      mismatch: "no coincide"
+      attack_title: "Esto puede ser un ataque"
+      attack_body: "Aquí no hay acción de confianza. Si reconstruiste este host, elimina su clave en Claves de host registradas y prueba de nuevo para comparar la clave nueva. Si no lo hiciste, trata la conexión como interceptada."
+      trust_failed_title: "No se pudo confiar en este host"
+    host_keys:
+      title: "Claves de host registradas"
+      hint: "Hosts en los que este equipo confía para túneles SSH. Al eliminar una clave, la próxima conexión rechaza el host hasta que vuelvas a confiar en él."
+      empty: "No hay claves de host registradas"
+      remove: "Eliminar"
+      remove_aria: "Eliminar la clave registrada de %{host}"
+      load_failed: "No se pudieron leer las claves de host registradas: %{error}"
+      remove_failed: "No se pudo eliminar la clave de host registrada: %{error}"
   proxies:
     group:
       authentication: "Autenticación"
