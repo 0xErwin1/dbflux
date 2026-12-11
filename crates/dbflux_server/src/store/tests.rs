@@ -1107,11 +1107,16 @@ fn two_concurrent_inits_publish_exactly_one_store() {
 
 /// A pty pair for the terminal reader: the slave side is what the reader
 /// sees, the master side is what the test types.
+///
+/// Linux only: `ptsname_r` has no libc binding on macOS, and the terminal
+/// branch this exercises is the unix one the daemon actually runs.
+#[cfg(target_os = "linux")]
 struct PtyPair {
     master: std::fs::File,
     slave: std::fs::File,
 }
 
+#[cfg(target_os = "linux")]
 impl PtyPair {
     fn open() -> Self {
         use std::os::fd::FromRawFd;
@@ -1154,6 +1159,7 @@ impl PtyPair {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
     let pty = PtyPair::open();
