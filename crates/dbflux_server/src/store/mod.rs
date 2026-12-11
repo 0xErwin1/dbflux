@@ -82,6 +82,19 @@
 //! buffers or `secrecy::SecretString`, cleared on drop, and no plaintext secret
 //! is ever written to disk or a log. The process marks itself non-dumpable
 //! ([`crate::hardening`]) before any key material is held.
+//!
+//! Two plaintext copies are known residuals, not covered by those types:
+//!
+//! - `store set` reads the secret into a zeroizing buffer and copies it once
+//!   into a string of exactly its length, so no reallocation frees an
+//!   uncleared block; the reader's buffer is zeroized.
+//! - A passphrase that reaches the daemon through the operator channel's JSON
+//!   frame passes through `serde_json`'s scratch buffers while the frame is
+//!   deserialized, and those are not zeroizing. Closing that needs a
+//!   zeroizing deserializer for the passphrase field of the operator protocol
+//!   type, which lives outside this module (recorded for the operator task).
+//!   The passphrase is wrapped in [`Passphrase`] as soon as the frame is
+//!   parsed.
 
 mod cli;
 mod crypto;
@@ -184,9 +197,7 @@ impl Argon2Params {
     /// header can at most make the daemon allocate; it is checked before any
     /// allocation.
     pub const MAX_MEMORY_KIB: u32 = 1024 * 1024;
-    /// The most passes a file may carry.
     pub const MAX_TIME_COST: u32 = 16;
-    /// The most lanes a file may carry.
     pub const MAX_PARALLELISM: u32 = 8;
 
     /// Refuses parameters the KDF would reject or that no honest writer of this
@@ -288,8 +299,12 @@ impl SecretStoreHandle {
     /// re-created store is reported as locked, not as resolvable with stale
     /// keys.
     pub fn status(&self) -> StoreStatus {
-        if !self.inner.path.exists() {
-            return StoreStatus::MissingFile;
+        match file::path_exists(&self.inner.path) {
+            Ok(true) => {}
+            Ok(false) => return StoreStatus::MissingFile,
+            // A store that cannot be reached is not a store that is not there:
+            // it is locked until the operator fixes the access.
+            Err(_) => return StoreStatus::Locked,
         }
         if self.inner.unlocked.read().is_ok_and(|slot| {
             slot.as_ref()
@@ -381,12 +396,12 @@ impl SecretStoreHandle {
     }
 
     fn locked_or_missing(&self) -> StoreError {
-        if self.inner.path.exists() {
-            StoreError::Locked
-        } else {
-            StoreError::LockedStoreMissing {
+        match file::path_exists(&self.inner.path) {
+            Ok(true) => StoreError::Locked,
+            Ok(false) => StoreError::LockedStoreMissing {
                 path: self.inner.path.clone(),
-            }
+            },
+            Err(error) => error,
         }
     }
 }

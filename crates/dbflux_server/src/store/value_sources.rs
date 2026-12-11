@@ -90,14 +90,12 @@ pub fn enforce_daemon_value_sources(
     profiles: &[ConnectionProfile],
     credentials_directory: Option<&Path>,
 ) -> Result<(), ForbiddenValueSource> {
-    let credentials = credentials_directory
-        .map(PathBuf::from)
-        .and_then(|directory| std::fs::canonicalize(&directory).ok());
+    let credentials = credentials_directory.and_then(CredentialsDirectory::resolve);
 
     for profile in profiles {
         for (field, value_ref) in &profile.value_refs {
             if let Some((source, detail)) =
-                forbidden_source(profile, value_ref, credentials.as_deref())
+                forbidden_source(profile, value_ref, credentials.as_ref())
             {
                 return Err(ForbiddenValueSource {
                     profile_id: profile.id.to_string(),
@@ -118,7 +116,7 @@ pub fn enforce_daemon_value_sources(
 fn forbidden_source(
     profile: &ConnectionProfile,
     value_ref: &ValueRef,
-    credentials: Option<&Path>,
+    credentials: Option<&CredentialsDirectory>,
 ) -> Option<(ValueSourceKind, String)> {
     match value_ref {
         ValueRef::Literal { .. } => None,
@@ -131,11 +129,7 @@ fn forbidden_source(
             format!("dotenv file '{path}', key '{key}'"),
         )),
         ValueRef::File { path, .. } => {
-            let allowed = credentials.is_some_and(|directory| {
-                normalized_credential_path(path)
-                    .and_then(|path| std::fs::canonicalize(path).ok())
-                    .is_some_and(|resolved| resolved.starts_with(directory))
-            });
+            let allowed = credentials.is_some_and(|directory| directory.holds(path));
             (!allowed).then(|| (ValueSourceKind::File, format!("file '{path}'")))
         }
         ValueRef::Secret {
@@ -156,6 +150,38 @@ fn forbidden_source(
             ValueSourceKind::Auth,
             format!("auth-profile field '{field}'"),
         )),
+    }
+}
+
+/// The unit's credentials directory as given and as it resolves.
+struct CredentialsDirectory {
+    given: PathBuf,
+    canonical: PathBuf,
+}
+
+impl CredentialsDirectory {
+    /// `None` when the directory cannot be resolved, which leaves every file
+    /// ref refused.
+    fn resolve(directory: &Path) -> Option<Self> {
+        Some(Self {
+            given: directory.to_path_buf(),
+            canonical: std::fs::canonicalize(directory).ok()?,
+        })
+    }
+
+    /// Whether a file ref reads a credential: the path as the reader will
+    /// open it must itself start with the directory, and it must still
+    /// resolve inside it. The first rules out a link placed outside that
+    /// points in (the link, not the credential, is what the reader opens, and
+    /// its owner is not the unit); the second a link or `..` inside that leads
+    /// out.
+    fn holds(&self, raw: &str) -> bool {
+        let Some(path) = normalized_credential_path(raw) else {
+            return false;
+        };
+        (path.starts_with(&self.given) || path.starts_with(&self.canonical))
+            && std::fs::canonicalize(&path)
+                .is_ok_and(|resolved| resolved.starts_with(&self.canonical))
     }
 }
 

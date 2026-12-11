@@ -4,7 +4,6 @@
 
 use super::{Argon2Params, StoreError};
 
-/// The file's magic.
 pub(super) const MAGIC: &[u8; 8] = b"DBFLXSTR";
 /// The only format version this build reads and writes.
 ///
@@ -37,13 +36,15 @@ pub(super) const SEALED_LEN: usize = 2 + 4 + 4 + 4 + SALT_LEN + 8 + 8 + DIGEST_L
 pub(super) const HEADER_LEN: usize =
     8 + 2 + 2 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN + SEALED_LEN + TAG_LEN + 8 + 8 + DIGEST_LEN;
 /// Where the entries region's byte length sits in the file.
+#[cfg(test)]
 pub(super) const ENTRIES_LEN_OFFSET: usize = HEADER_LEN - 8 - 8 - DIGEST_LEN;
 /// Where the publication generation sits in the file.
+#[cfg(test)]
 pub(super) const GENERATION_OFFSET: usize = HEADER_LEN - 8 - DIGEST_LEN;
 /// Where the entries region's SHA-256 sits in the file.
+#[cfg(test)]
 pub(super) const DIGEST_OFFSET: usize = HEADER_LEN - DIGEST_LEN;
 
-/// The longest name or profile id a record may carry.
 pub(super) const MAX_NAME_BYTES: usize = 256;
 /// The longest plaintext a secret entry may hold: the store carries
 /// credentials, not blobs.

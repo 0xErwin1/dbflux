@@ -30,7 +30,7 @@ impl Store {
         // set` the operator left running), so the existence check and the
         // publication below see the same world.
         let _lock = lock_store(path)?;
-        if path.exists() {
+        if path_exists(path)? {
             return Err(StoreError::AlreadyInitialized {
                 path: path.to_path_buf(),
             });
@@ -282,7 +282,6 @@ impl std::fmt::Debug for UnlockedStore {
 }
 
 impl UnlockedStore {
-    /// The store file this handle unlocks.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -771,7 +770,8 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     if publication.is_err() {
         remove_temporary(&temporary);
     }
-    publication
+    publication?;
+    sync_directory(parent_of(path))
 }
 
 /// Publishes a *new* store file, refusing a file that appeared at the path
@@ -794,7 +794,40 @@ fn write_file_new(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     // A successful link gave the store its content; the temporary name is
     // this function's leftover either way.
     remove_temporary(&temporary);
-    publication
+    publication?;
+    sync_directory(parent_of(path))
+}
+
+/// The directory a store file lives in, `.` for a bare file name.
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Syncs a directory so the rename or link that published the store survives
+/// a crash: the file's own `fsync` does not cover its directory entry.
+pub(super) fn sync_directory(directory: &Path) -> Result<(), StoreError> {
+    std::fs::File::open(directory)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|source| StoreError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })
+}
+
+/// Whether anything, a dangling link included, is at `path`. Only a path that
+/// is not there is absent: a permission or other I/O failure is reported, not
+/// read as a missing store.
+pub(super) fn path_exists(path: &Path) -> Result<bool, StoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 /// Removes a temporary file this module created, reporting rather than

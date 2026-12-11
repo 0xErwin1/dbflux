@@ -23,7 +23,6 @@ pub(super) struct DerivedKeys {
     pub entry_key: Zeroizing<[u8; 32]>,
 }
 
-/// Derives the subkeys for `passphrase` under the header's salt and parameters.
 pub(super) fn derive_keys(
     passphrase: &Passphrase,
     salt: &[u8; 16],
@@ -76,7 +75,6 @@ pub(super) fn derive_keys(
     })
 }
 
-/// Fills a fixed buffer from the operating system's randomness.
 pub(super) fn random_bytes<const N: usize>() -> Result<[u8; N], StoreError> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|error| StoreError::Entropy {

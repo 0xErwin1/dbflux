@@ -412,24 +412,34 @@ fn every_store_error_renders_a_message() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dropped_plaintext_buffers_are_cleared() {
-    // `Zeroizing`'s drop clears whatever it wraps. Wrapping an iterator over a
-    // backing array the test still owns makes the clearing observable through
-    // the same path, instead of reading freed heap memory.
-    let mut backing = [0x41u8; 32];
-    {
-        // The buffer the store would hold: a live view of secret bytes,
-        // dropped without being consumed.
-        let _buffer = Zeroizing::new(backing.iter_mut());
-    }
-    assert!(
-        backing.iter().all(|byte| *byte == 0),
-        "dropping the buffer must clear it"
-    );
+fn every_buffer_that_holds_plaintext_or_key_material_is_zeroizing_by_type() {
+    use super::format::{NONCE_LEN, TAG_LEN};
 
-    // And the types the store carries secret material in are the zeroizing
-    // ones, asserted through the type.
+    // Function-pointer coercions: these stop compiling the moment `open` or
+    // `seal` hands back a plain `Vec`, which is what would let a decrypted
+    // secret outlive its use.
+    type Open = fn(
+        &[u8; 32],
+        &[u8; NONCE_LEN],
+        &[u8],
+        &[u8],
+        &[u8; TAG_LEN],
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError>;
+    type Seal = fn(
+        &[u8; 32],
+        &[u8; NONCE_LEN],
+        &[u8],
+        &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, [u8; TAG_LEN]), StoreError>;
+    fn derives_zeroizing_keys(keys: &super::crypto::DerivedKeys) {
+        let _: &Zeroizing<[u8; 32]> = &keys.verifier_key;
+        let _: &Zeroizing<[u8; 32]> = &keys.entry_key;
+    }
     fn cleared_on_drop<T: ZeroizeOnDrop>() {}
+
+    let _open: Open = super::crypto::open;
+    let _seal: Seal = super::crypto::seal;
+    let _keys_check: fn(&super::crypto::DerivedKeys) = derives_zeroizing_keys;
     cleared_on_drop::<Passphrase>();
     cleared_on_drop::<secrecy::SecretString>();
 }
@@ -2056,4 +2066,139 @@ fn a_reinitialized_store_starts_its_own_generation_floor() {
         .expect("a store with another identity is not a rollback of the old one");
     assert_eq!(handle.status(), StoreStatus::Unlocked);
     drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// Credential files, status errors, durability and plaintext copies (F16)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_symlink_from_outside_into_the_credentials_directory_is_refused() {
+    let credentials = tempfile::tempdir().expect("create the credentials directory");
+    let outside = tempfile::tempdir().expect("create another directory");
+    let secret = credentials.path().join("db-password");
+    std::fs::write(&secret, "value").expect("write the credentials file");
+    let link = outside.path().join("link");
+    std::os::unix::fs::symlink(&secret, &link).expect("link from outside into the directory");
+
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(link.to_string_lossy(), None),
+    )];
+    let error = enforce_daemon_value_sources(&profiles, Some(credentials.path()))
+        .expect_err("the ref's own path must name the credentials directory");
+    assert_eq!(error.source, ValueSourceKind::File);
+    assert!(error.detail.contains("link"), "{error}");
+}
+
+#[test]
+fn a_dot_dot_path_that_leaves_the_credentials_directory_is_refused() {
+    let credentials = tempfile::tempdir().expect("create the credentials directory");
+    let outside = tempfile::tempdir().expect("create another directory");
+    let secret = outside.path().join("db-password");
+    std::fs::write(&secret, "value").expect("write a file outside");
+
+    let escaping = credentials
+        .path()
+        .join("..")
+        .join(outside.path().file_name().expect("the directory's name"))
+        .join("db-password");
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(escaping.to_string_lossy(), None),
+    )];
+    let error = enforce_daemon_value_sources(&profiles, Some(credentials.path()))
+        .expect_err("a path that resolves outside is refused");
+    assert_eq!(error.source, ValueSourceKind::File);
+}
+
+#[test]
+fn a_symlink_inside_the_credentials_directory_to_a_file_inside_is_allowed() {
+    let credentials = tempfile::tempdir().expect("create the credentials directory");
+    let secret = credentials.path().join("db-password");
+    std::fs::write(&secret, "value").expect("write the credentials file");
+    let link = credentials.path().join("alias");
+    std::os::unix::fs::symlink(&secret, &link).expect("link inside the directory");
+
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(link.to_string_lossy(), None),
+    )];
+    enforce_daemon_value_sources(&profiles, Some(credentials.path()))
+        .expect("systemd credentials may be aliased inside their own directory");
+}
+
+#[test]
+fn a_store_behind_an_unreachable_parent_is_not_reported_missing() {
+    let (directory, _path) = fixture();
+    // The store's parent is a regular file: stat answers "not a directory",
+    // which is an I/O failure, not the absence of a store.
+    let barrier = directory.path().join("barrier");
+    std::fs::write(&barrier, b"not a directory").expect("write the barrier");
+    let handle = SecretStoreHandle::open(barrier.join("store.db"));
+
+    assert_ne!(
+        handle.status(),
+        StoreStatus::MissingFile,
+        "only a path that is not there is a missing store"
+    );
+    let error = handle
+        .get("p", "n")
+        .expect_err("a locked handle refuses to resolve");
+    assert!(
+        matches!(error, StoreError::Io { .. }),
+        "an unreachable store is reported as the I/O error it is: {error:?}"
+    );
+    assert!(
+        super::secrets_locked_message(&error).is_none(),
+        "it must not be dressed as a missing store"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_store_that_is_not_there_is_still_missing() {
+    let (directory, path) = fixture();
+    let handle = SecretStoreHandle::open(path.clone());
+    assert_eq!(handle.status(), StoreStatus::MissingFile);
+    let error = handle.get("p", "n").expect_err("nothing to resolve");
+    assert!(
+        matches!(error, StoreError::LockedStoreMissing { .. }),
+        "{error:?}"
+    );
+    drop(directory);
+}
+
+#[test]
+fn publishing_syncs_the_parent_directory() {
+    let (directory, _path) = fixture();
+    super::file::sync_directory(directory.path()).expect("a reachable directory syncs");
+
+    let missing = directory.path().join("absent");
+    let error =
+        super::file::sync_directory(&missing).expect_err("a directory that is gone cannot sync");
+    assert!(matches!(error, StoreError::Io { .. }), "{error:?}");
+}
+
+#[test]
+fn a_secret_buffer_is_copied_once_into_an_exactly_sized_string() {
+    // A reader's buffer carries spare capacity; shrinking it into the final
+    // string would reallocate and free the old block without clearing it.
+    let mut buffer = Vec::with_capacity(4096);
+    buffer.extend_from_slice(b"hunter2");
+    let secret = Zeroizing::new(buffer);
+
+    let text = super::cli::exact_text(&secret).expect("valid UTF-8");
+    assert_eq!(text, "hunter2");
+    assert_eq!(
+        text.capacity(),
+        text.len(),
+        "no spare capacity, so converting it never reallocates"
+    );
+
+    let invalid = Zeroizing::new(vec![0xff, 0xfe]);
+    assert!(matches!(
+        super::cli::exact_text(&invalid),
+        Err(StoreError::InvalidEntry { .. })
+    ));
 }
