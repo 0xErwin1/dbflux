@@ -86,3 +86,66 @@ async fn a_peer_the_configuration_does_not_map_is_refused_and_audited_in_the_dae
         assert_eq!(refusals[0].outcome.as_deref(), Some("failure"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// External RPC providers are off in daemon mode (C6, F9)
+// ---------------------------------------------------------------------------
+
+/// Registers one RPC service in the daemon's own database, the way the desktop
+/// does.
+fn seed_rpc_service(runtime: &StorageRuntime, socket_id: &str, kind: &str, enabled: bool) {
+    let mut service =
+        dbflux_storage::repositories::services::ServiceDto::new(socket_id.to_string());
+    service.service_kind = kind.to_string();
+    service.enabled = enabled;
+    service.command = Some("/usr/bin/true".to_string());
+    runtime
+        .services()
+        .upsert(&service)
+        .expect("register the RPC service");
+}
+
+#[test]
+fn an_enabled_rpc_auth_or_secret_provider_refuses_the_daemon_start() {
+    for kind in ["auth_provider", "secret_provider"] {
+        let uid = current_uid();
+        let mut daemon = DaemonProcess::start_configured(
+            &[(uid, AGENT_CLIENT_ID)],
+            |runtime| {
+                seed_trusted_client(runtime);
+                seed_rpc_service(runtime, "external-provider", kind, true);
+            },
+            &[],
+            "",
+        );
+
+        let status = daemon.wait_for_exit();
+        assert!(!status.success(), "{kind}: the daemon must refuse to start");
+        let log = daemon.stderr_log();
+        assert!(
+            log.contains("external-provider") && log.contains("daemon mode"),
+            "{kind}: the refusal names the service and the mode: {log}"
+        );
+        assert!(
+            !daemon.socket_path().exists(),
+            "{kind}: a refused start leaves no socket behind"
+        );
+    }
+}
+
+#[test]
+fn a_disabled_rpc_provider_and_an_rpc_driver_do_not_stop_the_daemon() {
+    let uid = current_uid();
+    let daemon = DaemonProcess::start_serving(
+        &[(uid, AGENT_CLIENT_ID)],
+        |runtime| {
+            seed_trusted_client(runtime);
+            seed_rpc_service(runtime, "off-provider", "secret_provider", false);
+            seed_rpc_service(runtime, "some-driver", "driver", true);
+        },
+        &[],
+        "",
+    );
+
+    assert!(daemon.is_running(), "{}", daemon.stderr_log());
+}

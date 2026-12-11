@@ -287,7 +287,7 @@ impl ServerState {
     /// `config_dir` is accepted for CLI compatibility but runtime state is loaded
     /// exclusively from `dbflux.db`.
     pub fn new(client_id: String, config_dir: Option<PathBuf>) -> Result<Self, String> {
-        Self::open(client_id, config_dir, true)
+        Self::open(client_id, config_dir, OpenMode::Client)
     }
 
     /// Loads the state a daemon serves its peers from (C2', C3).
@@ -296,7 +296,11 @@ impl ServerState {
     /// because it comes from the kernel for each connection. Serve
     /// [`Self::for_client`], never this value itself.
     pub fn for_daemon(config_dir: Option<PathBuf>) -> Result<Self, String> {
-        let mut state = Self::open(SHARED_DAEMON_CLIENT_ID.to_string(), config_dir, false)?;
+        let mut state = Self::open(
+            SHARED_DAEMON_CLIENT_ID.to_string(),
+            config_dir,
+            OpenMode::Daemon,
+        )?;
         // Hooks are commands, so daemon mode starts with them off and only the
         // operator's configuration turns them on (M7).
         state.hooks_enabled = false;
@@ -364,12 +368,16 @@ impl ServerState {
     fn open(
         client_id: String,
         config_dir: Option<PathBuf>,
-        require_trusted_client: bool,
+        mode: OpenMode,
     ) -> Result<Self, String> {
+        let require_trusted_client = mode == OpenMode::Client;
         let storage_runtime = open_storage_runtime()?;
         let (profiles, profile_load_errors) = load_profiles(&storage_runtime)?;
         let stored_auth_profiles = load_auth_profiles(&storage_runtime)?;
-        let services = dbflux_storage::load_service_configs(&storage_runtime);
+        let services = match mode {
+            OpenMode::Client => dbflux_storage::load_service_configs(&storage_runtime),
+            OpenMode::Daemon => load_daemon_services(&storage_runtime)?,
+        };
         let (runtime, governance_settings) =
             build_runtime(&storage_runtime, config_dir.as_deref())?;
 
@@ -420,6 +428,48 @@ impl ServerState {
 
         Ok(state)
     }
+}
+
+/// How a state is opened: for one stdio client, or for the daemon that serves
+/// many peers over its sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Client,
+    Daemon,
+}
+
+/// The RPC services of the daemon's database, refusing the daemon when one
+/// of them is an enabled external auth or token provider (C6).
+///
+/// Daemon mode resolves values through the encrypted store and nothing else,
+/// and takes its identities from the kernel; an external provider is a
+/// process the daemon would launch and trust with credentials or sessions, so
+/// the daemon does not load one. The refusal is at startup, naming the
+/// service, instead of a provider that silently never loads. A database whose
+/// services cannot be read is refused too: an unreadable list is not an empty
+/// one.
+fn load_daemon_services(
+    runtime: &StorageRuntime,
+) -> Result<Vec<dbflux_core::ServiceConfig>, String> {
+    let services = dbflux_storage::try_load_service_configs(runtime).map_err(|error| {
+        format!("cannot read the RPC services of the daemon's database: {error}")
+    })?;
+    for service in &services {
+        let kind = match service.kind {
+            RpcServiceKind::AuthProvider => "auth provider",
+            RpcServiceKind::SecretProvider => "secret provider",
+            RpcServiceKind::Driver => continue,
+        };
+        if service.enabled {
+            return Err(format!(
+                "the RPC {kind} service '{}' is enabled in the daemon's database, and daemon \
+                 mode does not load external RPC auth or secret providers (C6); disable or \
+                 remove it before starting the daemon",
+                service.socket_id
+            ));
+        }
+    }
+    Ok(services)
 }
 
 /// Mirrors `AppState::list_auth_profiles`: AWS profiles are not stored, they are
