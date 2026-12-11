@@ -186,51 +186,51 @@ pub enum DaemonSocketError {
 impl fmt::Display for DaemonSocketError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SocketDirectoryMissing { .. } |
-            Self::SocketDirectoryUnreadable { .. } |
-            Self::SocketDirectoryIsSymlink { .. } |
-            Self::SocketDirectoryNotADirectory { .. } |
-            Self::SocketDirectoryAccessibleByGroupOrOthers { .. } |
-            Self::SocketDirectoryOwnerNotAllowed { .. } => self.fmt_directory(formatter),
-            Self::InvalidSocketName { .. } |
-            Self::SocketPathOccupied { .. } |
-            Self::SocketPathUnreadable { .. } |
-            Self::SocketPathProbeFailed { .. } |
-            Self::SocketInUse { .. } |
-            Self::StaleSocketOwnerNotExpected { .. } |
-            Self::StaleSocketRemovalFailed { .. } |
-            Self::SocketBindFailed { .. } |
-            Self::SocketModeFailed { .. } |
-            Self::SocketGroupChangeFailed { .. } => self.fmt_socket_file(formatter),
-            Self::AdoptedSocketMissing { .. } |
-            Self::AdoptedSocketNotASocket { .. } |
-            Self::AdoptedSocketOwnerMismatch { .. } |
-            Self::AdoptedSocketGroupMismatch { .. } |
-            Self::AdoptedSocketModeMismatch { .. } |
-            Self::AdoptedSocketPathMismatch { .. } |
-            Self::AdoptedSocketNotStream { .. } |
-            Self::AdoptedSocketNotListening { .. } |
-            Self::AdoptedSocketOptionsUnavailable { .. } |
-            Self::AdoptedSocketSetupFailed { .. } |
-            Self::InheritedSocketSetupFailed { .. } => self.fmt_adoption(formatter),
-            Self::UnknownGroup { .. } |
-            Self::GroupLookupFailed { .. } |
-            Self::ListenPidInvalid { .. } |
-            Self::ListenPidMismatch { .. } |
-            Self::ListenFdsInvalid { .. } |
-            Self::ListenFdNamesMissing |
-            Self::ListenFdNamesMismatch { .. } |
-            Self::InvalidInheritedSocketName { .. } |
-            Self::DuplicateInheritedSocketName { .. } |
-            Self::InheritedSocketMissing { .. } => self.fmt_activation(formatter),
-            Self::AcceptFailed { .. } |
-            Self::PeerCredentialsUnavailable { .. } |
-            Self::ServerUidMismatch { .. } |
-            Self::ConnectFailed { .. } => self.fmt_peer(formatter),
-            Self::DuplicateUid { .. } |
-            Self::DuplicateClientId { .. } |
-            Self::InvalidClientId { .. } |
-            Self::UnknownUid { .. } => self.fmt_identity(formatter),
+            Self::SocketDirectoryMissing { .. }
+            | Self::SocketDirectoryUnreadable { .. }
+            | Self::SocketDirectoryIsSymlink { .. }
+            | Self::SocketDirectoryNotADirectory { .. }
+            | Self::SocketDirectoryAccessibleByGroupOrOthers { .. }
+            | Self::SocketDirectoryOwnerNotAllowed { .. } => self.fmt_directory(formatter),
+            Self::InvalidSocketName { .. }
+            | Self::SocketPathOccupied { .. }
+            | Self::SocketPathUnreadable { .. }
+            | Self::SocketPathProbeFailed { .. }
+            | Self::SocketInUse { .. }
+            | Self::StaleSocketOwnerNotExpected { .. }
+            | Self::StaleSocketRemovalFailed { .. }
+            | Self::SocketBindFailed { .. }
+            | Self::SocketModeFailed { .. }
+            | Self::SocketGroupChangeFailed { .. } => self.fmt_socket_file(formatter),
+            Self::AdoptedSocketMissing { .. }
+            | Self::AdoptedSocketNotASocket { .. }
+            | Self::AdoptedSocketOwnerMismatch { .. }
+            | Self::AdoptedSocketGroupMismatch { .. }
+            | Self::AdoptedSocketModeMismatch { .. }
+            | Self::AdoptedSocketPathMismatch { .. }
+            | Self::AdoptedSocketNotStream { .. }
+            | Self::AdoptedSocketNotListening { .. }
+            | Self::AdoptedSocketOptionsUnavailable { .. }
+            | Self::AdoptedSocketSetupFailed { .. }
+            | Self::InheritedSocketSetupFailed { .. } => self.fmt_adoption(formatter),
+            Self::UnknownGroup { .. }
+            | Self::GroupLookupFailed { .. }
+            | Self::ListenPidInvalid { .. }
+            | Self::ListenPidMismatch { .. }
+            | Self::ListenFdsInvalid { .. }
+            | Self::ListenFdNamesMissing
+            | Self::ListenFdNamesMismatch { .. }
+            | Self::InvalidInheritedSocketName { .. }
+            | Self::DuplicateInheritedSocketName { .. }
+            | Self::InheritedSocketMissing { .. } => self.fmt_activation(formatter),
+            Self::AcceptFailed { .. }
+            | Self::PeerCredentialsUnavailable { .. }
+            | Self::ServerUidMismatch { .. }
+            | Self::ConnectFailed { .. } => self.fmt_peer(formatter),
+            Self::DuplicateUid { .. }
+            | Self::DuplicateClientId { .. }
+            | Self::InvalidClientId { .. }
+            | Self::UnknownUid { .. } => self.fmt_identity(formatter),
         }
     }
 }
