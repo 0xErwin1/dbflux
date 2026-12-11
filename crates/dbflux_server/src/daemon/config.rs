@@ -146,6 +146,10 @@ impl DaemonSettings {
                 message: source.to_string(),
             })?;
 
+        if daemon_uid == 0 {
+            return Err(DaemonStartupError::DaemonIsRoot);
+        }
+
         let socket_directory = match mode {
             DaemonMode::SocketActivated => raw.socket_directory,
             DaemonMode::Development { socket_directory } => socket_directory.clone(),
@@ -163,6 +167,11 @@ impl DaemonSettings {
         )?;
         let agents_gid = agent_group(raw.agents_group, raw.agents_gid, mode)?;
         let operator_gid = operator_group(raw.operator_group, raw.operator_gid, mode)?;
+        if let (Some(agents), Some(operator)) = (agents_gid, operator_gid)
+            && agents == operator
+        {
+            return Err(DaemonStartupError::SharedSocketGroup { gid: agents });
+        }
 
         let auto_unlock = raw
             .auto_unlock
@@ -346,6 +355,18 @@ pub enum DaemonStartupError {
         source: DaemonSocketError,
     },
     AgentUidIsRoot,
+    /// The daemon itself runs as uid 0: nothing separates it from the host,
+    /// and every uid check it makes would prove nothing.
+    DaemonIsRoot,
+    /// The agent socket and the operator socket share one group, so a member
+    /// of either group could reach both.
+    SharedSocketGroup {
+        gid: u32,
+    },
+    /// The unit passed no agent socket descriptor.
+    MissingAgentListener,
+    /// The unit passed no operator socket descriptor.
+    MissingOperatorListener,
     /// The operator uid is the daemon's own uid (C4, T3a extended): the
     /// operator socket would admit the daemon itself.
     OperatorUidIsDaemonUid {
@@ -434,6 +455,26 @@ impl fmt::Display for DaemonStartupError {
                 formatter,
                 "an agent is uid 0 (root); nothing separates root from the daemon, the operator or \
                  the host, so the daemon refuses to start"
+            ),
+            Self::DaemonIsRoot => write!(
+                formatter,
+                "the daemon runs as uid 0 (root); it must run as its own unprivileged user, so \
+                 the daemon refuses to start"
+            ),
+            Self::SharedSocketGroup { gid } => write!(
+                formatter,
+                "agents_gid and operator_gid are both {gid}; the agent and operator sockets must \
+                 have different groups, so the daemon refuses to start"
+            ),
+            Self::MissingAgentListener => write!(
+                formatter,
+                "the unit passed no agent socket descriptor (socket activation named none); the \
+                 daemon refuses to start"
+            ),
+            Self::MissingOperatorListener => write!(
+                formatter,
+                "the unit passed no operator socket descriptor (socket activation named none); \
+                 the daemon refuses to start"
             ),
             Self::OperatorUidIsDaemonUid { uid } => write!(
                 formatter,

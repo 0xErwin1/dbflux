@@ -78,6 +78,21 @@ impl Drop for StatementAdmission {
     }
 }
 
+impl Drop for StatementTasks {
+    /// A connection task that is aborted — by the daemon's shutdown — drops
+    /// its registry with it, and a statement task nobody holds is a detached
+    /// task: dropping the registry aborts every statement it still tracks.
+    fn drop(&mut self) {
+        let handles = match self.handles.get_mut() {
+            Ok(handles) => handles,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for handle in handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
 impl StatementTasks {
     /// One admission slot, or `None` at the cap.
     pub(super) fn try_admit(&self) -> Option<StatementAdmission> {

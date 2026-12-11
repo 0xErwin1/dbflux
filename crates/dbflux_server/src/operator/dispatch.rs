@@ -352,6 +352,21 @@ async fn next_request<R: AsyncRead + Unpin>(
     Frame::Request(Box::new(request))
 }
 
+/// A peer-supplied name as one printable log token: control characters (a
+/// newline that forges a log line) become `?`, and the length is capped.
+pub(super) fn sanitize_for_log(text: &str) -> String {
+    text.chars()
+        .take(64)
+        .map(|character| {
+            if character.is_control() {
+                '?'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
 /// Answers the hello, or refuses a version this daemon does not speak.
 /// `false` ends the connection.
 async fn answer_hello(
@@ -378,8 +393,8 @@ async fn answer_hello(
         return false;
     }
     log::info!(
-        "operator connection {connection_id}: '{client_name}' settled on protocol \
-         v{protocol_version}"
+        "operator connection {connection_id}: '{}' settled on protocol v{protocol_version}",
+        sanitize_for_log(client_name)
     );
     send(
         writer,

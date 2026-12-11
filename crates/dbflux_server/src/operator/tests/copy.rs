@@ -365,3 +365,64 @@ fn a_secret_field_must_be_a_storable_name() {
         "the refusal names the rule: {reason}"
     );
 }
+
+#[test]
+fn a_store_locator_naming_another_profile_is_refused_like_every_stored_reference() {
+    // The C5 binding the daemon enforces for the profiles it loads at startup
+    // holds for a copy too: the only values a copy brings are the ones sent
+    // as `secrets`, which the daemon binds to the new id itself. A reference
+    // that arrives already pointing at the store — at another profile's
+    // entries, or at the copied profile's own source id — is refused.
+    let other_profile = Uuid::new_v4();
+    for locator in [
+        format!("{other_profile}/password"),
+        format!("{}/password", postgres_profile().id),
+    ] {
+        let mut profile = postgres_profile();
+        profile.value_refs.insert(
+            "password".to_string(),
+            ValueRef::Secret {
+                provider: STORE_PROVIDER_ID.to_string(),
+                locator: locator.clone(),
+                json_key: None,
+            },
+        );
+
+        let reason = normalize_copied_profile(profile, vec![], None)
+            .expect_err("a store reference a copy carries is refused");
+
+        assert!(reason.contains("password"), "names the field: {reason}");
+        assert!(
+            reason.contains(&format!("locator '{locator}'")),
+            "names the locator: {reason}"
+        );
+    }
+}
+
+#[test]
+fn parameter_and_auth_references_are_refused() {
+    for (value_ref, named) in [
+        (
+            ValueRef::Parameter {
+                provider: "aws-ssm".to_string(),
+                name: "/prod/db".to_string(),
+                json_key: None,
+            },
+            "parameter provider 'aws-ssm'",
+        ),
+        (
+            ValueRef::Auth {
+                field: "token".to_string(),
+            },
+            "auth field 'token'",
+        ),
+    ] {
+        let mut profile = postgres_profile();
+        profile.value_refs.insert("password".to_string(), value_ref);
+
+        let reason = normalize_copied_profile(profile, vec![], None)
+            .expect_err("a ref outside the daemon is refused");
+
+        assert!(reason.contains(named), "{reason}");
+    }
+}

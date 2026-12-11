@@ -12,7 +12,7 @@ use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{OperatorReply, OperatorResponse};
 use dbflux_ipc::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
 
-use super::policy::{classification_rank, environment_decision_text};
+use super::policy::{classification_rank, environment_decision_text, refuse_unenforceable_read};
 use super::sessions::SessionInFlight;
 use super::{ChannelError, ConnectionIdentity, MAX_RETURNED_ROWS, OperatorServer, audit};
 
@@ -135,6 +135,14 @@ impl OperatorServer {
             dangerous,
         )
         .await?;
+
+        if let Some(driver) = self.state.driver_registry.get(&profile.driver_id()) {
+            refuse_unenforceable_read(
+                &profile.driver_id(),
+                rating.classification,
+                driver.metadata().enforces_read_only(),
+            )?;
+        }
 
         // The connection opens here, on first use, so a refusal above never
         // touches an unreachable database.

@@ -93,6 +93,10 @@ async fn a_peer_the_configuration_does_not_map_is_refused_and_audited_in_the_dae
 
 /// Registers one RPC service in the daemon's own database, the way the desktop
 /// does.
+#[expect(
+    clippy::expect_used,
+    reason = "a fixture that cannot register its service cannot run the test"
+)]
 fn seed_rpc_service(runtime: &StorageRuntime, socket_id: &str, kind: &str, enabled: bool) {
     let mut service =
         dbflux_storage::repositories::services::ServiceDto::new(socket_id.to_string());

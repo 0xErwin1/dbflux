@@ -415,6 +415,9 @@ pub mod error_code {
     /// The operator uid sent requests faster than the channel's rate limit
     /// allows; the request was not run and the connection stays open.
     pub const RATE_LIMITED: &str = "rate_limited";
+    /// A read cannot run on this driver: the channel runs every read where
+    /// writes are refused by the database, and the driver cannot do that.
+    pub const READ_ONLY_UNENFORCEABLE: &str = "read_only_unenforceable";
     /// The operator uid failed to unlock the store too many times in a row
     /// and must wait before another attempt is even checked.
     pub const UNLOCK_THROTTLED: &str = "unlock_throttled";

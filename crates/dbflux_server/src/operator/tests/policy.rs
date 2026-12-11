@@ -93,3 +93,19 @@ fn a_read_on_a_read_only_profile_is_not_refused() {
         None
     );
 }
+
+#[test]
+fn a_read_on_a_driver_that_cannot_enforce_read_only_is_refused_naming_the_driver() {
+    use crate::operator::policy::refuse_unenforceable_read;
+
+    let failure = refuse_unenforceable_read("redis", ExecutionClassification::Read, false)
+        .expect_err("an unenforceable read is refused");
+    assert_eq!(failure.code, "read_only_unenforceable");
+    assert!(failure.message.contains("'redis'"), "{}", failure.message);
+
+    assert!(refuse_unenforceable_read("postgres", ExecutionClassification::Read, true).is_ok());
+    assert!(
+        refuse_unenforceable_read("redis", ExecutionClassification::Write, false).is_ok(),
+        "a mutation is judged by the profile's rules, not by this check"
+    );
+}

@@ -76,9 +76,8 @@ fn config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
 /// A production configuration that also satisfies the operator socket's group
 /// requirement, for the tests that need a fully valid one.
 fn valid_config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
-    let mut body = format!(
-        "operator_uid = {operator_uid}\noperator_group = \"root\"\nagents_group = \"root\"\n\n"
-    );
+    let mut body =
+        format!("operator_uid = {operator_uid}\noperator_gid = 4243\nagents_group = \"root\"\n\n");
     for (uid, client_id) in agents {
         body.push_str(&agent(*uid, client_id));
     }
@@ -340,7 +339,7 @@ fn the_agent_group_is_pinned_as_a_name_or_a_gid() {
     let by_name = ConfigFixture::new();
     let settings = by_name
         .load(&format!(
-            "operator_uid = {operator}\noperator_group = \"root\"\nagents_group = \"root\"\n\n[[agents]]\nuid = {agent}\n\
+            "operator_uid = {operator}\noperator_gid = 4243\nagents_group = \"root\"\n\n[[agents]]\nuid = {agent}\n\
              client_id = \"agent\"\n"
         ))
         .expect("a group name pins the socket group");
@@ -508,7 +507,7 @@ fn the_operator_can_turn_hooks_on_explicitly() {
     let fixture = ConfigFixture::new();
     let daemon = current_uid();
     let body = format!(
-        "operator_uid = {}\noperator_group = \"root\"\nagents_group = \"root\"\n\n[limits]\nhooks = true\n\
+        "operator_uid = {}\noperator_gid = 4243\nagents_group = \"root\"\n\n[limits]\nhooks = true\n\
          max_connections_per_uid = 5\nidle_timeout_seconds = 60\n\n[[agents]]\nuid = {}\n\
          client_id = \"agent\"\n",
         other_uid(daemon),
@@ -646,6 +645,40 @@ fn an_auto_unlock_value_the_daemon_does_not_know_is_refused() {
         "{error}"
     );
     assert!(error.to_string().contains("physical-tpm"), "{error}");
+}
+
+#[test]
+fn a_daemon_that_is_root_is_refused() {
+    let fixture = ConfigFixture::new();
+    let body = valid_config_with_agents(
+        other_uid(current_uid()),
+        &[(other_uid(other_uid(current_uid())), "a")],
+    );
+
+    let error = fixture
+        .load_for(&body, 0)
+        .expect_err("a root daemon proves nothing");
+
+    assert!(matches!(error, DaemonStartupError::DaemonIsRoot), "{error}");
+}
+
+#[test]
+fn the_agent_and_operator_sockets_may_not_share_a_group() {
+    let fixture = ConfigFixture::new();
+    let body = format!(
+        "operator_uid = {}\noperator_gid = 777\nagents_gid = 777\n\n{}",
+        other_uid(current_uid()),
+        agent(other_uid(other_uid(current_uid())), "a")
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("one group for both sockets is refused");
+
+    assert!(
+        matches!(error, DaemonStartupError::SharedSocketGroup { gid: 777 }),
+        "{error}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -109,6 +109,31 @@ pub(super) fn statement_refusal(
     Ok(())
 }
 
+/// A read runs under `ReadOnlyEnforcement::Required`: the database itself
+/// refuses writes while it runs, because the text classifier cannot see a
+/// write hidden in a function call. A driver that cannot enforce that is
+/// refused for reads on this channel, naming the driver, instead of running
+/// the read unguarded — the safe reading of the headless gate, which also
+/// declines to pretend a restriction it cannot enforce.
+pub(super) fn refuse_unenforceable_read(
+    driver_id: &str,
+    classification: ExecutionClassification,
+    driver_enforces_read_only: bool,
+) -> Result<(), ChannelError> {
+    let is_read =
+        classification_rank(classification) <= classification_rank(ExecutionClassification::Read);
+    if is_read && !driver_enforces_read_only {
+        return Err(ChannelError::new(
+            error_code::READ_ONLY_UNENFORCEABLE,
+            format!(
+                "the driver '{driver_id}' cannot enforce read-only execution, so the operator \
+                 channel does not run reads on it"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn environment_decision_text(decision: &EnvironmentDecision) -> &'static str {
     match decision {
         EnvironmentDecision::Allow => "allow",

@@ -14,7 +14,7 @@ use secrecy::SecretString;
 
 use super::ChannelError;
 use super::copy::SSH_SECRET_ENTRY;
-use crate::store::{SecretStoreHandle, StoreError};
+use crate::store::{SecretStoreHandle, StoreError, StoreStatus};
 
 /// Connects one remote profile for an operator session.
 pub(super) async fn connect_profile(
@@ -35,7 +35,7 @@ pub(super) async fn connect_profile(
         ));
     };
 
-    let (resolved, password) = resolve_values(state, profile).await?;
+    let (resolved, password) = resolve_values(state, store, profile).await?;
     let ssh_secret = tunnel_secret(store, profile)?;
 
     let connect = tokio::task::spawn_blocking(move || {
@@ -54,6 +54,7 @@ pub(super) async fn connect_profile(
 /// uses, which on this daemon holds the encrypted store (C5).
 async fn resolve_values(
     state: &ServerState,
+    store: &SecretStoreHandle,
     profile: &ConnectionProfile,
 ) -> Result<(ConnectionProfile, Option<SecretString>), ChannelError> {
     if profile.value_refs.is_empty() {
@@ -72,13 +73,10 @@ async fn resolve_values(
     match resolve_profile_values(profile, &resolver, &context).await {
         Ok(resolved) => Ok(resolved),
         Err(error) => {
-            // The lock's refusal is the marker the store's normalization
-            // writes at the start of its message; the resolution pipeline
-            // wraps that message with its own layers, which
-            // [`secrets_locked_refusal`] peels — so the classification
-            // follows the structured marker, not a substring anywhere in the
-            // text.
-            let code = if secrets_locked_refusal(&error.source) {
+            // The classification is the store's own state, never the text of
+            // the failure: a field or entry named like the lock's marker is
+            // only a name inside a message, and cannot change the code.
+            let code = if lock_is_the_cause(store, profile) {
                 error_code::SECRETS_LOCKED
             } else {
                 error_code::INTERNAL
@@ -89,6 +87,18 @@ async fn resolve_values(
             ))
         }
     }
+}
+
+/// Whether a failed value resolution is the store's lock: the profile reads
+/// from the store and the store cannot resolve right now (locked, missing, or
+/// replaced under its keys). A typed fact about the store and the profile's
+/// refs, not a reading of any message.
+fn lock_is_the_cause(store: &SecretStoreHandle, profile: &ConnectionProfile) -> bool {
+    let reads_the_store = profile.value_refs.values().any(|value_ref| {
+        matches!(value_ref, dbflux_core::ValueRef::Secret { provider, .. }
+            if provider == crate::store::STORE_PROVIDER_ID)
+    });
+    reads_the_store && store.status() != StoreStatus::Unlocked
 }
 
 /// An inline SSH tunnel that authenticates with a password keeps that
@@ -118,34 +128,5 @@ fn tunnel_secret(
                 format!("cannot read the tunnel's stored credential: {error}"),
             ),
         }),
-    }
-}
-
-/// Whether a value-resolution failure is the store's lock refusal. The
-/// store's normalization writes `secrets_locked:` at the start of its own
-/// message; the resolution pipeline wraps that message with one layer per
-/// stage, each peeled here. An entry or field named `secrets_locked` cannot
-/// fake the classification: its name appears inside the wrappers' quotes,
-/// never at a peeled message's start.
-fn secrets_locked_refusal(error: &dbflux_core::DbError) -> bool {
-    let dbflux_core::DbError::ValueResolutionFailed(inner) = error else {
-        return false;
-    };
-    let mut message = inner.as_str();
-    loop {
-        if message.starts_with("secrets_locked:") {
-            return true;
-        }
-        if let Some(rest) = message.strip_prefix("Value resolution failed: ") {
-            message = rest;
-            continue;
-        }
-        if let Some(rest) = message.strip_prefix("Failed to resolve field '")
-            && let Some((_, rest)) = rest.split_once("': ")
-        {
-            message = rest;
-            continue;
-        }
-        return false;
     }
 }

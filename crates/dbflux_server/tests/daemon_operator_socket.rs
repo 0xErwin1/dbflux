@@ -13,6 +13,7 @@
 // is the intended signal.
 #![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
     reason = "the client and fixture helpers abort when the socket, the store or \
               the database cannot be prepared, and a helper that cannot read a \
@@ -679,13 +680,24 @@ fn an_unauthorized_uid_cannot_connect_and_the_refusal_is_audited_once() {
     }
 
     let uid = current_uid();
-    let refusals = wait_for_audit(&daemon, 1, |event| {
+    // A second refused connection is the marker: the accept loop handles
+    // connections in order, so once its row exists the first connection's
+    // refusal has been fully written, and a duplicate of it would show as a
+    // third row.
+    let second = std::os::unix::net::UnixStream::connect(daemon.operator_socket_path())
+        .expect("connect again");
+    second
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout");
+    let mut second = second;
+    let _closed = second.read(&mut buffer);
+    let refusals = wait_for_audit(&daemon, 2, |event| {
         event.error_code.as_deref() == Some("operator_peer_not_authorized")
     });
     assert_eq!(
         refusals.len(),
-        1,
-        "one refused connection is exactly one audit row"
+        2,
+        "two refused connections are exactly two audit rows, never a duplicate"
     );
     assert_eq!(
         refusals[0].actor_id,
@@ -2253,16 +2265,24 @@ fn a_response_write_failure_stops_dispatching_further_requests() {
     wait_for_audit(&daemon, 1, |event| {
         event.action.as_deref() == Some("operator_store_unlock_refused")
     });
-    // The daemon had ample time to run the second request too; only the
-    // first may have run.
-    std::thread::sleep(Duration::from_millis(500));
+    // A marker instead of a pause: a second connection makes its own wrong
+    // unlock and is answered only after its row is written, by which time the
+    // first connection's already-buffered second request has had its turn.
+    // Two rows then mean the first connection ran one request and the marker
+    // one; three would mean the dead connection kept dispatching.
+    let (mut marker, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = marker.request(json!({
+        "op": "unlock_store",
+        "passphrase": "the marker's wrong passphrase",
+    }));
+    assert_eq!(answer["code"], "wrong_passphrase", "{raw}");
     let refusals = daemon
         .audit_events()
         .into_iter()
         .filter(|event| event.action.as_deref() == Some("operator_store_unlock_refused"))
         .count();
     assert_eq!(
-        refusals, 1,
+        refusals, 2,
         "a connection whose writes fail dispatches no further requests"
     );
 }
@@ -2289,7 +2309,7 @@ fn a_missing_entry_named_secrets_locked_is_not_the_locked_store() {
                     environment: None,
                     environment_rule_override: None,
                 },
-                Some("secrets_locked"),
+                Some("x': secrets_locked: y"),
             );
         },
         &format!("store_path = \"{}\"\n", store_path.display()),

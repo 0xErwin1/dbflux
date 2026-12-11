@@ -327,7 +327,9 @@ async fn bind_agent_listener(
     match mode {
         DaemonMode::SocketActivated => {
             let Some(inherited) = inherited else {
-                return Err(DaemonError::Startup(DaemonStartupError::MissingAgentGroup));
+                return Err(DaemonError::Startup(
+                    DaemonStartupError::MissingAgentListener,
+                ));
             };
             // The unit gives the socket its group and the configuration names that
             // group, so adoption checks it against what the daemon was told instead
@@ -365,7 +367,7 @@ async fn bind_operator_listener(
         DaemonMode::SocketActivated => {
             let Some(inherited) = inherited else {
                 return Err(DaemonError::Startup(
-                    DaemonStartupError::MissingOperatorGroup,
+                    DaemonStartupError::MissingOperatorListener,
                 ));
             };
             let Some(spec) = settings.adopted_operator_spec(daemon_uid) else {
@@ -649,7 +651,7 @@ impl fmt::Display for DaemonError {
                 "cannot mark the daemon non-dumpable, so its memory could be read from a core \
                  dump: {source}"
             ),
-            Self::Socket(error) => write!(formatter, "the agent socket failed: {error}"),
+            Self::Socket(error) => write!(formatter, "a daemon socket failed: {error}"),
             Self::Storage(message) => {
                 write!(formatter, "cannot open the daemon storage: {message}")
             }

@@ -241,7 +241,18 @@ fn sigterm_with_an_idle_raw_connection_does_not_wait_for_the_idle_timeout() {
     // idle seconds, and a stop must not spend them.
     let _idle = std::os::unix::net::UnixStream::connect(daemon.socket_path())
         .expect("an agent that connects and stays silent");
-    std::thread::sleep(Duration::from_millis(100));
+    // The accept loop takes connections in order, so a second peer that
+    // completes its MCP handshake proves the idle one was accepted before it.
+    // (The daemon is non-dumpable, so its /proc entries are not readable to
+    // count descriptors.)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the marker handshake");
+    let marker = runtime
+        .block_on(daemon.connect(client_info("the-marker")))
+        .expect("the marker peer completes the handshake");
+    runtime.block_on(marker.cancel()).expect("close the marker");
 
     daemon.send_sigterm();
 

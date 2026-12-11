@@ -8,6 +8,15 @@ mod copy;
 mod limits;
 mod policy;
 mod profile_copy;
+mod tasks;
+
+#[test]
+fn a_peer_supplied_name_cannot_forge_a_log_line() {
+    let name = format!("bridge\nINFO forged {}", "x".repeat(200));
+    let clean = super::dispatch::sanitize_for_log(&name);
+    assert!(!clean.contains('\n'), "{clean}");
+    assert_eq!(clean.chars().count(), 64);
+}
 mod transport;
 mod unlock;
 
