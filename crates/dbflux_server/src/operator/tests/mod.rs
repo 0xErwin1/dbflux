@@ -8,6 +8,7 @@ mod copy;
 mod limits;
 mod policy;
 mod transport;
+mod unlock;
 
 use dbflux_core::{
     ConnectionProfile, DbConfig, EnvironmentDecision, ExecutionClassification, ValueRef,

@@ -415,6 +415,13 @@ pub mod error_code {
     /// The operator uid sent requests faster than the channel's rate limit
     /// allows; the request was not run and the connection stays open.
     pub const RATE_LIMITED: &str = "rate_limited";
+    /// The operator uid failed to unlock the store too many times in a row
+    /// and must wait before another attempt is even checked.
+    pub const UNLOCK_THROTTLED: &str = "unlock_throttled";
+    /// The action's audit row could not be written within its bound, so the
+    /// action is reported as failed and, where it changed state, undone: an
+    /// operator action that leaves no trace is not allowed to stand.
+    pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
     pub const INTERNAL: &str = "internal";
 }
 

@@ -55,6 +55,31 @@ pub(crate) fn operator_actor(uid: u32) -> String {
 /// a stalled runtime writer cannot hold a caller past it. A row that cannot
 /// be written is logged, never fatal: the channel's work already happened.
 pub(crate) async fn write(state: &ServerState, event: EventRecord, failure: &'static str) {
+    if let Err(reason) = write_bounded(state, event).await {
+        log::warn!("{failure}: {reason}");
+    }
+}
+
+/// Writes one event the action it records cannot stand without (C11): copy,
+/// approve, reject and unlock. `Err` names the action and why the row was not
+/// written, and the caller reports its action as failed — undoing it where
+/// it changed state.
+///
+/// A write that times out may still commit a moment later, so the failure
+/// says so: the operator learns the action did not stand, and a row that
+/// lands anyway can only over-report.
+pub(crate) async fn write_required(
+    state: &ServerState,
+    event: EventRecord,
+    action: &str,
+) -> Result<(), String> {
+    write_bounded(state, event).await.map_err(|reason| {
+        format!("{action} was not carried out because its audit row could not be written: {reason}")
+    })
+}
+
+/// One bounded write through the daemon's audit sink, off the async task.
+async fn write_bounded(state: &ServerState, event: EventRecord) -> Result<(), String> {
     let written = tokio::time::timeout(AUDIT_WRITE_BOUND, async {
         let sink: Arc<dyn EventSink> = {
             let runtime = state.runtime.read().await;
@@ -64,15 +89,13 @@ pub(crate) async fn write(state: &ServerState, event: EventRecord, failure: &'st
     })
     .await;
     match written {
-        Ok(Ok(Ok(_record))) => {}
-        Ok(Ok(Err(error))) => log::warn!("{failure}: {error}"),
-        Ok(Err(join_error)) => {
-            log::warn!("{failure}: the write did not finish cleanly ({join_error})")
-        }
-        Err(_) => log::warn!(
-            "{failure}: the write did not finish within {}ms",
+        Ok(Ok(Ok(_record))) => Ok(()),
+        Ok(Ok(Err(error))) => Err(error.to_string()),
+        Ok(Err(join_error)) => Err(format!("the write did not finish cleanly ({join_error})")),
+        Err(_) => Err(format!(
+            "the write did not finish within {}ms and may still commit",
             AUDIT_WRITE_BOUND.as_millis()
-        ),
+        )),
     }
 }
 
@@ -225,6 +248,53 @@ pub(crate) fn unlock_event(uid: u32, store_path: &std::path::Path) -> EventRecor
     .with_summary(format!(
         "Operator uid {uid} unlocked the encrypted secret store with the passphrase"
     ))
+}
+
+/// One passphrase verified against a store that was already unlocked: nothing
+/// changed, and the check is still an operator action worth a row.
+pub(crate) fn unlock_verified_event(uid: u32, store_path: &std::path::Path) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Info,
+        EventCategory::System,
+        EventOutcome::Success,
+    )
+    .with_action("operator_store_unlock_verified")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("secret_store", store_path.display().to_string())
+    .with_summary(format!(
+        "Operator uid {uid} verified the passphrase of the already unlocked encrypted secret \
+         store"
+    ))
+}
+
+/// One unlock attempt refused before it was checked, because its uid is
+/// waiting out a backoff.
+pub(crate) fn unlock_throttled_event(
+    uid: u32,
+    store_path: &std::path::Path,
+    wait: Duration,
+) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Warn,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_action("operator_store_unlock_throttled")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("secret_store", store_path.display().to_string())
+    .with_summary(format!(
+        "Operator uid {uid} tried to unlock the encrypted secret store during a backoff of \
+         {} s after repeated wrong passphrases; the attempt was not checked",
+        wait.as_secs().max(1)
+    ))
+    .with_error(
+        "unlock_throttled",
+        "the unlock attempt came before its backoff ended",
+    )
 }
 
 /// One refused unlock, with how many consecutive refusals preceded it.

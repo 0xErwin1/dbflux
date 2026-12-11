@@ -19,6 +19,7 @@ use super::limits::RequestRates;
 use super::sessions::OperatorSession;
 use super::tasks::{ConnectionTasks, StatementTasks};
 use super::transport::FrameReader;
+use super::unlock::UnlockThrottle;
 use super::{
     ACCEPT_BACKOFF, ConnectionIdentity, SharedWriter, fresh_connection_id, send, session_nonce,
 };
@@ -38,8 +39,9 @@ pub struct OperatorServer {
     /// daemon shutdown closes the rest.
     pub(super) sessions: Arc<StdMutex<HashMap<String, Arc<OperatorSession>>>>,
     /// Consecutive refused unlocks per operator uid (C9'): the count lands in
-    /// the audit row and the refusal response.
-    pub(super) unlock_failures: Arc<StdMutex<HashMap<u32, u32>>>,
+    /// the audit row and the refusal response, and past the free attempts it
+    /// is the backoff the next attempt waits out.
+    pub(super) unlock_throttle: Arc<StdMutex<UnlockThrottle>>,
     /// One unlock at a time, across connections: the status check, the unlock
     /// and the failure accounting are one transition, so a concurrent attempt
     /// waits for it and then sees the completed state instead of recording
@@ -62,7 +64,7 @@ impl OperatorServer {
             refusals: Arc::new(StdMutex::new(RefusalAudit::production())),
             connections: Arc::new(ConnectionTasks::default()),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
-            unlock_failures: Arc::new(StdMutex::new(HashMap::new())),
+            unlock_throttle: Arc::new(StdMutex::new(UnlockThrottle::default())),
             unlock_gate: Arc::new(tokio::sync::Mutex::new(())),
             request_rates: Arc::new(StdMutex::new(RequestRates::production())),
         }
@@ -78,7 +80,7 @@ impl OperatorServer {
             refusals: Arc::clone(&self.refusals),
             connections: Arc::clone(&self.connections),
             sessions: Arc::clone(&self.sessions),
-            unlock_failures: Arc::clone(&self.unlock_failures),
+            unlock_throttle: Arc::clone(&self.unlock_throttle),
             unlock_gate: Arc::clone(&self.unlock_gate),
             request_rates: Arc::clone(&self.request_rates),
         }

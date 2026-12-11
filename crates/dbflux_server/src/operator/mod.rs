@@ -65,6 +65,7 @@ pub use limits::{
     MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID, REQUEST_BURST, REQUESTS_PER_SECOND,
 };
 pub use server::OperatorServer;
+pub use unlock::UNLOCK_FREE_ATTEMPTS;
 
 /// How many rows one statement may return; a larger request is clamped.
 const MAX_RETURNED_ROWS: u32 = 500;

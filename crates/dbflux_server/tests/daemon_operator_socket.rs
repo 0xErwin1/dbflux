@@ -1761,6 +1761,129 @@ fn a_wrong_passphrase_is_refused_counted_and_audited() {
     }
 }
 
+/// A daemon whose store holds one entry and starts locked, with a profile
+/// that needs it.
+fn start_with_locked_store(scratch: &Path) -> (DaemonProcess, String) {
+    let profile_uuid = uuid::Uuid::new_v4();
+    let profile_id = profile_uuid.to_string();
+    let store_path = store_file_with_entry(scratch, &profile_id, "password", PLANTED_SECRET);
+    let daemon = start_operator(
+        |runtime| {
+            seed_profile(
+                runtime,
+                profile_uuid,
+                "store-backed",
+                false,
+                None,
+                None,
+                Some("password"),
+            );
+        },
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    (daemon, profile_id)
+}
+
+fn unlock(client: &mut OperatorClient, passphrase: &str) -> (Value, String) {
+    client.request(json!({"op": "unlock_store", "passphrase": passphrase}))
+}
+
+#[test]
+fn repeated_wrong_passphrases_throttle_the_next_attempt_even_with_the_right_one() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, profile_id) = start_with_locked_store(scratch.path());
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    for _ in 0..dbflux_server::operator::UNLOCK_FREE_ATTEMPTS {
+        let (answer, raw) = unlock(&mut client, "a wrong passphrase");
+        assert_eq!(answer["code"], "wrong_passphrase", "{raw}");
+    }
+
+    // The next attempt is not even checked: backoff, not a verdict.
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "unlock_throttled", "{raw}");
+
+    // The store stays locked, and the throttled attempt is audited.
+    let session = client.open_session(&profile_id);
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "secrets_locked", "{raw}");
+    let throttled = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_store_unlock_throttled")
+    });
+    assert_eq!(throttled.len(), 1, "the throttled attempt is one audit row");
+}
+
+#[test]
+fn an_unlock_on_an_unlocked_store_verifies_the_passphrase_and_is_audited() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, _) = start_with_locked_store(scratch.path());
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+
+    // Already unlocked: a wrong passphrase is still wrong.
+    let (answer, raw) = unlock(&mut client, "not the passphrase");
+    assert_eq!(answer["code"], "wrong_passphrase", "{raw}");
+    let refused = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_store_unlock_refused")
+    });
+    assert_eq!(refused.len(), 1, "the refused check is audited");
+
+    // And the right one is verified and audited as such.
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+    let verified = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_store_unlock_verified")
+    });
+    assert_eq!(verified.len(), 1, "the verification is audited");
+}
+
+/// Makes every audit row with `action` fail to be written, the way a full or
+/// broken audit table would.
+fn block_audit_rows(daemon: &DaemonProcess, action: &str) {
+    dbflux_storage::test_support::execute_batch_at(
+        &daemon.database_path(),
+        &format!(
+            "CREATE TRIGGER block_{action} BEFORE INSERT ON aud_audit_events \
+             WHEN NEW.action = '{action}' \
+             BEGIN SELECT RAISE(ABORT, 'the audit table refuses this row'); END;"
+        ),
+    )
+    .expect("block the audit rows");
+}
+
+fn unblock_audit_rows(daemon: &DaemonProcess, action: &str) {
+    dbflux_storage::test_support::execute_batch_at(
+        &daemon.database_path(),
+        &format!("DROP TRIGGER block_{action};"),
+    )
+    .expect("unblock the audit rows");
+}
+
+#[test]
+fn an_unlock_whose_audit_row_cannot_be_written_fails_and_leaves_the_store_locked() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, profile_id) = start_with_locked_store(scratch.path());
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    block_audit_rows(&daemon, "operator_store_unlocked");
+
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "audit_unavailable", "{raw}");
+
+    // Nothing was unlocked: the action did not stand without its row.
+    let session = client.open_session(&profile_id);
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "secrets_locked", "{raw}");
+
+    // Once the audit works again the same unlock goes through.
+    unblock_audit_rows(&daemon, "operator_store_unlocked");
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+}
+
 /// A store file with one planted secret entry bound to `profile_id`, started
 /// locked (no unit credential ever unlocks it).
 fn store_file_with_entry(
