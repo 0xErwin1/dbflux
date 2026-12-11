@@ -43,6 +43,13 @@ impl ConfigFixture {
     fn load(&self, body: &str) -> Result<DaemonSettings, DaemonStartupError> {
         DaemonSettings::load(&self.write(body), &DaemonMode::SocketActivated)
     }
+
+    /// [`Self::load`] against a fixed daemon uid: the uid rules are about
+    /// identities, not about whoever happens to run the test, and root under
+    /// a CI runner is refused for its own reasons.
+    fn load_for(&self, body: &str, daemon_uid: u32) -> Result<DaemonSettings, DaemonStartupError> {
+        DaemonSettings::load_for(&self.write(body), &DaemonMode::SocketActivated, daemon_uid)
+    }
 }
 
 fn agent(uid: u32, client_id: &str) -> String {
@@ -51,6 +58,18 @@ fn agent(uid: u32, client_id: &str) -> String {
 
 fn config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
     let mut body = format!("operator_uid = {operator_uid}\nagents_group = \"root\"\n\n");
+    for (uid, client_id) in agents {
+        body.push_str(&agent(*uid, client_id));
+    }
+    body
+}
+
+/// A production configuration that also satisfies the operator socket's group
+/// requirement, for the tests that need a fully valid one.
+fn valid_config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
+    let mut body = format!(
+        "operator_uid = {operator_uid}\noperator_group = \"root\"\nagents_group = \"root\"\n\n"
+    );
     for (uid, client_id) in agents {
         body.push_str(&agent(*uid, client_id));
     }
@@ -312,7 +331,7 @@ fn the_agent_group_is_pinned_as_a_name_or_a_gid() {
     let by_name = ConfigFixture::new();
     let settings = by_name
         .load(&format!(
-            "operator_uid = {operator}\nagents_group = \"root\"\n\n[[agents]]\nuid = {agent}\n\
+            "operator_uid = {operator}\noperator_group = \"root\"\nagents_group = \"root\"\n\n[[agents]]\nuid = {agent}\n\
              client_id = \"agent\"\n"
         ))
         .expect("a group name pins the socket group");
@@ -328,7 +347,7 @@ fn the_agent_group_is_pinned_as_a_name_or_a_gid() {
     let by_gid = ConfigFixture::new();
     let settings = by_gid
         .load(&format!(
-            "operator_uid = {operator}\nagents_gid = 4242\n\n[[agents]]\nuid = {agent}\n\
+            "operator_uid = {operator}\noperator_group = \"root\"\nagents_gid = 4242\n\n[[agents]]\nuid = {agent}\n\
              client_id = \"agent\"\n"
         ))
         .expect("a gid pins the socket group");
@@ -451,7 +470,7 @@ fn hooks_are_off_and_the_limits_are_small_unless_the_operator_says_otherwise() {
     let daemon = current_uid();
 
     let settings = fixture
-        .load(&config_with_agents(
+        .load(&valid_config_with_agents(
             other_uid(daemon),
             &[(other_uid(other_uid(daemon)), "agent")],
         ))
@@ -480,7 +499,7 @@ fn the_operator_can_turn_hooks_on_explicitly() {
     let fixture = ConfigFixture::new();
     let daemon = current_uid();
     let body = format!(
-        "operator_uid = {}\nagents_group = \"root\"\n\n[limits]\nhooks = true\n\
+        "operator_uid = {}\noperator_group = \"root\"\nagents_group = \"root\"\n\n[limits]\nhooks = true\n\
          max_connections_per_uid = 5\nidle_timeout_seconds = 60\n\n[[agents]]\nuid = {}\n\
          client_id = \"agent\"\n",
         other_uid(daemon),
@@ -529,4 +548,195 @@ fn a_refused_configuration_binds_no_socket() {
         0,
         "a refused start must not bind a socket"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The secret store's place in the configuration (S4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_store_path_defaults_to_the_state_directory() {
+    let fixture = ConfigFixture::new();
+    let body = valid_config_with_agents(
+        other_uid(current_uid()),
+        &[(other_uid(other_uid(current_uid())), "a")],
+    );
+
+    let settings = fixture.load(&body).expect("a valid configuration");
+
+    assert_eq!(
+        settings.store_path(),
+        Path::new(crate::store::DEFAULT_STORE_PATH),
+        "the store lives with the daemon's state by default"
+    );
+}
+
+#[test]
+fn the_store_path_is_configurable() {
+    let fixture = ConfigFixture::new();
+    let body = format!(
+        "store_path = \"/srv/dbflux/secrets.db\"\n\n{}",
+        valid_config_with_agents(
+            other_uid(current_uid()),
+            &[(other_uid(other_uid(current_uid())), "a")],
+        )
+    );
+
+    let settings = fixture.load(&body).expect("a valid configuration");
+
+    assert_eq!(settings.store_path(), Path::new("/srv/dbflux/secrets.db"));
+}
+
+// ---------------------------------------------------------------------------
+// The operator socket's configuration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_operator_uid_that_is_the_daemon_is_refused_in_production() {
+    let fixture = ConfigFixture::new();
+    let daemon = 60000;
+
+    let error = fixture
+        .load_for(
+            &format!(
+                "operator_uid = {daemon}\noperator_group = \"root\"\n\n{}",
+                agent(other_uid(daemon), "an-agent")
+            ),
+            daemon,
+        )
+        .expect_err("an operator that is the daemon proves nothing about separation");
+
+    assert!(
+        matches!(error, DaemonStartupError::OperatorUidIsDaemonUid { uid } if uid == daemon),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("the daemon's own uid"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_development_run_accepts_an_operator_that_is_the_daemon_user() {
+    let fixture = ConfigFixture::new();
+    // A fixed non-root daemon uid, so the test reaches its assertions on a
+    // runner that is root — where uid 0 would be refused for being root
+    // before the development exception could accept it.
+    let daemon = 60000;
+    let body = format!(
+        "operator_uid = {daemon}\n\n{}",
+        agent(other_uid(daemon), "dev-agent")
+    );
+    let path = fixture.write(&body);
+
+    let settings = DaemonSettings::load_for(
+        &path,
+        &DaemonMode::Development {
+            socket_directory: fixture.directory().join("sockets"),
+        },
+        daemon,
+    )
+    .expect("a development machine has one user, so the daemon accepts it as the operator");
+
+    assert_eq!(settings.operator_uid(), daemon);
+    assert!(
+        settings
+            .operator_policy()
+            .authorize(Path::new("/run/dbflux/operator.sock"), daemon)
+            .is_ok(),
+        "the operator policy admits exactly the operator uid"
+    );
+    assert!(
+        settings
+            .operator_policy()
+            .authorize(Path::new("/run/dbflux/operator.sock"), other_uid(daemon))
+            .is_err(),
+        "the operator policy refuses every other uid"
+    );
+}
+
+#[test]
+fn an_operator_uid_of_root_is_refused() {
+    let fixture = ConfigFixture::new();
+    // A fixed non-root daemon uid, so the same-uid guard cannot take this
+    // case over from the root refusal when the runner itself is root.
+    let daemon = 60000;
+
+    let error = fixture
+        .load_for(
+            &format!(
+                "operator_uid = 0\noperator_group = \"root\"\n\n{}",
+                agent(other_uid(daemon), "an-agent")
+            ),
+            daemon,
+        )
+        .expect_err("root is separated from nothing");
+
+    assert!(
+        matches!(error, DaemonStartupError::OperatorUidIsRoot),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_missing_operator_group_is_refused_in_production() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+
+    let error = fixture
+        .load(&config_with_agents(
+            other_uid(daemon),
+            &[(other_uid(other_uid(daemon)), "an-agent")],
+        ))
+        .expect_err("production adoption must check the operator socket's group");
+
+    assert!(
+        matches!(error, DaemonStartupError::MissingOperatorGroup),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("operator_group"),
+        "the refusal names what to set: {error}"
+    );
+}
+
+#[test]
+fn an_ambiguous_operator_group_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+
+    let error = fixture
+        .load(&format!(
+            "operator_uid = {}\noperator_group = \"root\"\noperator_gid = 0\n\
+             agents_group = \"root\"\n\n{}",
+            other_uid(daemon),
+            agent(other_uid(other_uid(daemon)), "an-agent")
+        ))
+        .expect_err("two names for one group could disagree");
+
+    assert!(
+        matches!(error, DaemonStartupError::AmbiguousOperatorGroup),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_unknown_operator_group_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+
+    let error = fixture
+        .load(&format!(
+            "operator_uid = {}\noperator_group = \"no-such-group-xyz\"\nagents_group = \"root\"\n\n{}",
+            other_uid(daemon),
+            agent(other_uid(other_uid(daemon)), "an-agent")
+        ))
+        .expect_err("a group that does not exist cannot be checked");
+
+    match error {
+        DaemonStartupError::UnknownOperatorGroup { source } => {
+            assert!(source.to_string().contains("no-such-group-xyz"), "{source}")
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }

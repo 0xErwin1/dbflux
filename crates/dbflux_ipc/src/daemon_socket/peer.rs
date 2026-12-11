@@ -24,13 +24,22 @@ impl PeerPolicy {
         }
     }
 
+    /// An allowlist of uids that own no client id: the operator socket's shape
+    /// (C10'). One uid per operator, decided by the configuration, and no
+    /// identity is derived from it beyond the uid itself.
+    pub fn from_uids(uids: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            allowed_uids: uids.into_iter().collect(),
+        }
+    }
+
     fn allows(&self, uid: u32) -> bool {
         self.allowed_uids.contains(&uid)
     }
 
     /// `Ok(())` means the peer may talk to `socket_path`; `Err` carries the
     /// refusal a caller logs or audits.
-    pub(crate) fn authorize(&self, socket_path: &Path, peer_uid: u32) -> Result<(), PeerRefusal> {
+    pub fn authorize(&self, socket_path: &Path, peer_uid: u32) -> Result<(), PeerRefusal> {
         if self.allows(peer_uid) {
             return Ok(());
         }

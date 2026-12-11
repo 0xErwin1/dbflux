@@ -1320,18 +1320,27 @@ fn owned_scratch_descriptor(path: &Path) -> (std::os::unix::io::OwnedFd, RawFd) 
 }
 
 #[test]
-fn inherited_descriptors_are_closed_except_the_agent_one_and_marked_close_on_exec() {
+fn inherited_descriptors_are_closed_except_the_kept_ones_and_marked_close_on_exec() {
     let scratch = ScratchDirectory::create();
     let (agent, agent_number) = owned_scratch_descriptor(&scratch.join("agent-fd"));
+    let (operator, operator_number) = owned_scratch_descriptor(&scratch.join("operator-fd"));
     let (other, other_number) = owned_scratch_descriptor(&scratch.join("other-fd"));
 
-    let kept = prepare_inherited_fds(vec![agent, other], agent_number)
-        .expect("prepare the inherited descriptors");
+    let kept = prepare_inherited_fds(
+        vec![agent, operator, other],
+        &[agent_number, operator_number],
+    )
+    .expect("prepare the inherited descriptors");
 
-    assert!(
-        is_close_on_exec(kept.as_raw_fd()),
-        "the listener the daemon keeps must not leak into an exec'd child"
-    );
+    let kept_numbers: Vec<RawFd> = kept.iter().map(|fd| fd.as_raw_fd()).collect();
+    assert_eq!(kept_numbers.len(), 2, "both channels are kept");
+    for number in [&agent_number, &operator_number] {
+        assert!(kept_numbers.contains(number), "channel {number} is kept");
+        assert!(
+            is_close_on_exec(*number),
+            "a listener the daemon keeps must not leak into an exec'd child"
+        );
+    }
     assert!(
         !descriptor_is_open(other_number),
         "an unclaimed descriptor is closed instead of left open"
@@ -1810,4 +1819,166 @@ fn identity_map_lookup_of_an_unknown_uid_fails() {
         DaemonSocketError::UnknownUid { uid } => assert_eq!(uid, 4242),
         other => panic!("unexpected error: {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// The operator socket (T6, C10')
+// ---------------------------------------------------------------------------
+
+fn operator_spec(scratch: &ScratchDirectory) -> AdoptedSocketSpec {
+    AdoptedSocketSpec::new("operator", scratch.current_uid(), scratch.current_gid())
+}
+
+#[test]
+fn the_operator_socket_lands_beside_the_agent_socket_in_the_checked_directory() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+
+    let agent = socket_file_path(&directory, "agents").expect("agent socket path");
+    let operator = socket_file_path(&directory, "operator").expect("operator socket path");
+
+    assert_eq!(
+        agent.file_name(),
+        Some(std::ffi::OsStr::new("agents.sock")),
+        "the agent socket keeps its name"
+    );
+    assert_eq!(
+        operator.file_name(),
+        Some(std::ffi::OsStr::new("operator.sock")),
+        "the operator socket is its own file"
+    );
+    assert_eq!(
+        agent.parent(),
+        operator.parent(),
+        "both channels live in the one checked directory"
+    );
+}
+
+#[tokio::test]
+async fn adopt_accepts_the_operator_socket_with_its_own_name() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "operator").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let listener = adopt_daemon_listener(inherited, &directory, &operator_spec(&scratch))
+        .await
+        .expect("adopt the operator socket");
+
+    assert_eq!(listener.socket_path(), socket_path);
+    assert!(
+        matches!(
+            listener.remove_bound_socket(),
+            Ok(false) // an adopted socket belongs to the unit
+        ),
+        "the daemon never removes a socket it adopted"
+    );
+}
+
+#[tokio::test]
+async fn adopt_refuses_an_operator_socket_owned_by_another_uid() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let gid = scratch.current_gid();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "operator").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let error = adopt_daemon_listener(
+        inherited,
+        &directory,
+        &AdoptedSocketSpec::new("operator", unique_other_uid(uid), gid),
+    )
+    .await
+    .expect_err("the operator socket must be the daemon's own");
+
+    match error {
+        DaemonSocketError::AdoptedSocketOwnerMismatch {
+            path, actual_uid, ..
+        } => {
+            assert_eq!(path, socket_path, "the refusal names operator.sock");
+            assert_eq!(actual_uid, uid);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn adopt_refuses_an_operator_socket_in_another_group() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let foreign_gid = unique_other_uid(scratch.current_gid());
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "operator").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+
+    let error = adopt_daemon_listener(
+        inherited,
+        &directory,
+        &AdoptedSocketSpec::new("operator", uid, foreign_gid),
+    )
+    .await
+    .expect_err("the operator socket must carry its dedicated group");
+
+    match error {
+        DaemonSocketError::AdoptedSocketGroupMismatch { path, .. } => {
+            assert_eq!(path, socket_path, "the refusal names operator.sock");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn adopt_refuses_an_operator_socket_with_another_mode() {
+    let scratch = ScratchDirectory::create();
+    let directory = verified_directory(&scratch);
+    let socket_path = socket_file_path(&directory, "operator").expect("socket path");
+    let inherited = bind_std_socket(&socket_path);
+    set_mode(&socket_path, 0o666);
+
+    let error = adopt_daemon_listener(inherited, &directory, &operator_spec(&scratch))
+        .await
+        .expect_err("the operator socket must be 0660");
+
+    match error {
+        DaemonSocketError::AdoptedSocketModeMismatch {
+            path, actual_mode, ..
+        } => {
+            assert_eq!(path, socket_path, "the refusal names operator.sock");
+            assert_eq!(actual_mode, 0o666);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn inherited_sockets_refuse_a_missing_operator_descriptor() {
+    let sockets =
+        parse_inherited(Some("1"), Some("4242"), Some("agent")).expect("one named descriptor");
+
+    let error = sockets
+        .descriptor(OPERATOR_SOCKET_NAME)
+        .expect_err("nothing is named operator");
+
+    match error {
+        DaemonSocketError::InheritedSocketMissing { name } => {
+            assert_eq!(name, OPERATOR_SOCKET_NAME)
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn a_uid_policy_allows_exactly_its_own_uids() {
+    let allowed = 4242u32;
+
+    let policy = PeerPolicy::from_uids([allowed]);
+
+    let refusal = policy
+        .authorize(Path::new("/run/dbflux/operator.sock"), allowed + 1)
+        .expect_err("a uid outside the allowlist is refused");
+    assert_eq!(refusal.peer_uid(), allowed + 1);
+    policy
+        .authorize(Path::new("/run/dbflux/operator.sock"), allowed)
+        .expect("the allowlisted uid is the operator");
 }
