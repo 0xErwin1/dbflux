@@ -1287,6 +1287,16 @@ fn mysql_type_to_kind(col_type: mysql::consts::ColumnType) -> ColumnKind {
     }
 }
 
+/// The canonical spelling of a MySQL ssl mode: the one identifier the
+/// strict-egress gate and the connection options agree on. The gate has
+/// always matched case-insensitively while the option builder matches
+/// exactly, so the mode is normalized once, where it enters the driver, and
+/// every consumer — the gate, the PREFERRED fallback, the option builder —
+/// compares the same value.
+fn normalize_mysql_ssl_mode(mode: &str) -> String {
+    mode.trim().to_ascii_uppercase()
+}
+
 fn extract_mysql_config(config: &DbConfig) -> Result<ExtractedMysqlConfig, DbError> {
     match config {
         DbConfig::MySQL {
@@ -1309,7 +1319,7 @@ fn extract_mysql_config(config: &DbConfig) -> Result<ExtractedMysqlConfig, DbErr
             port: *port,
             user: user.clone(),
             database: database.clone(),
-            ssl_mode: ssl_mode.clone().unwrap_or_else(|| "PREFERRED".to_string()),
+            ssl_mode: normalize_mysql_ssl_mode(ssl_mode.as_deref().unwrap_or("PREFERRED")),
             ssl_paths: MysqlSslPaths {
                 root_cert: ssl_root_cert_path.clone(),
                 client_cert: ssl_client_cert_path.clone(),
@@ -6016,6 +6026,134 @@ mod tests {
             .and_then(|attrs| attrs.get("program_name"))
             .map(String::as_str);
         assert_eq!(program_name, Some(dbflux_core::client_identity()));
+    }
+
+    #[test]
+    fn the_ssl_mode_is_normalized_once_where_the_driver_reads_it() {
+        use super::{DbConfig, extract_mysql_config};
+
+        fn extracted_mode(mode: Option<&str>) -> String {
+            let mut config = DbConfig::default_mysql();
+            if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+                *ssl_mode = mode.map(str::to_string);
+            }
+            extract_mysql_config(&config)
+                .expect("a mysql config extracts")
+                .ssl_mode
+        }
+
+        assert_eq!(extracted_mode(None), "PREFERRED");
+        assert_eq!(extracted_mode(Some(" preferred ")), "PREFERRED");
+        assert_eq!(extracted_mode(Some("verify_identity")), "VERIFY_IDENTITY");
+        assert_eq!(extracted_mode(Some("Verify_Identity")), "VERIFY_IDENTITY");
+        // An unknown value stays itself: the gate refuses it and the option
+        // builder keeps its documented PREFERRED-like fallback.
+        assert_eq!(extracted_mode(Some("SOMETHING_ELSE")), "SOMETHING_ELSE");
+    }
+
+    #[test]
+    fn the_mode_the_strict_gate_accepts_is_the_mode_the_connection_uses() {
+        use super::{DbConfig, MysqlSslPaths, build_mysql_opts, egress_tls, extract_mysql_config};
+
+        fn ssl_flags_of_profile_mode(mode: &str) -> (bool, bool) {
+            let mut config = DbConfig::default_mysql();
+            if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+                *ssl_mode = Some(mode.to_string());
+            }
+            let extracted = extract_mysql_config(&config).expect("a mysql config extracts");
+
+            let strict = egress_tls::EgressTlsPolicy {
+                strict: true,
+                allow_tunnel_loopback: false,
+            };
+            assert!(
+                egress_tls::enforce_verified_tls(
+                    &strict,
+                    &extracted.ssl_mode,
+                    "db.internal",
+                    false
+                )
+                .is_ok(),
+                "{mode} passes the strict gate after normalization"
+            );
+
+            let opts = build_mysql_opts(
+                "db.internal",
+                3306,
+                "root",
+                None,
+                None,
+                &extracted.ssl_mode,
+                &MysqlSslPaths {
+                    root_cert: None,
+                    client_cert: None,
+                    client_key: None,
+                },
+            );
+            let ssl = opts
+                .get_ssl_opts()
+                .expect("a verifying mode sets ssl options");
+            (ssl.accept_invalid_certs(), ssl.skip_domain_validation())
+        }
+
+        // Both spellings must connect with full verification: the strict
+        // gate accepts the mode case-insensitively, so a hand-edited profile
+        // spelling it lowercase must not fall through to the option
+        // builder's unknown-mode fallback, which accepts invalid
+        // certificates.
+        assert_eq!(
+            ssl_flags_of_profile_mode("VERIFY_IDENTITY"),
+            (false, false),
+            "the canonical spelling fully verifies"
+        );
+        assert_eq!(
+            ssl_flags_of_profile_mode("verify_identity"),
+            (false, false),
+            "the lowercase spelling must build the same options, not the fallback"
+        );
+    }
+
+    #[test]
+    fn an_unknown_mode_keeps_the_preferred_like_fallback() {
+        use super::{DbConfig, MysqlSslPaths, build_mysql_opts, egress_tls, extract_mysql_config};
+
+        let mut config = DbConfig::default_mysql();
+        if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+            *ssl_mode = Some("SOMETHING_ELSE".to_string());
+        }
+        let extracted = extract_mysql_config(&config).expect("a mysql config extracts");
+
+        let strict = egress_tls::EgressTlsPolicy {
+            strict: true,
+            allow_tunnel_loopback: false,
+        };
+        assert!(
+            egress_tls::enforce_verified_tls(&strict, &extracted.ssl_mode, "db.internal", false)
+                .is_err(),
+            "an unknown mode must not pass the strict gate"
+        );
+
+        let opts = build_mysql_opts(
+            "db.internal",
+            3306,
+            "root",
+            None,
+            None,
+            &extracted.ssl_mode,
+            &MysqlSslPaths {
+                root_cert: None,
+                client_cert: None,
+                client_key: None,
+            },
+        );
+        let ssl = opts
+            .get_ssl_opts()
+            .expect("the documented fallback sets ssl options");
+        assert!(
+            ssl.accept_invalid_certs(),
+            "an unknown mode keeps the PREFERRED-like fallback"
+        );
+        assert!(!ssl.skip_domain_validation());
     }
 
     #[test]
