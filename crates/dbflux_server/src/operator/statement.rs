@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use dbflux_core::observability::types::EventOutcome;
 use dbflux_core::{
-    Connection, ConnectionProfile, EnvironmentDecision, ExecutionClassification, QueryRequest,
-    ReadOnlyEnforcement, classify_query_for_language,
+    Connection, ConnectionProfile, DangerousQueryKind, EnvironmentDecision,
+    ExecutionClassification, QueryRequest, ReadOnlyEnforcement, classify_query_for_language,
 };
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{OperatorReply, OperatorResponse};
@@ -127,8 +127,14 @@ impl OperatorServer {
         rating: &mut Rating,
         request: QueryRequestDto,
     ) -> Result<QueryResultSetsDto, ChannelError> {
-        self.check_profile_rules(profile, rating.classification, &rating.environment)
-            .await?;
+        let dangerous = self.dangerous_before_connect(profile, &request.sql);
+        self.check_profile_rules(
+            profile,
+            rating.classification,
+            &rating.environment,
+            dangerous,
+        )
+        .await?;
 
         // The connection opens here, on first use, so a refusal above never
         // touches an unreachable database.
@@ -151,9 +157,18 @@ impl OperatorServer {
                 .state
                 .environment_decision(&profile.id.to_string(), raised)
                 .await;
-            self.check_profile_rules(profile, raised, &rating.environment)
-                .await?;
         }
+        // The driver's own dangerous-query detection, through the same seam
+        // the desktop and the headless gate use, is the last word: a
+        // dialect the shared heuristic cannot read is judged here.
+        let dangerous = connection.language_service().detect_dangerous(&request.sql);
+        self.check_profile_rules(
+            profile,
+            rating.classification,
+            &rating.environment,
+            dangerous,
+        )
+        .await?;
 
         run_query(connection, request, rating.classification).await
     }
@@ -170,6 +185,21 @@ impl OperatorServer {
             "unable to record the operator statement",
         )
         .await;
+    }
+
+    /// The dangerous-query heuristic the shared SQL service runs, for a
+    /// profile whose language is SQL: it needs no connection, so a dangerous
+    /// statement is refused before one is made. Other languages are judged
+    /// by their driver's service once connected.
+    fn dangerous_before_connect(
+        &self,
+        profile: &ConnectionProfile,
+        sql: &str,
+    ) -> Option<DangerousQueryKind> {
+        match self.query_language_of(profile) {
+            dbflux_core::QueryLanguage::Sql => dbflux_core::detect_dangerous_query(sql),
+            _ => None,
+        }
     }
 
     fn query_language_of(&self, profile: &ConnectionProfile) -> dbflux_core::QueryLanguage {

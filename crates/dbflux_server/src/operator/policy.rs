@@ -2,55 +2,111 @@
 //! environment rules, never the MCP approval queue.
 
 use dbflux_core::{
-    ConnectionProfile, EnvironmentDecision, EnvironmentRefusal, ExecutionClassification,
+    ConnectionProfile, DangerousQueryKind, EnvironmentDecision, EnvironmentRefusal,
+    ExecutionClassification,
 };
 use dbflux_ipc::daemon_socket::error_code;
 
 use super::{ChannelError, OperatorServer};
 
 impl OperatorServer {
-    /// The profile's rules for one classification: read-only and environment
-    /// (S5). `Err` carries the code and a message naming the rule.
+    /// The profile's rules for one statement, in the order the headless gate
+    /// applies them: read-only, then the environment's decision, then the
+    /// dangerous-query dispatcher. `Err` carries the code and a message naming
+    /// the rule.
     pub(super) async fn check_profile_rules(
         &self,
         profile: &ConnectionProfile,
         classification: ExecutionClassification,
         environment: &EnvironmentDecision,
+        dangerous: Option<DangerousQueryKind>,
     ) -> Result<(), ChannelError> {
         let is_mutation = classification_rank(classification)
             > classification_rank(ExecutionClassification::Read);
-        if !is_mutation {
-            return Ok(());
-        }
+        let read_only = is_mutation
+            && self
+                .state
+                .is_read_only_connection(&profile.id.to_string())
+                .await;
+        statement_refusal(
+            &profile.name,
+            classification,
+            read_only,
+            environment,
+            dangerous,
+        )
+    }
+}
 
-        if self
-            .state
-            .is_read_only_connection(&profile.id.to_string())
-            .await
-        {
+/// The rules for one statement as a pure decision.
+///
+/// The operator has no way to type a confirmation or to approve a statement
+/// (the protocol has no confirmation field yet; carrying one is future work),
+/// so every outcome that asks a human for one refuses, exactly as the
+/// headless gate refuses them for a caller with nobody to ask. The settings
+/// that let the desktop skip a dangerous-query confirmation do not apply
+/// here: they relax a prompt this channel cannot show.
+pub(super) fn statement_refusal(
+    profile_name: &str,
+    classification: ExecutionClassification,
+    read_only_profile: bool,
+    environment: &EnvironmentDecision,
+    dangerous: Option<DangerousQueryKind>,
+) -> Result<(), ChannelError> {
+    let is_mutation =
+        classification_rank(classification) > classification_rank(ExecutionClassification::Read);
+    if is_mutation && read_only_profile {
+        return Err(ChannelError::new(
+            error_code::READ_ONLY,
+            format!("profile '{profile_name}' is read-only; the channel refuses its mutations"),
+        ));
+    }
+
+    match environment {
+        EnvironmentDecision::Allow => {}
+        EnvironmentDecision::Warn => {
+            log::warn!("Environment safety rule: running a statement that changes data");
+        }
+        EnvironmentDecision::ConfirmTyped => {
             return Err(ChannelError::new(
-                error_code::READ_ONLY,
-                format!(
-                    "profile '{}' is read-only; the channel refuses its mutations",
-                    profile.name
-                ),
+                error_code::CONFIRMATION_REQUIRED,
+                "the profile's environment rules require a typed confirmation for this \
+                 statement, and the operator channel has no confirmation field yet; the \
+                 statement was refused",
             ));
         }
-
-        match environment {
-            EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly) => Err(ChannelError::new(
+        EnvironmentDecision::RequireApproval => {
+            return Err(ChannelError::new(
+                error_code::CONFIRMATION_REQUIRED,
+                "the profile's environment rules require approval for this statement, and the \
+                 operator channel has no confirmation field yet; the statement was refused",
+            ));
+        }
+        EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly) => {
+            return Err(ChannelError::new(
                 error_code::ENVIRONMENT_REFUSED,
                 "the profile's environment rules refuse mutations (a read-only environment)",
-            )),
-            EnvironmentDecision::Refuse(EnvironmentRefusal::DestructiveBlocked) => {
-                Err(ChannelError::new(
-                    error_code::ENVIRONMENT_REFUSED,
-                    "the profile's environment rules block destructive statements",
-                ))
-            }
-            _ => Ok(()),
+            ));
+        }
+        EnvironmentDecision::Refuse(EnvironmentRefusal::DestructiveBlocked) => {
+            return Err(ChannelError::new(
+                error_code::ENVIRONMENT_REFUSED,
+                "the profile's environment rules block destructive statements",
+            ));
         }
     }
+
+    if let Some(kind) = dangerous {
+        return Err(ChannelError::new(
+            error_code::CONFIRMATION_REQUIRED,
+            format!(
+                "the statement is dangerous ({}) and needs a confirmation, and the operator \
+                 channel has no confirmation field yet; the statement was refused",
+                kind.message()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn environment_decision_text(decision: &EnvironmentDecision) -> &'static str {

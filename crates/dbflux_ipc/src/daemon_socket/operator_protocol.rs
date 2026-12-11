@@ -388,6 +388,12 @@ pub mod error_code {
     pub const READ_ONLY: &str = "read_only";
     /// The profile's environment rule refuses the statement.
     pub const ENVIRONMENT_REFUSED: &str = "environment_refused";
+    /// The statement needs a confirmation the channel cannot carry: the
+    /// environment asks for a typed confirmation or an approval, or the
+    /// statement is a dangerous one. There is no confirmation field in the
+    /// protocol yet (a typed-confirmation field is future work), so the
+    /// statement is refused before any connection is made.
+    pub const CONFIRMATION_REQUIRED: &str = "confirmation_required";
     pub const CONNECT_FAILED: &str = "connect_failed";
     pub const EXECUTION_FAILED: &str = "execution_failed";
     /// The encrypted store is locked; the operator must unlock it first.

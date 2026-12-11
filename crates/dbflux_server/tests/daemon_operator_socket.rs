@@ -851,6 +851,143 @@ fn a_statement_follows_the_read_only_and_environment_rules_and_is_audited() {
 }
 
 // ---------------------------------------------------------------------------
+// Statements honour what the headless gate honours (F1)
+// ---------------------------------------------------------------------------
+
+/// The profiles a rule test runs against, with the connections the silent
+/// one has accepted.
+struct RuleFixture {
+    daemon: DaemonProcess,
+    /// Points at a silent listener: a statement that is not refused shows up
+    /// as a connection the listener accepted, and then hangs.
+    silent_profile_id: String,
+    /// Points at a port nothing listens on: a statement that is not refused
+    /// fails at the TCP attempt, quickly.
+    dead_profile_id: String,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RuleFixture {
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn start_with_rule(environment_rule_override: Option<&'static str>) -> RuleFixture {
+    let (port, accepted) = silent_tcp_listener();
+    let mut silent_profile_id = String::new();
+    let mut dead_profile_id = String::new();
+    let rules = || ProfileRules {
+        read_only: false,
+        environment: None,
+        environment_rule_override,
+    };
+    let daemon = start_operator(
+        |runtime| {
+            silent_profile_id = seed_postgres_profile_at(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "silent",
+                ("127.0.0.1", port),
+                rules(),
+                None,
+            );
+            dead_profile_id = seed_postgres_profile_at(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "dead",
+                ("127.0.0.1", 1),
+                rules(),
+                None,
+            );
+        },
+        "",
+    );
+    RuleFixture {
+        daemon,
+        silent_profile_id,
+        dead_profile_id,
+        accepted,
+    }
+}
+
+#[test]
+fn an_environment_that_needs_a_typed_confirmation_or_approval_refuses_before_dialing() {
+    for (rule, decision) in [
+        ("typed_confirmation", "confirm_typed"),
+        ("require_approval", "require_approval"),
+    ] {
+        let fixture = start_with_rule(Some(rule));
+        let (mut client, _) = OperatorClient::connect(&fixture.daemon.operator_socket_path());
+        let silent = client.open_session(&fixture.silent_profile_id);
+
+        let (answer, raw) = client.execute(&silent, "UPDATE users SET active = false WHERE id = 1");
+        assert_eq!(answer["type"], "error", "{rule}: {raw}");
+        assert_eq!(answer["code"], "confirmation_required", "{rule}: {raw}");
+        assert!(
+            answer["message"]
+                .as_str()
+                .expect("the message")
+                .contains("confirmation"),
+            "{rule}: the refusal says a confirmation is missing: {raw}"
+        );
+        assert_eq!(
+            fixture.accepted(),
+            0,
+            "{rule}: the refusal comes before any connection is dialed"
+        );
+
+        // A read is not gated by the environment rule: it goes on to dial.
+        let dead = client.open_session(&fixture.dead_profile_id);
+        let (answer, raw) = client.execute(&dead, "SELECT 1");
+        assert_eq!(answer["code"], "connect_failed", "{rule}: {raw}");
+
+        let refused = wait_for_audit(&fixture.daemon, 1, |event| {
+            event.error_code.as_deref() == Some("confirmation_required")
+        });
+        assert_eq!(refused.len(), 1, "{rule}: the refusal is one audit row");
+        assert!(
+            refused[0]
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains(decision)),
+            "{rule}: the row names the environment decision: {:?}",
+            refused[0].summary
+        );
+    }
+}
+
+#[test]
+fn a_dangerous_statement_is_refused_before_dialing_on_an_unguarded_profile() {
+    let fixture = start_with_rule(None);
+    let (mut client, _) = OperatorClient::connect(&fixture.daemon.operator_socket_path());
+    let silent = client.open_session(&fixture.silent_profile_id);
+
+    for sql in [
+        "DELETE FROM users",
+        "UPDATE users SET active = false",
+        "TRUNCATE users",
+    ] {
+        let (answer, raw) = client.execute(&silent, sql);
+        assert_eq!(answer["type"], "error", "{sql}: {raw}");
+        assert_eq!(answer["code"], "confirmation_required", "{sql}: {raw}");
+    }
+    assert_eq!(
+        fixture.accepted(),
+        0,
+        "no dangerous statement dialed the database"
+    );
+
+    // The same statement with its guard, and a plain read, are not dangerous:
+    // they go on to dial.
+    let dead = client.open_session(&fixture.dead_profile_id);
+    for sql in ["DELETE FROM users WHERE id = 1", "SELECT 1"] {
+        let (answer, raw) = client.execute(&dead, sql);
+        assert_eq!(answer["code"], "connect_failed", "{sql}: {raw}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Copying a profile (C5, C1, M7)
 // ---------------------------------------------------------------------------
 

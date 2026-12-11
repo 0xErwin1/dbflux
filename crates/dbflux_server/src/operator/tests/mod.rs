@@ -5,6 +5,7 @@
 
 mod audit;
 mod copy;
+mod policy;
 mod transport;
 
 use dbflux_core::{
