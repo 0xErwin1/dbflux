@@ -1,0 +1,366 @@
+//! Reading frames and answering them: the connection's dispatch loop and the
+//! inline operations (statements run as their own tasks so a cancel can reach
+//! them).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dbflux_ipc::daemon_socket::error_code;
+use dbflux_ipc::daemon_socket::{
+    ALL_CAPABILITIES, Handshake, OPERATOR_PROTOCOL_VERSION, OperatorOp, OperatorReply,
+    OperatorRequest, OperatorResponse,
+};
+use tokio::io::AsyncRead;
+
+use super::governance::PendingDecision;
+use super::tasks::StatementTasks;
+use super::transport::FrameReader;
+use super::{
+    ChannelError, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter,
+    send,
+};
+
+/// What one connection's statements need from it: where replies go, which
+/// registry holds the statement tasks, and whose they are.
+#[derive(Clone, Copy)]
+struct ConnectionRefs<'a> {
+    writer: &'a SharedWriter,
+    statements: &'a StatementTasks,
+    dispatch_ended: &'a Arc<AtomicBool>,
+    identity: ConnectionIdentity,
+}
+
+/// How a frame's reading ended: the request to serve, or the end of the
+/// connection.
+enum Frame {
+    Request(Box<OperatorRequest>),
+    End,
+}
+
+impl OperatorServer {
+    /// Reads frames and answers them until the connection ends.
+    pub(super) async fn dispatch_loop<R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut FrameReader<R>,
+        writer: &SharedWriter,
+        mut handshake: Handshake,
+        statements: &StatementTasks,
+        dispatch_ended: &Arc<AtomicBool>,
+        identity: ConnectionIdentity,
+    ) {
+        loop {
+            let request = match next_request(
+                reader,
+                writer,
+                &mut handshake,
+                dispatch_ended,
+                identity.connection_id,
+            )
+            .await
+            {
+                Frame::Request(request) => *request,
+                Frame::End => break,
+            };
+
+            let id = request.id;
+            let keep_going = match request.op {
+                OperatorOp::Hello {
+                    protocol_version,
+                    client_name,
+                    ..
+                } => {
+                    answer_hello(
+                        writer,
+                        &handshake,
+                        id,
+                        protocol_version,
+                        &client_name,
+                        identity.connection_id,
+                    )
+                    .await
+                }
+                OperatorOp::ExecuteStatement {
+                    session_id,
+                    request,
+                } => {
+                    let connection = ConnectionRefs {
+                        writer,
+                        statements,
+                        dispatch_ended,
+                        identity,
+                    };
+                    self.spawn_statement(&connection, id, session_id, *request)
+                        .await;
+                    true
+                }
+                op => {
+                    let response = self.handle(identity, id, op).await;
+                    send(writer, response).await
+                }
+            };
+            if !keep_going {
+                break;
+            }
+        }
+    }
+
+    /// Admits one statement and runs it as its own task, so a cancel that
+    /// arrives while it runs is read and acted on instead of queued behind
+    /// it.
+    ///
+    /// The admission limit is checked before the task is spawned, so a
+    /// connection cannot pile up statements against a slow database (C11);
+    /// the refusal is a reply like any other and the reader keeps going, so a
+    /// cancel behind the pile is still read.
+    async fn spawn_statement(
+        &self,
+        connection: &ConnectionRefs<'_>,
+        id: u64,
+        session_id: String,
+        request: dbflux_ipc::driver_protocol::QueryRequestDto,
+    ) {
+        let ConnectionRefs {
+            writer,
+            statements,
+            dispatch_ended,
+            identity,
+        } = *connection;
+        let Some(admission) = statements.try_admit() else {
+            send(
+                writer,
+                OperatorResponse::error(
+                    id,
+                    error_code::TOO_MANY_STATEMENTS,
+                    format!(
+                        "this connection already has {MAX_OUTSTANDING_STATEMENTS} statements \
+                         in flight; cancel or wait for one before sending another"
+                    ),
+                ),
+            )
+            .await;
+            return;
+        };
+        let server = Arc::new(self.clone_shallow());
+        let writer = Arc::clone(writer);
+        let dispatch_ended = Arc::clone(dispatch_ended);
+        let task = tokio::spawn(async move {
+            let _admission = admission;
+            let response = server
+                .execute_statement(identity, id, &session_id, request)
+                .await;
+            if !send(&writer, response).await {
+                // The reply could not be written; a later request must not
+                // run on a connection whose replies are already unreliable.
+                dispatch_ended.store(true, Ordering::Relaxed);
+            }
+        });
+        statements.remember(task);
+    }
+
+    /// The inline operations.
+    async fn handle(
+        &self,
+        identity: ConnectionIdentity,
+        id: u64,
+        op: OperatorOp,
+    ) -> OperatorResponse {
+        let result = match op {
+            OperatorOp::Hello { .. } | OperatorOp::ExecuteStatement { .. } => {
+                Err(ChannelError::new(
+                    error_code::INTERNAL,
+                    "this operation is not dispatched here",
+                ))
+            }
+            OperatorOp::ListProfiles
+            | OperatorOp::OpenSession { .. }
+            | OperatorOp::BrowseSchema { .. }
+            | OperatorOp::CancelStatement { .. }
+            | OperatorOp::CloseSession { .. } => self.handle_session_op(identity, op).await,
+            op => self.handle_governance_op(identity.uid, op).await,
+        };
+        match result {
+            Ok(reply) => OperatorResponse { id, reply },
+            Err(failure) => OperatorResponse::error(id, failure.code, failure.message),
+        }
+    }
+
+    /// Profile listing and the session lifecycle.
+    async fn handle_session_op(
+        &self,
+        identity: ConnectionIdentity,
+        op: OperatorOp,
+    ) -> Result<OperatorReply, ChannelError> {
+        let connection_id = identity.connection_id;
+        match op {
+            OperatorOp::ListProfiles => Ok(OperatorReply::Profiles {
+                profiles: self.list_profiles().await,
+            }),
+            OperatorOp::OpenSession { profile_id } => {
+                let session_id = self.open_session(identity, &profile_id).await?;
+                Ok(OperatorReply::SessionOpened { session_id })
+            }
+            OperatorOp::BrowseSchema { session_id } => {
+                let schema = self.browse_schema(connection_id, &session_id).await?;
+                Ok(OperatorReply::Schema { schema })
+            }
+            OperatorOp::CancelStatement { session_id } => {
+                let outcome = self.cancel_statement(connection_id, &session_id).await?;
+                Ok(OperatorReply::StatementCancelled {
+                    session_id,
+                    outcome,
+                })
+            }
+            OperatorOp::CloseSession { session_id } => {
+                self.close_session(connection_id, &session_id).await?;
+                Ok(OperatorReply::SessionClosed { session_id })
+            }
+            _ => Err(ChannelError::new(
+                error_code::INTERNAL,
+                "this operation is not a session operation",
+            )),
+        }
+    }
+
+    /// Copy, approvals, the audit trail and the unlock.
+    async fn handle_governance_op(
+        &self,
+        uid: u32,
+        op: OperatorOp,
+    ) -> Result<OperatorReply, ChannelError> {
+        match op {
+            OperatorOp::CopyProfile {
+                profile,
+                secrets,
+                bastion_host_key,
+            } => {
+                let profile_id = self
+                    .copy_profile(uid, profile, secrets, bastion_host_key)
+                    .await?;
+                Ok(OperatorReply::ProfileCopied { profile_id })
+            }
+            OperatorOp::ListPendingApprovals => Ok(OperatorReply::PendingApprovals {
+                pending: self.list_pending_approvals().await?,
+            }),
+            OperatorOp::ApproveExecution { pending_id } => {
+                let status = self
+                    .decide_execution(uid, &pending_id, PendingDecision::Approve)
+                    .await?;
+                Ok(OperatorReply::ExecutionDecided { pending_id, status })
+            }
+            OperatorOp::RejectExecution { pending_id, reason } => {
+                let decision = PendingDecision::Reject {
+                    reason: reason.as_deref().map(str::to_string),
+                };
+                let status = self.decide_execution(uid, &pending_id, decision).await?;
+                Ok(OperatorReply::ExecutionDecided { pending_id, status })
+            }
+            OperatorOp::ReadAudit { limit } => Ok(OperatorReply::AuditEvents {
+                events: self.read_audit(limit).await?,
+            }),
+            OperatorOp::UnlockStore { passphrase } => {
+                self.unlock_store(uid, passphrase).await?;
+                Ok(OperatorReply::StoreUnlocked)
+            }
+            _ => Err(ChannelError::new(
+                error_code::INTERNAL,
+                "this operation is not a governance operation",
+            )),
+        }
+    }
+}
+
+/// Reads the next frame, parses it and checks it against the handshake. A
+/// frame that breaks the protocol is answered and ends the connection.
+async fn next_request<R: AsyncRead + Unpin>(
+    reader: &mut FrameReader<R>,
+    writer: &SharedWriter,
+    handshake: &mut Handshake,
+    dispatch_ended: &AtomicBool,
+    connection_id: u64,
+) -> Frame {
+    let frame = match reader.read_frame().await {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return Frame::End,
+        Err(error) => {
+            log::info!("operator connection {connection_id} ended on a transport error: {error}");
+            return Frame::End;
+        }
+    };
+    if dispatch_ended.load(Ordering::Relaxed) {
+        return Frame::End;
+    }
+
+    let request: OperatorRequest = match serde_json::from_slice(frame.as_slice()) {
+        Ok(request) => request,
+        Err(error) => {
+            send(
+                writer,
+                OperatorResponse::error(
+                    0,
+                    error_code::PROTOCOL_VIOLATION,
+                    format!("the frame is not a valid operator request: {error}"),
+                ),
+            )
+            .await;
+            return Frame::End;
+        }
+    };
+
+    if let Err(violation) = handshake.accept(&request) {
+        send(
+            writer,
+            OperatorResponse::error(
+                request.id,
+                error_code::PROTOCOL_VIOLATION,
+                violation.to_string(),
+            ),
+        )
+        .await;
+        return Frame::End;
+    }
+    Frame::Request(Box::new(request))
+}
+
+/// Answers the hello, or refuses a version this daemon does not speak.
+/// `false` ends the connection.
+async fn answer_hello(
+    writer: &SharedWriter,
+    handshake: &Handshake,
+    id: u64,
+    protocol_version: u32,
+    client_name: &str,
+    connection_id: u64,
+) -> bool {
+    if protocol_version != OPERATOR_PROTOCOL_VERSION {
+        send(
+            writer,
+            OperatorResponse::error(
+                id,
+                error_code::VERSION_MISMATCH,
+                format!(
+                    "this daemon speaks operator protocol v{OPERATOR_PROTOCOL_VERSION}; it \
+                     refuses v{protocol_version} instead of downgrading"
+                ),
+            ),
+        )
+        .await;
+        return false;
+    }
+    log::info!(
+        "operator connection {connection_id}: '{client_name}' settled on protocol \
+         v{protocol_version}"
+    );
+    send(
+        writer,
+        OperatorResponse {
+            id,
+            reply: OperatorReply::Hello {
+                protocol_version: OPERATOR_PROTOCOL_VERSION,
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                session_nonce: handshake.nonce().to_string(),
+                capabilities: ALL_CAPABILITIES.to_vec(),
+            },
+        },
+    )
+    .await
+}

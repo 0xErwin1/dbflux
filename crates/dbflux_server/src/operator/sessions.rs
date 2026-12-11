@@ -1,0 +1,296 @@
+//! Operator sessions: a cursor for statements against one remote profile.
+//! The database connection opens on first use, so an unreachable database is
+//! reported by the statement that reached for it, never by the call that
+//! created the session.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use dbflux_core::{Connection, ConnectionProfile};
+use dbflux_ipc::daemon_socket::error_code;
+use uuid::Uuid;
+
+use super::connect::connect_profile;
+use super::{ChannelError, ConnectionIdentity, OperatorServer, lock_or_recover};
+
+/// One open operator session: the profile it runs against and, from its first
+/// use, the database connection.
+pub(super) struct OperatorSession {
+    pub(super) profile_id: String,
+    /// The protocol connection that opened it; sessions are that connection's
+    /// own and no other connection can reach them.
+    pub(super) owner: u64,
+    pub(super) connection: tokio::sync::Mutex<Option<Arc<dyn Connection>>>,
+    /// How many of this session's statements are in flight: a cancel reports
+    /// the statement's own state — idle, starting, dispatched — instead of
+    /// inferring it from the connection slot's population.
+    pub(super) in_flight: AtomicUsize,
+}
+
+impl OperatorSession {
+    pub(super) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+}
+
+/// One in-flight statement's hold on its session's counter. Released on
+/// drop — including when the statement's task is aborted — so the count
+/// cannot leak past the work it names.
+pub(super) struct SessionInFlight {
+    session: Arc<OperatorSession>,
+}
+
+impl SessionInFlight {
+    /// Counts one more statement in flight on `session` until the guard
+    /// drops.
+    pub(super) fn enter(session: &Arc<OperatorSession>) -> Self {
+        session.in_flight.fetch_add(1, Ordering::Relaxed);
+        Self {
+            session: Arc::clone(session),
+        }
+    }
+}
+
+impl Drop for SessionInFlight {
+    fn drop(&mut self) {
+        self.session.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl OperatorServer {
+    pub(super) async fn open_session(
+        &self,
+        identity: ConnectionIdentity,
+        profile_id: &str,
+    ) -> Result<String, ChannelError> {
+        let uuid = Uuid::parse_str(profile_id).map_err(|_| {
+            ChannelError::new(
+                error_code::UNKNOWN_PROFILE,
+                format!("'{profile_id}' is not a profile id"),
+            )
+        })?;
+        let found = self
+            .state
+            .profile_manager
+            .read()
+            .await
+            .find_by_id(uuid)
+            .is_some();
+        if !found {
+            return Err(ChannelError::new(
+                error_code::UNKNOWN_PROFILE,
+                format!("no profile with id {profile_id}"),
+            ));
+        }
+
+        let session_id = Uuid::new_v4().to_string();
+        let session = Arc::new(OperatorSession {
+            profile_id: profile_id.to_string(),
+            owner: identity.connection_id,
+            connection: tokio::sync::Mutex::new(None),
+            in_flight: AtomicUsize::new(0),
+        });
+        lock_or_recover(&self.sessions).insert(session_id.clone(), session);
+        Ok(session_id)
+    }
+
+    pub(super) async fn browse_schema(
+        &self,
+        connection_id: u64,
+        session_id: &str,
+    ) -> Result<dbflux_core::SchemaSnapshot, ChannelError> {
+        let session = self.session_of(connection_id, session_id)?;
+        let profile = self.profile_of_session(&session).await?;
+        let connection = self.ensure_connection(&session, &profile).await?;
+        let schema = tokio::task::spawn_blocking(move || connection.schema().map_err(Box::new))
+            .await
+            .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
+            .map_err(|error| ChannelError::new(error_code::EXECUTION_FAILED, error.to_string()))?;
+        Ok(schema)
+    }
+
+    pub(super) async fn cancel_statement(
+        &self,
+        connection_id: u64,
+        session_id: &str,
+    ) -> Result<String, ChannelError> {
+        let session = self.session_of(connection_id, session_id)?;
+        // What a cancel names is the statement's own state — idle, starting,
+        // dispatched — never the connection slot's population: a session that
+        // finished its statement but kept its connection is idle.
+        if session.in_flight() == 0 {
+            return Ok("idle".to_string());
+        }
+        let Ok(slot) = session.connection.try_lock() else {
+            // A statement is holding the slot while it opens the connection;
+            // nothing is dispatched to cancel yet.
+            return Ok("starting".to_string());
+        };
+        match slot.as_ref() {
+            Some(connection) => {
+                let connection = Arc::clone(connection);
+                let cancelled = tokio::task::spawn_blocking(move || {
+                    connection.cancel_active().map_err(Box::new)
+                })
+                .await
+                .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
+                match cancelled {
+                    Ok(()) => Ok("requested".to_string()),
+                    Err(error) => Ok(format!("unsupported: {error}")),
+                }
+            }
+            // Running, but still before its first connection: starting.
+            None => Ok("starting".to_string()),
+        }
+    }
+
+    pub(super) async fn close_session(
+        &self,
+        connection_id: u64,
+        session_id: &str,
+    ) -> Result<(), ChannelError> {
+        let session = self.remove_session(connection_id, session_id)?;
+        close_session_connection(session).await;
+        Ok(())
+    }
+
+    pub(super) fn session_of(
+        &self,
+        connection_id: u64,
+        session_id: &str,
+    ) -> Result<Arc<OperatorSession>, ChannelError> {
+        let session = lock_or_recover(&self.sessions).get(session_id).cloned();
+        match session {
+            Some(session) if session.owner == connection_id => Ok(session),
+            // A session of another connection, or none: the same refusal, so
+            // a caller learns nothing about other connections' sessions.
+            _ => Err(ChannelError::new(
+                error_code::SESSION_NOT_FOUND,
+                format!("no session '{session_id}' on this connection"),
+            )),
+        }
+    }
+
+    pub(super) fn remove_session(
+        &self,
+        connection_id: u64,
+        session_id: &str,
+    ) -> Result<Arc<OperatorSession>, ChannelError> {
+        let session = lock_or_recover(&self.sessions).get(session_id).cloned();
+        match session {
+            Some(session) if session.owner == connection_id => {
+                lock_or_recover(&self.sessions).remove(session_id);
+                Ok(session)
+            }
+            _ => Err(ChannelError::new(
+                error_code::SESSION_NOT_FOUND,
+                format!("no session '{session_id}' on this connection"),
+            )),
+        }
+    }
+
+    /// Closes the sessions one protocol connection owned, when it ends.
+    pub(super) async fn close_owned_sessions(&self, connection_id: u64) {
+        let owned: Vec<(String, Arc<OperatorSession>)> = lock_or_recover(&self.sessions)
+            .iter()
+            .filter(|(_, session)| session.owner == connection_id)
+            .map(|(id, session)| (id.clone(), Arc::clone(session)))
+            .collect();
+        for (session_id, session) in owned {
+            lock_or_recover(&self.sessions).remove(&session_id);
+            close_session_connection(session).await;
+        }
+    }
+
+    /// Closes every live session, for the daemon's own shutdown: the
+    /// connection tasks were aborted first, so nobody else is closing them.
+    pub async fn close_sessions(&self, timeout: Duration) -> Vec<String> {
+        let sessions: Vec<(String, Arc<OperatorSession>)> = lock_or_recover(&self.sessions)
+            .iter()
+            .map(|(id, session)| (id.clone(), Arc::clone(session)))
+            .collect();
+        lock_or_recover(&self.sessions).clear();
+
+        let mut errors = Vec::new();
+        let deadline = std::time::Instant::now() + timeout;
+        for (session_id, session) in sessions {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match tokio::time::timeout(remaining, close_session_connection(session)).await {
+                Ok(()) => {}
+                Err(_) => errors.push(format!(
+                    "operator session {session_id} did not close within {}ms",
+                    timeout.as_millis()
+                )),
+            }
+        }
+        errors
+    }
+
+    pub(super) async fn profile_of_session(
+        &self,
+        session: &OperatorSession,
+    ) -> Result<ConnectionProfile, ChannelError> {
+        let uuid = Uuid::parse_str(&session.profile_id).map_err(|_| {
+            ChannelError::new(error_code::INTERNAL, "a corrupted session profile id")
+        })?;
+        self.state
+            .profile_manager
+            .read()
+            .await
+            .find_by_id(uuid)
+            .cloned()
+            .ok_or_else(|| {
+                ChannelError::new(
+                    error_code::UNKNOWN_PROFILE,
+                    format!(
+                        "the session's profile {} is gone; close it and open another",
+                        session.profile_id
+                    ),
+                )
+            })
+    }
+
+    /// The session's database connection, opening it on first use.
+    pub(super) async fn ensure_connection(
+        &self,
+        session: &OperatorSession,
+        profile: &ConnectionProfile,
+    ) -> Result<Arc<dyn Connection>, ChannelError> {
+        let mut slot = session.connection.lock().await;
+        if let Some(connection) = slot.as_ref() {
+            return Ok(Arc::clone(connection));
+        }
+        let connection = connect_profile(&self.state, &self.store, profile).await?;
+        *slot = Some(Arc::clone(&connection));
+        Ok(connection)
+    }
+}
+
+pub(super) async fn close_session_connection(session: Arc<OperatorSession>) {
+    // A statement still holding the slot keeps the connection: its drop is
+    // what closes it, and waiting on the lock here would hold the teardown
+    // hostage to the same blocking driver call the statement is parked on.
+    let Ok(mut slot) = session.connection.try_lock() else {
+        log::info!(
+            "an operator session's statement is still running; its connection closes \
+             when the statement ends"
+        );
+        return;
+    };
+    if let Some(mut connection) = slot.take() {
+        if let Some(connection) = Arc::get_mut(&mut connection) {
+            if let Err(error) = connection.close() {
+                log::warn!("an operator session's connection did not close: {error}");
+            }
+        } else {
+            // A statement still holds a clone; its drop is what closes the
+            // connection when the statement ends, and the daemon's own
+            // shutdown aborts those tasks first.
+            log::info!(
+                "an operator session's statement is still running; its connection closes \
+                 when the statement ends"
+            );
+        }
+    }
+}

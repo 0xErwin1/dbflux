@@ -3,8 +3,18 @@
 //! and the socket's behavior against the real daemon in
 //! `tests/daemon_operator_socket.rs`.
 
-use super::*;
-use dbflux_core::DbConfig;
+mod audit;
+mod copy;
+mod transport;
+
+use dbflux_core::{
+    ConnectionProfile, DbConfig, EnvironmentDecision, ExecutionClassification, ValueRef,
+};
+
+use super::listing::secret_source_of;
+use super::policy::{classification_rank, environment_decision_text};
+use super::session_nonce;
+use crate::store::STORE_PROVIDER_ID;
 
 #[test]
 fn mutations_rank_above_reads_and_metadata() {

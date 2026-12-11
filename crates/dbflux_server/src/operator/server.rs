@@ -1,0 +1,206 @@
+//! The operator server: its shared registries, the accept loop and the
+//! per-connection task (C2', C11).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicBool;
+
+use dbflux_ipc::daemon_socket::error_code;
+use dbflux_ipc::daemon_socket::{
+    AcceptOutcome, DaemonListener, DaemonSocketError, Handshake, OperatorResponse, PeerPolicy,
+};
+use dbflux_mcp_server::daemon::{ConnectionBudget, DaemonLimits, IdleDeadline, IdleTimeout};
+use dbflux_mcp_server::state::ServerState;
+use tokio::net::UnixStream;
+
+use super::audit::RefusalAudit;
+use super::sessions::OperatorSession;
+use super::tasks::{ConnectionTasks, StatementTasks};
+use super::transport::FrameReader;
+use super::{
+    ACCEPT_BACKOFF, ConnectionIdentity, SharedWriter, fresh_connection_id, send, session_nonce,
+};
+use crate::store::SecretStoreHandle;
+
+/// Serves the operator socket next to the agent socket.
+pub struct OperatorServer {
+    pub(super) state: ServerState,
+    pub(super) store: SecretStoreHandle,
+    pub(super) limits: DaemonLimits,
+    pub(super) budget: ConnectionBudget,
+    pub(super) refusals: Arc<StdMutex<RefusalAudit>>,
+    /// The tasks serving accepted connections, so a shutdown can stop them
+    /// before it tears down what they are still using.
+    pub(super) connections: Arc<ConnectionTasks>,
+    /// Every live session, so a connection's end closes its sessions and a
+    /// daemon shutdown closes the rest.
+    pub(super) sessions: Arc<StdMutex<HashMap<String, Arc<OperatorSession>>>>,
+    /// Consecutive refused unlocks per operator uid (C9'): the count lands in
+    /// the audit row and the refusal response.
+    pub(super) unlock_failures: Arc<StdMutex<HashMap<u32, u32>>>,
+    /// One unlock at a time, across connections: the status check, the unlock
+    /// and the failure accounting are one transition, so a concurrent attempt
+    /// waits for it and then sees the completed state instead of recording
+    /// its result against a stale one.
+    pub(super) unlock_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl OperatorServer {
+    /// The server for a daemon that has opened its state and its store.
+    pub fn new(state: ServerState, store: SecretStoreHandle, limits: DaemonLimits) -> Self {
+        let budget = ConnectionBudget::new(limits.max_connections_per_uid());
+        Self {
+            state,
+            store,
+            limits,
+            budget,
+            refusals: Arc::new(StdMutex::new(RefusalAudit::production())),
+            connections: Arc::new(ConnectionTasks::default()),
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            unlock_failures: Arc::new(StdMutex::new(HashMap::new())),
+            unlock_gate: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// A clone that shares every registry: the cheap per-connection copy.
+    pub(super) fn clone_shallow(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            store: self.store.clone(),
+            limits: self.limits.clone(),
+            budget: self.budget.clone(),
+            refusals: Arc::clone(&self.refusals),
+            connections: Arc::clone(&self.connections),
+            sessions: Arc::clone(&self.sessions),
+            unlock_failures: Arc::clone(&self.unlock_failures),
+            unlock_gate: Arc::clone(&self.unlock_gate),
+        }
+    }
+
+    /// Accepts peers until the listener itself fails.
+    ///
+    /// A refused peer is logged, audited within the refusal allowance and
+    /// dropped before a frame is read (C2'); a peer above its per-uid cap is
+    /// treated the same way (C11). A transient accept failure backs off and
+    /// retries; everything else stops the loop with the error.
+    pub async fn accept_peers(
+        &self,
+        listener: &DaemonListener,
+        policy: &PeerPolicy,
+    ) -> Result<(), DaemonSocketError> {
+        loop {
+            let outcome = match listener.accept_authorized(policy).await {
+                Ok(outcome) => outcome,
+                Err(error) if error.is_transient_accept() => {
+                    log::warn!(
+                        "transient accept failure on the operator socket, retrying in \
+                         {ACCEPT_BACKOFF:?}: {error}"
+                    );
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+
+            match outcome {
+                AcceptOutcome::Refused(refusal) => {
+                    log::warn!("refused an operator connection: {refusal}");
+                    self.record_refusal(
+                        refusal.peer_uid(),
+                        "operator_peer_not_authorized",
+                        listener,
+                    )
+                    .await;
+                }
+                AcceptOutcome::Authorized(peer) => {
+                    self.serve_authorized_peer(peer, listener).await;
+                }
+            }
+        }
+    }
+
+    /// Starts the task that serves one authorized peer, or refuses it at the
+    /// per-uid cap.
+    async fn serve_authorized_peer(
+        &self,
+        peer: dbflux_ipc::daemon_socket::PeerConnection,
+        listener: &DaemonListener,
+    ) {
+        let uid = peer.uid();
+        let Some(slot) = self.budget.acquire(uid) else {
+            log::warn!(
+                "an operator peer is at the per-uid cap of {} connections; refusing",
+                self.limits.max_connections_per_uid()
+            );
+            self.record_refusal(uid, "operator_connection_cap_reached", listener)
+                .await;
+            return;
+        };
+
+        let connection_id = fresh_connection_id();
+        let server = Arc::new(self.clone_shallow());
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            server
+                .serve_connection(peer.into_stream(), uid, connection_id)
+                .await;
+        });
+        self.connections.remember(task);
+    }
+
+    /// Serves one operator connection until its peer leaves, it stays idle
+    /// past the deadline, or it breaks the protocol.
+    async fn serve_connection(self: Arc<Self>, stream: UnixStream, uid: u32, connection_id: u64) {
+        let (read_half, write_half) = tokio::io::split(stream);
+        let deadline = IdleDeadline::new(self.limits.idle_timeout());
+        let mut reader = FrameReader::new(IdleTimeout::shared(read_half, deadline.clone()));
+        let writer: SharedWriter = Arc::new(tokio::sync::Mutex::new(IdleTimeout::shared(
+            write_half, deadline,
+        )));
+
+        let Some(nonce) = session_nonce() else {
+            // Best effort: a peer that cannot take the refusal is gone.
+            send(
+                &writer,
+                OperatorResponse::error(
+                    0,
+                    error_code::INTERNAL,
+                    "cannot draw a session nonce; the connection is refused",
+                ),
+            )
+            .await;
+            return;
+        };
+        let statements = StatementTasks::default();
+        // Set when a reply could not be written: the peer is gone, and
+        // dispatching further requests — the state-changing ones included —
+        // would run work whose replies nobody can match.
+        let dispatch_ended = Arc::new(AtomicBool::new(false));
+
+        self.dispatch_loop(
+            &mut reader,
+            &writer,
+            Handshake::new(nonce),
+            &statements,
+            &dispatch_ended,
+            ConnectionIdentity { uid, connection_id },
+        )
+        .await;
+
+        self.end_connection(&statements, connection_id).await;
+    }
+
+    /// The connection ended: whatever it was still running is asked to stop —
+    /// the driver's own cancel first, because aborting a task cannot stop a
+    /// blocking driver call — then the tasks end and its sessions close with
+    /// them.
+    async fn end_connection(&self, statements: &StatementTasks, connection_id: u64) {
+        let stuck = self.cancel_in_flight_statements(Some(connection_id)).await;
+        for report in stuck {
+            log::warn!("connection {connection_id}: {report}");
+        }
+        statements.stop_all().await;
+        self.close_owned_sessions(connection_id).await;
+    }
+}
