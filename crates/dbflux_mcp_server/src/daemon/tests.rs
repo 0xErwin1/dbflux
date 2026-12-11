@@ -13,6 +13,7 @@ use dbflux_ipc::daemon_socket::DaemonSocketError;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use super::audit_queue::{AUDIT_QUEUE_CAPACITY, AuditJob, AuditQueue, Enqueued};
 use super::frame::MAX_FRAME_BYTES;
 use super::refusals::{
     REFUSAL_AUDIT_ROWS_PER_WINDOW, REFUSAL_AUDIT_WINDOW, RefusalAudit, RefusalRecord,
@@ -362,8 +363,12 @@ async fn stopping_the_connections_ends_every_task_the_daemon_holds() {
 #[tokio::test]
 async fn a_finished_connection_is_forgotten_when_the_next_one_is_remembered() {
     let connections = ConnectionTasks::default();
-    connections.remember(tokio::spawn(async {}));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let finished = tokio::spawn(async {});
+    let finished_probe = finished.abort_handle();
+    connections.remember(finished);
+    while !finished_probe.is_finished() {
+        tokio::task::yield_now().await;
+    }
 
     connections.remember(tokio::spawn(std::future::pending::<()>()));
 
@@ -569,5 +574,252 @@ async fn a_frame_past_the_cap_fails_the_agent_transport_read() {
         refused.kind(),
         std::io::ErrorKind::InvalidData,
         "the refusal says what happened: {refused}"
+    );
+}
+
+/// One MCP `initialize` request, newline-delimited as the transport reads it.
+const INITIALIZE_REQUEST: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","#,
+    r#""capabilities":{},"clientInfo":{"name":"daemon-test","version":"0"}}}"#,
+    "\n"
+);
+
+/// Sends an `initialize` over `stream` and returns the first line the daemon
+/// answers with, or `None` when it closed the connection without answering.
+async fn initialize_over(stream: &mut tokio::net::UnixStream, within: Duration) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    stream.write_all(INITIALIZE_REQUEST.as_bytes()).await.ok()?;
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut line = String::new();
+    let read = tokio::time::timeout(within, reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    (read > 0).then_some(line)
+}
+
+fn own_identity() -> UidIdentityMap {
+    UidIdentityMap::new([(current_uid(), "daemon-test-agent")]).expect("identity map")
+}
+
+/// A cold start leaves dead connections queued: the forwarder's root-peer
+/// reconnects close theirs unwritten. Those must not take the per-uid slots the
+/// real connection needs.
+#[tokio::test]
+async fn dead_connections_queued_before_the_accept_loop_do_not_take_the_per_uid_slots() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_cold_start.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    let identities = own_identity();
+    let peer_policy = PeerPolicy::from_identity_map(&identities);
+    let (listener, socket_path) = bound_agent_socket().await;
+
+    for _ in 0..3 {
+        drop(
+            tokio::net::UnixStream::connect(&socket_path)
+                .await
+                .expect("queue a connection that is dropped unwritten"),
+        );
+    }
+    let mut real = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("queue the real connection");
+
+    let accepting = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .accept_peers(&listener, &peer_policy, &identities)
+                .await
+        }
+    });
+
+    let answer = initialize_over(&mut real, Duration::from_secs(10)).await;
+    accepting.abort();
+
+    let answer = answer.expect("the real connection gets an initialize response, not EOF");
+    assert!(answer.contains("\"result\""), "{answer}");
+}
+
+/// A connection that stays silent past the first-byte wait never takes a slot
+/// either, so a peer that connects and says nothing cannot starve the uid.
+#[tokio::test]
+async fn a_silent_connection_releases_its_place_after_the_first_byte_wait() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_silent_peer.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(1, Duration::from_secs(30)),
+    );
+    let identities = own_identity();
+    let peer_policy = PeerPolicy::from_identity_map(&identities);
+    let (listener, socket_path) = bound_agent_socket().await;
+    let accepting = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .accept_peers(&listener, &peer_policy, &identities)
+                .await
+        }
+    });
+
+    // Silent, and kept open: it must not hold the only slot.
+    let _silent = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect and stay silent");
+    let mut real = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect the real peer");
+
+    let answer = initialize_over(&mut real, Duration::from_secs(10)).await;
+    accepting.abort();
+    assert!(
+        answer.is_some(),
+        "a silent peer must not take the uid's only slot"
+    );
+}
+
+/// The refusal and cap audit rows are written off the accept loop: a database
+/// that is wedged delays the row, never a legitimate peer.
+#[tokio::test]
+async fn a_wedged_audit_write_does_not_delay_accepting_a_legitimate_peer() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_wedged_accept.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(1, Duration::from_secs(30)),
+    );
+    let identities = own_identity();
+    let peer_policy = PeerPolicy::from_identity_map(&identities);
+    let (listener, socket_path) = bound_agent_socket().await;
+    let accepting = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .accept_peers(&listener, &peer_policy, &identities)
+                .await
+        }
+    });
+
+    let mut holder = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect the peer that holds the only slot");
+    initialize_over(&mut holder, Duration::from_secs(10))
+        .await
+        .expect("the holder is served");
+
+    hold_audit_write_lock(&audit_path);
+
+    // Over the cap: its audit row now waits on the wedged database. Everything from
+    // here to the legitimate peer's answer must stay clear of that wait.
+    let started = Instant::now();
+    let mut capped = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect the capped peer");
+    assert!(
+        initialize_over(&mut capped, Duration::from_millis(500))
+            .await
+            .is_none(),
+        "the peer over the cap is closed unanswered"
+    );
+
+    // The slot frees when the holder leaves; the next peer must be served well
+    // inside the time the wedged row would take.
+    drop(holder);
+    let served = loop {
+        let mut next = tokio::net::UnixStream::connect(&socket_path)
+            .await
+            .expect("connect the legitimate peer");
+        if initialize_over(&mut next, Duration::from_secs(10))
+            .await
+            .is_some()
+        {
+            break started.elapsed();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the legitimate peer was never served"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    accepting.abort();
+
+    assert!(
+        served < Duration::from_secs(2),
+        "accepting waited {}ms on the wedged audit write",
+        served.as_millis()
+    );
+}
+
+fn queued_row(failure: &'static str) -> AuditJob {
+    use dbflux_core::observability::types::{EventCategory, EventOutcome, EventSeverity};
+
+    AuditJob {
+        event: dbflux_core::observability::types::EventRecord::new(
+            0,
+            EventSeverity::Warn,
+            EventCategory::System,
+            EventOutcome::Failure,
+        ),
+        failure,
+    }
+}
+
+#[tokio::test]
+async fn closing_the_audit_queue_still_hands_over_every_queued_row() {
+    let queue = AuditQueue::default();
+    let mut receiver = queue.open();
+    for _ in 0..3 {
+        assert!(matches!(queue.enqueue(queued_row("row")), Enqueued::Queued));
+    }
+
+    queue.close();
+
+    let mut drained = 0;
+    while receiver.recv().await.is_some() {
+        drained += 1;
+    }
+    assert_eq!(drained, 3, "the flush on shutdown loses no queued row");
+}
+
+#[tokio::test]
+async fn a_full_audit_queue_drops_the_new_row_instead_of_waiting() {
+    let queue = AuditQueue::default();
+    let _receiver = queue.open();
+    for _ in 0..AUDIT_QUEUE_CAPACITY {
+        assert!(matches!(queue.enqueue(queued_row("row")), Enqueued::Queued));
+    }
+
+    assert!(matches!(
+        queue.enqueue(queued_row("row")),
+        Enqueued::Dropped
+    ));
+}
+
+#[test]
+fn without_a_writer_the_audit_row_is_handed_back_to_the_caller() {
+    let queue = AuditQueue::default();
+    assert!(matches!(
+        queue.enqueue(queued_row("row")),
+        Enqueued::NoWriter(_)
+    ));
+}
+
+#[test]
+fn the_daemons_own_audit_actions_are_named_in_one_place() {
+    assert_eq!(
+        super::audit_actions::SYSTEM_ACCEPT_ESCALATED,
+        "system_accept_escalated"
+    );
+    assert_eq!(
+        super::audit_actions::SYSTEM_CLIENT_TEARDOWN_FAILED,
+        "system_client_teardown_failed"
     );
 }

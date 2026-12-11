@@ -1,8 +1,9 @@
 //! The daemon's agent socket: MCP served to peers the kernel identified (C2', C3, C11).
 //!
 //! Daemon mode is one long-lived process that owns its `dbflux.db` and serves
-//! agents over a filesystem socket. Two things therefore live here instead of in
-//! the stdio entry point:
+//! agents over a filesystem socket; an agent's SSH key runs `dbflux-agent` as its
+//! forced command, which forwards to that socket. Two things therefore live here
+//! instead of in the stdio entry point:
 //!
 //! - Identity. The client id of a connection is `UidIdentityMap`'s answer for the
 //!   peer uid the kernel reported, and nothing else. A client that names itself
@@ -16,6 +17,9 @@
 //! the daemon's single [`ServerState`], so the policy engine, the pending
 //! execution store and the audit trail are the daemon's own `dbflux.db` (C3).
 
+mod audit_actions;
+mod audit_queue;
+mod first_byte;
 mod frame;
 mod idle;
 mod limits;
@@ -50,6 +54,9 @@ pub use limits::ConnectionBudget;
 
 use refusals::{RefusalAudit, RefusalRecord, RefusalWindowClosed, SuppressedRefusals};
 
+use audit_actions::{SYSTEM_ACCEPT_ESCALATED, SYSTEM_CLIENT_TEARDOWN_FAILED};
+use audit_queue::{AUDIT_DRAIN_BOUND, AuditJob, AuditQueue, CloseOnDrop, Enqueued};
+use first_byte::{FIRST_BYTE_WAIT, FirstByte, Replay, await_first_bytes};
 use frame::FrameLimit;
 
 /// How long the accept loop waits after the first transient accept failure before
@@ -259,6 +266,20 @@ pub(crate) fn accept_step(error: &DaemonSocketError) -> AcceptStep {
 }
 
 /// The caps and timeouts the daemon applies to agent connections (C11).
+///
+/// # The idle timeout is per connection, not per call
+///
+/// One deadline covers both directions of a connection and moves on every byte
+/// read or written. A tool call that takes longer than `idle_timeout` to answer
+/// leaves the connection silent, so the daemon ends that session when the
+/// timeout passes; the agent reconnects through `dbflux-agent` (its forced
+/// command) and its database sessions are still there, but the call in flight is
+/// lost. Set it above the slowest call an agent is expected to wait for.
+///
+/// # The connection cap counts speaking peers
+///
+/// A per-uid slot is taken when the peer sends its first byte, within
+/// five seconds; a peer that closes or stays silent never takes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonLimits {
     max_connections_per_uid: usize,
@@ -333,6 +354,9 @@ pub struct DaemonServer {
     /// The tasks serving accepted connections, so a shutdown can stop them before
     /// it tears down what they are still using.
     connections: Arc<ConnectionTasks>,
+    /// Refusal, cap and escalation rows, written by one task so the accept loop
+    /// never waits on the database (F18).
+    audit_queue: Arc<AuditQueue>,
 }
 
 impl DaemonServer {
@@ -346,6 +370,7 @@ impl DaemonServer {
             refusals: Arc::new(StdMutex::new(RefusalAudit::production())),
             accept_failures: Arc::new(StdMutex::new(AcceptFailureMonitor::default())),
             connections: Arc::new(ConnectionTasks::default()),
+            audit_queue: Arc::new(AuditQueue::default()),
         }
     }
 
@@ -371,11 +396,28 @@ impl DaemonServer {
     /// when it stays idle for [`DaemonLimits::idle_timeout`], or when the MCP
     /// session fails.
     pub async fn serve_peer(&self, stream: UnixStream, client_id: &str) -> Result<(), String> {
+        self.serve_peer_replaying(stream, client_id, Vec::new())
+            .await
+    }
+
+    /// [`Self::serve_peer`] for a stream whose first `already_read` bytes were
+    /// taken off it to learn the peer was speaking; they are replayed ahead of
+    /// what the stream still carries.
+    async fn serve_peer_replaying(
+        &self,
+        stream: UnixStream,
+        client_id: &str,
+        already_read: Vec<u8>,
+    ) -> Result<(), String> {
         let state = self.state_for(client_id);
         let server = DbFluxServer::new(state);
 
         let (read, write) = tokio::io::split(stream);
-        let transport = agent_transport(read, write, self.limits.idle_timeout());
+        let transport = agent_transport(
+            Replay::new(already_read, read),
+            write,
+            self.limits.idle_timeout(),
+        );
 
         let service = server
             .serve(transport)
@@ -452,12 +494,32 @@ impl DaemonServer {
         policy: &PeerPolicy,
         identities: &UidIdentityMap,
     ) -> Result<(), DaemonSocketError> {
+        let receiver = self.audit_queue.open();
+        let closer = CloseOnDrop(&self.audit_queue);
+        let writer = tokio::spawn({
+            let daemon = self.clone();
+            async move { daemon.drain_audit_rows(receiver).await }
+        });
+
         let result = self
             .accept_until_failure(listener, policy, identities)
             .await;
         // Whatever stopped the loop, the refusals it counted and never reported are
-        // written now: nobody else will tell an operator about them.
+        // queued now: nobody else will tell an operator about them.
         self.flush_refusals(listener.socket_path()).await;
+        drop(closer);
+
+        // The queue is closed, so the writer ends when it has written what is left.
+        match tokio::time::timeout(AUDIT_DRAIN_BOUND, writer).await {
+            Ok(Ok(())) => {}
+            Ok(Err(join_error)) => {
+                log::warn!("the audit writer did not finish cleanly: {join_error}")
+            }
+            Err(_) => log::warn!(
+                "the audit writer did not drain within {}ms; queued rows may be lost",
+                AUDIT_DRAIN_BOUND.as_millis()
+            ),
+        }
         result
     }
 
@@ -509,35 +571,64 @@ impl DaemonServer {
                         }
                     };
 
-                    let Some(slot) = self.budget.acquire(uid) else {
-                        log::warn!(
-                            "a peer is at the per-uid cap of {} connections; refusing",
-                            self.limits.max_connections_per_uid()
-                        );
-                        self.record_capped(peer.uid(), listener.socket_path()).await;
-                        // `peer` is dropped here: the stream is closed unwritten.
-                        continue;
-                    };
-
                     let connection = self.clone();
                     let socket_path = listener.socket_path().to_path_buf();
-                    // The loop must not wait for one long-lived agent, so the
-                    // connection runs in its own task. The slot it holds keeps the
-                    // uid at its cap until that task ends.
+                    // The loop must not wait for one long-lived agent, nor for a
+                    // peer that has not spoken yet, so each connection runs in its
+                    // own task. The slot is taken inside it, after the first byte.
                     let task = tokio::spawn(async move {
-                        let _slot = slot;
-                        if let Err(error) =
-                            connection.serve_peer(peer.into_stream(), &client_id).await
-                        {
-                            log::info!(
-                                "agent connection '{client_id}' on {} ended: {error}",
-                                socket_path.display()
-                            );
-                        }
+                        connection
+                            .serve_once_speaking(peer.into_stream(), uid, &client_id, &socket_path)
+                            .await;
                     });
                     self.connections.remember(task);
                 }
             }
+        }
+    }
+
+    /// Serves one authorized connection once its peer has spoken.
+    ///
+    /// The per-uid slot is taken only after the first bytes arrive, so a peer that
+    /// closes or stays silent for [`FIRST_BYTE_WAIT`] never held one (F12). The
+    /// slot is kept until the session ends.
+    async fn serve_once_speaking(
+        &self,
+        stream: UnixStream,
+        uid: u32,
+        client_id: &str,
+        socket_path: &Path,
+    ) {
+        let first_bytes = match await_first_bytes(&stream, FIRST_BYTE_WAIT).await {
+            FirstByte::Received(bytes) => bytes,
+            FirstByte::Closed | FirstByte::Silent => return,
+            FirstByte::Failed(kind) => {
+                log::info!(
+                    "an agent connection on {} failed before it spoke: {kind}",
+                    socket_path.display()
+                );
+                return;
+            }
+        };
+
+        let Some(_slot) = self.budget.acquire(uid) else {
+            log::warn!(
+                "a peer is at the per-uid cap of {} connections; refusing",
+                self.limits.max_connections_per_uid()
+            );
+            self.record_capped(uid, socket_path).await;
+            // `stream` is dropped here: closed with nothing written.
+            return;
+        };
+
+        if let Err(error) = self
+            .serve_peer_replaying(stream, client_id, first_bytes)
+            .await
+        {
+            log::info!(
+                "agent connection '{client_id}' on {} ended: {error}",
+                socket_path.display()
+            );
         }
     }
 
@@ -678,6 +769,23 @@ impl DaemonServer {
         .await;
     }
 
+    /// Hands one row to the audit writer so the caller never waits for the
+    /// database. With no writer running (outside the accept loop) the row is
+    /// written here instead, still bounded.
+    async fn emit_audit_row(&self, event: EventRecord, failure: &'static str) {
+        match self.audit_queue.enqueue(AuditJob { event, failure }) {
+            Enqueued::Queued | Enqueued::Dropped => {}
+            Enqueued::NoWriter(job) => self.write_audit_row(job.event, job.failure).await,
+        }
+    }
+
+    /// Writes every queued row, in order, until the queue is closed and empty.
+    async fn drain_audit_rows(&self, mut receiver: tokio::sync::mpsc::Receiver<AuditJob>) {
+        while let Some(job) = receiver.recv().await {
+            self.write_audit_row(job.event, job.failure).await;
+        }
+    }
+
     /// Writes one audit row off the async task, bounded.
     ///
     /// `record` reaches a blocking mutex and a SQLite `INSERT`, which under
@@ -724,7 +832,7 @@ impl DaemonServer {
             EventCategory::System,
             EventOutcome::Failure,
         )
-        .with_action("system_client_teardown_failed")
+        .with_action(SYSTEM_CLIENT_TEARDOWN_FAILED)
         .with_origin(EventOrigin::mcp())
         .with_actor_id("system")
         .with_object_ref("daemon", "client_teardown")
@@ -755,10 +863,7 @@ impl DaemonServer {
             EventCategory::System,
             EventOutcome::Failure,
         )
-        // No `actions::` constant exists for this event and the catalog lives
-        // outside this crate's change, so the name is written here, as the audit
-        // tests do for their own actions.
-        .with_action("system_accept_escalated")
+        .with_action(SYSTEM_ACCEPT_ESCALATED)
         .with_origin(EventOrigin::mcp())
         .with_actor_id("system")
         .with_object_ref("agent_socket", "accept")
@@ -773,7 +878,7 @@ impl DaemonServer {
         )
         .with_error("accept_escalated", "the agent socket is not accepting");
 
-        self.write_audit_row(event, "unable to record the accept escalation")
+        self.emit_audit_row(event, "unable to record the accept escalation")
             .await;
     }
 
@@ -811,7 +916,7 @@ impl DaemonServer {
         )
         .with_error(error_code, "the agent connection was refused");
 
-        self.write_audit_row(event, "unable to record the refused agent connection")
+        self.emit_audit_row(event, "unable to record the refused agent connection")
             .await;
     }
 }

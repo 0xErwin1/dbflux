@@ -159,6 +159,23 @@ impl DaemonFixture {
         }
     }
 
+    /// Waits for a row with `error_code` to reach the audit log: the daemon writes
+    /// its refusal rows off the accept loop, a moment after the peer is closed.
+    async fn wait_for_error_code(&self, error_code: &str) -> Vec<AuditEventDto> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = self.audit_events().await;
+            if events
+                .iter()
+                .any(|event| event.error_code.as_deref() == Some(error_code))
+                || std::time::Instant::now() >= deadline
+            {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn audit_events(&self) -> Vec<AuditEventDto> {
         self.runtime
             .read()
@@ -181,14 +198,22 @@ fn client_info(name: &str) -> ClientInfo {
 }
 
 /// Whether a connection to the daemon socket is closed without any MCP answer.
+///
+/// The peer sends one byte first: the daemon takes a connection slot only once
+/// its peer has spoken, so a silent connection is not yet counted against any cap
+/// or idle timeout. The byte is a space, the start of a frame that never ends.
 async fn is_closed_without_an_answer(socket_path: &Path) -> bool {
-    let stream = tokio::net::UnixStream::connect(socket_path)
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::UnixStream::connect(socket_path)
         .await
         .expect("connect to the agent socket");
+    if stream.write_all(b" ").await.is_err() {
+        // The daemon had already closed the connection, which is the answer.
+        return true;
+    }
     let read = tokio::time::timeout(Duration::from_secs(5), async {
         let mut buffer = [0u8; 64];
-        let mut stream = stream;
-        use tokio::io::AsyncReadExt;
         stream.read(&mut buffer).await
     })
     .await
@@ -365,17 +390,60 @@ async fn refusals_are_audited_at_most_the_window_allowance() {
     }
 
     let allowance = wait_for_refusal_rows(&fixture, 5).await;
-    // Let the daemon finish whatever it was about to write, then check it stopped.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let after_settling = refusal_rows(&fixture).await;
+    // The three refusals past the allowance are counted, not written. Their count
+    // is reported when the allowance is flushed, so waiting for exactly that total
+    // proves the daemon handled all eight attempts, and the rows written by then
+    // are the whole story.
+    let suppressed = wait_for_suppressed_total(&fixture, 3).await;
+    let per_peer_rows = per_peer_refusal_rows(&fixture).await;
     assert_eq!(
         allowance, 5,
         "the window allowance bounds the rows a reconnect loop writes"
     );
     assert_eq!(
-        after_settling, 5,
+        suppressed, 3,
         "the remaining refusals are suppressed, not written"
     );
+    assert_eq!(per_peer_rows, 5, "no sixth per-peer row was written");
+}
+
+/// The refusal rows that report one refused peer, not an aggregate.
+async fn per_peer_refusal_rows(fixture: &DaemonFixture) -> usize {
+    fixture
+        .audit_events()
+        .await
+        .iter()
+        .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
+        .filter(|event| {
+            event
+                .summary
+                .as_deref()
+                .is_some_and(|summary| !summary.starts_with("Suppressed"))
+        })
+        .count()
+}
+
+/// Flushes the refusal allowance until the aggregated rows add up to `expected`
+/// suppressed refusals, or the deadline passes, and returns the total.
+async fn wait_for_suppressed_total(fixture: &DaemonFixture, expected: usize) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        fixture.server.flush_refusals(fixture.socket_path()).await;
+        let total: usize = fixture
+            .audit_events()
+            .await
+            .iter()
+            .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
+            .filter_map(|event| event.summary.as_deref())
+            .filter_map(|summary| summary.strip_prefix("Suppressed "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .filter_map(|count| count.parse::<usize>().ok())
+            .sum();
+        if total >= expected || tokio::time::Instant::now() >= deadline {
+            return total;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The refusal rows written so far.
@@ -422,7 +490,11 @@ async fn stopping_the_accept_loop_reports_the_refusals_it_suppressed() {
         "the allowance wrote five rows"
     );
 
-    fixture.server.flush_refusals(fixture.socket_path()).await;
+    assert_eq!(
+        wait_for_suppressed_total(&fixture, 3).await,
+        3,
+        "the three refusals past the allowance reach the log"
+    );
 
     let summaries: Vec<String> = fixture
         .audit_events()
@@ -480,7 +552,7 @@ async fn the_per_uid_cap_refuses_the_connection_above_it() {
         is_closed_without_an_answer(fixture.socket_path()).await,
         "the connection above the per-uid cap must be closed"
     );
-    let events = fixture.audit_events().await;
+    let events = fixture.wait_for_error_code("per_uid_connection_cap").await;
     assert!(
         events
             .iter()
@@ -548,11 +620,16 @@ async fn an_idle_connection_is_closed_after_the_idle_timeout() {
 
 /// Whether a connection that sends nothing is still open after `duration`.
 async fn stays_open_for(socket_path: &Path, duration: Duration) -> bool {
-    let stream = tokio::net::UnixStream::connect(socket_path)
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::UnixStream::connect(socket_path)
         .await
         .expect("connect to the agent socket");
-    let mut stream = stream;
-    use tokio::io::AsyncReadExt;
+    // Speak first, so the connection is a served one and the idle timeout applies.
+    stream
+        .write_all(b" ")
+        .await
+        .expect("send the first byte of a frame that never ends");
 
     tokio::time::timeout(duration, async {
         let mut buffer = [0u8; 64];
