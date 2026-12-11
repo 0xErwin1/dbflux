@@ -259,8 +259,44 @@ fn a_credential_that_does_not_unlock_refuses_the_daemon_start() {
         log.contains("passphrase"),
         "the refusal names what failed: {log}"
     );
+    assert!(
+        !daemon.operator_socket_path().exists(),
+        "a refused startup leaves no operator socket behind: {}",
+        daemon.operator_socket_path().display()
+    );
+    assert!(
+        !daemon.socket_path().exists(),
+        "a refused startup leaves no agent socket behind: {}",
+        daemon.socket_path().display()
+    );
     drop(credentials);
     drop(scratch);
+}
+
+/// The serving fixture must not return a daemon that refuses its own startup:
+/// `start_serving` waits for the readiness signal that only a daemon past its
+/// store validation emits, and fails when the child exits first.
+#[test]
+#[should_panic(expected = "before it was ready")]
+fn a_daemon_that_refuses_startup_fails_the_serving_fixture() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = store_file_with_entry(scratch.path(), "p-1", "v");
+    let credentials = credentials_directory(b"another wrong passphrase");
+    let uid = current_uid();
+
+    let _daemon = DaemonProcess::start_serving(
+        &[(uid, AGENT_CLIENT_ID)],
+        seed_trusted_client,
+        &[(
+            "CREDENTIALS_DIRECTORY".to_string(),
+            credentials.path().to_string_lossy().into_owned(),
+        )],
+        &format!("store_path = \"{}\"\n", store.to_string_lossy()),
+    );
+
+    // Reaching this line means the fixture handed out a daemon that never
+    // finished starting; the harness above must have panicked instead.
+    panic!("the serving fixture must not return for a refused startup");
 }
 
 #[test]

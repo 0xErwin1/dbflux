@@ -32,7 +32,10 @@ mod transport;
 mod tests;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dbflux_audit::query::AuditQueryFilter;
@@ -59,7 +62,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::store::STORE_PROVIDER_ID;
-use crate::store::{Passphrase, SecretStoreHandle, StoreStatus};
+use crate::store::{Passphrase, SecretStoreHandle, StoreError, StoreStatus};
 
 use audit::{RefusalAudit, RefusalRecord, operator_actor};
 use copy::{SSH_SECRET_ENTRY, normalize_copied_profile};
@@ -67,6 +70,12 @@ use transport::FrameReader;
 
 /// How many rows one statement may return; a larger request is clamped.
 const MAX_RETURNED_ROWS: u32 = 500;
+
+/// How many statements one connection may have in flight before the next is
+/// refused with a busy reply: a slow database must not turn one connection
+/// into an unbounded pile of tasks, each of them scanning the registry on
+/// arrival (C11).
+const MAX_OUTSTANDING_STATEMENTS: usize = 32;
 
 /// How long one transient accept failure waits before trying again; a
 /// resource exhaustion that lasts must not spin the accept loop.
@@ -84,6 +93,36 @@ struct OperatorSession {
     /// own and no other connection can reach them.
     owner: u64,
     connection: tokio::sync::Mutex<Option<Arc<dyn Connection>>>,
+    /// How many of this session's statements are in flight: a cancel reports
+    /// the statement's own state — idle, starting, dispatched — instead of
+    /// inferring it from the connection slot's population.
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl OperatorSession {
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+}
+
+/// What one protocol connection is: the operator it serves and its own id,
+/// handed to the helpers the connection's dispatch loop runs.
+struct ConnectionIdentity {
+    uid: u32,
+    connection_id: u64,
+}
+
+/// One in-flight statement's hold on its session's counter. Released on
+/// drop — including when the statement's task is aborted — so the count
+/// cannot leak past the work it names.
+struct SessionInFlight {
+    session: Arc<OperatorSession>,
+}
+
+impl Drop for SessionInFlight {
+    fn drop(&mut self) {
+        self.session.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// One refusal the channel answers with: a code and a message.
@@ -99,6 +138,13 @@ impl ChannelError {
             message: message.into(),
         }
     }
+}
+
+/// What the operator decided about one pending execution: the decision is its
+/// own fact, never something to infer from a reason being present or absent.
+enum PendingDecision {
+    Approve,
+    Reject { reason: Option<String> },
 }
 
 /// Serves the operator socket next to the agent socket.
@@ -117,6 +163,11 @@ pub struct OperatorServer {
     /// Consecutive refused unlocks per operator uid (C9'): the count lands in
     /// the audit row and the refusal response.
     unlock_failures: Arc<StdMutex<HashMap<u32, u32>>>,
+    /// One unlock at a time, across connections: the status check, the unlock
+    /// and the failure accounting are one transition, so a concurrent attempt
+    /// waits for it and then sees the completed state instead of recording
+    /// its result against a stale one.
+    unlock_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OperatorServer {
@@ -132,6 +183,7 @@ impl OperatorServer {
             connections: Arc::new(ConnectionTasks::default()),
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             unlock_failures: Arc::new(StdMutex::new(HashMap::new())),
+            unlock_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -146,6 +198,7 @@ impl OperatorServer {
             connections: Arc::clone(&self.connections),
             sessions: Arc::clone(&self.sessions),
             unlock_failures: Arc::clone(&self.unlock_failures),
+            unlock_gate: Arc::clone(&self.unlock_gate),
         }
     }
 
@@ -223,6 +276,7 @@ impl OperatorServer {
         let nonce = match session_nonce() {
             Some(nonce) => nonce,
             None => {
+                // Best effort: a peer that cannot take the refusal is gone.
                 send(
                     &writer,
                     OperatorResponse::error(
@@ -235,9 +289,46 @@ impl OperatorServer {
                 return;
             }
         };
-        let mut handshake = Handshake::new(nonce);
+        let handshake = Handshake::new(nonce);
         let statements = StatementTasks::default();
+        // Set when a reply could not be written: the peer is gone, and
+        // dispatching further requests — the state-changing ones included —
+        // would run work whose replies nobody can match.
+        let dispatch_ended = Arc::new(AtomicBool::new(false));
 
+        self.dispatch_loop(
+            &mut reader,
+            &writer,
+            handshake,
+            &statements,
+            &dispatch_ended,
+            ConnectionIdentity { uid, connection_id },
+        )
+        .await;
+
+        // The connection ended: whatever it was still running is asked to
+        // stop — the driver's own cancel first, because aborting a task
+        // cannot stop a blocking driver call — then the tasks end and its
+        // sessions close with them.
+        let stuck = self.cancel_in_flight_statements(Some(connection_id)).await;
+        for report in stuck {
+            log::warn!("connection {connection_id}: {report}");
+        }
+        statements.stop_all().await;
+        self.close_owned_sessions(connection_id).await;
+    }
+
+    /// Reads frames and answers them until the connection ends.
+    async fn dispatch_loop<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        reader: &mut FrameReader<R>,
+        writer: &SharedWriter,
+        mut handshake: Handshake,
+        statements: &StatementTasks,
+        dispatch_ended: &Arc<AtomicBool>,
+        identity: ConnectionIdentity,
+    ) {
+        let ConnectionIdentity { uid, connection_id } = identity;
         loop {
             let frame = match reader.read_frame().await {
                 Ok(Some(frame)) => frame,
@@ -249,12 +340,15 @@ impl OperatorServer {
                     break;
                 }
             };
+            if dispatch_ended.load(Ordering::Relaxed) {
+                break;
+            }
 
             let request: OperatorRequest = match serde_json::from_slice(frame.as_slice()) {
                 Ok(request) => request,
                 Err(error) => {
                     send(
-                        &writer,
+                        writer,
                         OperatorResponse::error(
                             0,
                             error_code::PROTOCOL_VIOLATION,
@@ -269,7 +363,7 @@ impl OperatorServer {
             let id = request.id;
             if let Err(violation) = handshake.accept(&request) {
                 send(
-                    &writer,
+                    writer,
                     OperatorResponse::error(
                         id,
                         error_code::PROTOCOL_VIOLATION,
@@ -288,7 +382,7 @@ impl OperatorServer {
                 } => {
                     if protocol_version != OPERATOR_PROTOCOL_VERSION {
                         send(
-                            &writer,
+                            writer,
                             OperatorResponse::error(
                                 id,
                                 error_code::VERSION_MISMATCH,
@@ -315,36 +409,63 @@ impl OperatorServer {
                             capabilities: ALL_CAPABILITIES.to_vec(),
                         },
                     };
-                    send(&writer, response).await;
+                    if !send(writer, response).await {
+                        break;
+                    }
                 }
                 OperatorOp::ExecuteStatement {
                     session_id,
                     request,
                 } => {
+                    // The admission limit is checked before the task is
+                    // spawned, so a connection cannot pile up statements
+                    // against a slow database (C11); the refusal is a reply
+                    // like any other and the reader keeps going, so a cancel
+                    // behind the pile is still read.
+                    let Some(admission) = statements.try_admit() else {
+                        send(
+                            writer,
+                            OperatorResponse::error(
+                                id,
+                                error_code::TOO_MANY_STATEMENTS,
+                                format!(
+                                    "this connection already has {MAX_OUTSTANDING_STATEMENTS} \
+                                     statements in flight; cancel or wait for one before \
+                                     sending another"
+                                ),
+                            ),
+                        )
+                        .await;
+                        continue;
+                    };
                     // The statement runs as its own task, so a cancel that
                     // arrives while it runs is read and acted on instead of
                     // queued behind it.
-                    let server = Arc::clone(&self);
-                    let writer = Arc::clone(&writer);
+                    let server = Arc::new(self.clone_shallow());
+                    let writer = Arc::clone(writer);
+                    let dispatch_ended = Arc::clone(dispatch_ended);
                     let task = tokio::spawn(async move {
+                        let _admission = admission;
                         let response = server
                             .execute_statement(uid, connection_id, id, &session_id, *request)
                             .await;
-                        send(&writer, response).await;
+                        if !send(&writer, response).await {
+                            // The reply could not be written; a later request
+                            // must not run on a connection whose replies are
+                            // already unreliable.
+                            dispatch_ended.store(true, Ordering::Relaxed);
+                        }
                     });
                     statements.remember(task);
                 }
                 op => {
                     let response = self.handle(uid, connection_id, id, op).await;
-                    send(&writer, response).await;
+                    if !send(writer, response).await {
+                        break;
+                    }
                 }
             }
         }
-
-        // The connection ended: whatever it was still running stops, and its
-        // sessions close with it.
-        statements.stop_all().await;
-        self.close_owned_sessions(connection_id).await;
     }
 
     /// The inline operations; statements run as their own tasks so a cancel
@@ -435,7 +556,10 @@ impl OperatorServer {
                 Err(failure) => error(failure.code, failure.message),
             },
             OperatorOp::ApproveExecution { pending_id } => {
-                match self.decide_execution(uid, &pending_id, None).await {
+                match self
+                    .decide_execution(uid, &pending_id, PendingDecision::Approve)
+                    .await
+                {
                     Ok(status) => OperatorResponse {
                         id,
                         reply: OperatorReply::ExecutionDecided { pending_id, status },
@@ -445,7 +569,13 @@ impl OperatorServer {
             }
             OperatorOp::RejectExecution { pending_id, reason } => {
                 match self
-                    .decide_execution(uid, &pending_id, reason.as_deref())
+                    .decide_execution(
+                        uid,
+                        &pending_id,
+                        PendingDecision::Reject {
+                            reason: reason.as_deref().map(str::to_string),
+                        },
+                    )
                     .await
                 {
                     Ok(status) => OperatorResponse {
@@ -524,6 +654,7 @@ impl OperatorServer {
             profile_id: profile_id.to_string(),
             owner: connection_id,
             connection: tokio::sync::Mutex::new(None),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
         });
         lock_or_recover(&self.sessions).insert(session_id.clone(), session);
         Ok(session_id)
@@ -550,7 +681,17 @@ impl OperatorServer {
         session_id: &str,
     ) -> Result<String, ChannelError> {
         let session = self.session_of(connection_id, session_id)?;
-        let slot = session.connection.lock().await;
+        // What a cancel names is the statement's own state — idle, starting,
+        // dispatched — never the connection slot's population: a session that
+        // finished its statement but kept its connection is idle.
+        if session.in_flight() == 0 {
+            return Ok("idle".to_string());
+        }
+        let Ok(slot) = session.connection.try_lock() else {
+            // A statement is holding the slot while it opens the connection;
+            // nothing is dispatched to cancel yet.
+            return Ok("starting".to_string());
+        };
         match slot.as_ref() {
             Some(connection) => {
                 let connection = Arc::clone(connection);
@@ -564,7 +705,8 @@ impl OperatorServer {
                     Err(error) => Ok(format!("unsupported: {error}")),
                 }
             }
-            None => Ok("idle".to_string()),
+            // Running, but still before its first connection: starting.
+            None => Ok("starting".to_string()),
         }
     }
 
@@ -707,6 +849,10 @@ impl OperatorServer {
                 return OperatorResponse::error(id, failure.code, failure.message);
             }
         };
+        let _in_flight = SessionInFlight {
+            session: Arc::clone(&session),
+        };
+        session.in_flight.fetch_add(1, Ordering::Relaxed);
         let profile = match self.profile_of_session(&session).await {
             Ok(profile) => profile,
             Err(failure) => {
@@ -725,23 +871,11 @@ impl OperatorServer {
             .await;
         let environment_text = environment_decision_text(&environment);
 
-        if let Err((code, message)) = self
-            .check_profile_rules(&profile, classification, &environment)
+        if let Some(reply) = self
+            .statement_refusal(uid, id, &profile, classification, &environment)
             .await
         {
-            self.record_statement(
-                uid,
-                &profile,
-                audit::StatementOutcome {
-                    classification: &format!("{classification:?}"),
-                    environment: environment_text,
-                    outcome: EventOutcome::Failure,
-                    error_code: Some(code),
-                    error_message: Some(&message),
-                },
-            )
-            .await;
-            return OperatorResponse::error(id, code, message);
+            return reply;
         }
 
         // The connection opens here, on first use, so the refusal above never
@@ -766,35 +900,30 @@ impl OperatorServer {
         };
 
         // A driver-owned language service can rate a statement above the
-        // shared heuristic; the rules are checked again at that rating,
-        // before anything runs.
+        // shared heuristic. The rules are checked again at that rating, with
+        // a fresh environment decision for it: a classifier that raises a
+        // `Write` to `Destructive` must meet the destructive rules, not the
+        // ones the lower rating passed.
         let raised = connection
             .language_service()
             .classify_execution(&request.sql)
             .filter(|raised| classification_rank(*raised) > classification_rank(classification));
-        let classification = match raised {
+        let (classification, environment_text) = match raised {
             Some(raised) => {
-                if let Err((code, message)) = self
-                    .check_profile_rules(&profile, raised, &environment)
+                let environment = self
+                    .state
+                    .environment_decision(&profile.id.to_string(), raised)
+                    .await;
+                let environment_text = environment_decision_text(&environment);
+                if let Some(reply) = self
+                    .statement_refusal(uid, id, &profile, raised, &environment)
                     .await
                 {
-                    self.record_statement(
-                        uid,
-                        &profile,
-                        audit::StatementOutcome {
-                            classification: &format!("{raised:?}"),
-                            environment: environment_text,
-                            outcome: EventOutcome::Failure,
-                            error_code: Some(code),
-                            error_message: Some(&message),
-                        },
-                    )
-                    .await;
-                    return OperatorResponse::error(id, code, message);
+                    return reply;
                 }
-                raised
+                (raised, environment_text)
             }
-            None => classification,
+            None => (classification, environment_text),
         };
 
         let is_mutation = classification_rank(classification)
@@ -855,13 +984,51 @@ impl OperatorServer {
                         environment: environment_text,
                         outcome: EventOutcome::Failure,
                         error_code: Some(error_code::EXECUTION_FAILED),
-                        error_message: Some(&message),
+                        // The driver's failure text can quote the statement it
+                        // failed on — the token a syntax error names, the value
+                        // a cast refused. The operator gets it in the reply;
+                        // the audit row never does.
+                        error_message: Some(
+                            "the statement failed; the driver's message was sent to the \
+                             operator, not the audit trail",
+                        ),
                     },
                 )
                 .await;
                 OperatorResponse::error(id, error_code::EXECUTION_FAILED, message)
             }
         }
+    }
+
+    /// The profile's rules for one classification, as a refusal reply with its
+    /// audit row already written. `None` means the statement may run. Used at
+    /// the initial rating and again at a driver's raised one, so both pass
+    /// through the same policy and accounting (S5).
+    async fn statement_refusal(
+        &self,
+        uid: u32,
+        id: u64,
+        profile: &ConnectionProfile,
+        classification: ExecutionClassification,
+        environment: &EnvironmentDecision,
+    ) -> Option<OperatorResponse> {
+        let (code, message) = self
+            .check_profile_rules(profile, classification, environment)
+            .await
+            .err()?;
+        self.record_statement(
+            uid,
+            profile,
+            audit::StatementOutcome {
+                classification: &format!("{classification:?}"),
+                environment: environment_decision_text(environment),
+                outcome: EventOutcome::Failure,
+                error_code: Some(code),
+                error_message: Some(&message),
+            },
+        )
+        .await;
+        Some(OperatorResponse::error(id, code, message))
     }
 
     async fn record_statement(
@@ -957,13 +1124,46 @@ impl OperatorServer {
                 Err(reason) => {
                     audit::write(
                         &self.state,
-                        audit::copy_refused_event(uid, &source_id, &reason),
+                        audit::copy_refused_event(
+                            uid,
+                            &source_id,
+                            error_code::FORBIDDEN_REFERENCE,
+                            &reason,
+                        ),
                         "unable to record the refused copy",
                     )
                     .await;
                     return Err(ChannelError::new(error_code::FORBIDDEN_REFERENCE, reason));
                 }
             };
+
+        // The whole batch is validated before anything is written: an entry
+        // the store cannot take refuses the copy with nothing published
+        // under an id the caller never receives, and a retry's fresh id never
+        // has to clean up after this attempt.
+        for entry in &normalized.store_entries {
+            if entry.value.expose().len() > crate::store::MAX_SECRET_BYTES {
+                let reason = format!(
+                    "the copied secret '{}' is {} bytes long, more than the {} the store \
+                     accepts",
+                    entry.name,
+                    entry.value.expose().len(),
+                    crate::store::MAX_SECRET_BYTES
+                );
+                audit::write(
+                    &self.state,
+                    audit::copy_refused_event(
+                        uid,
+                        &source_id,
+                        error_code::INVALID_PROFILE,
+                        &reason,
+                    ),
+                    "unable to record the refused copy",
+                )
+                .await;
+                return Err(ChannelError::new(error_code::INVALID_PROFILE, reason));
+            }
+        }
 
         // The store must be unlocked before anything is written, so a locked
         // daemon refuses the copy without touching the profile database.
@@ -986,8 +1186,8 @@ impl OperatorServer {
 
         let name = normalized.profile.name.clone();
         let new_id = normalized.profile.id;
+        let rollback_id = new_id.to_string();
         let entry_count = normalized.store_entries.len();
-        let carries_bastion_key = normalized.carries_bastion_key;
         // The values move into `SecretString`s, which zeroize on drop; the
         // blocking task below writes them into the store.
         let entries: Vec<(String, SecretString)> = normalized
@@ -999,22 +1199,45 @@ impl OperatorServer {
         let store = self.store.clone();
         let profile = normalized.profile.clone();
         let db_path = self.state.profile_store_path.clone();
-        tokio::task::spawn_blocking(move || {
-            for (name, value) in entries {
-                store
-                    .set(&profile.id.to_string(), &name, &value)
-                    .map_err(|error| error.to_string())?;
-            }
+        let published = tokio::task::spawn_blocking(move || {
+            // One publication for the whole batch, under one lock and one
+            // reload: a batch that fails partway writes nothing.
+            let batch: Vec<(&str, &SecretString)> = entries
+                .iter()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect();
+            store
+                .set_batch(&profile.id.to_string(), &batch)
+                .map_err(|error| error.to_string())?;
             let db_path = db_path
                 .as_deref()
                 .ok_or_else(|| "no profile store path on this daemon state".to_string())?;
             dbflux_app::config_loader::save_profile_at(db_path, &profile)
-                .map_err(|error| error.to_string())?;
-            Ok::<(), String>(())
+                .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
-        .map_err(|message| ChannelError::new(error_code::INTERNAL, message))?;
+        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
+
+        if let Err(message) = published {
+            // The profile save failed after the batch was published: the
+            // entries exist under an id no profile names. A copy is always a
+            // fresh id, so removing that id's entries is the exact rollback.
+            let store = self.store.clone();
+            let rollback_target = rollback_id.clone();
+            let rolled_back = tokio::task::spawn_blocking(move || {
+                store
+                    .remove_profile(&rollback_target)
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+            match rolled_back {
+                Ok(Ok(())) => {}
+                failure => log::warn!(
+                    "the refused copy for {source_id} left entries under {rollback_id} that \n                     could not be removed: {failure:?}"
+                ),
+            }
+            return Err(ChannelError::new(error_code::INTERNAL, message));
+        }
 
         self.state
             .profile_manager
@@ -1024,14 +1247,7 @@ impl OperatorServer {
 
         audit::write(
             &self.state,
-            audit::copy_event(
-                uid,
-                &source_id,
-                &new_id.to_string(),
-                &name,
-                entry_count,
-                carries_bastion_key,
-            ),
+            audit::copy_event(uid, &source_id, &new_id.to_string(), &name, entry_count),
             "unable to record the operator copy",
         )
         .await;
@@ -1061,28 +1277,29 @@ impl OperatorServer {
 
     /// Approves or rejects one pending execution through the runtime, which
     /// writes the decision's own audit row naming the operator as the
-    /// approver (C11).
+    /// approver (C11). The decision is its own fact: a rejection without a
+    /// reason is a rejection, never an approval with no comment.
     async fn decide_execution(
         &self,
         uid: u32,
         pending_id: &str,
-        reason: Option<&str>,
+        decision: PendingDecision,
     ) -> Result<String, ChannelError> {
         let approver = operator_actor(uid);
         let mut runtime = self.state.runtime.write().await;
-        let outcome = match reason {
-            None => runtime
+        let outcome = match decision {
+            PendingDecision::Approve => runtime
                 .approve_pending_execution_with_origin_mut(
                     pending_id,
                     &approver,
                     EventOrigin::local(),
                 )
                 .map_err(|error| governance_error(pending_id, error))?,
-            Some(reason) => runtime
+            PendingDecision::Reject { reason } => runtime
                 .reject_pending_execution_with_origin_mut(
                     pending_id,
                     &approver,
-                    Some(reason),
+                    reason.as_deref(),
                     EventOrigin::local(),
                 )
                 .map_err(|error| governance_error(pending_id, error))?,
@@ -1126,6 +1343,11 @@ impl OperatorServer {
     /// (C9'). A wrong passphrase is refused and counted; the count is what the
     /// audit row and the response carry.
     async fn unlock_store(&self, uid: u32, passphrase: SecretValue) -> Result<(), ChannelError> {
+        // One unlock at a time: the status check, the unlock and the
+        // accounting below are one transition, and a concurrent attempt
+        // recording against a stale `Locked` would recreate a cleared
+        // failure count or refuse a store that just became usable.
+        let _gate = self.unlock_gate.lock().await;
         match self.store.status() {
             StoreStatus::MissingFile => {
                 return Err(ChannelError::new(
@@ -1246,8 +1468,72 @@ impl OperatorServer {
     }
 
     /// Stops every operator connection task, bounded.
+    ///
+    /// The driver's own cancel is sent first for every live statement —
+    /// aborting a task wrapper cannot stop a blocking driver call — and what
+    /// could not be stopped is named in the report, because a detached driver
+    /// call outliving the teardown is a fact an operator must be able to see.
     pub async fn stop_connections(&self, timeout: Duration) -> Vec<String> {
-        self.connections.stop_all(timeout).await
+        let mut reports = self.cancel_in_flight_statements(None).await;
+        reports.extend(self.connections.stop_all(timeout).await);
+        reports
+    }
+
+    /// Sends every live statement's driver cancel, best effort, and names the
+    /// work that could not be reached. `connection` scopes the sweep to one
+    /// protocol connection's sessions; `None` is the whole daemon.
+    async fn cancel_in_flight_statements(&self, connection: Option<u64>) -> Vec<String> {
+        let sessions: Vec<(String, Arc<OperatorSession>)> = lock_or_recover(&self.sessions)
+            .iter()
+            .filter(|(_, session)| {
+                connection.is_none_or(|owner| session.owner == owner) && session.in_flight() > 0
+            })
+            .map(|(id, session)| (id.clone(), Arc::clone(session)))
+            .collect();
+
+        let mut reports = Vec::new();
+        for (session_id, session) in sessions {
+            let statement_count = session.in_flight();
+            let report = match session.connection.try_lock() {
+                Ok(slot) => match slot.as_ref() {
+                    Some(connection) => {
+                        let connection = Arc::clone(connection);
+                        match tokio::task::spawn_blocking(move || {
+                            connection.cancel_active().map_err(Box::new)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => None,
+                            Ok(Err(error)) => Some(format!(
+                                "operator session {session_id}: the driver could not cancel \
+                                 its {statement_count} statement(s): {error}"
+                            )),
+                            Err(error) => Some(format!(
+                                "operator session {session_id}: the cancel did not finish: \
+                                 {error}"
+                            )),
+                        }
+                    }
+                    // A statement is between starting and connected: nothing
+                    // is dispatched yet, and aborting its task leaves the
+                    // blocking call detached.
+                    None => Some(format!(
+                        "operator session {session_id} still had {statement_count} statement(s) \
+                         opening their connection; they were aborted and their driver calls \
+                         detached"
+                    )),
+                },
+                // A statement holds the slot while it opens the connection.
+                Err(_) => Some(format!(
+                    "operator session {session_id} still had {statement_count} statement(s) \
+                     connecting; they were aborted and their driver calls detached"
+                )),
+            };
+            if let Some(report) = report {
+                reports.push(report);
+            }
+        }
+        reports
     }
 }
 
@@ -1296,13 +1582,53 @@ impl ConnectionTasks {
 }
 
 /// The statement tasks of one connection, so a cancel can be read while a
-/// statement runs and everything stops when the connection ends.
+/// statement runs and everything stops when the connection ends. The same
+/// registry holds the connection's admission count: a connection may keep at
+/// most [`MAX_OUTSTANDING_STATEMENTS`] statements in flight, and the count is
+/// released when a statement ends — including when its task is aborted.
 #[derive(Default)]
 struct StatementTasks {
     handles: StdMutex<Vec<JoinHandle<()>>>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// One in-flight statement's admission slot. Released on drop — including
+/// when the statement's task is aborted — so a refused connection's count
+/// cannot leak and starve the connection of its allowance.
+struct StatementAdmission {
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for StatementAdmission {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl StatementTasks {
+    /// One admission slot, or `None` at the cap.
+    fn try_admit(&self) -> Option<StatementAdmission> {
+        let mut current = self.in_flight.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_OUTSTANDING_STATEMENTS {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(StatementAdmission {
+                        in_flight: Arc::clone(&self.in_flight),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     fn remember(&self, handle: JoinHandle<()>) {
         let mut handles = lock_or_recover(&self.handles);
         handles.retain(|existing| !existing.is_finished());
@@ -1320,15 +1646,31 @@ impl StatementTasks {
     }
 }
 
-async fn send(writer: &SharedWriter, response: OperatorResponse) {
+/// Writes one response. `false` means the write failed and the connection
+/// must stop dispatching: a peer that cannot take replies cannot match them
+/// to its requests either, so later state-changing requests must not run.
+async fn send(writer: &SharedWriter, response: OperatorResponse) -> bool {
     let mut guard = writer.lock().await;
-    if let Err(error) = transport::write_frame(&mut *guard, &response).await {
-        log::info!("the operator connection no longer takes responses: {error}");
+    match transport::write_frame(&mut *guard, &response).await {
+        Ok(()) => true,
+        Err(error) => {
+            log::info!("the operator connection no longer takes responses: {error}");
+            false
+        }
     }
 }
 
 async fn close_session_connection(session: Arc<OperatorSession>) {
-    let mut slot = session.connection.lock().await;
+    // A statement still holding the slot keeps the connection: its drop is
+    // what closes it, and waiting on the lock here would hold the teardown
+    // hostage to the same blocking driver call the statement is parked on.
+    let Ok(mut slot) = session.connection.try_lock() else {
+        log::info!(
+            "an operator session's statement is still running; its connection closes \
+             when the statement ends"
+        );
+        return;
+    };
     if let Some(mut connection) = slot.take() {
         if let Some(connection) = Arc::get_mut(&mut connection) {
             if let Err(error) = connection.close() {
@@ -1384,23 +1726,53 @@ async fn connect_profile(
         match resolve_profile_values(profile, &resolver, &context).await {
             Ok(resolved) => resolved,
             Err(error) => {
-                let message = error.to_string();
-                let code = if message.contains("secrets_locked") {
+                // The lock's refusal is the marker the store's normalization
+                // writes at the start of its message; the resolution
+                // pipeline wraps that message with its own layers, which
+                // [`secrets_locked_refusal`] peels — so the classification
+                // follows the structured marker, not a substring anywhere
+                // in the text.
+                let code = if secrets_locked_refusal(&error.source) {
                     error_code::SECRETS_LOCKED
                 } else {
                     error_code::INTERNAL
                 };
                 return Err(ChannelError::new(
                     code,
-                    format!("cannot resolve the profile's values: {message}"),
+                    format!("cannot resolve the profile's values: {error}"),
                 ));
             }
         }
     };
 
-    // An inline SSH tunnel's password or key passphrase lives in the store,
-    // bound to this profile.
-    let ssh_secret = store.get(&profile.id.to_string(), SSH_SECRET_ENTRY).ok();
+    // An inline SSH tunnel that authenticates with a password keeps that
+    // password in the store, bound to this profile. For such a tunnel a
+    // locked store refuses here, before the dial, with the unlock guidance;
+    // a missing entry is a profile that keeps no stored credential, which
+    // the driver judges for itself. Any other tunnel's stored secret is
+    // optional — a key's passphrase — and its absence is not the lock's
+    // business.
+    let tunnel_needs_stored_password = profile
+        .config
+        .ssh_tunnel()
+        .is_some_and(|tunnel| matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password));
+    let ssh_secret = if tunnel_needs_stored_password {
+        match store.get(&profile.id.to_string(), SSH_SECRET_ENTRY) {
+            Ok(secret) => Some(secret),
+            Err(StoreError::NotFound { .. }) => None,
+            Err(error) => {
+                return Err(match crate::store::secrets_locked_message(&error) {
+                    Some(refusal) => ChannelError::new(error_code::SECRETS_LOCKED, refusal),
+                    None => ChannelError::new(
+                        error_code::INTERNAL,
+                        format!("cannot read the tunnel's stored credential: {error}"),
+                    ),
+                });
+            }
+        }
+    } else {
+        store.get(&profile.id.to_string(), SSH_SECRET_ENTRY).ok()
+    };
 
     let connect = tokio::task::spawn_blocking(move || {
         driver
@@ -1414,22 +1786,66 @@ async fn connect_profile(
     Ok(Arc::from(connect))
 }
 
+/// Whether a value-resolution failure is the store's lock refusal. The
+/// store's normalization writes `secrets_locked:` at the start of its own
+/// message; the resolution pipeline wraps that message with one layer per
+/// stage, each peeled here. An entry or field named `secrets_locked` cannot
+/// fake the classification: its name appears inside the wrappers' quotes,
+/// never at a peeled message's start.
+fn secrets_locked_refusal(error: &dbflux_core::DbError) -> bool {
+    let dbflux_core::DbError::ValueResolutionFailed(inner) = error else {
+        return false;
+    };
+    let mut message = inner.as_str();
+    loop {
+        if message.starts_with("secrets_locked:") {
+            return true;
+        }
+        if let Some(rest) = message.strip_prefix("Value resolution failed: ") {
+            message = rest;
+            continue;
+        }
+        if let Some(rest) = message.strip_prefix("Failed to resolve field '")
+            && let Some((_, rest)) = rest.split_once("': ")
+        {
+            message = rest;
+            continue;
+        }
+        return false;
+    }
+}
+
 fn secret_source_of(profile: &ConnectionProfile) -> String {
+    // One label over a whole profile must not depend on which entry a
+    // HashMap happens to yield first: the families are collected, and more
+    // than one is `mixed`. Literals are not secret sources, so a profile of
+    // literals and nothing else is `literal`, and a literal never turns a
+    // store-backed profile into a mixed one.
+    let mut families = [false; 4];
+    let mut saw_a_ref = false;
     for value_ref in profile.value_refs.values() {
+        saw_a_ref = true;
         match value_ref {
             ValueRef::Secret { provider, .. } if provider == STORE_PROVIDER_ID => {
-                return "store".to_string();
+                families[0] = true;
             }
-            ValueRef::Secret { .. } => return "provider".to_string(),
-            ValueRef::File { .. } => return "credentials".to_string(),
-            ValueRef::Env { .. } | ValueRef::Dotenv { .. } => return "forbidden".to_string(),
+            ValueRef::Secret { .. } => families[1] = true,
+            ValueRef::File { .. } => families[2] = true,
+            ValueRef::Env { .. } | ValueRef::Dotenv { .. } => families[3] = true,
             _ => {}
         }
     }
-    if profile.value_refs.is_empty() {
-        "none".to_string()
-    } else {
-        "literal".to_string()
+    if !saw_a_ref {
+        return "none".to_string();
+    }
+    let named = families.iter().filter(|seen| **seen).count();
+    match (named, families) {
+        (0, _) => "literal".to_string(),
+        (1, [true, ..]) => "store".to_string(),
+        (1, [_, true, ..]) => "provider".to_string(),
+        (1, [_, _, true, _]) => "credentials".to_string(),
+        (1, [.., true]) => "forbidden".to_string(),
+        _ => "mixed".to_string(),
     }
 }
 

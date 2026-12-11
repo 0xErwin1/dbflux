@@ -19,12 +19,13 @@
 //!
 //! [`Handshake`] is the per-connection state machine. The first frame must be
 //! [`OperatorOp::Hello`]; the daemon's answer carries a fresh session nonce,
-//! and every frame after hello must carry the next number of a monotonic
-//! sequence starting at 1. A frame replayed into the same session repeats a
-//! number; a frame replayed into a different session carries the wrong nonce's
-//! expectation and, either way, a violation closes the connection. There is
-//! deliberately no downgrade: a hello naming a version this build does not
-//! speak is refused, never answered with an older shape.
+//! and every frame after hello must carry that nonce and the next number of a
+//! monotonic sequence starting at 1. A frame replayed into the same session
+//! repeats a number; a frame captured from one connection and replayed into
+//! another carries the wrong session's nonce, whose sequence is valid again;
+//! either way, a violation closes the connection. There is deliberately no
+//! downgrade: a hello naming a version this build does not speak is refused,
+//! never answered with an older shape.
 
 use std::fmt;
 
@@ -35,9 +36,11 @@ use crate::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
 
 /// The operator protocol version this build speaks.
 ///
-/// A hello naming any other value is refused: the channel never negotiates
-/// down to a shape it no longer understands (M11).
-pub const OPERATOR_PROTOCOL_VERSION: u32 = 1;
+/// Version 2 bound every post-hello frame to the session nonce the hello
+/// issued, closing the cross-connection replay that version 1's sequence check
+/// alone could not see. A hello naming any other value is refused: the channel
+/// never negotiates down to a shape it no longer understands (M11).
+pub const OPERATOR_PROTOCOL_VERSION: u32 = 2;
 
 /// The most bytes one frame may carry, matching the agent socket's cap.
 ///
@@ -156,8 +159,9 @@ pub struct ProfileSummary {
     pub driver: String,
     pub environment: Option<String>,
     pub read_only: bool,
-    /// Where the profile's secret resolves from: `store`, `credentials`,
-    /// `literal` or `none`. A summary never carries the secret itself.
+    /// Where the profile's secrets resolve from: `store`, `provider`,
+    /// `credentials`, `forbidden`, `literal`, `mixed` (more than one of the
+    /// secret sources), or `none`. A summary never carries the secret itself.
     pub secret_source: String,
 }
 
@@ -271,14 +275,20 @@ fn default_audit_limit() -> u32 {
     DEFAULT_AUDIT_EVENTS
 }
 
-/// One request frame: the correlation id, the replay sequence and the
-/// operation itself.
+/// One request frame: the correlation id, the replay sequence, the session
+/// nonce and the operation itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperatorRequest {
     pub id: u64,
     /// Present on every frame after hello; [`Handshake`] enforces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
+    /// The session nonce the hello issued, on every frame after hello: a
+    /// request captured from another connection replays a sequence that is
+    /// valid there, so only the nonce binds a frame to the session that sent
+    /// it (C11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_nonce: Option<String>,
     #[serde(flatten)]
     pub op: OperatorOp,
 }
@@ -390,12 +400,15 @@ pub mod error_code {
     pub const FORBIDDEN_REFERENCE: &str = "forbidden_reference";
     pub const PENDING_NOT_FOUND: &str = "pending_not_found";
     pub const APPROVAL_FAILED: &str = "approval_failed";
+    /// The connection already has its allowance of statements in flight; the
+    /// reader stays open, and the statement is refused without a task.
+    pub const TOO_MANY_STATEMENTS: &str = "too_many_statements";
     pub const INTERNAL: &str = "internal";
 }
 
 /// How a frame broke the handshake (C11). Every violation closes the
 /// connection: a peer that cannot keep the protocol is not negotiated with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandshakeViolation {
     /// An operation arrived before the hello.
     BeforeHello,
@@ -403,6 +416,11 @@ pub enum HandshakeViolation {
     HelloAgain,
     /// A frame after hello carried no sequence.
     MissingSequence,
+    /// A frame after hello carried no session nonce.
+    MissingSessionNonce,
+    /// A frame carried another session's nonce: a request captured from a
+    /// different connection, where its sequence is valid again.
+    WrongSessionNonce,
     /// A frame's sequence was not the next one: replayed or out of order.
     SequenceOutOfOrder { expected: u64, got: u64 },
 }
@@ -422,6 +440,16 @@ impl fmt::Display for HandshakeViolation {
             Self::MissingSequence => {
                 write!(formatter, "a frame after the hello carried no sequence")
             }
+            Self::MissingSessionNonce => {
+                write!(
+                    formatter,
+                    "a frame after the hello carried no session nonce"
+                )
+            }
+            Self::WrongSessionNonce => write!(
+                formatter,
+                "a frame carried another session's nonce; a replayed request is refused"
+            ),
             Self::SequenceOutOfOrder { expected, got } => write!(
                 formatter,
                 "frame sequence {got} is not the next one ({expected}); a replayed or \
@@ -462,10 +490,11 @@ impl Handshake {
 
     /// Checks one request against the protocol rules.
     ///
-    /// The hello is the first frame and carries no sequence; every frame after
-    /// it must carry exactly the next number, so a replay repeats a number and
-    /// an out-of-order frame skips one. `Err` means the connection must be
-    /// closed after the refusal is sent.
+    /// The hello is the first frame and carries no sequence and no nonce;
+    /// every frame after it must carry the session's nonce and exactly the
+    /// next number, so a replay repeats a number, a frame from another
+    /// session carries the wrong nonce, and an out-of-order frame skips one.
+    /// `Err` means the connection must be closed after the refusal is sent.
     pub fn accept(&mut self, request: &OperatorRequest) -> Result<(), HandshakeViolation> {
         let is_hello = matches!(request.op, OperatorOp::Hello { .. });
 
@@ -479,6 +508,15 @@ impl Handshake {
 
         if is_hello {
             return Err(HandshakeViolation::HelloAgain);
+        }
+
+        // The nonce before the number: a captured frame's sequence can be
+        // valid again in another session, its nonce cannot.
+        if request.session_nonce.as_deref() != Some(self.nonce.as_str()) {
+            return Err(match request.session_nonce.as_deref() {
+                None => HandshakeViolation::MissingSessionNonce,
+                Some(_) => HandshakeViolation::WrongSessionNonce,
+            });
         }
 
         let Some(sequence) = request.sequence else {
@@ -500,7 +538,26 @@ mod tests {
     use super::*;
 
     fn request(id: u64, sequence: Option<u64>, op: OperatorOp) -> OperatorRequest {
-        OperatorRequest { id, sequence, op }
+        OperatorRequest {
+            id,
+            sequence,
+            session_nonce: Some("nonce".to_string()),
+            op,
+        }
+    }
+
+    fn bare_request(
+        id: u64,
+        sequence: Option<u64>,
+        nonce: Option<&str>,
+        op: OperatorOp,
+    ) -> OperatorRequest {
+        OperatorRequest {
+            id,
+            sequence,
+            session_nonce: nonce.map(str::to_string),
+            op,
+        }
     }
 
     fn hello(id: u64) -> OperatorRequest {
@@ -595,9 +652,46 @@ mod tests {
         handshake.accept(&hello(1)).expect("the hello");
 
         let violation = handshake
-            .accept(&request(2, None, OperatorOp::ListProfiles))
+            .accept(&bare_request(
+                2,
+                None,
+                Some("nonce"),
+                OperatorOp::ListProfiles,
+            ))
             .expect_err("every frame after the hello is numbered");
         assert_eq!(violation, HandshakeViolation::MissingSequence);
+    }
+
+    #[test]
+    fn a_frame_without_the_session_nonce_is_refused() {
+        let mut handshake = Handshake::new("nonce".to_string());
+        handshake.accept(&hello(1)).expect("the hello");
+
+        let violation = handshake
+            .accept(&bare_request(2, Some(1), None, OperatorOp::ListProfiles))
+            .expect_err("every frame after the hello names the session");
+        assert_eq!(violation, HandshakeViolation::MissingSessionNonce);
+    }
+
+    #[test]
+    fn a_frame_from_another_session_is_refused_by_its_nonce() {
+        let mut handshake = Handshake::new("nonce".to_string());
+        handshake.accept(&hello(1)).expect("the hello");
+        handshake
+            .accept(&listed(2, 1))
+            .expect("the first numbered frame");
+
+        // Captured from another connection, where sequence 2 is the next one:
+        // only the nonce can refuse it.
+        let violation = handshake
+            .accept(&bare_request(
+                3,
+                Some(2),
+                Some("another session's nonce"),
+                OperatorOp::ListProfiles,
+            ))
+            .expect_err("a frame from another session is refused");
+        assert_eq!(violation, HandshakeViolation::WrongSessionNonce);
     }
 
     #[test]
@@ -636,6 +730,7 @@ mod tests {
         let parsed: OperatorRequest = serde_json::from_str(&line).expect("parse the request back");
         assert_eq!(parsed.id, 7);
         assert_eq!(parsed.sequence, Some(3));
+        assert_eq!(parsed.session_nonce.as_deref(), Some("nonce"));
         assert!(matches!(parsed.op, OperatorOp::ExecuteStatement { .. }));
     }
 

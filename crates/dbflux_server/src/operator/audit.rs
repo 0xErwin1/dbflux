@@ -7,6 +7,13 @@
 //! itself — the operator passes its uid as the approver — so this module owns
 //! the rows only the operator channel can write.
 //!
+//! Delivery is best-effort, by design: the channel attempts every row within
+//! [`AUDIT_WRITE_BOUND`] and logs the ones it cannot write, but an action's
+//! outcome is reported to the operator whether or not its row landed, and a
+//! write that times out may still commit a moment later. The runtime's own
+//! approval and rejection rows are the exception — they are part of the
+//! decision itself, not this channel's accounting.
+//!
 //! The refusal allowance is the operator socket's twin of the agent socket's:
 //! a peer that retries in a loop writes a bounded number of rows per window,
 //! and the suppressed rest is reported as one aggregated row when the window
@@ -20,6 +27,7 @@ use dbflux_core::ConnectionProfile;
 use dbflux_core::observability::actions;
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
+use dbflux_ipc::daemon_socket::error_code;
 use dbflux_mcp_server::state::ServerState;
 
 /// Rows one uid may write per window for one refusal reason.
@@ -43,17 +51,17 @@ pub(crate) fn operator_actor(uid: u32) -> String {
 /// `record` reaches a blocking mutex and a SQLite `INSERT`, which under
 /// contention waits out the storage layer's busy timeout; inline it would
 /// block the executor thread the accept loop and the connection tasks share.
-/// A row that cannot be written is logged, never fatal: the channel's work
-/// already happened.
+/// The bound covers acquiring the runtime's read lock and the write itself, so
+/// a stalled runtime writer cannot hold a caller past it. A row that cannot
+/// be written is logged, never fatal: the channel's work already happened.
 pub(crate) async fn write(state: &ServerState, event: EventRecord, failure: &'static str) {
-    let sink: Arc<dyn EventSink> = {
-        let runtime = state.runtime.read().await;
-        Arc::new(runtime.audit_service().clone())
-    };
-    let written = tokio::time::timeout(
-        AUDIT_WRITE_BOUND,
-        tokio::task::spawn_blocking(move || sink.record(event)),
-    )
+    let written = tokio::time::timeout(AUDIT_WRITE_BOUND, async {
+        let sink: Arc<dyn EventSink> = {
+            let runtime = state.runtime.read().await;
+            Arc::new(runtime.audit_service().clone())
+        };
+        tokio::task::spawn_blocking(move || sink.record(event)).await
+    })
     .await;
     match written {
         Ok(Ok(Ok(_record))) => {}
@@ -128,10 +136,19 @@ pub(crate) fn statement_event(
         )
         .apply_to(&mut event);
     if let Some(code) = facts.error_code {
-        event = event.with_error(
-            code,
-            facts.error_message.unwrap_or("the statement was refused"),
-        );
+        // A driver's failure text can quote the statement it failed on — the
+        // token a syntax error names, the value a cast refused — so it never
+        // reaches the row for an execution failure: the operator got it in
+        // the reply, and the audit trail does not need the statement's text
+        // (C11). The channel's own refusal messages are its own words and
+        // stay.
+        let message = if code == error_code::EXECUTION_FAILED {
+            "the statement failed; the driver's message was sent to the operator, not the \
+             audit trail"
+        } else {
+            facts.error_message.unwrap_or("the statement was refused")
+        };
+        event = event.with_error(code, message);
     }
     event
 }
@@ -143,7 +160,6 @@ pub(crate) fn copy_event(
     new_profile_id: &str,
     name: &str,
     entries: usize,
-    bastion_key: bool,
 ) -> EventRecord {
     EventRecord::new(
         chrono::Utc::now().timestamp_millis(),
@@ -164,14 +180,19 @@ pub(crate) fn copy_event(
             "source_profile_id": source_profile_id,
             "new_profile_id": new_profile_id,
             "secrets_written": entries,
-            "bastion_host_key": bastion_key,
         })
         .to_string(),
     )
 }
 
-/// One refused copy: the normalization refused the profile as it stood.
-pub(crate) fn copy_refused_event(uid: u32, source_profile_id: &str, reason: &str) -> EventRecord {
+/// One refused copy: the normalization or the batch validation refused the
+/// profile as it stood, with the channel code the refusal answers with.
+pub(crate) fn copy_refused_event(
+    uid: u32,
+    source_profile_id: &str,
+    code: &str,
+    reason: &str,
+) -> EventRecord {
     EventRecord::new(
         chrono::Utc::now().timestamp_millis(),
         EventSeverity::Warn,
@@ -186,7 +207,7 @@ pub(crate) fn copy_refused_event(uid: u32, source_profile_id: &str, reason: &str
         "Operator uid {uid} tried to copy profile {source_profile_id} and the daemon refused \
          it: {reason}"
     ))
-    .with_error("forbidden_reference", "the copied profile was refused")
+    .with_error(code, "the copied profile was refused")
 }
 
 /// One successful unlock of the encrypted store by an operator (C9').
@@ -396,7 +417,10 @@ impl RefusalAudit {
     }
 
     /// The windows that closed with suppressed refusals still unsaid, for the
-    /// flush the accept loop runs when it stops.
+    /// flush the accept loop runs when it stops. Every window is evicted once
+    /// its aggregate is reported: the flush is the registry's end, and a peer
+    /// that never returned must not keep its entry — and the next scan's work
+    /// — alive past it.
     pub(crate) fn flush(&mut self) -> Vec<SuppressedRefusals> {
         let now = std::time::Instant::now();
         let mut pending = Vec::new();
@@ -416,6 +440,7 @@ impl RefusalAudit {
                 closed,
             });
         }
+        self.windows.clear();
         pending
     }
 }
@@ -482,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flush_reports_what_windows_suppressed() {
+    fn the_flush_reports_what_windows_suppressed_and_clears_the_registry() {
         let mut audit = RefusalAudit::new(1, Duration::from_secs(60));
         let now = std::time::Instant::now();
 
@@ -499,6 +524,100 @@ mod tests {
         assert!(
             audit.flush().is_empty(),
             "a flushed window has nothing left to say"
+        );
+        assert!(
+            audit.windows.is_empty(),
+            "a flush leaves no window behind: over a long run a peer that never \
+             returns must not grow the registry"
+        );
+    }
+
+    #[test]
+    fn a_driver_failure_message_never_reaches_the_audit_row() {
+        let profile = ConnectionProfile::new(
+            "leaky",
+            dbflux_core::DbConfig::Postgres {
+                use_uri: false,
+                uri: None,
+                host: "db.example.com".to_string(),
+                port: 5432,
+                user: "app".to_string(),
+                database: "app".to_string(),
+                ssl_mode: None,
+                ssl_root_cert_path: None,
+                ssl_client_cert_path: None,
+                ssl_client_key_path: None,
+                ssh_tunnel: None,
+                ssh_tunnel_profile_id: None,
+            },
+        );
+
+        // A driver's failure text can quote the statement — the token a
+        // syntax error names, the value a cast refused. A secret inside such
+        // a fragment must not reach the audit database.
+        let event = statement_event(
+            7,
+            &profile,
+            StatementOutcome {
+                classification: "Write",
+                environment: "allow",
+                outcome: EventOutcome::Failure,
+                error_code: Some("execution_failed"),
+                error_message: Some(
+                    "the driver said: 'DROP TABLE users' with secret 'do-not-leak-this'",
+                ),
+            },
+        );
+
+        assert_eq!(
+            event.error_code.as_deref(),
+            Some("execution_failed"),
+            "the row keeps the code"
+        );
+        let message = event.error_message.as_deref().expect("a message");
+        assert!(
+            !message.contains("do-not-leak-this") && !message.contains("DROP TABLE"),
+            "the driver's raw text never reaches the audit row: {message}"
+        );
+    }
+
+    #[test]
+    fn the_channel_s_own_refusal_messages_reach_the_audit_row() {
+        let profile = ConnectionProfile::new(
+            "guarded",
+            dbflux_core::DbConfig::Postgres {
+                use_uri: false,
+                uri: None,
+                host: "db.example.com".to_string(),
+                port: 5432,
+                user: "app".to_string(),
+                database: "app".to_string(),
+                ssl_mode: None,
+                ssl_root_cert_path: None,
+                ssl_client_cert_path: None,
+                ssl_client_key_path: None,
+                ssh_tunnel: None,
+                ssh_tunnel_profile_id: None,
+            },
+        );
+
+        // The channel's own refusals are its own text, not a driver's: they
+        // stay in the row, where an operator reads why.
+        let event = statement_event(
+            7,
+            &profile,
+            StatementOutcome {
+                classification: "Write",
+                environment: "refuse",
+                outcome: EventOutcome::Failure,
+                error_code: Some("read_only"),
+                error_message: Some("profile 'guarded' is read-only; the channel refuses"),
+            },
+        );
+
+        assert_eq!(
+            event.error_message.as_deref(),
+            Some("profile 'guarded' is read-only; the channel refuses")
         );
     }
 }

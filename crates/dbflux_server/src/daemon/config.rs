@@ -90,6 +90,18 @@ impl DaemonSettings {
     /// is bound and before `dbflux.db` is opened: a refused configuration must
     /// leave nothing behind (C4).
     pub fn load(path: &Path, mode: &DaemonMode) -> Result<Self, DaemonStartupError> {
+        Self::load_for(path, mode, current_uid())
+    }
+
+    /// [`Self::load`] with the daemon's uid supplied by the caller, so a test
+    /// can validate the uid rules against a fixed identity instead of the
+    /// test runner's own — which is root under some CI runners, and root is
+    /// refused for its own reasons.
+    pub(crate) fn load_for(
+        path: &Path,
+        mode: &DaemonMode,
+        daemon_uid: u32,
+    ) -> Result<Self, DaemonStartupError> {
         let text = std::fs::read_to_string(path).map_err(|source| {
             DaemonStartupError::ConfigUnreadable {
                 path: path.to_path_buf(),
@@ -115,7 +127,7 @@ impl DaemonSettings {
             raw.agents,
             raw.limits,
             mode,
-            current_uid(),
+            daemon_uid,
         )?;
         let agents_gid = agent_group(raw.agents_group, raw.agents_gid, mode)?;
         let operator_gid = operator_group(raw.operator_group, raw.operator_gid, mode)?;

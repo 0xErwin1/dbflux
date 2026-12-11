@@ -192,11 +192,11 @@ fn tampered_header_fields_are_refused() {
     drop(directory);
 
     // The format version: same, its own refusal.
-    let (directory, path) = tampered_store(8, &2u16.to_le_bytes());
+    let (directory, path) = tampered_store(8, &3u16.to_le_bytes());
     let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
         .expect_err("an unknown version must be refused");
     assert!(
-        matches!(error, StoreError::UnsupportedVersion { version: 2 }),
+        matches!(error, StoreError::UnsupportedVersion { version: 3 }),
         "{error:?}"
     );
 
@@ -480,7 +480,7 @@ fn the_header_records_the_suite_the_kdf_parameters_and_the_salts() {
     assert_eq!(&content[0..8], b"DBFLXSTR", "the magic");
     assert_eq!(
         u16::from_le_bytes([content[8], content[9]]),
-        1,
+        2,
         "the format version"
     );
     assert_eq!(
@@ -934,6 +934,21 @@ fn a_relative_credential_path_is_refused_at_startup_as_the_reader_refuses_it() {
 // A reload must prove the file is still the one these keys unlocked
 // ---------------------------------------------------------------------------
 
+/// Shrinks the store's declared entries region to its first record and
+/// truncates the file to match, so the file length alone cannot catch the
+/// change: the sealed header copy still records the honest length.
+fn shrink_to_first_record(path: &Path) {
+    let mut content = std::fs::read(path).expect("read the store");
+    let region = &content[super::format::HEADER_LEN..];
+    let name_len = u16::from_le_bytes([region[0], region[1]]) as usize;
+    let profile_len = u16::from_le_bytes([region[2], region[3]]) as usize;
+    let ct_len = u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
+    let first_record = 8 + name_len + profile_len + 12 + ct_len;
+    content.truncate(super::format::HEADER_LEN + first_record);
+    content[106..114].copy_from_slice(&(first_record as u64).to_le_bytes());
+    std::fs::write(path, content).expect("write the shrunk store");
+}
+
 #[test]
 fn a_shrunk_entries_length_is_refused_instead_of_hiding_records() {
     let (directory, path) = store_with_entry();
@@ -945,18 +960,7 @@ fn a_shrunk_entries_length_is_refused_instead_of_hiding_records() {
     let unlocked =
         Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("relock after the set");
 
-    // Shrink the declared region to the first record and truncate the file to
-    // match, so the file-length check alone cannot catch the change: the
-    // sealed header copy still records the honest length.
-    let mut content = std::fs::read(&path).expect("read the store");
-    let region = &content[super::format::HEADER_LEN..];
-    let name_len = u16::from_le_bytes([region[0], region[1]]) as usize;
-    let profile_len = u16::from_le_bytes([region[2], region[3]]) as usize;
-    let ct_len = u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
-    let first_record = 8 + name_len + profile_len + 12 + ct_len;
-    content.truncate(super::format::HEADER_LEN + first_record);
-    content[106..114].copy_from_slice(&(first_record as u64).to_le_bytes());
-    std::fs::write(&path, content).expect("write the shrunk store");
+    shrink_to_first_record(&path);
 
     let error = unlocked
         .get("p-1", "beta")
@@ -1101,9 +1105,113 @@ fn two_concurrent_inits_publish_exactly_one_store() {
     }
 }
 
+/// A pty pair for the terminal reader: the slave side is what the reader
+/// sees, the master side is what the test types.
+struct PtyPair {
+    master: std::fs::File,
+    slave: std::fs::File,
+}
+
+impl PtyPair {
+    fn open() -> Self {
+        use std::os::fd::FromRawFd;
+        #[expect(
+            unsafe_code,
+            reason = "libc FFI: `posix_openpt`, `grantpt`, `unlockpt` and `ptsname_r` allocate \
+                      the pty pair this test types into; every result is checked"
+        )]
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(
+                master >= 0,
+                "allocate the pty master: std::io::Error::last_os_error()"
+            );
+            let master = std::fs::File::from(std::os::fd::OwnedFd::from_raw_fd(master));
+            assert_eq!(libc::grantpt(master.as_raw_fd()), 0, "grant the pty slave");
+            assert_eq!(
+                libc::unlockpt(master.as_raw_fd()),
+                0,
+                "unlock the pty slave"
+            );
+            let mut name = [0u8; 64];
+            assert_eq!(
+                libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr().cast(), name.len()),
+                0,
+                "name the pty slave"
+            );
+            let end = name
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(name.len());
+            let path = std::ffi::CStr::from_bytes_with_nul(&name[..=end]).expect("the slave name");
+            let slave = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.to_string_lossy().as_ref())
+                .expect("open the pty slave");
+            Self { master, slave }
+        }
+    }
+}
+
+#[test]
+fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
+    let pty = PtyPair::open();
+
+    let (start_typer, typer_may_start) = std::sync::mpsc::channel::<()>();
+    let master = pty.master.try_clone().expect("clone the master side");
+    let typer = std::thread::spawn(move || {
+        // The reader must be parked on the slave before anything is typed.
+        typer_may_start.recv().expect("the reader is listening");
+        use std::io::Write;
+        let mut master = master;
+        // 5000 bytes, one past the 4096-byte canonical line buffer the old
+        // settings left enabled: canonical input silently discards the rest.
+        let payload = "x".repeat(5000);
+        master
+            .write_all(payload.as_bytes())
+            .expect("type the secret");
+        master.write_all(b"\n").expect("finish the line");
+        payload
+    });
+
+    let (secret_sent, secret_ready) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+    let slave = pty.slave.try_clone().expect("clone the slave side");
+    let reader = std::thread::spawn(move || {
+        start_typer.send(()).expect("the typer is waiting");
+        let read = super::tty::read_sensitive_line_from(slave.as_raw_fd());
+        secret_sent
+            .send(
+                read.map(|line| line.to_vec())
+                    .map_err(|error| error.to_string()),
+            )
+            .expect("the test is listening");
+    });
+
+    let secret = secret_ready
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the read finishes")
+        .expect("a long secret reads");
+    assert_eq!(
+        secret.len(),
+        5000,
+        "every typed byte reaches the reader, not just the canonical buffer's {}",
+        secret.len()
+    );
+    let typed = typer.join().expect("the typer finishes");
+    assert_eq!(String::from_utf8_lossy(&secret), typed);
+    drop(reader);
+}
+
 #[test]
 fn a_set_waits_for_the_writer_that_holds_the_store_lock() {
     let (directory, path) = store_with_entry();
+
+    // The prerequisite unlock happens before the contention window, so the
+    // bound below measures only the set's wait for the lock, never the
+    // unlock's own key derivation.
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
 
     // Hold the store's lock the way another writer process would.
     let guard = std::fs::OpenOptions::new()
@@ -1127,21 +1235,19 @@ fn a_set_waits_for_the_writer_that_holds_the_store_lock() {
     );
 
     let (sender, receiver) = mpsc::channel();
-    let set_path = path.clone();
     std::thread::spawn(move || {
-        let outcome =
-            Store::unlock(&set_path, &Passphrase::new(PASSPHRASE.to_vec())).and_then(|unlocked| {
-                unlocked.set(
-                    "p-1",
-                    "beta",
-                    &secrecy::SecretString::from("written-after-the-lock"),
-                )
-            });
+        let outcome = unlocked.set(
+            "p-1",
+            "beta",
+            &secrecy::SecretString::from("written-after-the-lock"),
+        );
         // The send fails only when the test already gave up on its own
         // deadline, in which case there is nothing left to report.
         let _sent = sender.send(outcome);
     });
 
+    // While the guard is held the set cannot complete: a set that stopped
+    // acquiring the lock would land inside this bound and fail the test.
     assert!(
         receiver.recv_timeout(Duration::from_millis(750)).is_err(),
         "a set must wait for the writer that holds the store's lock"
@@ -1160,14 +1266,14 @@ fn a_set_waits_for_the_writer_that_holds_the_store_lock() {
 }
 
 #[test]
-fn a_planted_link_at_the_temporary_name_is_refused_not_followed() {
+fn a_planted_link_at_a_guessable_temporary_name_is_neither_followed_nor_a_blocker() {
     let (directory, path) = store_with_entry();
     let unlocked =
         Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
-    let store_before = std::fs::read(&path).expect("read the store");
 
     // The canary the planted link points at, and the link itself at the
-    // predictable temporary name the writer uses.
+    // predictable name a crashed writer of the old scheme left behind: a
+    // later write must neither follow it nor be blocked by it.
     let canary = directory.path().join("canary");
     std::fs::write(&canary, b"the canary's content").expect("write the canary");
     let mut temporary = OsString::from(path.as_os_str());
@@ -1175,26 +1281,27 @@ fn a_planted_link_at_the_temporary_name_is_refused_not_followed() {
     let temporary = PathBuf::from(temporary);
     std::os::unix::fs::symlink(&canary, &temporary).expect("plant the link");
 
-    let error = unlocked
+    unlocked
         .set("p-1", "beta", &secrecy::SecretString::from("v"))
-        .expect_err("the temporary file is created exclusively, so a planted name is refused");
-    assert!(matches!(error, StoreError::Io { .. }), "{error:?}");
+        .expect("a leftover at a guessable temporary name does not block the write");
     assert_eq!(
         std::fs::read(&canary).expect("read the canary"),
         b"the canary's content",
-        "the writer must not follow a link planted at the temporary name"
-    );
-    assert_eq!(
-        std::fs::read(&path).expect("read the store again"),
-        store_before,
-        "the store is unchanged"
+        "the writer must not follow a link planted at a guessable temporary name"
     );
     assert!(
         std::fs::symlink_metadata(&temporary)
             .expect("the planted link is still there")
             .file_type()
             .is_symlink(),
-        "a refused write must not remove a file it did not create"
+        "a write must not remove a file it did not create"
+    );
+    assert_eq!(
+        unlocked
+            .get("p-1", "beta")
+            .expect("the entry written past the leftover")
+            .expose_secret(),
+        "v"
     );
     drop(directory);
 }
@@ -1335,4 +1442,189 @@ fn a_standalone_trailing_carriage_return_is_preserved() {
     let secret =
         super::tty::read_secret_from_fd(descriptor.as_raw_fd()).expect("a CRLF is one line ending");
     assert_eq!(secret.as_slice(), b"abc");
+}
+
+#[test]
+fn a_truncated_entries_region_is_not_reported_as_unlocked() {
+    let (directory, path) = store_with_entry();
+    // Two entries, so shrinking to the first record actually removes bytes
+    // the header declares.
+    Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock the store")
+        .set("p-1", "beta", &secrecy::SecretString::from("second"))
+        .expect("set a second entry");
+
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+    assert_eq!(handle.status(), StoreStatus::Unlocked);
+
+    shrink_to_first_record(&path);
+
+    // The header identity is intact, but the store is not usable, and the
+    // status must not tell an operator it is.
+    assert_eq!(
+        handle.status(),
+        StoreStatus::Locked,
+        "a structurally damaged store is not an unlocked one"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_store_named_by_a_symlink_is_written_through_to_its_target() {
+    let (directory, target) = store_with_entry();
+    let link = directory.path().join("store-link.db");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink the store");
+
+    let unlocked = Store::unlock(&link, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock through the link");
+    unlocked
+        .set(
+            "p-1",
+            "beta",
+            &secrecy::SecretString::from("written-through-the-link"),
+        )
+        .expect("set through the link");
+
+    // The write must reach the file the link names, never replace the link
+    // itself: a daemon configured with either path reads the same store.
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the link's metadata")
+            .file_type()
+            .is_symlink(),
+        "a write through a symlinked store path must not replace the link"
+    );
+    let through_target =
+        Store::unlock(&target, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the target");
+    assert_eq!(
+        through_target
+            .get("p-1", "beta")
+            .expect("the entry reached the target")
+            .expose_secret(),
+        "written-through-the-link"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_leftover_file_at_a_guessable_temporary_name_neither_blocks_nor_is_followed() {
+    let (directory, path) = store_with_entry();
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+
+    // A leftover from a crashed writer at the name the old scheme found
+    // predictable: it must neither block a later write nor contribute to it.
+    let mut leftover = OsString::from(path.as_os_str());
+    leftover.push(format!(".new.{}", std::process::id()));
+    let leftover = PathBuf::from(leftover);
+    std::fs::write(&leftover, b"leftover-bytes").expect("plant the leftover");
+
+    unlocked
+        .set("p-1", "beta", &secrecy::SecretString::from("v"))
+        .expect("the write is not blocked by a leftover temporary file");
+    assert_eq!(
+        std::fs::read(&leftover).expect("read the leftover"),
+        b"leftover-bytes",
+        "the leftover is never followed"
+    );
+    assert_eq!(
+        unlocked
+            .get("p-1", "beta")
+            .expect("the entry")
+            .expose_secret(),
+        "v"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_store_from_the_previous_format_version_is_refused() {
+    let (directory, path) = store_with_entry();
+
+    // Version 1 sealed entries without their field lengths in the associated
+    // data; this build must refuse such a store instead of failing its
+    // entries' authentication as corruption.
+    patch(&path, 8, &1u16.to_le_bytes());
+
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("a previous-version store is refused, not misread");
+    assert!(
+        matches!(error, StoreError::UnsupportedVersion { version: 1 }),
+        "{error:?}"
+    );
+    drop(directory);
+}
+
+#[test]
+fn an_unreachable_store_parent_is_an_error_not_a_missing_store() {
+    let (directory, _path) = fixture();
+    let credentials = credential_directory(PASSPHRASE);
+
+    // The store's parent is a regular file: the path exists as little as a
+    // missing store would, but a unit that supplied a credential must hear
+    // the traversal error, not be told there is nothing to unlock.
+    let barrier = directory.path().join("barrier");
+    std::fs::write(&barrier, b"not a directory").expect("write the barrier");
+    let handle = SecretStoreHandle::open(barrier.join("store.db"));
+
+    let error = unlock_from_credentials_directory(&handle, Some(credentials.path()))
+        .expect_err("an unreachable parent is an error");
+    assert!(matches!(error, StoreError::Io { .. }), "{error:?}");
+    drop(credentials);
+    drop(directory);
+}
+
+#[tokio::test]
+async fn a_stale_unlocked_slot_answers_secrets_locked_when_the_store_is_gone_or_replaced() {
+    // Gone: the handle holds keys, the file does not exist any more.
+    let (directory, path) = store_with_entry();
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+    std::fs::remove_file(&path).expect("remove the store");
+    let provider = StoreSecretProvider::new(handle);
+
+    let Err(DbError::ValueResolutionFailed(message)) =
+        DynSecretProvider::get_secret(&provider, "p-1/alpha", None).await
+    else {
+        panic!("a gone store must refuse through the provider");
+    };
+    assert!(
+        message.starts_with("secrets_locked:"),
+        "the marker survives the store's removal: {message}"
+    );
+    assert!(
+        message.contains("store init"),
+        "the refusal keeps the operator's step: {message}"
+    );
+    drop(directory);
+
+    // Replaced: the file exists again, under a new identity.
+    let (directory, path) = store_with_entry();
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+    std::fs::remove_file(&path).expect("remove the store");
+    init_store(&path);
+    let provider = StoreSecretProvider::new(handle);
+
+    let Err(DbError::ValueResolutionFailed(message)) =
+        DynSecretProvider::get_secret(&provider, "p-1/alpha", None).await
+    else {
+        panic!("a replaced store must refuse through the provider");
+    };
+    assert!(
+        message.starts_with("secrets_locked:"),
+        "the marker survives the store's replacement: {message}"
+    );
+    assert!(
+        message.contains("unlock it again"),
+        "the refusal keeps the operator's step: {message}"
+    );
+    drop(directory);
 }

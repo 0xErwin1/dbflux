@@ -75,12 +75,11 @@ impl DynSecretProvider for StoreSecretProvider {
         }
 
         self.store.get(profile_id, name).map_err(|error| {
-            if matches!(
-                error,
-                super::StoreError::Locked | super::StoreError::LockedStoreMissing { .. }
-            ) {
-                // The typed refusal the MCP layer surfaces verbatim.
-                DbError::value_resolution_failed(error.to_string())
+            if let Some(refusal) = super::secrets_locked_message(&error) {
+                // The typed refusal the MCP layer surfaces verbatim: the lock
+                // itself, and the stale unlocked slot whose store was removed
+                // or replaced — the operator's step is the same either way.
+                DbError::value_resolution_failed(refusal)
             } else {
                 DbError::value_resolution_failed(format!(
                     "the encrypted secret store refused '{locator}': {error}"

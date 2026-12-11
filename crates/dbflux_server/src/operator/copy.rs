@@ -18,10 +18,14 @@
 //!   host, port and user.
 //! - Every secret the desktop sends is written into the encrypted store bound
 //!   to the new profile id, and the profile's refs are rewritten to resolve
-//!   through the store, so the copy never depends on the desktop's keyring.
-//! - The pinned bastion host key is written as a store entry bound to the new
-//!   profile id and the bastion's host, so the egress path (T5) can refuse
-//!   every key but the one the desktop verified (C1).
+//!   through the store, so the copy never depends on the desktop's keyring. A
+//!   literal `password` moves into the store too: the daemon's profile
+//!   database keeps literals in the clear, and a password is never that.
+//! - A pinned bastion host key is refused, not carried: the daemon's connect
+//!   path cannot enforce it yet, and a pin that is stored but ignored would
+//!   report a verification that never happens. When the enforcement path
+//!   exists, the pin will land as a store entry bound to the new profile id
+//!   and the bastion's host (C1).
 
 use dbflux_core::{ConnectionProfile, ValueRef};
 use uuid::Uuid;
@@ -34,11 +38,6 @@ use crate::store::STORE_PROVIDER_ID;
 /// It is a connect-time parameter, not a driver config field, so it never
 /// becomes a value ref: the connect path reads it from the store directly.
 pub(crate) const SSH_SECRET_ENTRY: &str = "ssh_secret";
-
-/// The prefix of the store entry name carrying a pinned bastion host key; the
-/// bastion's host completes it, so the key is bound to the profile and the
-/// host it was verified against.
-pub(crate) const BASTION_KEY_PREFIX: &str = "ssh-host-key/";
 
 /// One entry the copy writes into the encrypted store, bound to the new
 /// profile id by the store itself.
@@ -55,8 +54,6 @@ pub(crate) struct StoreEntry {
 pub(crate) struct NormalizedCopy {
     pub profile: ConnectionProfile,
     pub store_entries: Vec<StoreEntry>,
-    /// Whether a pinned bastion host key is among the entries.
-    pub carries_bastion_key: bool,
 }
 
 /// Normalizes one copied profile, refusing everything the daemon will not
@@ -64,13 +61,53 @@ pub(crate) struct NormalizedCopy {
 /// desktop can say what to fix.
 ///
 /// The profile's id becomes a fresh one, so the caller reads the source id
-/// before calling this.
+/// before calling this. The work is staged — references validated to the end
+/// before any entry is constructed, then the profile rewritten from the
+/// validated list — so a refusal leaves nothing half-built behind it.
 pub(crate) fn normalize_copied_profile(
     mut profile: ConnectionProfile,
     secrets: Vec<OperatorSecret>,
     bastion_host_key: Option<&str>,
 ) -> Result<NormalizedCopy, String> {
-    // Cross-profile references name profiles the daemon does not have.
+    refuse_cross_profile_references(&profile)?;
+    refuse_outside_value_refs(&profile)?;
+
+    let mut store_entries = collect_store_entries(secrets)?;
+    validate_tunnel(&profile, &store_entries, bastion_host_key)?;
+
+    // A literal password never reaches the profile database: the desktop's
+    // config loader would persist it in the clear. It moves into the store
+    // unless the operator sent a replacement for it.
+    move_literal_password_into_the_store(&profile, &mut store_entries);
+
+    profile.id = Uuid::new_v4();
+    profile.hooks = None;
+    profile.hook_bindings = None;
+    profile.save_password = false;
+
+    for entry in &store_entries {
+        if entry.name == SSH_SECRET_ENTRY {
+            // A connect-time parameter, not a config field: no value ref.
+            continue;
+        }
+        profile.value_refs.insert(
+            entry.name.clone(),
+            ValueRef::Secret {
+                provider: STORE_PROVIDER_ID.to_string(),
+                locator: format!("{}/{}", profile.id, entry.name),
+                json_key: None,
+            },
+        );
+    }
+
+    Ok(NormalizedCopy {
+        profile,
+        store_entries,
+    })
+}
+
+/// Cross-profile references name profiles the daemon does not have.
+fn refuse_cross_profile_references(profile: &ConnectionProfile) -> Result<(), String> {
     if let Some(auth) = profile.auth_profile_id {
         return Err(format!(
             "the profile uses an auth profile ({auth}), which is a reference to another \
@@ -114,8 +151,11 @@ pub(crate) fn normalize_copied_profile(
              user into the connection instead"
         ));
     }
+    Ok(())
+}
 
-    // Value refs that reach outside the daemon's two allowed sources (C5).
+/// Value refs that reach outside the daemon's two allowed sources (C5).
+fn refuse_outside_value_refs(profile: &ConnectionProfile) -> Result<(), String> {
     for (field, value_ref) in &profile.value_refs {
         let reason = match value_ref {
             ValueRef::Env { key } => {
@@ -147,9 +187,12 @@ pub(crate) fn normalize_copied_profile(
              instead, so the daemon can keep it in its encrypted store"
         ));
     }
+    Ok(())
+}
 
-    // The secrets become store entries bound to the new profile id; their
-    // fields must be storable names.
+/// The secrets become store entries bound to the new profile id; their fields
+/// must be storable names.
+fn collect_store_entries(secrets: Vec<OperatorSecret>) -> Result<Vec<StoreEntry>, String> {
     let mut store_entries: Vec<StoreEntry> = Vec::new();
     for secret in secrets {
         if secret.field.is_empty() {
@@ -167,37 +210,54 @@ pub(crate) fn normalize_copied_profile(
             value: secret.value,
         });
     }
+    Ok(store_entries)
+}
 
-    // A pinned bastion host key is carried only for a tunnel it can be bound
-    // to (C1).
-    let carries_bastion_key = bastion_host_key.is_some();
-    if let Some(key) = bastion_host_key {
-        let Some(tunnel) = profile.config.ssh_tunnel() else {
-            return Err(
-                "a pinned bastion host key arrived for a profile with no SSH tunnel to bind \
-                 it to; the key would pin nothing"
-                    .to_string(),
-            );
-        };
-        if tunnel.ssh_config_host.is_some() {
-            return Err(
-                "the SSH tunnel is an alias into the desktop's SSH config, which the daemon \
-                 cannot resolve; copy the tunnel's host, port and user into the connection"
-                    .to_string(),
-            );
-        }
-        if key.is_empty() {
-            return Err("the pinned bastion host key is empty".to_string());
-        }
-        store_entries.push(StoreEntry {
-            name: format!("{BASTION_KEY_PREFIX}{}", tunnel.host),
-            value: SecretValue::new(key),
-        });
+/// The tunnel the copy carries must be one the daemon can dial itself, and a
+/// pinned bastion host key must be one the daemon can enforce.
+fn validate_tunnel(
+    profile: &ConnectionProfile,
+    store_entries: &[StoreEntry],
+    bastion_host_key: Option<&str>,
+) -> Result<(), String> {
+    let tunnel = profile.config.ssh_tunnel();
+
+    // A pin with nothing to bind to is refused before anything else about it.
+    if bastion_host_key.is_some() && tunnel.is_none() {
+        return Err(
+            "a pinned bastion host key arrived for a profile with no SSH tunnel to bind \
+             it to; the key would pin nothing"
+                .to_string(),
+        );
+    }
+
+    // An alias is refused with or without a pin: the daemon resolves SSH
+    // config against its own machine, where the desktop's alias means
+    // nothing.
+    if tunnel.is_some_and(|tunnel| tunnel.ssh_config_host.is_some()) {
+        return Err(
+            "the SSH tunnel is an alias into the desktop's SSH config, which the daemon \
+             cannot resolve; copy the tunnel's host, port and user into the connection"
+                .to_string(),
+        );
+    }
+
+    // A pin is refused outright: the daemon's connect path cannot enforce it
+    // yet — the Postgres resolver drops the field and the SSH layer falls
+    // back to its own known-hosts check — so carrying it would report a
+    // verification that never happens.
+    if bastion_host_key.is_some() {
+        return Err(
+            "the daemon cannot enforce a pinned bastion host key yet: its connect path \
+             would fall back to its own known-hosts check and report the pin as verified. \
+             Copy the tunnel without the pin, or wait for the daemon to enforce pins"
+                .to_string(),
+        );
     }
 
     // A tunnel that authenticates with a password needs that password in the
     // store, or the copied profile can never connect.
-    if let Some(tunnel) = profile.config.ssh_tunnel()
+    if let Some(tunnel) = tunnel
         && matches!(tunnel.auth_method, dbflux_core::SshAuthMethod::Password)
         && !store_entries
             .iter()
@@ -209,34 +269,25 @@ pub(crate) fn normalize_copied_profile(
             tunnel.host
         ));
     }
+    Ok(())
+}
 
-    // The copy is a new profile on the daemon: its own id, no hooks (M7), and
-    // the store — never the desktop's keyring — as the source of its secrets.
-    profile.id = Uuid::new_v4();
-    profile.hooks = None;
-    profile.hook_bindings = None;
-    profile.save_password = false;
-
-    for entry in &store_entries {
-        if entry.name == SSH_SECRET_ENTRY {
-            // A connect-time parameter, not a config field: no value ref.
-            continue;
-        }
-        profile.value_refs.insert(
-            entry.name.clone(),
-            ValueRef::Secret {
-                provider: STORE_PROVIDER_ID.to_string(),
-                locator: format!("{}/{}", profile.id, entry.name),
-                json_key: None,
-            },
-        );
+/// Moves a literal `password` into the store, unless the operator sent a
+/// replacement for it: the daemon's profile database keeps literals in the
+/// clear, and a password is never a literal the daemon should store.
+fn move_literal_password_into_the_store(
+    profile: &ConnectionProfile,
+    store_entries: &mut Vec<StoreEntry>,
+) {
+    if store_entries.iter().any(|entry| entry.name == "password") {
+        return;
     }
-
-    Ok(NormalizedCopy {
-        profile,
-        store_entries,
-        carries_bastion_key,
-    })
+    if let Some(ValueRef::Literal { value }) = profile.value_refs.get("password") {
+        store_entries.push(StoreEntry {
+            name: "password".to_string(),
+            value: SecretValue::new(value.clone()),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -337,23 +388,109 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_bastion_key_is_bound_to_the_new_profile_and_the_bastion_host() {
+    fn a_literal_password_is_moved_into_the_encrypted_store() {
+        let mut profile = postgres_profile();
+        profile.value_refs.insert(
+            "password".to_string(),
+            ValueRef::literal("plain-text-password"),
+        );
+        profile
+            .value_refs
+            .insert("host".to_string(), ValueRef::literal("db.internal"));
+
+        let normalized = normalize_copied_profile(profile, vec![], None)
+            .expect("a literal password is moved, not kept in the profile database");
+
+        assert_eq!(
+            normalized.profile.value_refs.get("host"),
+            Some(&ValueRef::literal("db.internal")),
+            "an ordinary literal stays"
+        );
+        assert_eq!(
+            normalized.profile.value_refs.get("password"),
+            Some(&ValueRef::Secret {
+                provider: STORE_PROVIDER_ID.to_string(),
+                locator: format!("{}/password", normalized.profile.id),
+                json_key: None,
+            }),
+            "the password resolves through the store"
+        );
+        let entry = normalized
+            .store_entries
+            .iter()
+            .find(|entry| entry.name == "password")
+            .expect("the moved password's entry");
+        assert_eq!(entry.value.expose(), "plain-text-password");
+    }
+
+    #[test]
+    fn a_sent_secret_wins_over_the_literal_password() {
+        let mut profile = postgres_profile();
+        profile.value_refs.insert(
+            "password".to_string(),
+            ValueRef::literal("the-stale-literal"),
+        );
+
+        let normalized =
+            normalize_copied_profile(profile, vec![secret("password", "the-sent-secret")], None)
+                .expect("the sent secret replaces the literal");
+
+        let entries: Vec<_> = normalized
+            .store_entries
+            .iter()
+            .filter(|entry| entry.name == "password")
+            .collect();
+        assert_eq!(entries.len(), 1, "one entry, not one per source");
+        assert_eq!(entries[0].value.expose(), "the-sent-secret");
+        assert_eq!(
+            normalized.profile.value_refs.get("password"),
+            Some(&ValueRef::Secret {
+                provider: STORE_PROVIDER_ID.to_string(),
+                locator: format!("{}/password", normalized.profile.id),
+                json_key: None,
+            })
+        );
+    }
+
+    #[test]
+    fn an_ssh_config_alias_is_refused_without_a_pinned_key() {
+        let mut profile = postgres_profile();
+        if let DbConfig::Postgres { ssh_tunnel, .. } = &mut profile.config {
+            let mut config = tunnel();
+            config.ssh_config_host = Some("bastion-alias".to_string());
+            *ssh_tunnel = Some(config);
+        }
+
+        // Without a pin there is nothing to refuse about the key itself; the
+        // alias is the problem, because the daemon resolves SSH config
+        // against its own machine.
+        let reason = normalize_copied_profile(profile, vec![], None)
+            .expect_err("an alias the daemon cannot resolve is refused, pin or no pin");
+
+        assert!(
+            reason.contains("SSH config"),
+            "the refusal names the source: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_bastion_key_is_refused_until_the_daemon_enforces_it() {
         let mut profile = postgres_profile();
         if let DbConfig::Postgres { ssh_tunnel, .. } = &mut profile.config {
             *ssh_tunnel = Some(tunnel());
         }
 
-        let normalized = normalize_copied_profile(profile, vec![], Some("AAAAC3Nza..."))
-            .expect("the pinned key is carried");
+        // The pin has no enforcement path yet: the Postgres resolver drops
+        // fields it does not recognize, so a carried pin would be reported as
+        // verified while the tunnel actually falls back to known-hosts.
+        // Carrying it silently is worse than refusing it.
+        let reason = normalize_copied_profile(profile, vec![], Some("AAAAC3Nza..."))
+            .expect_err("a pin the daemon cannot enforce is refused, not carried");
 
-        assert!(normalized.carries_bastion_key);
-        let entry = &normalized.store_entries[0];
-        assert_eq!(
-            entry.name,
-            format!("{BASTION_KEY_PREFIX}bastion.example.com"),
-            "the entry names the host it pins"
+        assert!(
+            reason.contains("cannot enforce"),
+            "the refusal names what is missing: {reason}"
         );
-        assert_eq!(entry.value.expose(), "AAAAC3Nza...");
     }
 
     #[test]

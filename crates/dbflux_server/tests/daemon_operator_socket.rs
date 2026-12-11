@@ -51,6 +51,8 @@ struct OperatorClient {
     stream: std::os::unix::net::UnixStream,
     next_id: u64,
     next_sequence: u64,
+    /// The session nonce the hello issued; every numbered frame carries it.
+    session_nonce: String,
 }
 
 impl OperatorClient {
@@ -61,6 +63,7 @@ impl OperatorClient {
                 .expect("connect to the operator socket"),
             next_id: 1,
             next_sequence: 1,
+            session_nonce: String::new(),
         };
         client
             .stream
@@ -71,6 +74,11 @@ impl OperatorClient {
             .set_write_timeout(Some(Duration::from_secs(30)))
             .expect("set the write timeout");
         let hello = client.hello();
+        client.session_nonce = hello
+            .get("session_nonce")
+            .and_then(Value::as_str)
+            .expect("the hello answers a session nonce")
+            .to_string();
         (client, hello)
     }
 
@@ -107,7 +115,7 @@ impl OperatorClient {
 
     fn hello(&mut self) -> Value {
         self.send_raw(
-            r#"{"id":0,"op":"hello","protocol_version":1,"client_name":"the test bridge","capabilities":[]}"#,
+            r#"{"id":0,"op":"hello","protocol_version":2,"client_name":"the test bridge","capabilities":[]}"#,
         );
         let raw = self.read_line().expect("the hello is answered");
         let value: Value = serde_json::from_str(&raw).expect("the answer is one JSON object");
@@ -132,6 +140,7 @@ impl OperatorClient {
             .expect("an operator request is a JSON object");
         object.insert("id".to_string(), json!(id));
         object.insert("sequence".to_string(), json!(sequence));
+        object.insert("session_nonce".to_string(), json!(self.session_nonce));
         self.send_raw(&op.to_string());
     }
 
@@ -194,9 +203,11 @@ fn unmapped_agents() -> Vec<(u32, &'static str)> {
 
 /// Starts the daemon serving the operator socket to the calling user.
 fn start_operator(seed: impl FnOnce(&StorageRuntime), extra_config: &str) -> DaemonProcess {
-    let process =
+    let mut process =
         DaemonProcess::start_with(&unmapped_agents(), current_uid(), seed, &[], extra_config);
-    process.wait_for_socket();
+    // The readiness line comes after every startup validation; the operator
+    // socket's wait also confirms its final mode.
+    process.wait_until_ready();
     process.wait_for_operator_socket();
     let log = std::fs::read_to_string(process.stderr_log_path()).unwrap_or_default();
     assert!(
@@ -206,41 +217,50 @@ fn start_operator(seed: impl FnOnce(&StorageRuntime), extra_config: &str) -> Dae
     process
 }
 
-/// A PostgreSQL profile that points at 127.0.0.1:1, where nothing listens:
-/// once its password resolves, the connection fails at the TCP attempt, which
-/// is the observable difference between a locked store and an unlocked one.
+/// A PostgreSQL profile that points at `host:port`, which the caller picks:
+/// 127.0.0.1:1 is the nothing-listens default, and a silent local listener
+/// is how a test holds statements in flight.
 ///
 /// The uuid is the caller's so a store entry can be bound to the same profile
 /// before the daemon ever starts.
-fn seed_profile(
+fn seed_postgres_profile_at(
     runtime: &StorageRuntime,
     profile_uuid: uuid::Uuid,
     name: &str,
-    read_only: bool,
-    environment: Option<&str>,
-    environment_rule_override: Option<&str>,
-    store_password: bool,
+    address: (&str, u16),
+    rules: ProfileRules,
+    secret_entry: Option<&str>,
 ) -> String {
+    let (host, port) = address;
+    let ProfileRules {
+        read_only,
+        environment,
+        environment_rule_override,
+    } = rules;
     let id = profile_uuid.to_string();
-    let mut dto = ConnectionProfileDto::new(profile_uuid, name.to_string());
-    dto.driver_id = Some("postgres".to_string());
-    dto.read_only = read_only;
-    dto.environment = environment.map(str::to_string);
-    dto.environment_rule_override = environment_rule_override.map(str::to_string);
-    let repo = runtime.connection_profiles();
-    repo.upsert(&dto).expect("insert the profile");
+    let mut profile_record = ConnectionProfileDto::new(profile_uuid, name.to_string());
+    profile_record.driver_id = Some("postgres".to_string());
+    profile_record.read_only = read_only;
+    profile_record.environment = environment.map(str::to_string);
+    profile_record.environment_rule_override = environment_rule_override.map(str::to_string);
+    let profile_repository = runtime.connection_profiles();
+    profile_repository
+        .upsert(&profile_record)
+        .expect("insert the profile");
 
     let mut config = ConnectionDriverConfigDto::new(id.clone(), "Postgres".to_string());
-    config.host = Some("127.0.0.1".to_string());
-    config.port = Some(1);
+    config.host = Some(host.to_string());
+    config.port = Some(port as i32);
     config.user = Some("nobody".to_string());
     config.database_name = Some("none".to_string());
-    repo.driver_configs()
+    profile_repository
+        .driver_configs()
         .upsert(&config)
         .expect("insert the driver config");
 
-    if store_password {
-        repo.value_refs()
+    if let Some(entry_name) = secret_entry {
+        profile_repository
+            .value_refs()
             .upsert(&ConnectionProfileValueRefDto {
                 id: uuid::Uuid::new_v4().to_string(),
                 profile_id: id.clone(),
@@ -251,12 +271,79 @@ fn seed_profile(
                 ref_json_key: None,
                 literal_value: None,
                 env_key: None,
-                secret_locator: Some(format!("{id}/password")),
+                secret_locator: Some(format!("{id}/{entry_name}")),
                 param_name: None,
                 auth_field: None,
             })
             .expect("insert the store ref");
     }
+
+    id
+}
+
+/// A PostgreSQL profile that points at 127.0.0.1:1, where nothing listens:
+/// once its password resolves, the connection fails at the TCP attempt, which
+/// is the observable difference between a locked store and an unlocked one.
+fn seed_profile(
+    runtime: &StorageRuntime,
+    profile_uuid: uuid::Uuid,
+    name: &str,
+    read_only: bool,
+    environment: Option<&'static str>,
+    environment_rule_override: Option<&'static str>,
+    secret_entry: Option<&str>,
+) -> String {
+    seed_postgres_profile_at(
+        runtime,
+        profile_uuid,
+        name,
+        ("127.0.0.1", 1),
+        ProfileRules {
+            read_only,
+            environment,
+            environment_rule_override,
+        },
+        secret_entry,
+    )
+}
+
+/// The rules a seeded profile carries.
+struct ProfileRules {
+    read_only: bool,
+    environment: Option<&'static str>,
+    environment_rule_override: Option<&'static str>,
+}
+
+/// A PostgreSQL profile whose connection reaches through an inline SSH tunnel
+/// that authenticates with a password: the tunnel's password must come from
+/// the store's `ssh_secret` entry, so a locked store must surface before the
+/// dial.
+fn seed_password_tunnel_profile(
+    runtime: &StorageRuntime,
+    profile_uuid: uuid::Uuid,
+    name: &str,
+) -> String {
+    let id = profile_uuid.to_string();
+    let mut profile_record = ConnectionProfileDto::new(profile_uuid, name.to_string());
+    profile_record.driver_id = Some("postgres".to_string());
+    let profile_repository = runtime.connection_profiles();
+    profile_repository
+        .upsert(&profile_record)
+        .expect("insert the profile");
+
+    let mut config = ConnectionDriverConfigDto::new(id.clone(), "Postgres".to_string());
+    config.host = Some("127.0.0.1".to_string());
+    config.port = Some(1);
+    config.user = Some("nobody".to_string());
+    config.database_name = Some("none".to_string());
+    config.ssh_tunnel_host = Some("bastion.invalid".to_string());
+    config.ssh_tunnel_port = Some(22);
+    config.ssh_tunnel_user = Some("op".to_string());
+    config.ssh_tunnel_auth_method = "password".to_string();
+    profile_repository
+        .driver_configs()
+        .upsert(&config)
+        .expect("insert the tunnelled driver config");
 
     id
 }
@@ -403,7 +490,7 @@ fn a_hello_negotiates_the_protocol_and_answers_a_nonce_and_capabilities() {
     let daemon = start_operator(|_| {}, "");
     let (_client, hello) = OperatorClient::connect(&daemon.operator_socket_path());
 
-    assert_eq!(hello["protocol_version"], json!(1), "no downgrade");
+    assert_eq!(hello["protocol_version"], json!(2), "no downgrade");
     let nonce = hello["session_nonce"].as_str().expect("the nonce");
     assert_eq!(nonce.len(), 32, "sixteen bytes as hex: {nonce}");
     let capabilities = hello["capabilities"].as_array().expect("capabilities");
@@ -423,6 +510,7 @@ fn a_hello_with_an_unknown_version_is_refused_without_downgrading() {
             .expect("connect"),
         next_id: 1,
         next_sequence: 1,
+        session_nonce: String::new(),
     };
 
     client.send_raw(
@@ -472,6 +560,31 @@ fn a_replayed_frame_is_refused_and_the_connection_closes() {
 }
 
 #[test]
+fn a_frame_replayed_from_another_connection_is_refused() {
+    let daemon = start_operator(|_| {}, "");
+    let (_first, first_hello) = OperatorClient::connect(&daemon.operator_socket_path());
+    let replayed_nonce = first_hello["session_nonce"]
+        .as_str()
+        .expect("the nonce")
+        .to_string();
+    let (mut second, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    // A request captured from the first connection, replayed on the second
+    // where its sequence is valid again: only the session nonce can refuse
+    // it (C11).
+    second.send_raw(&format!(
+        "{{\"id\":1,\"sequence\":1,\"session_nonce\":\"{replayed_nonce}\",\"op\":\"list_profiles\"}}"
+    ));
+    let (answer, raw) = second.read_answer(1);
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "protocol_violation", "{raw}");
+    assert!(
+        second.read_line().is_none(),
+        "a frame from another session closes the connection"
+    );
+}
+
+#[test]
 fn an_out_of_order_sequence_is_refused_and_the_connection_closes() {
     let daemon = start_operator(|_| {}, "");
     let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
@@ -497,10 +610,20 @@ fn an_oversized_frame_closes_the_connection_without_an_answer() {
     let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
 
     // One byte past the 16 MiB cap, never finishing the line: the frame cap
-    // refuses it and the connection ends (C11).
+    // refuses it and the connection ends (C11). No newline follows: an
+    // unread byte after the refusal would turn the close into a reset.
     let oversized = "a".repeat(16 * 1024 * 1024 + 1);
-    let _ = client.stream.write_all(oversized.as_bytes());
-    let _ = client.stream.write_all(b"\n");
+    match client.stream.write_all(oversized.as_bytes()) {
+        Ok(()) => {}
+        // The daemon may refuse the frame while the payload is still being
+        // written; only a disconnect is an acceptable failure.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(error) => panic!("writing the oversized payload failed unexpectedly: {error}"),
+    }
 
     match client.read_line() {
         None => {}
@@ -537,7 +660,17 @@ fn an_unauthorized_uid_cannot_connect_and_the_refusal_is_audited_once() {
     let mut stream = stream;
     let mut buffer = [0u8; 64];
     match stream.read(&mut buffer) {
-        Ok(0) | Err(_) => {}
+        Ok(0) => {}
+        // A refused peer is closed, never left hanging: a timeout here means
+        // the refusal was recorded but the peer was kept open.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        Err(error) => panic!("a refused peer is closed, not left hanging: {error}"),
         Ok(read) => panic!("a refused peer is closed without an answer, read {read} bytes"),
     }
 
@@ -573,7 +706,7 @@ fn list_profiles_reports_the_profile_facts_and_never_a_secret_value() {
                 false,
                 None,
                 None,
-                true,
+                Some("password"),
             );
             seed_profile(
                 runtime,
@@ -582,7 +715,7 @@ fn list_profiles_reports_the_profile_facts_and_never_a_secret_value() {
                 true,
                 None,
                 None,
-                false,
+                None,
             );
             seed_profile(
                 runtime,
@@ -591,7 +724,7 @@ fn list_profiles_reports_the_profile_facts_and_never_a_secret_value() {
                 false,
                 Some("production"),
                 Some("read_only"),
-                false,
+                None,
             );
         },
         "",
@@ -646,7 +779,7 @@ fn a_statement_follows_the_read_only_and_environment_rules_and_is_audited() {
                 true,
                 None,
                 None,
-                false,
+                None,
             ));
             profile_ids.push(seed_profile(
                 runtime,
@@ -655,7 +788,7 @@ fn a_statement_follows_the_read_only_and_environment_rules_and_is_audited() {
                 false,
                 None,
                 Some("read_only"),
-                false,
+                None,
             ));
         },
         "",
@@ -757,24 +890,28 @@ fn a_copy_strips_hooks_and_binds_the_secret_to_the_new_id() {
 
     // The daemon's database carries the profile with a store ref and no
     // hooks (M7).
-    let repo =
+    let profile_repository =
         dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
             &daemon.database_path(),
         )
         .expect("open the daemon's profile repository");
-    let refs = repo
+    let value_references = profile_repository
         .value_refs()
         .get_for_profile(&new_id)
         .expect("read the new profile's refs");
-    assert_eq!(refs.len(), 1, "exactly the password ref: {refs:?}");
-    assert_eq!(refs[0].ref_key, "password");
-    assert_eq!(refs[0].ref_provider.as_deref(), Some("store"));
     assert_eq!(
-        refs[0].secret_locator.as_deref(),
+        value_references.len(),
+        1,
+        "exactly the password ref: {value_references:?}"
+    );
+    assert_eq!(value_references[0].ref_key, "password");
+    assert_eq!(value_references[0].ref_provider.as_deref(), Some("store"));
+    assert_eq!(
+        value_references[0].secret_locator.as_deref(),
         Some(format!("{new_id}/password").as_str()),
         "the locator binds the secret to the new id"
     );
-    let hooks = repo
+    let hooks = profile_repository
         .hooks()
         .get_for_profile(&new_id)
         .expect("read the new profile's hooks");
@@ -1048,7 +1185,7 @@ fn unlock_with_the_right_passphrase_unlocks_and_the_next_resolve_works() {
     let scratch = tempfile::tempdir().expect("the store's directory");
     let profile_uuid = uuid::Uuid::new_v4();
     let profile_id = profile_uuid.to_string();
-    let store_path = store_file_with_entry(scratch.path(), &profile_id, PLANTED_SECRET);
+    let store_path = store_file_with_entry(scratch.path(), &profile_id, "password", PLANTED_SECRET);
     let daemon = start_operator(
         |runtime| {
             seed_profile(
@@ -1058,7 +1195,7 @@ fn unlock_with_the_right_passphrase_unlocks_and_the_next_resolve_works() {
                 false,
                 None,
                 None,
-                true,
+                Some("password"),
             );
         },
         &format!("store_path = \"{}\"\n", store_path.display()),
@@ -1106,7 +1243,7 @@ fn a_wrong_passphrase_is_refused_counted_and_audited() {
     let scratch = tempfile::tempdir().expect("the store's directory");
     let profile_uuid = uuid::Uuid::new_v4();
     let profile_id = profile_uuid.to_string();
-    let store_path = store_file_with_entry(scratch.path(), &profile_id, PLANTED_SECRET);
+    let store_path = store_file_with_entry(scratch.path(), &profile_id, "password", PLANTED_SECRET);
     let daemon = start_operator(
         |runtime| {
             seed_profile(
@@ -1116,7 +1253,7 @@ fn a_wrong_passphrase_is_refused_counted_and_audited() {
                 false,
                 None,
                 None,
-                true,
+                Some("password"),
             );
         },
         &format!("store_path = \"{}\"\n", store_path.display()),
@@ -1154,16 +1291,418 @@ fn a_wrong_passphrase_is_refused_counted_and_audited() {
     }
 }
 
-/// A store file with one planted secret entry, bound to `profile_id`, started
+/// A store file with one planted secret entry bound to `profile_id`, started
 /// locked (no unit credential ever unlocks it).
-fn store_file_with_entry(directory: &Path, profile_id: &str, secret: &str) -> PathBuf {
+fn store_file_with_entry(
+    directory: &Path,
+    profile_id: &str,
+    entry_name: &str,
+    secret: &str,
+) -> PathBuf {
     let path = empty_store_file(directory);
     dbflux_server::store::Store::unlock(
         &path,
         &dbflux_server::store::Passphrase::new(PASSPHRASE.to_vec()),
     )
     .expect("unlock the fresh store")
-    .set(profile_id, "password", &secrecy::SecretString::from(secret))
+    .set(profile_id, entry_name, &secrecy::SecretString::from(secret))
     .expect("set the entry");
     path
+}
+
+/// A local TCP server that accepts connections and never speaks, so a client
+/// connecting to it waits out its connect timeout: the port a test uses to
+/// hold statements in flight. The listener lives until the test process ends.
+fn silent_tcp_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the silent server");
+    let port = listener
+        .local_addr()
+        .expect("the silent server's address")
+        .port();
+    // How many connections the listener has taken, so a test can wait for
+    // the client it expects instead of sleeping.
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&accepted);
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    held.push(stream);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, accepted)
+}
+
+// ---------------------------------------------------------------------------
+// A rejection without a reason is still a rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_rejection_without_a_reason_still_rejects() {
+    let mut pending_id = String::new();
+    let daemon = start_operator(
+        |runtime| {
+            pending_id = seed_pending(runtime, "delete_records");
+        },
+        "",
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    // The protocol makes the reason optional; an omitted reason is a
+    // rejection without commentary, never an approval.
+    let (answer, raw) = client.request(json!({
+        "op": "reject_execution",
+        "pending_id": pending_id,
+    }));
+    assert_eq!(answer["type"], "execution_decided", "{raw}");
+    assert_eq!(answer["status"], "rejected", "{raw}");
+
+    let store = dbflux_storage::StorageRuntime::for_path(daemon.database_path())
+        .expect("open the daemon's storage")
+        .pending_executions()
+        .expect("open the pending store");
+    let decided = store
+        .get_execution(pending_id.parse().expect("the uuid"))
+        .expect("read the decision")
+        .expect("the pending execution exists");
+    assert!(
+        matches!(decided.status, dbflux_approval::PendingStatus::Rejected),
+        "the store carries the rejection: {:?}",
+        decided.status
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A connection cannot pile up statements without limit (C11)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_connection_cannot_pile_up_statements_without_limit() {
+    // A silent server: statements against it stay in flight, because the
+    // connection opens and then waits out the driver's connect timeout.
+    let (port, _accepted) = silent_tcp_listener();
+    let mut profile_id = String::new();
+    let daemon = start_operator(
+        |runtime| {
+            profile_id = seed_postgres_profile_at(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "silent",
+                ("127.0.0.1", port),
+                ProfileRules {
+                    read_only: false,
+                    environment: None,
+                    environment_rule_override: None,
+                },
+                None,
+            );
+        },
+        "",
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let session = client.open_session(&profile_id);
+
+    // One more than the per-connection admission limit of 32: the first 32
+    // stay in flight against the silent server, and the 33rd is answered
+    // with a busy refusal instead of another task.
+    for number in 2..=34 {
+        client.frame(
+            json!({
+                "op": "execute_statement",
+                "session_id": session,
+                "request": {
+                    "sql": "SELECT 1",
+                    "params": [],
+                    "limit": 100,
+                    "offset": null,
+                    "statement_timeout_ms": null,
+                    "database": null,
+                    "execution_context": null,
+                },
+            }),
+            number,
+            number,
+        );
+    }
+    let (answer, raw) = client.read_answer(34);
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "too_many_statements", "{raw}");
+
+    // The refusal does not stop the reader: the next request is answered,
+    // not queued behind the pile.
+    client.frame(json!({"op": "list_profiles"}), 35, 35);
+    let (answer, raw) = client.read_answer(35);
+    assert_eq!(answer["type"], "profiles", "{raw}");
+
+    // A cancel names what it found: statements still connecting, not idle.
+    client.frame(
+        json!({"op": "cancel_statement", "session_id": session}),
+        36,
+        36,
+    );
+    let (answer, raw) = client.read_answer(36);
+    assert_eq!(answer["type"], "statement_cancelled", "{raw}");
+    assert_eq!(answer["outcome"], "starting", "{raw}");
+}
+
+// ---------------------------------------------------------------------------
+// A tunnel's stored password surfaces the lock before the dial
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_password_tunnel_reports_the_locked_store_before_dialing() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let profile_uuid = uuid::Uuid::new_v4();
+    let profile_id = profile_uuid.to_string();
+    let store_path = store_file_with_entry(
+        scratch.path(),
+        &profile_id,
+        "ssh_secret",
+        "the-tunnel-password",
+    );
+    let daemon = start_operator(
+        |runtime| {
+            seed_password_tunnel_profile(runtime, profile_uuid, "tunneled");
+        },
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let session = client.open_session(&profile_id);
+
+    // The tunnel needs its stored password and the store is locked: the
+    // unlock guidance, not a connect failure.
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "secrets_locked", "{raw}");
+}
+
+// ---------------------------------------------------------------------------
+// A failed copy leaves nothing behind
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_failed_copy_leaves_no_secret_and_no_profile_behind() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let store_path = empty_store_file(scratch.path());
+    let daemon = start_operator(
+        |_| {},
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    let (answer, raw) = client.request(json!({
+        "op": "unlock_store",
+        "passphrase": String::from_utf8_lossy(PASSPHRASE),
+    }));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+    let before = std::fs::read(&store_path).expect("read the store");
+
+    // The second secret is larger than the store accepts: the whole batch is
+    // refused, not the first entry written and left under an id the caller
+    // never received.
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_profile()).expect("serialize"),
+        "secrets": [
+            {"field": "password", "value": "a-small-secret"},
+            {"field": "token", "value": "x".repeat(64 * 1024 + 1)},
+        ],
+        "bastion_host_key": null,
+    }));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "invalid_profile", "{raw}");
+
+    assert_eq!(
+        std::fs::read(&store_path).expect("read the store again"),
+        before,
+        "a refused copy writes nothing into the store"
+    );
+    let (answer, raw) = client.request(json!({"op": "list_profiles"}));
+    assert_eq!(
+        answer["profiles"].as_array().expect("the profiles").len(),
+        0,
+        "a refused copy saves no profile: {raw}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A response write failure ends the connection's dispatch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_response_write_failure_stops_dispatching_further_requests() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let store_path = empty_store_file(scratch.path());
+    let daemon = start_operator(
+        |_| {},
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    // Two state-changing requests, pipelined, and the peer leaves before any
+    // reply can be written: the failed write must end the dispatch, so the
+    // second request never runs.
+    client.frame(
+        json!({"op": "unlock_store", "passphrase": "a wrong passphrase"}),
+        1,
+        1,
+    );
+    client.frame(
+        json!({"op": "unlock_store", "passphrase": "another wrong one"}),
+        2,
+        2,
+    );
+    client
+        .stream
+        .shutdown(std::net::Shutdown::Both)
+        .expect("close the connection");
+
+    wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_store_unlock_refused")
+    });
+    // The daemon had ample time to run the second request too; only the
+    // first may have run.
+    std::thread::sleep(Duration::from_millis(500));
+    let refusals = daemon
+        .audit_events()
+        .into_iter()
+        .filter(|event| event.action.as_deref() == Some("operator_store_unlock_refused"))
+        .count();
+    assert_eq!(
+        refusals, 1,
+        "a connection whose writes fail dispatches no further requests"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The lock's marker is a classification, not a substring
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_missing_entry_named_secrets_locked_is_not_the_locked_store() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let profile_uuid = uuid::Uuid::new_v4();
+    let profile_id = profile_uuid.to_string();
+    let store_path = store_file_with_entry(scratch.path(), &profile_id, "password", "unused");
+    let daemon = start_operator(
+        |runtime| {
+            seed_postgres_profile_at(
+                runtime,
+                profile_uuid,
+                "missing-entry",
+                ("127.0.0.1", 1),
+                ProfileRules {
+                    read_only: false,
+                    environment: None,
+                    environment_rule_override: None,
+                },
+                Some("secrets_locked"),
+            );
+        },
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    let (answer, raw) = client.request(json!({
+        "op": "unlock_store",
+        "passphrase": String::from_utf8_lossy(PASSPHRASE),
+    }));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+
+    // The store is unlocked; the entry the profile names just does not
+    // exist. An entry literally named `secrets_locked` must not classify the
+    // refusal as the lock.
+    let session = client.open_session(&profile_id);
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "internal", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("secrets_locked"),
+        "the diagnostic keeps the locator; only the classification changes: {raw}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A daemon with a statement in flight still stops promptly
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_daemon_with_a_statement_in_flight_stops_promptly_and_names_it() {
+    // A silent server: the statement against it stays in flight, connecting.
+    let (port, accepted) = silent_tcp_listener();
+    let mut profile_id = String::new();
+    let daemon = start_operator(
+        |runtime| {
+            profile_id = seed_postgres_profile_at(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "slow",
+                ("127.0.0.1", port),
+                ProfileRules {
+                    read_only: false,
+                    environment: None,
+                    environment_rule_override: None,
+                },
+                None,
+            );
+        },
+        "",
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let session = client.open_session(&profile_id);
+
+    // Send the statement without waiting for its answer: it is the work the
+    // stop has to deal with.
+    client.frame(
+        json!({
+            "op": "execute_statement",
+            "session_id": session,
+            "request": {
+                "sql": "SELECT 1",
+                "params": [],
+                "limit": 100,
+                "offset": null,
+                "statement_timeout_ms": null,
+                "database": null,
+                "execution_context": null,
+            },
+        }),
+        2,
+        2,
+    );
+
+    // Wait until the statement has actually reached the database — its
+    // connection is one the listener accepted — so the stop below meets real
+    // in-flight work, not a task that has not started yet.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while accepted.load(std::sync::atomic::Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        accepted.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "the statement reached the silent server"
+    );
+
+    let mut daemon = daemon;
+    daemon.send_sigterm();
+    // The driver's connect can block far longer than a service unit will
+    // wait; the daemon's own teardown bound is what the exit must follow.
+    let status = daemon.wait_for_exit_within(Duration::from_secs(15));
+    assert!(status.success(), "the daemon stops cleanly: {status}");
+
+    // What could not be stopped is said in the log, where an operator reads
+    // it: the statement is named, not silently detached.
+    let log = daemon.stderr_log();
+    assert!(
+        log.contains("statement") && log.contains("detached"),
+        "the teardown names the statement it left detached: {log}"
+    );
 }

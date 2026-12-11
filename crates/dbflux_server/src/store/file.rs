@@ -57,7 +57,10 @@ impl Store {
     /// that resolves and adds entries with the derived keys.
     ///
     /// A wrong passphrase, a tampered file and a truncated file are each
-    /// refused; nothing is cached on failure, so the store stays locked.
+    /// refused; nothing is cached on failure, so the store stays locked. A
+    /// final-component symlink in `path` is resolved once here, so the handle
+    /// reads, locks and publishes through the file the link names instead of
+    /// replacing the link itself.
     pub fn unlock(path: &Path, passphrase: &Passphrase) -> Result<UnlockedStore, StoreError> {
         let bytes = read_file(path)?;
 
@@ -110,11 +113,35 @@ impl Store {
         format::parse_entries(region)?;
 
         Ok(UnlockedStore {
-            path: path.to_path_buf(),
+            path: resolve_final_component(path),
             keys,
             identity: HeaderIdentity::of(&header),
         })
     }
+}
+
+/// The path a store write goes through: `path` with any final-component
+/// symlinks followed, so a daemon configured with either the link or its
+/// target locks, reads and publishes the same file. The chain is bounded; a
+/// path that is still a link after it is left alone, for the reader to
+/// refuse as a non-regular file.
+fn resolve_final_component(path: &Path) -> PathBuf {
+    let mut resolved = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(link) = std::fs::read_link(&resolved) else {
+            break;
+        };
+        resolved = if link.is_absolute() {
+            link
+        } else {
+            resolved
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default()
+                .join(link)
+        };
+    }
+    resolved
 }
 
 /// What an unlocked store pins about the file it unlocked: every entry's
@@ -165,10 +192,12 @@ impl UnlockedStore {
         &self.path
     }
 
-    /// Whether the file at this store's path still carries the header these
-    /// keys unlocked, so a reinitialized store is not reported as unlocked.
+    /// Whether the file at this store's path is still the store these keys
+    /// unlocked: the same header, sealed copy and region structure `load`
+    /// demands. A file whose entries region was truncated after the unlock is
+    /// not a usable store, and must not be reported as one.
     pub fn still_current(&self) -> bool {
-        read_header(&self.path).is_ok_and(|header| HeaderIdentity::of(&header) == self.identity)
+        self.load().is_ok()
     }
 
     /// Reads and parses the file, refusing one whose identity no longer matches
@@ -259,6 +288,17 @@ impl UnlockedStore {
         name: &str,
         secret: &SecretString,
     ) -> Result<(), StoreError> {
+        self.set_batch(profile_id, &[(name, secret)])
+    }
+
+    /// Adds or replaces every entry of one batch in a single lock, reload and
+    /// publication: a batch that fails partway publishes nothing, so a caller
+    /// never receives an id whose secrets are half-written.
+    pub fn set_batch(
+        &self,
+        profile_id: &str,
+        batch: &[(&str, &SecretString)],
+    ) -> Result<(), StoreError> {
         validate_binding(profile_id, "profile id")?;
         // A locator is `<profile-id>/<entry-name>`, so a profile id carrying a
         // slash could never be addressed again once written.
@@ -269,13 +309,17 @@ impl UnlockedStore {
                     .to_string(),
             });
         }
-        validate_binding(name, "name")?;
-
-        let exposed = secret.expose_secret().as_bytes();
-        if exposed.len() > MAX_SECRET_BYTES {
-            return Err(StoreError::SecretTooLarge {
-                limit: MAX_SECRET_BYTES,
-            });
+        for (name, secret) in batch {
+            validate_binding(name, "name")?;
+            let exposed = secret.expose_secret().as_bytes();
+            if exposed.len() > MAX_SECRET_BYTES {
+                return Err(StoreError::SecretTooLarge {
+                    limit: MAX_SECRET_BYTES,
+                });
+            }
+        }
+        if batch.is_empty() {
+            return Ok(());
         }
 
         // The lock spans the read that observes the current entries and the
@@ -284,20 +328,24 @@ impl UnlockedStore {
         let _lock = lock_store(&self.path)?;
         let (mut header, mut entries) = self.load()?;
 
-        entries.retain(|entry| {
-            !(entry.name == name.as_bytes() && entry.profile_id == profile_id.as_bytes())
-        });
-        let nonce = crypto::random_bytes()?;
-        let aad = header.entry_aad(name.as_bytes(), profile_id.as_bytes());
-        let (ciphertext, tag) = crypto::seal(&self.keys.entry_key, &nonce, &aad, exposed)?;
-        let mut sealed = ciphertext.to_vec();
-        sealed.extend_from_slice(&tag);
-        entries.push(RawEntry {
-            name: name.as_bytes().to_vec(),
-            profile_id: profile_id.as_bytes().to_vec(),
-            nonce,
-            ciphertext: sealed,
-        });
+        for (name, secret) in batch {
+            let name = *name;
+            let exposed = secret.expose_secret().as_bytes();
+            entries.retain(|entry| {
+                !(entry.name == name.as_bytes() && entry.profile_id == profile_id.as_bytes())
+            });
+            let nonce = crypto::random_bytes()?;
+            let aad = header.entry_aad(name.as_bytes(), profile_id.as_bytes());
+            let (ciphertext, tag) = crypto::seal(&self.keys.entry_key, &nonce, &aad, exposed)?;
+            let mut sealed = ciphertext.to_vec();
+            sealed.extend_from_slice(&tag);
+            entries.push(RawEntry {
+                name: name.as_bytes().to_vec(),
+                profile_id: profile_id.as_bytes().to_vec(),
+                nonce,
+                ciphertext: sealed,
+            });
+        }
 
         // Deterministic order, so the same set of entries always writes the
         // same file.
@@ -341,6 +389,48 @@ impl UnlockedStore {
             file.extend_from_slice(&record);
         }
 
+        write_file(&self.path, &file)
+    }
+
+    /// Removes every entry bound to `profile_id` — the rollback of a batch
+    /// whose profile save failed after the batch was published. A profile copy
+    /// always writes under a fresh id, so the entries it added are the only
+    /// ones the id carries.
+    pub fn remove_profile(&self, profile_id: &str) -> Result<(), StoreError> {
+        let _lock = lock_store(&self.path)?;
+        let (mut header, mut entries) = self.load()?;
+        let before = entries.len();
+        entries.retain(|entry| entry.profile_id != profile_id.as_bytes());
+        if entries.len() == before {
+            return Ok(());
+        }
+
+        let records: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| entry.to_bytes())
+            .collect::<Result<_, _>>()?;
+        let entries_len = records.iter().map(|record| record.len()).sum::<usize>() as u64;
+        if entries_len > MAX_ENTRIES_BYTES {
+            return Err(StoreError::EntriesTooLarge {
+                limit: MAX_ENTRIES_BYTES,
+            });
+        }
+        header.entries_len = entries_len;
+        header.verifier_nonce = crypto::random_bytes()?;
+        let (verifier_ciphertext, verifier_tag) = crypto::seal(
+            &self.keys.verifier_key,
+            &header.verifier_nonce,
+            &header.verifier_aad(),
+            &header.sealed_plaintext(),
+        )?;
+        header.verifier_sealed.copy_from_slice(&verifier_ciphertext);
+        header.verifier_tag = verifier_tag;
+
+        let mut file = Vec::with_capacity(HEADER_LEN);
+        file.extend_from_slice(&header.to_bytes());
+        for record in records {
+            file.extend_from_slice(&record);
+        }
         write_file(&self.path, &file)
     }
 }
@@ -462,21 +552,6 @@ fn read_file(path: &Path) -> Result<Vec<u8>, StoreError> {
     Ok(bytes)
 }
 
-/// Reads only the store's header, bounded like every store read.
-fn read_header(path: &Path) -> Result<Header, StoreError> {
-    use std::io::Read;
-
-    let file = open_store_file(path)?;
-    let mut bytes = Vec::new();
-    file.take(HEADER_LEN as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|source| StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Header::parse(&bytes)
-}
-
 /// The sibling path the store's cross-process lock lives at.
 fn lock_path_of(path: &Path) -> PathBuf {
     let mut lock = std::ffi::OsString::from(path.as_os_str());
@@ -537,10 +612,12 @@ fn lock_store(path: &Path) -> Result<StoreLock, StoreError> {
     }
 }
 
-/// Writes `bytes` to the store's predictable temporary sibling, owner-only
-/// from its first byte, and synced. The temporary is created exclusively with
-/// mode `0600`, so a file or link planted at the name is refused instead of
-/// followed or truncated.
+/// Writes `bytes` to a randomly named temporary sibling, owner-only from its
+/// first byte, and synced. The temporary is created exclusively with mode
+/// `0600`, so a file or link planted at the name is refused instead of
+/// followed or truncated; the name carries fresh randomness, so a leftover
+/// from a crashed writer neither blocks a later write nor contributes to
+/// it, and a name this invocation did not create is never removed.
 fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf, StoreError> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -550,19 +627,46 @@ fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf, StoreError> {
         source,
     })?;
 
-    let mut temporary = std::ffi::OsString::from(path.as_os_str());
-    temporary.push(format!(".new.{}", std::process::id()));
-    let temporary = PathBuf::from(temporary);
+    // A handful of attempts, not a loop: the randomness makes a collision
+    // with a leftover a non-event, and a directory that refuses every fresh
+    // name is an error worth reporting rather than retrying forever.
+    let mut temporary = None;
+    let mut refusal = None;
+    for _ in 0..8 {
+        let random: [u8; 8] = crypto::random_bytes()?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut name = std::ffi::OsString::from(path.as_os_str());
+        name.push(format!(".new.{suffix}"));
+        let name = PathBuf::from(name);
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(|source| StoreError::Io {
-            path: temporary.clone(),
-            source,
-        })?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&name)
+        {
+            Ok(file) => {
+                temporary = Some((name, file));
+                break;
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+                refusal = Some(source);
+                continue;
+            }
+            Err(source) => {
+                return Err(StoreError::Io { path: name, source });
+            }
+        }
+    }
+    let Some((temporary, mut file)) = temporary else {
+        return Err(StoreError::Io {
+            path: path.to_path_buf(),
+            source: refusal.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no fresh temporary name")
+            }),
+        });
+    };
+
     let write = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())

@@ -43,6 +43,13 @@ impl ConfigFixture {
     fn load(&self, body: &str) -> Result<DaemonSettings, DaemonStartupError> {
         DaemonSettings::load(&self.write(body), &DaemonMode::SocketActivated)
     }
+
+    /// [`Self::load`] against a fixed daemon uid: the uid rules are about
+    /// identities, not about whoever happens to run the test, and root under
+    /// a CI runner is refused for its own reasons.
+    fn load_for(&self, body: &str, daemon_uid: u32) -> Result<DaemonSettings, DaemonStartupError> {
+        DaemonSettings::load_for(&self.write(body), &DaemonMode::SocketActivated, daemon_uid)
+    }
 }
 
 fn agent(uid: u32, client_id: &str) -> String {
@@ -581,19 +588,22 @@ fn the_store_path_is_configurable() {
 }
 
 // ---------------------------------------------------------------------------
-// The operator socket's configuration (T6, C4, C10')
+// The operator socket's configuration
 // ---------------------------------------------------------------------------
 
 #[test]
 fn an_operator_uid_that_is_the_daemon_is_refused_in_production() {
     let fixture = ConfigFixture::new();
-    let daemon = current_uid();
+    let daemon = 60000;
 
     let error = fixture
-        .load(&format!(
-            "operator_uid = {daemon}\noperator_group = \"root\"\n\n{}",
-            agent(other_uid(daemon), "an-agent")
-        ))
+        .load_for(
+            &format!(
+                "operator_uid = {daemon}\noperator_group = \"root\"\n\n{}",
+                agent(other_uid(daemon), "an-agent")
+            ),
+            daemon,
+        )
         .expect_err("an operator that is the daemon proves nothing about separation");
 
     assert!(
@@ -607,20 +617,24 @@ fn an_operator_uid_that_is_the_daemon_is_refused_in_production() {
 }
 
 #[test]
-fn a_development_run_accepts_an_operator_that_is_the_calling_user() {
+fn a_development_run_accepts_an_operator_that_is_the_daemon_user() {
     let fixture = ConfigFixture::new();
-    let daemon = current_uid();
+    // A fixed non-root daemon uid, so the test reaches its assertions on a
+    // runner that is root — where uid 0 would be refused for being root
+    // before the development exception could accept it.
+    let daemon = 60000;
     let body = format!(
         "operator_uid = {daemon}\n\n{}",
         agent(other_uid(daemon), "dev-agent")
     );
     let path = fixture.write(&body);
 
-    let settings = DaemonSettings::load(
+    let settings = DaemonSettings::load_for(
         &path,
         &DaemonMode::Development {
             socket_directory: fixture.directory().join("sockets"),
         },
+        daemon,
     )
     .expect("a development machine has one user, so the daemon accepts it as the operator");
 
@@ -644,13 +658,18 @@ fn a_development_run_accepts_an_operator_that_is_the_calling_user() {
 #[test]
 fn an_operator_uid_of_root_is_refused() {
     let fixture = ConfigFixture::new();
-    let daemon = current_uid();
+    // A fixed non-root daemon uid, so the same-uid guard cannot take this
+    // case over from the root refusal when the runner itself is root.
+    let daemon = 60000;
 
     let error = fixture
-        .load(&format!(
-            "operator_uid = 0\noperator_group = \"root\"\n\n{}",
-            agent(other_uid(daemon), "an-agent")
-        ))
+        .load_for(
+            &format!(
+                "operator_uid = 0\noperator_group = \"root\"\n\n{}",
+                agent(other_uid(daemon), "an-agent")
+            ),
+            daemon,
+        )
         .expect_err("root is separated from nothing");
 
     assert!(

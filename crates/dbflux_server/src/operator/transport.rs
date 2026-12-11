@@ -26,12 +26,17 @@ const READ_CHUNK: usize = 8 * 1024;
 /// that outgrows [`MAX_FRAME_BYTES`].
 ///
 /// The cap is per frame, not per connection: a newline ends a frame, so a long
-/// session of ordinary requests never trips it.
+/// session of ordinary requests never trips it. Served frames advance a
+/// cursor into the unread bytes — the suffix is not copied per frame — and
+/// the buffer is compacted only when the tail cannot take another chunk.
 pub(crate) struct FrameReader<R: AsyncRead + Unpin> {
     inner: R,
     cap: usize,
-    /// Bytes of the frame being assembled, zeroized.
+    /// Bytes of the frames being assembled, zeroized. Everything before
+    /// `cursor` is consumed; everything from `cursor` is unread.
     pending: Zeroizing<Vec<u8>>,
+    /// Where the unread bytes start.
+    cursor: usize,
     /// How far into `pending` the newline search already reached: the next
     /// search resumes there, so assembling one large frame stays linear
     /// instead of rescanning every byte already read.
@@ -50,6 +55,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             inner,
             cap,
             pending: Zeroizing::new(Vec::new()),
+            cursor: 0,
             scanned: 0,
         }
     }
@@ -65,32 +71,51 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             // `pending` keep being served; the cap then refuses the frame the
             // newline delimits — or the one being assembled without one.
             if let Some(position) = find_newline(&self.pending, self.scanned) {
-                if position > self.cap {
+                let frame_len = position - self.cursor;
+                if frame_len > self.cap {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         FRAME_LIMIT_MESSAGE,
                     ));
                 }
-                let mut frame = std::mem::take(&mut self.pending);
-                let rest = frame.split_off(position + 1);
-                frame.truncate(position);
-                self.pending = Zeroizing::new(rest);
-                self.scanned = 0;
+                let frame = Zeroizing::new(
+                    self.pending
+                        .get(self.cursor..position)
+                        .unwrap_or_default()
+                        .to_vec(),
+                );
+                // The served frame's bytes stay in the buffer until the next
+                // compaction; they can carry secrets, so clear them (C11).
+                if let Some(consumed) = self.pending.get_mut(self.cursor..=position) {
+                    consumed.zeroize();
+                }
+                self.cursor = position + 1;
+                self.scanned = self.cursor;
+                if self.cursor == self.pending.len() {
+                    // Everything is served: the buffer starts over empty
+                    // instead of drifting forward.
+                    self.pending.clear();
+                    self.cursor = 0;
+                    self.scanned = 0;
+                }
                 return Ok(Some(frame));
             }
             self.scanned = self.pending.len();
 
-            if self.pending.len() > self.cap {
+            let unread = self.pending.len() - self.cursor;
+            if unread > self.cap {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     FRAME_LIMIT_MESSAGE,
                 ));
             }
 
+            self.compact_for_next_chunk();
+
             let mut chunk = [0u8; READ_CHUNK];
             let read = self.inner.read(&mut chunk).await?;
             if read == 0 {
-                return if self.pending.is_empty() {
+                return if unread == 0 {
                     Ok(None)
                 } else {
                     Err(io::Error::new(
@@ -99,12 +124,80 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                     ))
                 };
             }
-            self.pending
-                .extend_from_slice(chunk.get(..read).unwrap_or(&[]));
+            append_zeroized(&mut self.pending, chunk.get(..read).unwrap_or(&[]));
             // The scratch held frame bytes, which can carry secrets; clear it
             // before the next read reuses it (C11).
             chunk.zeroize();
         }
+    }
+
+    /// Drops the consumed prefix once the tail cannot take another chunk, so
+    /// the unread suffix is copied rarely instead of per served frame. The
+    /// prefix was already zeroized when its frame was served.
+    fn compact_for_next_chunk(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let needs_room = self.pending.len() + READ_CHUNK > self.pending.capacity();
+        if !needs_room {
+            return;
+        }
+        self.pending.drain(..self.cursor);
+        self.scanned = self.scanned.saturating_sub(self.cursor);
+        self.cursor = 0;
+    }
+}
+
+/// Appends `chunk` into `pending` without letting the vector's own growth
+/// release an unwiped allocation: growth allocates the new buffer first,
+/// copies, and wipes the old one before it is released (C11).
+fn append_zeroized(pending: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) {
+    if pending.len() + chunk.len() <= pending.capacity() {
+        pending.extend_from_slice(chunk);
+        return;
+    }
+    let mut grown = Zeroizing::new(Vec::with_capacity(
+        (pending.len() + chunk.len())
+            .next_power_of_two()
+            .max(READ_CHUNK),
+    ));
+    grown.extend_from_slice(pending);
+    pending.zeroize();
+    *pending = grown;
+    pending.extend_from_slice(chunk);
+}
+
+/// A growable zeroizing sink for serializing a response: serde writes into
+/// it, and every growth wipes the buffer it releases, so no partial response
+/// — which can carry query results — survives as a freed allocation (C11).
+struct ZeroizingBuffer {
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+impl ZeroizingBuffer {
+    fn new() -> Self {
+        Self {
+            bytes: Zeroizing::new(Vec::with_capacity(READ_CHUNK)),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn push(&mut self, byte: u8) {
+        append_zeroized(&mut self.bytes, &[byte]);
+    }
+}
+
+impl io::Write for ZeroizingBuffer {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        append_zeroized(&mut self.bytes, chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -118,13 +211,15 @@ fn find_newline(bytes: &[u8], from: usize) -> Option<usize> {
 /// Serializes one response and writes it as a single newline-terminated
 /// frame.
 ///
-/// The bytes are serialized into zeroizing memory: a response carries query
-/// results, and keeping the buffer zeroized costs nothing.
+/// The bytes are serialized into zeroizing memory through a writer whose
+/// growth never releases an unwiped allocation: a response carries query
+/// results, and every intermediate buffer is cleared, not just the final one.
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &OperatorResponse,
 ) -> io::Result<()> {
-    let mut frame = Zeroizing::new(serde_json::to_vec(response).map_err(io::Error::other)?);
+    let mut frame = ZeroizingBuffer::new();
+    serde_json::to_writer(&mut frame, response).map_err(io::Error::other)?;
     frame.push(b'\n');
     writer.write_all(frame.as_slice()).await?;
     writer.flush().await
@@ -299,5 +394,28 @@ mod tests {
         let parsed: OperatorResponse =
             serde_json::from_slice(frame.as_slice()).expect("parse the response");
         assert_eq!(parsed.id, 9);
+    }
+
+    #[test]
+    fn a_zeroizing_buffer_keeps_its_bytes_across_growth() {
+        use std::io::Write as _;
+
+        let mut buffer = ZeroizingBuffer::new();
+        let first_capacity = buffer.bytes.capacity();
+
+        // Enough bytes in small writes to force several growths.
+        let payload: Vec<u8> = (0..100_000u32).map(|byte| (byte % 251) as u8).collect();
+        for chunk in payload.chunks(97) {
+            buffer.write_all(chunk).expect("a small write never fails");
+        }
+        buffer.push(b'\n');
+
+        assert!(
+            buffer.bytes.capacity() > first_capacity,
+            "the writes grew the buffer"
+        );
+        let mut expected = payload.clone();
+        expected.push(b'\n');
+        assert_eq!(buffer.as_slice(), expected.as_slice());
     }
 }

@@ -4,6 +4,7 @@
 //! `tests/daemon_operator_socket.rs`.
 
 use super::*;
+use dbflux_core::DbConfig;
 
 #[test]
 fn mutations_rank_above_reads_and_metadata() {
@@ -98,4 +99,114 @@ fn the_secret_source_names_where_a_profile_resolves_from() {
         .value_refs
         .insert("host".to_string(), ValueRef::literal("h"));
     assert_eq!(secret_source_of(&profile), "provider");
+}
+
+#[test]
+fn the_secret_source_label_is_deterministic_under_mixed_sources() {
+    let store_ref = |profile_id: &str| ValueRef::Secret {
+        provider: crate::store::STORE_PROVIDER_ID.to_string(),
+        locator: format!("{profile_id}/password"),
+        json_key: None,
+    };
+    let file_ref = || ValueRef::file("/etc/dbflux/hosts", None);
+
+    // A store-backed password next to a file-sourced host: whichever way the
+    // HashMap iterates, the summary says the same thing.
+    let mut profile = ConnectionProfile::new(
+        "mixed-one",
+        DbConfig::Postgres {
+            use_uri: false,
+            uri: None,
+            host: "db.example.com".to_string(),
+            port: 5432,
+            user: "app".to_string(),
+            database: "app".to_string(),
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        },
+    );
+    profile
+        .value_refs
+        .insert("password".to_string(), store_ref("a"));
+    profile.value_refs.insert("host".to_string(), file_ref());
+    let first = secret_source_of(&profile);
+
+    let mut rebuilt = ConnectionProfile::new(
+        "mixed-two",
+        DbConfig::Postgres {
+            use_uri: false,
+            uri: None,
+            host: "db.example.com".to_string(),
+            port: 5432,
+            user: "app".to_string(),
+            database: "app".to_string(),
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        },
+    );
+    rebuilt.value_refs.insert("host".to_string(), file_ref());
+    rebuilt
+        .value_refs
+        .insert("password".to_string(), store_ref("b"));
+    let second = secret_source_of(&rebuilt);
+
+    assert_eq!(
+        first, second,
+        "HashMap iteration order must not decide the label"
+    );
+    assert_eq!(first, "mixed", "two sources are reported as mixed");
+}
+
+#[test]
+fn the_secret_source_label_names_a_single_source() {
+    let mut profile = ConnectionProfile::new(
+        "store-only",
+        DbConfig::Postgres {
+            use_uri: false,
+            uri: None,
+            host: "db.example.com".to_string(),
+            port: 5432,
+            user: "app".to_string(),
+            database: "app".to_string(),
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        },
+    );
+    profile.value_refs.insert(
+        "password".to_string(),
+        ValueRef::Secret {
+            provider: crate::store::STORE_PROVIDER_ID.to_string(),
+            locator: "p/password".to_string(),
+            json_key: None,
+        },
+    );
+    assert_eq!(secret_source_of(&profile), "store");
+
+    profile.value_refs.clear();
+    profile.value_refs.insert(
+        "host".to_string(),
+        ValueRef::file("/etc/dbflux/hosts", None),
+    );
+    assert_eq!(secret_source_of(&profile), "credentials");
+
+    profile.value_refs.clear();
+    profile
+        .value_refs
+        .insert("host".to_string(), ValueRef::literal("db.internal"));
+    assert_eq!(secret_source_of(&profile), "literal");
+
+    profile.value_refs.clear();
+    assert_eq!(secret_source_of(&profile), "none");
 }

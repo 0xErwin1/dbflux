@@ -22,9 +22,9 @@
               happen: the test cannot run, and aborting is the intended signal"
 )]
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use dbflux_audit::AuditEventDto;
@@ -42,6 +42,10 @@ pub(crate) const AGENT_CLIENT_ID: &str = "test-agent";
 pub(crate) struct DaemonProcess {
     directory: tempfile::TempDir,
     child: Child,
+    /// The daemon's piped stdout, where the one readiness line lands. Held
+    /// for the process's life so the daemon's write never meets a closed
+    /// pipe; `wait_until_ready` is the only reader.
+    stdout: Option<ChildStdout>,
 }
 
 impl DaemonProcess {
@@ -133,27 +137,35 @@ impl DaemonProcess {
         for (name, value) in environment {
             command.env(name, value);
         }
-        let child = command
+        let mut child = command
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::from(
                 std::fs::File::create(&stderr).expect("create the daemon log"),
             ))
             .spawn()
             .expect("start the daemon");
+        let stdout = child.stdout.take();
 
-        Self { directory, child }
+        Self {
+            directory,
+            child,
+            stdout,
+        }
     }
 
-    /// Starts the daemon expecting it to serve, and asserts it came up cleanly.
+    /// Starts the daemon expecting it to serve, and asserts it came up
+    /// cleanly: the daemon's own readiness line — which it writes only once
+    /// every startup validation has passed — must arrive, and a child that
+    /// exits before it is an early, named failure.
     pub(crate) fn start_serving(
         agents: &[(u32, &str)],
         seed: impl FnOnce(&StorageRuntime),
         environment: &[(String, String)],
         extra_config: &str,
     ) -> Self {
-        let process = Self::start_configured(agents, seed, environment, extra_config);
-        process.wait_for_socket();
+        let mut process = Self::start_configured(agents, seed, environment, extra_config);
+        process.wait_until_ready();
 
         let log = std::fs::read_to_string(process.stderr_log_path()).unwrap_or_default();
         assert!(
@@ -162,6 +174,47 @@ impl DaemonProcess {
         );
 
         process
+    }
+
+    /// Waits for the daemon's readiness line on stdout, failing early with
+    /// the log when the child exits first. The sockets bind before the
+    /// startup validations run, so their existence alone cannot say the
+    /// daemon will serve.
+    pub(crate) fn wait_until_ready(&mut self) {
+        let stdout = self.stdout.take().expect("the daemon's stdout was piped");
+        let (ready_sender, ready_seen) = std::sync::mpsc::channel::<String>();
+        let mut reader = BufReader::new(stdout);
+        let _reading = std::thread::spawn(move || {
+            // One line is all the daemon writes; EOF after it ends the read.
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {}
+                Ok(_) => {
+                    let _sent = ready_sender.send(line);
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(line) = ready_seen.recv_timeout(Duration::from_millis(20)) {
+                assert!(
+                    line.contains("dbflux-server: serving"),
+                    "the daemon's first stdout line is its readiness line: {line}"
+                );
+                // The reader thread ends at the daemon's EOF; its handle is
+                // left to finish on its own.
+                return;
+            }
+            if Instant::now() >= deadline {
+                let log = self.stderr_log();
+                panic!("the daemon did not become ready within 15s: {log}");
+            }
+            if let Some(status) = self.child.try_wait().expect("poll the daemon") {
+                let log = self.stderr_log();
+                panic!("the daemon exited before it was ready ({status}): {log}");
+            }
+        }
     }
 
     pub(crate) fn socket_path(&self) -> PathBuf {
@@ -173,12 +226,14 @@ impl DaemonProcess {
         self.directory.path().join("sockets").join("operator.sock")
     }
 
-    /// Waits until the operator socket is bound, which happens right after the
-    /// agent one.
+    /// Waits until the operator socket is bound with its final mode: the
+    /// path appears before the permissions the listener applies to it, so
+    /// existence alone can observe a socket that is not yet the socket the
+    /// daemon serves.
     pub(crate) fn wait_for_operator_socket(&self) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            if self.operator_socket_path().exists() {
+            if operator_socket_has_final_mode(&self.operator_socket_path()) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -364,6 +419,16 @@ fn is_suppressed_aggregate(event: &AuditEventDto) -> bool {
     event.summary.as_deref().is_some_and(|summary| {
         summary.contains("Suppressed") && summary.contains("refusals from uid")
     })
+}
+
+/// Whether the operator socket carries its final 0660 mode, group-writable
+/// and nothing more, the state the listener leaves it in.
+fn operator_socket_has_final_mode(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777 == 0o660
 }
 
 pub(crate) fn current_uid() -> u32 {

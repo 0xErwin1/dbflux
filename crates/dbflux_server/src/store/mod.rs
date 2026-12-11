@@ -64,6 +64,10 @@ pub use provider::{
 };
 pub use value_sources::{ForbiddenValueSource, ValueSourceKind, enforce_daemon_value_sources};
 
+/// The longest plaintext a secret entry may hold, so a copy can refuse an
+/// oversized batch before anything is written.
+pub use format::MAX_SECRET_BYTES;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -281,6 +285,38 @@ impl SecretStoreHandle {
         unlocked.set(profile_id, name, secret)
     }
 
+    /// Adds or replaces every entry of one batch in one publication: a batch
+    /// that fails partway writes nothing.
+    pub fn set_batch(
+        &self,
+        profile_id: &str,
+        batch: &[(&str, &SecretString)],
+    ) -> Result<(), StoreError> {
+        let slot = self
+            .inner
+            .unlocked
+            .write()
+            .map_err(|_| StoreError::Poisoned)?;
+        let Some(unlocked) = slot.as_ref() else {
+            return Err(self.locked_or_missing());
+        };
+        unlocked.set_batch(profile_id, batch)
+    }
+
+    /// Removes every entry bound to `profile_id`, the rollback of a batch
+    /// whose profile save failed after the batch was published.
+    pub fn remove_profile(&self, profile_id: &str) -> Result<(), StoreError> {
+        let slot = self
+            .inner
+            .unlocked
+            .write()
+            .map_err(|_| StoreError::Poisoned)?;
+        let Some(unlocked) = slot.as_ref() else {
+            return Err(self.locked_or_missing());
+        };
+        unlocked.remove_profile(profile_id)
+    }
+
     fn locked_or_missing(&self) -> StoreError {
         if self.inner.path.exists() {
             StoreError::Locked
@@ -289,6 +325,23 @@ impl SecretStoreHandle {
                 path: self.inner.path.clone(),
             }
         }
+    }
+}
+
+/// The `secrets_locked:` refusal for an error that means the store cannot
+/// resolve right now: the lock itself, a store that is gone, and a store that
+/// was replaced under an unlocked handle — all of which the operator resolves
+/// the same way. `None` for every other error, which stays distinct.
+pub(crate) fn secrets_locked_message(error: &StoreError) -> Option<String> {
+    match error {
+        StoreError::Locked | StoreError::LockedStoreMissing { .. } => Some(error.to_string()),
+        // A stale slot whose file is gone: the operator's step is the init
+        // the missing-file refusal names.
+        StoreError::NotInitialized { path } => {
+            Some(StoreError::LockedStoreMissing { path: path.clone() }.to_string())
+        }
+        StoreError::StoreChanged => Some(format!("secrets_locked: {error}")),
+        _ => None,
     }
 }
 
@@ -305,8 +358,8 @@ pub fn unlock_from_credentials_directory(
         return Ok(CredentialUnlock::NoCredential);
     };
     let credential_path = directory.join(CREDENTIAL_NAME);
-    // Wrapped the moment the read succeeds, so the missing-store return below
-    // clears the same buffer the unlock path clears.
+    // Wrapped the moment the read succeeds, so every return below clears the
+    // same buffer the unlock path clears.
     let mut passphrase = Zeroizing::new(match std::fs::read(&credential_path) {
         Ok(bytes) => bytes,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -320,13 +373,15 @@ pub fn unlock_from_credentials_directory(
         }
     });
 
-    if store.status() == StoreStatus::MissingFile {
-        return Ok(CredentialUnlock::NothingToUnlock);
-    }
-
     strip_one_line_ending(&mut passphrase);
-    store.unlock(&Passphrase::new(passphrase.to_vec()))?;
-    Ok(CredentialUnlock::Unlocked)
+    // The unlock itself decides what a missing store is: an inaccessible
+    // parent directory fails the open with the traversal error it deserves,
+    // and only a genuinely absent file is `NothingToUnlock`.
+    match store.unlock(&Passphrase::new(passphrase.to_vec())) {
+        Ok(()) => Ok(CredentialUnlock::Unlocked),
+        Err(StoreError::NotInitialized { .. }) => Ok(CredentialUnlock::NothingToUnlock),
+        Err(source) => Err(source),
+    }
 }
 
 /// Removes one trailing newline, and one carriage return before it: the line

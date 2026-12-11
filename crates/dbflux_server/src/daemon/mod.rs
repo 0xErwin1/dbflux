@@ -107,7 +107,14 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
 
     let runtime =
         tokio::runtime::Runtime::new().map_err(|source| DaemonError::Runtime { source })?;
-    runtime.block_on(serve(settings, mode, inherited))
+    let outcome = runtime.block_on(serve(settings, mode, inherited));
+    // The teardown inside `serve` is bounded: a driver call that outlived it
+    // was cancelled where the driver supports it and reported otherwise.
+    // Dropping the runtime would wait for those detached calls to finish,
+    // so the process detaches them instead of holding a service unit's stop
+    // hostage to a wedged statement.
+    runtime.shutdown_background();
+    outcome
 }
 
 /// Serves the agent socket until the listener fails.
@@ -147,9 +154,126 @@ async fn serve(
         None => (None, None),
     };
 
-    let listener = match &mode {
+    // The sockets are bound (or adopted) before storage is opened, so a
+    // refused configuration or a foreign socket creates nothing to clean up.
+    // The startup sockets own the reversal of that order: a later refusal —
+    // a store credential that does not unlock, a provider conflict — removes
+    // what a development run bound, while an adopted socket stays the unit's.
+    let mut agent_socket = StartupSocket::wrap(
+        &mode,
+        bind_agent_listener(&settings, &mode, &directory, agent_inherited, daemon_uid).await?,
+    );
+    let mut operator_socket = StartupSocket::wrap(
+        &mode,
+        bind_operator_listener(&settings, &mode, &directory, operator_inherited, daemon_uid)
+            .await?,
+    );
+
+    log::info!(
+        "dbflux-server daemon listening for {} agent uid(s)",
+        settings.identities().len()
+    );
+
+    let mut state = open_state(&settings)?;
+    let store = unlock_store_at_startup(&settings)?;
+
+    // C5: daemon mode resolves secrets only through the encrypted store and
+    // the unit's credentials directory, so a profile that reaches for env,
+    // dotenv or an arbitrary file is refused, with the profile and the source
+    // named.
+    let profiles = state.profile_manager.read().await.profiles.clone();
+    let credentials_directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    crate::store::enforce_daemon_value_sources(&profiles, credentials_directory.as_deref())
+        .map_err(|source| {
+            DaemonError::Startup(DaemonStartupError::ForbiddenValueSource { source })
+        })?;
+
+    // The store is the secret provider the MCP layer resolves through; the
+    // layer never learns the file format.
+    crate::store::register_store_provider(&mut state, store.clone()).map_err(|conflict| {
+        DaemonError::Startup(DaemonStartupError::StoreProviderConflict {
+            message: conflict.message,
+        })
+    })?;
+
+    let policy = PeerPolicy::from_identity_map(settings.identities());
+    let limits: DaemonLimits = settings.limits().clone();
+    let server = DaemonServer::new(state.clone(), limits.clone());
+    let operator_server = crate::operator::OperatorServer::new(state, store, limits);
+    let operator_policy = settings.operator_policy();
+
+    // The one readiness line: it is written only after every startup
+    // validation has passed, so a caller that started this daemon can tell a
+    // serving one from a process that is about to refuse and exit. From here
+    // the run's teardown owns the sockets' removal.
+    announce_ready();
+    agent_socket.stand_down();
+    operator_socket.stand_down();
+
+    let accept_error = tokio::select! {
+        result = server.accept_peers(agent_socket.listener(), &policy, settings.identities()) => {
+            match result {
+                Ok(()) => None,
+                Err(error) => {
+                    log::error!("the agent socket stopped accepting: {error}");
+                    Some(error)
+                }
+            }
+        }
+        result = operator_server.accept_peers(operator_socket.listener(), &operator_policy) => {
+            match result {
+                Ok(()) => None,
+                Err(error) => {
+                    log::error!("the operator socket stopped accepting: {error}");
+                    Some(error)
+                }
+            }
+        }
+        signal = signals.wait() => {
+            log::info!("{signal} received: stopping the daemon");
+            None
+        }
+    };
+
+    let teardown = teardown(
+        &server,
+        &operator_server,
+        agent_socket.listener(),
+        operator_socket.listener(),
+        &mode,
+    );
+
+    // An operator who wants the daemon gone now sends a second signal. Biasing the
+    // select toward it means a second signal that is already pending is always
+    // honoured instead of losing a coin toss against the teardown.
+    tokio::select! {
+        biased;
+        signal = signals.wait() => {
+            eprintln!(
+                "dbflux-server: {signal} during the shutdown; stopping now without finishing it"
+            );
+            std::process::exit(EXIT_FORCED_STOP);
+        }
+        () = teardown => {}
+    }
+
+    match accept_error {
+        Some(error) => Err(DaemonError::Socket(error)),
+        None => Ok(()),
+    }
+}
+
+/// Binds (development) or adopts (socket activation) the agent socket.
+async fn bind_agent_listener(
+    settings: &DaemonSettings,
+    mode: &DaemonMode,
+    directory: &dbflux_ipc::daemon_socket::SocketDirectory,
+    inherited: Option<std::os::unix::net::UnixListener>,
+    daemon_uid: u32,
+) -> Result<DaemonListener, DaemonError> {
+    match mode {
         DaemonMode::SocketActivated => {
-            let Some(inherited) = agent_inherited else {
+            let Some(inherited) = inherited else {
                 return Err(DaemonError::Startup(DaemonStartupError::MissingAgentGroup));
             };
             // The unit gives the socket its group and the configuration names that
@@ -158,27 +282,35 @@ async fn serve(
             let Some(spec) = settings.adopted_spec(daemon_uid) else {
                 return Err(DaemonError::Startup(DaemonStartupError::MissingAgentGroup));
             };
-            adopt_daemon_listener(inherited, &directory, &spec).await?
+            Ok(adopt_daemon_listener(inherited, directory, &spec).await?)
         }
         DaemonMode::Development { .. } => {
             log::warn!(
                 "binding the agent socket in a development directory; this mode is not for production"
             );
-            bind_daemon_listener(
-                &directory,
+            Ok(bind_daemon_listener(
+                directory,
                 &DaemonSocketOptions::new(AGENT_SOCKET_NAME, daemon_uid),
             )
-            .await?
+            .await?)
         }
-    };
+    }
+}
 
-    // The operator socket is adopted with the same checks as the agent one —
-    // the root-owned 0711 directory, mode 0660, its dedicated group — and is
-    // re-listened by the daemon so peers are credited to it (the T3a
-    // finding). Its uid allowlist is the configured operator uid alone (C4).
-    let operator_listener = match &mode {
+/// Binds or adopts the operator socket with the same checks as the agent one
+/// — the root-owned 0711 directory, mode 0660, its dedicated group — and is
+/// re-listened by the daemon so peers are credited to it (the T3a finding).
+/// Its uid allowlist is the configured operator uid alone (C4).
+async fn bind_operator_listener(
+    settings: &DaemonSettings,
+    mode: &DaemonMode,
+    directory: &dbflux_ipc::daemon_socket::SocketDirectory,
+    inherited: Option<std::os::unix::net::UnixListener>,
+    daemon_uid: u32,
+) -> Result<DaemonListener, DaemonError> {
+    match mode {
         DaemonMode::SocketActivated => {
-            let Some(inherited) = operator_inherited else {
+            let Some(inherited) = inherited else {
                 return Err(DaemonError::Startup(
                     DaemonStartupError::MissingOperatorGroup,
                 ));
@@ -188,34 +320,34 @@ async fn serve(
                     DaemonStartupError::MissingOperatorGroup,
                 ));
             };
-            adopt_daemon_listener(inherited, &directory, &spec).await?
+            Ok(adopt_daemon_listener(inherited, directory, &spec).await?)
         }
         DaemonMode::Development { .. } => {
             log::warn!(
                 "binding the operator socket in a development directory; this mode is not \
                  for production"
             );
-            bind_daemon_listener(
-                &directory,
+            Ok(bind_daemon_listener(
+                directory,
                 &DaemonSocketOptions::new(OPERATOR_SOCKET_NAME, daemon_uid),
             )
-            .await?
+            .await?)
         }
-    };
+    }
+}
 
-    log::info!(
-        "dbflux-server daemon listening for {} agent uid(s)",
-        settings.identities().len()
-    );
-
-    // Storage is opened only now that the socket is verified, so a refused
-    // configuration or a foreign socket creates nothing to clean up.
+/// The daemon's storage, opened only after the sockets are verified.
+fn open_state(settings: &DaemonSettings) -> Result<ServerState, DaemonError> {
     let mut state = ServerState::for_daemon(None).map_err(DaemonError::Storage)?;
     state.hooks_enabled = settings.hooks_enabled();
+    Ok(state)
+}
 
-    // The store (S4, C9', C5) is opened before the daemon serves anyone: an
-    // unlock the unit declared must work, and the value sources the daemon
-    // refuses must be refused, before a single agent connects.
+/// The store (S4, C9', C5), opened before the daemon serves anyone: an
+/// unlock the unit declared must work before a single agent connects.
+fn unlock_store_at_startup(
+    settings: &DaemonSettings,
+) -> Result<crate::store::SecretStoreHandle, DaemonError> {
     let store = crate::store::SecretStoreHandle::open(settings.store_path());
     let credentials_directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
     match crate::store::unlock_from_credentials_directory(&store, credentials_directory.as_deref())
@@ -237,120 +369,112 @@ async fn serve(
             }));
         }
     }
+    Ok(store)
+}
 
-    // C5: daemon mode resolves secrets only through the encrypted store and
-    // the unit's credentials directory, so a profile that reaches for env,
-    // dotenv or an arbitrary file is refused, with the profile and the source
-    // named.
-    let profiles = state.profile_manager.read().await.profiles.clone();
-    crate::store::enforce_daemon_value_sources(&profiles, credentials_directory.as_deref())
-        .map_err(|source| {
-            DaemonError::Startup(DaemonStartupError::ForbiddenValueSource { source })
-        })?;
+/// The one readiness line, on stdout, where a launcher reads it. A stdout
+/// that cannot take it simply leaves readiness unsignalled; the daemon does
+/// not stop over it.
+fn announce_ready() {
+    use std::io::Write;
 
-    // The store is the secret provider the MCP layer resolves through; the
-    // layer never learns the file format.
-    crate::store::register_store_provider(&mut state, store.clone()).map_err(|conflict| {
-        DaemonError::Startup(DaemonStartupError::StoreProviderConflict {
-            message: conflict.message,
-        })
-    })?;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = writeln!(stdout, "dbflux-server: serving") {
+        log::warn!("cannot announce readiness on stdout: {error}");
+    }
+}
 
-    let policy = PeerPolicy::from_identity_map(settings.identities());
-    let limits: DaemonLimits = settings.limits().clone();
-    let server = DaemonServer::new(state.clone(), limits.clone());
-    let operator_server = crate::operator::OperatorServer::new(state, store, limits);
-    let operator_policy = settings.operator_policy();
+/// Owns one bound or adopted listener through startup. A development run's
+/// bound socket is removed on drop — a startup refusal after the bind, such
+/// as a store credential that does not unlock, leaves nothing behind for the
+/// next start to work around — unless `stand_down` has handed the removal to
+/// the run's teardown. An adopted socket belongs to the unit and is never
+/// removed.
+struct StartupSocket {
+    listener: DaemonListener,
+    remove_on_drop: bool,
+}
 
-    let accept_error = tokio::select! {
-        result = server.accept_peers(&listener, &policy, settings.identities()) => {
-            match result {
-                Ok(()) => None,
-                Err(error) => {
-                    log::error!("the agent socket stopped accepting: {error}");
-                    Some(error)
-                }
-            }
+impl StartupSocket {
+    fn wrap(mode: &DaemonMode, listener: DaemonListener) -> Self {
+        Self {
+            listener,
+            remove_on_drop: matches!(mode, DaemonMode::Development { .. }),
         }
-        result = operator_server.accept_peers(&operator_listener, &operator_policy) => {
-            match result {
-                Ok(()) => None,
-                Err(error) => {
-                    log::error!("the operator socket stopped accepting: {error}");
-                    Some(error)
-                }
-            }
-        }
-        signal = signals.wait() => {
-            log::info!("{signal} received: stopping the daemon");
-            None
-        }
-    };
-
-    let teardown = async {
-        // The operator channel stops first: its connections and sessions use
-        // the same state the agent teardown is about to take apart (C3, C11).
-        for error in operator_server
-            .stop_connections(CLIENT_SHUTDOWN_TIMEOUT)
-            .await
-        {
-            log::warn!("an operator connection did not stop cleanly: {error}");
-        }
-        operator_server
-            .flush_refusals(operator_listener.socket_path())
-            .await;
-        for error in operator_server
-            .close_sessions(CLIENT_SHUTDOWN_TIMEOUT)
-            .await
-        {
-            log::warn!("an operator session did not close cleanly: {error}");
-        }
-
-        // A client that is still connected can still call a tool or open a
-        // session, which is exactly what the teardown must not race with, so the
-        // connections end first.
-        for error in server.stop_connections(CLIENT_SHUTDOWN_TIMEOUT).await {
-            log::warn!("a connection did not stop cleanly: {error}");
-        }
-
-        // Whatever ended the accept loop, the refusals it counted and never
-        // reported are written before the process ends. On the signal path the
-        // accept future was dropped mid-loop, so this flush is the only one that
-        // will happen.
-        server.flush_refusals(listener.socket_path()).await;
-
-        // A client's sessions outlive a connection on purpose, so nothing has
-        // ended them: the daemon does it itself while it still can, each client
-        // within its own bound.
-        for error in server.shutdown_clients(CLIENT_SHUTDOWN_TIMEOUT).await {
-            log::warn!("a client was not torn down cleanly: {error}");
-        }
-
-        // A development run bound this socket itself, so it removes it; a
-        // production socket belongs to the unit's socket activation.
-        if matches!(mode, DaemonMode::Development { .. }) {
-            remove_development_socket(&listener);
-            remove_development_socket(&operator_listener);
-        }
-    };
-
-    // An operator who wants the daemon gone now sends a second signal. Biasing the
-    // select toward it means a second signal that is already pending is always
-    // honoured instead of losing a coin toss against the teardown.
-    tokio::select! {
-        biased;
-        signal = signals.wait() => {
-            eprintln!(
-                "dbflux-server: {signal} during the shutdown; stopping now without finishing it"
-            );
-            std::process::exit(EXIT_FORCED_STOP);
-        }
-        () = teardown => {}
     }
 
-    match accept_error {
-        Some(error) => Err(DaemonError::Socket(error)),
-        None => Ok(()),
+    fn listener(&self) -> &DaemonListener {
+        &self.listener
+    }
+
+    /// The teardown owns the removal from here.
+    fn stand_down(&mut self) {
+        self.remove_on_drop = false;
+    }
+}
+
+impl Drop for StartupSocket {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            remove_development_socket(&self.listener);
+        }
+    }
+}
+
+/// Stops the connections, writes the refusals the allowances were counting,
+/// closes the sessions and removes a development run's sockets. The reports
+/// go to stderr, where an operator reads them: a statement that outlived its
+/// connection task is a fact the audit trail alone does not carry.
+async fn teardown(
+    server: &DaemonServer,
+    operator_server: &crate::operator::OperatorServer,
+    listener: &DaemonListener,
+    operator_listener: &DaemonListener,
+    mode: &DaemonMode,
+) {
+    // The operator channel stops first: its connections and sessions use
+    // the same state the agent teardown is about to take apart (C3, C11).
+    for error in operator_server
+        .stop_connections(CLIENT_SHUTDOWN_TIMEOUT)
+        .await
+    {
+        eprintln!("dbflux-server: an operator statement did not stop cleanly: {error}");
+    }
+    operator_server
+        .flush_refusals(operator_listener.socket_path())
+        .await;
+    for error in operator_server
+        .close_sessions(CLIENT_SHUTDOWN_TIMEOUT)
+        .await
+    {
+        eprintln!("dbflux-server: an operator session did not close cleanly: {error}");
+    }
+
+    // A client that is still connected can still call a tool or open a
+    // session, which is exactly what the teardown must not race with, so the
+    // connections end first.
+    for error in server.stop_connections(CLIENT_SHUTDOWN_TIMEOUT).await {
+        eprintln!("dbflux-server: a connection did not stop cleanly: {error}");
+    }
+
+    // Whatever ended the accept loop, the refusals it counted and never
+    // reported are written before the process ends. On the signal path the
+    // accept future was dropped mid-loop, so this flush is the only one that
+    // will happen.
+    server.flush_refusals(listener.socket_path()).await;
+
+    // A client's sessions outlive a connection on purpose, so nothing has
+    // ended them: the daemon does it itself while it still can, each client
+    // within its own bound.
+    for error in server.shutdown_clients(CLIENT_SHUTDOWN_TIMEOUT).await {
+        eprintln!("dbflux-server: a client was not torn down cleanly: {error}");
+    }
+
+    // A development run bound these sockets itself, so it removes them; a
+    // production socket belongs to the unit's socket activation.
+    if matches!(mode, DaemonMode::Development { .. }) {
+        remove_development_socket(listener);
+        remove_development_socket(operator_listener);
     }
 }
 

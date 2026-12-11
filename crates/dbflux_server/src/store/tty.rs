@@ -30,12 +30,31 @@ pub(super) fn stdin_is_terminal() -> bool {
 /// the read fails, and `TCSAFLUSH` discards whatever was typed ahead, so no
 /// passphrase half sits in the terminal's buffer afterwards.
 pub(super) fn read_sensitive_line() -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    let original = termios_of_stdin()?;
+    read_sensitive_line_from(libc::STDIN_FILENO)
+}
+
+/// Reads one line with the echo turned off from `file_descriptor`, which the
+/// caller owns.
+///
+/// The parameter is the seam the pty test uses; production reads stdin. The
+/// terminal's original settings are restored before returning, even when the
+/// read fails, and `TCSAFLUSH` discards whatever was typed ahead, so no
+/// passphrase half sits in the terminal's buffer afterwards.
+pub(super) fn read_sensitive_line_from(
+    file_descriptor: i32,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let original = termios_of(file_descriptor)?;
 
     let mut echo_off = original;
     // SAFETY: `termios` is a plain struct of flags; turning `ECHO` off is the
-    // documented way to read a passphrase.
+    // documented way to read a passphrase. `ICANON` comes off too, with
+    // `VMIN`/`VTIME` set for byte-at-a-time reads: canonical input keeps a
+    // 4096-byte line buffer and silently discards everything past it, so a
+    // secret longer than the buffer would reach the reader truncated.
     echo_off.c_lflag &= !libc::ECHO;
+    echo_off.c_lflag &= !libc::ICANON;
+    echo_off.c_cc[libc::VMIN] = 1;
+    echo_off.c_cc[libc::VTIME] = 0;
 
     #[expect(
         unsafe_code,
@@ -43,12 +62,12 @@ pub(super) fn read_sensitive_line() -> Result<Zeroizing<Vec<u8>>, StoreError> {
                   struct this function built and restores the original one after"
     )]
     unsafe {
-        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &echo_off) != 0 {
+        if libc::tcsetattr(file_descriptor, libc::TCSAFLUSH, &echo_off) != 0 {
             return Err(io_error("cannot turn the terminal echo off"));
         }
     }
 
-    let line = read_line_from_stdin();
+    let line = read_line_from(file_descriptor);
 
     #[expect(
         unsafe_code,
@@ -56,7 +75,7 @@ pub(super) fn read_sensitive_line() -> Result<Zeroizing<Vec<u8>>, StoreError> {
                   struct read at the start"
     )]
     unsafe {
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &original);
+        libc::tcsetattr(file_descriptor, libc::TCSAFLUSH, &original);
     }
 
     let mut line = line?;
@@ -64,9 +83,9 @@ pub(super) fn read_sensitive_line() -> Result<Zeroizing<Vec<u8>>, StoreError> {
     Ok(line)
 }
 
-/// The terminal settings of stdin, or the typed refusal when it is not a
-/// terminal.
-fn termios_of_stdin() -> Result<libc::termios, StoreError> {
+/// The terminal settings of `file_descriptor`, or the typed refusal when it is
+/// not a terminal.
+fn termios_of(file_descriptor: i32) -> Result<libc::termios, StoreError> {
     #[expect(
         unsafe_code,
         reason = "`tcgetattr` is a libc call with no safe wrapper; it fills the struct it is \
@@ -74,7 +93,7 @@ fn termios_of_stdin() -> Result<libc::termios, StoreError> {
     )]
     unsafe {
         let mut termios = std::mem::MaybeUninit::uninit();
-        if libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) != 0 {
+        if libc::tcgetattr(file_descriptor, termios.as_mut_ptr()) != 0 {
             return Err(StoreError::NotATerminal);
         }
         Ok(termios.assume_init())
@@ -83,7 +102,7 @@ fn termios_of_stdin() -> Result<libc::termios, StoreError> {
 
 /// Reads one line, byte by byte, so no buffered reader can swallow input a
 /// later prompt needs.
-fn read_line_from_stdin() -> Result<Zeroizing<Vec<u8>>, StoreError> {
+fn read_line_from(file_descriptor: i32) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     let mut line = Zeroizing::new(Vec::with_capacity(INPUT_BOUND));
     let mut byte = Zeroizing::new([0u8; 1]);
 
@@ -93,7 +112,7 @@ fn read_line_from_stdin() -> Result<Zeroizing<Vec<u8>>, StoreError> {
             reason = "`read` is a libc call with no safe wrapper; it fills the one-byte buffer \
                       it is given"
         )]
-        let read = unsafe { libc::read(libc::STDIN_FILENO, byte.as_mut_ptr().cast(), 1) };
+        let read = unsafe { libc::read(file_descriptor, byte.as_mut_ptr().cast(), 1) };
         if read < 0 {
             return Err(io_error("cannot read from the terminal"));
         }

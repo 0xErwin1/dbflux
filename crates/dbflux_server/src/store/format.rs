@@ -7,7 +7,14 @@ use super::{Argon2Params, StoreError};
 /// The file's magic.
 pub(super) const MAGIC: &[u8; 8] = b"DBFLXSTR";
 /// The only format version this build reads and writes.
-pub(super) const FORMAT_VERSION: u16 = 1;
+///
+/// Version 2 bound every entry's associated data to its name and profile
+/// lengths, so a record whose field boundary was moved fails its seal even
+/// when the concatenated bytes are unchanged. Version 1 stores — from builds
+/// before that binding — are refused as unsupported, not misread as
+/// corruption; the format is unreleased, so recreating a v1 store is a
+/// `dbflux-server store init` away.
+pub(super) const FORMAT_VERSION: u16 = 2;
 /// Suite 1: Argon2id (64-byte output, split into a verifier and an entry key)
 /// with ChaCha20-Poly1305.
 pub(super) const SUITE_ARGON2ID_CHACHA20POLY1305: u16 = 1;
@@ -28,7 +35,7 @@ pub(super) const HEADER_LEN: usize =
 pub(super) const MAX_NAME_BYTES: usize = 256;
 /// The longest plaintext a secret entry may hold: the store carries
 /// credentials, not blobs.
-pub(super) const MAX_SECRET_BYTES: usize = 64 * 1024;
+pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// The largest entries region this build reads, so a tampered length cannot
 /// make it buffer an arbitrary file.
 pub(super) const MAX_ENTRIES_BYTES: u64 = 4 * 1024 * 1024;
