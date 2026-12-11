@@ -31,6 +31,36 @@ pub(crate) const DEFAULT_MAX_CONNECTIONS_PER_UID: usize = 2;
 /// Fifteen minutes of silence ends an agent connection (C11).
 pub(crate) const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 900;
 
+/// A store auto-unlock the daemon's configuration declares (C9').
+///
+/// The credential in `$CREDENTIALS_DIRECTORY` is only ever read when the
+/// configuration declares it, because the credential is the passphrase of the
+/// store: a machine whose TPM is not physical (every VPS, a vTPM included)
+/// must unlock remotely instead, and a credential that appears there by
+/// accident must not quietly become the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUnlock {
+    /// The unit supplies the store passphrase from a credential sealed to a
+    /// TPM the operator controls physically (bare metal), loaded with
+    /// `LoadCredentialEncrypted=` so it only exists decrypted inside the
+    /// unit.
+    PhysicalTpm,
+}
+
+impl AutoUnlock {
+    /// The declaration as the configuration writes it.
+    pub const PHYSICAL_TPM: &'static str = "physical-tpm";
+
+    fn parse(value: &str) -> Result<Self, DaemonStartupError> {
+        match value {
+            Self::PHYSICAL_TPM => Ok(Self::PhysicalTpm),
+            other => Err(DaemonStartupError::UnknownAutoUnlock {
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
 /// How this daemon was started, which decides part of what it must refuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonMode {
@@ -81,6 +111,8 @@ pub struct DaemonSettings {
     /// The group the unit must have given the operator socket (C10'),
     /// resolved the same way as the agent socket's.
     operator_gid: Option<u32>,
+    /// Whether the unit's credential may unlock the store (C9').
+    auto_unlock: Option<AutoUnlock>,
 }
 
 impl DaemonSettings {
@@ -132,10 +164,17 @@ impl DaemonSettings {
         let agents_gid = agent_group(raw.agents_group, raw.agents_gid, mode)?;
         let operator_gid = operator_group(raw.operator_group, raw.operator_gid, mode)?;
 
+        let auto_unlock = raw
+            .auto_unlock
+            .as_deref()
+            .map(AutoUnlock::parse)
+            .transpose()?;
+
         Ok(settings
             .with_agents_gid(agents_gid)
             .with_operator_gid(operator_gid)
-            .with_store_path(raw.store_path))
+            .with_store_path(raw.store_path)
+            .with_auto_unlock(auto_unlock))
     }
 
     /// The part of [`Self::load`] that has no filesystem in it: every uid-collapse
@@ -199,6 +238,7 @@ impl DaemonSettings {
             agents_gid: None,
             operator_uid,
             operator_gid: None,
+            auto_unlock: None,
         })
     }
 
@@ -215,6 +255,17 @@ impl DaemonSettings {
     fn with_store_path(mut self, store_path: PathBuf) -> Self {
         self.store_path = store_path;
         self
+    }
+
+    fn with_auto_unlock(mut self, auto_unlock: Option<AutoUnlock>) -> Self {
+        self.auto_unlock = auto_unlock;
+        self
+    }
+
+    /// Whether the unit's credential may unlock the store (C9'): only when
+    /// the configuration declares it.
+    pub fn auto_unlock(&self) -> Option<AutoUnlock> {
+        self.auto_unlock
     }
 
     /// What adoption must find on the inherited agent socket (C10').
@@ -327,6 +378,18 @@ pub enum DaemonStartupError {
     ForbiddenValueSource {
         source: crate::store::ForbiddenValueSource,
     },
+    /// `auto_unlock` names a value the daemon does not know (C9'): the only
+    /// declaration is a physical TPM.
+    UnknownAutoUnlock {
+        value: String,
+    },
+    /// The unit passes a store credential and the configuration does not
+    /// declare `auto_unlock` (C9'): the credential is refused instead of
+    /// being ignored, because a credential nobody declared is a unit that
+    /// believes the store unlocks itself.
+    UndeclaredStoreCredential {
+        path: PathBuf,
+    },
     /// An RPC secret provider is registered under the id the encrypted store
     /// uses, which the daemon refuses to replace silently.
     StoreProviderConflict {
@@ -425,6 +488,22 @@ impl fmt::Display for DaemonStartupError {
             Self::ForbiddenValueSource { source } => {
                 write!(formatter, "a profile is refused in daemon mode: {source}")
             }
+            Self::UnknownAutoUnlock { value } => write!(
+                formatter,
+                "auto_unlock = \"{value}\" is not a declaration the daemon knows; the only one \
+                 is \"{}\", for a TPM the operator controls physically (a vTPM counts as no \
+                 TPM)",
+                AutoUnlock::PHYSICAL_TPM
+            ),
+            Self::UndeclaredStoreCredential { path } => write!(
+                formatter,
+                "the unit provides the store credential {} but the configuration does not \
+                 declare auto_unlock = \"{}\"; declare it only on a physical TPM, sealed with \
+                 LoadCredentialEncrypted=, or remove the credential and unlock the store over \
+                 the operator channel",
+                path.display(),
+                AutoUnlock::PHYSICAL_TPM
+            ),
             Self::StoreProviderConflict { message } => write!(formatter, "{message}"),
         }
     }
@@ -454,6 +533,18 @@ struct RawDaemonConfig {
     /// Where the daemon's encrypted secret store lives (S4).
     #[serde(default = "default_store_path")]
     store_path: PathBuf,
+    /// Declares that the unit's `dbflux-store.passphrase` credential unlocks
+    /// the store: `"physical-tpm"`, and nothing else (C9').
+    ///
+    /// The credential must be sealed to the TPM and loaded with
+    /// `LoadCredentialEncrypted=`, never `LoadCredential=` or
+    /// `SetCredential=`, so its plaintext exists only inside the unit's
+    /// credentials directory. Declare it only for a TPM the operator controls
+    /// physically: a vTPM's state lives in the hoster's snapshots, so every
+    /// VPS leaves it out and unlocks the store over the operator channel.
+    /// Without this key a credential that is present is refused at startup,
+    /// never silently ignored.
+    auto_unlock: Option<String>,
     operator_uid: u32,
     /// The group the unit gave the agent socket, by name (`SocketGroup=`).
     agents_group: Option<String>,

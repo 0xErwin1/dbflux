@@ -39,7 +39,7 @@ use dbflux_ipc::daemon_socket::{
 use dbflux_mcp_server::daemon::{DaemonLimits, DaemonServer};
 use dbflux_mcp_server::state::ServerState;
 
-pub use config::{DaemonMode, DaemonSettings, DaemonStartupError};
+pub use config::{AutoUnlock, DaemonMode, DaemonSettings, DaemonStartupError};
 
 use crate::args::DaemonArgs;
 
@@ -403,6 +403,14 @@ fn unlock_store_at_startup(
 ) -> Result<crate::store::SecretStoreHandle, DaemonError> {
     let store = crate::store::SecretStoreHandle::open(settings.store_path());
     let credentials_directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    if settings.auto_unlock().is_none() {
+        refuse_undeclared_credential(credentials_directory.as_deref())?;
+        log::info!(
+            "no auto_unlock is declared; the secret store starts locked and the operator \
+             unlocks it over the operator channel"
+        );
+        return Ok(store);
+    }
     match crate::store::unlock_from_credentials_directory(&store, credentials_directory.as_deref())
     {
         Ok(crate::store::CredentialUnlock::Unlocked) => log::info!(
@@ -423,6 +431,28 @@ fn unlock_store_at_startup(
         }
     }
     Ok(store)
+}
+
+/// Refuses a store credential the configuration did not declare (C9'): a
+/// credential that is there and unread would leave the unit believing the
+/// store unlocks itself. A credential whose presence cannot be determined is
+/// refused the same way, because ignoring it would be the same belief.
+fn refuse_undeclared_credential(
+    credentials_directory: Option<&std::path::Path>,
+) -> Result<(), DaemonError> {
+    let Some(directory) = credentials_directory else {
+        return Ok(());
+    };
+    let credential = directory.join(crate::store::CREDENTIAL_NAME);
+    match std::fs::symlink_metadata(&credential) {
+        Ok(_) => Err(DaemonError::Startup(
+            DaemonStartupError::UndeclaredStoreCredential { path: credential },
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(DaemonError::Startup(
+            DaemonStartupError::UndeclaredStoreCredential { path: credential },
+        )),
+    }
 }
 
 /// The one readiness line, on stdout, where a launcher reads it. A stdout

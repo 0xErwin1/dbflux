@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use dbflux_ipc::daemon_socket::current_uid;
 
 use super::config::{
-    DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_CONNECTIONS_PER_UID, DaemonMode, DaemonSettings,
-    DaemonStartupError,
+    AutoUnlock, DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_CONNECTIONS_PER_UID, DaemonMode,
+    DaemonSettings, DaemonStartupError,
 };
 use super::{DaemonError, run};
 use crate::args::DaemonArgs;
@@ -43,7 +43,14 @@ impl ConfigFixture {
     }
 
     fn load(&self, body: &str) -> Result<DaemonSettings, DaemonStartupError> {
-        DaemonSettings::load(&self.write(body), &DaemonMode::SocketActivated)
+        // A daemon that is root is refused for its own reason; the
+        // configuration rules under test are about the identities the file
+        // names, so a runner that is root still validates as an ordinary one.
+        let daemon_uid = match current_uid() {
+            0 => 4_000_000,
+            uid => uid,
+        };
+        self.load_for(body, daemon_uid)
     }
 
     /// [`Self::load`] against a fixed daemon uid: the uid rules are about
@@ -587,6 +594,58 @@ fn the_store_path_is_configurable() {
     let settings = fixture.load(&body).expect("a valid configuration");
 
     assert_eq!(settings.store_path(), Path::new("/srv/dbflux/secrets.db"));
+}
+
+// ---------------------------------------------------------------------------
+// Auto-unlock is declared, never inferred (C9', F6)
+// ---------------------------------------------------------------------------
+
+fn valid_body_with(extra: &str) -> String {
+    format!(
+        "{extra}\n{}",
+        valid_config_with_agents(
+            other_uid(current_uid()),
+            &[(other_uid(other_uid(current_uid())), "a")],
+        )
+    )
+}
+
+#[test]
+fn auto_unlock_is_off_unless_the_configuration_declares_it() {
+    let fixture = ConfigFixture::new();
+
+    let settings = fixture
+        .load(&valid_body_with(""))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.auto_unlock(), None);
+}
+
+#[test]
+fn a_declared_physical_tpm_turns_auto_unlock_on() {
+    let fixture = ConfigFixture::new();
+
+    let settings = fixture
+        .load(&valid_body_with("auto_unlock = \"physical-tpm\""))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.auto_unlock(), Some(AutoUnlock::PhysicalTpm));
+}
+
+#[test]
+fn an_auto_unlock_value_the_daemon_does_not_know_is_refused() {
+    let fixture = ConfigFixture::new();
+
+    // A vTPM counts as no TPM (C9'): there is no value that declares one.
+    let error = fixture
+        .load(&valid_body_with("auto_unlock = \"vtpm\""))
+        .expect_err("only a physical TPM is a declaration");
+
+    assert!(
+        matches!(&error, DaemonStartupError::UnknownAutoUnlock { value } if value == "vtpm"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("physical-tpm"), "{error}");
 }
 
 // ---------------------------------------------------------------------------

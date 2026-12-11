@@ -249,7 +249,10 @@ fn a_credential_that_does_not_unlock_refuses_the_daemon_start() {
             "CREDENTIALS_DIRECTORY".to_string(),
             credentials.path().to_string_lossy().into_owned(),
         )],
-        &format!("store_path = \"{}\"\n", store.to_string_lossy()),
+        &format!(
+            "auto_unlock = \"physical-tpm\"\nstore_path = \"{}\"\n",
+            store.to_string_lossy()
+        ),
     );
 
     let status = daemon.wait_for_exit();
@@ -291,12 +294,56 @@ fn a_daemon_that_refuses_startup_fails_the_serving_fixture() {
             "CREDENTIALS_DIRECTORY".to_string(),
             credentials.path().to_string_lossy().into_owned(),
         )],
-        &format!("store_path = \"{}\"\n", store.to_string_lossy()),
+        &format!(
+            "auto_unlock = \"physical-tpm\"\nstore_path = \"{}\"\n",
+            store.to_string_lossy()
+        ),
     );
 
     // Reaching this line means the fixture handed out a daemon that never
     // finished starting; the harness above must have panicked instead.
     panic!("the serving fixture must not return for a refused startup");
+}
+
+#[test]
+fn a_credential_without_the_auto_unlock_declaration_refuses_the_daemon_start() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = store_file_with_entry(scratch.path(), "p-1", "v");
+    // The credential is the right passphrase: the refusal is about the
+    // missing declaration, not about the secret.
+    let credentials = credentials_directory(UNIT_PASSPHRASE);
+    let uid = current_uid();
+
+    let mut daemon = DaemonProcess::start_configured(
+        &[(uid, AGENT_CLIENT_ID)],
+        seed_trusted_client,
+        &[(
+            "CREDENTIALS_DIRECTORY".to_string(),
+            credentials.path().to_string_lossy().into_owned(),
+        )],
+        &format!("store_path = \"{}\"\n", store.to_string_lossy()),
+    );
+
+    let status = daemon.wait_for_exit();
+    assert!(
+        !status.success(),
+        "an undeclared credential refuses startup"
+    );
+    let log = daemon.stderr_log();
+    assert!(
+        log.contains("auto_unlock") && log.contains("physical-tpm"),
+        "the refusal names the declaration that is missing: {log}"
+    );
+    assert!(
+        log.contains("dbflux-store.passphrase"),
+        "the refusal names the credential it found: {log}"
+    );
+    assert!(
+        !daemon.socket_path().exists() && !daemon.operator_socket_path().exists(),
+        "a refused startup leaves no socket behind"
+    );
+    drop(credentials);
+    drop(scratch);
 }
 
 #[test]
@@ -437,7 +484,10 @@ async fn a_daemon_with_the_unit_credential_unlocks_and_resolves_the_entry() {
             "CREDENTIALS_DIRECTORY".to_string(),
             credentials.path().to_string_lossy().into_owned(),
         )],
-        &format!("store_path = \"{}\"\n", store_path.to_string_lossy()),
+        &format!(
+            "auto_unlock = \"physical-tpm\"\nstore_path = \"{}\"\n",
+            store_path.to_string_lossy()
+        ),
     );
 
     // With the store unlocked the password resolves; the connection then fails
@@ -491,7 +541,10 @@ async fn a_profile_with_the_default_ssl_mode_is_refused_by_the_strict_gate_namin
             "CREDENTIALS_DIRECTORY".to_string(),
             credentials.path().to_string_lossy().into_owned(),
         )],
-        &format!("store_path = \"{}\"\n", store_path.to_string_lossy()),
+        &format!(
+            "auto_unlock = \"physical-tpm\"\nstore_path = \"{}\"\n",
+            store_path.to_string_lossy()
+        ),
     );
 
     // The profile never asked to verify the server, so it connects with the
