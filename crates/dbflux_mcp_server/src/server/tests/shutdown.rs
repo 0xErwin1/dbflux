@@ -603,9 +603,9 @@ async fn first_profile_factory_survives_hook_timeout() {
     .await;
     let result =
         DbFluxServer::disconnect_all_with_timeout(state.clone(), Duration::from_secs(1)).await;
-    // Wait for the cancelled hook's blocking task as well, so a delayed
-    // callback cannot hide a call.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait until the cancelled hook's process has ended, so a delayed callback
+    // cannot hide a call.
+    wait_for_hook_processes_to_stop(&trace).await;
     assert_eq!(
         std::fs::read_to_string(trace).expect("hook started"),
         "pre_disconnect\n"

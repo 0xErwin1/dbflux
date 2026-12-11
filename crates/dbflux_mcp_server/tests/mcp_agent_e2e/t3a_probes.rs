@@ -196,11 +196,14 @@ async fn slots_are_released_and_silent_peers_end() {
     );
 }
 
-#[tokio::test]
+/// Runs on paused time over an in-memory stream: the writes are spaced 40ms
+/// apart against a 100ms deadline, which a paused clock advances exactly instead
+/// of sleeping through, so the test cannot be made flaky by a loaded machine.
+#[tokio::test(start_paused = true)]
 async fn one_deadline_is_shared_by_reads_and_writes() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (server_side, mut client_side) = tokio::net::UnixStream::pair().expect("pair");
+    let (server_side, mut client_side) = tokio::io::duplex(64);
     let (read_half, write_half) = tokio::io::split(server_side);
     let deadline = IdleDeadline::new(Duration::from_millis(100));
     let mut reader = IdleTimeout::shared(read_half, deadline.clone());
