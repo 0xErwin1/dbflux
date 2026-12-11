@@ -4,8 +4,12 @@
 
 use super::{NoticeBuffer, PostgresConnectParams, connect_postgres};
 use crate::PostgresDriver;
+use crate::test_peer::HeldPeer;
 use crate::tls::PgTlsFiles;
-use crate::tls::egress::{STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING};
+use crate::tls::egress::{
+    EgressTlsPolicy, SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING,
+    TUNNEL_LOOPBACK_EXCEPTION_SETTING,
+};
 use crate::tls::test_identity::TUNNEL_TEST_CERT_PEM;
 use dbflux_core::{
     ConnectionProfile, DbConfig, DbDriver, DbError, FormValues, SshAuthMethod, SshTunnelConfig,
@@ -41,11 +45,6 @@ impl Drop for Scratch {
             eprintln!("failed to remove {}: {error}", self.0.display());
         }
     }
-}
-
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-    listener.local_addr().expect("bound address").port()
 }
 
 fn strict_form_profile(ssl_mode: &str, host: &str, port: u16) -> ConnectionProfile {
@@ -102,6 +101,7 @@ fn strict_tunnel_profile(
     ssl_mode: &str,
     database_host: &str,
     exception: bool,
+    ssh_port: u16,
 ) -> ConnectionProfile {
     let mut profile = ConnectionProfile::new(
         "egress-tunnel",
@@ -118,7 +118,7 @@ fn strict_tunnel_profile(
             ssl_client_key_path: None,
             ssh_tunnel: Some(SshTunnelConfig {
                 host: "127.0.0.1".to_string(),
-                port: closed_port(),
+                port: ssh_port,
                 user: "tunnel".to_string(),
                 auth_method: SshAuthMethod::Password,
                 ssh_config_host: None,
@@ -151,12 +151,10 @@ fn connect_error(profile: &ConnectionProfile) -> DbError {
 #[test]
 fn strict_egress_refuses_every_non_verify_full_mode_naming_the_mode_and_the_host() {
     let host = "db.internal.example";
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let port = listener.local_addr().expect("addr").port();
+    let peer = HeldPeer::start();
 
     for mode in ["disable", "allow", "prefer", "require", "verify-ca"] {
-        let error = connect_error(&strict_form_profile(mode, host, port));
+        let error = connect_error(&strict_form_profile(mode, host, peer.port()));
         let message = error.to_string();
         assert!(
             message.contains("sslmode=verify-full"),
@@ -172,46 +170,50 @@ fn strict_egress_refuses_every_non_verify_full_mode_naming_the_mode_and_the_host
         );
     }
 
-    assert!(
-        listener.accept().is_err(),
+    assert_eq!(
+        peer.dials(),
+        0,
         "a policy refusal must happen before any TCP connection attempt"
     );
 }
 
 #[test]
 fn strict_egress_accepts_verify_full_and_proceeds_to_the_network() {
+    let peer = HeldPeer::start();
     let error = connect_error(&strict_form_profile(
         "verify-full",
         "127.0.0.1",
-        closed_port(),
+        peer.port(),
     ));
     let message = error.to_string();
     assert!(
         !message.contains("strict egress"),
         "verify-full must pass the policy gate: {message}"
     );
-    assert!(
-        message.contains("Connection refused"),
-        "verify-full must proceed to the socket: {message}"
-    );
+    assert_eq!(peer.dials(), 1, "verify-full must proceed to the socket");
 }
 
 #[test]
 fn strict_egress_uri_refuses_non_verify_full_modes_naming_the_mode() {
-    let port = closed_port();
+    let peer = HeldPeer::start();
     for mode in ["require", "prefer", "disable", "verify-ca"] {
-        let uri = format!("postgresql://user@127.0.0.1:{port}/db?sslmode={mode}");
+        let uri = format!(
+            "postgresql://user@127.0.0.1:{}/db?sslmode={mode}",
+            peer.port()
+        );
         let message = connect_error(&strict_uri_profile(&uri)).to_string();
         assert!(
             message.contains("sslmode=verify-full") && message.contains(&format!("'{mode}'")),
             "{mode} must be refused by the strict policy with the mode named: {message}"
         );
     }
+    assert_eq!(peer.dials(), 0, "a refusal must not dial");
 }
 
 #[test]
 fn strict_egress_uri_names_the_effective_default_when_no_sslmode_is_declared() {
-    let uri = format!("postgresql://user@127.0.0.1:{}/db", closed_port());
+    let peer = HeldPeer::start();
+    let uri = format!("postgresql://user@127.0.0.1:{}/db", peer.port());
     let message = connect_error(&strict_uri_profile(&uri)).to_string();
     assert!(
         message.contains("'prefer'"),
@@ -225,9 +227,10 @@ fn a_uri_with_an_encoded_second_sslmode_is_refused_before_any_connection() {
     // stack performs, so this URI declares the parameter twice: refusing
     // it is what keeps the trailing `disable` from overriding the gate's
     // `verify-full` and connecting in plaintext.
+    let peer = HeldPeer::start();
     let duplicate = format!(
         "postgresql://user@127.0.0.1:{}/db?sslmode=verify-full&%73slmode=disable",
-        closed_port()
+        peer.port()
     );
     for profile in [strict_uri_profile(&duplicate), {
         let mut profile = strict_uri_profile(&duplicate);
@@ -240,6 +243,7 @@ fn a_uri_with_an_encoded_second_sslmode_is_refused_before_any_connection() {
             "the encoded duplicate must refuse with the parameter named: {message}"
         );
     }
+    assert_eq!(peer.dials(), 0, "a refusal must not dial");
 }
 
 #[test]
@@ -248,15 +252,17 @@ fn a_single_encoded_sslmode_stays_valid_and_reaches_the_network() {
     // both must keep working — the gate reads the decoded verify-full, the
     // rewrite maps it for the parser, and the connection proceeds to the
     // socket instead of failing on the encoded spelling.
+    let peer = HeldPeer::start();
     let uri = format!(
         "postgresql://user@127.0.0.1:{}/db?%73slmode=verify-full&%61pplication_name=dbflux",
-        closed_port()
+        peer.port()
     );
     let message = connect_error(&strict_uri_profile(&uri)).to_string();
     assert!(
-        message.contains("Connection refused") && !message.contains("strict egress"),
-        "a single encoded sslmode must pass the gate and reach the socket: {message}"
+        !message.contains("strict egress"),
+        "a single encoded sslmode must pass the gate: {message}"
     );
+    assert_eq!(peer.dials(), 1, "the connection must reach the socket");
 }
 
 #[test]
@@ -265,9 +271,10 @@ fn a_uri_that_declares_sslmode_twice_is_refused_before_any_connection() {
     // would read one occurrence and connection setup the other, letting a
     // weaker mode ride along a stronger one. The refusal must happen
     // before any dial, for strict and non-strict profiles alike.
+    let peer = HeldPeer::start();
     let duplicate = format!(
         "postgresql://user@127.0.0.1:{}/db?sslmode=require&sslmode=verify-full",
-        closed_port()
+        peer.port()
     );
     for profile in [strict_uri_profile(&duplicate), {
         let mut profile = strict_uri_profile(&duplicate);
@@ -280,19 +287,298 @@ fn a_uri_that_declares_sslmode_twice_is_refused_before_any_connection() {
             "the duplicated sslmode must refuse with the parameter named: {message}"
         );
     }
+    assert_eq!(peer.dials(), 0, "a refusal must not dial");
 }
 
 #[test]
 fn strict_egress_uri_accepts_verify_full_and_proceeds_to_the_network() {
+    let peer = HeldPeer::start();
     let uri = format!(
         "postgresql://user@127.0.0.1:{}/db?sslmode=verify-full",
-        closed_port()
+        peer.port()
     );
     let message = connect_error(&strict_uri_profile(&uri)).to_string();
     assert!(
-        message.contains("Connection refused") && !message.contains("strict egress"),
-        "verify-full must pass the policy gate and reach the socket: {message}"
+        !message.contains("strict egress"),
+        "verify-full must pass the policy gate: {message}"
     );
+    assert_eq!(peer.dials(), 1, "the connection must reach the socket");
+}
+
+// ---------------------------------------------------------------------------
+// The gate decides on what the connection stack will run (F4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_password_with_a_query_marker_cannot_downgrade_a_strict_connection() {
+    // The credentials run to the first `@`, so the stack reads the user
+    // `app`, the password `pa?sslmode=verify-full&x=`, and the trailing
+    // `?sslmode=disable` as the real query. A gate that splits at the first
+    // `?` reads the decoy `verify-full` while the stack connects in plaintext.
+    let peer = HeldPeer::start();
+    for scheme in ["postgres", "postgresql"] {
+        let uri = format!(
+            "{scheme}://app:pa?sslmode=verify-full&x=@127.0.0.1:{}/app?sslmode=disable",
+            peer.port()
+        );
+        let message = connect_error(&strict_uri_profile(&uri)).to_string();
+        assert!(
+            message.contains("strict egress") && message.contains("sslmode=verify-full"),
+            "{scheme}: the downgrade must be refused by the strict gate: {message}"
+        );
+        assert!(
+            message.contains("'disable'"),
+            "{scheme}: the refusal must name the mode the stack would run: {message}"
+        );
+    }
+    assert_eq!(peer.dials(), 0, "no plaintext connection may be attempted");
+}
+
+#[test]
+fn a_keyword_string_in_the_uri_field_is_refused_under_strict_egress() {
+    // libpq's keyword form is accepted in the URI field. The stack reads
+    // `sslmode=disable` here; the decoy `?sslmode=verify-full` sits inside
+    // the password value.
+    let peer = HeldPeer::start();
+    let keywords = format!(
+        "host=127.0.0.1 port={} user=app sslmode=disable password=x?sslmode=verify-full&application_name=z",
+        peer.port()
+    );
+    let message = connect_error(&strict_uri_profile(&keywords)).to_string();
+    assert!(
+        message.contains("strict egress")
+            && message.contains("postgres://")
+            && message.contains("postgresql://"),
+        "strict egress must refuse anything that is not a postgres URI: {message}"
+    );
+    assert_eq!(peer.dials(), 0, "no connection may be attempted");
+}
+
+#[test]
+fn a_non_strict_profile_still_accepts_a_keyword_string_in_the_uri_field() {
+    let peer = HeldPeer::start();
+    let keywords = format!(
+        "host=127.0.0.1 port={} user=app sslmode=disable",
+        peer.port()
+    );
+    let mut profile = strict_uri_profile(&keywords);
+    profile.connection_settings = None;
+
+    let message = connect_error(&profile).to_string();
+    assert!(
+        !message.contains("strict egress"),
+        "the desktop default must keep accepting keyword strings: {message}"
+    );
+    assert_eq!(peer.dials(), 1, "the connection must reach the socket");
+}
+
+#[test]
+fn the_gate_agrees_with_the_stack_parse_for_every_accepted_form() {
+    // Every connection string the strict path accepts, built the way the
+    // driver builds it, must be read by the stack's own parser as the TLS
+    // requirement the gate granted: `verify-full` runs as `require` with
+    // the verifying connector. A string the stack reads differently refuses.
+    use crate::tls::egress::enforce_stack_ssl_mode;
+
+    let strict = EgressTlsPolicy {
+        strict: true,
+        ..EgressTlsPolicy::default()
+    };
+
+    let accepted = [
+        "postgresql://app@db.example.com/app?sslmode=require",
+        "postgres://app:secret@db.example.com:6543/app?sslmode=require&application_name=dbflux",
+        "postgresql://app:p%3Fss%40w%26rd@db.example.com/app?sslmode=require",
+        "postgresql://app@db.example.com/app?%73slmode=require",
+        "postgresql://app@db.example.com/app?connect_timeout=5&sslmode=require",
+    ];
+    for uri in accepted {
+        assert_eq!(
+            enforce_stack_ssl_mode(&strict, uri, "require"),
+            Ok(()),
+            "{uri} is read as require by the stack"
+        );
+        let stack_mode = uri
+            .parse::<postgres::Config>()
+            .expect("the accepted form parses")
+            .get_ssl_mode();
+        assert_eq!(stack_mode, postgres::config::SslMode::Require, "{uri}");
+    }
+
+    // The keyword form the driver builds for the form path, with passwords
+    // that try to pass as connection options.
+    for password in [
+        "plain",
+        "pa?sslmode=disable",
+        "x sslmode=disable",
+        "q'uote sslmode=disable",
+        "back\\slash sslmode=disable",
+        "a&b=c@d",
+    ] {
+        let built = super::with_keyword_sslmode(
+            &super::build_keyword_conn_string(
+                "db.example.com",
+                5432,
+                "app",
+                Some(password),
+                "app",
+                None,
+            ),
+            super::parse_pg_sslmode("verify-full"),
+        );
+        assert_eq!(
+            enforce_stack_ssl_mode(&strict, &built, "require"),
+            Ok(()),
+            "the driver's own keyword form must read back as require: {built}"
+        );
+    }
+
+    let refused = [
+        "postgres://app:pa?sslmode=require&x=@db.example.com/app?sslmode=disable",
+        "postgresql://app@db.example.com/app?sslmode=disable",
+        "host=db.example.com user=app sslmode=disable password=x?sslmode=require&application_name=z",
+    ];
+    for uri in refused {
+        assert!(
+            enforce_stack_ssl_mode(&strict, uri, "require").is_err(),
+            "{uri} must be refused: the stack does not run require"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The flags are booleans (F14)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_flags_accept_true_and_false_in_any_case() {
+    let peer = HeldPeer::start();
+    for spelling in ["true", "TRUE", "True", "tRuE"] {
+        let mut profile = strict_form_profile("prefer", "127.0.0.1", peer.port());
+        profile.connection_settings = Some(FormValues::from([(
+            STRICT_EGRESS_TLS_SETTING.to_string(),
+            spelling.to_string(),
+        )]));
+        let message = connect_error(&profile).to_string();
+        assert!(
+            message.contains("strict egress"),
+            "{spelling} must opt in to the strict policy: {message}"
+        );
+    }
+    assert_eq!(peer.dials(), 0, "the strict refusals must not dial");
+
+    for spelling in ["false", "FALSE", "False"] {
+        let mut profile = strict_form_profile("prefer", "127.0.0.1", peer.port());
+        profile.connection_settings = Some(FormValues::from([(
+            STRICT_EGRESS_TLS_SETTING.to_string(),
+            spelling.to_string(),
+        )]));
+        let message = connect_error(&profile).to_string();
+        assert!(
+            !message.contains("strict egress"),
+            "{spelling} must stay non-strict: {message}"
+        );
+    }
+    assert_eq!(peer.dials(), 3, "the non-strict connections must dial");
+}
+
+#[test]
+fn a_flag_that_is_not_a_boolean_refuses_the_connection_naming_the_key_and_the_value() {
+    let peer = HeldPeer::start();
+    for key in [STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING] {
+        for value in ["yes", "1", "on", "", " true", "true ", "ture", "enabled"] {
+            let mut profile = strict_form_profile("verify-full", "127.0.0.1", peer.port());
+            profile.connection_settings =
+                Some(FormValues::from([(key.to_string(), value.to_string())]));
+
+            let message = connect_error(&profile).to_string();
+            assert!(
+                message.contains(&format!("'{key}'")) && message.contains(&format!("'{value}'")),
+                "the refusal must name the key and the value {value:?} of {key}: {message}"
+            );
+            assert!(
+                message.contains("true") && message.contains("false"),
+                "the refusal must say which values are accepted: {message}"
+            );
+        }
+    }
+    assert_eq!(
+        peer.dials(),
+        0,
+        "a malformed flag must refuse before any dial"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The pinned bastion host key (F8 plumbing)
+// ---------------------------------------------------------------------------
+
+const VALID_PIN: &str = "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk";
+
+fn with_pin(mut profile: ConnectionProfile, pin: &str) -> ConnectionProfile {
+    profile
+        .connection_settings
+        .get_or_insert_with(FormValues::default)
+        .insert(SSH_HOST_KEY_PIN_SETTING.to_string(), pin.to_string());
+    profile
+}
+
+#[test]
+fn a_malformed_host_key_pin_refuses_before_any_dial_naming_the_key() {
+    let peer = HeldPeer::start();
+    for pin in [
+        "",
+        "not-a-fingerprint",
+        "SHA256:short",
+        "MD5:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk",
+        "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk=",
+    ] {
+        let profile = with_pin(
+            strict_tunnel_profile("verify-full", "db.internal", false, peer.port()),
+            pin,
+        );
+        let message = connect_error(&profile).to_string();
+        assert!(
+            message.contains(&format!("'{SSH_HOST_KEY_PIN_SETTING}'")),
+            "the refusal must name the key for the pin {pin:?}: {message}"
+        );
+        assert!(
+            message.contains("SHA256:"),
+            "the refusal must say what a pin looks like: {message}"
+        );
+    }
+    assert_eq!(
+        peer.dials(),
+        0,
+        "a malformed pin must refuse before the SSH dial"
+    );
+}
+
+#[test]
+fn a_well_formed_host_key_pin_proceeds_to_the_ssh_dial() {
+    let peer = HeldPeer::start();
+    let profile = with_pin(
+        strict_tunnel_profile("verify-full", "db.internal", false, peer.port()),
+        VALID_PIN,
+    );
+    let message = connect_error(&profile).to_string();
+    assert!(
+        !message.contains(SSH_HOST_KEY_PIN_SETTING) && !message.contains("strict egress"),
+        "a valid pin must pass the policy: {message}"
+    );
+    assert_eq!(peer.dials(), 1, "the connection must reach the SSH server");
+}
+
+#[test]
+fn an_absent_host_key_pin_keeps_the_unpinned_ssh_dial() {
+    let peer = HeldPeer::start();
+    let profile = strict_tunnel_profile("verify-full", "db.internal", false, peer.port());
+    let message = connect_error(&profile).to_string();
+    assert!(
+        !message.contains(SSH_HOST_KEY_PIN_SETTING) && !message.contains("strict egress"),
+        "no pin must keep today's behavior: {message}"
+    );
+    assert_eq!(peer.dials(), 1, "the connection must reach the SSH server");
 }
 
 // ---------------------------------------------------------------------------
@@ -301,33 +587,54 @@ fn strict_egress_uri_accepts_verify_full_and_proceeds_to_the_network() {
 
 #[test]
 fn the_loopback_exception_is_only_taken_when_explicitly_requested() {
+    let peer = HeldPeer::start();
+
     // Not requested: a loopback tunnel target still requires verify-full,
     // and the refusal happens before the SSH tunnel is opened.
-    let error = connect_error(&strict_tunnel_profile("disable", "127.0.0.1", false));
+    let error = connect_error(&strict_tunnel_profile(
+        "disable",
+        "127.0.0.1",
+        false,
+        peer.port(),
+    ));
     let message = error.to_string();
     assert!(
         message.contains("sslmode=verify-full") && message.contains("'disable'"),
         "a loopback target alone must not take the exception: {message}"
     );
-    assert!(
-        !message.contains("Failed to connect to SSH server"),
-        "the policy refusal must happen before the SSH dial: {message}"
+    assert_eq!(
+        peer.dials(),
+        0,
+        "the policy refusal must happen before the SSH dial"
     );
 
     // Requested, tunnel present, loopback target: the profile's mode is
     // honored and the connection proceeds to the SSH dial.
-    let message = connect_error(&strict_tunnel_profile("disable", "127.0.0.1", true)).to_string();
-    assert!(
-        message.contains("Failed to connect to SSH server"),
-        "the explicit exception must let the connection proceed to the SSH dial: {message}"
-    );
+    let message = connect_error(&strict_tunnel_profile(
+        "disable",
+        "127.0.0.1",
+        true,
+        peer.port(),
+    ))
+    .to_string();
     assert!(
         !message.contains("strict egress"),
         "no policy refusal may remain: {message}"
     );
+    assert_eq!(
+        peer.dials(),
+        1,
+        "the explicit exception must let the connection proceed to the SSH dial"
+    );
 
     // Requested but the tunnel target is not the bastion's own loopback.
-    let message = connect_error(&strict_tunnel_profile("prefer", "db.internal", true)).to_string();
+    let message = connect_error(&strict_tunnel_profile(
+        "prefer",
+        "db.internal",
+        true,
+        peer.port(),
+    ))
+    .to_string();
     assert!(
         message.contains("sslmode=verify-full")
             && message.contains("db.internal is not the bastion's own loopback"),
@@ -335,26 +642,40 @@ fn the_loopback_exception_is_only_taken_when_explicitly_requested() {
     );
 
     // Not requested and a non-loopback target: plain refusal.
-    let message = connect_error(&strict_tunnel_profile("prefer", "db.internal", false)).to_string();
+    let message = connect_error(&strict_tunnel_profile(
+        "prefer",
+        "db.internal",
+        false,
+        peer.port(),
+    ))
+    .to_string();
     assert!(
         message.contains("sslmode=verify-full") && message.contains("'prefer'"),
         "a non-loopback target without the exception must refuse: {message}"
     );
+    assert_eq!(peer.dials(), 1, "the refusals must not dial");
 }
 
 #[test]
 fn strict_egress_through_a_tunnel_requires_verify_full_and_proceeds_when_set() {
     // verify-full through a tunnel passes the gate and proceeds to the SSH
-    // dial (which fails here because the tunnel port is closed).
-    let message =
-        connect_error(&strict_tunnel_profile("verify-full", "db.internal", false)).to_string();
-    assert!(
-        message.contains("Failed to connect to SSH server"),
-        "verify-full must pass the policy gate and reach the SSH dial: {message}"
-    );
+    // dial (whose handshake fails here because the peer closes at once).
+    let peer = HeldPeer::start();
+    let message = connect_error(&strict_tunnel_profile(
+        "verify-full",
+        "db.internal",
+        false,
+        peer.port(),
+    ))
+    .to_string();
     assert!(
         !message.contains("strict egress"),
         "no policy refusal may remain: {message}"
+    );
+    assert_eq!(
+        peer.dials(),
+        1,
+        "verify-full must pass the policy gate and reach the SSH dial"
     );
 }
 
@@ -485,7 +806,11 @@ fn verify_full_through_a_tunnel_verifies_the_profile_hostname() {
         tunnel_local_port: Some(port),
     };
 
-    let connected = connect_postgres(&parameters, &NoticeBuffer::default());
+    let connected = connect_postgres(
+        &parameters,
+        &EgressTlsPolicy::default(),
+        &NoticeBuffer::default(),
+    );
     assert!(
         connected.is_ok(),
         "verify-full through a tunnel must verify the profile's hostname: {:?}",
@@ -513,7 +838,11 @@ fn verify_full_without_the_tunnel_seam_still_refuses_a_mismatched_hostname() {
         tunnel_local_port: None,
     };
 
-    let failure = match connect_postgres(&parameters, &NoticeBuffer::default()) {
+    let failure = match connect_postgres(
+        &parameters,
+        &EgressTlsPolicy::default(),
+        &NoticeBuffer::default(),
+    ) {
         Ok(_) => panic!("the certificate is not valid for 127.0.0.1, the control must fail"),
         Err(error) => error.to_string(),
     };
@@ -529,7 +858,8 @@ fn verify_full_without_the_tunnel_seam_still_refuses_a_mismatched_hostname() {
 
 #[test]
 fn a_desktop_profile_without_the_strict_setting_keeps_libpq_semantics() {
-    let mut profile = strict_form_profile("prefer", "127.0.0.1", closed_port());
+    let peer = HeldPeer::start();
+    let mut profile = strict_form_profile("prefer", "127.0.0.1", peer.port());
     profile.connection_settings = None;
 
     let message = connect_error(&profile).to_string();
@@ -538,8 +868,8 @@ fn a_desktop_profile_without_the_strict_setting_keeps_libpq_semantics() {
         "a desktop profile must never hit the strict policy: {message}"
     );
     assert!(
-        message.contains("Connection refused"),
-        "prefer keeps its libpq behavior: {message}"
+        peer.dials() >= 1,
+        "prefer keeps its libpq behavior and dials the host"
     );
 }
 

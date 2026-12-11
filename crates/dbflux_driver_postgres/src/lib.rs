@@ -15,6 +15,8 @@ mod facets;
 pub mod instance_catalog;
 mod plan;
 mod table_views;
+#[cfg(test)]
+mod test_peer;
 mod tls;
 mod vector;
 

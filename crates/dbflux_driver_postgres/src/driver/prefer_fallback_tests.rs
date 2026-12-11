@@ -99,7 +99,11 @@ fn connect_with_prefer(port: u16) -> String {
         tunnel_local_port: None,
     };
 
-    match connect_postgres(&params, &NoticeBuffer::default()) {
+    match connect_postgres(
+        &params,
+        &crate::tls::egress::EgressTlsPolicy::default(),
+        &NoticeBuffer::default(),
+    ) {
         Ok(_) => panic!("the fake server never accepts a login"),
         Err(error) => format!("{error:?}"),
     }
