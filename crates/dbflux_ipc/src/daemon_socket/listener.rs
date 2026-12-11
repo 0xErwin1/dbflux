@@ -163,26 +163,61 @@ impl DaemonListener {
     /// uid is allowlisted (C2', C10'). A refused stream is dropped here, before
     /// any frame is read.
     ///
-    /// `Err(_)` is an accept I/O failure: the accept loop must stop.
+    /// `Err(_)` is an accept I/O failure: the accept loop must stop. A peer whose
+    /// credentials cannot be read is dropped and the next one accepted.
     /// `Ok(AcceptOutcome::Refused(_))` is one peer refused by policy: the accept
     /// loop keeps going.
     pub async fn accept_authorized(
         &self,
         policy: &PeerPolicy,
     ) -> Result<AcceptOutcome, DaemonSocketError> {
-        let (stream, _address) =
-            self.listener
-                .accept()
-                .await
-                .map_err(|source| DaemonSocketError::AcceptFailed {
-                    path: self.socket_path.clone(),
-                    source,
-                })?;
-        let peer = PeerConnection::from_accepted(stream, &self.socket_path)?;
-        match policy.authorize(&self.socket_path, peer.uid()) {
-            Ok(()) => Ok(AcceptOutcome::Authorized(peer)),
-            // `peer` is dropped here, before any frame is read.
-            Err(refusal) => Ok(AcceptOutcome::Refused(refusal)),
+        self.accept_authorized_with(policy, |stream| {
+            stream.peer_cred().map(|credentials| credentials.uid())
+        })
+        .await
+    }
+
+    /// [`Self::accept_authorized`] with the credential read injected, so the
+    /// failure of one connection's read can be exercised.
+    ///
+    /// A connection whose credentials cannot be read cannot be identified, so it
+    /// is dropped unread and the loop accepts the next one: the failure belongs
+    /// to that socket, not to the listener.
+    pub(crate) async fn accept_authorized_with(
+        &self,
+        policy: &PeerPolicy,
+        credentials: impl Fn(&tokio::net::UnixStream) -> io::Result<u32>,
+    ) -> Result<AcceptOutcome, DaemonSocketError> {
+        loop {
+            let (stream, _address) =
+                self.listener
+                    .accept()
+                    .await
+                    .map_err(|source| DaemonSocketError::AcceptFailed {
+                        path: self.socket_path.clone(),
+                        source,
+                    })?;
+            let uid = match credentials(&stream) {
+                Ok(uid) => uid,
+                Err(source) => {
+                    // `stream` is dropped here, before any frame is read.
+                    log::warn!(
+                        "dropped a connection on {} whose peer credentials cannot be read: {}",
+                        self.socket_path.display(),
+                        DaemonSocketError::PeerCredentialsUnavailable {
+                            path: self.socket_path.clone(),
+                            source,
+                        }
+                    );
+                    continue;
+                }
+            };
+            let peer = PeerConnection::from_identified(stream, uid);
+            return match policy.authorize(&self.socket_path, peer.uid()) {
+                Ok(()) => Ok(AcceptOutcome::Authorized(peer)),
+                // `peer` is dropped here, before any frame is read.
+                Err(refusal) => Ok(AcceptOutcome::Refused(refusal)),
+            };
         }
     }
 }
