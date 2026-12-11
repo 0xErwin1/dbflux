@@ -1496,14 +1496,22 @@ impl PostgresDriver {
         let uri = inject_password_into_pg_uri(base_uri, password);
         let uri = with_client_identity(&uri);
 
-        // C1': strict egress applies to URI profiles too — only verify-full
-        // connects, and the bastion-loopback exception can never apply
-        // because a URI profile carries no tunnel.
-        let effective_mode = uri_sslmode_value(&uri).unwrap_or_else(|| "prefer".to_string());
+        // One parse feeds both halves of the connection: the strict egress
+        // gate and the TLS setup consume the same validated `sslmode`
+        // (C1': only verify-full connects, and the bastion-loopback
+        // exception can never apply because a URI profile carries no
+        // tunnel). A duplicated parameter is refused before either runs.
+        let declared_sslmode = uri_sslmode_value(&uri)?;
+        let effective_mode = declared_sslmode
+            .clone()
+            .unwrap_or_else(|| "prefer".to_string());
         enforce_verified_tls(egress_policy, &effective_mode, &pg_uri_host(&uri), false)
             .map_err(DbError::from)?;
 
-        let ssl_mode = parse_pg_uri_sslmode(&uri);
+        let ssl_mode = declared_sslmode
+            .as_deref()
+            .map(parse_pg_sslmode)
+            .unwrap_or(PgSslMode::Prefer);
         let uri = with_protocol_sslmode(&uri);
         let (uri, tls_files) = take_uri_tls_files(&uri);
         let notices = NoticeBuffer::default();
@@ -1722,30 +1730,36 @@ fn is_libpq_sslmode(value: &str) -> bool {
     )
 }
 
-fn parse_pg_uri_sslmode(uri: &str) -> PgSslMode {
+/// The single `sslmode` value a postgres URI's query declares, or `None`
+/// when it declares none. A URI that repeats `sslmode` is refused, the way
+/// libpq refuses a URI parameter given twice: the occurrences can
+/// contradict each other, and picking one silently would let a weaker mode
+/// ride along a stronger one — enforcement and connection setup both
+/// consume this one parsed value, so they can never disagree.
+fn uri_sslmode_value(uri: &str) -> Result<Option<String>, DbError> {
     let Some(query_start) = uri.find('?') else {
-        return PgSslMode::Prefer;
+        return Ok(None);
     };
 
-    let query = &uri[query_start + 1..];
+    let mut declared: Option<String> = None;
+    for pair in uri[query_start + 1..].split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "sslmode" {
+            continue;
+        }
+        if declared.is_some() {
+            return Err(DbError::connection_failed(
+                "the connection URI declares the sslmode parameter more than once; \
+                 remove the duplicate so the connection's TLS mode is unambiguous"
+                    .to_string(),
+            ));
+        }
+        declared = Some(value.to_string());
+    }
 
-    query
-        .split('&')
-        .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == "sslmode"))
-        .map(|(_, value)| parse_pg_sslmode(value))
-        .unwrap_or(PgSslMode::Prefer)
-}
-
-/// The raw `sslmode` query value a libpq URI declares, if any. The last
-/// occurrence wins, as in libpq. Strict egress names this raw value in its
-/// refusal, whatever the driver's own parser would map it to.
-fn uri_sslmode_value(uri: &str) -> Option<String> {
-    let query_start = uri.find('?')?;
-    uri[query_start + 1..]
-        .split('&')
-        .filter_map(|pair| pair.split_once('=').filter(|(key, _)| *key == "sslmode"))
-        .next_back()
-        .map(|(_, value)| value.to_string())
+    Ok(declared)
 }
 
 /// The host a postgres URI names, for error messages: the authority between
@@ -7342,11 +7356,11 @@ mod tests {
         decode_numeric, decode_pgvector_halfvec, decode_pgvector_sparsevec, decode_pgvector_vector,
         decode_tsquery, decode_tsvector, decoded_to_value, format_pgvector_dense,
         format_pgvector_float4, format_pgvector_sparse, inject_password_into_pg_uri,
-        naive_timestamp_to_value, numeric_array_to_value, parse_pg_sslmode, parse_pg_uri_sslmode,
-        pg_date_to_value, pg_timestamp_to_value, pgvector_array_decode_to_value,
-        pgvector_array_values_to_value, plan_postgres_semantic_request, prokind_to_routine_kind,
-        text_search_array_values_to_value, undecodable_to_value, unsupported_type_names,
-        with_client_identity, with_keyword_sslmode, with_protocol_sslmode,
+        naive_timestamp_to_value, numeric_array_to_value, parse_pg_sslmode, pg_date_to_value,
+        pg_timestamp_to_value, pgvector_array_decode_to_value, pgvector_array_values_to_value,
+        plan_postgres_semantic_request, prokind_to_routine_kind, text_search_array_values_to_value,
+        undecodable_to_value, unsupported_type_names, uri_sslmode_value, with_client_identity,
+        with_keyword_sslmode, with_protocol_sslmode,
     };
     use super::{PgSystemInteger, PgTid, system_integer_value};
     use dbflux_core::{
@@ -8824,26 +8838,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_pg_uri_sslmode_uses_reasonable_defaults() {
+    fn uri_sslmode_value_returns_the_single_declared_mode() {
         assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app"),
-            PgSslMode::Prefer
+            uri_sslmode_value("postgresql://localhost:5432/app").expect("no query declares none"),
+            None
         );
-        assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=disable"),
-            PgSslMode::Disable
-        );
-        assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=require"),
-            PgSslMode::Require
-        );
-        assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=verify-full"),
-            PgSslMode::VerifyFull
-        );
-        assert_eq!(
-            parse_pg_uri_sslmode("postgresql://localhost:5432/app?sslmode=verify-ca"),
-            PgSslMode::VerifyCa
+        for (uri, expected) in [
+            ("postgresql://h/db?sslmode=disable", "disable"),
+            ("postgresql://h/db?sslmode=require", "require"),
+            ("postgresql://h/db?sslmode=verify-full", "verify-full"),
+            ("postgresql://h/db?sslmode=verify-ca", "verify-ca"),
+        ] {
+            assert_eq!(
+                uri_sslmode_value(uri).expect("a single sslmode parses"),
+                Some(expected.to_string()),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn uri_sslmode_value_refuses_a_duplicated_parameter() {
+        let error = uri_sslmode_value("postgresql://h/db?sslmode=require&sslmode=verify-full")
+            .expect_err("a duplicated sslmode must refuse the connection");
+        assert!(
+            error.to_string().contains("more than once"),
+            "the refusal must name the duplicated parameter: {error}"
         );
     }
 

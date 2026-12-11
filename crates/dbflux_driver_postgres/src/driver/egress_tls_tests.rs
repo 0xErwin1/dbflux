@@ -48,7 +48,6 @@ fn closed_port() -> u16 {
     listener.local_addr().expect("bound address").port()
 }
 
-/// A profile over the keyword/value form path with the strict egress setting.
 fn strict_form_profile(ssl_mode: &str, host: &str, port: u16) -> ConnectionProfile {
     let mut profile = ConnectionProfile::new(
         "egress",
@@ -99,15 +98,17 @@ fn strict_uri_profile(uri: &str) -> ConnectionProfile {
     profile
 }
 
-/// A strict profile whose connection goes through an SSH tunnel, with an
-/// optional bastion-loopback exception request.
-fn strict_tunnel_profile(ssl_mode: &str, db_host: &str, exception: bool) -> ConnectionProfile {
+fn strict_tunnel_profile(
+    ssl_mode: &str,
+    database_host: &str,
+    exception: bool,
+) -> ConnectionProfile {
     let mut profile = ConnectionProfile::new(
         "egress-tunnel",
         DbConfig::Postgres {
             use_uri: false,
             uri: None,
-            host: db_host.to_string(),
+            host: database_host.to_string(),
             port: 5432,
             user: "testuser".to_string(),
             database: "testdb".to_string(),
@@ -219,6 +220,29 @@ fn strict_egress_uri_names_the_effective_default_when_no_sslmode_is_declared() {
 }
 
 #[test]
+fn a_uri_that_declares_sslmode_twice_is_refused_before_any_connection() {
+    // A duplicated sslmode is ambiguous: without this refusal the gate
+    // would read one occurrence and connection setup the other, letting a
+    // weaker mode ride along a stronger one. The refusal must happen
+    // before any dial, for strict and non-strict profiles alike.
+    let duplicate = format!(
+        "postgresql://user@127.0.0.1:{}/db?sslmode=require&sslmode=verify-full",
+        closed_port()
+    );
+    for profile in [strict_uri_profile(&duplicate), {
+        let mut profile = strict_uri_profile(&duplicate);
+        profile.connection_settings = None;
+        profile
+    }] {
+        let message = connect_error(&profile).to_string();
+        assert!(
+            message.contains("sslmode") && message.contains("more than once"),
+            "the duplicated sslmode must refuse with the parameter named: {message}"
+        );
+    }
+}
+
+#[test]
 fn strict_egress_uri_accepts_verify_full_and_proceeds_to_the_network() {
     let uri = format!(
         "postgresql://user@127.0.0.1:{}/db?sslmode=verify-full",
@@ -299,8 +323,8 @@ fn strict_egress_through_a_tunnel_requires_verify_full_and_proceeds_when_set() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tunnel_conn_string_dials_loopback_while_the_host_names_the_database() {
-    let conn_string = super::build_keyword_conn_string(
+fn tunnel_connection_string_dials_loopback_while_the_host_names_the_database() {
+    let connection_string = super::build_keyword_conn_string(
         "db.internal.example",
         5432,
         "app",
@@ -310,19 +334,19 @@ fn tunnel_conn_string_dials_loopback_while_the_host_names_the_database() {
     );
 
     assert!(
-        conn_string.contains("host=db.internal.example"),
-        "the TLS server name must be the profile's host: {conn_string}"
+        connection_string.contains("host=db.internal.example"),
+        "the TLS server name must be the profile's host: {connection_string}"
     );
     assert!(
-        conn_string.contains("hostaddr=127.0.0.1"),
-        "the socket address must be the tunnel's loopback listener: {conn_string}"
+        connection_string.contains("hostaddr=127.0.0.1"),
+        "the socket address must be the tunnel's loopback listener: {connection_string}"
     );
     assert!(
-        conn_string.contains("port=49152"),
-        "the dial port must be the tunnel's local port: {conn_string}"
+        connection_string.contains("port=49152"),
+        "the dial port must be the tunnel's local port: {connection_string}"
     );
 
-    let config: postgres::Config = conn_string
+    let config: postgres::Config = connection_string
         .parse()
         .expect("the tunneled conn string must parse");
     assert_eq!(
@@ -388,8 +412,15 @@ fn spawn_tls_server() -> u16 {
             .expect("auth ok");
         session.flush().expect("flush");
         // Hold the session open until the client finishes the exchange.
+        // Every outcome of this one-byte read only tells the harness the
+        // client is gone: a byte it sent after the exchange, the clean EOF
+        // of a closing client, or the abrupt close a dropped client
+        // produces — none of them is a failure of the harness.
         let mut sink = [0; 1];
-        let _ = session.read(&mut sink);
+        match session.read_exact(&mut sink) {
+            Ok(()) => {}
+            Err(_client_went_away) => {}
+        }
     });
 
     port
@@ -403,7 +434,7 @@ fn verify_full_through_a_tunnel_verifies_the_profile_hostname() {
 
     // The connection dials 127.0.0.1:<tunnel port> (what an SSH tunnel
     // exposes) while TLS must verify `db.tunnel.test` — the profile's host.
-    let params = PostgresConnectParams {
+    let parameters = PostgresConnectParams {
         host: TUNNEL_TEST_HOST,
         port: 5432,
         user: "app",
@@ -414,7 +445,7 @@ fn verify_full_through_a_tunnel_verifies_the_profile_hostname() {
         tunnel_local_port: Some(port),
     };
 
-    let connected = connect_postgres(&params, &NoticeBuffer::default());
+    let connected = connect_postgres(&parameters, &NoticeBuffer::default());
     assert!(
         connected.is_ok(),
         "verify-full through a tunnel must verify the profile's hostname: {:?}",
@@ -431,7 +462,7 @@ fn verify_full_without_the_tunnel_seam_still_refuses_a_mismatched_hostname() {
     // Control: dialing the same server with the loopback name — no tunnel
     // seam — must fail the hostname check, proving the test above verifies
     // the profile's host and not whatever the socket dialed.
-    let params = PostgresConnectParams {
+    let parameters = PostgresConnectParams {
         host: "127.0.0.1",
         port,
         user: "app",
@@ -442,7 +473,7 @@ fn verify_full_without_the_tunnel_seam_still_refuses_a_mismatched_hostname() {
         tunnel_local_port: None,
     };
 
-    let failure = match connect_postgres(&params, &NoticeBuffer::default()) {
+    let failure = match connect_postgres(&parameters, &NoticeBuffer::default()) {
         Ok(_) => panic!("the certificate is not valid for 127.0.0.1, the control must fail"),
         Err(error) => error.to_string(),
     };
@@ -473,12 +504,12 @@ fn a_desktop_profile_without_the_strict_setting_keeps_libpq_semantics() {
 }
 
 #[test]
-fn a_direct_conn_string_without_a_tunnel_dials_the_host_and_port_as_before() {
-    let conn_string =
+fn a_direct_connection_string_without_a_tunnel_dials_the_host_and_port_as_before() {
+    let connection_string =
         super::build_keyword_conn_string("127.0.0.1", 5432, "testuser", None, "testdb", None);
 
     assert_eq!(
-        conn_string,
+        connection_string,
         "host=127.0.0.1 port=5432 user=testuser dbname=testdb connect_timeout=30"
     );
 }
