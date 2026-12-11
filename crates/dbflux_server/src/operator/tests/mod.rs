@@ -7,6 +7,7 @@ mod audit;
 mod copy;
 mod limits;
 mod policy;
+mod profile_copy;
 mod transport;
 mod unlock;
 

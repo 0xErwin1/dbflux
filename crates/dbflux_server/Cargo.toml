@@ -19,6 +19,9 @@ path = "src/main.rs"
 clap.workspace = true
 dbflux_ipc.workspace = true
 dbflux_mcp_server.workspace = true
+# The approval decision's store half and its audit half are separate calls, so
+# the operator channel can fail a decision whose audit row was not written.
+dbflux_mcp.workspace = true
 dbflux_core.workspace = true
 # The startup credential-path check mirrors the reader's `~/` expansion, so
 # both agree on which file refs resolve.

@@ -1,12 +1,16 @@
 //! Approvals and the audit trail: what the operator decides about the
 //! executions agents queued, and what it reads back (C11).
 
+use std::sync::Arc;
+
 use dbflux_audit::query::AuditQueryFilter;
 use dbflux_core::observability::EventOrigin;
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{AuditEventSummary, MAX_AUDIT_EVENTS, PendingApprovalSummary};
 
-use super::audit::operator_actor;
+use dbflux_mcp::PendingDecision as McpDecision;
+
+use super::audit::{self, operator_actor};
 use super::{ChannelError, OperatorServer};
 
 /// What the operator decided about one pending execution: the decision is its
@@ -14,6 +18,14 @@ use super::{ChannelError, OperatorServer};
 pub(super) enum PendingDecision {
     Approve,
     Reject { reason: Option<String> },
+}
+
+/// Which half of a decision failed.
+enum DecisionFailure {
+    /// The approval store refused or could not take the decision.
+    NotDecided(dbflux_mcp::GovernanceError),
+    /// The decision was taken and its audit row was not written.
+    NotAudited(String),
 }
 
 impl OperatorServer {
@@ -39,10 +51,16 @@ impl OperatorServer {
             .collect())
     }
 
-    /// Approves or rejects one pending execution through the runtime, which
-    /// writes the decision's own audit row naming the operator as the
-    /// approver (C11). The decision is its own fact: a rejection without a
-    /// reason is a rejection, never an approval with no comment.
+    /// Approves or rejects one pending execution. The decision is written to
+    /// the approval store first, and the audit row naming the operator as the
+    /// approver is written next (C11): a row that cannot be written within its
+    /// bound reports the decision as failed with `audit_unavailable`, saying
+    /// that the decision itself was already applied — the store has no way to
+    /// take a decision back, so the reply tells the operator the truth instead
+    /// of leaving them to approve twice.
+    ///
+    /// The decision is its own fact: a rejection without a reason is a
+    /// rejection, never an approval with no comment.
     pub(super) async fn decide_execution(
         &self,
         uid: u32,
@@ -50,25 +68,59 @@ impl OperatorServer {
         decision: PendingDecision,
     ) -> Result<String, ChannelError> {
         let approver = operator_actor(uid);
-        let mut runtime = self.state.runtime.write().await;
-        let outcome = match decision {
-            PendingDecision::Approve => runtime
-                .approve_pending_execution_with_origin_mut(
-                    pending_id,
-                    &approver,
-                    EventOrigin::local(),
-                )
-                .map_err(|error| governance_error(pending_id, error))?,
-            PendingDecision::Reject { reason } => runtime
-                .reject_pending_execution_with_origin_mut(
-                    pending_id,
-                    &approver,
-                    reason.as_deref(),
-                    EventOrigin::local(),
-                )
-                .map_err(|error| governance_error(pending_id, error))?,
+        let request = match decision {
+            PendingDecision::Approve => McpDecision::Approve {
+                pending_id: pending_id.to_string(),
+                approver_actor_id: approver,
+                origin: EventOrigin::local(),
+            },
+            PendingDecision::Reject { reason } => McpDecision::Reject {
+                pending_id: pending_id.to_string(),
+                rejector_actor_id: approver,
+                reason,
+                origin: EventOrigin::local(),
+            },
         };
-        Ok(outcome.status)
+
+        let mut runtime = Arc::clone(&self.state.runtime).write_owned().await;
+        let queue = runtime.pending_queue();
+        let decided = tokio::time::timeout(
+            audit::AUDIT_WRITE_BOUND,
+            tokio::task::spawn_blocking(move || {
+                let decided = queue.decide(request).map_err(DecisionFailure::NotDecided)?;
+                runtime
+                    .record_decision(decided)
+                    .map(|outcome| outcome.status)
+                    .map_err(|error| DecisionFailure::NotAudited(error.to_string()))
+            }),
+        )
+        .await;
+
+        match decided {
+            Ok(Ok(Ok(status))) => Ok(status),
+            Ok(Ok(Err(DecisionFailure::NotDecided(error)))) => {
+                Err(governance_error(pending_id, error))
+            }
+            Ok(Ok(Err(DecisionFailure::NotAudited(reason)))) => Err(ChannelError::new(
+                error_code::AUDIT_UNAVAILABLE,
+                format!(
+                    "the decision on {pending_id} was applied but its audit row could not be \
+                     written, so it is reported as failed: {reason}"
+                ),
+            )),
+            Ok(Err(join_error)) => Err(ChannelError::new(
+                error_code::INTERNAL,
+                join_error.to_string(),
+            )),
+            Err(_) => Err(ChannelError::new(
+                error_code::AUDIT_UNAVAILABLE,
+                format!(
+                    "the decision on {pending_id} did not finish within {} ms; it may or may \
+                     not have been applied and recorded, so it is reported as failed",
+                    audit::AUDIT_WRITE_BOUND.as_millis()
+                ),
+            )),
+        }
     }
 
     pub(super) async fn read_audit(

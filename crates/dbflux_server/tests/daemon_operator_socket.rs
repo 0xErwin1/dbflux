@@ -1884,6 +1884,101 @@ fn an_unlock_whose_audit_row_cannot_be_written_fails_and_leaves_the_store_locked
     assert_eq!(answer["type"], "store_unlocked", "{raw}");
 }
 
+#[test]
+fn a_copy_refused_for_a_locked_or_missing_store_is_audited_like_any_other_refusal() {
+    // Locked: the store exists and nothing unlocked it.
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let store_path = empty_store_file(scratch.path());
+    let daemon = start_operator(
+        |_| {},
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = copy(&mut client, &desktop_postgres(Some("verify-full")));
+    assert_eq!(answer["code"], "secrets_locked", "{raw}");
+    let refused = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_copy_profile")
+            && event.error_code.as_deref() == Some("secrets_locked")
+    });
+    assert_eq!(refused.len(), 1, "the locked refusal is one audit row");
+
+    // Missing: there is no store file at all.
+    let missing = start_operator(|_| {}, "");
+    let (mut client, _) = OperatorClient::connect(&missing.operator_socket_path());
+    let (answer, raw) = copy(&mut client, &desktop_postgres(Some("verify-full")));
+    assert_eq!(answer["code"], "store_not_initialized", "{raw}");
+    let refused = wait_for_audit(&missing, 1, |event| {
+        event.action.as_deref() == Some("operator_copy_profile")
+            && event.error_code.as_deref() == Some("store_not_initialized")
+    });
+    assert_eq!(
+        refused.len(),
+        1,
+        "the missing-store refusal is one audit row"
+    );
+}
+
+#[test]
+fn a_copy_whose_audit_row_cannot_be_written_fails_and_is_rolled_back() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+    let store_path = scratch.path().join("store.db");
+    let empty_store_len = std::fs::metadata(&store_path)
+        .expect("the store file")
+        .len();
+    block_audit_rows(&daemon, "operator_copy_profile");
+
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_postgres(Some("verify-full")))
+            .expect("serialize the profile"),
+        "secrets": [{"field": "password", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+    }));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "audit_unavailable", "{raw}");
+
+    // Nothing of the copy stands: not in the live registry, not in the
+    // daemon's database, and not in the store.
+    let (answer, raw) = client.request(json!({"op": "list_profiles"}));
+    assert_eq!(answer["profiles"], json!([]), "{raw}");
+    let stored =
+        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+            &daemon.database_path(),
+        )
+        .expect("open the daemon's profile repository")
+        .all()
+        .expect("read the stored profiles");
+    assert!(stored.is_empty(), "no profile row survives: {stored:?}");
+    assert_eq!(
+        std::fs::metadata(&store_path)
+            .expect("the store file")
+            .len(),
+        empty_store_len,
+        "the copied secret left the store"
+    );
+}
+
+#[test]
+fn a_decision_whose_audit_row_cannot_be_written_is_reported_failed() {
+    for (op, action) in [
+        ("approve_execution", "mcp_approve_execution"),
+        ("reject_execution", "mcp_reject_execution"),
+    ] {
+        let mut pending_id = String::new();
+        let daemon = start_operator(
+            |runtime| pending_id = seed_pending(runtime, "delete_records"),
+            "",
+        );
+        let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+        block_audit_rows(&daemon, action);
+
+        let (answer, raw) = client.request(json!({"op": op, "pending_id": pending_id}));
+        assert_eq!(answer["type"], "error", "{op}: {raw}");
+        assert_eq!(answer["code"], "audit_unavailable", "{op}: {raw}");
+    }
+}
+
 /// A store file with one planted secret entry bound to `profile_id`, started
 /// locked (no unit credential ever unlocks it).
 fn store_file_with_entry(
