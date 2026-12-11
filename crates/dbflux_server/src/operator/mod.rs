@@ -36,6 +36,7 @@ mod connect;
 mod copy;
 mod dispatch;
 mod governance;
+mod limits;
 mod listing;
 mod policy;
 mod profile_copy;
@@ -60,6 +61,9 @@ use dbflux_mcp_server::daemon::IdleTimeout;
 use tokio::io::WriteHalf;
 use tokio::net::UnixStream;
 
+pub use limits::{
+    MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID, REQUEST_BURST, REQUESTS_PER_SECOND,
+};
 pub use server::OperatorServer;
 
 /// How many rows one statement may return; a larger request is clamped.

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{
@@ -13,11 +14,12 @@ use dbflux_ipc::daemon_socket::{
 use tokio::io::AsyncRead;
 
 use super::governance::PendingDecision;
+use super::limits::{REQUEST_BURST, REQUESTS_PER_SECOND};
 use super::tasks::StatementTasks;
 use super::transport::FrameReader;
 use super::{
     ChannelError, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter,
-    send,
+    lock_or_recover, send,
 };
 
 /// What one connection's statements need from it: where replies go, which
@@ -63,6 +65,25 @@ impl OperatorServer {
             };
 
             let id = request.id;
+            if !matches!(request.op, OperatorOp::Hello { .. })
+                && let Err(wait) = self.take_request_token(identity.uid)
+            {
+                let limited = OperatorResponse::error(
+                    id,
+                    error_code::RATE_LIMITED,
+                    format!(
+                        "uid {} is sending requests faster than {REQUESTS_PER_SECOND} per \
+                         second (after a burst of {REQUEST_BURST}); the request was not run, \
+                         retry in {} ms",
+                        identity.uid,
+                        wait.as_millis().max(1)
+                    ),
+                );
+                if !send(writer, limited).await {
+                    break;
+                }
+                continue;
+            }
             let keep_going = match request.op {
                 OperatorOp::Hello {
                     protocol_version,
@@ -101,6 +122,16 @@ impl OperatorServer {
             if !keep_going {
                 break;
             }
+        }
+    }
+
+    /// Takes one request token for `uid`; `Err` is how long until it has one.
+    fn take_request_token(&self, uid: u32) -> Result<(), Duration> {
+        let mut rates = lock_or_recover(&self.request_rates);
+        if rates.try_take(uid, Instant::now()) {
+            Ok(())
+        } else {
+            Err(rates.retry_after(uid))
         }
     }
 

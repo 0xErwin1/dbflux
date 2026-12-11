@@ -1198,6 +1198,129 @@ fn a_loaded_profile_of_a_driver_without_a_strict_gate_refuses_its_session() {
 }
 
 // ---------------------------------------------------------------------------
+// Sessions and requests are bounded (C11, F10)
+// ---------------------------------------------------------------------------
+
+fn open_session_answer(client: &mut OperatorClient, profile_id: &str) -> (Value, String) {
+    client.request(json!({"op": "open_session", "profile_id": profile_id}))
+}
+
+#[test]
+fn a_connection_and_a_uid_cannot_hold_sessions_without_limit() {
+    use dbflux_server::operator::{MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID};
+
+    let mut profile_id = String::new();
+    let daemon = start_operator(
+        |runtime| {
+            profile_id = seed_profile(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "cursor",
+                false,
+                None,
+                None,
+                None,
+            );
+        },
+        "",
+    );
+
+    // One connection holds its allowance, and the next open is refused.
+    let (mut first, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let mut held = Vec::new();
+    for _ in 0..MAX_SESSIONS_PER_CONNECTION {
+        held.push(first.open_session(&profile_id));
+    }
+    let (answer, raw) = open_session_answer(&mut first, &profile_id);
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "too_many_sessions", "{raw}");
+
+    // Closing one frees one: the cap counts what is open, not what was opened.
+    let (answer, raw) = first.request(json!({"op": "close_session", "session_id": held[0]}));
+    assert_eq!(answer["type"], "session_closed", "{raw}");
+    held[0] = first.open_session(&profile_id);
+
+    // Another connection of the same uid takes the rest of the uid's
+    // allowance, and then the uid is out of sessions on every connection.
+    let (mut second, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let remaining = MAX_SESSIONS_PER_UID - MAX_SESSIONS_PER_CONNECTION;
+    assert!(
+        remaining <= MAX_SESSIONS_PER_CONNECTION,
+        "the second connection can hold what is left of the uid's allowance"
+    );
+    for _ in 0..remaining {
+        second.open_session(&profile_id);
+    }
+    let (mut third, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = open_session_answer(&mut third, &profile_id);
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "too_many_sessions", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("uid"),
+        "the refusal names the uid's cap: {raw}"
+    );
+
+    // A closed session frees the uid's allowance for any of its connections.
+    let (answer, raw) = first.request(json!({"op": "close_session", "session_id": held[1]}));
+    assert_eq!(answer["type"], "session_closed", "{raw}");
+    third.open_session(&profile_id);
+}
+
+#[test]
+fn a_uid_that_sends_requests_faster_than_the_rate_limit_is_answered_rate_limited() {
+    use dbflux_server::operator::REQUEST_BURST;
+
+    let daemon = start_operator(|_| {}, "");
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    // Far more requests than the burst, pipelined: the daemon reads them
+    // faster than the bucket refills.
+    let total = u64::from(REQUEST_BURST) + 200;
+    for number in 1..=total {
+        client.frame(json!({"op": "list_profiles"}), number + 1, number);
+    }
+    let mut served = 0u64;
+    let mut limited = 0u64;
+    for number in 1..=total {
+        let (answer, raw) = client.read_answer(number + 1);
+        match answer["type"].as_str() {
+            Some("profiles") => served += 1,
+            Some("error") => {
+                assert_eq!(answer["code"], "rate_limited", "{raw}");
+                limited += 1;
+            }
+            other => panic!("unexpected answer {other:?}: {raw}"),
+        }
+    }
+    assert!(
+        served >= u64::from(REQUEST_BURST),
+        "the burst is served: {served}"
+    );
+    assert!(
+        limited >= 1,
+        "requests past the burst are limited: {limited}"
+    );
+
+    // The refusal is a reply, not a disconnect: the connection still works
+    // once the bucket has refilled a token. The frames above were numbered by
+    // hand, so the client's counters continue after them.
+    client.next_id = total + 2;
+    client.next_sequence = total + 1;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (answer, raw) = client.request(json!({"op": "list_profiles"}));
+        if answer["type"] == "profiles" {
+            break;
+        }
+        assert_eq!(answer["code"], "rate_limited", "{raw}");
+        assert!(Instant::now() < deadline, "the bucket refills");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Copying a profile (C5, C1, M7)
 // ---------------------------------------------------------------------------
 

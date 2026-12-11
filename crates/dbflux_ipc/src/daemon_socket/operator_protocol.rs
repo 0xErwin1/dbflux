@@ -409,6 +409,12 @@ pub mod error_code {
     /// The connection already has its allowance of statements in flight; the
     /// reader stays open, and the statement is refused without a task.
     pub const TOO_MANY_STATEMENTS: &str = "too_many_statements";
+    /// The connection, or the operator uid across its connections, already
+    /// has its allowance of open sessions; close one before opening another.
+    pub const TOO_MANY_SESSIONS: &str = "too_many_sessions";
+    /// The operator uid sent requests faster than the channel's rate limit
+    /// allows; the request was not run and the connection stays open.
+    pub const RATE_LIMITED: &str = "rate_limited";
     pub const INTERNAL: &str = "internal";
 }
 

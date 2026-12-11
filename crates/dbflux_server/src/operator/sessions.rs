@@ -12,6 +12,7 @@ use dbflux_ipc::daemon_socket::error_code;
 use uuid::Uuid;
 
 use super::connect::connect_profile;
+use super::limits::{MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID};
 use super::{ChannelError, ConnectionIdentity, OperatorServer, lock_or_recover};
 
 /// One open operator session: the profile it runs against and, from its first
@@ -21,6 +22,8 @@ pub(super) struct OperatorSession {
     /// The protocol connection that opened it; sessions are that connection's
     /// own and no other connection can reach them.
     pub(super) owner: u64,
+    /// The operator uid that opened it, for the per-uid session cap.
+    pub(super) uid: u32,
     pub(super) connection: tokio::sync::Mutex<Option<Arc<dyn Connection>>>,
     /// How many of this session's statements are in flight: a cancel reports
     /// the statement's own state — idle, starting, dispatched — instead of
@@ -89,10 +92,15 @@ impl OperatorServer {
         let session = Arc::new(OperatorSession {
             profile_id: profile_id.to_string(),
             owner: identity.connection_id,
+            uid: identity.uid,
             connection: tokio::sync::Mutex::new(None),
             in_flight: AtomicUsize::new(0),
         });
-        lock_or_recover(&self.sessions).insert(session_id.clone(), session);
+        // The caps are checked and the session inserted under one lock, so
+        // two opens racing for the last slot cannot both take it.
+        let mut sessions = lock_or_recover(&self.sessions);
+        refuse_session_over_cap(&sessions, identity)?;
+        sessions.insert(session_id.clone(), session);
         Ok(session_id)
     }
 
@@ -267,6 +275,42 @@ impl OperatorServer {
         *slot = Some(Arc::clone(&connection));
         Ok(connection)
     }
+}
+
+/// Refuses a new session when its connection or its uid already holds the
+/// allowance (C11).
+fn refuse_session_over_cap(
+    sessions: &std::collections::HashMap<String, Arc<OperatorSession>>,
+    identity: ConnectionIdentity,
+) -> Result<(), ChannelError> {
+    let on_connection = sessions
+        .values()
+        .filter(|session| session.owner == identity.connection_id)
+        .count();
+    if on_connection >= MAX_SESSIONS_PER_CONNECTION {
+        return Err(ChannelError::new(
+            error_code::TOO_MANY_SESSIONS,
+            format!(
+                "this connection already holds {MAX_SESSIONS_PER_CONNECTION} sessions; close \
+                 one before opening another"
+            ),
+        ));
+    }
+    let for_uid = sessions
+        .values()
+        .filter(|session| session.uid == identity.uid)
+        .count();
+    if for_uid >= MAX_SESSIONS_PER_UID {
+        return Err(ChannelError::new(
+            error_code::TOO_MANY_SESSIONS,
+            format!(
+                "uid {} already holds {MAX_SESSIONS_PER_UID} sessions across its connections; \
+                 close one before opening another",
+                identity.uid
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A profile whose driver cannot verify TLS to its database is not served
