@@ -29,6 +29,18 @@ Base de datos relacional open-source popular.
   personalizada reemplaza el trust store del sistema en los modos que verifican,
   y un certificado de cliente + clave habilita mutual TLS. Usa el backend
   `rustls`/`aws-lc-rs`.
+- TLS egress estricto (C1', headless/daemon): un perfil cuya configuración de conexión lleva
+ `egress_tls = "true"` solo se conecta con `VERIFY_IDENTITY`; cualquier otro modo — incluidos los
+ que aceptan certificados inválidos (`PREFERRED`, `REQUIRED`, valores desconocidos), `DISABLED` y
+ `VERIFY_CA` — se rechaza antes de cualquier intento de conexión con un error que nombra el modo
+ y el host, tanto en la ruta del formulario como en la del túnel. Un perfil URI se rechaza
+ directamente, porque una URI de mysql no puede llevar configuración de TLS en este driver. La
+ única excepción es el loopback del bastion: con `egress_tunnel_loopback = "true"` establecido,
+ un perfil con túnel SSH cuyo destino de base de datos es el propio loopback del bastion
+ (`127.0.0.1`, `::1` o `localhost`) respeta el modo configurado, porque no queda ningún salto de
+ red sin cifrar después del canal SSH. Las claves se re-exportan como
+ `STRICT_EGRESS_TLS_SETTING` y `TUNNEL_LOOPBACK_EXCEPTION_SETTING`; el formulario de conexión del
+ escritorio nunca las establece, así que el valor por defecto del escritorio no cambia.
 - Soporta cancelación de queries a través de un camino de cancelación dedicado
   (flujo `KILL QUERY`).
 - Incluye generación de SQL/código para CRUD, índices, foreign keys, y
@@ -126,6 +138,22 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 
 ## Limitaciones
 
+- TLS egress estricto a través de un túnel SSH: el cliente MySQL deriva el nombre del servidor TLS
+ de la dirección a la que se conecta, así que `VERIFY_IDENTITY` a través de un túnel verifica el
+ listener de loopback del túnel (`127.0.0.1`), no el nombre del host de la base de datos del
+ perfil; el certificado del servidor tendría que cubrir el nombre del loopback. La excepción de
+ loopback del bastion es la configuración de túnel soportada. A diferencia del driver de
+ PostgreSQL, no existe una costura de nombre de servidor (el `SslOpts` del crate `mysql` no
+ expone ninguna forma de sobrescribirlo).
+- El TLS egress estricto sigue aplicándose a un perfil redirigido por proxy, pero la identidad del
+ nombre del host se pierde: `redirect_to_tunnel` (dbflux_core) sobrescribe el host y el puerto del
+ perfil con el destino de la redirección mientras conserva la configuración de conexión del
+ perfil, así que la puerta estricta sigue ejecutándose y rechaza un modo débil — pero
+ `VERIFY_IDENTITY` entonces verifica la dirección que la redirección marcó (`127.0.0.1`), no el
+ nombre del host original de la base de datos del perfil, así que el certificado del servidor
+ tendría que cubrir esa dirección. El TLS egress estricto se aplica igual en conexiones directas,
+ por túnel SSH y redirigidas; solo la verificación de identidad del nombre del host original se
+ pierde en una redirección.
 - Una inserción que lleva una celda con expresión, o que hace que el servidor genere un id `AUTO_INCREMENT`, se completa sin devolver la fila guardada: el driver no puede saber qué fila escribió, así que la grilla no muestra los valores del servidor hasta que se recarga.
 - Los timeouts explícitos de sentencia y las solicitudes acotadas de métricas
   o inspección de instancia se rechazan antes de ejecutarse; las solicitudes

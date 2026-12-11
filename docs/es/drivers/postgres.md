@@ -25,7 +25,17 @@ Base de datos relacional open-source avanzada.
   constraints UNIQUE, y tipos personalizados.
 - Expone routines almacenadas (funciones, procedures, agregados, funciones
   window) en el árbol de schema con un visor de definición de solo lectura.
-- Soporta autenticación, SSL, túnel SSH, y modos de conexión URI/manual. Como en libpq, `verify-ca` valida solo la cadena de certificados y `verify-full` además comprueba el nombre del host.
+- Soporta autenticación, SSL, túnel SSH, y modos de conexión URI/manual. Como en libpq, `verify-ca` valida solo la cadena de certificados y `verify-full` además comprueba el nombre del host. A través de un túnel SSH, TLS verifica el nombre del host de la base de datos del perfil, no el listener de loopback al que el socket se conecta: la cadena de conexión lleva la división `hostaddr` de libpq (el mismo mecanismo que usa la ruta RDS IAM), así que `host` sigue aportando el nombre del servidor TLS y la identidad del certificado mientras TCP se conecta a `127.0.0.1:<puerto del túnel>`.
+- TLS egress estricto (C1', headless/daemon): un perfil cuya configuración de conexión lleva
+ `egress_tls = "true"` solo se conecta con `sslmode=verify-full`; cualquier otro modo se rechaza
+ antes de cualquier intento de conexión con un error que nombra el modo y el host, tanto en la ruta
+ del formulario como en la del túnel y la de URI. La única excepción es el loopback del bastion:
+ con `egress_tunnel_loopback = "true"` establecido, un perfil con túnel SSH cuyo destino de base
+ de datos es el propio loopback del bastion (`127.0.0.1`, `::1` o `localhost`) respeta el sslmode
+ configurado, porque no queda ningún salto de red sin cifrar después del canal SSH. Las claves se
+ re-exportan como `STRICT_EGRESS_TLS_SETTING` y `TUNNEL_LOOPBACK_EXCEPTION_SETTING`; el formulario
+ de conexión del escritorio nunca las establece, así que el valor por defecto del escritorio no
+ cambia.
 - Archivos de certificado TLS: los campos de certificado raíz, certificado de cliente y clave de cliente del Connection Manager, o los parámetros URI de libpq `sslrootcert`, `sslcert` y `sslkey` (por ejemplo `postgresql://user@host/db?sslmode=verify-full&sslrootcert=/path/ca.pem`). Con `verify-ca` y `verify-full` el certificado raíz se agrega a las raíces de confianza; los demás modos no validan la cadena y lo ignoran. El certificado y la clave de cliente se presentan para TLS mutuo en todos los modos excepto `disable`. Los archivos son PEM; la clave de cliente debe ser PKCS#8. Un archivo inexistente, ilegible o inválido, o un certificado de cliente sin su clave (o al revés), hace fallar la conexión con un error que nombra el archivo, antes de cualquier intento de conexión. Con `sslmode=disable` los archivos se ignoran.
 - Soporta cancelación de queries a través de los cancel tokens de PostgreSQL. Una cancelación apunta a la query que estaba en ejecución cuando se pidió; si llega al driver cuando esa query ya terminó, no se envía. PostgreSQL aplica la cancelación de forma asíncrona, así que una solicitud enviada justo cuando la sentencia termina todavía puede alcanzar la siguiente.
 - Plan de query estructurado (`Connection::query_plan`): ejecuta `EXPLAIN
@@ -142,6 +152,20 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 - Informa dónde rechazó el servidor un statement: un error de sintaxis o un nombre desconocido lleva la posición del token ofensor (`ErrorPosition::Original`, un índice de caracteres base 1 que el driver convierte en un desplazamiento en bytes dentro del SQL enviado, también dentro de un script y de un lote con límite de filas), y el editor marca ese token. Se ignora una posición dentro de una query generada por el servidor, como el cuerpo de PL/pgSQL (`ErrorPosition::Internal`). El editor marca el token solo mientras el texto enviado siga coincidiendo con el del editor: una edición antes de que vuelva el error, o un cambio del texto antes de enviarlo, no deja marca.
 
 ## Limitaciones
+
+- El TLS egress estricto sigue aplicándose a un perfil redirigido por proxy, pero la identidad
+ del nombre del host se pierde: `redirect_to_tunnel` (dbflux_core) sobrescribe el host y el puerto
+ del perfil con el destino de la redirección mientras conserva la configuración de conexión del
+ perfil, así que la puerta estricta sigue ejecutándose y rechaza un sslmode débil — pero
+ `verify-full` entonces verifica `127.0.0.1`, la dirección que la redirección marcó, en lugar del
+ nombre del host original de la base de datos del perfil, así que el certificado del servidor
+ tendría que cubrir esa dirección. El TLS egress estricto se aplica igual en conexiones directas,
+ por túnel SSH y redirigidas; solo la verificación de identidad del nombre del host original se
+ pierde en una redirección. Los perfiles RDS IAM son la excepción: su redirección registra solo
+ el puerto del túnel en runtime (el driver genera su propia contraseña, así que
+ `redirect_to_tunnel` no toca el host del perfil), y la conexión IAM verifica el nombre del host
+ de la base de datos del perfil — el loopback es solo la dirección de marcado (`hostaddr`), así que
+ ahí no se pierde ninguna identidad.
 
 - RDS IAM requiere una compilación con soporte de AWS y TLS con verificación del nombre de host. Admite acceso directo o mediante un túnel AWS SSM. Las conexiones IAM no envían certificado ni clave de cliente. No admiten TLS mutuo y sus URI rechazan `sslcert` y `sslkey`.
 - Una sentencia única con límite de filas que devuelve filas deja de leer al alcanzar el límite: se ejecuta en una transacción que el driver abre y confirma, y obtiene una fila más que el límite mediante un portal, así que el servidor deja de producir filas ahí y el resultado se marca como truncado solo cuando quedan filas. No se informa un error que la sentencia produciría en una fila posterior. Las mutaciones con `RETURNING` completan todos sus efectos. `CALL`, las sentencias dentro de una transacción abierta y los lotes con límite restringen solo la retención, no el trabajo del servidor, el tráfico ni el tiempo. Para detectar una transacción abierta, el driver ejecuta primero `SELECT transaction_timestamp() = statement_timestamp()`, que no produce ningún error.
