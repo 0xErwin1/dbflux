@@ -259,7 +259,7 @@ fn an_entry_moved_to_another_name_does_not_open() {
     let (directory, path) = store_with_entry();
 
     // Record layout after the 114-byte header: name_len (2) + profile_len (2)
-    // + ct_len (4), then the 5-byte name "alpha" of the single entry.
+    // + ciphertext_len (4), then the 5-byte name "alpha" of the single entry.
     patch(&path, 122, b"omega");
 
     let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
@@ -309,6 +309,96 @@ fn the_store_refuses_kdf_parameters_it_would_never_have_written() {
         "{error:?}"
     );
     drop(directory);
+}
+
+#[test]
+fn the_default_kdf_parameters_are_64_mib_three_passes_one_lane() {
+    assert_eq!(Argon2Params::DEFAULT, Argon2Params::new(64 * 1024, 3, 1));
+    Argon2Params::DEFAULT
+        .validate()
+        .expect("the defaults are inside the accepted bounds");
+}
+
+#[test]
+fn the_memory_cap_admits_one_gibibyte_and_refuses_anything_above_it() {
+    let gibibyte_in_kib = 1024 * 1024;
+    Argon2Params::new(gibibyte_in_kib, 1, 1)
+        .validate()
+        .expect("a cost an operator may choose at init is a cost an unlock accepts");
+
+    let error = Argon2Params::new(gibibyte_in_kib + 1, 1, 1)
+        .validate()
+        .expect_err("a cost above the cap is refused before any allocation");
+    assert!(
+        matches!(error, StoreError::UnsupportedParameters { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_tampered_header_cannot_ask_for_more_than_the_cap_at_unlock() {
+    let (directory, path) = store_with_entry();
+    patch(&path, 12, &(1024u32 * 1024 + 1).to_le_bytes());
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("a memory cost past the cap is refused");
+    assert!(
+        matches!(error, StoreError::UnsupportedParameters { .. }),
+        "{error:?}"
+    );
+    drop(directory);
+}
+
+#[test]
+fn every_store_error_renders_a_message() {
+    let path = PathBuf::from("/srv/store.db");
+    let errors = [
+        StoreError::NotInitialized { path: path.clone() },
+        StoreError::AlreadyInitialized { path: path.clone() },
+        StoreError::NotATerminal,
+        StoreError::EmptyPassphrase,
+        StoreError::PassphraseMismatch,
+        StoreError::WrongPassphrase,
+        StoreError::Corrupted {
+            reason: "r".to_string(),
+        },
+        StoreError::UnsupportedVersion { version: 1 },
+        StoreError::UnsupportedSuite { suite: 9 },
+        StoreError::UnsupportedParameters {
+            reason: "r".to_string(),
+        },
+        StoreError::StoreChanged,
+        StoreError::Locked,
+        StoreError::LockedStoreMissing { path: path.clone() },
+        StoreError::NotFound {
+            name: "n".to_string(),
+            profile_id: "p".to_string(),
+        },
+        StoreError::InvalidEntry {
+            reason: "r".to_string(),
+        },
+        StoreError::SecretTooLarge { limit: 1 },
+        StoreError::EntriesTooLarge { limit: 1 },
+        StoreError::Kdf {
+            reason: "r".to_string(),
+        },
+        StoreError::Entropy {
+            reason: "r".to_string(),
+        },
+        StoreError::Hardening {
+            source: std::io::Error::other("e"),
+        },
+        StoreError::Poisoned,
+        StoreError::Io {
+            path,
+            source: std::io::Error::other("e"),
+        },
+    ];
+    for error in errors {
+        let mut rendered = String::new();
+        std::fmt::write(&mut rendered, format_args!("{error}"))
+            .unwrap_or_else(|_| panic!("{error:?} must render"));
+        assert!(!rendered.is_empty(), "{error:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -942,8 +1032,8 @@ fn shrink_to_first_record(path: &Path) {
     let region = &content[super::format::HEADER_LEN..];
     let name_len = u16::from_le_bytes([region[0], region[1]]) as usize;
     let profile_len = u16::from_le_bytes([region[2], region[3]]) as usize;
-    let ct_len = u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
-    let first_record = 8 + name_len + profile_len + 12 + ct_len;
+    let ciphertext_len = u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
+    let first_record = 8 + name_len + profile_len + 12 + ciphertext_len;
     content.truncate(super::format::HEADER_LEN + first_record);
     content[106..114].copy_from_slice(&(first_record as u64).to_le_bytes());
     std::fs::write(path, content).expect("write the shrunk store");

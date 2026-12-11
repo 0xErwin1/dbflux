@@ -114,53 +114,73 @@ impl fmt::Debug for Passphrase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Params {
     /// Memory cost in KiB.
-    pub m_kib: u32,
+    pub memory_kib: u32,
     /// Time cost (passes).
-    pub t: u32,
+    pub time_cost: u32,
     /// Parallelism (lanes).
-    pub p: u32,
+    pub parallelism: u32,
 }
 
 impl Argon2Params {
-    /// The store's calibrated parameters: 19 MiB, 2 passes, 1 lane, the
-    /// OWASP-recommended minimum for server-side passphrase storage. They
-    /// travel in the file header, so a store written with them opens with them.
-    pub const DEFAULT: Self = Self::new(19456, 2, 1);
+    /// The parameters `store init` uses: 64 MiB, 3 passes, 1 lane, above the
+    /// OWASP minimum for server-side passphrase storage. They travel in the
+    /// file header, so a store written with them opens with them.
+    ///
+    /// [`Argon2Params::new`] and [`Argon2Params::validate`] are the store-level
+    /// API for other costs, with the bounds below. The `--kdf-*` flags that
+    /// expose them on `store init` are a follow-up wired after the daemon
+    /// argument changes land; until then `store init` always writes these
+    /// defaults.
+    pub const DEFAULT: Self = Self::new(64 * 1024, 3, 1);
 
-    pub const fn new(m_kib: u32, t: u32, p: u32) -> Self {
-        Self { m_kib, t, p }
+    pub const fn new(memory_kib: u32, time_cost: u32, parallelism: u32) -> Self {
+        Self {
+            memory_kib,
+            time_cost,
+            parallelism,
+        }
     }
 
-    /// The widest parameters a file may carry, so a tampered header cannot turn
-    /// an unlock into an unbounded allocation.
-    pub const MAX_M_KIB: u32 = 64 * 1024;
+    /// The largest memory cost (1 GiB, in KiB) a file may carry. An unlock
+    /// allocates this much before the KDF runs, so the cap is what a tampered
+    /// header can at most make the daemon allocate; it is checked before any
+    /// allocation.
+    pub const MAX_MEMORY_KIB: u32 = 1024 * 1024;
     /// The most passes a file may carry.
-    pub const MAX_T: u32 = 16;
+    pub const MAX_TIME_COST: u32 = 16;
     /// The most lanes a file may carry.
-    pub const MAX_P: u32 = 8;
+    pub const MAX_PARALLELISM: u32 = 8;
 
     /// Refuses parameters the KDF would reject or that no honest writer of this
     /// format would have chosen, before any memory is allocated for them.
     pub fn validate(&self) -> Result<(), StoreError> {
         // Argon2id needs at least eight 1 KiB blocks per lane.
-        if self.p == 0 || self.p > Self::MAX_P {
-            return Err(StoreError::UnsupportedParameters {
-                reason: format!("parallelism {} is outside 1..={}", self.p, Self::MAX_P),
-            });
-        }
-        if self.m_kib < 8 * self.p || self.m_kib > Self::MAX_M_KIB {
+        if self.parallelism == 0 || self.parallelism > Self::MAX_PARALLELISM {
             return Err(StoreError::UnsupportedParameters {
                 reason: format!(
-                    "memory cost {} KiB is outside {}..={}",
-                    self.m_kib,
-                    8 * self.p,
-                    Self::MAX_M_KIB
+                    "parallelism {} is outside 1..={}",
+                    self.parallelism,
+                    Self::MAX_PARALLELISM
                 ),
             });
         }
-        if self.t == 0 || self.t > Self::MAX_T {
+        if self.memory_kib < 8 * self.parallelism || self.memory_kib > Self::MAX_MEMORY_KIB {
             return Err(StoreError::UnsupportedParameters {
-                reason: format!("time cost {} is outside 1..={}", self.t, Self::MAX_T),
+                reason: format!(
+                    "memory cost {} KiB is outside {}..={}",
+                    self.memory_kib,
+                    8 * self.parallelism,
+                    Self::MAX_MEMORY_KIB
+                ),
+            });
+        }
+        if self.time_cost == 0 || self.time_cost > Self::MAX_TIME_COST {
+            return Err(StoreError::UnsupportedParameters {
+                reason: format!(
+                    "time cost {} is outside 1..={}",
+                    self.time_cost,
+                    Self::MAX_TIME_COST
+                ),
             });
         }
         Ok(())
@@ -459,7 +479,17 @@ pub enum StoreError {
 
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        self.fmt_access(formatter)
+            .or_else(|| self.fmt_format(formatter))
+            .or_else(|| self.fmt_runtime(formatter))
+            .unwrap_or(Err(fmt::Error))
+    }
+}
+
+impl StoreError {
+    /// The refusals about whether and how the store can be reached or unlocked.
+    fn fmt_access(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
             Self::NotInitialized { path } => write!(
                 formatter,
                 "no secret store at {}; run dbflux-server store init first",
@@ -487,6 +517,28 @@ impl fmt::Display for StoreError {
                 "the passphrase is wrong (or the store's key-derivation fields were modified); \
                  the store stays locked"
             ),
+            Self::Locked => write!(
+                formatter,
+                "secrets_locked: the encrypted secret store is locked; the operator must \
+                 unlock it before any secret can resolve"
+            ),
+            Self::LockedStoreMissing { path } => write!(
+                formatter,
+                "secrets_locked: no secret store exists at {}; the operator must run \
+                 dbflux-server store init, then unlock it",
+                path.display()
+            ),
+            Self::NotFound { name, profile_id } => write!(
+                formatter,
+                "no secret named '{name}' is bound to profile {profile_id}"
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The refusals about the file's contents.
+    fn fmt_format(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
             Self::Corrupted { reason } => {
                 write!(formatter, "the secret store is corrupted: {reason}")
             }
@@ -507,21 +559,13 @@ impl fmt::Display for StoreError {
                 "the secret store was replaced or reinitialized after it was unlocked; unlock \
                  it again"
             ),
-            Self::Locked => write!(
-                formatter,
-                "secrets_locked: the encrypted secret store is locked; the operator must \
-                 unlock it before any secret can resolve"
-            ),
-            Self::LockedStoreMissing { path } => write!(
-                formatter,
-                "secrets_locked: no secret store exists at {}; the operator must run \
-                 dbflux-server store init, then unlock it",
-                path.display()
-            ),
-            Self::NotFound { name, profile_id } => write!(
-                formatter,
-                "no secret named '{name}' is bound to profile {profile_id}"
-            ),
+            _ => return None,
+        })
+    }
+
+    /// The refusals about an entry, the KDF, the system and the file system.
+    fn fmt_runtime(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
             Self::InvalidEntry { reason } => {
                 write!(formatter, "the secret entry is refused: {reason}")
             }
@@ -557,7 +601,8 @@ impl fmt::Display for StoreError {
                     path.display()
                 )
             }
-        }
+            _ => return None,
+        })
     }
 }
 

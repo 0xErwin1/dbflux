@@ -31,12 +31,15 @@ pub(super) fn derive_keys(
 ) -> Result<DerivedKeys, StoreError> {
     params.validate()?;
 
-    let argon_params =
-        Params::new(params.m_kib, params.t, params.p, Some(64)).map_err(|error| {
-            StoreError::Kdf {
-                reason: error.to_string(),
-            }
-        })?;
+    let argon_params = Params::new(
+        params.memory_kib,
+        params.time_cost,
+        params.parallelism,
+        Some(64),
+    )
+    .map_err(|error| StoreError::Kdf {
+        reason: error.to_string(),
+    })?;
     // Read before the params move into the Argon2 instance: it sizes the
     // workspace below.
     let block_count = argon_params.block_count();

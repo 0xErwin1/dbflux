@@ -122,9 +122,9 @@ impl Header {
         writer.write(MAGIC);
         writer.write(&self.version.to_le_bytes());
         writer.write(&self.suite.to_le_bytes());
-        writer.write(&self.params.m_kib.to_le_bytes());
-        writer.write(&self.params.t.to_le_bytes());
-        writer.write(&self.params.p.to_le_bytes());
+        writer.write(&self.params.memory_kib.to_le_bytes());
+        writer.write(&self.params.time_cost.to_le_bytes());
+        writer.write(&self.params.parallelism.to_le_bytes());
         writer.write(&self.kdf_salt);
         writer.write(&self.verifier_nonce);
         writer.write(&self.verifier_sealed);
@@ -165,9 +165,9 @@ impl Header {
         }
 
         let params = Argon2Params {
-            m_kib: reader.u32().unwrap_or_default(),
-            t: reader.u32().unwrap_or_default(),
-            p: reader.u32().unwrap_or_default(),
+            memory_kib: reader.u32().unwrap_or_default(),
+            time_cost: reader.u32().unwrap_or_default(),
+            parallelism: reader.u32().unwrap_or_default(),
         };
         params.validate()?;
 
@@ -212,9 +212,9 @@ impl Header {
         let mut bytes = [0u8; 38];
         let mut writer = Writer::new(&mut bytes);
         writer.write(&self.suite.to_le_bytes());
-        writer.write(&self.params.m_kib.to_le_bytes());
-        writer.write(&self.params.t.to_le_bytes());
-        writer.write(&self.params.p.to_le_bytes());
+        writer.write(&self.params.memory_kib.to_le_bytes());
+        writer.write(&self.params.time_cost.to_le_bytes());
+        writer.write(&self.params.parallelism.to_le_bytes());
         writer.write(&self.kdf_salt);
         writer.write(&self.entries_len.to_le_bytes());
         bytes
@@ -287,7 +287,7 @@ pub(super) struct RawEntry {
 }
 
 impl RawEntry {
-    /// The record's bytes: `name_len | profile_len | ct_len | name | profile |
+    /// The record's bytes: `name_len | profile_len | ciphertext_len | name | profile |
     /// nonce | ciphertext`. The callers have already validated the lengths
     /// against this format's bounds; a length that no longer fits is refused
     /// instead of truncated.
@@ -299,7 +299,7 @@ impl RawEntry {
             u16::try_from(self.profile_id.len()).map_err(|_| StoreError::InvalidEntry {
                 reason: format!("the profile id is {} bytes long", self.profile_id.len()),
             })?;
-        let ct_len =
+        let ciphertext_len =
             u32::try_from(self.ciphertext.len()).map_err(|_| StoreError::InvalidEntry {
                 reason: format!("the ciphertext is {} bytes long", self.ciphertext.len()),
             })?;
@@ -309,7 +309,7 @@ impl RawEntry {
         );
         bytes.extend_from_slice(&name_len.to_le_bytes());
         bytes.extend_from_slice(&profile_len.to_le_bytes());
-        bytes.extend_from_slice(&ct_len.to_le_bytes());
+        bytes.extend_from_slice(&ciphertext_len.to_le_bytes());
         bytes.extend_from_slice(&self.name);
         bytes.extend_from_slice(&self.profile_id);
         bytes.extend_from_slice(&self.nonce);
@@ -334,7 +334,7 @@ pub(super) fn parse_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, StoreError> {
             .u16()
             .ok_or_else(|| corrupted("the entries region ends inside a record header"))?
             as usize;
-        let ct_len = reader
+        let ciphertext_len = reader
             .u32()
             .ok_or_else(|| corrupted("the entries region ends inside a record header"))?
             as usize;
@@ -348,7 +348,7 @@ pub(super) fn parse_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, StoreError> {
             ));
         }
         // The ciphertext always carries the 16-byte tag on top of the plaintext.
-        if !(TAG_LEN..=MAX_SECRET_BYTES + TAG_LEN).contains(&ct_len) {
+        if !(TAG_LEN..=MAX_SECRET_BYTES + TAG_LEN).contains(&ciphertext_len) {
             return Err(corrupted(
                 "a record declares an impossible ciphertext length",
             ));
@@ -366,7 +366,7 @@ pub(super) fn parse_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, StoreError> {
             .array::<NONCE_LEN>()
             .ok_or_else(|| corrupted("the entries region ends inside a nonce"))?;
         let ciphertext = reader
-            .take(ct_len)
+            .take(ciphertext_len)
             .ok_or_else(|| corrupted("the entries region ends inside a ciphertext"))?
             .to_vec();
 
