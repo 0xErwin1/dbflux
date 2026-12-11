@@ -1038,9 +1038,16 @@ fn the_ssh_host_key_states_are_covered(cx: &mut TestAppContext) {
     window.run_until_parked();
 
     let covered = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
-    for expected in ["trust-ssh-host-key", "ssh-host-key-remove-"] {
+    // Both recorded hosts' Remove controls and the Trust action must be in
+    // the checked set — a single prefix match would pass with one control
+    // silently missing from the frame.
+    for expected in [
+        "trust-ssh-host-key",
+        "ssh-host-key-remove-bastion__2eexample__2ecom-22",
+        "ssh-host-key-remove-jump__2eus__2eexample__2ecom-2222",
+    ] {
         assert!(
-            covered.iter().any(|id| id.starts_with(expected)),
+            covered.iter().any(|id| id == expected),
             "{expected} in {covered:?}"
         );
     }

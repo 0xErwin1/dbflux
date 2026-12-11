@@ -9,7 +9,9 @@ use crate::labels::ssh_tunnels_delete_body;
 use crate::ssh_host_picker::{SshHostPicker, SshHostsLoaded, SshPickerStatus};
 use crate::ssh_shared::SshAuthSelection;
 use crate::tokens::{FormMetrics, SettingsMetrics};
-use dbflux_components::controls::{Button, Checkbox, DropdownSelectionChanged, Input, InputState};
+use dbflux_components::controls::{
+    Button, Checkbox, DropdownSelectionChanged, Input, InputEvent, InputState,
+};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
     Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, SegmentedControl, SegmentedItem,
@@ -127,8 +129,19 @@ pub(super) struct SshTunnelsSection {
     pub(super) ssh_host_key_refusal: Option<SshHostKeyRefusal>,
     /// The recorded host keys the group below the form lists.
     pub(super) ssh_host_keys: Vec<RecordedHostKey>,
+    /// The host key the removal cursor points at, as `(host, port)`. Bound
+    /// to the key's identity, not its row, so a refresh that re-orders the
+    /// rows cannot redirect a pending removal to another key.
+    pub(super) ssh_host_key_target: Option<(String, u16)>,
     /// Load or removal failure of the recorded-host-keys group.
     pub(super) ssh_host_keys_error: Option<String>,
+    /// Request number of the newest recorded-host-keys refresh; a
+    /// completion carrying an older number is stale and discarded.
+    pub(super) ssh_host_keys_request: u64,
+    /// Version of the form's contents. Bumped on every profile switch and
+    /// input edit; async completions compare it to drop results that no
+    /// longer belong to the form the user is looking at.
+    pub(super) ssh_form_revision: u64,
     /// Test seam (S7): read the recorded host keys from this file instead of
     /// the user's data directory. Production always reads the real store.
     pub(super) ssh_known_hosts_path: Option<PathBuf>,
@@ -312,8 +325,8 @@ impl FormSection for SshTunnelsSection {
             SshFormField::TrustButton => {
                 self.trust_ssh_host_key(cx);
             }
-            SshFormField::HostKeyRemove(index) => {
-                self.remove_ssh_host_key_at(index, cx);
+            SshFormField::HostKeyRemove(_) => {
+                self.remove_cursor_host_key(cx);
             }
             field if Self::is_input_field(field) => {
                 self.focus_current_field(window, cx);
@@ -371,6 +384,28 @@ impl SshTunnelsSection {
         let blur_ssh_key_passphrase = create_blur_subscription(cx, &input_ssh_key_passphrase);
         let blur_ssh_password = create_blur_subscription(cx, &input_ssh_password);
 
+        // Every edit invalidates results of tasks the previous form started:
+        // a late test or trust completion must not land on edited fields.
+        let revision_inputs = [
+            &input_tunnel_name,
+            &input_ssh_host,
+            &input_ssh_port,
+            &input_ssh_user,
+            &input_ssh_key_path,
+            &input_ssh_key_passphrase,
+            &input_ssh_password,
+        ];
+        let revision_subscriptions = revision_inputs
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |this, _, event: &InputEvent, _cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.ssh_form_revision += 1;
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
         let ssh_host_picker = SshHostPicker::load_default(cx);
         let picker_loaded_subscription =
             cx.subscribe(&ssh_host_picker, |_this, _, _: &SshHostsLoaded, cx| {
@@ -407,7 +442,10 @@ impl SshTunnelsSection {
             ssh_test_error: None,
             ssh_host_key_refusal: None,
             ssh_host_keys: Vec::new(),
+            ssh_host_key_target: None,
             ssh_host_keys_error: None,
+            ssh_host_keys_request: 0,
+            ssh_form_revision: 0,
             ssh_known_hosts_path: None,
             content_focused: false,
             switching_input: false,
@@ -417,18 +455,22 @@ impl SshTunnelsSection {
             ssh_host_picker,
             ssh_manual_backup: None,
             pending_ssh_config_host_index: None,
-            _subscriptions: vec![
-                subscription,
-                blur_tunnel_name,
-                blur_ssh_host,
-                blur_ssh_port,
-                blur_ssh_user,
-                blur_ssh_key_path,
-                blur_ssh_key_passphrase,
-                blur_ssh_password,
-                picker_loaded_subscription,
-                picker_subscription,
-            ],
+            _subscriptions: {
+                let mut subscriptions = vec![
+                    subscription,
+                    blur_tunnel_name,
+                    blur_ssh_host,
+                    blur_ssh_port,
+                    blur_ssh_user,
+                    blur_ssh_key_path,
+                    blur_ssh_key_passphrase,
+                    blur_ssh_password,
+                    picker_loaded_subscription,
+                    picker_subscription,
+                ];
+                subscriptions.extend(revision_subscriptions);
+                subscriptions
+            },
         };
 
         // The recorded host keys load off the foreground thread; the loader
@@ -854,9 +896,8 @@ impl SshTunnelsSection {
         )
     }
 
-    /// The unknown-host-key banner: the presented fingerprint and the
-    /// Trust this host action, which pins exactly that fingerprint (the
-    /// approved artboard 01-isl-ssh-unknown-host).
+    /// The unknown-host-key banner. The Trust action must pin exactly the
+    /// fingerprint this banner shows — never a key the user did not compare.
     fn render_unknown_host_key_banner(
         &self,
         refusal: &SshHostKeyRefusal,
@@ -912,11 +953,10 @@ impl SshTunnelsSection {
         )
     }
 
-    /// The changed-host-key banner: both fingerprints as full-width rows —
-    /// recorded first, presented now below it with the mismatch badge on its
-    /// label — and the attack warning, with no trust action: a changed key is
-    /// a hard stop (the approved artboard 02-isl-ssh-changed-key). Each value
-    /// takes the banner's width so neither is ever clipped for the comparison.
+    /// The changed-host-key banner: a hard stop with no trust action, since
+    /// a changed key must never be trusted from the connection that reported
+    /// it. Both fingerprints render in full width — the out-of-band
+    /// comparison is the whole point of the banner.
     fn render_changed_host_key_banner(
         &self,
         refusal: &SshHostKeyRefusal,
@@ -980,9 +1020,9 @@ impl SshTunnelsSection {
         )
     }
 
-    /// The Recorded host keys group below the form: every host key this
-    /// desktop has pinned for SSH tunnels, with removal (the approved
-    /// artboard 03-isl-ssh-host-keys).
+    /// The recorded-host-keys group. Removing a key is the recovery path
+    /// after a rebuilt host: the next connection refuses the host until a
+    /// new key is trusted again.
     fn render_host_keys_group(&self, cx: &mut Context<Self>) -> Div {
         let mut group = div()
             .flex()
@@ -1033,11 +1073,9 @@ impl SshTunnelsSection {
         cx: &mut Context<Self>,
     ) -> Div {
         let host_port = format!("{}:{}", key.host, key.port);
-        let row_id = SharedString::from(format!(
-            "ssh-host-key-remove-{}-{}",
-            key.host.replace(['.', ':'], "-"),
-            key.port
-        ));
+        let row_id = host_key_remove_id(&key.host, key.port);
+        let host = key.host.clone();
+        let port = key.port;
 
         layout::cursor_ring(
             self.is_cursor_on(SshFormField::HostKeyRemove(index)),
@@ -1082,7 +1120,8 @@ impl SshTunnelsSection {
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ssh_form_field = SshFormField::HostKeyRemove(index);
-                        this.remove_ssh_host_key_at(index, cx);
+                        this.ssh_host_key_target = Some((host.clone(), port));
+                        this.remove_ssh_host_key(&host, port, cx);
                     })),
                 ),
             cx,
@@ -1367,6 +1406,27 @@ fn fingerprint_block(id: &'static str, fingerprint: &str, danger: bool, cx: &App
         .child(block)
 }
 
+/// The stable element id of a recorded host key's Remove button. The host
+/// is escaped to `[a-z0-9-]` — alphanumerics and hyphens pass through, every
+/// other byte becomes `__` plus two hex digits — so distinct `(host, port)`
+/// pairs can never collide: `a.b:22` and `a-b:22` produce different ids
+/// where a plain dash replacement would give both `a-b-22` (a duplicate
+/// node id is silently dropped from the accessibility tree).
+fn host_key_remove_id(host: &str, port: u16) -> SharedString {
+    let mut id = String::with_capacity(host.len() + 32);
+    id.push_str("ssh-host-key-remove-");
+    for byte in host.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            id.push(byte as char);
+        } else {
+            id.push_str(&format!("__{:02x}", byte));
+        }
+    }
+    id.push('-');
+    id.push_str(&port.to_string());
+    SharedString::from(id)
+}
+
 impl SettingsSection for SshTunnelsSection {
     fn section_id(&self) -> SettingsSectionId {
         SettingsSectionId::SshTunnels
@@ -1525,6 +1585,7 @@ mod tests {
         "settings.ssh_tunnels.action.export",
         "settings.ssh_tunnels.action.delete",
         "settings.ssh_tunnels.error.host_and_user_required",
+        "settings.ssh_tunnels.error.test_failed",
         "settings.ssh_tunnels.host_key.unknown_title",
         "settings.ssh_tunnels.host_key.unknown_body",
         "settings.ssh_tunnels.host_key.presented_fingerprint",
@@ -1538,6 +1599,7 @@ mod tests {
         "settings.ssh_tunnels.host_key.attack_title",
         "settings.ssh_tunnels.host_key.attack_body",
         "settings.ssh_tunnels.host_key.trust_failed_title",
+        "settings.ssh_tunnels.host_key.trust_failed",
         "settings.ssh_tunnels.host_keys.title",
         "settings.ssh_tunnels.host_keys.hint",
         "settings.ssh_tunnels.host_keys.empty",
