@@ -479,3 +479,115 @@ fn migration_failure_tolerated() {
         "new file must not exist after a failed migration"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T5b: listing and removal of recorded host keys, and the refused pin
+// ---------------------------------------------------------------------------
+
+#[test]
+fn listing_reports_recorded_keys_sorted_by_host_then_port() {
+    let (_dir, store) = scratch_store();
+    enroll_host_key_at(&store, "zed.internal", 22, KEY_A, None).unwrap();
+    enroll_host_key_at(&store, "alpha.internal", 2222, KEY_B, None).unwrap();
+    enroll_host_key_at(&store, "alpha.internal", 22, KEY_A, None).unwrap();
+
+    let listed = list_recorded_host_keys_at(&store).expect("listing reads the store");
+
+    assert_eq!(
+        listed,
+        vec![
+            RecordedHostKey {
+                host: "alpha.internal".to_string(),
+                port: 22,
+                fingerprint: fingerprint_of(KEY_A),
+            },
+            RecordedHostKey {
+                host: "alpha.internal".to_string(),
+                port: 2222,
+                fingerprint: fingerprint_of(KEY_B),
+            },
+            RecordedHostKey {
+                host: "zed.internal".to_string(),
+                port: 22,
+                fingerprint: fingerprint_of(KEY_A),
+            },
+        ],
+        "listing sorts by host then port, not by the raw store key"
+    );
+}
+
+#[test]
+fn a_missing_store_lists_no_keys() {
+    let (_dir, store) = scratch_store();
+
+    let listed = list_recorded_host_keys_at(&store).expect("a missing store lists no keys");
+
+    assert!(listed.is_empty());
+}
+
+#[test]
+fn removal_deletes_only_the_named_entry_and_the_next_connection_refuses() {
+    let (_dir, store) = scratch_store();
+    enroll_host_key_at(&store, HOST, PORT, KEY_A, None).unwrap();
+    enroll_host_key_at(&store, "other.internal", PORT, KEY_B, None).unwrap();
+
+    let removed =
+        remove_recorded_host_key_at(&store, HOST, PORT).expect("removal rewrites the store");
+
+    assert!(removed, "the named entry existed and was removed");
+    let listed = list_recorded_host_keys_at(&store).unwrap();
+    assert_eq!(listed.len(), 1, "only the named entry is gone");
+    assert_eq!(listed[0].host, "other.internal");
+
+    // The next connection to the removed host refuses as unknown: the
+    // recorded key is gone, so nothing vouches for the server.
+    let message = verify_host_key_at(&store, HOST, PORT, KEY_A, None)
+        .expect_err("a removed key must make the next connection refuse")
+        .to_string();
+    assert!(
+        message.contains("is unknown"),
+        "the refusal must be the unknown-host refusal: {message}"
+    );
+}
+
+#[test]
+fn removing_an_unrecorded_host_changes_nothing_and_reports_no_removal() {
+    let (_dir, store) = scratch_store();
+    enroll_host_key_at(&store, HOST, PORT, KEY_A, None).unwrap();
+    let before = read_store(&store);
+
+    let removed = remove_recorded_host_key_at(&store, "ghost.internal", PORT)
+        .expect("removing an unrecorded host is not an error");
+
+    assert!(!removed, "nothing was recorded for that host");
+    assert_eq!(read_store(&store), before, "the store is unchanged");
+}
+
+/// The show-then-pin race closure, at the store level: a pin whose expected
+/// fingerprint does not match the presented key refuses and stores nothing,
+/// so the host stays untrusted.
+#[test]
+fn a_refused_pin_leaves_the_host_untrusted() {
+    let (_dir, store) = scratch_store();
+
+    let message = enroll_host_key_at(&store, HOST, PORT, KEY_B, Some(&fingerprint_of(KEY_A)))
+        .expect_err("a pin that does not match the presented key must refuse")
+        .to_string();
+    assert!(
+        message.contains("does not match"),
+        "the refusal must say the fingerprint does not match: {message}"
+    );
+
+    assert_eq!(
+        read_store(&store),
+        "",
+        "a refused pin must store nothing: the host stays untrusted"
+    );
+    let next = verify_host_key_at(&store, HOST, PORT, KEY_B, None)
+        .expect_err("the host must still refuse as unknown")
+        .to_string();
+    assert!(
+        next.contains("is unknown"),
+        "the host is unknown after the refused pin: {next}"
+    );
+}

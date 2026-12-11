@@ -111,6 +111,58 @@ pub struct EnrolledHostKey {
     pub fingerprint: String,
 }
 
+/// A recorded host key, as the Settings list of recorded keys shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedHostKey {
+    /// The host the key is recorded for.
+    pub host: String,
+    /// The port the key is recorded for.
+    pub port: u16,
+    /// The `SHA256:<base64-nopad>` fingerprint recorded for `host:port`.
+    pub fingerprint: String,
+}
+
+/// Lists every recorded host key in `known_hosts`, sorted by host then
+/// port, so the Settings list reads in a stable order. A missing store is
+/// an empty list.
+pub(crate) fn list_recorded_host_keys_at(
+    known_hosts: &Path,
+) -> Result<Vec<RecordedHostKey>, DbError> {
+    let entries = load_tofu_known_hosts(known_hosts)?;
+    let mut keys: Vec<RecordedHostKey> = entries
+        .into_iter()
+        .filter_map(|(entry, fingerprint)| {
+            let mut parts = entry.splitn(2, '\t');
+            let host = parts.next()?.to_string();
+            let port = parts.next()?.parse::<u16>().ok()?;
+            Some(RecordedHostKey {
+                host,
+                port,
+                fingerprint,
+            })
+        })
+        .collect();
+    keys.sort_by(|a, b| (&a.host, a.port).cmp(&(&b.host, b.port)));
+    Ok(keys)
+}
+
+/// Removes the recorded key of `host:port`. Returns whether an entry was
+/// removed; the next connection to the host then refuses as unknown until
+/// a new key is enrolled.
+pub(crate) fn remove_recorded_host_key_at(
+    known_hosts: &Path,
+    host: &str,
+    port: u16,
+) -> Result<bool, DbError> {
+    let mut entries = load_tofu_known_hosts(known_hosts)?;
+    let entry_key = format!("{host}\t{port}");
+    let removed = entries.remove(&entry_key).is_some();
+    if removed {
+        save_tofu_known_hosts(known_hosts, &entries)?;
+    }
+    Ok(removed)
+}
+
 /// Outcome of comparing a stored known-hosts entry against the server's current key.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HostKeyMatch {
@@ -152,7 +204,7 @@ pub(crate) fn host_key_matches_stored(stored: &str, key: &[u8]) -> HostKeyMatch 
 /// whitespace is trimmed and a lowercase `sha256:` prefix is restored to the
 /// canonical `SHA256:` form. The base64 payload is case-sensitive and compared
 /// exactly.
-fn normalize_fingerprint(fingerprint: &str) -> String {
+pub(crate) fn normalize_fingerprint(fingerprint: &str) -> String {
     let trimmed = fingerprint.trim();
     trimmed
         .strip_prefix("sha256:")
@@ -407,25 +459,52 @@ pub(crate) fn decide_host_key(
     })
 }
 
-/// Verifies the host key `session`'s peer presented against the known-hosts
-/// store and the caller's expected fingerprint (C1). See [`verify_host_key_at`].
-pub(crate) fn verify_host_key(
+/// Verifies like [`verify_host_key`], but keeps a policy refusal typed so
+/// a caller can render its fingerprints without parsing the message.
+pub(crate) fn verify_host_key_typed(
     session: &Session,
     host: &str,
     port: u16,
     expected: Option<&str>,
-) -> Result<(), DbError> {
+) -> Result<Result<(), SshHostKeyError>, DbError> {
     let (key, _) = session.host_key().ok_or_else(|| {
         DbError::connection_failed("SSH server did not present a host key".to_string())
     })?;
     let known_hosts = tofu_known_hosts_path()?;
-    verify_host_key_at(&known_hosts, host, port, key, expected)
+    verify_host_key_at_typed(&known_hosts, host, port, key, expected)
 }
 
-/// Applies the C1 host-key policy against an explicit known-hosts file, so
-/// callers and tests never depend on the user's data directory. See
-/// [`decide_host_key`] for the policy; this adds the store: a `Record`
-/// decision writes the fingerprint, a refusal leaves the store untouched.
+/// Applies the C1 host-key policy against an explicit known-hosts file,
+/// keeping a policy refusal typed so callers can render its fingerprints
+/// without parsing the message. See [`decide_host_key`] for the policy;
+/// this adds the store: a `Record` decision writes the fingerprint, a
+/// refusal leaves the store untouched. Store I/O failures stay the outer
+/// `Err`.
+pub(crate) fn verify_host_key_at_typed(
+    known_hosts: &Path,
+    host: &str,
+    port: u16,
+    presented_key: &[u8],
+    expected: Option<&str>,
+) -> Result<Result<(), SshHostKeyError>, DbError> {
+    let mut entries = load_tofu_known_hosts(known_hosts)?;
+    let entry_key = format!("{}\t{}", host, port);
+    let recorded = entries.get(&entry_key).map(String::as_str);
+
+    match decide_host_key(recorded, presented_key, expected, host, port) {
+        HostKeyDecision::Connect => Ok(Ok(())),
+        HostKeyDecision::Record { fingerprint } => {
+            entries.insert(entry_key, fingerprint);
+            save_tofu_known_hosts(known_hosts, &entries).map(|_| Ok(()))
+        }
+        HostKeyDecision::Refuse(error) => Ok(Err(error)),
+    }
+}
+
+/// Applies the C1 host-key policy against an explicit known-hosts file,
+/// flattening a refusal into `DbError` — the shape the tests assert. The
+/// production connect path uses [`verify_host_key_at_typed`] instead.
+#[cfg(test)]
 pub(crate) fn verify_host_key_at(
     known_hosts: &Path,
     host: &str,
@@ -433,18 +512,8 @@ pub(crate) fn verify_host_key_at(
     presented_key: &[u8],
     expected: Option<&str>,
 ) -> Result<(), DbError> {
-    let mut entries = load_tofu_known_hosts(known_hosts)?;
-    let entry_key = format!("{}\t{}", host, port);
-    let recorded = entries.get(&entry_key).map(String::as_str);
-
-    match decide_host_key(recorded, presented_key, expected, host, port) {
-        HostKeyDecision::Connect => Ok(()),
-        HostKeyDecision::Record { fingerprint } => {
-            entries.insert(entry_key, fingerprint);
-            save_tofu_known_hosts(known_hosts, &entries)
-        }
-        HostKeyDecision::Refuse(error) => Err(error.into()),
-    }
+    verify_host_key_at_typed(known_hosts, host, port, presented_key, expected)
+        .and_then(|typed| typed.map_err(Into::into))
 }
 
 /// Enrolls the presented key for `host:port` in an explicit known-hosts file:
