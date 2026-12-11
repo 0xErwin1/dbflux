@@ -15,7 +15,7 @@
 mod support;
 
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use support::{
     AGENT_CLIENT_ID, DaemonProcess, client_info, current_uid, forwarder_binary, other_uid,
@@ -25,6 +25,11 @@ use support::{
 /// What the daemon exits with when a second signal stops it before its teardown
 /// finished.
 const FORCED_STOP: i32 = 3;
+
+/// The storage layer's busy timeout: how long a blocked write to the daemon's
+/// database waits before it fails. The wedged teardown parks its refusal
+/// flush inside this window.
+const BUSY_TIMEOUT_SECS: u64 = 5;
 
 /// The rows one uid may write per window before the audit allowance suppresses
 /// the rest. The daemon's production value.
@@ -272,18 +277,14 @@ fn a_file_planted_at_the_dev_socket_path_survives_the_shutdown() {
     );
 }
 
-#[test]
-fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
-    let uid = current_uid();
-    let mut daemon = DaemonProcess::start(&[(uid, AGENT_CLIENT_ID)], seed_trusted_client);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
+    let (mut daemon, _wedge, shutdown_started) = wedged_mid_teardown().await;
 
-    // Freeze the daemon so both signals are delivered before it can run either
-    // handler, then resume it: the first stops the accept loop and the second
-    // arrives while the teardown is still pending.
-    daemon.send_signal(libc::SIGSTOP);
-    daemon.send_sigterm();
+    // The teardown is parked in the audit flush's busy timeout with seconds to
+    // go, so the second signal must stop the daemon now instead of waiting
+    // for the write.
     daemon.send_sigint();
-    daemon.send_signal(libc::SIGCONT);
 
     let status = daemon.wait_for_exit_within(Duration::from_secs(10));
     assert_eq!(
@@ -296,4 +297,123 @@ fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
         daemon.socket_path().exists(),
         "a forced stop does not finish the teardown, so the development socket stays where it was"
     );
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(4),
+        "the forced stop is immediate: measured from the signal that started the shutdown, \\
+         it must not wait out the wedged flush's {}s busy timeout",
+        BUSY_TIMEOUT_SECS
+    );
+}
+
+/// The control of the test above, on the same fixture: without a second
+/// signal the wedged teardown still ends cleanly — the flush waits out its
+/// busy timeout, the teardown finishes, the stop is a clean one. It also
+/// proves the wedge is real: the daemon cannot exit before the flush's
+/// busy timeout has passed, so the forced-stop test above cannot pass by
+/// accident on a fixture whose teardown finished early.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_second_signal_the_wedged_teardown_still_stops_cleanly() {
+    let (mut daemon, _wedge, shutdown_started) = wedged_mid_teardown().await;
+
+    let status = daemon.wait_for_exit_within(Duration::from_secs(20));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "without a second signal the teardown completes, however long its flush took: {}",
+        daemon.stderr_log()
+    );
+    assert!(!daemon.is_running(), "the daemon has ended");
+    assert!(
+        !daemon.socket_path().exists(),
+        "the finished teardown removed the development socket"
+    );
+    assert!(
+        shutdown_started.elapsed() >= Duration::from_secs(BUSY_TIMEOUT_SECS - 1),
+        "the wedged flush cannot have finished sooner than its busy timeout; \
+         the wedge did not hold"
+    );
+}
+
+/// The daemon the forced-stop tests stop: wedged in the middle of a teardown
+/// that cannot finish by itself, deterministically.
+///
+/// The teardown of an idle daemon completes in well under a millisecond, so
+/// queueing two signals while it is stopped and resuming it races the
+/// teardown against the signal handler — the first signal's handler may not
+/// have run before the teardown ends, which is how the test used to flake on
+/// fast runners. This fixture removes the race instead of shrinking it:
+///
+/// - a refusal flush with something to write: the authorized uid fills its
+///   per-uid connection cap (the MCP session plus three silent peers), so
+///   further connects are refused the way an unauthorized uid's are, through
+///   the same audit allowance — the first rows are written, the rest are
+///   suppressed, and only the teardown's flush writes them;
+/// - a teardown step that cannot finish: the test holds the write lock of
+///   the daemon's database, so the flush's audit row waits out the storage
+///   layer's five-second busy timeout for as long as the guard lives;
+/// - an observable marker that the teardown is running: stopping the
+///   connections is the teardown's first step, so the client's session
+///   ending proves the daemon is inside the teardown and the flush is next.
+///
+/// A second signal sent after the marker therefore lands while the flush is
+/// still waiting; without one, the flush waits out its timeout and the stop
+/// is clean.
+async fn wedged_mid_teardown() -> (
+    DaemonProcess,
+    dbflux_storage::test_support::ExclusiveWriteLock,
+    Instant,
+) {
+    let uid = current_uid();
+    let daemon = DaemonProcess::start(&[(uid, AGENT_CLIENT_ID)], seed_trusted_client);
+
+    // The uid's first connection slot: an authorized session that is serving.
+    let client = daemon
+        .connect(client_info("an-agent-in-the-teardowns-way"))
+        .await
+        .expect("an authorized peer completes the MCP handshake");
+    let tools = client
+        .peer()
+        .list_all_tools()
+        .await
+        .expect("tools/list over the agent socket");
+    assert!(tools.len() >= 30, "the session is serving requests");
+
+    // Three more silent peers fill the per-uid cap the configuration sets, so
+    // every connect after them is refused — and counted by the audit
+    // allowance, which is what the teardown's flush has to write. A capped
+    // peer is closed only after its refusal was recorded, so each helper call
+    // returning proves its count landed.
+    let _silent_peers: Vec<_> = (0..3).map(|_| daemon.idle_connection()).collect();
+    for _ in 0..REFUSAL_ROWS_PER_WINDOW + SUPPRESSED_REFUSALS {
+        daemon.refuse_once();
+    }
+    assert!(
+        daemon.suppressed_refusal_aggregates().is_empty(),
+        "the suppressed counts are pending for the flush, nothing was written yet: {}",
+        daemon.stderr_log()
+    );
+
+    // Park the flush: the write lock makes its audit row wait out the busy
+    // timeout instead of landing.
+    let wedge = dbflux_storage::test_support::ExclusiveWriteLock::hold(&daemon.database_path())
+        .expect("wedge the daemon's database");
+
+    // The measurements both tests assert start here, before the signal: the
+    // daemon spends the flush's whole busy timeout inside the shutdown, so
+    // timing from the signal keeps the wedged window inside the measurement
+    // however long the runner takes to get back to the test thread.
+    let shutdown_started = Instant::now();
+    daemon.send_sigterm();
+
+    // The marker: the teardown stops the connections first, so the client's
+    // session ending proves the daemon is inside its teardown. `waiting`
+    // consumes the client — its end is the observation.
+    let closed = tokio::time::timeout(Duration::from_secs(5), client.waiting()).await;
+    assert!(
+        closed.is_ok(),
+        "stopping the connections is the teardown's first step: {}",
+        daemon.stderr_log()
+    );
+
+    (daemon, wedge, shutdown_started)
 }

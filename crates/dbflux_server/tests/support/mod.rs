@@ -332,6 +332,14 @@ impl DaemonProcess {
         }
     }
 
+    /// A peer that connected and stays silent, holding one of its uid's
+    /// connection slots for as long as it is alive: the daemon cannot close
+    /// it before its idle timeout, so only a stop ends it.
+    pub(crate) fn idle_connection(&self) -> std::os::unix::net::UnixStream {
+        std::os::unix::net::UnixStream::connect(self.socket_path())
+            .expect("an agent that connects and stays silent")
+    }
+
     /// The process id, for the signals a test sends and the checks that follow.
     pub(crate) fn pid(&self) -> u32 {
         self.child.id()

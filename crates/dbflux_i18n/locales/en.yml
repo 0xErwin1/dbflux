@@ -6094,6 +6094,30 @@ settings:
       host_and_user_required: Host and user are required
       save_failed: "Failed to save SSH tunnel profiles: %{error}"
       delete_failed: "Failed to delete the SSH tunnel profile: %{error}"
+      test_failed: "Testing the SSH tunnel failed: %{error}"
+    host_key:
+      unknown_title: "Host key unknown"
+      unknown_body: "This host is not recorded yet. Compare this fingerprint on a channel you already trust — the hoster console, not this connection — before trusting the host."
+      presented_fingerprint: "Presented fingerprint"
+      trust: "Trust this host"
+      trust_hint: "Records exactly this fingerprint. A key that changed before you click refuses."
+      changed_title: "Host key changed"
+      changed_body: "This host presented a different key than the one recorded. It can be a rebuilt server, or someone answering in its place. DBFlux stopped before sending SSH credentials or a database query."
+      recorded: "Recorded"
+      presented_now: "Presented now"
+      mismatch: "mismatch"
+      attack_title: "This can be an attack"
+      attack_body: "There is no trust action here. If you rebuilt this host, remove its key under Recorded host keys and test again to compare the new key. If you did not, treat the connection as intercepted."
+      trust_failed_title: "Trusting this host failed"
+      trust_failed: "Trusting this host failed: %{error}"
+    host_keys:
+      title: "Recorded host keys"
+      hint: "Hosts this desktop trusts for SSH tunnels. Removing a key makes the next connection refuse the host until you trust it again."
+      empty: "No recorded host keys"
+      remove: "Remove"
+      remove_aria: "Remove the recorded key of %{host}"
+      load_failed: "Failed to read the recorded host keys: %{error}"
+      remove_failed: "Failed to remove the recorded host key: %{error}"
   proxies:
     group:
       authentication: "Authentication"

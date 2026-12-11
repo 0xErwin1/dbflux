@@ -5,20 +5,17 @@
 //! Uses `dbflux_tunnel_core::Tunnel` for the shared RAII lifecycle and
 //! implements `TunnelConnector` for SSH-specific forwarding logic.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
 #[cfg(windows)]
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{DbError, SshAuthMethod, SshTunnelConfig};
 use dbflux_tunnel_core::{ForwardingConnection, Tunnel, TunnelConnector, adaptive_sleep};
-use sha2::{Digest, Sha256};
 use ssh2::Session;
 use uuid::Uuid;
 
@@ -26,8 +23,10 @@ use uuid::Uuid;
 // OpenSSH config resolution
 // ---------------------------------------------------------------------------
 
+pub mod host_key;
 pub mod ssh_config;
 
+pub use host_key::{EnrolledHostKey, RecordedHostKey, SshHostKeyError};
 pub use ssh_config::{
     ResolvedHost, SshConfigError, SshConfigFile, SshConfigHost, UnsupportedDirective,
 };
@@ -338,17 +337,119 @@ impl TunnelConnector for SshConnector {
     }
 }
 
+/// An [`establish_session`] failure that keeps a host-key refusal typed, so
+/// [`test_tunnel_connection`] can classify it without parsing messages.
+enum EstablishError {
+    /// The C1 policy refused the presented host key.
+    HostKey(SshHostKeyError),
+    /// Any other failure: dial, handshake, store I/O or authentication.
+    Other(DbError),
+}
+
 /// Establish an SSH session using the provided configuration.
 ///
-/// This handles TCP connection, handshake, and authentication.
+/// This handles TCP connection, handshake, host-key verification and
+/// authentication. Host keys are never trusted on first use (C1): a known
+/// host must present its recorded key, and an unknown host refuses unless
+/// the key was enrolled explicitly beforehand.
 pub fn establish_session(
     config: &SshTunnelConfig,
     secret: Option<&str>,
 ) -> Result<Session, DbError> {
+    flatten_establish_error(establish_session_with_expected_key(config, secret, None))
+}
+
+/// Like [`establish_session`], but the server must present the key
+/// `pinned_fingerprint` names (C1) — on every connection, known host or not:
+/// the pin, not the recorded store, is the trust anchor, so a stored match
+/// never overrides a conflicting pin.
+///
+/// Daemon and headless callers pass the pinned key and never enroll: there
+/// is no one to confirm a first-use key, so anything that does not match the
+/// pin refuses. A matching pin also records the verified key, so a later
+/// change is caught even if the pin stops being supplied.
+pub fn establish_session_pinned(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+    pinned_fingerprint: &str,
+) -> Result<Session, DbError> {
+    flatten_establish_error(establish_session_with_expected_key(
+        config,
+        secret,
+        Some(pinned_fingerprint),
+    ))
+}
+
+fn flatten_establish_error(result: Result<Session, EstablishError>) -> Result<Session, DbError> {
+    match result {
+        Ok(session) => Ok(session),
+        Err(EstablishError::HostKey(error)) => Err(error.into()),
+        Err(EstablishError::Other(error)) => Err(error),
+    }
+}
+
+fn establish_session_with_expected_key(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+    expected_host_key: Option<&str>,
+) -> Result<Session, EstablishError> {
     let total_start = std::time::Instant::now();
 
+    let (session, resolved) = dial_and_handshake(config).map_err(EstablishError::Other)?;
+    let config = &resolved;
+
+    host_key::verify_host_key_typed(&session, &config.host, config.port, expected_host_key)
+        .map_err(EstablishError::Other)
+        .and_then(|typed| typed.map_err(EstablishError::HostKey))?;
+
+    log::info!("[SSH] Phase 3/3: Authenticating as {}", config.user);
+    let phase_start = std::time::Instant::now();
+
+    match &config.auth_method {
+        SshAuthMethod::PrivateKey { key_path } => {
+            authenticate_with_key(&session, &config.user, key_path.as_deref(), secret)
+                .map_err(EstablishError::Other)?;
+        }
+        SshAuthMethod::Password => {
+            let password = secret
+                .ok_or_else(|| {
+                    DbError::connection_failed("SSH password required but not provided".to_string())
+                })
+                .map_err(EstablishError::Other)?;
+            session
+                .userauth_password(&config.user, password)
+                .map_err(|e| {
+                    DbError::connection_failed(format!("SSH password authentication failed: {}", e))
+                })
+                .map_err(EstablishError::Other)?;
+        }
+    }
+
+    if !session.authenticated() {
+        return Err(EstablishError::Other(DbError::connection_failed(
+            "SSH authentication failed".to_string(),
+        )));
+    }
+
+    log::info!(
+        "[SSH] Phase 3/3: Authentication completed in {:.2}ms",
+        phase_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    log::info!(
+        "[SSH] Session established, total time: {:.2}ms",
+        total_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    Ok(session)
+}
+
+/// Resolves `config`, opens the TCP connection and runs the SSH handshake.
+/// Returns the session and the resolved target every host-key decision must
+/// be keyed on (A1). Authentication is the caller's step.
+fn dial_and_handshake(config: &SshTunnelConfig) -> Result<(Session, SshTunnelConfig), DbError> {
     // Resolve the SSH config alias first: every dial below —
-    // TCP connect, handshake, TOFU host-key step (keyed on the resolved
+    // TCP connect, handshake, the host-key step (keyed on the resolved
     // host and port, A1) and authentication — uses the resolved target.
     let resolved = resolve_for_dial(config)?;
     let config = &resolved;
@@ -391,49 +492,189 @@ pub fn establish_session(
         .handshake()
         .map_err(|e| DbError::connection_failed(format!("SSH handshake failed: {}", e)))?;
 
-    verify_or_store_host_key(&session, &config.host, config.port)?;
-
     log::info!(
-        "[SSH] Phase 2/3: Handshake completed in {:.2}ms",
+        "[SSH] Phase 2/3: Handshake with {}:{} completed in {:.2}ms",
+        config.host,
+        config.port,
         phase_start.elapsed().as_secs_f64() * 1000.0
     );
 
-    log::info!("[SSH] Phase 3/3: Authenticating as {}", config.user);
-    let phase_start = std::time::Instant::now();
+    Ok((session, resolved))
+}
 
-    match &config.auth_method {
-        SshAuthMethod::PrivateKey { key_path } => {
-            authenticate_with_key(&session, &config.user, key_path.as_deref(), secret)?;
-        }
-        SshAuthMethod::Password => {
-            let password = secret.ok_or_else(|| {
-                DbError::connection_failed("SSH password required but not provided".to_string())
-            })?;
-            session
-                .userauth_password(&config.user, password)
-                .map_err(|e| {
-                    DbError::connection_failed(format!("SSH password authentication failed: {}", e))
-                })?;
-        }
+/// Reads the host key the server named by `config` presents, without pinning
+/// it, so a caller can show the fingerprint before deciding to trust it (C1).
+pub fn fetch_host_key_fingerprint(config: &SshTunnelConfig) -> Result<String, DbError> {
+    let (session, _) = dial_and_handshake(config)?;
+    host_key::session_fingerprint(&session)
+}
+
+/// Connects to the SSH server named by `config`, captures the host key it
+/// presents, and pins it for future connections: the explicit enrollment
+/// decision of C1, never a side effect of connecting. Returns the pinned
+/// fingerprint so the caller can show it for out-of-band comparison.
+///
+/// `expected_fingerprint`, when supplied, must match the presented key, so an
+/// enrollment also proves the key did not change since the caller read it. A
+/// different key already recorded for the host is never replaced.
+pub fn enroll_host_key(
+    config: &SshTunnelConfig,
+    expected_fingerprint: Option<&str>,
+) -> Result<EnrolledHostKey, DbError> {
+    let (session, resolved) = dial_and_handshake(config)?;
+    let (key, _) = session.host_key().ok_or_else(|| {
+        DbError::connection_failed("SSH server did not present a host key".to_string())
+    })?;
+    let known_hosts = host_key::tofu_known_hosts_path()?;
+    host_key::enroll_host_key_at(
+        &known_hosts,
+        &resolved.host,
+        resolved.port,
+        key,
+        expected_fingerprint,
+    )
+}
+
+/// The typed outcome of an SSH tunnel test (the Settings form's Test tunnel
+/// action): the two host-key refusals carry their fingerprints, so the form
+/// can offer the trust action without parsing error strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshTestOutcome {
+    /// The session established: the recorded key matched and authentication
+    /// succeeded.
+    Connected,
+    /// The host is not recorded. `presented` is the fingerprint the server
+    /// presented during the test handshake — the fingerprint to show next
+    /// to the Trust this host action.
+    UnknownHostKey {
+        host: String,
+        port: u16,
+        presented: String,
+    },
+    /// The host is recorded but the server presented a different key. There
+    /// is no trust action for this state: a changed key is either a rebuilt
+    /// host or an interception.
+    ChangedHostKey {
+        host: String,
+        port: u16,
+        recorded: String,
+        presented: String,
+    },
+    /// Any other failure, with its message.
+    Failed(String),
+}
+
+/// Runs the SSH tunnel test for `config`, classifying the two host-key
+/// refusals the Settings form renders with their fingerprints and a trust
+/// action.
+pub fn test_tunnel_connection(config: &SshTunnelConfig, secret: Option<&str>) -> SshTestOutcome {
+    match establish_session_with_expected_key(config, secret, None) {
+        Ok(_) => SshTestOutcome::Connected,
+        Err(EstablishError::HostKey(error)) => match error {
+            SshHostKeyError::Unknown {
+                host,
+                port,
+                presented,
+            } => SshTestOutcome::UnknownHostKey {
+                host,
+                port,
+                presented,
+            },
+            SshHostKeyError::Changed {
+                host,
+                port,
+                recorded,
+                presented,
+            } => SshTestOutcome::ChangedHostKey {
+                host,
+                port,
+                recorded,
+                presented,
+            },
+            SshHostKeyError::Mismatch { .. } => SshTestOutcome::Failed(error.to_string()),
+        },
+        Err(EstablishError::Other(error)) => SshTestOutcome::Failed(error.to_string()),
     }
+}
 
-    if !session.authenticated() {
-        return Err(DbError::connection_failed(
-            "SSH authentication failed".to_string(),
-        ));
+/// The desktop's Trust this host action for an unknown SSH host (C1's
+/// show-then-pin flow): pin the host key, accepting only `shown_fingerprint`
+/// — the fingerprint the test outcome showed and the user confirmed.
+///
+/// The seam re-fetches the key the server presents
+/// ([`fetch_host_key_fingerprint`]) and refuses when it no longer matches
+/// the shown fingerprint; the enrollment then goes through
+/// [`enroll_host_key`] with exactly that fingerprint, whose own expected
+/// check re-verifies it on the enrollment's dial. A key that changed between
+/// the show and the click therefore leaves the host untrusted.
+pub fn trust_presented_host_key(
+    config: &SshTunnelConfig,
+    shown_fingerprint: &str,
+) -> Result<EnrolledHostKey, DbError> {
+    trust_presented_host_key_with(
+        config,
+        shown_fingerprint,
+        fetch_host_key_fingerprint,
+        enroll_host_key,
+    )
+}
+
+/// The show-then-pin seam with the fetch and enroll steps injected, so the
+/// decision — enroll exactly the shown fingerprint, refuse anything else —
+/// is testable without a server.
+fn trust_presented_host_key_with(
+    config: &SshTunnelConfig,
+    shown_fingerprint: &str,
+    fetch: impl Fn(&SshTunnelConfig) -> Result<String, DbError>,
+    mut enroll: impl FnMut(&SshTunnelConfig, Option<&str>) -> Result<EnrolledHostKey, DbError>,
+) -> Result<EnrolledHostKey, DbError> {
+    let presented = fetch(config)?;
+    let resolved = resolve_for_dial(config)?;
+    let shown = host_key::normalize_fingerprint(shown_fingerprint);
+    if presented != shown {
+        return Err(SshHostKeyError::Mismatch {
+            host: resolved.host,
+            port: resolved.port,
+            expected: shown,
+            presented,
+        }
+        .into());
     }
+    // Enroll exactly the fingerprint the user was shown; the enrollment's
+    // own expected-key check re-verifies it on its dial.
+    enroll(config, Some(&shown))
+}
 
-    log::info!(
-        "[SSH] Phase 3/3: Authentication completed in {:.2}ms",
-        phase_start.elapsed().as_secs_f64() * 1000.0
-    );
+/// Lists the host keys this desktop has recorded for SSH tunnels, sorted by
+/// host then port.
+pub fn list_recorded_host_keys() -> Result<Vec<RecordedHostKey>, DbError> {
+    let known_hosts = host_key::tofu_known_hosts_path()?;
+    host_key::list_recorded_host_keys_at(&known_hosts)
+}
 
-    log::info!(
-        "[SSH] Session established, total time: {:.2}ms",
-        total_start.elapsed().as_secs_f64() * 1000.0
-    );
+/// Lists the recorded host keys in `known_hosts`: the path-injected core of
+/// [`list_recorded_host_keys`], and the seam a caller with its own store
+/// file uses.
+pub fn list_recorded_host_keys_in(known_hosts: &Path) -> Result<Vec<RecordedHostKey>, DbError> {
+    host_key::list_recorded_host_keys_at(known_hosts)
+}
 
-    Ok(session)
+/// Removes the recorded host key of `host:port`. Returns whether a key was
+/// recorded; after a removal the next connection to the host refuses as
+/// unknown until a new key is enrolled.
+pub fn remove_recorded_host_key(host: &str, port: u16) -> Result<bool, DbError> {
+    let known_hosts = host_key::tofu_known_hosts_path()?;
+    host_key::remove_recorded_host_key_at(&known_hosts, host, port)
+}
+
+/// Removes the recorded host key of `host:port` in `known_hosts`: the
+/// path-injected core of [`remove_recorded_host_key`].
+pub fn remove_recorded_host_key_in(
+    known_hosts: &Path,
+    host: &str,
+    port: u16,
+) -> Result<bool, DbError> {
+    host_key::remove_recorded_host_key_at(known_hosts, host, port)
 }
 
 /// Expand `~` at the start of a path to the user's home directory.
@@ -456,253 +697,8 @@ fn expand_tilde(path: &Path) -> std::path::PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// Host-key fingerprint helpers
+// Host-key verification and enrollment (C1) live in `host_key`.
 // ---------------------------------------------------------------------------
-
-/// Outcome of comparing a stored known-hosts entry against the server's current key.
-#[derive(Debug, PartialEq, Eq)]
-enum HostKeyMatch {
-    /// Stored entry is already in `SHA256:<base64-nopad>` format and matches.
-    NewFormat,
-    /// Stored entry is the legacy lowercase-hex encoding of the same key bytes.
-    /// The caller should migrate the entry to `NewFormat` in place.
-    LegacyHex,
-    /// Neither format matches — the key has changed or is unknown.
-    Mismatch,
-}
-
-/// Returns the `SHA256:<base64-nopad>` fingerprint of `key`, byte-identical to
-/// `ssh-keygen -lf` output for the same raw key bytes.
-fn sha256_base64_fingerprint(key: &[u8]) -> String {
-    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)))
-}
-
-/// Compares `stored` (a line from `ssh_known_hosts`) against the server's current
-/// `key` bytes and classifies the relationship.
-///
-/// Migration invariant: `LegacyHex` is returned ONLY when re-deriving the legacy
-/// hex from the SAME `key` bytes via `hex_encode` equals `stored`. This guarantees
-/// migration never widens acceptance — a stored legacy-hex entry that would have been
-/// rejected under the old comparison (because the key changed) still yields `Mismatch`.
-fn host_key_matches_stored(stored: &str, key: &[u8]) -> HostKeyMatch {
-    if stored == sha256_base64_fingerprint(key) {
-        return HostKeyMatch::NewFormat;
-    }
-
-    if !stored.starts_with("SHA256:") && stored == hex_encode(key) {
-        return HostKeyMatch::LegacyHex;
-    }
-
-    HostKeyMatch::Mismatch
-}
-
-fn verify_or_store_host_key(session: &Session, host: &str, port: u16) -> Result<(), DbError> {
-    let (key, _) = session.host_key().ok_or_else(|| {
-        DbError::connection_failed("SSH server did not present a host key".to_string())
-    })?;
-
-    let fingerprint = current_host_key_fingerprint(session)?;
-
-    let known_hosts_path = tofu_known_hosts_path()?;
-    let mut entries = load_tofu_known_hosts(&known_hosts_path)?;
-    let entry_key = format!("{}\t{}", host, port);
-
-    if let Some(existing) = entries.get(&entry_key) {
-        match host_key_matches_stored(existing, key) {
-            HostKeyMatch::NewFormat => return Ok(()),
-            HostKeyMatch::LegacyHex => {
-                entries.insert(entry_key, fingerprint);
-                save_tofu_known_hosts(&known_hosts_path, &entries)?;
-                return Ok(());
-            }
-            HostKeyMatch::Mismatch => {
-                return Err(DbError::connection_failed(format!(
-                    "SSH host key mismatch for {}:{} (possible MITM attack)",
-                    host, port
-                )));
-            }
-        }
-    }
-
-    entries.insert(entry_key, fingerprint);
-    save_tofu_known_hosts(&known_hosts_path, &entries)?;
-
-    log::warn!(
-        "[SSH] First connection to {}:{} -- storing host key (TOFU)",
-        host,
-        port
-    );
-
-    Ok(())
-}
-
-fn current_host_key_fingerprint(session: &Session) -> Result<String, DbError> {
-    let (key, _) = session.host_key().ok_or_else(|| {
-        DbError::connection_failed("SSH server did not present a host key".to_string())
-    })?;
-
-    Ok(sha256_base64_fingerprint(key))
-}
-
-const KNOWN_HOSTS_FILE: &str = "ssh_known_hosts";
-
-fn tofu_known_hosts_path() -> Result<PathBuf, DbError> {
-    let dir = dbflux_storage::paths::data_dir().map_err(|e| {
-        DbError::connection_failed(format!(
-            "Failed to resolve data directory for SSH known hosts: {e}"
-        ))
-    })?;
-    let new_path = dir.join(KNOWN_HOSTS_FILE);
-    migrate_legacy_known_hosts(&new_path);
-    Ok(new_path)
-}
-
-/// One-time best-effort move of the pre-0.7 SSH known-hosts file from the legacy
-/// config directory (`~/.config/dbflux/ssh_known_hosts`) into the data directory.
-///
-/// Runs at most once per process via `Once`. Never blocks startup and never
-/// errors out: any failure leaves the new path absent, which simply triggers a
-/// fresh TOFU acceptance on the next SSH connect (the pre-existing clean-break
-/// behavior). All best-effort failures are logged with `log::warn!`, never
-/// silently dropped via `let _ =`.
-fn migrate_legacy_known_hosts(new_path: &Path) {
-    static MIGRATED: std::sync::Once = std::sync::Once::new();
-    MIGRATED.call_once(|| {
-        if new_path.exists() {
-            return;
-        }
-        let Some(config_dir) = dirs::config_dir() else {
-            return;
-        };
-        let old_path = config_dir.join("dbflux").join(KNOWN_HOSTS_FILE);
-        if !old_path.exists() {
-            return;
-        }
-        migrate_known_hosts_paths(&old_path, new_path);
-    });
-}
-
-/// Pure, path-injected core of the known-hosts migration. Best-effort; returns
-/// nothing. Caller supplies old and new paths so this is unit-testable without
-/// mutating process environment variables.
-///
-/// Attempts an atomic `fs::rename` first; falls back to copy-then-remove on
-/// cross-device or other rename failures. All best-effort failures are logged
-/// with `log::warn!`, never silently discarded.
-fn migrate_known_hosts_paths(old_path: &Path, new_path: &Path) {
-    if new_path.exists() {
-        return;
-    }
-    if !old_path.exists() {
-        return;
-    }
-
-    match std::fs::rename(old_path, new_path) {
-        Ok(()) => {
-            if let Err(e) = dbflux_storage::paths::secure_file_permissions(new_path) {
-                log::warn!("Migrated SSH known_hosts but failed to set 0o600: {e}");
-            }
-            log::info!("Migrated SSH known_hosts from {old_path:?} to {new_path:?}");
-        }
-        Err(rename_err) => match std::fs::copy(old_path, new_path) {
-            Ok(_) => {
-                if let Err(e) = dbflux_storage::paths::secure_file_permissions(new_path) {
-                    log::warn!("Copied SSH known_hosts but failed to set 0o600: {e}");
-                }
-                if let Err(e) = std::fs::remove_file(old_path) {
-                    log::warn!(
-                        "Copied SSH known_hosts to new path but failed to remove old file {old_path:?}: {e}"
-                    );
-                } else {
-                    log::info!("Migrated (copy) SSH known_hosts from {old_path:?} to {new_path:?}");
-                }
-            }
-            Err(copy_err) => {
-                log::warn!(
-                    "Could not migrate SSH known_hosts (rename: {rename_err}; copy: {copy_err}); \
-                         a fresh TOFU prompt will occur on next connect"
-                );
-            }
-        },
-    }
-}
-
-fn load_tofu_known_hosts(path: &Path) -> Result<BTreeMap<String, String>, DbError> {
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-
-    let content = std::fs::read_to_string(path).map_err(|error| {
-        DbError::connection_failed(format!("Failed to read SSH known hosts: {}", error))
-    })?;
-
-    let mut entries = BTreeMap::new();
-
-    for line in content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        let mut parts = line.splitn(3, '\t');
-
-        let Some(host) = parts.next() else {
-            continue;
-        };
-        let Some(port) = parts.next() else {
-            continue;
-        };
-        let Some(fingerprint) = parts.next() else {
-            continue;
-        };
-
-        entries.insert(format!("{}\t{}", host, port), fingerprint.to_string());
-    }
-
-    Ok(entries)
-}
-
-fn save_tofu_known_hosts(path: &Path, entries: &BTreeMap<String, String>) -> Result<(), DbError> {
-    let mut output = String::new();
-
-    for (key, fingerprint) in entries {
-        let mut parts = key.splitn(2, '\t');
-        let Some(host) = parts.next() else {
-            continue;
-        };
-        let Some(port) = parts.next() else {
-            continue;
-        };
-
-        output.push_str(host);
-        output.push('\t');
-        output.push_str(port);
-        output.push('\t');
-        output.push_str(fingerprint);
-        output.push('\n');
-    }
-
-    std::fs::write(path, output).map_err(|error| {
-        DbError::connection_failed(format!("Failed to write SSH known hosts: {}", error))
-    })
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-
-    // `byte >> 4` and `byte & 0x0f` are always in 0..=15, so each index is
-    // within the 16-byte HEX alphabet.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "byte >> 4 and byte & 0x0f are always in 0..=15, within the 16-byte HEX alphabet"
-    )]
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-
-    output
-}
 
 fn authenticate_with_key(
     session: &Session,
@@ -1304,168 +1300,143 @@ mod tests {
         assert!(debug_str.contains("SessionPassphraseVault"));
     }
 
-    // SHA-256 fingerprint helper tests
+    // -----------------------------------------------------------------------
+    // T5b: the trust seam (fetch then enroll exactly the shown fingerprint)
+    // -----------------------------------------------------------------------
 
-    #[test]
-    fn sha256_base64_fingerprint_matches_ssh_keygen_format() {
-        // Known input: 4 zero bytes.  Expected: SHA256-base64-nopad of [0,0,0,0].
-        // base64-std-nopad of SHA256([0,0,0,0]) = 3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk
-        // (standard alphabet, no '=' padding)
-        let key: &[u8] = &[0u8; 4];
-        let fp = sha256_base64_fingerprint(key);
-        assert!(fp.starts_with("SHA256:"), "must start with 'SHA256:': {fp}");
-        assert!(!fp.contains('='), "must not contain '=' padding: {fp}");
-        assert_eq!(fp, "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk");
-    }
-
-    #[test]
-    fn legacy_hex_entry_is_recognized_and_upgraded() {
-        const KEY: &[u8] = b"test-key-bytes";
-        let legacy = hex_encode(KEY);
-        let new_fp = sha256_base64_fingerprint(KEY);
-
-        assert_eq!(
-            host_key_matches_stored(&legacy, KEY),
-            HostKeyMatch::LegacyHex,
-            "stored legacy-hex of same key must be LegacyHex"
-        );
-        assert_eq!(
-            host_key_matches_stored(&new_fp, KEY),
-            HostKeyMatch::NewFormat,
-            "stored SHA256: of same key must be NewFormat"
-        );
-    }
-
-    #[test]
-    fn genuine_key_change_is_mismatch() {
-        const KEY_A: &[u8] = b"key-a";
-        const KEY_B: &[u8] = b"key-b";
-
-        let legacy_a = hex_encode(KEY_A);
-        let new_a = sha256_base64_fingerprint(KEY_A);
-
-        assert_eq!(
-            host_key_matches_stored(&legacy_a, KEY_B),
-            HostKeyMatch::Mismatch,
-            "legacy hex of key_A must not match key_B"
-        );
-        assert_eq!(
-            host_key_matches_stored(&new_a, KEY_B),
-            HostKeyMatch::Mismatch,
-            "SHA256 fingerprint of key_A must not match key_B"
-        );
-    }
-
-    // ---------------------------------------------------------------------------
-    // Known-hosts path + migration tests
-    // ---------------------------------------------------------------------------
-
-    #[test]
-    fn known_hosts_path_parent_is_data_dir() {
-        let path = tofu_known_hosts_path().expect("must resolve known hosts path");
-        let data_dir = dbflux_storage::paths::data_dir().expect("must resolve data dir");
-
-        assert_eq!(
-            path.parent().expect("known hosts path must have a parent"),
-            data_dir,
-            "ssh_known_hosts must be located under the data directory"
-        );
-        assert_eq!(
-            path.file_name().and_then(|n| n.to_str()),
-            Some("ssh_known_hosts"),
-            "known hosts file must be named 'ssh_known_hosts'"
-        );
-    }
-
-    #[test]
-    fn migration_moves_old_file_to_new() {
-        let dir = tempfile::TempDir::new().expect("create temp dir");
-        let old_path = dir.path().join("old_known_hosts");
-        let new_path = dir.path().join("new_known_hosts");
-
-        let content = "host\t22\tSHA256:abc";
-        std::fs::write(&old_path, content).expect("write old file");
-
-        migrate_known_hosts_paths(&old_path, &new_path);
-
-        assert!(new_path.exists(), "new file must exist after migration");
-        assert!(
-            !old_path.exists(),
-            "old file must be removed after migration"
-        );
-        let new_content = std::fs::read_to_string(&new_path).expect("read new file");
-        assert_eq!(new_content, content, "new file must have the same content");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&new_path)
-                .expect("metadata readable")
-                .permissions()
-                .mode();
-            assert_eq!(
-                mode & 0o777,
-                0o600,
-                "migrated file must be 0o600, got {:o}",
-                mode & 0o777
-            );
+    fn seam_config() -> SshTunnelConfig {
+        SshTunnelConfig {
+            host: "bastion.internal".to_string(),
+            port: 22,
+            user: "tester".to_string(),
+            auth_method: SshAuthMethod::Password,
+            ssh_config_host: None,
         }
     }
 
+    const SHOWN: &str = "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CHANGED: &str = "SHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// The seam enrolls exactly the fingerprint it showed: the enrollment
+    /// receives the shown fingerprint as its expected key, never the
+    /// fetched one, so the store can only record what the user confirmed.
     #[test]
-    fn migration_noop_when_new_exists() {
-        let dir = tempfile::TempDir::new().expect("create temp dir");
-        let old_path = dir.path().join("old_known_hosts");
-        let new_path = dir.path().join("new_known_hosts");
+    fn trust_enrolls_exactly_the_fingerprint_it_showed() {
+        let mut enrolled_with: Option<Option<String>> = None;
 
-        std::fs::write(&old_path, "old content").expect("write old file");
-        std::fs::write(&new_path, "new content").expect("write new file");
+        let result = trust_presented_host_key_with(
+            &seam_config(),
+            SHOWN,
+            // The fetch sees the same key the user was shown.
+            |_config| Ok(SHOWN.to_string()),
+            |config, expected| {
+                assert_eq!(config.host, "bastion.internal");
+                enrolled_with = Some(expected.map(str::to_string));
+                Ok(EnrolledHostKey {
+                    host: config.host.to_string(),
+                    port: config.port,
+                    fingerprint: expected
+                        .expect("the shown fingerprint is passed")
+                        .to_string(),
+                })
+            },
+        )
+        .expect("a matching fetch enrolls");
 
-        migrate_known_hosts_paths(&old_path, &new_path);
-
-        let new_content = std::fs::read_to_string(&new_path).expect("read new file");
+        assert_eq!(result.fingerprint, SHOWN);
         assert_eq!(
-            new_content, "new content",
-            "new file must remain unchanged when it already exists"
-        );
-        assert!(
-            old_path.exists(),
-            "old file must remain when new already exists"
+            enrolled_with,
+            Some(Some(SHOWN.to_string())),
+            "the enrollment must pin exactly the shown fingerprint"
         );
     }
 
+    /// A fingerprint that changed between the show and the click refuses
+    /// before any enrollment runs, so the host stays untrusted.
     #[test]
-    fn migration_noop_when_old_absent() {
-        let dir = tempfile::TempDir::new().expect("create temp dir");
-        let old_path = dir.path().join("old_known_hosts");
-        let new_path = dir.path().join("new_known_hosts");
+    fn trust_refuses_when_the_key_changed_since_it_was_shown() {
+        let result = trust_presented_host_key_with(
+            &seam_config(),
+            SHOWN,
+            // The server now presents a different key than the one shown.
+            |_config| Ok(CHANGED.to_string()),
+            |_config, _expected| panic!("a changed key must never reach the enrollment"),
+        );
 
-        migrate_known_hosts_paths(&old_path, &new_path);
-
+        let message = result
+            .expect_err("a key that changed since the show must refuse")
+            .to_string();
         assert!(
-            !new_path.exists(),
-            "new file must not be created when old is absent"
+            message.contains("does not match"),
+            "the refusal must say the fingerprint does not match: {message}"
+        );
+        assert!(
+            message.contains("bastion.internal:22"),
+            "the refusal must name the host: {message}"
+        );
+        assert!(
+            message.contains(SHOWN) && message.contains(CHANGED),
+            "the refusal must name both fingerprints: {message}"
         );
     }
 
+    /// The seam normalizes what it compares, so a shown fingerprint with a
+    /// lowercase prefix or padding still matches its canonical form.
     #[test]
-    fn migration_failure_tolerated() {
-        let dir = tempfile::TempDir::new().expect("create temp dir");
-        let old_path = dir.path().join("old_known_hosts");
-        // Point new_path at a location whose parent does not exist.
-        let new_path = dir
-            .path()
-            .join("nonexistent_parent")
-            .join("new_known_hosts");
+    fn trust_normalizes_the_shown_fingerprint_before_comparing() {
+        let result = trust_presented_host_key_with(
+            &seam_config(),
+            " sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+            |_config| Ok(SHOWN.to_string()),
+            |_config, expected| {
+                Ok(EnrolledHostKey {
+                    host: "bastion.internal".to_string(),
+                    port: 22,
+                    fingerprint: expected.unwrap().to_string(),
+                })
+            },
+        );
 
-        std::fs::write(&old_path, "content").expect("write old file");
+        assert_eq!(
+            result
+                .expect("a normalized shown fingerprint matches")
+                .fingerprint,
+            SHOWN
+        );
+    }
 
-        // Must not panic; rename and copy both fail due to missing parent.
-        migrate_known_hosts_paths(&old_path, &new_path);
+    /// Any other failure of the test connection is reported as `Failed`
+    /// with its message, never misread as a host-key state. The failure is
+    /// produced by a controlled peer: the listener stays bound for the
+    /// whole dial, accepts the connection and closes it immediately, so
+    /// the handshake fails deterministically — nothing can reclaim the
+    /// port the way a dropped listener's port can be.
+    #[test]
+    fn test_tunnel_connection_reports_other_failures_as_failed() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
+        let port = listener.local_addr().expect("bound address").port();
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("the test dials the peer");
+            drop(stream);
+        });
 
+        let config = SshTunnelConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "tester".to_string(),
+            auth_method: SshAuthMethod::Password,
+            ssh_config_host: None,
+        };
+
+        let outcome = test_tunnel_connection(&config, None);
+        peer.join().expect("the peer served its connection");
+
+        let SshTestOutcome::Failed(message) = outcome else {
+            panic!("a handshake failure must be Failed, not a host-key state");
+        };
         assert!(
-            !new_path.exists(),
-            "new file must not exist after a failed migration"
+            message.contains("SSH handshake failed"),
+            "the failure carries the handshake's message: {message}"
         );
     }
 }

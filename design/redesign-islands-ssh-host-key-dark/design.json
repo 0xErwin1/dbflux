@@ -1,0 +1,28 @@
+{
+  "title": "DBFlux redesign: SSH host keys · dark",
+  "brief": "T5b closes the T5 regression: a new SSH host refuses to connect and the desktop had no way to trust it. The SSH tunnel settings form's test action shows the presented fingerprint with a Trust this host action for an unknown host, a hard stop with both fingerprints when the recorded key changed, and the SSH tunnels section lists every recorded host key with removal.",
+  "feature": "odd/tasks/headless-server.md",
+  "artboards": [
+    {
+      "file": "01-isl-ssh-unknown-host.html",
+      "title": "SSH tunnel form: test fails, host key unknown",
+      "tradeoff": "The fingerprint and one trust action sit inside the test banner, one step from the failure; safety still depends on the user comparing the fingerprint out of band.",
+      "width": 1320,
+      "height": 900
+    },
+    {
+      "file": "02-isl-ssh-changed-key.html",
+      "title": "SSH tunnel form: test fails, host key changed",
+      "tradeoff": "A hard stop with no trust action: recovering a rebuilt host means removing the old key and comparing the new one, which is slower and never accidental.",
+      "width": 1320,
+      "height": 900
+    },
+    {
+      "file": "03-isl-ssh-host-keys.html",
+      "title": "SSH tunnels: recorded host keys",
+      "tradeoff": "Recorded keys live in the SSH tunnels section right under the form that uses them; the pane scrolls, so the group sits below the fold instead of getting its own settings page.",
+      "width": 1320,
+      "height": 900
+    }
+  ]
+}

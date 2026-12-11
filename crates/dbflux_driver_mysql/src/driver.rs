@@ -892,12 +892,17 @@ impl DbDriver for MysqlDriver {
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let config = extract_mysql_config(&profile.config)?;
+        let egress_policy = egress_tls::EgressTlsPolicy::from_profile(profile);
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
 
         if config.use_uri {
-            return self.connect_with_uri(config.uri.as_deref().unwrap_or(""), password);
+            return self.connect_with_uri(
+                config.uri.as_deref().unwrap_or(""),
+                password,
+                &egress_policy,
+            );
         }
 
         if let Some(tunnel_config) = &config.ssh_tunnel {
@@ -911,6 +916,7 @@ impl DbDriver for MysqlDriver {
                 password,
                 &config.ssl_mode,
                 &config.ssl_paths,
+                &egress_policy,
             )
         } else {
             self.connect_direct(
@@ -921,6 +927,7 @@ impl DbDriver for MysqlDriver {
                 password,
                 &config.ssl_mode,
                 &config.ssl_paths,
+                &egress_policy,
             )
         }
     }
@@ -1280,6 +1287,16 @@ fn mysql_type_to_kind(col_type: mysql::consts::ColumnType) -> ColumnKind {
     }
 }
 
+/// The canonical spelling of a MySQL ssl mode: the one identifier the
+/// strict-egress gate and the connection options agree on. The gate has
+/// always matched case-insensitively while the option builder matches
+/// exactly, so the mode is normalized once, where it enters the driver, and
+/// every consumer — the gate, the PREFERRED fallback, the option builder —
+/// compares the same value.
+fn normalize_mysql_ssl_mode(mode: &str) -> String {
+    mode.trim().to_ascii_uppercase()
+}
+
 fn extract_mysql_config(config: &DbConfig) -> Result<ExtractedMysqlConfig, DbError> {
     match config {
         DbConfig::MySQL {
@@ -1302,7 +1319,7 @@ fn extract_mysql_config(config: &DbConfig) -> Result<ExtractedMysqlConfig, DbErr
             port: *port,
             user: user.clone(),
             database: database.clone(),
-            ssl_mode: ssl_mode.clone().unwrap_or_else(|| "PREFERRED".to_string()),
+            ssl_mode: normalize_mysql_ssl_mode(ssl_mode.as_deref().unwrap_or("PREFERRED")),
             ssl_paths: MysqlSslPaths {
                 root_cert: ssl_root_cert_path.clone(),
                 client_cert: ssl_client_cert_path.clone(),
@@ -1428,7 +1445,17 @@ impl MysqlDriver {
         &self,
         base_uri: &str,
         password: Option<&str>,
+        egress_policy: &egress_tls::EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': a URI profile cannot configure TLS in this driver, so strict
+        // egress refuses it outright rather than connecting in plaintext.
+        if egress_policy.strict {
+            return Err(egress_tls::MysqlStrictRefusal::UriProfilesCarryNoTls {
+                host: mysql_uri_host(base_uri),
+            }
+            .into());
+        }
+
         let uri = inject_password_into_mysql_uri(base_uri, password);
 
         let opts = Opts::from_url(&uri).map_err(|e| format_mysql_uri_error(&e, base_uri))?;
@@ -1486,7 +1513,12 @@ impl MysqlDriver {
         password: Option<&str>,
         ssl_mode: &str,
         ssl_paths: &MysqlSslPaths,
+        egress_policy: &egress_tls::EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress requires VERIFY_IDENTITY on a direct connection.
+        egress_tls::enforce_verified_tls(egress_policy, ssl_mode, host, false)
+            .map_err(DbError::from)?;
+
         log::info!(
             "Connecting directly to MySQL at {}:{} as {} (database: {:?}, ssl: {})",
             host,
@@ -1573,7 +1605,15 @@ impl MysqlDriver {
         db_password: Option<&str>,
         ssl_mode: &str,
         ssl_paths: &MysqlSslPaths,
+        egress_policy: &egress_tls::EgressTlsPolicy,
     ) -> Result<Box<dyn Connection>, DbError> {
+        // C1': strict egress requires VERIFY_IDENTITY through a tunnel unless
+        // the bastion-loopback exception was explicitly requested and
+        // applies. Enforced before any tunnel is opened, so a refusal never
+        // dials SSH.
+        egress_tls::enforce_verified_tls(egress_policy, ssl_mode, db_host, true)
+            .map_err(DbError::from)?;
+
         let total_start = Instant::now();
 
         log::info!("[SSH] Starting dual tunnels to {}:{}", db_host, db_port);
@@ -1858,6 +1898,22 @@ fn split_mysql_uri_secret(uri: &str) -> FieldExportTransform {
         skeleton,
         secret: dbflux_core::secrecy::SecretString::from(password),
     }
+}
+
+/// The host a mysql URI names, for error messages: the authority between
+/// the credentials and the path. Best effort — an unusual URI yields the
+/// empty string and the connect itself reports the real parse failure.
+fn mysql_uri_host(uri: &str) -> String {
+    let Some(rest) = uri.strip_prefix("mysql://") else {
+        return String::new();
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host_part = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let (host, _) = split_uri_host_port(host_part);
+    host.to_string()
 }
 
 fn inject_password_into_mysql_uri(base_uri: &str, password: Option<&str>) -> String {
@@ -5973,6 +6029,134 @@ mod tests {
     }
 
     #[test]
+    fn the_ssl_mode_is_normalized_once_where_the_driver_reads_it() {
+        use super::{DbConfig, extract_mysql_config};
+
+        fn extracted_mode(mode: Option<&str>) -> String {
+            let mut config = DbConfig::default_mysql();
+            if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+                *ssl_mode = mode.map(str::to_string);
+            }
+            extract_mysql_config(&config)
+                .expect("a mysql config extracts")
+                .ssl_mode
+        }
+
+        assert_eq!(extracted_mode(None), "PREFERRED");
+        assert_eq!(extracted_mode(Some(" preferred ")), "PREFERRED");
+        assert_eq!(extracted_mode(Some("verify_identity")), "VERIFY_IDENTITY");
+        assert_eq!(extracted_mode(Some("Verify_Identity")), "VERIFY_IDENTITY");
+        // An unknown value stays itself: the gate refuses it and the option
+        // builder keeps its documented PREFERRED-like fallback.
+        assert_eq!(extracted_mode(Some("SOMETHING_ELSE")), "SOMETHING_ELSE");
+    }
+
+    #[test]
+    fn the_mode_the_strict_gate_accepts_is_the_mode_the_connection_uses() {
+        use super::{DbConfig, MysqlSslPaths, build_mysql_opts, egress_tls, extract_mysql_config};
+
+        fn ssl_flags_of_profile_mode(mode: &str) -> (bool, bool) {
+            let mut config = DbConfig::default_mysql();
+            if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+                *ssl_mode = Some(mode.to_string());
+            }
+            let extracted = extract_mysql_config(&config).expect("a mysql config extracts");
+
+            let strict = egress_tls::EgressTlsPolicy {
+                strict: true,
+                allow_tunnel_loopback: false,
+            };
+            assert!(
+                egress_tls::enforce_verified_tls(
+                    &strict,
+                    &extracted.ssl_mode,
+                    "db.internal",
+                    false
+                )
+                .is_ok(),
+                "{mode} passes the strict gate after normalization"
+            );
+
+            let opts = build_mysql_opts(
+                "db.internal",
+                3306,
+                "root",
+                None,
+                None,
+                &extracted.ssl_mode,
+                &MysqlSslPaths {
+                    root_cert: None,
+                    client_cert: None,
+                    client_key: None,
+                },
+            );
+            let ssl = opts
+                .get_ssl_opts()
+                .expect("a verifying mode sets ssl options");
+            (ssl.accept_invalid_certs(), ssl.skip_domain_validation())
+        }
+
+        // Both spellings must connect with full verification: the strict
+        // gate accepts the mode case-insensitively, so a hand-edited profile
+        // spelling it lowercase must not fall through to the option
+        // builder's unknown-mode fallback, which accepts invalid
+        // certificates.
+        assert_eq!(
+            ssl_flags_of_profile_mode("VERIFY_IDENTITY"),
+            (false, false),
+            "the canonical spelling fully verifies"
+        );
+        assert_eq!(
+            ssl_flags_of_profile_mode("verify_identity"),
+            (false, false),
+            "the lowercase spelling must build the same options, not the fallback"
+        );
+    }
+
+    #[test]
+    fn an_unknown_mode_keeps_the_preferred_like_fallback() {
+        use super::{DbConfig, MysqlSslPaths, build_mysql_opts, egress_tls, extract_mysql_config};
+
+        let mut config = DbConfig::default_mysql();
+        if let DbConfig::MySQL { ssl_mode, .. } = &mut config {
+            *ssl_mode = Some("SOMETHING_ELSE".to_string());
+        }
+        let extracted = extract_mysql_config(&config).expect("a mysql config extracts");
+
+        let strict = egress_tls::EgressTlsPolicy {
+            strict: true,
+            allow_tunnel_loopback: false,
+        };
+        assert!(
+            egress_tls::enforce_verified_tls(&strict, &extracted.ssl_mode, "db.internal", false)
+                .is_err(),
+            "an unknown mode must not pass the strict gate"
+        );
+
+        let opts = build_mysql_opts(
+            "db.internal",
+            3306,
+            "root",
+            None,
+            None,
+            &extracted.ssl_mode,
+            &MysqlSslPaths {
+                root_cert: None,
+                client_cert: None,
+                client_key: None,
+            },
+        );
+        let ssl = opts
+            .get_ssl_opts()
+            .expect("the documented fallback sets ssl options");
+        assert!(
+            ssl.accept_invalid_certs(),
+            "an unknown mode keeps the PREFERRED-like fallback"
+        );
+        assert!(!ssl.skip_domain_validation());
+    }
+
+    #[test]
     fn uri_opts_send_client_identity_program_name() {
         let opts = Opts::from_url("mysql://root@localhost:3306/app")
             .expect("uri should parse into mysql Opts");
@@ -7117,3 +7301,12 @@ mod constraint_codegen_tests;
 mod declared_table;
 #[cfg(test)]
 mod declared_table_tests;
+
+mod egress_tls;
+#[cfg(test)]
+mod egress_tls_tests;
+
+/// `connection_settings` keys the headless/daemon path sets to opt a profile
+/// into hardened egress TLS (C1'). Re-exported so the daemon references the
+/// exact keys instead of restating them.
+pub use egress_tls::{STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING};

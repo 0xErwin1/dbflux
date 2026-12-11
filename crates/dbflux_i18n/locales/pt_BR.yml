@@ -6087,6 +6087,30 @@ settings:
       host_and_user_required: O host e o usuário são obrigatórios
       save_failed: "Falha ao salvar os perfis de túnel SSH: %{error}"
       delete_failed: "Falha ao excluir o perfil de túnel SSH: %{error}"
+      test_failed: "Falha ao testar o túnel SSH: %{error}"
+    host_key:
+      unknown_title: "Chave de host desconhecida"
+      unknown_body: "Este host ainda não está registrado. Compare esta impressão digital por um canal em que você já confia — o console do provedor, não esta conexão — antes de confiar no host."
+      presented_fingerprint: "Impressão digital apresentada"
+      trust: "Confiar neste host"
+      trust_hint: "Registra exatamente esta impressão digital. Uma chave que mudar antes do clique é recusada."
+      changed_title: "A chave de host mudou"
+      changed_body: "Este host apresentou uma chave diferente da registrada. Pode ser um servidor reconstruído, ou alguém respondendo em seu lugar. O DBFlux parou antes de enviar as credenciais SSH ou uma consulta ao banco de dados."
+      recorded: "Registrada"
+      presented_now: "Apresentada agora"
+      mismatch: "divergência"
+      attack_title: "Isto pode ser um ataque"
+      attack_body: "Aqui não há ação de confiança. Se você reconstruiu este host, remova a chave dele em Chaves de host registradas e teste de novo para comparar a chave nova. Se não, trate a conexão como interceptada."
+      trust_failed_title: "Falha ao confiar neste host"
+      trust_failed: "Falha ao confiar neste host: %{error}"
+    host_keys:
+      title: "Chaves de host registradas"
+      hint: "Hosts em que este desktop confia para túneis SSH. Remover uma chave faz a próxima conexão recusar o host até que você confie nele novamente."
+      empty: "Nenhuma chave de host registrada"
+      remove: "Remover"
+      remove_aria: "Remover a chave registrada de %{host}"
+      load_failed: "Falha ao ler as chaves de host registradas: %{error}"
+      remove_failed: "Falha ao remover a chave de host registrada: %{error}"
   proxies:
     group:
       authentication: "Autenticação"

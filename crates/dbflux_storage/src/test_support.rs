@@ -232,6 +232,46 @@ pub fn insert_connection_profile(
     .map(|_| ())
 }
 
+/// Holds the write lock of the database at `path` until it is dropped.
+///
+/// Tests in other crates sometimes need the internal database wedged: the
+/// daemon-acceptance tests park the audit flush of a stopping daemon inside
+/// the storage layer's busy timeout, so a second signal can be proven to
+/// land while the teardown is still running. The storage-boundary policy
+/// forbids every other crate from opening `dbflux.db`, so this guard is
+/// the one policy-correct way to hold that lock: it opens the database
+/// through the same helper as the rest of the test support and takes the
+/// write lock immediately with `BEGIN EXCLUSIVE`. In the database's WAL
+/// mode a second writer — the daemon's audit row, from its own process —
+/// then waits out its busy timeout instead of writing, which is the stall
+/// those tests rely on.
+///
+/// Dropping the guard closes the connection, and SQLite rolls the open
+/// transaction back and releases the lock as part of that close, so the
+/// next writer sees a free database again.
+pub struct ExclusiveWriteLock {
+    /// Holding the connection holds the transaction; the field is never
+    /// read because its drop is the guard's whole job.
+    #[expect(
+        dead_code,
+        reason = "the connection's drop rolls the transaction back and releases the lock; \
+                  reading it would serve no purpose"
+    )]
+    connection: Connection,
+}
+
+impl ExclusiveWriteLock {
+    /// Takes the write lock of the database at `path` and holds it until the
+    /// returned guard is dropped.
+    pub fn hold(path: &Path) -> Result<Self, StorageError> {
+        let connection = open(path)?;
+        connection
+            .execute_batch("BEGIN EXCLUSIVE")
+            .map_err(sqlite_error(path))?;
+        Ok(Self { connection })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +374,42 @@ mod tests {
         assert!(
             matches!(&error, StorageError::Sqlite { path, .. } if path == runtime.dbflux_db_path()),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn an_exclusive_lock_blocks_another_writer_until_it_is_dropped() {
+        let runtime = runtime();
+        execute_batch(&runtime, "CREATE TABLE fixture (label TEXT)").expect("create table");
+        let path = runtime.dbflux_db_path();
+
+        let held = ExclusiveWriteLock::hold(path).expect("take the database's write lock");
+
+        // A second writer with a short busy timeout cannot write while the
+        // lock is held. This crate owns its rusqlite dependency, so the probe
+        // opens its own connection the way a foreign process would.
+        let probe = Connection::open(path).expect("open the probing writer");
+        probe
+            .busy_timeout(std::time::Duration::from_millis(100))
+            .expect("a short busy timeout keeps the probe quick");
+        let blocked = probe
+            .execute("INSERT INTO fixture VALUES ('during')", [])
+            .expect_err("the held lock must block another writer");
+        assert!(
+            blocked.to_string().contains("locked"),
+            "the probe must report the lock, not something else: {blocked}"
+        );
+
+        drop(held);
+
+        probe
+            .execute("INSERT INTO fixture VALUES ('after')", [])
+            .expect("write once the lock is dropped");
+        assert_eq!(
+            query_column(&runtime, "SELECT label FROM fixture ORDER BY label", &[])
+                .expect("read the labels"),
+            vec![SqlValue::from("after")],
+            "the blocked write never landed, the one after the drop did"
         );
     }
 }

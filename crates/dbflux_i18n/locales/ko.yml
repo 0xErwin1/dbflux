@@ -6093,6 +6093,30 @@ settings:
       host_and_user_required: 호스트와 사용자는 필수입니다
       save_failed: "SSH 터널 프로필을 저장하지 못했습니다: %{error}"
       delete_failed: "SSH 터널 프로필을 삭제하지 못했습니다: %{error}"
+      test_failed: "SSH 터널 테스트 실패: %{error}"
+    host_key:
+      unknown_title: "알 수 없는 호스트 키"
+      unknown_body: "이 호스트는 아직 등록되지 않았습니다. 이 호스트를 신뢰하기 전에, 이 연결이 아니라 이미 신뢰하는 채널 — 호스팅 콘솔 — 에서 이 지문을 비교하세요."
+      presented_fingerprint: "제시된 지문"
+      trust: "이 호스트 신뢰"
+      trust_hint: "정확히 이 지문을 기록합니다. 클릭하기 전에 키가 바뀌면 거부됩니다."
+      changed_title: "호스트 키가 변경됨"
+      changed_body: "이 호스트가 등록된 키와 다른 키를 제시했습니다. 서버를 다시 설치했을 수도 있고, 그 자리에서 응답하는 다른 누군가일 수도 있습니다. DBFlux는 SSH 자격 증명이나 데이터베이스 쿼리를 보내기 전에 중단했습니다."
+      recorded: "등록됨"
+      presented_now: "현재 제시됨"
+      mismatch: "불일치"
+      attack_title: "공격일 수 있습니다"
+      attack_body: "여기에는 신뢰 작업이 없습니다. 이 호스트를 다시 설치했다면 기록된 호스트 키 아래에서 해당 키를 제거하고 다시 테스트하여 새 키를 비교하세요. 그렇지 않다면 이 연결을 가로챈 것으로 간주하세요."
+      trust_failed_title: "이 호스트를 신뢰하지 못했습니다"
+      trust_failed: "이 호스트 신뢰 실패: %{error}"
+    host_keys:
+      title: "기록된 호스트 키"
+      hint: "이 데스크톱이 SSH 터널에 대해 신뢰하는 호스트입니다. 키를 제거하면 다시 신뢰할 때까지 다음 연결이 해당 호스트를 거부합니다."
+      empty: "기록된 호스트 키 없음"
+      remove: "제거"
+      remove_aria: "%{host}의 기록된 키 제거"
+      load_failed: "기록된 호스트 키를 읽지 못했습니다: %{error}"
+      remove_failed: "기록된 호스트 키를 제거하지 못했습니다: %{error}"
   proxies:
     group:
       authentication: "인증"
