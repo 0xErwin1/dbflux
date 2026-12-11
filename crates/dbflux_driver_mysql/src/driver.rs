@@ -892,7 +892,8 @@ impl DbDriver for MysqlDriver {
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let config = extract_mysql_config(&profile.config)?;
-        let egress_policy = egress_tls::EgressTlsPolicy::from_profile(profile);
+        let egress_policy = egress_tls::EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = egress_tls::host_key_pin_from_profile(profile)?;
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
@@ -917,6 +918,7 @@ impl DbDriver for MysqlDriver {
                 &config.ssl_mode,
                 &config.ssl_paths,
                 &egress_policy,
+                host_key_pin.as_deref(),
             )
         } else {
             self.connect_direct(
@@ -1606,11 +1608,12 @@ impl MysqlDriver {
         ssl_mode: &str,
         ssl_paths: &MysqlSslPaths,
         egress_policy: &egress_tls::EgressTlsPolicy,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        // C1': strict egress requires VERIFY_IDENTITY through a tunnel unless
-        // the bastion-loopback exception was explicitly requested and
-        // applies. Enforced before any tunnel is opened, so a refusal never
-        // dials SSH.
+        // C1': strict egress refuses a tunnel unless the bastion-loopback
+        // exception was explicitly requested and applies: the client cannot
+        // verify the database host through one. Enforced before any tunnel is
+        // opened, so a refusal never dials SSH.
         egress_tls::enforce_verified_tls(egress_policy, ssl_mode, db_host, true)
             .map_err(DbError::from)?;
 
@@ -1623,7 +1626,13 @@ impl MysqlDriver {
         let OpenedSshTunnel {
             tunnel: tunnel1,
             ssh_host,
-        } = dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, db_host, db_port)?;
+        } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            db_host,
+            db_port,
+            host_key_pin,
+        )?;
         let local_port1 = tunnel1.local_port();
         log::info!("[SSH] Catalog tunnel on local port {}", local_port1);
         let ssh_catalog_tunnel = Arc::new(std::sync::Mutex::new(tunnel1));
@@ -1687,7 +1696,13 @@ impl MysqlDriver {
         log::info!("[SSH] Creating query tunnel (session 2/2)");
         let OpenedSshTunnel {
             tunnel: tunnel2, ..
-        } = dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, db_host, db_port)?;
+        } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            db_host,
+            db_port,
+            host_key_pin,
+        )?;
         let local_port2 = tunnel2.local_port();
         log::info!("[SSH] Query tunnel on local port {}", local_port2);
         let ssh_query_tunnel = Arc::new(std::sync::Mutex::new(tunnel2));
@@ -7309,4 +7324,6 @@ mod egress_tls_tests;
 /// `connection_settings` keys the headless/daemon path sets to opt a profile
 /// into hardened egress TLS (C1'). Re-exported so the daemon references the
 /// exact keys instead of restating them.
-pub use egress_tls::{STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING};
+pub use egress_tls::{
+    SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING,
+};

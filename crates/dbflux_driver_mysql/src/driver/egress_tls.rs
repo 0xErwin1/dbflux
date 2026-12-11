@@ -8,13 +8,15 @@
 //! so the desktop default (the profile's ssl-mode as configured) is
 //! unchanged.
 //!
-//! Known limitation: the MySQL client verifies the hostname of the address
-//! it dials, so `VERIFY_IDENTITY` through an SSH tunnel verifies the
-//! tunnel's loopback listener rather than the profile's host. The
-//! bastion-loopback exception is the supported tunnel configuration; a
-//! server certificate would need to cover the loopback name otherwise.
+//! The MySQL client verifies the hostname of the address it dials, and the
+//! `mysql` crate has no server-name override. Through an SSH tunnel it would
+//! verify the tunnel's loopback listener rather than the profile's database
+//! host, so strict egress refuses `VERIFY_IDENTITY` through a tunnel with a
+//! typed refusal ([`MysqlStrictRefusal::TunnelCannotVerifyHost`]). The
+//! bastion-loopback exception is the supported tunnel configuration.
 
 use dbflux_core::{ConnectionProfile, DbError};
+use dbflux_ssh::{InvalidHostKeyPin, parse_host_key_pin};
 
 /// `connection_settings` key that opts a profile into verified-TLS-only
 /// egress (C1'). The headless/daemon path sets it to `"true"`; every ssl
@@ -33,6 +35,16 @@ pub const STRICT_EGRESS_TLS_SETTING: &str = "egress_tls";
 /// Must stay identical to the PostgreSQL driver's key.
 pub const TUNNEL_LOOPBACK_EXCEPTION_SETTING: &str = "egress_tunnel_loopback";
 
+/// `connection_settings` key that carries the pinned host key of the SSH
+/// bastion (C1): a `SHA256:<base64>` fingerprint, as `ssh-keygen -lf` prints
+/// it. When set, the tunnel connects only to a bastion that presents exactly
+/// that key — an unknown host with a matching pin is recorded as an explicit
+/// decision, any other key refuses. Absent, the recorded keys decide, as on
+/// the desktop. A malformed value refuses the connection.
+///
+/// Must stay identical to the PostgreSQL driver's key.
+pub const SSH_HOST_KEY_PIN_SETTING: &str = "ssh_host_key_pin";
+
 /// The egress TLS policy one connection runs under.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct EgressTlsPolicy {
@@ -42,22 +54,89 @@ pub(crate) struct EgressTlsPolicy {
     pub(crate) allow_tunnel_loopback: bool,
 }
 
-impl EgressTlsPolicy {
-    /// Reads the policy from the profile's connection settings. Absent keys
-    /// keep the desktop default: the profile's ssl mode as configured.
-    pub(crate) fn from_profile(profile: &ConnectionProfile) -> Self {
-        let enabled = |key: &str| {
-            profile
-                .connection_settings
-                .as_ref()
-                .and_then(|settings| settings.get(key))
-                .is_some_and(|value| value == "true")
-        };
-        Self {
-            strict: enabled(STRICT_EGRESS_TLS_SETTING),
-            allow_tunnel_loopback: enabled(TUNNEL_LOOPBACK_EXCEPTION_SETTING),
+/// A connection setting the egress policy reads, with a value it refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EgressSettingError {
+    /// A flag whose value is neither `true` nor `false` in any case.
+    NotBoolean { key: &'static str, value: String },
+    /// A pinned SSH host key that is not a `SHA256:` fingerprint.
+    MalformedHostKeyPin(InvalidHostKeyPin),
+}
+
+impl std::fmt::Display for EgressSettingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EgressSettingError::NotBoolean { key, value } => write!(
+                f,
+                "the connection setting '{key}' must be 'true' or 'false' (in any case), but it \
+                 is '{value}'"
+            ),
+            EgressSettingError::MalformedHostKeyPin(error) => error.fmt(f),
         }
     }
+}
+
+impl std::error::Error for EgressSettingError {}
+
+impl From<EgressSettingError> for DbError {
+    fn from(error: EgressSettingError) -> Self {
+        DbError::InvalidProfile(error.to_string())
+    }
+}
+
+impl EgressTlsPolicy {
+    /// Reads the policy from the profile's connection settings. Absent keys
+    /// keep the desktop default: the profile's ssl mode as configured. A flag
+    /// that is present must be `true` or `false` in any case: any other
+    /// spelling refuses the connection instead of silently staying
+    /// non-strict.
+    pub(crate) fn from_profile(profile: &ConnectionProfile) -> Result<Self, EgressSettingError> {
+        Ok(Self {
+            strict: boolean_setting(profile, STRICT_EGRESS_TLS_SETTING)?,
+            allow_tunnel_loopback: boolean_setting(profile, TUNNEL_LOOPBACK_EXCEPTION_SETTING)?,
+        })
+    }
+}
+
+fn boolean_setting(
+    profile: &ConnectionProfile,
+    key: &'static str,
+) -> Result<bool, EgressSettingError> {
+    let Some(value) = profile
+        .connection_settings
+        .as_ref()
+        .and_then(|settings| settings.get(key))
+    else {
+        return Ok(false);
+    };
+
+    if value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(EgressSettingError::NotBoolean {
+            key,
+            value: value.clone(),
+        })
+    }
+}
+
+/// The pinned SSH host key the profile carries, in canonical form, or `None`
+/// when it carries none. The tunnel then requires exactly that key from the
+/// bastion; without it the recorded keys decide, as on the desktop.
+pub(crate) fn host_key_pin_from_profile(
+    profile: &ConnectionProfile,
+) -> Result<Option<String>, EgressSettingError> {
+    profile
+        .connection_settings
+        .as_ref()
+        .and_then(|settings| settings.get(SSH_HOST_KEY_PIN_SETTING))
+        .map(|value| {
+            parse_host_key_pin(SSH_HOST_KEY_PIN_SETTING, value)
+                .map_err(EgressSettingError::MalformedHostKeyPin)
+        })
+        .transpose()
 }
 
 /// Why strict egress refused a connection.
@@ -71,6 +150,12 @@ pub(crate) enum MysqlStrictRefusal {
         host: String,
         /// Why the bastion-loopback exception, when requested, did not apply.
         exception: Option<LoopbackExceptionMiss>,
+    },
+    /// The mode verifies the hostname, but the client would verify the
+    /// tunnel's loopback listener instead of the database host.
+    TunnelCannotVerifyHost {
+        /// The database host the tunnel targets.
+        host: String,
     },
     /// A URI profile cannot configure TLS in this driver, so strict egress
     /// refuses it outright.
@@ -116,6 +201,13 @@ impl std::fmt::Display for MysqlStrictRefusal {
                     ),
                 }
             }
+            MysqlStrictRefusal::TunnelCannotVerifyHost { host } => write!(
+                f,
+                "strict egress cannot verify the database host {host} through an SSH tunnel: \
+                 the MySQL client verifies the address it dials, which is the tunnel's loopback \
+                 listener, and has no server-name override. Use a direct connection, or target \
+                 the bastion's own loopback with the bastion-loopback exception"
+            ),
             MysqlStrictRefusal::UriProfilesCarryNoTls { host } => write!(
                 f,
                 "strict egress requires ssl-mode=VERIFY_IDENTITY, but a URI profile cannot \
@@ -144,12 +236,16 @@ pub(crate) fn is_bastion_loopback(host: &str) -> bool {
 ///
 /// Only `VERIFY_IDENTITY` connects — `PREFERRED`, `REQUIRED` and unknown
 /// modes accept invalid certificates, `DISABLED` uses no TLS at all, and
-/// `VERIFY_CA` skips the hostname check. The single exception is the bastion
-/// loopback: when the caller explicitly requested it, the connection goes
-/// through a tunnel, and the tunnel's database target is the bastion's own
-/// loopback, the profile's ssl mode is honored as configured — no
-/// unencrypted network hop remains after the SSH channel. The exception is
-/// never taken by accident.
+/// `VERIFY_CA` skips the hostname check. Through a tunnel even
+/// `VERIFY_IDENTITY` is refused ([`MysqlStrictRefusal::TunnelCannotVerifyHost`]),
+/// because the client would verify the tunnel's loopback listener, not the
+/// database host.
+///
+/// The single exception is the bastion loopback: when the caller explicitly
+/// requested it, the connection goes through a tunnel, and the tunnel's
+/// database target is the bastion's own loopback, the profile's ssl mode is
+/// honored as configured — no unencrypted network hop remains after the SSH
+/// channel. The exception is never taken by accident.
 ///
 /// Returns `Ok(())` for every non-strict profile (the desktop default).
 pub(crate) fn enforce_verified_tls(
@@ -158,36 +254,46 @@ pub(crate) fn enforce_verified_tls(
     db_host: &str,
     via_tunnel: bool,
 ) -> Result<(), MysqlStrictRefusal> {
-    if !policy.strict || ssl_mode.eq_ignore_ascii_case("VERIFY_IDENTITY") {
+    if !policy.strict {
         return Ok(());
     }
 
-    if policy.allow_tunnel_loopback {
-        if !via_tunnel {
-            return Err(MysqlStrictRefusal::UnverifiedSslMode {
-                mode: ssl_mode.to_string(),
+    let verifies_identity = ssl_mode.eq_ignore_ascii_case("VERIFY_IDENTITY");
+
+    if policy.allow_tunnel_loopback && via_tunnel && is_bastion_loopback(db_host) {
+        // The exception, explicitly requested and applicable.
+        return Ok(());
+    }
+
+    if verifies_identity {
+        return if via_tunnel {
+            Err(MysqlStrictRefusal::TunnelCannotVerifyHost {
                 host: db_host.to_string(),
-                exception: Some(LoopbackExceptionMiss::NoTunnel),
-            });
-        }
-        if is_bastion_loopback(db_host) {
-            // The exception, explicitly requested and applicable.
-            return Ok(());
-        }
-        return Err(MysqlStrictRefusal::UnverifiedSslMode {
-            mode: ssl_mode.to_string(),
-            host: db_host.to_string(),
-            exception: Some(LoopbackExceptionMiss::NonLoopbackTarget {
-                target: db_host.to_string(),
-            }),
-        });
+            })
+        } else {
+            Ok(())
+        };
     }
 
     Err(MysqlStrictRefusal::UnverifiedSslMode {
         mode: ssl_mode.to_string(),
         host: db_host.to_string(),
-        exception: None,
+        exception: policy
+            .allow_tunnel_loopback
+            .then(|| loopback_exception_miss(db_host, via_tunnel)),
     })
+}
+
+/// Why the requested exception did not apply to a connection that is not
+/// `VERIFY_IDENTITY`.
+fn loopback_exception_miss(db_host: &str, via_tunnel: bool) -> LoopbackExceptionMiss {
+    if via_tunnel {
+        LoopbackExceptionMiss::NonLoopbackTarget {
+            target: db_host.to_string(),
+        }
+    } else {
+        LoopbackExceptionMiss::NoTunnel
+    }
 }
 
 #[cfg(test)]
@@ -234,19 +340,64 @@ mod tests {
     }
 
     #[test]
-    fn strict_accepts_verify_identity_directly_and_through_a_tunnel() {
+    fn strict_accepts_verify_identity_on_a_direct_connection() {
         assert_eq!(
             enforce_verified_tls(&STRICT, "VERIFY_IDENTITY", "db.internal", false),
-            Ok(())
-        );
-        assert_eq!(
-            enforce_verified_tls(&STRICT, "VERIFY_IDENTITY", "db.internal", true),
             Ok(())
         );
         assert_eq!(
             enforce_verified_tls(&STRICT, "verify_identity", "db.internal", false),
             Ok(()),
             "the mode comparison is case-insensitive"
+        );
+    }
+
+    #[test]
+    fn strict_refuses_verify_identity_through_a_tunnel_unless_the_exception_applies() {
+        let cannot_verify = Err(MysqlStrictRefusal::TunnelCannotVerifyHost {
+            host: "db.internal".to_string(),
+        });
+        assert_eq!(
+            enforce_verified_tls(&STRICT, "VERIFY_IDENTITY", "db.internal", true),
+            cannot_verify,
+            "the client would verify the loopback listener, not the database host"
+        );
+        assert_eq!(
+            enforce_verified_tls(
+                &strict_with_loopback(),
+                "VERIFY_IDENTITY",
+                "db.internal",
+                true
+            ),
+            cannot_verify,
+            "a requested exception does not cover a non-loopback target"
+        );
+        assert_eq!(
+            enforce_verified_tls(&STRICT, "VERIFY_IDENTITY", "127.0.0.1", true),
+            Err(MysqlStrictRefusal::TunnelCannotVerifyHost {
+                host: "127.0.0.1".to_string(),
+            }),
+            "a loopback target alone does not take the exception"
+        );
+        assert_eq!(
+            enforce_verified_tls(
+                &strict_with_loopback(),
+                "VERIFY_IDENTITY",
+                "127.0.0.1",
+                true
+            ),
+            Ok(()),
+            "the explicit exception applies"
+        );
+
+        let message = enforce_verified_tls(&STRICT, "VERIFY_IDENTITY", "db.internal", true)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            message.contains("db.internal")
+                && message.contains("cannot verify")
+                && message.contains("bastion's own loopback"),
+            "the refusal must name the host and the supported configuration: {message}"
         );
     }
 
@@ -348,7 +499,7 @@ mod tests {
         let mut profile = ConnectionProfile::new("egress", DbConfig::default_mysql());
         assert_eq!(
             EgressTlsPolicy::from_profile(&profile),
-            EgressTlsPolicy::default(),
+            Ok(EgressTlsPolicy::default()),
             "a desktop profile keeps the default policy"
         );
 
@@ -361,20 +512,33 @@ mod tests {
         ]));
         assert_eq!(
             EgressTlsPolicy::from_profile(&profile),
-            EgressTlsPolicy {
+            Ok(EgressTlsPolicy {
                 strict: true,
                 allow_tunnel_loopback: true,
-            }
+            })
         );
 
-        // A key set to anything but "true" does not opt in.
+        // An explicit `false` stays off, in any case.
         profile.connection_settings = Some(FormValues::from([(
             STRICT_EGRESS_TLS_SETTING.to_string(),
-            "false".to_string(),
+            "False".to_string(),
         )]));
         assert_eq!(
             EgressTlsPolicy::from_profile(&profile),
-            EgressTlsPolicy::default()
+            Ok(EgressTlsPolicy::default())
+        );
+
+        // Any other value refuses, naming the key and the value.
+        profile.connection_settings = Some(FormValues::from([(
+            TUNNEL_LOOPBACK_EXCEPTION_SETTING.to_string(),
+            "yes".to_string(),
+        )]));
+        assert_eq!(
+            EgressTlsPolicy::from_profile(&profile),
+            Err(EgressSettingError::NotBoolean {
+                key: TUNNEL_LOOPBACK_EXCEPTION_SETTING,
+                value: "yes".to_string(),
+            })
         );
     }
 }

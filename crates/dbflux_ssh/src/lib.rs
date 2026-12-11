@@ -26,7 +26,9 @@ use uuid::Uuid;
 pub mod host_key;
 pub mod ssh_config;
 
-pub use host_key::{EnrolledHostKey, RecordedHostKey, SshHostKeyError};
+pub use host_key::{
+    EnrolledHostKey, InvalidHostKeyPin, RecordedHostKey, SshHostKeyError, parse_host_key_pin,
+};
 pub use ssh_config::{
     ResolvedHost, SshConfigError, SshConfigFile, SshConfigHost, UnsupportedDirective,
 };
@@ -255,11 +257,33 @@ pub struct OpenedSshTunnel {
 
 /// Drivers connect to `127.0.0.1:tunnel.local_port()` with their own parameters
 /// and keep the tunnel alive for as long as the connection uses it.
+///
+/// The bastion's host key is checked against the recorded keys only: a known
+/// host must present its recorded key and an unknown host refuses. See
+/// [`open_tunnel_with_host_key_pin`] for a caller that carries a pinned key.
 pub fn open_tunnel(
     config: &SshTunnelConfig,
     secret: Option<&str>,
     db_host: &str,
     db_port: u16,
+) -> Result<OpenedSshTunnel, DbError> {
+    open_tunnel_with_host_key_pin(config, secret, db_host, db_port, None)
+}
+
+/// Like [`open_tunnel`], but when `pinned_fingerprint` is supplied the bastion
+/// must present exactly that key ([`establish_session_pinned`]): an unknown
+/// host with a matching pin connects and the key is recorded as an explicit
+/// decision, and any other key refuses. With `None` it behaves exactly like
+/// [`open_tunnel`].
+///
+/// The fingerprint is validated by the caller ([`parse_host_key_pin`]); a
+/// value that cannot match any key refuses every connection.
+pub fn open_tunnel_with_host_key_pin(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+    db_host: &str,
+    db_port: u16,
+    pinned_fingerprint: Option<&str>,
 ) -> Result<OpenedSshTunnel, DbError> {
     // Resolve before logging, so a tunnel that references a host from the user's SSH
     // config reports the target it actually dials.
@@ -275,7 +299,13 @@ pub fn open_tunnel(
     );
 
     let phase_start = std::time::Instant::now();
-    let session = establish_session(&config, secret)?;
+    let session = establish_session_for_pin(
+        &config,
+        secret,
+        pinned_fingerprint,
+        establish_session,
+        establish_session_pinned,
+    )?;
     log::info!(
         "[CONNECT] SSH session phase completed in {:.2}ms",
         phase_start.elapsed().as_secs_f64() * 1000.0
@@ -296,6 +326,22 @@ pub fn open_tunnel(
         tunnel,
         ssh_host: config.host,
     })
+}
+
+/// Picks the session establisher the pin selects: the pinned one when a
+/// fingerprint is supplied, the recorded-keys-only one otherwise. The
+/// establishers are parameters so the choice is testable without a server.
+fn establish_session_for_pin<T>(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+    pinned_fingerprint: Option<&str>,
+    unpinned: impl FnOnce(&SshTunnelConfig, Option<&str>) -> T,
+    pinned: impl FnOnce(&SshTunnelConfig, Option<&str>, &str) -> T,
+) -> T {
+    match pinned_fingerprint {
+        Some(fingerprint) => pinned(config, secret, fingerprint),
+        None => unpinned(config, secret),
+    }
 }
 
 struct SshConnector {
@@ -1223,30 +1269,88 @@ mod resolve_for_dial_tests {
 mod tests {
     use super::*;
 
-    #[test]
-    fn open_tunnel_reports_an_unreachable_ssh_server() {
-        let closed_port = TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|listener| listener.local_addr())
-            .map(|address| address.port())
-            .expect("bind an ephemeral port");
-        let config = SshTunnelConfig {
+    /// The peer keeps the port bound for the whole dial and closes every
+    /// connection it accepts, so the SSH handshake fails deterministically and
+    /// the test can count the dials. A port that was bound and released could
+    /// be taken by another process before the dial.
+    fn handshake_refusing_peer() -> (u16, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
+        let port = listener.local_addr().expect("bound address").port();
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("the test dials the peer");
+            drop(stream);
+            1
+        });
+        (port, peer)
+    }
+
+    fn peer_config(port: u16) -> SshTunnelConfig {
+        SshTunnelConfig {
             host: "127.0.0.1".to_string(),
-            port: closed_port,
+            port,
             user: "tester".to_string(),
             auth_method: SshAuthMethod::Password,
             ssh_config_host: None,
+        }
+    }
+
+    #[test]
+    fn open_tunnel_reports_a_failed_ssh_handshake() {
+        let (port, peer) = handshake_refusing_peer();
+
+        let Err(error) = open_tunnel(&peer_config(port), None, "db.internal", 5432) else {
+            panic!("a peer that closes the connection must fail the tunnel setup");
         };
 
-        let Err(error) = open_tunnel(&config, None, "db.internal", 5432) else {
-            panic!("a closed SSH port must fail the tunnel setup");
-        };
-
+        assert_eq!(peer.join().expect("the peer served the dial"), 1);
         assert!(
-            error.to_string().contains(&format!(
-                "Failed to connect to SSH server 127.0.0.1:{closed_port}"
-            )),
+            error.to_string().contains("SSH handshake failed"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn open_tunnel_with_a_pin_dials_the_server_like_the_unpinned_open() {
+        let (port, peer) = handshake_refusing_peer();
+        let pin = "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk";
+
+        let Err(error) =
+            open_tunnel_with_host_key_pin(&peer_config(port), None, "db.internal", 5432, Some(pin))
+        else {
+            panic!("a peer that closes the connection must fail the tunnel setup");
+        };
+
+        assert_eq!(peer.join().expect("the peer served the dial"), 1);
+        assert!(
+            error.to_string().contains("SSH handshake failed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A pin selects the pinned establisher and hands it exactly the
+    /// fingerprint; an absent pin selects the unpinned one, as before.
+    #[test]
+    fn a_pin_selects_the_pinned_establisher_and_an_absent_pin_the_unpinned_one() {
+        let config = peer_config(22);
+        let pin = "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk";
+
+        let pinned = establish_session_for_pin(
+            &config,
+            Some("secret"),
+            Some(pin),
+            |_, _| "unpinned".to_string(),
+            |_, secret, fingerprint| format!("pinned:{secret:?}:{fingerprint}"),
+        );
+        assert_eq!(pinned, format!("pinned:Some(\"secret\"):{pin}"));
+
+        let unpinned = establish_session_for_pin(
+            &config,
+            Some("secret"),
+            None,
+            |_, secret| format!("unpinned:{secret:?}"),
+            |_, _, _| "pinned".to_string(),
+        );
+        assert_eq!(unpinned, "unpinned:Some(\"secret\")");
     }
 
     #[test]
@@ -1381,7 +1485,7 @@ mod tests {
     }
 
     /// The seam normalizes what it compares, so a shown fingerprint with a
-    /// lowercase prefix or padding still matches its canonical form.
+    /// lowercase prefix or surrounding whitespace still matches its canonical form.
     #[test]
     fn trust_normalizes_the_shown_fingerprint_before_comparing() {
         let result = trust_presented_host_key_with(

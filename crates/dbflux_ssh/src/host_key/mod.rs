@@ -1,16 +1,31 @@
 //! SSH host-key verification and enrollment (C1: never trust on first use).
 //!
-//! The policy for every connection:
+//! The policy for every connection is [`decide_host_key`], a pure decision
+//! over the recorded key (if any), the presented key and the pin the caller
+//! supplied (if any). Evaluated in this order:
 //!
-//! - a known host whose stored key matches the presented key connects;
-//! - a mismatched key refuses with [`SshHostKeyError::Changed`];
-//! - an unknown host refuses unless the caller supplies the expected key
-//!   ([`SshHostKeyError::Unknown`]);
-//! - a supplied expected key that does not match refuses with
-//!   [`SshHostKeyError::Mismatch`].
+//! 1. A pin that names a different key than the one presented refuses with
+//!    [`SshHostKeyError::Mismatch`] when a recorded key matches the presented
+//!    key: the pin, not the store, is the trust anchor, and a stored match
+//!    never overrides it.
+//! 2. A recorded key that matches the presented key connects. A legacy-hex
+//!    record also migrates to the fingerprint format, which is recorded.
+//! 3. A pin that matches the presented key connects and records the verified
+//!    key. This covers an unknown host, and it also covers a host whose
+//!    recorded key differs: a matching explicit pin **replaces** the changed
+//!    record. That replacement is an explicit rotation decision, taken by
+//!    whoever supplied the pin, never a side effect of connecting.
+//! 4. A recorded key that does not match, and no pin that matches (a pin that
+//!    names yet another key included), refuses with
+//!    [`SshHostKeyError::Changed`].
+//! 5. A pin that does not match, on a host with no recorded key, refuses with
+//!    [`SshHostKeyError::Mismatch`].
+//! 6. An unknown host without a pin refuses with [`SshHostKeyError::Unknown`].
 //!
-//! Enrollment — writing a key for a host — is a separate, explicit decision
-//! ([`enroll_host_key_at`]); no connect path stores a key on first use.
+//! A refusal never writes the store. Without a pin, no connect path stores a
+//! key: enrollment ([`enroll_host_key_at`]) is the separate, explicit
+//! decision of the desktop's Trust this host action, and it never replaces a
+//! different recorded key.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,8 +58,8 @@ pub enum SshHostKeyError {
         /// The fingerprint the server presented.
         presented: String,
     },
-    /// The host is unknown and the supplied expected key does not match the
-    /// presented key.
+    /// The supplied expected key does not match the presented key, and no
+    /// recorded key can excuse it.
     Mismatch {
         host: String,
         port: u16,
@@ -439,7 +454,8 @@ fn replacement_temp_path(path: &Path) -> PathBuf {
 }
 
 /// The mode a replacement must preserve: the live store's own mode when it
-/// exists, the platform default for a first write.
+/// exists. A first write has none, and [`apply_store_mode`] then creates the
+/// store owner-only.
 #[cfg(unix)]
 fn preserved_mode_of(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
@@ -454,6 +470,23 @@ fn preserved_mode_of(_path: &Path) -> Option<u32> {
     None
 }
 
+/// The mode of a store created by a first write: owner read and write only,
+/// because the store records which keys this installation trusts.
+#[cfg(unix)]
+const FIRST_WRITE_STORE_MODE: u32 = 0o600;
+
+/// Creates the store with `mode`, or owner-only for a first write. The
+/// platforms without Unix permissions have no mode to set.
+#[cfg(unix)]
+fn apply_store_mode(options: &mut std::fs::OpenOptions, mode: Option<u32>) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    options.mode(mode.unwrap_or(FIRST_WRITE_STORE_MODE));
+}
+
+#[cfg(not(unix))]
+fn apply_store_mode(_options: &mut std::fs::OpenOptions, _mode: Option<u32>) {}
+
 /// Creates the temporary store file, writing `contents` and syncing it.
 /// The name is unique to this write, so a create that finds the name taken
 /// is an error to report — never a leftover to delete, which is how one
@@ -463,21 +496,10 @@ fn write_temp_store(
     live_path: &Path,
     contents: &str,
 ) -> std::io::Result<std::fs::File> {
-    fn create(temp_path: &Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        options.open(temp_path)
-    }
-
-    let mode = preserved_mode_of(live_path);
-    let mut file = create(temp_path, mode)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    apply_store_mode(&mut options, preserved_mode_of(live_path));
+    let mut file = options.open(temp_path)?;
 
     std::io::Write::write_all(&mut file, contents.as_bytes())?;
     Ok(file)
@@ -533,26 +555,16 @@ pub(crate) enum HostKeyDecision {
     /// Connect: the recorded key matches the presented key.
     Connect,
     /// Connect and record `fingerprint` for the host: a supplied pin verified
-    /// the key, or a legacy-hex entry is migrating to the fingerprint format.
-    /// Recording keeps later key changes detectable.
+    /// the key (replacing a changed record is the explicit rotation decision
+    /// of whoever supplied the pin), or a legacy-hex entry is migrating to
+    /// the fingerprint format. Recording keeps later key changes detectable.
     Record { fingerprint: String },
     /// Refuse the connection.
     Refuse(SshHostKeyError),
 }
 
-/// The C1 host-key policy as a pure decision: no I/O, no store.
-///
-/// - a recorded key that matches the presented key connects, unless the
-///   caller supplied a pin: a pin naming a different key refuses with
-///   [`SshHostKeyError::Mismatch`] — the pin, not an older store entry, is
-///   the trust anchor;
-/// - a matching supplied pin connects and records the verified key, so a
-///   rotated key replaces a stale record;
-/// - a recorded key that does not match refuses with
-///   [`SshHostKeyError::Changed`];
-/// - a supplied pin that does not match refuses with
-///   [`SshHostKeyError::Mismatch`];
-/// - an unknown host without a pin refuses with [`SshHostKeyError::Unknown`].
+/// The C1 host-key policy as a pure decision: no I/O, no store. The module
+/// documentation lists the decision table in the order it is evaluated.
 pub(crate) fn decide_host_key(
     recorded: Option<&str>,
     presented_key: &[u8],
@@ -747,6 +759,9 @@ pub(crate) fn enroll_host_key_at(
         fingerprint,
     })
 }
+
+mod pin;
+pub use pin::{InvalidHostKeyPin, parse_host_key_pin};
 
 #[cfg(test)]
 mod tests;

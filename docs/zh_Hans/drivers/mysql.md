@@ -17,14 +17,8 @@
 - 以 MySQL 存储的精确小数展示 `DECIMAL` 取值。
 - 支持身份认证、SSH 隧道，以及 URI/手动两种连接模式。
 - TLS 支持五种原生 SSL 模式（`DISABLED`、`PREFERRED`、`REQUIRED`、`VERIFY_CA`、`VERIFY_IDENTITY`）：`VERIFY_CA` 会校验证书链但跳过主机名校验，`VERIFY_IDENTITY` 则两者都校验。自定义根 CA 会在校验模式下取代系统信任库；客户端证书 + 私钥可启用双向 TLS。使用 `rustls`/`aws-lc-rs` 后端。
-- 严格出站 TLS（C1'，无头/守护进程）：连接设置中带有 `egress_tls = "true"` 的配置文件只能以
- `VERIFY_IDENTITY` 连接；其他所有模式 —— 包括接受无效证书的模式（`PREFERRED`、`REQUIRED`、未知值）、
- `DISABLED` 和 `VERIFY_CA` —— 都会在任何连接尝试之前被拒绝，错误信息会指明模式和主机，表单路径和隧道路径
- 均如此。URI 配置文件被直接拒绝，因为在此驱动程序中 mysql URI 无法携带 TLS 设置。唯一的例外是堡垒机
- 回环：设置了 `egress_tunnel_loopback = "true"` 且数据库目标是堡垒机自身回环（`127.0.0.1`、`::1` 或
- `localhost`）的 SSH 隧道配置文件会沿用其配置的模式，因为 SSH 通道之后不再有未加密的网络跳。两个键以
- `STRICT_EGRESS_TLS_SETTING` 和 `TUNNEL_LOOPBACK_EXCEPTION_SETTING` 重新导出；桌面连接表单从不设置
- 它们，因此桌面默认值不变。
+- SSL 模式在读取配置文件时只规范化一次：去掉首尾空白并转为大写，因此手工编辑的 `preferred`、`verify_ca` 或 `Verify_Identity` 会被读作规范模式。这改变了手工编辑的非规范写法在桌面端的行为。以前只识别完全大写的写法，其他写法都会落入未知模式分支，该分支使用 TLS 连接、接受无效证书且从不回退到明文。现在小写的 `preferred` 在服务器不提供 TLS 时会回退到明文，而以前它会失败而不是不使用 TLS 连接；小写的 `disabled` 不使用 TLS 连接，而以前会使用 TLS；小写的 `verify_ca` 和 `verify_identity` 会校验证书链（`verify_identity` 还校验主机名），而以前会接受无效证书；小写的 `required` 不变。保留规范化是因为它对校验模式而言是更安全的解读，而 Connection Manager 写入的是大写写法，所以只有手工编辑的配置文件受影响。
+- 严格出站 TLS（C1'，无头/守护进程）：连接设置中带有 `egress_tls = "true"` 的配置文件只能以 `VERIFY_IDENTITY` 连接；其他所有模式 —— 包括接受无效证书的模式（`PREFERRED`、`REQUIRED`、未知值）、`DISABLED` 和 `VERIFY_CA` —— 都会在任何连接尝试之前被拒绝，错误信息会指明模式和主机，表单路径和隧道路径均如此。通过 SSH 隧道时，即使是 `VERIFY_IDENTITY` 也会被拒绝，并返回指明数据库主机的类型化错误，因为客户端校验的会是隧道的回环监听器而不是数据库主机（见“限制”）；只有堡垒机回环例外可以通过隧道连接。URI 配置文件被直接拒绝，因为在此驱动程序中 mysql URI 无法携带 TLS 设置。唯一的例外是堡垒机回环：设置了 `egress_tunnel_loopback = "true"` 且数据库目标是堡垒机自身回环（`127.0.0.1`、`::1` 或 `localhost`）的 SSH 隧道配置文件会沿用其配置的模式，因为 SSH 通道之后不再有未加密的网络跳。这些标志是布尔值：`true` 或 `false`（不区分大小写），任何其他值都会拒绝连接，错误信息会指明键和值（以前手工编辑成其他写法的配置文件会悄悄保持非严格模式，现在在桌面端同样会被拒绝）。`ssh_host_key_pin = "SHA256:<指纹>"` 可选地固定堡垒机的主机密钥：SSH 隧道只连接出示完全相同密钥的堡垒机（带有匹配指纹的未知主机会作为显式决定被记录，其他任何密钥都会被拒绝），格式错误的指纹会拒绝连接并指明键名，未设置时由已记录的主机密钥决定，与桌面端一致。这些键以 `STRICT_EGRESS_TLS_SETTING`、`TUNNEL_LOOPBACK_EXCEPTION_SETTING` 和 `SSH_HOST_KEY_PIN_SETTING` 重新导出；桌面连接表单从不设置它们，因此不带这些键的配置文件保持桌面默认值。
 - 通过专用的取消路径（`KILL QUERY` 流程）支持查询取消。
 - 包含面向 CRUD、索引、外键与表 DDL 操作的 SQL/代码生成。
 - 例程发现：从 `information_schema.ROUTINES` 列出存储过程与用户自定义函数，包含参数类型与返回类型提示（仅函数）。
@@ -66,10 +60,7 @@
 
 ## 限制
 
-- 通过 SSH 隧道的严格出站 TLS：MySQL 客户端从它拨打的地址推导 TLS 服务器名称，因此通过隧道时
- `VERIFY_IDENTITY` 校验的是隧道的回环监听器（`127.0.0.1`），而不是配置文件的数据库主机名；服务器证书必须
- 覆盖该回环名称。堡垒机回环例外是受支持的隧道配置。与 PostgreSQL 驱动不同，这里没有服务器名称缝接
- （`mysql` crate 的 `SslOpts` 不提供覆盖）。
+- 通过 SSH 隧道的严格出站 TLS 会被拒绝，而不是被削弱：MySQL 客户端从它拨打的地址推导 TLS 服务器名称，且 `mysql` crate 的 `SslOpts` 不提供服务器名称覆盖，因此通过隧道时 `VERIFY_IDENTITY` 校验的会是隧道的回环监听器（`127.0.0.1`），而不是配置文件的数据库主机名。除非适用堡垒机回环例外，严格出站会在打开隧道之前以指明主机的类型化错误拒绝这一组合。与 PostgreSQL 驱动不同，这里没有服务器名称缝接。早期构建接受该组合并校验回环监听器。
 - 严格出站 TLS 仍然作用于经代理重定向的配置文件，但主机名身份会丢失：`redirect_to_tunnel`
  （dbflux_core）在保留配置文件连接设置的同时，将其主机和端口覆盖为重定向目标，因此严格门禁仍会运行并拒绝
  较弱的模式 —— 但 `VERIFY_IDENTITY` 随后校验的是重定向所拨打的地址（`127.0.0.1`），而不是配置文件原来的

@@ -182,14 +182,23 @@ fn expected_key_lets_a_rotated_key_replace_a_stale_recorded_entry() {
 
 #[test]
 fn expected_fingerprint_comparison_ignores_whitespace_and_prefix_case() {
+    // Whitespace and the prefix's case are the only tolerated differences:
+    // `=` padding is not one of them, because `ssh-keygen` never prints it
+    // and the payload is compared as an exact string.
+    let (_dir, padded_store) = scratch_store();
+    let padded = format!("{}=", fingerprint_of(KEY_A));
+    verify_host_key_at(&padded_store, HOST, PORT, KEY_A, Some(&padded))
+        .expect_err("a padded fingerprint is not the key's fingerprint");
+
     let (_dir, store) = scratch_store();
     let pasted = format!(
         "  sha256:{}  ",
         fingerprint_of(KEY_A).trim_start_matches("SHA256:")
     );
 
-    verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&pasted))
-        .expect("a pasted fingerprint with a lowercase prefix and padding must match");
+    verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&pasted)).expect(
+        "a pasted fingerprint with a lowercase prefix and surrounding whitespace must match",
+    );
 }
 
 #[test]
@@ -804,6 +813,49 @@ fn concurrent_writes_to_two_stores_keep_their_own_contents() {
     );
 }
 
+/// The first write creates the store, and a store that records which keys
+/// this installation trusts is readable by its owner only.
+#[cfg(unix)]
+#[test]
+fn the_first_write_creates_the_store_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, store) = scratch_store();
+    assert!(
+        !store.exists(),
+        "the test needs a store that does not exist"
+    );
+
+    enroll_host_key_at(&store, HOST, PORT, KEY_A, None).expect("enrollment writes the store");
+
+    let mode = fs::metadata(&store).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "a first write must create the store 0600"
+    );
+}
+
+/// The first write by a connect path (a matching pin on an unknown host)
+/// creates the store the same way.
+#[cfg(unix)]
+#[test]
+fn the_first_write_of_a_pinned_connection_creates_the_store_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, store) = scratch_store();
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&fingerprint_of(KEY_A)))
+        .expect("a matching pin connects and records");
+
+    let mode = fs::metadata(&store).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "a first write must create the store 0600"
+    );
+}
+
 /// The replacement keeps the store's file mode, so a store the platform or
 /// the user restricted stays restricted.
 #[cfg(unix)]
@@ -873,4 +925,61 @@ fn concurrent_mutations_of_one_store_all_land() {
         listed, expected,
         "no removal or enrollment may be lost to an interleaved write"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The pin setting drives the same decision (F8 plumbing)
+// ---------------------------------------------------------------------------
+
+/// A pin as the connection setting spells it, pasted with a lowercase prefix
+/// and whitespace, goes through the validator and then the policy: an unknown
+/// host with a matching pin connects and the key is recorded.
+#[test]
+fn a_pin_setting_on_an_unknown_host_connects_and_records_the_key() {
+    let (_dir, store) = scratch_store();
+    let setting = format!(
+        " sha256:{} ",
+        fingerprint_of(KEY_A).trim_start_matches("SHA256:")
+    );
+    let pin = parse_host_key_pin("ssh_host_key_pin", &setting).expect("a pasted pin is valid");
+
+    verify_host_key_at(&store, HOST, PORT, KEY_A, Some(&pin))
+        .expect("an unknown host with a matching pin connects");
+
+    assert_eq!(
+        read_store(&store),
+        format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A)),
+        "the verified key must be recorded as an explicit decision"
+    );
+}
+
+#[test]
+fn a_pin_setting_that_names_another_key_refuses_and_records_nothing() {
+    let (_dir, store) = scratch_store();
+    let pin = parse_host_key_pin("ssh_host_key_pin", &fingerprint_of(KEY_B)).expect("valid");
+
+    let error = verify_host_key_at_typed(&store, HOST, PORT, KEY_A, Some(&pin))
+        .expect("the store is readable")
+        .expect_err("a mismatched pin must refuse");
+
+    assert!(
+        matches!(error, SshHostKeyError::Mismatch { .. }),
+        "{error:?}"
+    );
+    assert_eq!(read_store(&store), "", "a refusal must not write the store");
+}
+
+#[test]
+fn no_pin_setting_keeps_the_unknown_host_refusal() {
+    let (_dir, store) = scratch_store();
+
+    let error = verify_host_key_at_typed(&store, HOST, PORT, KEY_A, None)
+        .expect("the store is readable")
+        .expect_err("an unknown host without a pin must refuse");
+
+    assert!(
+        matches!(error, SshHostKeyError::Unknown { .. }),
+        "{error:?}"
+    );
+    assert_eq!(read_store(&store), "");
 }
