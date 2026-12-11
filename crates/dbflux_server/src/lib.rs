@@ -18,6 +18,11 @@ pub mod daemon;
 #[cfg(unix)]
 pub mod store;
 
+/// The operator channel: the daemon's second socket, serving the desktop
+/// (T6).
+#[cfg(unix)]
+pub mod operator;
+
 /// Process-level memory hardening the store's key material needs (C11).
 #[cfg(unix)]
 pub mod hardening;

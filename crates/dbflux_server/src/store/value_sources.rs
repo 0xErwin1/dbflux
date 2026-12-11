@@ -98,8 +98,9 @@ pub fn enforce_daemon_value_sources(
                 }
                 ValueRef::File { path, .. } => {
                     let allowed = credentials.as_ref().is_some_and(|directory| {
-                        std::fs::canonicalize(path)
-                            .is_ok_and(|resolved| resolved.starts_with(directory))
+                        normalized_credential_path(path)
+                            .and_then(|path| std::fs::canonicalize(path).ok())
+                            .is_some_and(|resolved| resolved.starts_with(directory))
                     });
                     if !allowed {
                         return Err(ForbiddenValueSource {
@@ -119,4 +120,17 @@ pub fn enforce_daemon_value_sources(
     }
 
     Ok(())
+}
+
+/// The reader's own path normalization, mirrored here so startup accepts
+/// exactly the paths resolution accepts: trim the string, expand `~/`, and
+/// require an absolute path.
+fn normalized_credential_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = dirs::home_dir()?;
+        return Some(home.join(rest));
+    }
+    let candidate = PathBuf::from(trimmed);
+    candidate.is_absolute().then_some(candidate)
 }

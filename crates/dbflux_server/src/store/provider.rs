@@ -8,6 +8,7 @@
 //! agent or an operator can tell the lock from every other failure.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,7 +55,7 @@ impl DynSecretProvider for StoreSecretProvider {
     async fn get_secret(
         &self,
         locator: &str,
-        _json_key: Option<&str>,
+        json_key: Option<&str>,
     ) -> Result<SecretString, DbError> {
         let Some((profile_id, name)) = locator.split_once('/') else {
             return Err(DbError::value_resolution_failed(format!(
@@ -63,8 +64,21 @@ impl DynSecretProvider for StoreSecretProvider {
             )));
         };
 
+        // The store holds one entry per locator; selecting a JSON field of it
+        // is not something it can do, and silently handing the whole entry
+        // out as that field would be worse than refusing.
+        if let Some(key) = json_key {
+            return Err(DbError::value_resolution_failed(format!(
+                "the encrypted secret store does not select JSON fields: '{locator}' asked \
+                 for '{key}'; store the selected field as its own entry"
+            )));
+        }
+
         self.store.get(profile_id, name).map_err(|error| {
-            if matches!(error, super::StoreError::Locked) {
+            if matches!(
+                error,
+                super::StoreError::Locked | super::StoreError::LockedStoreMissing { .. }
+            ) {
                 // The typed refusal the MCP layer surfaces verbatim.
                 DbError::value_resolution_failed(error.to_string())
             } else {
@@ -76,15 +90,58 @@ impl DynSecretProvider for StoreSecretProvider {
     }
 }
 
-/// Registers the store into the state every connection resolves through.
+/// Inserts the store provider into `registry` under its reserved id.
 ///
-/// The daemon calls this once at startup, next to the unlock, so the MCP layer
-/// resolves `store` locators without knowing anything about the file.
-pub fn register_store_provider(state: &mut ServerState, store: SecretStoreHandle) {
-    let mut registry = HashMap::clone(&state.secret_provider_registry);
+/// Split out of [`register_store_provider`] so the collision rule is testable
+/// without a whole daemon state.
+pub(crate) fn insert_store_provider(
+    registry: &mut HashMap<String, Arc<dyn DynSecretProvider>>,
+    store: SecretStoreHandle,
+) -> Result<(), StoreProviderConflict> {
+    if registry.contains_key(STORE_PROVIDER_ID) {
+        return Err(StoreProviderConflict {
+            message: format!(
+                "an RPC secret provider is already registered under the id \
+                 '{STORE_PROVIDER_ID}', which the encrypted store uses; rename the RPC \
+                 service or disable it, then start the daemon again"
+            ),
+        });
+    }
     registry.insert(
         STORE_PROVIDER_ID.to_string(),
         Arc::new(StoreSecretProvider::new(store)),
     );
+    Ok(())
+}
+
+/// The daemon refuses to start rather than replace a secret provider another
+/// source (an RPC service) registered under the encrypted store's id: a
+/// profile's value ref must keep reaching the source it named.
+#[derive(Debug)]
+pub struct StoreProviderConflict {
+    pub message: String,
+}
+
+impl fmt::Display for StoreProviderConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StoreProviderConflict {}
+
+/// Registers the store into the state every connection resolves through.
+///
+/// The daemon calls this once at startup, next to the unlock, so the MCP layer
+/// resolves `store` locators without knowing anything about the file. It
+/// refuses to start when an RPC provider already claimed the store's id,
+/// instead of silently changing what a profile's value ref resolves to.
+pub fn register_store_provider(
+    state: &mut ServerState,
+    store: SecretStoreHandle,
+) -> Result<(), StoreProviderConflict> {
+    let mut registry = HashMap::clone(&state.secret_provider_registry);
+    insert_store_provider(&mut registry, store)?;
     state.secret_provider_registry = Arc::new(registry);
+    Ok(())
 }

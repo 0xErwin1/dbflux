@@ -52,6 +52,15 @@ impl DaemonMode {
     fn allows_agent_as_daemon_uid(&self) -> bool {
         matches!(self, Self::Development { .. })
     }
+
+    /// Whether the operator may be the daemon's own user, with the same
+    /// reasoning as [`Self::allows_agent_as_daemon_uid`]: never in
+    /// production, where the operator uid must be a separate user the
+    /// daemon's uid cannot impersonate (C4); a development machine has one
+    /// user, so its tests run this way.
+    fn allows_operator_as_daemon_uid(&self) -> bool {
+        matches!(self, Self::Development { .. })
+    }
 }
 
 /// The validated settings a daemon starts with.
@@ -67,6 +76,11 @@ pub struct DaemonSettings {
     /// once here, so adoption checks a number instead of reading whatever the
     /// socket file happens to say.
     agents_gid: Option<u32>,
+    /// The operator uid, which the operator socket's allowlist is (C4).
+    operator_uid: u32,
+    /// The group the unit must have given the operator socket (C10'),
+    /// resolved the same way as the agent socket's.
+    operator_gid: Option<u32>,
 }
 
 impl DaemonSettings {
@@ -104,9 +118,11 @@ impl DaemonSettings {
             current_uid(),
         )?;
         let agents_gid = agent_group(raw.agents_group, raw.agents_gid, mode)?;
+        let operator_gid = operator_group(raw.operator_group, raw.operator_gid, mode)?;
 
         Ok(settings
             .with_agents_gid(agents_gid)
+            .with_operator_gid(operator_gid)
             .with_store_path(raw.store_path))
     }
 
@@ -140,6 +156,18 @@ impl DaemonSettings {
                 .map_err(|source| DaemonStartupError::IdentityMap { source })?;
         }
 
+        // The operator socket's uid allowlist is the operator uid alone, so an
+        // operator that is the daemon itself proves nothing about separation
+        // and could open the daemon's storage: refused in production (C4,
+        // T3a extended to the operator config). An operator that is an agent
+        // is refused above, per agent entry.
+        if operator_uid == daemon_uid && !mode.allows_operator_as_daemon_uid() {
+            return Err(DaemonStartupError::OperatorUidIsDaemonUid { uid: operator_uid });
+        }
+        if operator_uid == 0 {
+            return Err(DaemonStartupError::OperatorUidIsRoot);
+        }
+
         if limits.max_connections_per_uid == 0 {
             return Err(DaemonStartupError::ZeroConnectionCap);
         }
@@ -157,11 +185,18 @@ impl DaemonSettings {
             hooks_enabled: limits.hooks,
             store_path: PathBuf::from(crate::store::DEFAULT_STORE_PATH),
             agents_gid: None,
+            operator_uid,
+            operator_gid: None,
         })
     }
 
     fn with_agents_gid(mut self, agents_gid: Option<u32>) -> Self {
         self.agents_gid = agents_gid;
+        self
+    }
+
+    fn with_operator_gid(mut self, operator_gid: Option<u32>) -> Self {
+        self.operator_gid = operator_gid;
         self
     }
 
@@ -177,6 +212,28 @@ impl DaemonSettings {
     pub fn adopted_spec(&self, owner_uid: u32) -> Option<AdoptedSocketSpec> {
         self.agents_gid
             .map(|gid| AdoptedSocketSpec::new(super::AGENT_SOCKET_NAME, owner_uid, gid))
+    }
+
+    /// What adoption must find on the inherited operator socket (C10'), with
+    /// the same reasoning as [`Self::adopted_spec`].
+    pub fn adopted_operator_spec(&self, owner_uid: u32) -> Option<AdoptedSocketSpec> {
+        self.operator_gid.map(|gid| {
+            AdoptedSocketSpec::new(
+                dbflux_ipc::daemon_socket::OPERATOR_SOCKET_NAME,
+                owner_uid,
+                gid,
+            )
+        })
+    }
+
+    /// The operator uid: the operator socket's whole allowlist (C4).
+    pub fn operator_uid(&self) -> u32 {
+        self.operator_uid
+    }
+
+    /// The operator socket's peer policy: exactly the operator uid.
+    pub fn operator_policy(&self) -> dbflux_ipc::daemon_socket::PeerPolicy {
+        dbflux_ipc::daemon_socket::PeerPolicy::from_uids([self.operator_uid])
     }
 
     pub fn socket_directory(&self) -> &Path {
@@ -226,11 +283,27 @@ pub enum DaemonStartupError {
         source: DaemonSocketError,
     },
     AgentUidIsRoot,
+    /// The operator uid is the daemon's own uid (C4, T3a extended): the
+    /// operator socket would admit the daemon itself.
+    OperatorUidIsDaemonUid {
+        uid: u32,
+    },
+    /// The operator uid is root: nothing separates root from the daemon or
+    /// the host, so the daemon refuses to start (C4).
+    OperatorUidIsRoot,
     ZeroConnectionCap,
     ZeroIdleTimeout,
     MissingAgentGroup,
     AmbiguousAgentGroup,
     UnknownAgentGroup {
+        source: DaemonSocketError,
+    },
+    /// The unit did not name the group it gave the operator socket (C10').
+    MissingOperatorGroup,
+    /// Both a name and a number name the operator socket's group.
+    AmbiguousOperatorGroup,
+    /// The configured operator socket group does not exist.
+    UnknownOperatorGroup {
         source: DaemonSocketError,
     },
     /// The unit's store credential did not unlock the store (C9').
@@ -241,6 +314,11 @@ pub enum DaemonStartupError {
     /// (C5).
     ForbiddenValueSource {
         source: crate::store::ForbiddenValueSource,
+    },
+    /// An RPC secret provider is registered under the id the encrypted store
+    /// uses, which the daemon refuses to replace silently.
+    StoreProviderConflict {
+        message: String,
     },
 }
 
@@ -282,6 +360,17 @@ impl fmt::Display for DaemonStartupError {
                 "an agent is uid 0 (root); nothing separates root from the daemon, the operator or \
                  the host, so the daemon refuses to start"
             ),
+            Self::OperatorUidIsDaemonUid { uid } => write!(
+                formatter,
+                "the operator uid {uid} is the daemon's own uid; the operator socket would admit \
+                 the daemon itself and prove nothing about who is operating it, so the daemon \
+                 refuses to start"
+            ),
+            Self::OperatorUidIsRoot => write!(
+                formatter,
+                "the operator is uid 0 (root); nothing separates root from the daemon or the \
+                 host, so the daemon refuses to start"
+            ),
             Self::ZeroConnectionCap => write!(
                 formatter,
                 "max_connections_per_uid is 0, which would refuse every agent the configuration \
@@ -301,8 +390,21 @@ impl fmt::Display for DaemonStartupError {
                 formatter,
                 "agents_group and agents_gid are both set, and they could disagree; set one of them"
             ),
+            Self::MissingOperatorGroup => write!(
+                formatter,
+                "operator_group (or operator_gid) is required: adoption must check the group the \
+                 unit gave the operator socket instead of trusting the socket file"
+            ),
+            Self::AmbiguousOperatorGroup => write!(
+                formatter,
+                "operator_group and operator_gid are both set, and they could disagree; set one \
+                 of them"
+            ),
             Self::UnknownAgentGroup { source } => {
                 write!(formatter, "the agent socket group is refused: {source}")
+            }
+            Self::UnknownOperatorGroup { source } => {
+                write!(formatter, "the operator socket group is refused: {source}")
             }
             Self::StoreUnlock { source } => write!(
                 formatter,
@@ -311,6 +413,7 @@ impl fmt::Display for DaemonStartupError {
             Self::ForbiddenValueSource { source } => {
                 write!(formatter, "a profile is refused in daemon mode: {source}")
             }
+            Self::StoreProviderConflict { message } => write!(formatter, "{message}"),
         }
     }
 }
@@ -319,7 +422,9 @@ impl std::error::Error for DaemonStartupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ConfigUnreadable { source, .. } => Some(source),
-            Self::IdentityMap { source } | Self::UnknownAgentGroup { source } => Some(source),
+            Self::IdentityMap { source }
+            | Self::UnknownAgentGroup { source }
+            | Self::UnknownOperatorGroup { source } => Some(source),
             Self::StoreUnlock { source } => Some(source),
             Self::ForbiddenValueSource { source } => Some(source),
             _ => None,
@@ -342,6 +447,11 @@ struct RawDaemonConfig {
     agents_group: Option<String>,
     /// The same group as a number, for a unit that names it that way.
     agents_gid: Option<u32>,
+    /// The group the unit gave the operator socket
+    /// (`SocketGroup=dbflux-operator`).
+    operator_group: Option<String>,
+    /// The operator socket's group as a number.
+    operator_gid: Option<u32>,
     #[serde(default)]
     limits: RawDaemonLimits,
     #[serde(default)]
@@ -407,6 +517,31 @@ fn agent_group(
 
     // A name and a number that disagree cannot both be right; the name is
     // resolved, so only the "both set" case is ambiguous, refused above.
+    Ok(resolved)
+}
+
+/// The group adoption pins the operator socket to (C10'), mirroring
+/// [`agent_group`].
+fn operator_group(
+    name: Option<String>,
+    gid: Option<u32>,
+    mode: &DaemonMode,
+) -> Result<Option<u32>, DaemonStartupError> {
+    let resolved = match (name, gid) {
+        (Some(_), Some(_)) => return Err(DaemonStartupError::AmbiguousOperatorGroup),
+        (Some(name), None) => Some(
+            resolve_group_gid(&name)
+                .map_err(|source| DaemonStartupError::UnknownOperatorGroup { source })?,
+        ),
+        (None, Some(gid)) => Some(gid),
+        (None, None) => {
+            if matches!(mode, DaemonMode::SocketActivated) {
+                return Err(DaemonStartupError::MissingOperatorGroup);
+            }
+            None
+        }
+    };
+
     Ok(resolved)
 }
 

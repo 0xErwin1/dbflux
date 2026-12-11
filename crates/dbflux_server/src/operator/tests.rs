@@ -1,0 +1,101 @@
+//! The operator channel's pure helpers. Everything stateful — the handshake,
+//! the frame transport, the copy normalization — is tested beside its module,
+//! and the socket's behavior against the real daemon in
+//! `tests/daemon_operator_socket.rs`.
+
+use super::*;
+
+#[test]
+fn mutations_rank_above_reads_and_metadata() {
+    use ExecutionClassification::*;
+
+    assert_eq!(classification_rank(Metadata), 0);
+    assert_eq!(classification_rank(Read), 1);
+    assert!(classification_rank(Write) > classification_rank(Read));
+    assert!(classification_rank(AdminDestructive) > classification_rank(Destructive));
+}
+
+#[test]
+fn environment_decisions_have_their_wire_names() {
+    use dbflux_core::EnvironmentRule;
+
+    assert_eq!(
+        environment_decision_text(&EnvironmentDecision::Allow),
+        "allow"
+    );
+    assert_eq!(
+        environment_decision_text(
+            &EnvironmentRule::ReadOnly.decide(ExecutionClassification::Write)
+        ),
+        "refuse"
+    );
+    assert_eq!(
+        environment_decision_text(
+            &EnvironmentRule::WarnOnly.decide(ExecutionClassification::Write)
+        ),
+        "warn"
+    );
+}
+
+#[test]
+fn a_session_nonce_is_random_hex_and_unguessable_between_calls() {
+    let first = session_nonce().expect("the operating system provides randomness");
+    let second = session_nonce().expect("the operating system provides randomness");
+
+    assert_eq!(first.len(), 32, "sixteen bytes as hex: {first}");
+    assert!(
+        first.chars().all(|character| character.is_ascii_hexdigit()),
+        "{first}"
+    );
+    assert_ne!(first, second, "two sessions never share a nonce");
+}
+
+#[test]
+fn the_secret_source_names_where_a_profile_resolves_from() {
+    use dbflux_core::{DbConfig, ValueRef};
+
+    let mut profile = ConnectionProfile::new(
+        "sourceless",
+        DbConfig::Postgres {
+            use_uri: false,
+            uri: None,
+            host: "db".to_string(),
+            port: 5432,
+            user: "u".to_string(),
+            database: "d".to_string(),
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        },
+    );
+
+    assert_eq!(secret_source_of(&profile), "none");
+
+    profile.value_refs.insert(
+        "password".to_string(),
+        ValueRef::Secret {
+            provider: STORE_PROVIDER_ID.to_string(),
+            locator: "p/password".to_string(),
+            json_key: None,
+        },
+    );
+    assert_eq!(secret_source_of(&profile), "store");
+
+    profile.value_refs.insert(
+        "password".to_string(),
+        ValueRef::Secret {
+            provider: "keyring".to_string(),
+            locator: "elsewhere".to_string(),
+            json_key: None,
+        },
+    );
+    assert_eq!(secret_source_of(&profile), "provider");
+
+    profile
+        .value_refs
+        .insert("host".to_string(), ValueRef::literal("h"));
+    assert_eq!(secret_source_of(&profile), "provider");
+}

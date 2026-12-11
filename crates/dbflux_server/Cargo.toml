@@ -20,8 +20,21 @@ clap.workspace = true
 dbflux_ipc.workspace = true
 dbflux_mcp_server.workspace = true
 dbflux_core.workspace = true
+# The startup credential-path check mirrors the reader's `~/` expansion, so
+# both agree on which file refs resolve.
+dirs.workspace = true
 log.workspace = true
 serde.workspace = true
+# The operator channel's audit rows and audit reads go through the audit
+# service the daemon's state already owns; `dbflux_audit` is already in the
+# tree through `dbflux_mcp_server`.
+dbflux_audit.workspace = true
+# Audit rows carry their timestamps the way the rest of the daemon's do.
+chrono.workspace = true
+# Session ids and the copied profiles' new ids are UUIDs.
+uuid.workspace = true
+# The operator protocol is newline-delimited JSON.
+serde_json.workspace = true
 # The daemon's identity map and limits are a declarative file, so the workspace's
 # TOML parser reads it.
 toml.workspace = true
@@ -45,10 +58,12 @@ tokio = { workspace = true, features = [
     "net",
     "io-util",
     "time",
-    # `macros` is `tokio::select!` between the accept loop and the stop signal;
-    # `signal` is how a unit or an operator stops the daemon (C11).
+    # `macros` is `tokio::select!` between the accept loops and the stop signal;
+    # `signal` is how a unit or an operator stops the daemon (C11); `sync` is
+    # the operator channel's shared response writer and session locks.
     "macros",
     "signal",
+    "sync",
 ] }
 # Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
 # refuses to disable the defaults of an inherited workspace dependency, and the
@@ -67,6 +82,10 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] 
 dbflux_audit.workspace = true
 dbflux_core.workspace = true
 dbflux_storage = { workspace = true, features = ["test-support"] }
+# The operator acceptance tests seed pending executions into the daemon's own
+# `dbflux.db` through the public pending store, whose plans are
+# `dbflux_approval` values.
+dbflux_approval.workspace = true
 # `libc` sends SIGTERM to the daemon the shutdown tests start: an operator stops
 # a unit with a signal, and the test must do the same.
 libc = "0.2"

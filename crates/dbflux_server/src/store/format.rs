@@ -66,6 +66,15 @@ impl<'a> Reader<'a> {
         let bytes: [u8; 8] = self.take(8)?.try_into().ok()?;
         Some(u64::from_le_bytes(bytes))
     }
+
+    /// Takes exactly `N` bytes as a fixed-size array, refusing a short region
+    /// instead of filling a zeroed buffer first: the parse never hand-builds
+    /// a salt or a nonce it then overwrites.
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let bytes = self.take(N)?;
+        let array: [u8; N] = bytes.try_into().ok()?;
+        Some(array)
+    }
 }
 
 /// The header of a store file, everything an unlock needs before it can derive
@@ -155,14 +164,18 @@ impl Header {
         };
         params.validate()?;
 
-        let mut kdf_salt = [0u8; SALT_LEN];
-        kdf_salt.copy_from_slice(reader.take(SALT_LEN).unwrap_or_default());
-        let mut verifier_nonce = [0u8; NONCE_LEN];
-        verifier_nonce.copy_from_slice(reader.take(NONCE_LEN).unwrap_or_default());
-        let mut verifier_sealed = [0u8; SEALED_LEN];
-        verifier_sealed.copy_from_slice(reader.take(SEALED_LEN).unwrap_or_default());
-        let mut verifier_tag = [0u8; TAG_LEN];
-        verifier_tag.copy_from_slice(reader.take(TAG_LEN).unwrap_or_default());
+        let kdf_salt = reader
+            .array::<SALT_LEN>()
+            .ok_or_else(|| corrupted("the header ends inside the KDF salt"))?;
+        let verifier_nonce = reader
+            .array::<NONCE_LEN>()
+            .ok_or_else(|| corrupted("the header ends inside the verifier nonce"))?;
+        let verifier_sealed = reader
+            .array::<SEALED_LEN>()
+            .ok_or_else(|| corrupted("the header ends inside the sealed verifier"))?;
+        let verifier_tag = reader
+            .array::<TAG_LEN>()
+            .ok_or_else(|| corrupted("the header ends inside the verifier tag"))?;
         let entries_len = reader.u64().unwrap_or_default();
         if entries_len > MAX_ENTRIES_BYTES {
             return Err(StoreError::Corrupted {
@@ -211,14 +224,21 @@ impl Header {
 
     /// The associated data every entry is sealed with: the file's identity and
     /// the entry's own name and profile binding, which is what makes a moved
-    /// blob fail to open.
+    /// blob fail to open. The two lengths are part of the binding, so a record
+    /// whose name/profile boundary was moved fails the seal even when the
+    /// concatenated bytes are unchanged.
     pub(super) fn entry_aad(&self, name: &[u8], profile_id: &[u8]) -> Vec<u8> {
-        let mut aad =
-            Vec::with_capacity(MAGIC.len() + 2 + 2 + SALT_LEN + name.len() + profile_id.len());
+        let name_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
+        let profile_len = u16::try_from(profile_id.len()).unwrap_or(u16::MAX);
+        let mut aad = Vec::with_capacity(
+            MAGIC.len() + 2 + 2 + 2 + 2 + SALT_LEN + name.len() + profile_id.len(),
+        );
         aad.extend_from_slice(MAGIC);
         aad.extend_from_slice(&self.version.to_le_bytes());
         aad.extend_from_slice(&self.suite.to_le_bytes());
         aad.extend_from_slice(&self.kdf_salt);
+        aad.extend_from_slice(&name_len.to_le_bytes());
+        aad.extend_from_slice(&profile_len.to_le_bytes());
         aad.extend_from_slice(name);
         aad.extend_from_slice(profile_id);
         aad
@@ -335,11 +355,9 @@ pub(super) fn parse_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, StoreError> {
             .take(profile_len)
             .ok_or_else(|| corrupted("the entries region ends inside a profile id"))?
             .to_vec();
-        let nonce_bytes = reader
-            .take(NONCE_LEN)
+        let nonce = reader
+            .array::<NONCE_LEN>()
             .ok_or_else(|| corrupted("the entries region ends inside a nonce"))?;
-        let mut nonce = [0u8; NONCE_LEN];
-        nonce.copy_from_slice(nonce_bytes);
         let ciphertext = reader
             .take(ct_len)
             .ok_or_else(|| corrupted("the entries region ends inside a ciphertext"))?

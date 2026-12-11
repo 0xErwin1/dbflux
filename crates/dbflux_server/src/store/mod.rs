@@ -59,7 +59,9 @@ mod tests;
 
 pub use cli::run as run_store_command;
 pub use file::{Store, UnlockedStore};
-pub use provider::{STORE_PROVIDER_ID, StoreSecretProvider, register_store_provider};
+pub use provider::{
+    STORE_PROVIDER_ID, StoreProviderConflict, StoreSecretProvider, register_store_provider,
+};
 pub use value_sources::{ForbiddenValueSource, ValueSourceKind, enforce_daemon_value_sources};
 
 use std::fmt;
@@ -215,12 +217,18 @@ impl SecretStoreHandle {
         &self.inner.path
     }
 
-    /// Whether the store can resolve right now.
+    /// Whether the store can resolve right now. The keys are only an unlocked
+    /// store while the file still carries the header they unlocked, so a
+    /// re-created store is reported as locked, not as resolvable with stale
+    /// keys.
     pub fn status(&self) -> StoreStatus {
         if !self.inner.path.exists() {
             return StoreStatus::MissingFile;
         }
-        if self.inner.unlocked.read().is_ok_and(|slot| slot.is_some()) {
+        if self.inner.unlocked.read().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|unlocked| unlocked.still_current())
+        }) {
             StoreStatus::Unlocked
         } else {
             StoreStatus::Locked
@@ -277,7 +285,7 @@ impl SecretStoreHandle {
         if self.inner.path.exists() {
             StoreError::Locked
         } else {
-            StoreError::NotInitialized {
+            StoreError::LockedStoreMissing {
                 path: self.inner.path.clone(),
             }
         }
@@ -297,7 +305,9 @@ pub fn unlock_from_credentials_directory(
         return Ok(CredentialUnlock::NoCredential);
     };
     let credential_path = directory.join(CREDENTIAL_NAME);
-    let bytes = match std::fs::read(&credential_path) {
+    // Wrapped the moment the read succeeds, so the missing-store return below
+    // clears the same buffer the unlock path clears.
+    let mut passphrase = Zeroizing::new(match std::fs::read(&credential_path) {
         Ok(bytes) => bytes,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             return Ok(CredentialUnlock::NoCredential);
@@ -308,26 +318,26 @@ pub fn unlock_from_credentials_directory(
                 source,
             });
         }
-    };
+    });
 
     if store.status() == StoreStatus::MissingFile {
         return Ok(CredentialUnlock::NothingToUnlock);
     }
 
-    let mut passphrase = Zeroizing::new(bytes);
     strip_one_line_ending(&mut passphrase);
     store.unlock(&Passphrase::new(passphrase.to_vec()))?;
     Ok(CredentialUnlock::Unlocked)
 }
 
-/// Removes one trailing newline, the convention a credential file carries; the
-/// byte is the file's, not the passphrase's.
+/// Removes one trailing newline, and one carriage return before it: the line
+/// ending a credential file carries, not part of the passphrase. A standalone
+/// carriage return is the passphrase's own byte.
 fn strip_one_line_ending(bytes: &mut Zeroizing<Vec<u8>>) {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
-    }
-    if bytes.last() == Some(&b'\r') {
-        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
     }
 }
 
@@ -363,12 +373,20 @@ pub enum StoreError {
     StoreChanged,
     /// The store is locked; the operator must unlock it.
     Locked,
+    /// The store is locked and no file exists to unlock yet: resolutions
+    /// answer with the `secrets_locked` marker and the init step, while the
+    /// operator path keeps [`StoreError::NotInitialized`].
+    LockedStoreMissing { path: PathBuf },
     /// No entry with that name is bound to that profile.
     NotFound { name: String, profile_id: String },
     /// A name or profile id cannot be stored.
     InvalidEntry { reason: String },
     /// A secret exceeds the size the store accepts.
     SecretTooLarge { limit: usize },
+    /// The entries region an update would publish is larger than this format
+    /// reads back, so the update is refused instead of writing a store no
+    /// reader can open.
+    EntriesTooLarge { limit: u64 },
     /// The KDF refused to run.
     Kdf { reason: String },
     /// The operating system refused to provide randomness.
@@ -439,6 +457,12 @@ impl fmt::Display for StoreError {
                 "secrets_locked: the encrypted secret store is locked; the operator must \
                  unlock it before any secret can resolve"
             ),
+            Self::LockedStoreMissing { path } => write!(
+                formatter,
+                "secrets_locked: no secret store exists at {}; the operator must run \
+                 dbflux-server store init, then unlock it",
+                path.display()
+            ),
             Self::NotFound { name, profile_id } => write!(
                 formatter,
                 "no secret named '{name}' is bound to profile {profile_id}"
@@ -449,6 +473,11 @@ impl fmt::Display for StoreError {
             Self::SecretTooLarge { limit } => write!(
                 formatter,
                 "the secret is larger than the {limit} bytes the store accepts"
+            ),
+            Self::EntriesTooLarge { limit } => write!(
+                formatter,
+                "the updated entries region is larger than the {limit} bytes this format \
+                 reads; the store is unchanged"
             ),
             Self::Kdf { reason } => {
                 write!(formatter, "the key derivation failed: {reason}")

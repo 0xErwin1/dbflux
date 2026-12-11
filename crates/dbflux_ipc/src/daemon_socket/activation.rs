@@ -24,6 +24,10 @@ use super::DaemonSocketError;
 /// The name the daemon unit gives the agent socket (`FileDescriptorName=`).
 pub const AGENT_SOCKET_NAME: &str = "agent";
 
+/// The name the daemon unit gives the operator socket
+/// (`FileDescriptorName=`).
+pub const OPERATOR_SOCKET_NAME: &str = "operator";
+
 /// The first descriptor systemd passes; the set is `first .. first + LISTEN_FDS`.
 pub const FIRST_INHERITED_FD: RawFd = 3;
 
@@ -149,13 +153,16 @@ pub fn inherited_sockets() -> Result<InheritedSockets, DaemonSocketError> {
     )
 }
 
-/// Takes ownership of the agent listener systemd passed in.
+/// Takes ownership of the agent and operator listeners systemd passed in: the
+/// two channels the daemon serves (C6, C10').
 ///
-/// The descriptor is handed over exactly once per process, which is why this
-/// consumes the environment instead of returning a descriptor a caller could
-/// take twice: a second call would make two owners close one socket. The other
-/// descriptors of the set belong to channels this process does not serve, so they
-/// are closed here; the three activation variables are cleared so nothing later in
+/// Both must be there: a unit that activates only one of the two sockets would
+/// leave the daemon serving half its surface, so a missing one is a refusal
+/// that names it. The descriptors are handed over exactly once per process,
+/// which is why this consumes the environment instead of returning descriptors
+/// a caller could take twice: a second call would make two owners close one
+/// socket. The descriptors of any other channel the set announces are closed
+/// here, and the three activation variables are cleared so nothing later in
 /// the process mistakes a stale announcement for descriptors it still holds.
 ///
 /// # Safety
@@ -170,9 +177,11 @@ pub fn inherited_sockets() -> Result<InheritedSockets, DaemonSocketError> {
               and the activation variables are cleared; both are safe only under the \
               single-threaded startup precondition this `unsafe fn` documents"
 )]
-pub unsafe fn take_inherited_agent_listener() -> Result<StdUnixListener, DaemonSocketError> {
+pub unsafe fn take_inherited_channel_listeners()
+-> Result<InheritedChannelListeners, DaemonSocketError> {
     let sockets = inherited_sockets()?;
-    let descriptor = sockets.descriptor(AGENT_SOCKET_NAME)?;
+    let agent_descriptor = sockets.descriptor(AGENT_SOCKET_NAME)?;
+    let operator_descriptor = sockets.descriptor(OPERATOR_SOCKET_NAME)?;
     // The announced numbers become owned descriptors here, and only here. A
     // matching `LISTEN_PID` is what carries the ownership precondition: systemd
     // created these descriptors for this process and passed them to it alone, so
@@ -186,16 +195,41 @@ pub unsafe fn take_inherited_agent_listener() -> Result<StdUnixListener, DaemonS
         .descriptors()
         .map(|number| unsafe { OwnedFd::from_raw_fd(number) })
         .collect();
-    let agent = prepare_inherited_fds(inherited, descriptor)?;
+    let kept = prepare_inherited_fds(inherited, &[agent_descriptor, operator_descriptor])?;
+
+    let mut agent = None;
+    let mut operator = None;
+    for descriptor in kept {
+        if descriptor.as_raw_fd() == agent_descriptor {
+            agent = Some(descriptor);
+        } else if descriptor.as_raw_fd() == operator_descriptor {
+            operator = Some(descriptor);
+        }
+    }
+    let missing = |name: &str| DaemonSocketError::InheritedSocketMissing {
+        name: name.to_string(),
+    };
+    let agent = agent.ok_or_else(|| missing(AGENT_SOCKET_NAME))?;
+    let operator = operator.ok_or_else(|| missing(OPERATOR_SOCKET_NAME))?;
+
     // SAFETY: the caller of this `unsafe fn` upholds the documented
     // single-threaded startup precondition `clear_activation_environment`
     // requires.
     unsafe { clear_activation_environment() };
-    Ok(StdUnixListener::from(agent))
+    Ok(InheritedChannelListeners {
+        agent: StdUnixListener::from(agent),
+        operator: StdUnixListener::from(operator),
+    })
+}
+
+/// The two listening sockets socket activation handed the daemon.
+pub struct InheritedChannelListeners {
+    pub agent: StdUnixListener,
+    pub operator: StdUnixListener,
 }
 
 /// Marks every inherited descriptor close-on-exec and closes the ones the daemon
-/// does not claim, returning the one it keeps.
+/// does not claim, returning the ones it keeps.
 ///
 /// The descriptors are owned from the moment they are passed in: the conversion
 /// from the numbers the environment announces happens once, at the activation
@@ -208,20 +242,18 @@ pub unsafe fn take_inherited_agent_listener() -> Result<StdUnixListener, DaemonS
 /// is closed by dropping it here.
 pub fn prepare_inherited_fds(
     inherited: Vec<OwnedFd>,
-    agent_descriptor: RawFd,
-) -> Result<OwnedFd, DaemonSocketError> {
-    let mut claimed: Option<OwnedFd> = None;
+    keep: &[RawFd],
+) -> Result<Vec<OwnedFd>, DaemonSocketError> {
+    let mut claimed: Vec<OwnedFd> = Vec::new();
     for descriptor in inherited {
         set_close_on_exec(descriptor.as_raw_fd())?;
-        if descriptor.as_raw_fd() == agent_descriptor {
-            claimed = Some(descriptor);
+        if keep.contains(&descriptor.as_raw_fd()) {
+            claimed.push(descriptor);
         }
         // Every other descriptor is dropped here, which closes it: the set was
         // owned outright, so nothing else can be holding these numbers.
     }
-    claimed.ok_or_else(|| DaemonSocketError::InheritedSocketMissing {
-        name: AGENT_SOCKET_NAME.to_string(),
-    })
+    Ok(claimed)
 }
 
 /// The variables socket activation announces its descriptors in.

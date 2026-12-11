@@ -31,9 +31,9 @@ use std::time::Duration;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use dbflux_ipc::daemon_socket::{
-    DaemonListener, DaemonSocketError, DaemonSocketOptions, PeerPolicy, SocketDirectoryPolicy,
-    adopt_daemon_listener, bind_daemon_listener, current_uid, take_inherited_agent_listener,
-    verify_socket_directory,
+    DaemonListener, DaemonSocketError, DaemonSocketOptions, OPERATOR_SOCKET_NAME, PeerPolicy,
+    SocketDirectoryPolicy, adopt_daemon_listener, bind_daemon_listener, current_uid,
+    take_inherited_channel_listeners, verify_socket_directory,
 };
 use dbflux_mcp_server::daemon::{DaemonLimits, DaemonServer};
 use dbflux_mcp_server::state::ServerState;
@@ -90,7 +90,7 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
     // threads is built only after this call returns.
     #[expect(
         unsafe_code,
-        reason = "`take_inherited_agent_listener` converts the descriptors systemd passed \
+        reason = "`take_inherited_channel_listeners` converts the descriptors systemd passed \
                   in and clears the activation variables, which is safe only before any \
                   thread exists; this startup boundary is the one place the daemon \
                   guarantees that"
@@ -100,7 +100,7 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
             // SAFETY: this is the single-threaded startup boundary the `unsafe fn`
             // requires — the runtime that could start threads is built only after
             // this call returns.
-            Some(unsafe { take_inherited_agent_listener() }.map_err(DaemonError::Socket)?)
+            Some(unsafe { take_inherited_channel_listeners() }.map_err(DaemonError::Socket)?)
         }
         DaemonMode::Development { .. } => None,
     };
@@ -117,7 +117,7 @@ pub fn run(args: DaemonArgs) -> Result<(), DaemonError> {
 async fn serve(
     settings: DaemonSettings,
     mode: DaemonMode,
-    inherited: Option<std::os::unix::net::UnixListener>,
+    inherited: Option<dbflux_ipc::daemon_socket::InheritedChannelListeners>,
 ) -> Result<(), DaemonError> {
     // C11: the daemon holds the store's derived key and every secret it
     // resolves, so its memory must not be dumpable before any of that exists.
@@ -140,9 +140,16 @@ async fn serve(
 
     let directory = verify_socket_directory(settings.socket_directory(), &directory_policy)?;
 
+    // The two channels are taken apart once, so each listener match moves its
+    // own half.
+    let (agent_inherited, operator_inherited) = match inherited {
+        Some(sockets) => (Some(sockets.agent), Some(sockets.operator)),
+        None => (None, None),
+    };
+
     let listener = match &mode {
         DaemonMode::SocketActivated => {
-            let Some(inherited) = inherited else {
+            let Some(inherited) = agent_inherited else {
                 return Err(DaemonError::Startup(DaemonStartupError::MissingAgentGroup));
             };
             // The unit gives the socket its group and the configuration names that
@@ -160,6 +167,37 @@ async fn serve(
             bind_daemon_listener(
                 &directory,
                 &DaemonSocketOptions::new(AGENT_SOCKET_NAME, daemon_uid),
+            )
+            .await?
+        }
+    };
+
+    // The operator socket is adopted with the same checks as the agent one —
+    // the root-owned 0711 directory, mode 0660, its dedicated group — and is
+    // re-listened by the daemon so peers are credited to it (the T3a
+    // finding). Its uid allowlist is the configured operator uid alone (C4).
+    let operator_listener = match &mode {
+        DaemonMode::SocketActivated => {
+            let Some(inherited) = operator_inherited else {
+                return Err(DaemonError::Startup(
+                    DaemonStartupError::MissingOperatorGroup,
+                ));
+            };
+            let Some(spec) = settings.adopted_operator_spec(daemon_uid) else {
+                return Err(DaemonError::Startup(
+                    DaemonStartupError::MissingOperatorGroup,
+                ));
+            };
+            adopt_daemon_listener(inherited, &directory, &spec).await?
+        }
+        DaemonMode::Development { .. } => {
+            log::warn!(
+                "binding the operator socket in a development directory; this mode is not \
+                 for production"
+            );
+            bind_daemon_listener(
+                &directory,
+                &DaemonSocketOptions::new(OPERATOR_SOCKET_NAME, daemon_uid),
             )
             .await?
         }
@@ -212,11 +250,17 @@ async fn serve(
 
     // The store is the secret provider the MCP layer resolves through; the
     // layer never learns the file format.
-    crate::store::register_store_provider(&mut state, store);
+    crate::store::register_store_provider(&mut state, store.clone()).map_err(|conflict| {
+        DaemonError::Startup(DaemonStartupError::StoreProviderConflict {
+            message: conflict.message,
+        })
+    })?;
 
     let policy = PeerPolicy::from_identity_map(settings.identities());
     let limits: DaemonLimits = settings.limits().clone();
-    let server = DaemonServer::new(state, limits);
+    let server = DaemonServer::new(state.clone(), limits.clone());
+    let operator_server = crate::operator::OperatorServer::new(state, store, limits);
+    let operator_policy = settings.operator_policy();
 
     let accept_error = tokio::select! {
         result = server.accept_peers(&listener, &policy, settings.identities()) => {
@@ -228,6 +272,15 @@ async fn serve(
                 }
             }
         }
+        result = operator_server.accept_peers(&operator_listener, &operator_policy) => {
+            match result {
+                Ok(()) => None,
+                Err(error) => {
+                    log::error!("the operator socket stopped accepting: {error}");
+                    Some(error)
+                }
+            }
+        }
         signal = signals.wait() => {
             log::info!("{signal} received: stopping the daemon");
             None
@@ -235,6 +288,24 @@ async fn serve(
     };
 
     let teardown = async {
+        // The operator channel stops first: its connections and sessions use
+        // the same state the agent teardown is about to take apart (C3, C11).
+        for error in operator_server
+            .stop_connections(CLIENT_SHUTDOWN_TIMEOUT)
+            .await
+        {
+            log::warn!("an operator connection did not stop cleanly: {error}");
+        }
+        operator_server
+            .flush_refusals(operator_listener.socket_path())
+            .await;
+        for error in operator_server
+            .close_sessions(CLIENT_SHUTDOWN_TIMEOUT)
+            .await
+        {
+            log::warn!("an operator session did not close cleanly: {error}");
+        }
+
         // A client that is still connected can still call a tool or open a
         // session, which is exactly what the teardown must not race with, so the
         // connections end first.
@@ -259,6 +330,7 @@ async fn serve(
         // production socket belongs to the unit's socket activation.
         if matches!(mode, DaemonMode::Development { .. }) {
             remove_development_socket(&listener);
+            remove_development_socket(&operator_listener);
         }
     };
 

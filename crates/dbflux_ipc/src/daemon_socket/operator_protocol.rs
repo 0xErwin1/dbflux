@@ -1,0 +1,719 @@
+//! The operator channel's wire protocol: versioned JSON frames (T6, C11).
+//!
+//! # Why one JSON object per line
+//!
+//! The daemon's other RPC — the driver protocol — frames postcard bytes behind
+//! a length prefix, which is compact and cheap on a hot path a GUI polls. The
+//! operator channel is the opposite of that on every axis that matters here:
+//! it is a low-frequency control channel carried over SSH, its peers are
+//! desktop builds that upgrade on their own schedule, and an operator
+//! debugging a link benefits from frames they can read raw. Newline-delimited
+//! JSON gives the protocol a self-describing `op`/`type` tag, unknown fields a
+//! caller can ignore instead of a positional format that cannot express what
+//! it does not know, and the exact newline framing the agent socket already
+//! caps. The security boundary is the frame cap, the idle deadline and the
+//! replay protection below, not the encoding: everything under them travels
+//! inside the SSH channel the machine link pinned (no HTTP, TLS or TCP).
+//!
+//! # Replay protection (C11)
+//!
+//! [`Handshake`] is the per-connection state machine. The first frame must be
+//! [`OperatorOp::Hello`]; the daemon's answer carries a fresh session nonce,
+//! and every frame after hello must carry the next number of a monotonic
+//! sequence starting at 1. A frame replayed into the same session repeats a
+//! number; a frame replayed into a different session carries the wrong nonce's
+//! expectation and, either way, a violation closes the connection. There is
+//! deliberately no downgrade: a hello naming a version this build does not
+//! speak is refused, never answered with an older shape.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize, de::Deserializer, de::Visitor, ser::Serializer};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
+
+/// The operator protocol version this build speaks.
+///
+/// A hello naming any other value is refused: the channel never negotiates
+/// down to a shape it no longer understands (M11).
+pub const OPERATOR_PROTOCOL_VERSION: u32 = 1;
+
+/// The most bytes one frame may carry, matching the agent socket's cap.
+///
+/// A copy carries a profile and its secrets and an audit read carries rows;
+/// none of that legitimately reaches megabytes, and the number that matters
+/// is that there is one, so a peer streaming bytes without ever finishing a
+/// line cannot grow the daemon's memory.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most audit events one read returns; a larger request is clamped.
+pub const MAX_AUDIT_EVENTS: u32 = 500;
+
+/// The default number of audit events a read without a limit returns.
+pub const DEFAULT_AUDIT_EVENTS: u32 = 50;
+
+/// What the daemon can do, advertised in the handshake so the desktop knows
+/// which operations exist before calling them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorCapability {
+    /// Open sessions, execute statements, browse schema, cancel.
+    Sessions,
+    /// Copy a profile from the desktop into the daemon.
+    CopyProfile,
+    /// List, approve and reject pending agent executions.
+    Approvals,
+    /// Read recent audit events.
+    Audit,
+    /// Unlock the encrypted secret store with a passphrase.
+    Unlock,
+}
+
+/// Every capability this build advertises.
+pub const ALL_CAPABILITIES: [OperatorCapability; 5] = [
+    OperatorCapability::Sessions,
+    OperatorCapability::CopyProfile,
+    OperatorCapability::Approvals,
+    OperatorCapability::Audit,
+    OperatorCapability::Unlock,
+];
+
+/// A secret one frame carries, held zeroized from the parse to the seal (C11).
+///
+/// `secrecy`'s `SecretString` is deliberately not deserializable in this
+/// workspace — its `serde` feature is off so nothing can serialize a secret
+/// out by accident — so the operator protocol carries its own zeroizing
+/// string instead. Only requests carry one; the daemon never sends a secret
+/// back, and every response type below is plain data.
+#[derive(Clone, ZeroizeOnDrop)]
+pub struct SecretValue(Zeroizing<String>);
+
+impl SecretValue {
+    /// Wraps a value the caller owns; used by the sending side.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    /// The value, for the side that just received it and is about to use it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecretValue([REDACTED])")
+    }
+}
+
+impl Serialize for SecretValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The sending side owns the value it is putting on the wire; this is
+        // the only place the protocol serializes a secret out, and only in a
+        // request the desktop itself built.
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SecretVisitor;
+
+        impl Visitor<'_> for SecretVisitor {
+            type Value = SecretValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a secret string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(SecretValue(Zeroizing::new(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(SecretValue(Zeroizing::new(value)))
+            }
+        }
+
+        deserializer.deserialize_str(SecretVisitor)
+    }
+}
+
+/// One secret a copy carries: the driver field it belongs to and its value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorSecret {
+    pub field: String,
+    pub value: SecretValue,
+}
+
+/// One remote profile, as `list_profiles` reports it: enough for the desktop
+/// to group and label it, and never a secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub environment: Option<String>,
+    pub read_only: bool,
+    /// Where the profile's secret resolves from: `store`, `credentials`,
+    /// `literal` or `none`. A summary never carries the secret itself.
+    pub secret_source: String,
+}
+
+/// One pending agent execution, as the approvals list reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalSummary {
+    pub pending_id: String,
+    pub actor_id: String,
+    pub connection_id: String,
+    pub tool_id: String,
+    /// The execution classification, `Read`/`Write`/`Destructive`/… as its
+    /// debug name.
+    pub classification: String,
+    pub status: String,
+    pub created_at_epoch_ms: i64,
+}
+
+/// One audit event, as an audit read reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEventSummary {
+    pub created_at_epoch_ms: i64,
+    pub level: Option<String>,
+    pub category: Option<String>,
+    pub action: Option<String>,
+    pub actor_id: Option<String>,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub error_code: Option<String>,
+    pub object_type: Option<String>,
+    pub object_id: Option<String>,
+    pub correlation_id: Option<String>,
+}
+
+/// What the desktop asks the daemon to do.
+///
+/// The wire shape is `{"id":N,"sequence":N,"op":"…",…}`: `id` correlates the
+/// response, `sequence` is the replay counter [`Handshake`] enforces, and the
+/// `op` tag selects the operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum OperatorOp {
+    /// The first frame of every connection. `protocol_version` must equal
+    /// [`OPERATOR_PROTOCOL_VERSION`]; anything else is refused.
+    Hello {
+        protocol_version: u32,
+        client_name: String,
+        #[serde(default)]
+        capabilities: Vec<OperatorCapability>,
+    },
+    /// Every remote profile, without secret values.
+    ListProfiles,
+    /// Creates a session for a remote profile. The connection to the database
+    /// opens on the session's first use, so an unreachable database is
+    /// reported by the statement that reached for it, not by this call.
+    OpenSession {
+        profile_id: String,
+    },
+    /// Runs one statement through a session, under the profile's read-only and
+    /// environment rules (S5: the profile's rules, never MCP approvals).
+    ExecuteStatement {
+        session_id: String,
+        /// Boxed so this one heavyweight request does not widen every other
+        /// variant of the enum; the wire shape is unchanged.
+        request: Box<QueryRequestDto>,
+    },
+    /// The schema of a session's database.
+    BrowseSchema {
+        session_id: String,
+    },
+    /// Cancels whatever statement a session is running, best effort.
+    CancelStatement {
+        session_id: String,
+    },
+    CloseSession {
+        session_id: String,
+    },
+    /// Copies a profile from the desktop: normalized on arrival, its secrets
+    /// written into the encrypted store bound to the new profile id, and a
+    /// pinned bastion host key carried when one is sent (C5, C1).
+    CopyProfile {
+        /// The desktop's `ConnectionProfile` as JSON.
+        profile: serde_json::Value,
+        #[serde(default)]
+        secrets: Vec<OperatorSecret>,
+        #[serde(default)]
+        bastion_host_key: Option<String>,
+    },
+    ListPendingApprovals,
+    ApproveExecution {
+        pending_id: String,
+    },
+    RejectExecution {
+        pending_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// The most recent audit events, newest first, at most
+    /// [`MAX_AUDIT_EVENTS`] of them.
+    ReadAudit {
+        #[serde(default = "default_audit_limit")]
+        limit: u32,
+    },
+    /// Unlocks the encrypted secret store with the operator's passphrase
+    /// (C9'). A wrong passphrase is refused and counted.
+    UnlockStore {
+        passphrase: SecretValue,
+    },
+}
+
+fn default_audit_limit() -> u32 {
+    DEFAULT_AUDIT_EVENTS
+}
+
+/// One request frame: the correlation id, the replay sequence and the
+/// operation itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorRequest {
+    pub id: u64,
+    /// Present on every frame after hello; [`Handshake`] enforces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    #[serde(flatten)]
+    pub op: OperatorOp,
+}
+
+/// What the daemon answers.
+///
+/// The wire shape is `{"id":N,"type":"…",…}`: the id echoes the request's, and
+/// the `type` tag selects the reply. Errors are a reply like any other, so a
+/// caller always finds its id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OperatorReply {
+    /// The answer to a hello: the version both sides settled on, the server's
+    /// version, this session's nonce and what the daemon can do.
+    Hello {
+        protocol_version: u32,
+        server_version: String,
+        session_nonce: String,
+        capabilities: Vec<OperatorCapability>,
+    },
+    Profiles {
+        profiles: Vec<ProfileSummary>,
+    },
+    SessionOpened {
+        session_id: String,
+    },
+    StatementExecuted {
+        results: QueryResultSetsDto,
+        /// The classification the rules were checked at, debug name.
+        classification: String,
+        /// What the profile's environment rule decided: `allow`, `warn`,
+        /// `confirm_typed`, `require_approval`.
+        environment: String,
+    },
+    Schema {
+        schema: dbflux_core::SchemaSnapshot,
+    },
+    StatementCancelled {
+        session_id: String,
+        outcome: String,
+    },
+    SessionClosed {
+        session_id: String,
+    },
+    ProfileCopied {
+        profile_id: String,
+    },
+    PendingApprovals {
+        pending: Vec<PendingApprovalSummary>,
+    },
+    ExecutionDecided {
+        pending_id: String,
+        status: String,
+    },
+    AuditEvents {
+        events: Vec<AuditEventSummary>,
+    },
+    StoreUnlocked,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// One response frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorResponse {
+    pub id: u64,
+    #[serde(flatten)]
+    pub reply: OperatorReply,
+}
+
+impl OperatorResponse {
+    /// An error reply for `id`.
+    pub fn error(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::Error {
+                code: code.into(),
+                message: message.into(),
+            },
+        }
+    }
+}
+
+/// The error codes the channel answers with.
+pub mod error_code {
+    /// The hello named a protocol version this build does not speak.
+    pub const VERSION_MISMATCH: &str = "version_mismatch";
+    /// A frame broke the protocol: bad JSON, a wrong sequence, a second
+    /// hello, an operation before hello. The connection closes.
+    pub const PROTOCOL_VIOLATION: &str = "protocol_violation";
+    pub const UNKNOWN_PROFILE: &str = "unknown_profile";
+    pub const DRIVER_UNAVAILABLE: &str = "driver_unavailable";
+    pub const SESSION_NOT_FOUND: &str = "session_not_found";
+    /// The profile's read-only setting refuses the statement.
+    pub const READ_ONLY: &str = "read_only";
+    /// The profile's environment rule refuses the statement.
+    pub const ENVIRONMENT_REFUSED: &str = "environment_refused";
+    pub const CONNECT_FAILED: &str = "connect_failed";
+    pub const EXECUTION_FAILED: &str = "execution_failed";
+    /// The encrypted store is locked; the operator must unlock it first.
+    pub const SECRETS_LOCKED: &str = "secrets_locked";
+    pub const WRONG_PASSPHRASE: &str = "wrong_passphrase";
+    pub const STORE_NOT_INITIALIZED: &str = "store_not_initialized";
+    /// The copied profile is not one the daemon accepts as it stands.
+    pub const INVALID_PROFILE: &str = "invalid_profile";
+    /// The copied profile references something it must carry instead.
+    pub const FORBIDDEN_REFERENCE: &str = "forbidden_reference";
+    pub const PENDING_NOT_FOUND: &str = "pending_not_found";
+    pub const APPROVAL_FAILED: &str = "approval_failed";
+    pub const INTERNAL: &str = "internal";
+}
+
+/// How a frame broke the handshake (C11). Every violation closes the
+/// connection: a peer that cannot keep the protocol is not negotiated with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeViolation {
+    /// An operation arrived before the hello.
+    BeforeHello,
+    /// A second hello arrived after the session was established.
+    HelloAgain,
+    /// A frame after hello carried no sequence.
+    MissingSequence,
+    /// A frame's sequence was not the next one: replayed or out of order.
+    SequenceOutOfOrder { expected: u64, got: u64 },
+}
+
+impl fmt::Display for HandshakeViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeHello => {
+                write!(formatter, "an operation arrived before the hello")
+            }
+            Self::HelloAgain => {
+                write!(
+                    formatter,
+                    "a second hello arrived after the session was established"
+                )
+            }
+            Self::MissingSequence => {
+                write!(formatter, "a frame after the hello carried no sequence")
+            }
+            Self::SequenceOutOfOrder { expected, got } => write!(
+                formatter,
+                "frame sequence {got} is not the next one ({expected}); a replayed or \
+                 out-of-order frame is refused"
+            ),
+        }
+    }
+}
+
+/// The per-connection protocol state: one hello, the session's nonce, and the
+/// monotonic sequence every frame after the hello must continue (C11).
+#[derive(Debug)]
+pub struct Handshake {
+    nonce: String,
+    hello_seen: bool,
+    next_sequence: u64,
+}
+
+impl Handshake {
+    /// A fresh handshake for a connection, identified by `nonce`.
+    pub fn new(nonce: String) -> Self {
+        Self {
+            nonce,
+            hello_seen: false,
+            next_sequence: 1,
+        }
+    }
+
+    /// The nonce this session's frames belong to.
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    /// Whether the hello has been accepted.
+    pub fn hello_seen(&self) -> bool {
+        self.hello_seen
+    }
+
+    /// Checks one request against the protocol rules.
+    ///
+    /// The hello is the first frame and carries no sequence; every frame after
+    /// it must carry exactly the next number, so a replay repeats a number and
+    /// an out-of-order frame skips one. `Err` means the connection must be
+    /// closed after the refusal is sent.
+    pub fn accept(&mut self, request: &OperatorRequest) -> Result<(), HandshakeViolation> {
+        let is_hello = matches!(request.op, OperatorOp::Hello { .. });
+
+        if !self.hello_seen {
+            if !is_hello {
+                return Err(HandshakeViolation::BeforeHello);
+            }
+            self.hello_seen = true;
+            return Ok(());
+        }
+
+        if is_hello {
+            return Err(HandshakeViolation::HelloAgain);
+        }
+
+        let Some(sequence) = request.sequence else {
+            return Err(HandshakeViolation::MissingSequence);
+        };
+        if sequence != self.next_sequence {
+            return Err(HandshakeViolation::SequenceOutOfOrder {
+                expected: self.next_sequence,
+                got: sequence,
+            });
+        }
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: u64, sequence: Option<u64>, op: OperatorOp) -> OperatorRequest {
+        OperatorRequest { id, sequence, op }
+    }
+
+    fn hello(id: u64) -> OperatorRequest {
+        request(
+            id,
+            None,
+            OperatorOp::Hello {
+                protocol_version: OPERATOR_PROTOCOL_VERSION,
+                client_name: "test".to_string(),
+                capabilities: Vec::new(),
+            },
+        )
+    }
+
+    fn listed(id: u64, sequence: u64) -> OperatorRequest {
+        request(id, Some(sequence), OperatorOp::ListProfiles)
+    }
+
+    #[test]
+    fn the_hello_is_the_first_frame_and_needs_no_sequence() {
+        let mut handshake = Handshake::new("nonce".to_string());
+
+        handshake
+            .accept(&hello(1))
+            .expect("the hello establishes the session");
+    }
+
+    #[test]
+    fn an_operation_before_the_hello_is_refused() {
+        let mut handshake = Handshake::new("nonce".to_string());
+
+        let violation = handshake
+            .accept(&listed(1, 1))
+            .expect_err("nothing runs before the hello");
+        assert_eq!(violation, HandshakeViolation::BeforeHello);
+    }
+
+    #[test]
+    fn a_second_hello_is_refused() {
+        let mut handshake = Handshake::new("nonce".to_string());
+        handshake.accept(&hello(1)).expect("the first hello");
+
+        let violation = handshake
+            .accept(&hello(2))
+            .expect_err("the hello happens once");
+        assert_eq!(violation, HandshakeViolation::HelloAgain);
+    }
+
+    #[test]
+    fn a_replayed_sequence_is_refused() {
+        let mut handshake = Handshake::new("nonce".to_string());
+        handshake.accept(&hello(1)).expect("the hello");
+
+        handshake
+            .accept(&listed(2, 1))
+            .expect("the first numbered frame");
+        let violation = handshake
+            .accept(&listed(3, 1))
+            .expect_err("the same number twice is a replay");
+        assert_eq!(
+            violation,
+            HandshakeViolation::SequenceOutOfOrder {
+                expected: 2,
+                got: 1
+            }
+        );
+    }
+
+    #[test]
+    fn an_out_of_order_sequence_is_refused() {
+        let mut handshake = Handshake::new("nonce".to_string());
+        handshake.accept(&hello(1)).expect("the hello");
+
+        handshake
+            .accept(&listed(2, 1))
+            .expect("the first numbered frame");
+        let violation = handshake
+            .accept(&listed(3, 3))
+            .expect_err("skipping a number is out of order");
+        assert_eq!(
+            violation,
+            HandshakeViolation::SequenceOutOfOrder {
+                expected: 2,
+                got: 3
+            }
+        );
+    }
+
+    #[test]
+    fn a_frame_without_a_sequence_is_refused() {
+        let mut handshake = Handshake::new("nonce".to_string());
+        handshake.accept(&hello(1)).expect("the hello");
+
+        let violation = handshake
+            .accept(&request(2, None, OperatorOp::ListProfiles))
+            .expect_err("every frame after the hello is numbered");
+        assert_eq!(violation, HandshakeViolation::MissingSequence);
+    }
+
+    #[test]
+    fn many_frames_in_order_are_accepted() {
+        let mut handshake = Handshake::new("nonce".to_string());
+        handshake.accept(&hello(0)).expect("the hello");
+
+        for sequence in 1..=100 {
+            handshake
+                .accept(&listed(sequence, sequence))
+                .unwrap_or_else(|violation| panic!("frame {sequence}: {violation}"));
+        }
+    }
+
+    #[test]
+    fn a_request_round_trips_through_one_json_line() {
+        let request = request(
+            7,
+            Some(3),
+            OperatorOp::ExecuteStatement {
+                session_id: "session".to_string(),
+                request: Box::new(QueryRequestDto {
+                    sql: "SELECT 1".to_string(),
+                    params: Vec::new(),
+                    limit: Some(10),
+                    offset: None,
+                    statement_timeout_ms: None,
+                    database: None,
+                    execution_context: None,
+                }),
+            },
+        );
+
+        let line = serde_json::to_string(&request).expect("serialize the request");
+        assert!(line.contains(r#""op":"execute_statement""#), "{line}");
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parse the request back");
+        assert_eq!(parsed.id, 7);
+        assert_eq!(parsed.sequence, Some(3));
+        assert!(matches!(parsed.op, OperatorOp::ExecuteStatement { .. }));
+    }
+
+    #[test]
+    fn a_hello_serializes_without_a_sequence_and_parses_back() {
+        let line = serde_json::to_string(&hello(1)).expect("serialize the hello");
+        assert!(!line.contains("sequence"), "{line}");
+
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parse the hello");
+        assert!(matches!(parsed.op, OperatorOp::Hello { .. }));
+    }
+
+    #[test]
+    fn an_unknown_operation_is_a_parse_refusal() {
+        let line = r#"{"id":1,"sequence":1,"op":"make_coffee"}"#;
+
+        let parsed: Result<OperatorRequest, _> = serde_json::from_str(line);
+        assert!(parsed.is_err(), "unknown operations do not parse");
+    }
+
+    #[test]
+    fn a_response_round_trips_through_one_json_line() {
+        let response = OperatorResponse {
+            id: 4,
+            reply: OperatorReply::SessionOpened {
+                session_id: "abc".to_string(),
+            },
+        };
+
+        let line = serde_json::to_string(&response).expect("serialize the response");
+        assert!(line.contains(r#""type":"session_opened""#), "{line}");
+        let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse it back");
+        assert_eq!(parsed.id, 4);
+    }
+
+    #[test]
+    fn secret_values_are_zeroized_on_drop_and_never_debug() {
+        use zeroize::ZeroizeOnDrop;
+
+        fn cleared_on_drop<T: ZeroizeOnDrop>() {}
+
+        cleared_on_drop::<SecretValue>();
+        let value = SecretValue::new("the passphrase");
+        assert_eq!(value.expose(), "the passphrase");
+        assert!(
+            format!("{value:?}").contains("REDACTED"),
+            "Debug never carries the value"
+        );
+
+        let line = serde_json::to_string(&OperatorSecret {
+            field: "password".to_string(),
+            value: SecretValue::new("s3cret"),
+        })
+        .expect("the sending side serializes the value it owns");
+        assert!(line.contains("s3cret"), "{line}");
+
+        let parsed: OperatorSecret = serde_json::from_str(&line).expect("parse it back");
+        assert_eq!(parsed.value.expose(), "s3cret");
+        assert_eq!(parsed.field, "password");
+    }
+
+    #[test]
+    fn an_unlock_request_carries_its_secret_and_round_trips() {
+        let request = request(
+            2,
+            Some(1),
+            OperatorOp::UnlockStore {
+                passphrase: SecretValue::new("correct horse battery staple"),
+            },
+        );
+
+        let line = serde_json::to_string(&request).expect("serialize");
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parse back");
+        match parsed.op {
+            OperatorOp::UnlockStore { passphrase } => {
+                assert_eq!(passphrase.expose(), "correct horse battery staple");
+            }
+            other => panic!("unexpected operation: {other:?}"),
+        }
+    }
+}

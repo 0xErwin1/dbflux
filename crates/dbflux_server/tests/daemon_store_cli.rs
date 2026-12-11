@@ -346,7 +346,10 @@ async fn connect_failure_text(daemon: &DaemonProcess, profile_id: &str) -> Strin
             text
         }
     };
-    let _ = client.cancel().await;
+    client
+        .cancel()
+        .await
+        .expect("the MCP session cancels after the tool call");
     text
 }
 

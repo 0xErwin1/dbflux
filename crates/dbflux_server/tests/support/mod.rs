@@ -46,9 +46,11 @@ pub(crate) struct DaemonProcess {
 
 impl DaemonProcess {
     /// Starts `dbflux-server daemon --dev-bind` for `agents` (`uid`, client id),
-    /// with `seed` run against its fresh `dbflux.db` first.
+    /// with `seed` run against its fresh `dbflux.db` first, and returns only
+    /// once the agent socket is bound and the log shows a clean start: a
+    /// caller connects immediately after this returns.
     pub(crate) fn start(agents: &[(u32, &str)], seed: impl FnOnce(&StorageRuntime)) -> Self {
-        Self::start_configured(agents, seed, &[], "")
+        Self::start_serving(agents, seed, &[], "")
     }
 
     /// Starts the daemon with extra environment variables and extra
@@ -60,6 +62,25 @@ impl DaemonProcess {
     /// started cleanly lives in `start` only.
     pub(crate) fn start_configured(
         agents: &[(u32, &str)],
+        seed: impl FnOnce(&StorageRuntime),
+        environment: &[(String, String)],
+        extra_config: &str,
+    ) -> Self {
+        Self::start_with(
+            agents,
+            other_uid(current_uid()),
+            seed,
+            environment,
+            extra_config,
+        )
+    }
+
+    /// Starts the daemon naming `operator_uid` as the operator, which the
+    /// operator socket's tests need: in a development run the caller is both
+    /// the daemon and the operator, and the agents are other uids.
+    pub(crate) fn start_with(
+        agents: &[(u32, &str)],
+        operator_uid: u32,
         seed: impl FnOnce(&StorageRuntime),
         environment: &[(String, String)],
         extra_config: &str,
@@ -81,12 +102,12 @@ impl DaemonProcess {
             .expect("open the daemon database");
         seed(&runtime);
 
-        let operator_uid = other_uid(current_uid());
+        let operator_uid_value = operator_uid;
         let config = directory.path().join("daemon.toml");
         // Top-level keys (the store path) must precede the first table header,
         // or TOML would read them as keys of that table.
         let mut body = format!(
-            "operator_uid = {operator_uid}\n{extra_config}\n[limits]\nmax_connections_per_uid = 4\n\
+            "operator_uid = {operator_uid_value}\n{extra_config}\n[limits]\nmax_connections_per_uid = 4\n\
              idle_timeout_seconds = 60\n\n"
         );
         for (uid, client_id) in agents {
@@ -147,11 +168,33 @@ impl DaemonProcess {
         self.directory.path().join("sockets").join("agent.sock")
     }
 
+    /// The operator socket's path in the same development directory.
+    pub(crate) fn operator_socket_path(&self) -> PathBuf {
+        self.directory.path().join("sockets").join("operator.sock")
+    }
+
+    /// Waits until the operator socket is bound, which happens right after the
+    /// agent one.
+    pub(crate) fn wait_for_operator_socket(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if self.operator_socket_path().exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = self.stderr_log();
+        panic!(
+            "the daemon did not bind {} within 15s: {log}",
+            self.operator_socket_path().display()
+        );
+    }
+
     pub(crate) fn database_path(&self) -> PathBuf {
         daemon_database_path(&self.directory.path().join("data"))
     }
 
-    fn wait_for_socket(&self) {
+    pub(crate) fn wait_for_socket(&self) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if self.socket_path().exists() {

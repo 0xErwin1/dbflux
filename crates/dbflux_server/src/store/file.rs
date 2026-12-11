@@ -1,13 +1,15 @@
 //! The store's file operations: create, unlock, resolve and add entries.
 
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use secrecy::{ExposeSecret, SecretString};
 
 use super::crypto;
 use super::format::{
-    self, HEADER_LEN, Header, MAX_NAME_BYTES, MAX_SECRET_BYTES, RawEntry, TAG_LEN,
+    self, HEADER_LEN, Header, MAX_ENTRIES_BYTES, MAX_NAME_BYTES, MAX_SECRET_BYTES, RawEntry,
+    TAG_LEN,
 };
 use super::{Argon2Params, Passphrase, StoreError};
 
@@ -23,6 +25,10 @@ impl Store {
         passphrase: &Passphrase,
         params: &Argon2Params,
     ) -> Result<(), StoreError> {
+        // The lock serializes this init with any concurrent writer (a `store
+        // set` the operator left running), so the existence check and the
+        // publication below see the same world.
+        let _lock = lock_store(path)?;
         if path.exists() {
             return Err(StoreError::AlreadyInitialized {
                 path: path.to_path_buf(),
@@ -41,7 +47,10 @@ impl Store {
         header.verifier_sealed.copy_from_slice(&verifier_ciphertext);
         header.verifier_tag = verifier_tag;
 
-        write_file(path, &header.to_bytes())
+        // Published through a link, which never replaces: a file that appeared
+        // between the check and the publication is the other writer's store,
+        // not this init's.
+        write_file_new(path, &header.to_bytes())
     }
 
     /// Verifies `passphrase` against the file at `path` and returns the handle
@@ -91,15 +100,19 @@ impl Store {
             });
         }
 
+        // The unlock walks the records, so a structurally corrupt region is
+        // refused here instead of on the first resolution.
+        let region = bytes
+            .get(HEADER_LEN..entries_end)
+            .ok_or_else(|| StoreError::Corrupted {
+                reason: "the file is shorter than the entries region it declares".to_string(),
+            })?;
+        format::parse_entries(region)?;
+
         Ok(UnlockedStore {
             path: path.to_path_buf(),
             keys,
-            identity: HeaderIdentity {
-                version: header.version,
-                suite: header.suite,
-                params: header.params,
-                kdf_salt: header.kdf_salt,
-            },
+            identity: HeaderIdentity::of(&header),
         })
     }
 }
@@ -113,6 +126,17 @@ struct HeaderIdentity {
     suite: u16,
     params: Argon2Params,
     kdf_salt: [u8; format::SALT_LEN],
+}
+
+impl HeaderIdentity {
+    fn of(header: &Header) -> Self {
+        Self {
+            version: header.version,
+            suite: header.suite,
+            params: header.params,
+            kdf_salt: header.kdf_salt,
+        }
+    }
 }
 
 /// A store unlocked with one passphrase: the derived keys plus the file they
@@ -141,27 +165,58 @@ impl UnlockedStore {
         &self.path
     }
 
+    /// Whether the file at this store's path still carries the header these
+    /// keys unlocked, so a reinitialized store is not reported as unlocked.
+    pub fn still_current(&self) -> bool {
+        read_header(&self.path).is_ok_and(|header| HeaderIdentity::of(&header) == self.identity)
+    }
+
     /// Reads and parses the file, refusing one whose identity no longer matches
-    /// the header these keys came from.
+    /// the header these keys came from, and one whose cleartext header no
+    /// longer matches the sealed copy the passphrase verified.
     fn load(&self) -> Result<(Header, Vec<RawEntry>), StoreError> {
         let bytes = read_file(&self.path)?;
         let header = Header::parse(&bytes)?;
 
-        let identity = HeaderIdentity {
-            version: header.version,
-            suite: header.suite,
-            params: header.params,
-            kdf_salt: header.kdf_salt,
-        };
-        if identity != self.identity {
+        if HeaderIdentity::of(&header) != self.identity {
             return Err(StoreError::StoreChanged);
         }
 
-        let start = HEADER_LEN;
-        let end = HEADER_LEN + usize::try_from(header.entries_len).unwrap_or(usize::MAX);
-        let region = bytes.get(start..end).ok_or_else(|| StoreError::Corrupted {
-            reason: "the file is shorter than the entries region it declares".to_string(),
-        })?;
+        // The sealed copy proves the cleartext header is the one the
+        // passphrase verified, so a moved entry-region boundary cannot hide
+        // records or publish a truncated snapshot.
+        if !sealed_header_matches(&self.keys, &header) {
+            return Err(StoreError::Corrupted {
+                reason: "the header fields do not match their sealed copy; the file was \
+                         modified"
+                    .to_string(),
+            });
+        }
+
+        let entries_end = HEADER_LEN + usize::try_from(header.entries_len).unwrap_or(usize::MAX);
+        let actual_len = bytes.len();
+        if actual_len != entries_end {
+            return Err(StoreError::Corrupted {
+                reason: if actual_len < entries_end {
+                    format!(
+                        "the file ends at {actual_len} bytes, {entries_len} short of the \
+                         entries region it declares",
+                        entries_len = entries_end - actual_len
+                    )
+                } else {
+                    format!(
+                        "the file carries {} bytes past the entries region it declares",
+                        actual_len - entries_end
+                    )
+                },
+            });
+        }
+
+        let region = bytes
+            .get(HEADER_LEN..entries_end)
+            .ok_or_else(|| StoreError::Corrupted {
+                reason: "the file is shorter than the entries region it declares".to_string(),
+            })?;
         let entries = format::parse_entries(region)?;
         Ok((header, entries))
     }
@@ -205,6 +260,15 @@ impl UnlockedStore {
         secret: &SecretString,
     ) -> Result<(), StoreError> {
         validate_binding(profile_id, "profile id")?;
+        // A locator is `<profile-id>/<entry-name>`, so a profile id carrying a
+        // slash could never be addressed again once written.
+        if profile_id.contains('/') {
+            return Err(StoreError::InvalidEntry {
+                reason: "the profile id must not contain '/': a store locator is \
+                         '<profile-id>/<entry-name>'"
+                    .to_string(),
+            });
+        }
         validate_binding(name, "name")?;
 
         let exposed = secret.expose_secret().as_bytes();
@@ -214,6 +278,10 @@ impl UnlockedStore {
             });
         }
 
+        // The lock spans the read that observes the current entries and the
+        // publication of the next file, so two writers — the daemon and a
+        // `store set` the operator left running — cannot lose an update.
+        let _lock = lock_store(&self.path)?;
         let (mut header, mut entries) = self.load()?;
 
         entries.retain(|entry| {
@@ -242,9 +310,22 @@ impl UnlockedStore {
             .map(|entry| entry.to_bytes())
             .collect::<Result<_, _>>()?;
 
-        // The header changes only in its region length, so the verifier is
-        // re-sealed against the same identity.
-        header.entries_len = records.iter().map(|record| record.len()).sum::<usize>() as u64;
+        // The header changes only in its region length and its verifier
+        // nonce, so the verifier is re-sealed against the same identity.
+        let entries_len = records.iter().map(|record| record.len()).sum::<usize>() as u64;
+        if entries_len > MAX_ENTRIES_BYTES {
+            // Writing a region this format cannot read back would lock every
+            // reader out of the store; refuse and leave it as it is.
+            return Err(StoreError::EntriesTooLarge {
+                limit: MAX_ENTRIES_BYTES,
+            });
+        }
+        header.entries_len = entries_len;
+        // A fresh verifier nonce for every reseal: the sealed plaintext
+        // changes with the region length, and ChaCha20-Poly1305 requires
+        // nonce uniqueness under a key. An entropy failure refuses the update
+        // before anything is published.
+        header.verifier_nonce = crypto::random_bytes()?;
         let (verifier_ciphertext, verifier_tag) = crypto::seal(
             &self.keys.verifier_key,
             &header.verifier_nonce,
@@ -262,6 +343,19 @@ impl UnlockedStore {
 
         write_file(&self.path, &file)
     }
+}
+
+/// Whether the header's sealed copy still opens and matches the cleartext
+/// header it seals.
+fn sealed_header_matches(keys: &crypto::DerivedKeys, header: &Header) -> bool {
+    crypto::open(
+        &keys.verifier_key,
+        &header.verifier_nonce,
+        &header.verifier_aad(),
+        &header.verifier_sealed,
+        &header.verifier_tag,
+    )
+    .is_ok_and(|sealed| sealed.as_slice() == header.sealed_plaintext())
 }
 
 /// Splits a stored ciphertext into the ciphertext proper and its detached tag.
@@ -306,26 +400,149 @@ fn validate_binding(value: &str, what: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Reads the store file, mapping a missing one to the operator step.
-fn read_file(path: &Path) -> Result<Vec<u8>, StoreError> {
-    std::fs::read(path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            StoreError::NotInitialized {
-                path: path.to_path_buf(),
+/// Opens the store file for reading, mapping a missing one to the operator
+/// step and refusing a path that is not a regular file: `O_NONBLOCK` so a
+/// named pipe opens instead of hanging (it has no effect on a regular file),
+/// and the file type is read from the opened handle, not the path.
+fn open_store_file(path: &Path) -> Result<std::fs::File, StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                StoreError::NotInitialized {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                StoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
             }
-        } else {
-            StoreError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        }
-    })
+        })?;
+    let metadata = file.metadata().map_err(|source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(StoreError::Corrupted {
+            reason: "the store path does not hold a regular file".to_string(),
+        });
+    }
+    Ok(file)
 }
 
-/// Writes the store file atomically: a sibling temporary file, owner-only from
-/// its first byte, synced, then renamed over the store.
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    use std::os::unix::fs::PermissionsExt;
+/// Reads the store file, at most one header and entries region plus one
+/// byte, so a path that grew into something larger than this format reads is
+/// refused before it is buffered.
+fn read_file(path: &Path) -> Result<Vec<u8>, StoreError> {
+    use std::io::Read;
+
+    let file = open_store_file(path)?;
+    let bound = HEADER_LEN + usize::try_from(MAX_ENTRIES_BYTES).unwrap_or(usize::MAX) + 1;
+    let mut bytes = Vec::new();
+    file.take(bound as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() == bound {
+        // The extra byte arrived: the file is larger than this format reads.
+        return Err(StoreError::Corrupted {
+            reason: format!(
+                "the store file is larger than the {} bytes this format reads",
+                bound - 1
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Reads only the store's header, bounded like every store read.
+fn read_header(path: &Path) -> Result<Header, StoreError> {
+    use std::io::Read;
+
+    let file = open_store_file(path)?;
+    let mut bytes = Vec::new();
+    file.take(HEADER_LEN as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Header::parse(&bytes)
+}
+
+/// The sibling path the store's cross-process lock lives at.
+fn lock_path_of(path: &Path) -> PathBuf {
+    let mut lock = std::ffi::OsString::from(path.as_os_str());
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+/// An exclusive lock on the store's sibling lock file. Two writers — the
+/// daemon and a `dbflux-server store set` the operator left running — hold it
+/// from the read that observes the current entries through the publication of
+/// the next file, so they serialize instead of losing an update. `flock`
+/// belongs to the open file description, so dropping the guard closes the
+/// descriptor and releases the lock.
+struct StoreLock {
+    _file: std::fs::File,
+}
+
+fn lock_store(path: &Path) -> Result<StoreLock, StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_path = lock_path_of(path);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        // The lock file's contents are irrelevant; only the descriptor is
+        // flocked, so an existing one is opened as it is.
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|source| StoreError::Io {
+            path: lock_path.clone(),
+            source,
+        })?;
+    let descriptor = file.as_raw_fd();
+    loop {
+        #[expect(
+            unsafe_code,
+            reason = "libc FFI: `flock` takes the descriptor this function opened and a lock \
+                      mode; `EINTR` is retried, every other failure is returned"
+        )]
+        let status = unsafe { libc::flock(descriptor, libc::LOCK_EX) };
+        if status == 0 {
+            return Ok(StoreLock { _file: file });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(StoreError::Io {
+                path: lock_path,
+                source: error,
+            });
+        }
+    }
+}
+
+/// Writes `bytes` to the store's predictable temporary sibling, owner-only
+/// from its first byte, and synced. The temporary is created exclusively with
+/// mode `0600`, so a file or link planted at the name is refused instead of
+/// followed or truncated.
+fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf, StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
@@ -335,38 +552,79 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
 
     let mut temporary = std::ffi::OsString::from(path.as_os_str());
     temporary.push(format!(".new.{}", std::process::id()));
-    let temporary = std::path::PathBuf::from(temporary);
+    let temporary = PathBuf::from(temporary);
 
-    let write = (|| -> Result<(), StoreError> {
-        let mut file = std::fs::File::create(&temporary).map_err(|source| StoreError::Io {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(|source| StoreError::Io {
             path: temporary.clone(),
             source,
         })?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).map_err(
-            |source| StoreError::Io {
-                path: temporary.clone(),
-                source,
-            },
-        )?;
-        file.write_all(bytes).map_err(|source| StoreError::Io {
+    let write = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| StoreError::Io {
             path: temporary.clone(),
             source,
-        })?;
-        file.sync_all().map_err(|source| StoreError::Io {
-            path: temporary.clone(),
-            source,
-        })?;
-        std::fs::rename(&temporary, path).map_err(|source| StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
-    })();
-
+        });
     if write.is_err() {
-        // The temporary file is this function's own artifact; leaving it behind
-        // on a failed write would litter the store's directory.
-        let _ = std::fs::remove_file(&temporary);
+        // This function created the temporary; a failed write must not leave
+        // it behind.
+        remove_temporary(&temporary);
     }
-    write
+    write.map(|()| temporary)
+}
+
+/// Writes the store file atomically: a sibling temporary file, owner-only
+/// from its first byte, synced, then renamed over the store.
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let temporary = write_temporary(path, bytes)?;
+    let publication = std::fs::rename(&temporary, path).map_err(|source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    });
+    if publication.is_err() {
+        remove_temporary(&temporary);
+    }
+    publication
+}
+
+/// Publishes a *new* store file, refusing a file that appeared at the path
+/// after the caller's existence check: the temporary is linked into place,
+/// and a link never replaces what is already there.
+fn write_file_new(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let temporary = write_temporary(path, bytes)?;
+    let publication = std::fs::hard_link(&temporary, path).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::AlreadyExists {
+            StoreError::AlreadyInitialized {
+                path: path.to_path_buf(),
+            }
+        } else {
+            StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        }
+    });
+    // A successful link gave the store its content; the temporary name is
+    // this function's leftover either way.
+    remove_temporary(&temporary);
+    publication
+}
+
+/// Removes a temporary file this module created, reporting rather than
+/// discarding a failure to.
+fn remove_temporary(temporary: &Path) {
+    match std::fs::remove_file(temporary) {
+        Ok(()) => {}
+        // Already gone: nothing this function owes.
+        Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => {}
+        Err(cleanup) => log::warn!(
+            "cannot remove the secret store's temporary file at {}: {cleanup}",
+            temporary.display()
+        ),
+    }
 }

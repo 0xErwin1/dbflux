@@ -7,6 +7,12 @@ use zeroize::Zeroizing;
 
 use super::StoreError;
 
+/// The most input the readers buffer: one secret at the store's limit, plus
+/// the two bytes a removable line ending can add. Both readers preallocate to
+/// this bound, so a passphrase or a secret never grows into a new allocation
+/// the zeroizing drop would not clear.
+const INPUT_BOUND: usize = super::format::MAX_SECRET_BYTES + 2;
+
 /// Whether stdin is a terminal the prompts can use.
 pub(super) fn stdin_is_terminal() -> bool {
     #[expect(
@@ -78,8 +84,8 @@ fn termios_of_stdin() -> Result<libc::termios, StoreError> {
 /// Reads one line, byte by byte, so no buffered reader can swallow input a
 /// later prompt needs.
 fn read_line_from_stdin() -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    let mut line = Zeroizing::new(Vec::new());
-    let mut byte = [0u8; 1];
+    let mut line = Zeroizing::new(Vec::with_capacity(INPUT_BOUND));
+    let mut byte = Zeroizing::new([0u8; 1]);
 
     loop {
         #[expect(
@@ -94,10 +100,18 @@ fn read_line_from_stdin() -> Result<Zeroizing<Vec<u8>>, StoreError> {
         if read == 0 {
             return Ok(line);
         }
-        if byte[0] == b'\n' {
+        let Some(byte_value) = byte.first().copied() else {
+            continue;
+        };
+        if byte_value == b'\n' {
             return Ok(line);
         }
-        line.push(byte[0]);
+        if line.len() >= INPUT_BOUND {
+            return Err(StoreError::SecretTooLarge {
+                limit: super::format::MAX_SECRET_BYTES,
+            });
+        }
+        line.push(byte_value);
     }
 }
 
@@ -106,9 +120,9 @@ fn read_line_from_stdin() -> Result<Zeroizing<Vec<u8>>, StoreError> {
 /// The descriptor is borrowed, never owned, so the caller keeps control of its
 /// lifetime. One trailing newline is removed: that is the convention of a
 /// descriptor fed by a here-document or a credential pipe.
-pub(super) fn read_secret_from_fd(fd: i32) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    let mut secret = Zeroizing::new(Vec::new());
-    let mut buffer = [0u8; 4096];
+pub(super) fn read_secret_from_fd(file_descriptor: i32) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let mut secret = Zeroizing::new(Vec::with_capacity(INPUT_BOUND));
+    let mut buffer = Zeroizing::new([0u8; 4096]);
 
     loop {
         #[expect(
@@ -116,7 +130,7 @@ pub(super) fn read_secret_from_fd(fd: i32) -> Result<Zeroizing<Vec<u8>>, StoreEr
             reason = "`read` is a libc call with no safe wrapper; it fills the buffer it is \
                       given"
         )]
-        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        let read = unsafe { libc::read(file_descriptor, buffer.as_mut_ptr().cast(), buffer.len()) };
         if read < 0 {
             return Err(io_error("cannot read the secret from its file descriptor"));
         }
@@ -124,30 +138,40 @@ pub(super) fn read_secret_from_fd(fd: i32) -> Result<Zeroizing<Vec<u8>>, StoreEr
             break;
         }
         let read = usize::try_from(read).unwrap_or(0);
+        // The bound is checked before the buffer can grow past the capacity it
+        // was preallocated with.
+        if secret.len() + read > INPUT_BOUND {
+            return Err(StoreError::SecretTooLarge {
+                limit: super::format::MAX_SECRET_BYTES,
+            });
+        }
         secret.extend_from_slice(
             buffer
                 .get(..read)
                 .ok_or_else(|| io_error("cannot read the secret from its file descriptor"))?,
         );
-        if secret.len() > super::format::MAX_SECRET_BYTES {
-            return Err(StoreError::SecretTooLarge {
-                limit: super::format::MAX_SECRET_BYTES,
-            });
-        }
     }
 
     strip_one_line_ending(&mut secret);
+    // The limit applies to the normalized secret: the two bytes a removable
+    // line ending can add were allowed while reading.
+    if secret.len() > super::format::MAX_SECRET_BYTES {
+        return Err(StoreError::SecretTooLarge {
+            limit: super::format::MAX_SECRET_BYTES,
+        });
+    }
     Ok(secret)
 }
 
 /// Removes one trailing newline, and one carriage return before it: the line
-/// ending a terminal or a here-document adds, not part of the secret.
+/// ending a terminal or a here-document adds, not part of the secret. A
+/// standalone carriage return is the secret's own byte.
 fn strip_one_line_ending(bytes: &mut Zeroizing<Vec<u8>>) {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
-    }
-    if bytes.last() == Some(&b'\r') {
-        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
     }
 }
 

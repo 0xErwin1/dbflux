@@ -66,12 +66,14 @@ mod error;
 mod group;
 mod identity;
 mod listener;
+mod operator_protocol;
 mod peer;
 
 pub use activation::{
-    ACTIVATION_VARIABLES, AGENT_SOCKET_NAME, FIRST_INHERITED_FD, InheritedSockets,
-    clear_activation_environment, clear_activation_variables, inherited_sockets,
-    prepare_inherited_fds, take_inherited_agent_listener,
+    ACTIVATION_VARIABLES, AGENT_SOCKET_NAME, FIRST_INHERITED_FD, InheritedChannelListeners,
+    InheritedSockets, OPERATOR_SOCKET_NAME, clear_activation_environment,
+    clear_activation_variables, inherited_sockets, prepare_inherited_fds,
+    take_inherited_channel_listeners,
 };
 pub use directory::{SocketDirectory, SocketDirectoryPolicy, verify_socket_directory};
 pub use error::DaemonSocketError;
@@ -81,6 +83,12 @@ pub use listener::{
     AdoptedSocketSpec, DaemonListener, DaemonSocketOptions, FileIdentity, SOCKET_DIRECTORY_MODE,
     SOCKET_FILE_MODE, adopt_daemon_listener, bind_daemon_listener, socket_file_path,
     validate_socket_name,
+};
+pub use operator_protocol::{
+    ALL_CAPABILITIES, AuditEventSummary, DEFAULT_AUDIT_EVENTS, Handshake, HandshakeViolation,
+    MAX_AUDIT_EVENTS, MAX_FRAME_BYTES, OPERATOR_PROTOCOL_VERSION, OperatorCapability, OperatorOp,
+    OperatorReply, OperatorRequest, OperatorResponse, OperatorSecret, PendingApprovalSummary,
+    ProfileSummary, SecretValue, error_code,
 };
 pub use peer::{
     AcceptOutcome, PeerConnection, PeerPolicy, PeerRefusal, connect_daemon_socket, current_uid,
