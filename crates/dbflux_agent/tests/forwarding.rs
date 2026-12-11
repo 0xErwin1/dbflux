@@ -514,37 +514,31 @@ fn create_fifo(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Needs a root-owned unix socket on the host, which a test cannot create without
+/// being root. It is `#[ignore]`d so every run reports it as skipped; the decision
+/// itself is covered without a host fixture by
+/// `verify::tests::a_daemon_owned_by_root_is_refused_unless_development_allows_it`.
+/// Run it where D-Bus is present with `cargo nextest run --run-ignored only`; when
+/// the socket is missing it then fails instead of passing silently.
 #[test]
+#[ignore = "needs a root-owned socket at /run/dbus/system_bus_socket on the host"]
 fn a_socket_owned_by_root_is_refused_without_dev() {
-    let root_socket = std::path::Path::new("/run/dbus/system_bus_socket");
-    let Ok(metadata) = std::fs::symlink_metadata(root_socket) else {
-        eprintln!(
-            "skipped: {} does not exist on this host",
-            root_socket.display()
-        );
-        return;
-    };
-    if !{
-        use std::os::unix::fs::FileTypeExt;
-        metadata.file_type().is_socket()
-    } {
-        eprintln!(
-            "skipped: {} is not a unix socket on this host",
-            root_socket.display()
-        );
-        return;
-    }
-    let owner = {
-        use std::os::unix::fs::MetadataExt;
-        metadata.uid()
-    };
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    if owner != 0 {
-        eprintln!(
-            "skipped: the socket is owned by uid {owner}, not root, so it cannot show the root refusal"
-        );
-        return;
-    }
+    let root_socket = std::path::Path::new("/run/dbus/system_bus_socket");
+    let metadata = std::fs::symlink_metadata(root_socket)
+        .expect("this test needs the host's D-Bus system socket");
+    assert!(
+        metadata.file_type().is_socket(),
+        "{} must be a unix socket",
+        root_socket.display()
+    );
+    assert_eq!(
+        metadata.uid(),
+        0,
+        "{} must be owned by root to show the root refusal",
+        root_socket.display()
+    );
 
     let output = Command::new(agent_binary())
         .arg("--socket")

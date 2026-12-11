@@ -128,7 +128,7 @@ fn forward(options: &Options) -> u8 {
 /// Opens the agent socket and refuses it unless the peer is the user who owns
 /// the socket file.
 ///
-/// A root peer is retried: the kernel credits a connection queued before the
+/// A root peer is retried with an exponential backoff bounded in total: the kernel credits a connection queued before the
 /// daemon called `listen` to the process that listened first, which under socket
 /// activation is PID 1. Nothing is written to such a connection — it is dropped
 /// and a new one is opened, because the credentials are copied at connect time.
@@ -144,32 +144,31 @@ fn connect_verified(options: &Options) -> Result<UnixStream, AgentError> {
         .build()
         .map_err(AgentError::Runtime)?;
 
-    for attempt in 1..=verify::ACTIVATION_ATTEMPTS {
-        match runtime.block_on(connect_once(options, owner_uid, attempt))? {
-            Some(stream) => return Ok(stream),
-            // Activation is still in progress: the queued connection belongs to the
-            // process that listened, not to the daemon. Nothing was written to it.
-            None => std::thread::sleep(verify::ACTIVATION_RETRY_DELAY),
+    let mut schedule = verify::RetrySchedule::default();
+    loop {
+        if let Some(stream) = runtime.block_on(connect_once(options, owner_uid))? {
+            return Ok(stream);
+        }
+        // Activation is still in progress: the queued connection belongs to the
+        // process that listened, not to the daemon. Nothing was written to it.
+        match schedule.next_delay() {
+            Some(delay) => std::thread::sleep(delay),
+            None => {
+                return Err(AgentError::Refused(verify::Refusal::ServerStillRoot {
+                    path: options.socket.clone(),
+                    attempts: schedule.connections(),
+                    waited: schedule.waited(),
+                }));
+            }
         }
     }
-
-    // `connect_once` refuses on the last attempt, so the loop above cannot end
-    // without a decision.
-    Err(AgentError::Refused(verify::Refusal::ServerStillRoot {
-        path: options.socket.clone(),
-        attempts: verify::ACTIVATION_ATTEMPTS,
-    }))
 }
 
 /// Opens one connection and decides whether it is the daemon.
 ///
 /// `Ok(None)` means the connection was closed untouched and another attempt is
 /// worth making.
-async fn connect_once(
-    options: &Options,
-    owner_uid: u32,
-    attempt: usize,
-) -> Result<Option<UnixStream>, AgentError> {
+async fn connect_once(options: &Options, owner_uid: u32) -> Result<Option<UnixStream>, AgentError> {
     let stream = tokio::net::UnixStream::connect(&options.socket)
         .await
         .map_err(|source| AgentError::Unreachable {
@@ -187,8 +186,6 @@ async fn connect_once(
         owner_uid,
         credentials.uid(),
         options.development,
-        attempt,
-        verify::ACTIVATION_ATTEMPTS,
     )?;
     if matches!(decision, verify::ServerDecision::Reconnect) {
         // `stream` is dropped here, before a byte is written.
