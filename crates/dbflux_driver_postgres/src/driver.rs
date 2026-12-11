@@ -1704,7 +1704,9 @@ fn with_keyword_sslmode(conn_string: &str, ssl_mode: PgSslMode) -> String {
 
 /// Rewrites a libpq `sslmode` in the URI query (`allow`, `verify-ca`,
 /// `verify-full`, any case) to the value the driver's parser accepts.
-/// Unknown values are left in place so the parser still rejects them.
+/// Unknown values are left in place so the parser still rejects them. The
+/// parameter's name is matched as the connection stack matches it —
+/// percent-decoded — so an encoded spelling (`%73slmode`) is rewritten too.
 fn with_protocol_sslmode(uri: &str) -> String {
     let Some((base, query)) = uri.split_once('?') else {
         return uri.to_string();
@@ -1713,8 +1715,11 @@ fn with_protocol_sslmode(uri: &str) -> String {
     let pairs: Vec<String> = query
         .split('&')
         .map(|pair| match pair.split_once('=') {
-            Some(("sslmode", value)) if is_libpq_sslmode(value) => {
-                format!("sslmode={}", parse_pg_sslmode(value).protocol_sslmode())
+            Some((name, value))
+                if percent_decode_parameter_name(name).as_deref() == Some("sslmode")
+                    && is_libpq_sslmode(value) =>
+            {
+                format!("{name}={}", parse_pg_sslmode(value).protocol_sslmode())
             }
             _ => pair.to_string(),
         })
@@ -1730,12 +1735,23 @@ fn is_libpq_sslmode(value: &str) -> bool {
     )
 }
 
+/// A URI parameter name as the connection stack reads it: percent-decoded,
+/// the same decode `tokio-postgres` performs before matching a parameter
+/// (`Config::param`). A name that does not decode to UTF-8 reads back as
+/// `None`: it cannot be `sslmode`, and the stack's own parse refuses the
+/// URI, so the comparison stays fail-closed.
+fn percent_decode_parameter_name(name: &str) -> Option<std::borrow::Cow<'_, str>> {
+    urlencoding::decode(name).ok()
+}
+
 /// The single `sslmode` value a postgres URI's query declares, or `None`
 /// when it declares none. A URI that repeats `sslmode` is refused, the way
 /// libpq refuses a URI parameter given twice: the occurrences can
 /// contradict each other, and picking one silently would let a weaker mode
 /// ride along a stronger one — enforcement and connection setup both
-/// consume this one parsed value, so they can never disagree.
+/// consume this one parsed value, so they can never disagree. The name is
+/// compared after the same percent-decode the connection stack performs,
+/// so an encoded spelling (`%73slmode`) counts as the same parameter.
 fn uri_sslmode_value(uri: &str) -> Result<Option<String>, DbError> {
     let Some(query_start) = uri.find('?') else {
         return Ok(None);
@@ -1743,10 +1759,10 @@ fn uri_sslmode_value(uri: &str) -> Result<Option<String>, DbError> {
 
     let mut declared: Option<String> = None;
     for pair in uri[query_start + 1..].split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
+        let Some((name, value)) = pair.split_once('=') else {
             continue;
         };
-        if key != "sslmode" {
+        if percent_decode_parameter_name(name).as_deref() != Some("sslmode") {
             continue;
         }
         if declared.is_some() {
@@ -8864,6 +8880,55 @@ mod tests {
         assert!(
             error.to_string().contains("more than once"),
             "the refusal must name the duplicated parameter: {error}"
+        );
+    }
+
+    #[test]
+    fn uri_sslmode_value_decodes_the_parameter_name_before_comparing() {
+        // The postgres stack percent-decodes URI parameter names, so an
+        // encoded spelling of sslmode is the same parameter and a duplicate
+        // declaration — refusing it is what keeps a weaker mode from riding
+        // along a stronger one.
+        let error = uri_sslmode_value("postgresql://h/db?sslmode=verify-full&%73slmode=disable")
+            .expect_err("an encoded second sslmode is still a duplicate");
+        assert!(
+            error.to_string().contains("more than once"),
+            "the refusal must name the duplicated parameter: {error}"
+        );
+
+        let error = uri_sslmode_value("postgresql://h/db?%73slmode=disable&%73slmode=require")
+            .expect_err("two encoded spellings decode to the same duplicate");
+        assert!(
+            error.to_string().contains("more than once"),
+            "the refusal must name the duplicated parameter: {error}"
+        );
+
+        // A single encoded sslmode is the declared mode, the way the
+        // connection stack will read it.
+        assert_eq!(
+            uri_sslmode_value("postgresql://h/db?%73slmode=verify-full")
+                .expect("a single encoded sslmode parses"),
+            Some("verify-full".to_string())
+        );
+    }
+
+    #[test]
+    fn uri_sslmode_value_matches_names_the_way_libpq_does() {
+        // libpq parameter names are case-sensitive: SSLMode is not sslmode,
+        // so it is not a duplicate and the declared mode is unchanged. The
+        // connection stack refuses the unknown parameter on its own.
+        assert_eq!(
+            uri_sslmode_value("postgresql://h/db?sslmode=verify-full&SSLMode=disable")
+                .expect("a case-mixed name is not a second sslmode"),
+            Some("verify-full".to_string())
+        );
+
+        // A percent-encoded name of some other parameter is not sslmode
+        // either, and must not trip the duplicate check.
+        assert_eq!(
+            uri_sslmode_value("postgresql://h/db?sslmode=verify-full&%61pplication_name=dbflux")
+                .expect("a harmless encoded parameter parses"),
+            Some("verify-full".to_string())
         );
     }
 

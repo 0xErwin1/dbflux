@@ -673,18 +673,66 @@ fn a_matching_pin_still_rotates_a_stale_record_and_an_unpinned_match_still_conne
 // The store survives a failed write
 // ---------------------------------------------------------------------------
 
+/// Every store write names its temporary after the complete store file
+/// name plus a per-write suffix, so two stores in one directory can never
+/// share a temporary: `hosts.one` and `hosts.two` collapsing onto the same
+/// `hosts.tmp-<pid>` is what let one write rename another's contents onto
+/// its store.
+#[test]
+fn distinct_stores_never_share_a_replacement_temporary() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let one = dir.path().join("hosts.one");
+    let two = dir.path().join("hosts.two");
+
+    let one_temp = replacement_temp_path(&one);
+    let two_temp = replacement_temp_path(&two);
+
+    assert_ne!(
+        one_temp, two_temp,
+        "two stores in one directory must not share a temporary"
+    );
+    assert_eq!(
+        one_temp.parent(),
+        one.parent(),
+        "the temporary is a sibling of its own store"
+    );
+    assert_eq!(
+        two_temp.parent(),
+        two.parent(),
+        "the temporary is a sibling of its own store"
+    );
+}
+
+/// Two writes to the same store get different temporaries, so a write that
+/// crashed before its rename leaves a stale temporary that cannot wedge the
+/// next write.
+#[test]
+fn successive_writes_to_one_store_get_distinct_temporaries() {
+    let (_dir, store) = scratch_store();
+
+    assert_ne!(
+        replacement_temp_path(&store),
+        replacement_temp_path(&store),
+        "each write names its own temporary"
+    );
+}
+
 /// A replacement that cannot be prepared leaves the recorded keys intact:
 /// the write goes to a temporary sibling and the live store is replaced
-/// only after that write succeeds. A squatter on the temporary name makes
-/// the preparation fail the way a full disk or a full quota does.
+/// only after that write succeeds. A store directory that cannot be
+/// written makes the preparation fail the way a full disk or a full quota
+/// does.
+#[cfg(unix)]
 #[test]
 fn a_failed_store_write_leaves_the_recorded_keys_intact() {
-    let (_dir, store) = scratch_store();
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, store) = scratch_store();
     let before = format!("{HOST}\t{PORT}\t{}\n", fingerprint_of(KEY_A));
     fs::write(&store, &before).unwrap();
 
-    let temp = store.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::create_dir(&temp).expect("squat the temporary store name");
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    fs::set_permissions(dir.path(), read_only).expect("make the store directory unwritable");
 
     let error = remove_recorded_host_key_at(&store, HOST, PORT)
         .expect_err("a failed replacement must surface its error");
@@ -699,12 +747,60 @@ fn a_failed_store_write_leaves_the_recorded_keys_intact() {
     );
 
     // Once the failure is gone, the next mutation works again.
-    std::fs::remove_dir(&temp).expect("release the temporary name");
+    fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("make the store directory writable again");
     remove_recorded_host_key_at(&store, HOST, PORT).expect("the next write succeeds");
     assert_eq!(
         read_store(&store),
         "",
         "the entry is gone once writes work again"
+    );
+}
+
+/// Concurrent writes to two stores in one directory each keep their own
+/// contents: with a shared temporary the second write deletes the first's
+/// file mid-flight and the first can rename the second's contents onto its
+/// own store.
+#[test]
+fn concurrent_writes_to_two_stores_keep_their_own_contents() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let one = dir.path().join("hosts.one");
+    let two = dir.path().join("hosts.two");
+
+    let writers: Vec<_> = [(one.clone(), HOST), (two.clone(), "other.internal")]
+        .into_iter()
+        .map(|(store, host)| {
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    enroll_host_key_at(&store, host, PORT, KEY_A, None).unwrap();
+                    remove_recorded_host_key_at(&store, host, PORT).unwrap();
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().expect("no thread panics");
+    }
+
+    let listed_one = list_recorded_host_keys_at(&one).expect("the first store reads");
+    let listed_two = list_recorded_host_keys_at(&two).expect("the second store reads");
+    assert!(
+        listed_one.iter().all(|key| key.host == HOST),
+        "the first store holds only its own host's entries: {listed_one:?}"
+    );
+    assert!(
+        listed_two.iter().all(|key| key.host == "other.internal"),
+        "the second store holds only its own host's entries: {listed_two:?}"
+    );
+    let strays: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read the store directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .filter(|name| name != "hosts.one" && name != "hosts.two")
+        .collect();
+    assert!(
+        strays.is_empty(),
+        "no temporary survives a finished write: {strays:?}"
     );
 }
 

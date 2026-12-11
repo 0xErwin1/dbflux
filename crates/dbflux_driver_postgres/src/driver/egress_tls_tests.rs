@@ -220,6 +220,46 @@ fn strict_egress_uri_names_the_effective_default_when_no_sslmode_is_declared() {
 }
 
 #[test]
+fn a_uri_with_an_encoded_second_sslmode_is_refused_before_any_connection() {
+    // `%73slmode` is `sslmode` after the percent-decode the connection
+    // stack performs, so this URI declares the parameter twice: refusing
+    // it is what keeps the trailing `disable` from overriding the gate's
+    // `verify-full` and connecting in plaintext.
+    let duplicate = format!(
+        "postgresql://user@127.0.0.1:{}/db?sslmode=verify-full&%73slmode=disable",
+        closed_port()
+    );
+    for profile in [strict_uri_profile(&duplicate), {
+        let mut profile = strict_uri_profile(&duplicate);
+        profile.connection_settings = None;
+        profile
+    }] {
+        let message = connect_error(&profile).to_string();
+        assert!(
+            message.contains("sslmode") && message.contains("more than once"),
+            "the encoded duplicate must refuse with the parameter named: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_single_encoded_sslmode_stays_valid_and_reaches_the_network() {
+    // One sslmode, spelled encoded, plus a harmless encoded parameter:
+    // both must keep working — the gate reads the decoded verify-full, the
+    // rewrite maps it for the parser, and the connection proceeds to the
+    // socket instead of failing on the encoded spelling.
+    let uri = format!(
+        "postgresql://user@127.0.0.1:{}/db?%73slmode=verify-full&%61pplication_name=dbflux",
+        closed_port()
+    );
+    let message = connect_error(&strict_uri_profile(&uri)).to_string();
+    assert!(
+        message.contains("Connection refused") && !message.contains("strict egress"),
+        "a single encoded sslmode must pass the gate and reach the socket: {message}"
+    );
+}
+
+#[test]
 fn a_uri_that_declares_sslmode_twice_is_refused_before_any_connection() {
     // A duplicated sslmode is ambiguous: without this refusal the gate
     // would read one occurrence and connection setup the other, letting a

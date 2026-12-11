@@ -279,14 +279,13 @@ fn a_file_planted_at_the_dev_socket_path_survives_the_shutdown() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
-    let (mut daemon, _wedge) = wedged_mid_teardown().await;
+    let (mut daemon, _wedge, shutdown_started) = wedged_mid_teardown().await;
 
     // The teardown is parked in the audit flush's busy timeout with seconds to
     // go, so the second signal must stop the daemon now instead of waiting
     // for the write.
     daemon.send_sigint();
 
-    let started = Instant::now();
     let status = daemon.wait_for_exit_within(Duration::from_secs(10));
     assert_eq!(
         status.code(),
@@ -299,8 +298,9 @@ async fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
         "a forced stop does not finish the teardown, so the development socket stays where it was"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the forced stop is immediate: it must not wait out the wedged flush's {}s busy timeout",
+        shutdown_started.elapsed() < Duration::from_secs(4),
+        "the forced stop is immediate: measured from the signal that started the shutdown, \\
+         it must not wait out the wedged flush's {}s busy timeout",
         BUSY_TIMEOUT_SECS
     );
 }
@@ -313,9 +313,8 @@ async fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
 /// accident on a fixture whose teardown finished early.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_second_signal_the_wedged_teardown_still_stops_cleanly() {
-    let (mut daemon, _wedge) = wedged_mid_teardown().await;
+    let (mut daemon, _wedge, shutdown_started) = wedged_mid_teardown().await;
 
-    let started = Instant::now();
     let status = daemon.wait_for_exit_within(Duration::from_secs(20));
     assert_eq!(
         status.code(),
@@ -329,7 +328,7 @@ async fn without_a_second_signal_the_wedged_teardown_still_stops_cleanly() {
         "the finished teardown removed the development socket"
     );
     assert!(
-        started.elapsed() >= Duration::from_secs(BUSY_TIMEOUT_SECS - 1),
+        shutdown_started.elapsed() >= Duration::from_secs(BUSY_TIMEOUT_SECS - 1),
         "the wedged flush cannot have finished sooner than its busy timeout; \
          the wedge did not hold"
     );
@@ -362,6 +361,7 @@ async fn without_a_second_signal_the_wedged_teardown_still_stops_cleanly() {
 async fn wedged_mid_teardown() -> (
     DaemonProcess,
     dbflux_storage::test_support::ExclusiveWriteLock,
+    Instant,
 ) {
     let uid = current_uid();
     let daemon = DaemonProcess::start(&[(uid, AGENT_CLIENT_ID)], seed_trusted_client);
@@ -398,6 +398,11 @@ async fn wedged_mid_teardown() -> (
     let wedge = dbflux_storage::test_support::ExclusiveWriteLock::hold(&daemon.database_path())
         .expect("wedge the daemon's database");
 
+    // The measurements both tests assert start here, before the signal: the
+    // daemon spends the flush's whole busy timeout inside the shutdown, so
+    // timing from the signal keeps the wedged window inside the measurement
+    // however long the runner takes to get back to the test thread.
+    let shutdown_started = Instant::now();
     daemon.send_sigterm();
 
     // The marker: the teardown stops the connections first, so the client's
@@ -410,5 +415,5 @@ async fn wedged_mid_teardown() -> (
         daemon.stderr_log()
     );
 
-    (daemon, wedge)
+    (daemon, wedge, shutdown_started)
 }

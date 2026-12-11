@@ -422,11 +422,20 @@ fn save_tofu_known_hosts(path: &Path, entries: &BTreeMap<String, String>) -> Res
     Ok(())
 }
 
-/// The name of the private temporary sibling a replacement is prepared in.
-/// Deterministic per store file and process, so a previous crashed attempt
-/// is cleaned up and retried instead of blocking every later write.
+/// The name of the private temporary sibling a replacement is prepared in:
+/// the complete store file name plus the process id and a per-write
+/// sequence number, so no two writes — to two stores in one directory, or
+/// two successive writes to one store — ever share a temporary. A write
+/// that crashed before its rename leaves its temporary behind; the next
+/// write takes a fresh name and succeeds, and no write ever removes a
+/// temporary it did not create itself.
 fn replacement_temp_path(path: &Path) -> PathBuf {
-    path.with_extension(format!("tmp-{}", std::process::id()))
+    static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let sequence = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(path.file_name().unwrap_or_default());
+    name.push(format!(".tmp-{}-{sequence}", std::process::id()));
+    path.with_file_name(name)
 }
 
 /// The mode a replacement must preserve: the live store's own mode when it
@@ -445,8 +454,10 @@ fn preserved_mode_of(_path: &Path) -> Option<u32> {
     None
 }
 
-/// Creates the temporary store file, writing `contents` and syncing it. A
-/// leftover temporary from a crashed process is removed and retried once.
+/// Creates the temporary store file, writing `contents` and syncing it.
+/// The name is unique to this write, so a create that finds the name taken
+/// is an error to report — never a leftover to delete, which is how one
+/// write used to remove another write's temporary mid-flight.
 fn write_temp_store(
     temp_path: &Path,
     live_path: &Path,
@@ -466,15 +477,7 @@ fn write_temp_store(
     }
 
     let mode = preserved_mode_of(live_path);
-    let mut file = match create(temp_path, mode) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // A previous attempt of this process crashed before its rename.
-            discard_temp_store(temp_path);
-            create(temp_path, mode)?
-        }
-        Err(error) => return Err(error),
-    };
+    let mut file = create(temp_path, mode)?;
 
     std::io::Write::write_all(&mut file, contents.as_bytes())?;
     Ok(file)
