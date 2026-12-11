@@ -6,6 +6,13 @@
 //! copied onto the machine carries (T6). While the store is locked, every
 //! resolution answers with a message that starts with `secrets_locked:`, so an
 //! agent or an operator can tell the lock from every other failure.
+//!
+//! The provider interface hands a provider the locator, not the profile that
+//! asks for it, so this provider cannot compare the locator's profile id with
+//! the requester's. That binding is enforced where the daemon loads its
+//! profiles ([`super::enforce_daemon_value_sources`]): a profile whose store
+//! locator names another profile is refused at startup, so no resolution ever
+//! carries one.
 
 use std::collections::HashMap;
 use std::fmt;

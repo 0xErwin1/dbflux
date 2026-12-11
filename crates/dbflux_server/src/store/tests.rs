@@ -987,16 +987,87 @@ fn a_missing_credentials_file_is_refused_rather_than_assumed_allowed() {
 }
 
 #[test]
-fn literal_and_store_refs_are_allowed_in_daemon_mode() {
-    let profiles = vec![
-        profile_with("host", ValueRef::literal("db.example.test")),
-        profile_with(
+fn literals_and_the_profiles_own_store_entries_are_allowed_in_daemon_mode() {
+    let mut profile = profile_with("host", ValueRef::literal("db.example.test"));
+    let own_locator = format!("{}/alpha", profile.id);
+    profile.value_refs.insert(
+        "password".to_string(),
+        ValueRef::secret(STORE_PROVIDER_ID, own_locator, None),
+    );
+    enforce_daemon_value_sources(&[profile], None)
+        .expect("literals and the profile's own store entries are the allowed sources");
+}
+
+#[test]
+fn a_secret_ref_to_any_other_provider_is_refused_with_field_and_source_named() {
+    for provider in [
+        "aws-secrets-manager",
+        "vault",
+        "rpc:custom",
+        "Store",
+        "store ",
+    ] {
+        let profiles = vec![profile_with(
             "password",
-            ValueRef::secret(STORE_PROVIDER_ID, "p-1/alpha", None),
+            ValueRef::secret(provider, "prod/db", None),
+        )];
+        let error = enforce_daemon_value_sources(&profiles, None)
+            .expect_err("only the encrypted store may serve a secret in daemon mode");
+        assert_eq!(error.source, ValueSourceKind::Secret, "{provider}: {error}");
+        assert_eq!(error.field, "password");
+        assert!(error.detail.contains(provider), "{error}");
+        assert!(error.to_string().contains("password"), "{error}");
+    }
+}
+
+#[test]
+fn a_store_locator_naming_another_profile_is_refused() {
+    let profile = profile_with(
+        "password",
+        ValueRef::secret(STORE_PROVIDER_ID, "someone-elses-id/password", None),
+    );
+    let error = enforce_daemon_value_sources(&[profile], None)
+        .expect_err("a profile may only resolve its own entries");
+    assert_eq!(error.source, ValueSourceKind::StoreLocator);
+    assert_eq!(error.field, "password");
+    assert!(error.detail.contains("someone-elses-id"), "{error}");
+}
+
+#[test]
+fn a_malformed_store_locator_is_refused() {
+    for locator in ["no-slash", "/entry", ""] {
+        let profile = profile_with(
+            "password",
+            ValueRef::secret(STORE_PROVIDER_ID, locator, None),
+        );
+        let error = enforce_daemon_value_sources(&[profile], None)
+            .expect_err("a locator must be '<profile-id>/<entry-name>' with this profile's id");
+        assert_eq!(error.source, ValueSourceKind::StoreLocator, "{locator}");
+    }
+}
+
+#[test]
+fn parameter_and_auth_refs_are_refused_with_field_and_source_named() {
+    let cases = [
+        (
+            ValueRef::parameter("aws-ssm", "/prod/db/password"),
+            ValueSourceKind::Parameter,
+            "/prod/db/password",
+        ),
+        (
+            ValueRef::auth("password"),
+            ValueSourceKind::Auth,
+            "password",
         ),
     ];
-    enforce_daemon_value_sources(&profiles, None)
-        .expect("literals and the encrypted store are the allowed sources");
+    for (value_ref, source, detail) in cases {
+        let profile = profile_with("password", value_ref);
+        let error = enforce_daemon_value_sources(&[profile], None)
+            .expect_err("daemon mode resolves no parameter or auth-profile value");
+        assert_eq!(error.source, source, "{error}");
+        assert_eq!(error.field, "password");
+        assert!(error.detail.contains(detail), "{error}");
+    }
 }
 
 #[test]

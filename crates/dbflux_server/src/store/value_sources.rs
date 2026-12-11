@@ -1,18 +1,22 @@
 //! The one place daemon mode refuses the desktop's value sources (C5).
 //!
 //! A profile that resolves a password through an environment variable, a
-//! dotenv file or an arbitrary file would take its secrets from wherever the
-//! daemon's process happens to run, which is exactly what a headless machine
-//! cannot vouch for. Only two sources are allowed: the encrypted store, and
-//! files under the unit's own credentials directory. The desktop resolves all
-//! of them exactly as before; this check runs where the daemon loads its
-//! profiles, next to the store resolution, and a refusal names the profile and
-//! the source so an operator can fix the profile.
+//! dotenv file, an arbitrary file, a parameter or auth-profile value, or a
+//! secret provider other than the store would take its secrets from wherever
+//! the daemon's process happens to run or from a service the daemon cannot
+//! vouch for. Only three sources are allowed: a literal, the profile's own
+//! entries in the encrypted store, and files under the unit's own credentials
+//! directory. The desktop resolves all of them exactly as before; this check
+//! runs where the daemon loads its profiles, next to the store resolution, and
+//! a refusal names the profile, the field and the source so an operator can fix
+//! the profile.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use dbflux_core::{ConnectionProfile, ValueRef};
+
+use super::STORE_PROVIDER_ID;
 
 /// The desktop value source a profile reached for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +24,12 @@ pub enum ValueSourceKind {
     Env,
     Dotenv,
     File,
+    /// A `Secret` ref to a provider other than the encrypted store.
+    Secret,
+    /// A store locator that names another profile's entry, or is malformed.
+    StoreLocator,
+    Parameter,
+    Auth,
 }
 
 impl ValueSourceKind {
@@ -28,6 +38,10 @@ impl ValueSourceKind {
             Self::Env => "env",
             Self::Dotenv => "dotenv",
             Self::File => "file",
+            Self::Secret => "secret provider",
+            Self::StoreLocator => "store locator",
+            Self::Parameter => "parameter",
+            Self::Auth => "auth",
         }
     }
 }
@@ -47,8 +61,8 @@ impl fmt::Display for ForbiddenValueSource {
         write!(
             formatter,
             "profile '{}' ({}) resolves field '{}' through the {} value source ({}), which \
-             daemon mode refuses: only the encrypted store and files under the unit's \
-             credentials directory may hold secrets",
+             daemon mode refuses: only literals, this profile's own entries in the encrypted store, and files \
+             under the unit's credentials directory may supply a value",
             self.profile_name,
             self.profile_id,
             self.field,
@@ -60,13 +74,18 @@ impl fmt::Display for ForbiddenValueSource {
 
 impl std::error::Error for ForbiddenValueSource {}
 
-/// Refuses every profile whose value refs reach outside the two allowed
-/// sources.
+/// Refuses every profile whose value refs reach outside the allowed sources:
+/// a literal, an entry of the encrypted store that belongs to the profile
+/// itself, and a file under the unit's credentials directory.
 ///
 /// A `File` ref is allowed only when the path resolves to something under
 /// `credentials_directory`; a file that does not exist, or a credentials
 /// directory that cannot be resolved, leaves the ref refused, because it
-/// cannot be proven to be a credential.
+/// cannot be proven to be a credential. A store locator is allowed only when
+/// its profile id is the id of the profile that carries it: the store provider
+/// receives a locator and not the profile asking for it, so this check, which
+/// runs for every profile the daemon loads, is the only place the binding is
+/// enforced at resolution time.
 pub fn enforce_daemon_value_sources(
     profiles: &[ConnectionProfile],
     credentials_directory: Option<&Path>,
@@ -77,49 +96,81 @@ pub fn enforce_daemon_value_sources(
 
     for profile in profiles {
         for (field, value_ref) in &profile.value_refs {
-            match value_ref {
-                ValueRef::Env { key } => {
-                    return Err(ForbiddenValueSource {
-                        profile_id: profile.id.to_string(),
-                        profile_name: profile.name.clone(),
-                        field: field.clone(),
-                        source: ValueSourceKind::Env,
-                        detail: format!("environment variable '{key}'"),
-                    });
-                }
-                ValueRef::Dotenv { path, key } => {
-                    return Err(ForbiddenValueSource {
-                        profile_id: profile.id.to_string(),
-                        profile_name: profile.name.clone(),
-                        field: field.clone(),
-                        source: ValueSourceKind::Dotenv,
-                        detail: format!("dotenv file '{path}', key '{key}'"),
-                    });
-                }
-                ValueRef::File { path, .. } => {
-                    let allowed = credentials.as_ref().is_some_and(|directory| {
-                        normalized_credential_path(path)
-                            .and_then(|path| std::fs::canonicalize(path).ok())
-                            .is_some_and(|resolved| resolved.starts_with(directory))
-                    });
-                    if !allowed {
-                        return Err(ForbiddenValueSource {
-                            profile_id: profile.id.to_string(),
-                            profile_name: profile.name.clone(),
-                            field: field.clone(),
-                            source: ValueSourceKind::File,
-                            detail: format!("file '{path}'"),
-                        });
-                    }
-                }
-                // Literals, the encrypted store, parameter providers and auth
-                // fields are the allowed sources.
-                _ => continue,
+            if let Some((source, detail)) =
+                forbidden_source(profile, value_ref, credentials.as_deref())
+            {
+                return Err(ForbiddenValueSource {
+                    profile_id: profile.id.to_string(),
+                    profile_name: profile.name.clone(),
+                    field: field.clone(),
+                    source,
+                    detail,
+                });
             }
         }
     }
 
     Ok(())
+}
+
+/// The source and description of a ref daemon mode refuses, or `None` for an
+/// allowed one.
+fn forbidden_source(
+    profile: &ConnectionProfile,
+    value_ref: &ValueRef,
+    credentials: Option<&Path>,
+) -> Option<(ValueSourceKind, String)> {
+    match value_ref {
+        ValueRef::Literal { .. } => None,
+        ValueRef::Env { key } => Some((
+            ValueSourceKind::Env,
+            format!("environment variable '{key}'"),
+        )),
+        ValueRef::Dotenv { path, key } => Some((
+            ValueSourceKind::Dotenv,
+            format!("dotenv file '{path}', key '{key}'"),
+        )),
+        ValueRef::File { path, .. } => {
+            let allowed = credentials.is_some_and(|directory| {
+                normalized_credential_path(path)
+                    .and_then(|path| std::fs::canonicalize(path).ok())
+                    .is_some_and(|resolved| resolved.starts_with(directory))
+            });
+            (!allowed).then(|| (ValueSourceKind::File, format!("file '{path}'")))
+        }
+        ValueRef::Secret {
+            provider, locator, ..
+        } if provider == STORE_PROVIDER_ID => store_locator_refusal(profile, locator)
+            .map(|detail| (ValueSourceKind::StoreLocator, detail)),
+        ValueRef::Secret {
+            provider, locator, ..
+        } => Some((
+            ValueSourceKind::Secret,
+            format!("provider '{provider}', locator '{locator}'"),
+        )),
+        ValueRef::Parameter { provider, name, .. } => Some((
+            ValueSourceKind::Parameter,
+            format!("provider '{provider}', parameter '{name}'"),
+        )),
+        ValueRef::Auth { field } => Some((
+            ValueSourceKind::Auth,
+            format!("auth-profile field '{field}'"),
+        )),
+    }
+}
+
+/// Why a store locator is refused, or `None` when it is this profile's own:
+/// `<profile-id>/<entry-name>` with the id of the profile that carries it.
+fn store_locator_refusal(profile: &ConnectionProfile, locator: &str) -> Option<String> {
+    match locator.split_once('/') {
+        Some((owner, name)) if !name.is_empty() && owner == profile.id.to_string() => None,
+        Some((owner, name)) if !name.is_empty() && !owner.is_empty() => Some(format!(
+            "locator '{locator}' names the entries of profile '{owner}', not this profile"
+        )),
+        _ => Some(format!(
+            "locator '{locator}' is not '<profile-id>/<entry-name>'"
+        )),
+    }
 }
 
 /// The reader's own path normalization, mirrored here so startup accepts
