@@ -5,6 +5,8 @@
 //! run that is refused — that nothing was created: no socket in the development
 //! directory and no contact with `dbflux.db`.
 
+mod egress;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

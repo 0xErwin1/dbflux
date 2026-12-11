@@ -253,6 +253,10 @@ fn seed_postgres_profile_at(
     config.port = Some(port as i32);
     config.user = Some("nobody".to_string());
     config.database_name = Some("none".to_string());
+    // The daemon serves only verified TLS (C1'), so a profile that is meant
+    // to reach the dial — a refused port, a silent listener — carries the one
+    // mode the strict gate lets through.
+    config.ssl_mode = "verify-full".to_string();
     profile_repository
         .driver_configs()
         .upsert(&config)
@@ -985,6 +989,212 @@ fn a_dangerous_statement_is_refused_before_dialing_on_an_unguarded_profile() {
         let (answer, raw) = client.execute(&dead, sql);
         assert_eq!(answer["code"], "connect_failed", "{sql}: {raw}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Strict egress on every profile the daemon serves (C1', F3)
+// ---------------------------------------------------------------------------
+
+/// Starts a daemon with an unlocked, empty store, so a copy can be written.
+fn start_with_unlocked_store(
+    seed: impl FnOnce(&StorageRuntime),
+    scratch: &Path,
+) -> (DaemonProcess, OperatorClient) {
+    let store_path = empty_store_file(scratch);
+    let daemon = start_operator(
+        seed,
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = client.request(json!({
+        "op": "unlock_store",
+        "passphrase": String::from_utf8_lossy(PASSPHRASE),
+    }));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+    (daemon, client)
+}
+
+/// Copies `profile` and returns the answer.
+fn copy(client: &mut OperatorClient, profile: &dbflux_core::ConnectionProfile) -> (Value, String) {
+    client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(profile).expect("serialize the profile"),
+        "secrets": [],
+        "bastion_host_key": null,
+    }))
+}
+
+/// A plain PostgreSQL profile for the desktop to send, with `ssl_mode`.
+fn desktop_postgres(ssl_mode: Option<&str>) -> dbflux_core::ConnectionProfile {
+    let mut profile = desktop_profile();
+    profile.hooks = None;
+    if let dbflux_core::DbConfig::Postgres { ssl_mode: mode, .. } = &mut profile.config {
+        *mode = ssl_mode.map(str::to_string);
+    }
+    profile
+}
+
+#[test]
+fn a_copied_postgres_profile_without_an_ssl_mode_is_refused_by_the_strict_gate() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let (answer, raw) = copy(&mut client, &desktop_postgres(None));
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    let session = client.open_session(answer["profile_id"].as_str().expect("the new id"));
+
+    // The profile never said how to verify the server: the driver's default
+    // is `prefer`, which the strict gate refuses, naming it.
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "connect_failed", "{raw}");
+    let message = answer["message"].as_str().expect("the message");
+    assert!(message.contains("verify-full"), "{raw}");
+    assert!(
+        message.contains("'prefer'"),
+        "the refusal names the mode: {raw}"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_copied_postgres_profile_that_verifies_the_server_reaches_the_dial() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let (answer, raw) = copy(&mut client, &desktop_postgres(Some("verify-full")));
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    let session = client.open_session(answer["profile_id"].as_str().expect("the new id"));
+
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "connect_failed", "{raw}");
+    assert!(
+        !answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("verify-full"),
+        "verify-full passes the gate and fails at the dial instead: {raw}"
+    );
+    drop(daemon);
+}
+
+/// A Redis profile: a driver the daemon has no strict TLS gate for.
+fn desktop_redis() -> dbflux_core::ConnectionProfile {
+    dbflux_core::ConnectionProfile::new(
+        "cache",
+        dbflux_core::DbConfig::Redis {
+            use_uri: false,
+            uri: None,
+            host: "cache.example.com".to_string(),
+            port: 6379,
+            user: None,
+            database: None,
+            tls: false,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+            topology: None,
+            sentinel_master_name: None,
+            additional_nodes: None,
+        },
+    )
+}
+
+#[test]
+fn a_copied_profile_of_a_driver_without_a_strict_gate_is_refused_naming_the_driver() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let (answer, raw) = copy(&mut client, &desktop_redis());
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "driver_unavailable", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("'redis'"),
+        "the refusal names the driver: {raw}"
+    );
+
+    let refused = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_copy_profile")
+            && event.error_code.as_deref() == Some("driver_unavailable")
+    });
+    assert_eq!(refused.len(), 1, "the refused copy is audited");
+}
+
+#[test]
+fn a_copied_profile_through_a_bastion_loopback_with_the_exception_flag_is_served() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let mut profile = desktop_redis();
+    if let dbflux_core::DbConfig::Redis {
+        host, ssh_tunnel, ..
+    } = &mut profile.config
+    {
+        *host = "127.0.0.1".to_string();
+        *ssh_tunnel = Some(dbflux_core::SshTunnelConfig {
+            host: "bastion.example.com".to_string(),
+            port: 22,
+            user: "op".to_string(),
+            auth_method: dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
+            ssh_config_host: None,
+        });
+    }
+
+    // Without the explicit flag the shape alone is not enough.
+    let (answer, raw) = copy(&mut client, &profile);
+    assert_eq!(answer["code"], "driver_unavailable", "{raw}");
+
+    profile.connection_settings = Some(dbflux_core::FormValues::from([(
+        dbflux_driver_postgres::driver::TUNNEL_LOOPBACK_EXCEPTION_SETTING.to_string(),
+        "true".to_string(),
+    )]));
+    let (answer, raw) = copy(&mut client, &profile);
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    drop(daemon);
+}
+
+#[test]
+fn a_loaded_profile_of_a_driver_without_a_strict_gate_refuses_its_session() {
+    let mut profile_id = String::new();
+    let daemon = start_operator(
+        |runtime| {
+            let uuid = uuid::Uuid::new_v4();
+            profile_id = uuid.to_string();
+            let mut record = ConnectionProfileDto::new(uuid, "cache".to_string());
+            record.driver_id = Some("redis".to_string());
+            let repository = runtime.connection_profiles();
+            repository.upsert(&record).expect("insert the profile");
+            let mut config =
+                ConnectionDriverConfigDto::new(profile_id.clone(), "Redis".to_string());
+            config.host = Some("cache.example.com".to_string());
+            config.port = Some(6379);
+            repository
+                .driver_configs()
+                .upsert(&config)
+                .expect("insert the driver config");
+        },
+        "",
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    let (answer, raw) = client.request(json!({
+        "op": "open_session",
+        "profile_id": profile_id,
+    }));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "driver_unavailable", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("'redis'"),
+        "the refusal names the driver: {raw}"
+    );
 }
 
 // ---------------------------------------------------------------------------

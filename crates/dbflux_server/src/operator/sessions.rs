@@ -70,19 +70,20 @@ impl OperatorServer {
                 format!("'{profile_id}' is not a profile id"),
             )
         })?;
-        let found = self
+        let profile = self
             .state
             .profile_manager
             .read()
             .await
             .find_by_id(uuid)
-            .is_some();
-        if !found {
+            .cloned();
+        let Some(profile) = profile else {
             return Err(ChannelError::new(
                 error_code::UNKNOWN_PROFILE,
                 format!("no profile with id {profile_id}"),
             ));
-        }
+        };
+        refuse_unavailable_egress(&profile)?;
 
         let session_id = Uuid::new_v4().to_string();
         let session = Arc::new(OperatorSession {
@@ -261,10 +262,18 @@ impl OperatorServer {
         if let Some(connection) = slot.as_ref() {
             return Ok(Arc::clone(connection));
         }
+        refuse_unavailable_egress(profile)?;
         let connection = connect_profile(&self.state, &self.store, profile).await?;
         *slot = Some(Arc::clone(&connection));
         Ok(connection)
     }
+}
+
+/// A profile whose driver cannot verify TLS to its database is not served
+/// (C1'): the refusal names the driver.
+fn refuse_unavailable_egress(profile: &ConnectionProfile) -> Result<(), ChannelError> {
+    crate::daemon::egress::check_available(profile)
+        .map_err(|refusal| ChannelError::new(error_code::DRIVER_UNAVAILABLE, refusal.to_string()))
 }
 
 pub(super) async fn close_session_connection(session: Arc<OperatorSession>) {

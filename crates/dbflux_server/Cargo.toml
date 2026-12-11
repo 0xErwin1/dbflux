@@ -65,6 +65,11 @@ tokio = { workspace = true, features = [
     "signal",
     "sync",
 ] }
+# The drivers whose strict egress gate the daemon turns on re-export the
+# connection-settings keys that turn it on, so the daemon names the gate
+# through the drivers' own constants instead of repeating a string (C1').
+dbflux_driver_postgres = { workspace = true, optional = true }
+dbflux_driver_mysql = { workspace = true, optional = true }
 # Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
 # refuses to disable the defaults of an inherited workspace dependency, and the
 # defaults would put the embedded SQLite engine in the server's tree (S7).
@@ -123,8 +128,8 @@ default = [
     "mcp",
     "telemetry",
 ]
-postgres = ["dbflux_app/postgres"]
-mysql = ["dbflux_app/mysql"]
+postgres = ["dbflux_app/postgres", "dep:dbflux_driver_postgres"]
+mysql = ["dbflux_app/mysql", "dep:dbflux_driver_mysql"]
 mongodb = ["dbflux_app/mongodb"]
 redis = ["dbflux_app/redis"]
 dynamodb = ["dbflux_app/dynamodb"]

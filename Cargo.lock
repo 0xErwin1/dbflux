@@ -3942,6 +3942,8 @@ dependencies = [
  "dbflux_audit",
  "dbflux_cli",
  "dbflux_core",
+ "dbflux_driver_mysql",
+ "dbflux_driver_postgres",
  "dbflux_ipc",
  "dbflux_mcp_server",
  "dbflux_storage",

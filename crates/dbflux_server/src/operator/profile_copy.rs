@@ -27,7 +27,7 @@ impl OperatorServer {
             })?;
         let source_id = profile.id.to_string();
 
-        let normalized =
+        let mut normalized =
             match normalize_copied_profile(profile, secrets, bastion_host_key.as_deref()) {
                 Ok(normalized) => normalized,
                 Err(reason) => {
@@ -36,6 +36,19 @@ impl OperatorServer {
                         .await);
                 }
             };
+
+        // C1': a copy reaches its database over verified TLS like every
+        // profile the daemon serves, or the daemon does not take it.
+        if let Err(refusal) = crate::daemon::egress::harden_profile(&mut normalized.profile) {
+            return Err(self
+                .refuse_copy(
+                    uid,
+                    &source_id,
+                    error_code::DRIVER_UNAVAILABLE,
+                    refusal.to_string(),
+                )
+                .await);
+        }
 
         // The whole batch is validated before anything is written: an entry
         // the store cannot take refuses the copy with nothing published

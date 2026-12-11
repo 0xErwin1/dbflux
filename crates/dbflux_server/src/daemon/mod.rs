@@ -22,6 +22,7 @@
 //! operator is never trapped behind a bound.
 
 mod config;
+pub(crate) mod egress;
 
 use std::fmt;
 use std::io;
@@ -211,6 +212,9 @@ async fn start_serving(
     );
 
     let mut state = open_state(settings)?;
+    // C1': every profile the daemon loaded reaches its database over verified
+    // TLS, or is not served.
+    egress::harden_loaded_profiles(&state).await;
     let store = unlock_store_at_startup(settings)?;
 
     // C5: daemon mode resolves values only through the encrypted store and
