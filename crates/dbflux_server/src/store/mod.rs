@@ -3,27 +3,64 @@
 //! A KeePass-like file holds named secret entries, each bound to the profile id
 //! it belongs to. The operator's passphrase never unlocks anything on its own:
 //! Argon2id turns it into two subkeys, one that seals the header (and proves the
-//! passphrase) and one that seals every entry, so a store file is
-//! confidential and tamper-evident per entry. An entry moved to another name or
-//! another profile fails its AEAD binding and refuses to open.
+//! passphrase) and one that seals every entry.
+//!
+//! # Threat model
+//!
+//! The store protects a file at rest and a file someone edits; it does not
+//! protect a process that is running.
+//!
+//! - **Confidentiality of the file.** Disk, backup and snapshot theft yield
+//!   ciphertext. The derived keys exist only in daemon memory (C9', C11).
+//! - **Edits of the file are refused.** Every record is sealed to its name, its
+//!   profile id and this file's identity, and the sealed header pins the
+//!   SHA-256 of the whole entries region, its length and a publication
+//!   generation. A modified, added, removed or reordered record, and a record
+//!   spliced in from an older file of the same store, changes the region and is
+//!   refused as [`StoreError::Corrupted`] at unlock and at every reload.
+//! - **Rollback under a live daemon is refused.** An older whole file is
+//!   internally consistent, so the file alone cannot prove it is the newest.
+//!   The daemon therefore remembers, in memory, the newest generation it has
+//!   read (and published) for the store's identity and refuses an older one, or
+//!   a different file at the same generation, for the life of the process
+//!   ([`StoreError::RolledBack`]; the handle reports locked). Locking and
+//!   unlocking again does not lower that floor.
+//! - **Out of scope: rollback across a restart.** A new process has no memory
+//!   of what the previous one read, so an older consistent copy put in place
+//!   while the daemon was down unlocks and resolves as it did at that time. The
+//!   store cannot close that: it would need a counter outside the file's trust
+//!   domain (a TPM NV counter, a remote witness), which this design does not
+//!   assume. Backup restores are therefore the operator's deliberate act.
+//! - **Out of scope: the running process.** Live memory capture, a debugger
+//!   attached by the same user or by root, and a hoster reading RAM remain the
+//!   accepted residual M10. Argon2 cost bounds how fast a stolen file's
+//!   passphrase can be guessed; it does not replace a strong passphrase.
+//! - **Out of scope: availability.** Anyone who can write the file can destroy
+//!   or roll it back (the latter only caught while the daemon runs); the store
+//!   never serves tampered content, it stops serving.
 //!
 //! # Format
 //!
-//! The 114-byte header records the format version, the suite (Argon2id +
+//! The 194-byte header records the format version (3), the suite (Argon2id +
 //! ChaCha20-Poly1305 is suite 1), the Argon2id parameters, the KDF salt, the
-//! verifier's nonce, its sealed copy of the header parameters, its tag, and the
-//! byte length of the entries region — so a
-//! future suite change is possible without ambiguity. The verifier is the
-//! header's own parameters sealed under the passphrase-derived verifier key:
-//! opening it proves the passphrase, and comparing it against the cleartext
-//! header detects a modified header. Tampering with the KDF salt or parameters
-//! changes the derived key, which is cryptographically indistinguishable from a
-//! wrong passphrase; both are refused, and the store stays locked.
+//! verifier's nonce, its sealed copy of the header fields, its tag, the byte
+//! length of the entries region, the publication generation and the SHA-256 of
+//! the entries region, so a future suite change is possible without ambiguity.
+//! The verifier is those header fields sealed under the passphrase-derived
+//! verifier key: opening it proves the passphrase, and comparing it against the
+//! cleartext header detects a modified header. Tampering with the KDF salt or
+//! parameters changes the derived key, which is cryptographically
+//! indistinguishable from a wrong passphrase; both are refused, and the store
+//! stays locked.
+//!
+//! Versions 1 and 2 were never released: they are refused as
+//! [`StoreError::UnsupportedVersion`], not migrated.
 //!
 //! The entries region is a sequence of records
-//! (`name_len | profile_len | ct_len | name | profile_id | nonce | ciphertext`),
-//! each sealed with the entry key and bound, through the AEAD's associated
-//! data, to the magic, version, suite, KDF salt, its name and its profile id.
+//! (`name_len | profile_len | ciphertext_len | name | profile_id | nonce |
+//! ciphertext`), each sealed with the entry key and bound, through the AEAD's
+//! associated data, to the magic, version, suite, KDF salt, its name and its
+//! profile id.
 //!
 //! # Unlock (C9')
 //!
@@ -72,6 +109,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use file::GenerationFloor;
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
@@ -224,6 +262,9 @@ pub struct SecretStoreHandle {
 struct HandleInner {
     path: PathBuf,
     unlocked: RwLock<Option<UnlockedStore>>,
+    /// The newest generation this process read, kept across lock and unlock so
+    /// an older copy put back under the daemon stays refused (threat model).
+    floor: GenerationFloor,
 }
 
 impl SecretStoreHandle {
@@ -233,6 +274,7 @@ impl SecretStoreHandle {
             inner: Arc::new(HandleInner {
                 path: path.into(),
                 unlocked: RwLock::new(None),
+                floor: GenerationFloor::default(),
             }),
         }
     }
@@ -263,7 +305,8 @@ impl SecretStoreHandle {
     ///
     /// A wrong passphrase is refused and the handle stays exactly as it was.
     pub fn unlock(&self, passphrase: &Passphrase) -> Result<(), StoreError> {
-        let unlocked = Store::unlock(&self.inner.path, passphrase)?;
+        let unlocked =
+            Store::unlock_with_floor(&self.inner.path, passphrase, self.inner.floor.clone())?;
         let mut slot = self
             .inner
             .unlocked
@@ -354,7 +397,9 @@ impl SecretStoreHandle {
 /// the same way. `None` for every other error, which stays distinct.
 pub(crate) fn secrets_locked_message(error: &StoreError) -> Option<String> {
     match error {
-        StoreError::Locked | StoreError::LockedStoreMissing { .. } => Some(error.to_string()),
+        StoreError::Locked
+        | StoreError::LockedStoreMissing { .. }
+        | StoreError::RolledBack { .. } => Some(error.to_string()),
         // A stale slot whose file is gone: the operator's step is the init
         // the missing-file refusal names.
         StoreError::NotInitialized { path } => {
@@ -446,6 +491,10 @@ pub enum StoreError {
     UnsupportedParameters { reason: String },
     /// The file changed identity (was reinitialized) after it was unlocked.
     StoreChanged,
+    /// The file carries an older generation than this process already read
+    /// from the same store, or a different content at the same generation: an
+    /// older copy was put back, or the file forked.
+    RolledBack { seen: u64, found: u64 },
     /// The store is locked; the operator must unlock it.
     Locked,
     /// The store is locked and no file exists to unlock yet: resolutions
@@ -544,7 +593,17 @@ impl StoreError {
             }
             Self::UnsupportedVersion { version } => write!(
                 formatter,
-                "the secret store's format version {version} is not one this build understands"
+                "the secret store's format version {version} is not one this build understands \
+                 (this build reads only version {}; versions 1 and 2 were never released, so \
+                 a store in one of them is recreated with dbflux-server store init)",
+                format::FORMAT_VERSION
+            ),
+            Self::RolledBack { seen, found } => write!(
+                formatter,
+                "secrets_locked: the secret store is an older copy (generation {found}) than \
+                 this process already read (generation {seen}), or a different file at the same \
+                 generation; restart the daemon only if the older file is the one you meant to \
+                 restore"
             ),
             Self::UnsupportedSuite { suite } => write!(
                 formatter,

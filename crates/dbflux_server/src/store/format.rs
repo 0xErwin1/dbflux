@@ -8,13 +8,16 @@ use super::{Argon2Params, StoreError};
 pub(super) const MAGIC: &[u8; 8] = b"DBFLXSTR";
 /// The only format version this build reads and writes.
 ///
-/// Version 2 bound every entry's associated data to its name and profile
-/// lengths, so a record whose field boundary was moved fails its seal even
-/// when the concatenated bytes are unchanged. Version 1 stores — from builds
-/// before that binding — are refused as unsupported, not misread as
-/// corruption; the format is unreleased, so recreating a v1 store is a
+/// Version 3 seals, inside the header, the SHA-256 of the whole entries region
+/// and a generation counter that every publication increments, so a record
+/// spliced in from an older file changes the region and is refused as
+/// corruption, and a daemon can tell an older generation from the one it has
+/// already read. Version 2 bound each entry's associated data to its name and
+/// profile lengths but not the entry to the file's current state; version 1
+/// had neither. Neither was ever released, so both are refused as unsupported
+/// instead of being migrated: recreating the store is a
 /// `dbflux-server store init` away.
-pub(super) const FORMAT_VERSION: u16 = 2;
+pub(super) const FORMAT_VERSION: u16 = 3;
 /// Suite 1: Argon2id (64-byte output, split into a verifier and an entry key)
 /// with ChaCha20-Poly1305.
 pub(super) const SUITE_ARGON2ID_CHACHA20POLY1305: u16 = 1;
@@ -22,14 +25,23 @@ pub(super) const SUITE_ARGON2ID_CHACHA20POLY1305: u16 = 1;
 pub(super) const SALT_LEN: usize = 16;
 pub(super) const NONCE_LEN: usize = 12;
 pub(super) const TAG_LEN: usize = 16;
-/// The sealed copy of the header parameters: the same length as its plaintext,
-/// because ChaCha20 is a stream cipher.
-pub(super) const SEALED_LEN: usize = 38;
+pub(super) const DIGEST_LEN: usize = 32;
+/// The sealed copy of the header fields: the same length as its plaintext,
+/// because ChaCha20 is a stream cipher. `suite | memory | time | lanes | salt |
+/// entries_len | generation | entries digest`.
+pub(super) const SEALED_LEN: usize = 2 + 4 + 4 + 4 + SALT_LEN + 8 + 8 + DIGEST_LEN;
 
-/// `magic | version | suite | m | t | p | salt | verifier nonce | verifier
-/// sealed copy | verifier tag | entries_len`.
+/// `magic | version | suite | memory_kib | time_cost | parallelism | salt |
+/// verifier nonce | verifier sealed copy | verifier tag | entries_len |
+/// generation | entries digest`.
 pub(super) const HEADER_LEN: usize =
-    8 + 2 + 2 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN + SEALED_LEN + TAG_LEN + 8;
+    8 + 2 + 2 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN + SEALED_LEN + TAG_LEN + 8 + 8 + DIGEST_LEN;
+/// Where the entries region's byte length sits in the file.
+pub(super) const ENTRIES_LEN_OFFSET: usize = HEADER_LEN - 8 - 8 - DIGEST_LEN;
+/// Where the publication generation sits in the file.
+pub(super) const GENERATION_OFFSET: usize = HEADER_LEN - 8 - DIGEST_LEN;
+/// Where the entries region's SHA-256 sits in the file.
+pub(super) const DIGEST_OFFSET: usize = HEADER_LEN - DIGEST_LEN;
 
 /// The longest name or profile id a record may carry.
 pub(super) const MAX_NAME_BYTES: usize = 256;
@@ -85,7 +97,8 @@ impl<'a> Reader<'a> {
 }
 
 /// The header of a store file, everything an unlock needs before it can derive
-/// a key, plus the region length the verifier seals a copy of.
+/// a key, plus the region length, generation and digest the verifier seals a
+/// copy of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Header {
     pub version: u16,
@@ -97,6 +110,10 @@ pub(super) struct Header {
     pub verifier_sealed: [u8; SEALED_LEN],
     pub verifier_tag: [u8; TAG_LEN],
     pub entries_len: u64,
+    /// How many times this store was published; a publication adds one.
+    pub generation: u64,
+    /// SHA-256 of the entries region, so every record is bound to this header.
+    pub entries_digest: [u8; DIGEST_LEN],
 }
 
 impl Header {
@@ -112,6 +129,8 @@ impl Header {
             verifier_sealed: [0; SEALED_LEN],
             verifier_tag: [0; TAG_LEN],
             entries_len: 0,
+            generation: 0,
+            entries_digest: digest_region(&[]),
         })
     }
 
@@ -130,6 +149,8 @@ impl Header {
         writer.write(&self.verifier_sealed);
         writer.write(&self.verifier_tag);
         writer.write(&self.entries_len.to_le_bytes());
+        writer.write(&self.generation.to_le_bytes());
+        writer.write(&self.entries_digest);
         bytes
     }
 
@@ -193,6 +214,11 @@ impl Header {
             });
         }
 
+        let generation = reader.u64().unwrap_or_default();
+        let entries_digest = reader
+            .array::<DIGEST_LEN>()
+            .ok_or_else(|| corrupted("the header ends inside the entries digest"))?;
+
         Ok(Self {
             version,
             suite,
@@ -202,14 +228,16 @@ impl Header {
             verifier_sealed,
             verifier_tag,
             entries_len,
+            generation,
+            entries_digest,
         })
     }
 
     /// The canonical bytes the verifier seals: every header field that must
     /// round-trip unchanged, so a modified cleartext header is detectable after
     /// the sealed copy opens.
-    pub(super) fn sealed_plaintext(&self) -> [u8; 38] {
-        let mut bytes = [0u8; 38];
+    pub(super) fn sealed_plaintext(&self) -> [u8; SEALED_LEN] {
+        let mut bytes = [0u8; SEALED_LEN];
         let mut writer = Writer::new(&mut bytes);
         writer.write(&self.suite.to_le_bytes());
         writer.write(&self.params.memory_kib.to_le_bytes());
@@ -217,6 +245,8 @@ impl Header {
         writer.write(&self.params.parallelism.to_le_bytes());
         writer.write(&self.kdf_salt);
         writer.write(&self.entries_len.to_le_bytes());
+        writer.write(&self.generation.to_le_bytes());
+        writer.write(&self.entries_digest);
         bytes
     }
 
@@ -250,6 +280,12 @@ impl Header {
         aad.extend_from_slice(profile_id);
         aad
     }
+}
+
+/// The SHA-256 of an entries region: the value the sealed header pins.
+pub(super) fn digest_region(region: &[u8]) -> [u8; DIGEST_LEN] {
+    use sha2::Digest;
+    sha2::Sha256::digest(region).into()
 }
 
 /// Writes at a cursor over a fixed buffer; every write fits by construction,

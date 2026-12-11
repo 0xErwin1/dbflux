@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -37,15 +38,7 @@ impl Store {
 
         let mut header = Header::new(*params)?;
         let keys = crypto::derive_keys(passphrase, &header.kdf_salt, params)?;
-
-        let (verifier_ciphertext, verifier_tag) = crypto::seal(
-            &keys.verifier_key,
-            &header.verifier_nonce,
-            &header.verifier_aad(),
-            &header.sealed_plaintext(),
-        )?;
-        header.verifier_sealed.copy_from_slice(&verifier_ciphertext);
-        header.verifier_tag = verifier_tag;
+        seal_header(&keys, &mut header)?;
 
         // Published through a link, which never replaces: a file that appeared
         // between the check and the publication is the other writer's store,
@@ -62,6 +55,17 @@ impl Store {
     /// reads, locks and publishes through the file the link names instead of
     /// replacing the link itself.
     pub fn unlock(path: &Path, passphrase: &Passphrase) -> Result<UnlockedStore, StoreError> {
+        Self::unlock_with_floor(path, passphrase, GenerationFloor::default())
+    }
+
+    /// [`Store::unlock`] against a generation floor that outlives the handle:
+    /// the daemon's handle passes the same floor to every unlock, so locking
+    /// and unlocking again never lowers what the process has already read.
+    pub(super) fn unlock_with_floor(
+        path: &Path,
+        passphrase: &Passphrase,
+        floor: GenerationFloor,
+    ) -> Result<UnlockedStore, StoreError> {
         let bytes = read_file(path)?;
 
         let header = Header::parse(&bytes)?;
@@ -77,47 +81,137 @@ impl Store {
         .map_err(|_| StoreError::WrongPassphrase)?;
 
         if sealed_plaintext.as_slice() != header.sealed_plaintext() {
-            return Err(StoreError::Corrupted {
-                reason: "the header fields do not match their sealed copy; the file was \
-                         modified"
-                    .to_string(),
-            });
-        }
-
-        let entries_end = HEADER_LEN + usize::try_from(header.entries_len).unwrap_or(usize::MAX);
-        let actual_len = bytes.len();
-        if actual_len != entries_end {
-            return Err(StoreError::Corrupted {
-                reason: if actual_len < entries_end {
-                    format!(
-                        "the file ends at {actual_len} bytes, {entries_len} short of the \
-                         entries region it declares",
-                        entries_len = entries_end - actual_len
-                    )
-                } else {
-                    format!(
-                        "the file carries {} bytes past the entries region it declares",
-                        actual_len - entries_end
-                    )
-                },
-            });
+            return Err(header_modified());
         }
 
         // The unlock walks the records, so a structurally corrupt region is
         // refused here instead of on the first resolution.
-        let region = bytes
-            .get(HEADER_LEN..entries_end)
-            .ok_or_else(|| StoreError::Corrupted {
-                reason: "the file is shorter than the entries region it declares".to_string(),
-            })?;
-        format::parse_entries(region)?;
+        verified_entries(&bytes, &header, &floor)?;
 
         Ok(UnlockedStore {
             path: resolve_final_component(path),
             keys,
             identity: HeaderIdentity::of(&header),
+            floor,
         })
     }
+}
+
+/// What a process has read of one store: the highest generation, and the
+/// entries digest read at it, under the KDF salt that identifies the store.
+///
+/// The file alone cannot prove it is the newest one: an older, internally
+/// consistent copy verifies like the current one. What the daemon can do is
+/// remember, in memory, the newest it has read and refuse anything older (or a
+/// different file at the same generation) for as long as the process lives.
+/// A rollback between two daemon starts is out of scope; see the module's
+/// threat model.
+#[derive(Clone, Default)]
+pub(super) struct GenerationFloor {
+    seen: Arc<Mutex<Option<SeenGeneration>>>,
+}
+
+#[derive(Clone, Copy)]
+struct SeenGeneration {
+    kdf_salt: [u8; format::SALT_LEN],
+    generation: u64,
+    entries_digest: [u8; format::DIGEST_LEN],
+}
+
+impl GenerationFloor {
+    /// Records `header` as read, or refuses it when the process has already
+    /// read a newer generation of the same store. A store with another KDF
+    /// salt is another store (re-initialized), which starts its own floor.
+    fn observe(&self, header: &Header) -> Result<(), StoreError> {
+        let mut seen = self.seen.lock().map_err(|_| StoreError::Poisoned)?;
+        if let Some(previous) = seen.as_ref().filter(|p| p.kdf_salt == header.kdf_salt) {
+            let older = header.generation < previous.generation;
+            let forked = header.generation == previous.generation
+                && header.entries_digest != previous.entries_digest;
+            if older || forked {
+                return Err(StoreError::RolledBack {
+                    seen: previous.generation,
+                    found: header.generation,
+                });
+            }
+        }
+        *seen = Some(SeenGeneration {
+            kdf_salt: header.kdf_salt,
+            generation: header.generation,
+            entries_digest: header.entries_digest,
+        });
+        Ok(())
+    }
+}
+
+/// The checks every read of the entries region goes through, at unlock and at
+/// every reload: the length the sealed header declares, the digest it pins,
+/// the structure of the records, and the generation floor. A record spliced in
+/// from an older file changes the digest and is refused here.
+fn verified_entries(
+    bytes: &[u8],
+    header: &Header,
+    floor: &GenerationFloor,
+) -> Result<Vec<RawEntry>, StoreError> {
+    let entries_end = HEADER_LEN + usize::try_from(header.entries_len).unwrap_or(usize::MAX);
+    let actual_len = bytes.len();
+    if actual_len != entries_end {
+        return Err(StoreError::Corrupted {
+            reason: if actual_len < entries_end {
+                format!(
+                    "the file ends at {actual_len} bytes, {entries_len} short of the \
+                     entries region it declares",
+                    entries_len = entries_end - actual_len
+                )
+            } else {
+                format!(
+                    "the file carries {} bytes past the entries region it declares",
+                    actual_len - entries_end
+                )
+            },
+        });
+    }
+
+    let region = bytes
+        .get(HEADER_LEN..entries_end)
+        .ok_or_else(|| StoreError::Corrupted {
+            reason: "the file is shorter than the entries region it declares".to_string(),
+        })?;
+    if format::digest_region(region) != header.entries_digest {
+        return Err(StoreError::Corrupted {
+            reason: "the entries region does not match the digest the sealed header pins; a \
+                     record was replaced, added or removed outside the store"
+                .to_string(),
+        });
+    }
+
+    let entries = format::parse_entries(region)?;
+    floor.observe(header)?;
+    Ok(entries)
+}
+
+fn header_modified() -> StoreError {
+    StoreError::Corrupted {
+        reason: "the header fields do not match their sealed copy; the file was modified"
+            .to_string(),
+    }
+}
+
+/// Seals the header's current fields under a fresh verifier nonce: the sealed
+/// plaintext changes with every publication, and ChaCha20-Poly1305 requires
+/// nonce uniqueness under a key. An entropy failure refuses the update before
+/// anything is published.
+fn seal_header(keys: &crypto::DerivedKeys, header: &mut Header) -> Result<(), StoreError> {
+    header.verifier_nonce = crypto::random_bytes()?;
+    let (verifier_ciphertext, verifier_tag) = crypto::seal(
+        &keys.verifier_key,
+        &header.verifier_nonce,
+        &header.verifier_aad(),
+        &header.sealed_plaintext(),
+    )?;
+    header.verifier_sealed.copy_from_slice(&verifier_ciphertext);
+    header.verifier_tag = verifier_tag;
+    Ok(())
 }
 
 /// The path a store write goes through: `path` with any final-component
@@ -173,6 +267,7 @@ pub struct UnlockedStore {
     path: std::path::PathBuf,
     keys: crypto::DerivedKeys,
     identity: HeaderIdentity,
+    floor: GenerationFloor,
 }
 
 impl std::fmt::Debug for UnlockedStore {
@@ -193,16 +288,19 @@ impl UnlockedStore {
     }
 
     /// Whether the file at this store's path is still the store these keys
-    /// unlocked: the same header, sealed copy and region structure `load`
-    /// demands. A file whose entries region was truncated after the unlock is
-    /// not a usable store, and must not be reported as one.
+    /// unlocked: the same header, sealed copy, region digest and structure
+    /// `load` demands, at a generation no older than this process has read. A
+    /// damaged, spliced or rolled-back file is not a usable store, and must not
+    /// be reported as one.
     pub fn still_current(&self) -> bool {
         self.load().is_ok()
     }
 
     /// Reads and parses the file, refusing one whose identity no longer matches
-    /// the header these keys came from, and one whose cleartext header no
-    /// longer matches the sealed copy the passphrase verified.
+    /// the header these keys came from, one whose cleartext header no longer
+    /// matches the sealed copy the passphrase verified, one whose records are
+    /// not the region that header pins, and one older than this process has
+    /// already read.
     fn load(&self) -> Result<(Header, Vec<RawEntry>), StoreError> {
         let bytes = read_file(&self.path)?;
         let header = Header::parse(&bytes)?;
@@ -215,38 +313,10 @@ impl UnlockedStore {
         // passphrase verified, so a moved entry-region boundary cannot hide
         // records or publish a truncated snapshot.
         if !sealed_header_matches(&self.keys, &header) {
-            return Err(StoreError::Corrupted {
-                reason: "the header fields do not match their sealed copy; the file was \
-                         modified"
-                    .to_string(),
-            });
+            return Err(header_modified());
         }
 
-        let entries_end = HEADER_LEN + usize::try_from(header.entries_len).unwrap_or(usize::MAX);
-        let actual_len = bytes.len();
-        if actual_len != entries_end {
-            return Err(StoreError::Corrupted {
-                reason: if actual_len < entries_end {
-                    format!(
-                        "the file ends at {actual_len} bytes, {entries_len} short of the \
-                         entries region it declares",
-                        entries_len = entries_end - actual_len
-                    )
-                } else {
-                    format!(
-                        "the file carries {} bytes past the entries region it declares",
-                        actual_len - entries_end
-                    )
-                },
-            });
-        }
-
-        let region = bytes
-            .get(HEADER_LEN..entries_end)
-            .ok_or_else(|| StoreError::Corrupted {
-                reason: "the file is shorter than the entries region it declares".to_string(),
-            })?;
-        let entries = format::parse_entries(region)?;
+        let entries = verified_entries(&bytes, &header, &self.floor)?;
         Ok((header, entries))
     }
 
@@ -299,25 +369,7 @@ impl UnlockedStore {
         profile_id: &str,
         batch: &[(&str, &SecretString)],
     ) -> Result<(), StoreError> {
-        validate_binding(profile_id, "profile id")?;
-        // A locator is `<profile-id>/<entry-name>`, so a profile id carrying a
-        // slash could never be addressed again once written.
-        if profile_id.contains('/') {
-            return Err(StoreError::InvalidEntry {
-                reason: "the profile id must not contain '/': a store locator is \
-                         '<profile-id>/<entry-name>'"
-                    .to_string(),
-            });
-        }
-        for (name, secret) in batch {
-            validate_binding(name, "name")?;
-            let exposed = secret.expose_secret().as_bytes();
-            if exposed.len() > MAX_SECRET_BYTES {
-                return Err(StoreError::SecretTooLarge {
-                    limit: MAX_SECRET_BYTES,
-                });
-            }
-        }
+        validate_batch(profile_id, batch)?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -326,70 +378,16 @@ impl UnlockedStore {
         // publication of the next file, so two writers — the daemon and a
         // `store set` the operator left running — cannot lose an update.
         let _lock = lock_store(&self.path)?;
-        let (mut header, mut entries) = self.load()?;
+        let (header, mut entries) = self.load()?;
 
         for (name, secret) in batch {
-            let name = *name;
-            let exposed = secret.expose_secret().as_bytes();
+            let sealed = self.seal_entry(&header, profile_id, name, secret)?;
             entries.retain(|entry| {
-                !(entry.name == name.as_bytes() && entry.profile_id == profile_id.as_bytes())
+                !(entry.name == sealed.name && entry.profile_id == sealed.profile_id)
             });
-            let nonce = crypto::random_bytes()?;
-            let aad = header.entry_aad(name.as_bytes(), profile_id.as_bytes());
-            let (ciphertext, tag) = crypto::seal(&self.keys.entry_key, &nonce, &aad, exposed)?;
-            let mut sealed = ciphertext.to_vec();
-            sealed.extend_from_slice(&tag);
-            entries.push(RawEntry {
-                name: name.as_bytes().to_vec(),
-                profile_id: profile_id.as_bytes().to_vec(),
-                nonce,
-                ciphertext: sealed,
-            });
+            entries.push(sealed);
         }
-
-        // Deterministic order, so the same set of entries always writes the
-        // same file.
-        entries.sort_by(|left, right| {
-            (&left.profile_id, &left.name).cmp(&(&right.profile_id, &right.name))
-        });
-
-        let records: Vec<Vec<u8>> = entries
-            .iter()
-            .map(|entry| entry.to_bytes())
-            .collect::<Result<_, _>>()?;
-
-        // The header changes only in its region length and its verifier
-        // nonce, so the verifier is re-sealed against the same identity.
-        let entries_len = records.iter().map(|record| record.len()).sum::<usize>() as u64;
-        if entries_len > MAX_ENTRIES_BYTES {
-            // Writing a region this format cannot read back would lock every
-            // reader out of the store; refuse and leave it as it is.
-            return Err(StoreError::EntriesTooLarge {
-                limit: MAX_ENTRIES_BYTES,
-            });
-        }
-        header.entries_len = entries_len;
-        // A fresh verifier nonce for every reseal: the sealed plaintext
-        // changes with the region length, and ChaCha20-Poly1305 requires
-        // nonce uniqueness under a key. An entropy failure refuses the update
-        // before anything is published.
-        header.verifier_nonce = crypto::random_bytes()?;
-        let (verifier_ciphertext, verifier_tag) = crypto::seal(
-            &self.keys.verifier_key,
-            &header.verifier_nonce,
-            &header.verifier_aad(),
-            &header.sealed_plaintext(),
-        )?;
-        header.verifier_sealed.copy_from_slice(&verifier_ciphertext);
-        header.verifier_tag = verifier_tag;
-
-        let mut file = Vec::with_capacity(HEADER_LEN);
-        file.extend_from_slice(&header.to_bytes());
-        for record in records {
-            file.extend_from_slice(&record);
-        }
-
-        write_file(&self.path, &file)
+        self.publish(header, entries)
     }
 
     /// Removes every entry bound to `profile_id` — the rollback of a batch
@@ -398,41 +396,121 @@ impl UnlockedStore {
     /// ones the id carries.
     pub fn remove_profile(&self, profile_id: &str) -> Result<(), StoreError> {
         let _lock = lock_store(&self.path)?;
-        let (mut header, mut entries) = self.load()?;
+        let (header, mut entries) = self.load()?;
         let before = entries.len();
         entries.retain(|entry| entry.profile_id != profile_id.as_bytes());
         if entries.len() == before {
             return Ok(());
         }
+        self.publish(header, entries)
+    }
 
-        let records: Vec<Vec<u8>> = entries
-            .iter()
-            .map(|entry| entry.to_bytes())
-            .collect::<Result<_, _>>()?;
-        let entries_len = records.iter().map(|record| record.len()).sum::<usize>() as u64;
+    /// Publishes `entries` after `mutate` changed the records without sealing
+    /// them again, the way a holder of the file (not of the keys) could not:
+    /// it lets a test reach the AEAD bindings underneath the region digest.
+    #[cfg(test)]
+    pub(super) fn rewrite_records(
+        &self,
+        mutate: impl FnOnce(&mut Vec<RawEntry>),
+    ) -> Result<(), StoreError> {
+        let _lock = lock_store(&self.path)?;
+        let (header, mut entries) = self.load()?;
+        mutate(&mut entries);
+        self.publish(header, entries)
+    }
+
+    /// Seals one secret as a record bound to its name, profile and this file.
+    fn seal_entry(
+        &self,
+        header: &Header,
+        profile_id: &str,
+        name: &str,
+        secret: &SecretString,
+    ) -> Result<RawEntry, StoreError> {
+        let nonce = crypto::random_bytes()?;
+        let aad = header.entry_aad(name.as_bytes(), profile_id.as_bytes());
+        let (ciphertext, tag) = crypto::seal(
+            &self.keys.entry_key,
+            &nonce,
+            &aad,
+            secret.expose_secret().as_bytes(),
+        )?;
+        let mut sealed = ciphertext.to_vec();
+        sealed.extend_from_slice(&tag);
+        Ok(RawEntry {
+            name: name.as_bytes().to_vec(),
+            profile_id: profile_id.as_bytes().to_vec(),
+            nonce,
+            ciphertext: sealed,
+        })
+    }
+
+    /// Writes `entries` as the next generation of the file `header` was read
+    /// from: the region length, digest and generation move together under one
+    /// fresh seal, so the sealed header always pins exactly the records
+    /// written after it.
+    fn publish(&self, mut header: Header, mut entries: Vec<RawEntry>) -> Result<(), StoreError> {
+        // Deterministic order, so the same set of entries always writes the
+        // same file.
+        entries.sort_by(|left, right| {
+            (&left.profile_id, &left.name).cmp(&(&right.profile_id, &right.name))
+        });
+
+        let mut region = Vec::new();
+        for entry in &entries {
+            region.extend_from_slice(&entry.to_bytes()?);
+        }
+        let entries_len = region.len() as u64;
         if entries_len > MAX_ENTRIES_BYTES {
+            // Writing a region this format cannot read back would lock every
+            // reader out of the store; refuse and leave it as it is.
             return Err(StoreError::EntriesTooLarge {
                 limit: MAX_ENTRIES_BYTES,
             });
         }
-        header.entries_len = entries_len;
-        header.verifier_nonce = crypto::random_bytes()?;
-        let (verifier_ciphertext, verifier_tag) = crypto::seal(
-            &self.keys.verifier_key,
-            &header.verifier_nonce,
-            &header.verifier_aad(),
-            &header.sealed_plaintext(),
-        )?;
-        header.verifier_sealed.copy_from_slice(&verifier_ciphertext);
-        header.verifier_tag = verifier_tag;
 
-        let mut file = Vec::with_capacity(HEADER_LEN);
+        header.entries_len = entries_len;
+        header.entries_digest = format::digest_region(&region);
+        header.generation =
+            header
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupted {
+                    reason: "the publication generation overflowed".to_string(),
+                })?;
+        seal_header(&self.keys, &mut header)?;
+
+        let mut file = Vec::with_capacity(HEADER_LEN + region.len());
         file.extend_from_slice(&header.to_bytes());
-        for record in records {
-            file.extend_from_slice(&record);
-        }
-        write_file(&self.path, &file)
+        file.extend_from_slice(&region);
+        write_file(&self.path, &file)?;
+        // What this process just wrote is the newest it knows of, so an older
+        // or forked file is refused from the very next read.
+        self.floor.observe(&header)
     }
+}
+
+/// Refuses a batch the store cannot hold before anything is read or written.
+fn validate_batch(profile_id: &str, batch: &[(&str, &SecretString)]) -> Result<(), StoreError> {
+    validate_binding(profile_id, "profile id")?;
+    // A locator is `<profile-id>/<entry-name>`, so a profile id carrying a
+    // slash could never be addressed again once written.
+    if profile_id.contains('/') {
+        return Err(StoreError::InvalidEntry {
+            reason: "the profile id must not contain '/': a store locator is \
+                     '<profile-id>/<entry-name>'"
+                .to_string(),
+        });
+    }
+    for (name, secret) in batch {
+        validate_binding(name, "name")?;
+        if secret.expose_secret().len() > MAX_SECRET_BYTES {
+            return Err(StoreError::SecretTooLarge {
+                limit: MAX_SECRET_BYTES,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether the header's sealed copy still opens and matches the cleartext

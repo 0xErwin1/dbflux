@@ -50,6 +50,9 @@ secrecy.workspace = true
 # crate's own dev-dependencies, so they add no second copy.
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = "0.10"
+# The sealed header carries the SHA-256 of the entries region, which is what
+# binds every record to the header (F5). Already locked through the workspace.
+sha2.workspace = true
 zeroize = "1.8"
 getrandom = "0.3"
 libc = "0.2"
