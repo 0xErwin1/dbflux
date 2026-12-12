@@ -6110,6 +6110,8 @@ settings:
       attack_body: "此处没有信任操作。如果你重建了此主机，请在“已记录的主机密钥”下移除它的密钥并再次测试以比对新密钥。如果没有，请将此连接视为已被拦截。"
       trust_failed_title: "信任此主机失败"
       trust_failed: "信任此主机失败：%{error}"
+      open_settings: "打开设置"
+      open_settings_hint: "打开“SSH 隧道”中的已记录主机密钥，可在此移除旧密钥。"
     host_keys:
       title: "已记录的主机密钥"
       hint: "此桌面在 SSH 隧道中信任的主机。移除密钥后，下次连接会拒绝该主机，直到你再次信任它。"

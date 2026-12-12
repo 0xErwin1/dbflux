@@ -6110,6 +6110,8 @@ settings:
       attack_body: "There is no trust action here. If you rebuilt this host, remove its key under Recorded host keys and test again to compare the new key. If you did not, treat the connection as intercepted."
       trust_failed_title: "Trusting this host failed"
       trust_failed: "Trusting this host failed: %{error}"
+      open_settings: "Open Settings"
+      open_settings_hint: "Opens SSH tunnels at Recorded host keys, where you can remove the old key."
     host_keys:
       title: "Recorded host keys"
       hint: "Hosts this desktop trusts for SSH tunnels. Removing a key makes the next connection refuse the host until you trust it again."

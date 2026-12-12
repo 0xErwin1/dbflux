@@ -1,3 +1,4 @@
+use super::ssh_test::HostKeyAction;
 use crate::settings::SettingsSectionId;
 use crate::ssh_shared::SshAuthSelection;
 use dbflux_app::keymap::{Command, ContextId};
@@ -72,6 +73,9 @@ pub(super) struct SshNavState {
     pub(super) has_selected_tunnel: bool,
     pub(super) auth_method: SshAuthSelection,
     pub(super) can_save_tunnel: bool,
+    /// The action of the host-key banner under Test SSH, when one shows: a
+    /// ring stop between the test row and the Test connection button.
+    pub(super) host_key_action: Option<HostKeyAction>,
 }
 
 impl SshNavState {
@@ -88,7 +92,13 @@ impl SshNavState {
             has_selected_tunnel,
             auth_method,
             can_save_tunnel,
+            host_key_action: None,
         }
+    }
+
+    pub(super) fn with_host_key_action(mut self, action: Option<HostKeyAction>) -> Self {
+        self.host_key_action = action;
+        self
     }
 }
 
@@ -348,6 +358,16 @@ impl FormFocus {
         }
     }
 
+    /// The stop below the Test SSH row (and Save as tunnel): the host-key
+    /// banner's action while one shows, else Test connection.
+    fn below_ssh_test_row(state: SshNavState) -> Self {
+        match state.host_key_action {
+            Some(HostKeyAction::Trust) => FormFocus::SshTrustHost,
+            Some(HostKeyAction::OpenSettings) => FormFocus::SshOpenHostKeys,
+            None => FormFocus::TestConnection,
+        }
+    }
+
     // === SSH Tab: Vertical Navigation (j/k) ===
 
     pub(super) fn down_ssh(self, state: SshNavState) -> Self {
@@ -374,7 +394,8 @@ impl FormFocus {
                 }
                 SshTunnelSelector | SshTunnelClear => SshEditInSettings,
                 SshEditInSettings => TestSsh,
-                TestSsh => TestConnection,
+                TestSsh => Self::below_ssh_test_row(state),
+                SshTrustHost | SshOpenHostKeys => TestConnection,
                 TestConnection => Save,
                 Save => Name,
                 _ => Name,
@@ -411,10 +432,11 @@ impl FormFocus {
                     if state.can_save_tunnel {
                         SaveAsTunnel
                     } else {
-                        TestConnection
+                        Self::below_ssh_test_row(state)
                     }
                 }
-                SaveAsTunnel => TestConnection,
+                SaveAsTunnel => Self::below_ssh_test_row(state),
+                SshTrustHost | SshOpenHostKeys => TestConnection,
                 TestConnection => Save,
                 Save => Name,
                 _ => Name,
@@ -447,7 +469,11 @@ impl FormFocus {
                     }
                 }
                 TestSsh => SshEditInSettings,
-                TestConnection => TestSsh,
+                SshTrustHost | SshOpenHostKeys => TestSsh,
+                TestConnection => match state.host_key_action {
+                    Some(_) => Self::below_ssh_test_row(state),
+                    None => TestSsh,
+                },
                 Save => TestConnection,
                 _ => Save,
             }
@@ -480,8 +506,17 @@ impl FormFocus {
                         SshPassword
                     }
                 }
-                TestConnection => {
+                SshTrustHost | SshOpenHostKeys => {
                     if state.can_save_tunnel {
+                        SaveAsTunnel
+                    } else {
+                        TestSsh
+                    }
+                }
+                TestConnection => {
+                    if state.host_key_action.is_some() {
+                        Self::below_ssh_test_row(state)
+                    } else if state.can_save_tunnel {
                         SaveAsTunnel
                     } else {
                         TestSsh
@@ -1679,6 +1714,7 @@ impl ConnectionManagerWindow {
             self.access.ssh_auth_method,
             can_save_tunnel,
         )
+        .with_host_key_action(self.ssh_host_key_action(cx))
     }
 
     pub(super) fn proxy_nav_state(&self, cx: &Context<Self>) -> ProxyNavState {
@@ -1821,7 +1857,9 @@ impl ConnectionManagerWindow {
                         SshKeyPath | SshKeyBrowse | SshPassphrase | SshSaveSecret | SshPassword => {
                             4 + tunnel_offset
                         }
-                        TestSsh | SaveAsTunnel => 5 + tunnel_offset,
+                        TestSsh | SaveAsTunnel | SshTrustHost | SshOpenHostKeys => {
+                            5 + tunnel_offset
+                        }
                         _ => 0,
                     }
                 }
@@ -2543,6 +2581,12 @@ impl ConnectionManagerWindow {
             FormFocus::SaveAsTunnel => {
                 self.save_current_ssh_as_tunnel(cx);
             }
+            FormFocus::SshTrustHost => {
+                self.trust_ssh_host_key(cx);
+            }
+            FormFocus::SshOpenHostKeys => {
+                self.open_ssh_host_keys_settings(cx);
+            }
 
             FormFocus::SettingsRefreshPolicy => {
                 self.settings_tab.conn_override_refresh_policy =
@@ -2834,6 +2878,7 @@ mod tests {
         AccessTabMode, ActiveTab, FormFocus, MainNavState, ProxyNavState, SshNavState,
         next_active_tab, prev_active_tab,
     };
+    use crate::connection_manager::ssh_test::HostKeyAction;
     use crate::ssh_shared::SshAuthSelection;
 
     fn ssh_disabled() -> SshNavState {
@@ -2866,6 +2911,71 @@ mod tests {
             can_save_password,
             extra_count: 0,
         }
+    }
+
+    // --- SSH tab: the host-key banner action ---
+
+    /// The banner's action sits between the test row and Test connection, in
+    /// both directions, for an inline tunnel (Save as tunnel is on the ring).
+    #[test]
+    fn ssh_ring_walks_the_banner_action_below_the_test_row() {
+        for (action, stop) in [
+            (HostKeyAction::Trust, FormFocus::SshTrustHost),
+            (HostKeyAction::OpenSettings, FormFocus::SshOpenHostKeys),
+        ] {
+            let state = ssh_enabled_no_tunnels().with_host_key_action(Some(action));
+
+            assert_eq!(FormFocus::TestSsh.down_ssh(state), FormFocus::SaveAsTunnel);
+            assert_eq!(FormFocus::SaveAsTunnel.down_ssh(state), stop);
+            assert_eq!(stop.down_ssh(state), FormFocus::TestConnection);
+
+            assert_eq!(FormFocus::TestConnection.up_ssh(state), stop);
+            assert_eq!(stop.up_ssh(state), FormFocus::SaveAsTunnel);
+        }
+    }
+
+    /// With a saved tunnel selected the test row has no Save as tunnel: the
+    /// banner's action follows Test SSH directly.
+    #[test]
+    fn ssh_ring_walks_the_banner_action_for_a_saved_tunnel() {
+        let state = ssh_enabled_with_tunnel_selected()
+            .with_host_key_action(Some(HostKeyAction::OpenSettings));
+
+        assert_eq!(
+            FormFocus::TestSsh.down_ssh(state),
+            FormFocus::SshOpenHostKeys
+        );
+        assert_eq!(
+            FormFocus::SshOpenHostKeys.down_ssh(state),
+            FormFocus::TestConnection
+        );
+        assert_eq!(
+            FormFocus::TestConnection.up_ssh(state),
+            FormFocus::SshOpenHostKeys
+        );
+        assert_eq!(FormFocus::SshOpenHostKeys.up_ssh(state), FormFocus::TestSsh);
+    }
+
+    /// PRESERVE: without a banner the ring skips straight from the test row
+    /// to Test connection, as before.
+    #[test]
+    fn ssh_ring_without_a_banner_is_unchanged() {
+        let inline = ssh_enabled_no_tunnels();
+        assert_eq!(
+            FormFocus::SaveAsTunnel.down_ssh(inline),
+            FormFocus::TestConnection
+        );
+        assert_eq!(
+            FormFocus::TestConnection.up_ssh(inline),
+            FormFocus::SaveAsTunnel
+        );
+
+        let saved = ssh_enabled_with_tunnel_selected();
+        assert_eq!(
+            FormFocus::TestSsh.down_ssh(saved),
+            FormFocus::TestConnection
+        );
+        assert_eq!(FormFocus::TestConnection.up_ssh(saved), FormFocus::TestSsh);
     }
 
     // --- Main tab ---

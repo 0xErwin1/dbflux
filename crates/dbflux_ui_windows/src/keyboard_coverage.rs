@@ -481,6 +481,17 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
         ),
         ("save-ssh-password", KeyboardPath::Command(Command::Execute)),
         ("test-ssh", KeyboardPath::Command(Command::Execute)),
+        // The host-key banner under Test SSH: its action is a stop of the
+        // SSH form ring, worked with Enter (Trust this host on an unknown
+        // host, Open Settings on a changed key).
+        (
+            "trust-ssh-host-key",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "open-ssh-host-keys",
+            KeyboardPath::Command(Command::Execute),
+        ),
         ("clear-proxy", KeyboardPath::Command(Command::Execute)),
         (
             "proxy-edit-in-settings",
