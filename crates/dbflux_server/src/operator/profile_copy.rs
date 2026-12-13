@@ -7,6 +7,7 @@ use dbflux_ipc::daemon_socket::error_code;
 use secrecy::SecretString;
 
 use super::copy::{NormalizedCopy, normalize_copied_profile};
+use super::tasks::run_to_completion;
 use super::{ChannelError, OperatorServer, audit};
 use crate::store::{SecretStoreHandle, StoreStatus};
 
@@ -68,19 +69,40 @@ impl OperatorServer {
                 .await);
         }
 
+        // Publication, the required audit row and the rollback are one unit
+        // that the connection's own end cannot interrupt: a copy published
+        // and then abandoned before its row exists would survive a restart
+        // with no trace of who put it there.
+        let finishing = self.clone_shallow();
+        run_to_completion(async move { finishing.finish_copy(uid, &source_id, normalized).await })
+            .await
+            .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
+    }
+
+    /// Publishes the copy, writes its required audit row and registers it.
+    ///
+    /// The copy is audit-first in effect (C11): a copy whose row cannot be
+    /// written is undone, so the daemon never serves a profile and holds its
+    /// values with no trace of who put them there. The live registry takes
+    /// the profile only after the row is written.
+    async fn finish_copy(
+        &self,
+        uid: u32,
+        source_id: &str,
+        normalized: NormalizedCopy,
+    ) -> Result<String, ChannelError> {
         self.publish_copy(&normalized).await?;
 
-        // The copy is audit-first in effect (C11): a copy whose row cannot be
-        // written is undone, so the daemon never serves a profile and holds
-        // its values with no trace of who put them there. The live registry
-        // takes the profile only after the row is written.
         let name = normalized.profile.name.clone();
         let new_id = normalized.profile.id;
         let entry_count = normalized.store_entries.len();
-        let event = audit::copy_event(uid, &source_id, &new_id.to_string(), &name, entry_count);
+        let event = audit::copy_event(uid, source_id, &new_id.to_string(), &name, entry_count);
         if let Err(failure) = audit::write_required(&self.state, event, "the operator copy").await {
-            self.undo_copy(&normalized.profile).await;
-            return Err(ChannelError::new(error_code::AUDIT_UNAVAILABLE, failure));
+            let cleanup = self.undo_copy(&normalized.profile).await;
+            return Err(ChannelError::new(
+                error_code::AUDIT_UNAVAILABLE,
+                copy_failure_message(&failure, &cleanup, &new_id.to_string()),
+            ));
         }
         self.state
             .profile_manager
@@ -148,7 +170,8 @@ impl OperatorServer {
     }
 
     /// Takes a published copy back: its store entries and its profile row.
-    async fn undo_copy(&self, profile: &dbflux_core::ConnectionProfile) {
+    /// Returns what could not be removed; empty is a clean rollback.
+    async fn undo_copy(&self, profile: &dbflux_core::ConnectionProfile) -> Vec<String> {
         let store = self.store.clone();
         let db_path = self.state.profile_store_path.clone();
         let profile_id = profile.id;
@@ -170,17 +193,36 @@ impl OperatorServer {
             failures
         })
         .await;
-        match undone {
-            Ok(failures) if failures.is_empty() => {}
-            Ok(failures) => log::warn!(
+        let failures = match undone {
+            Ok(failures) => failures,
+            Err(error) => vec![format!("the rollback did not finish: {error}")],
+        };
+        if !failures.is_empty() {
+            log::warn!(
                 "the unaudited copy {profile_id} could not be fully undone: {}",
                 failures.join("; ")
-            ),
-            Err(error) => {
-                log::warn!("the unaudited copy {profile_id} could not be undone: {error}")
-            }
+            );
         }
+        failures
     }
+}
+
+/// The reply for a copy that was not carried out: `failure` says why, and a
+/// rollback that left something behind names the profile and what remains,
+/// because that copy can come back at the next start.
+pub(super) fn copy_failure_message(
+    failure: &str,
+    cleanup_failures: &[String],
+    profile_id: &str,
+) -> String {
+    if cleanup_failures.is_empty() {
+        return failure.to_string();
+    }
+    format!(
+        "{failure}; the copy {profile_id} could not be fully undone and may remain on this \
+         daemon ({}); remove it with its profile id before the next start",
+        cleanup_failures.join("; ")
+    )
 }
 
 /// The store batch and the profile save, as one unit: the batch is removed

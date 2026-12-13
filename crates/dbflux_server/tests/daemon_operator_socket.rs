@@ -218,6 +218,43 @@ fn start_operator(seed: impl FnOnce(&StorageRuntime), extra_config: &str) -> Dae
     process
 }
 
+/// Connects once the daemon has a free slot for the uid, and returns how many
+/// attempts that took. A peer at the cap is dropped before its hello is
+/// answered, so an unanswered hello means "no slot yet".
+fn connect_once_a_slot_is_free(path: &Path) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set the read timeout");
+            let hello = concat!(
+                r#"{"id":0,"op":"hello","protocol_version":2,"#,
+                r#""client_name":"the slot probe","capabilities":[]}"#,
+                "\n"
+            );
+            let mut answer = Vec::new();
+            let answered = stream.write_all(hello.as_bytes()).is_ok()
+                && std::io::BufRead::read_until(
+                    &mut std::io::BufReader::new(&mut stream),
+                    b'\n',
+                    &mut answer,
+                )
+                .is_ok_and(|read| read > 0);
+            if answered {
+                return attempts;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no connection slot freed within 10 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A PostgreSQL profile that points at `host:port`, which the caller picks:
 /// 127.0.0.1:1 is the nothing-listens default, and a silent local listener
 /// is how a test holds statements in flight.
@@ -1079,12 +1116,14 @@ fn a_copied_postgres_profile_that_verifies_the_server_reaches_the_dial() {
 
     let (answer, raw) = client.execute(&session, "SELECT 1");
     assert_eq!(answer["code"], "connect_failed", "{raw}");
+    let message = answer["message"].as_str().expect("the message");
     assert!(
-        !answer["message"]
-            .as_str()
-            .expect("the message")
-            .contains("verify-full"),
+        !message.contains("verify-full"),
         "verify-full passes the gate and fails at the dial instead: {raw}"
+    );
+    assert!(
+        message.contains("Connection refused at 127.0.0.1:1"),
+        "the attempt reached TCP, where nothing listens: {raw}"
     );
     drop(daemon);
 }
@@ -1137,6 +1176,8 @@ fn a_copied_profile_of_a_driver_without_a_strict_gate_is_refused_naming_the_driv
     assert_eq!(refused.len(), 1, "the refused copy is audited");
 }
 
+// The exception key is the PostgreSQL driver's own constant.
+#[cfg(feature = "postgres")]
 #[test]
 fn a_copied_profile_through_a_bastion_loopback_with_the_exception_flag_is_served() {
     let scratch = tempfile::tempdir().expect("the store's directory");
@@ -1925,7 +1966,14 @@ fn a_copy_refused_for_a_locked_or_missing_store_is_audited_like_any_other_refusa
     assert_eq!(refused.len(), 1, "the locked refusal is one audit row");
 
     // Missing: there is no store file at all.
-    let missing = start_operator(|_| {}, "");
+    let nowhere = tempfile::tempdir().expect("an empty directory for the missing store");
+    let missing = start_operator(
+        |_| {},
+        &format!(
+            "store_path = \"{}\"\n",
+            nowhere.path().join("store.db").display()
+        ),
+    );
     let (mut client, _) = OperatorClient::connect(&missing.operator_socket_path());
     let (answer, raw) = copy(&mut client, &desktop_postgres(Some("verify-full")));
     assert_eq!(answer["code"], "store_not_initialized", "{raw}");
@@ -2275,25 +2323,25 @@ fn a_response_write_failure_stops_dispatching_further_requests() {
     wait_for_audit(&daemon, 1, |event| {
         event.action.as_deref() == Some("operator_store_unlock_refused")
     });
-    // A marker instead of a pause: a second connection makes its own wrong
-    // unlock and is answered only after its row is written, by which time the
-    // first connection's already-buffered second request has had its turn.
-    // Two rows then mean the first connection ran one request and the marker
-    // one; three would mean the dead connection kept dispatching.
-    let (mut marker, _) = OperatorClient::connect(&daemon.operator_socket_path());
-    let (answer, raw) = marker.request(json!({
-        "op": "unlock_store",
-        "passphrase": "the marker's wrong passphrase",
-    }));
-    assert_eq!(answer["code"], "wrong_passphrase", "{raw}");
+    // The daemon holds one slot per live connection, and the harness caps a
+    // uid at four. Three idle connections and the dying one fill the cap, so
+    // a new connection is accepted only after the dying connection's task
+    // has ended — which is after its dispatch loop returned, having run its
+    // already-buffered second request or not.
+    let slot_holders: Vec<_> = (0..3)
+        .map(|_| OperatorClient::connect(&daemon.operator_socket_path()).0)
+        .collect();
+    let attempts = connect_once_a_slot_is_free(&daemon.operator_socket_path());
+    drop(slot_holders);
     let refusals = daemon
         .audit_events()
         .into_iter()
         .filter(|event| event.action.as_deref() == Some("operator_store_unlock_refused"))
         .count();
     assert_eq!(
-        refusals, 2,
-        "a connection whose writes fail dispatches no further requests"
+        refusals, 1,
+        "a connection whose writes fail dispatches no further requests \
+         (a slot freed after {attempts} attempts)"
     );
 }
 

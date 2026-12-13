@@ -10,6 +10,22 @@ use tokio::task::JoinHandle;
 
 use super::{MAX_OUTSTANDING_STATEMENTS, lock_or_recover};
 
+/// Runs `work` as a task of its own and waits for it.
+///
+/// The work runs to its end even when the caller is aborted while waiting —
+/// a connection task is aborted when its peer leaves or the daemon stops —
+/// because a task that is dropped at its next await point cannot finish what
+/// it started. It is for work whose later steps (an audit row, a rollback)
+/// must not be skipped once an earlier step changed state.
+pub(super) async fn run_to_completion<T>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+{
+    tokio::spawn(work).await
+}
+
 /// The tasks serving operator connections, mirroring the agent side's
 /// registry: handles of ended connections are dropped when the next one is
 /// remembered.

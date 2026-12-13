@@ -3,7 +3,7 @@
 
 use secrecy::SecretString;
 
-use crate::operator::profile_copy::PublishedBatch;
+use crate::operator::profile_copy::{PublishedBatch, copy_failure_message};
 use crate::store::{Argon2Params, Passphrase, SecretStoreHandle, Store, StoreError};
 
 const PASSPHRASE: &[u8] = b"a passphrase for the copy tests";
@@ -58,4 +58,34 @@ fn a_batch_whose_profile_was_saved_stays() {
     PublishedBatch::new(&handle, "copy-2".to_string()).keep();
 
     assert!(handle.get("copy-2", "password").is_ok());
+}
+
+#[test]
+fn a_copy_undone_cleanly_is_reported_as_not_carried_out() {
+    let message = copy_failure_message("the audit row was not written", &[], "0190-copy");
+
+    assert!(
+        message.contains("the audit row was not written"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("0190-copy"),
+        "a clean rollback leaves no copy to name: {message}"
+    );
+}
+
+#[test]
+fn a_copy_whose_cleanup_failed_names_the_residual_profile_and_what_stayed() {
+    let message = copy_failure_message(
+        "the audit row was not written",
+        &["the profile row: disk full".to_string()],
+        "0190-copy",
+    );
+
+    assert!(message.contains("0190-copy"), "{message}");
+    assert!(message.contains("the profile row: disk full"), "{message}");
+    assert!(
+        message.contains("could not be fully undone"),
+        "the operator learns the copy may remain: {message}"
+    );
 }

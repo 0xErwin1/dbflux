@@ -110,14 +110,17 @@ database over verified TLS, or is not served.
 - PostgreSQL, MySQL and MariaDB profiles get `egress_tls = "true"` in their
   connection settings, whatever the profile said, so the driver refuses every mode
   that does not verify the server (`verify-full` for PostgreSQL), naming the mode.
-  A profile that never set an SSL mode is refused as `prefer`.
+  A profile that never set an SSL mode is refused as `prefer`. The daemon also
+  removes `egress_tunnel_loopback` from these profiles: the exception below is not
+  a way around verification for a driver that has the gate.
 - Every other driver is unavailable: a copy is refused, and a session on a loaded
   profile is refused, with `driver_unavailable` naming the driver.
 - **Loopback exception.** A profile of another driver is served only when all of
   these hold: it reaches its database through an SSH tunnel; it sets
   `egress_tunnel_loopback = "true"` in its connection settings; and the one
   `host:port` the driver dials is the bastion's own loopback (`127.0.0.1`, `::1`
-  or `localhost`). A URI (`use_uri`), a MongoDB host list or `mongodb+srv`, and
+  or `localhost`), with no value ref on `host` that could replace it before the
+  driver dials. A URI (`use_uri`), a MongoDB host list or `mongodb+srv`, and
   every driver that does not reach a host through a tunnel are refused, because
   they can dial addresses outside the tunnel. **Redis is never eligible**: a
   tunnelled connect probes the server's topology and, on a cluster, dials the node
@@ -150,15 +153,23 @@ that is refused for reads with `read_only_unenforceable`, naming the driver.
 | `audit_unavailable` | The action's audit row could not be written within 6 s. |
 
 Requests are limited per uid with a token bucket of 100 requests that refills at
-50 per second.
+50 per second. Cancelling a statement draws on a bucket of its own, 10 cancels
+refilling at 5 per second, so a uid that spent its request allowance can still stop
+the statement it is running. The wait a `rate_limited` reply advertises is rounded
+up to a whole millisecond, so a retry after it finds a token.
 
 Copy, unlock, approve and reject are audited or they do not stand, each in its own
 order. An unlock verifies the passphrase, writes its audit row, and only then
 installs the store's keys, so a row that cannot be written leaves the store as it
 was. A copy publishes its store entries and profile row first, then writes its audit
 row within the bound, and is undone (entries and row removed, nothing registered)
-when the row cannot be written. An approval or rejection cannot be taken back, so
+when the row cannot be written. A rollback that itself fails says so in the reply,
+names the copied profile's id and what remained, because that copy can come back
+at the next start. The whole copy, its audit row and its rollback run to their end
+even if the connection that asked for it goes away meanwhile. An approval or rejection cannot be taken back, so
 when its row cannot be written the reply is `audit_unavailable` and says the
 decision was applied but not audited. A copy refused because the store is locked or missing is audited like any
-other refusal. Shutdown aborts statement tasks, and a copy interrupted between the
+other refusal. A statement that
+started is audited even if its connection ends while it runs: the connection's end
+sends the driver's own cancel, but never drops the row. A copy interrupted between the
 store batch and the profile save removes the batch.

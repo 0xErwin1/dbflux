@@ -2,6 +2,7 @@
 //! resolution path, which is the store and nothing else.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dbflux_core::{
@@ -14,7 +15,7 @@ use secrecy::SecretString;
 
 use super::ChannelError;
 use super::copy::SSH_SECRET_ENTRY;
-use crate::store::{SecretStoreHandle, StoreError, StoreStatus};
+use crate::store::{SecretStoreHandle, StoreError, StoreSecretProvider};
 
 /// Connects one remote profile for an operator session.
 pub(super) async fn connect_profile(
@@ -65,6 +66,11 @@ async fn resolve_values(
     for provider in state.secret_provider_registry.values() {
         resolver.register_secret_provider(Arc::clone(provider));
     }
+    let lock_observed = Arc::new(AtomicBool::new(false));
+    resolver.register_secret_provider(Arc::new(StoreSecretProvider::observing_lock(
+        store.clone(),
+        Arc::clone(&lock_observed),
+    )));
     let context = ResolveContext {
         credentials: None,
         auth_session: None,
@@ -73,10 +79,12 @@ async fn resolve_values(
     match resolve_profile_values(profile, &resolver, &context).await {
         Ok(resolved) => Ok(resolved),
         Err(error) => {
-            // The classification is the store's own state, never the text of
-            // the failure: a field or entry named like the lock's marker is
-            // only a name inside a message, and cannot change the code.
-            let code = if lock_is_the_cause(store, profile) {
+            // The classification is what the store itself refused with while
+            // this resolution ran, never the text of the failure and never the
+            // store's status afterwards: another connection may have unlocked
+            // it meanwhile, and a field or entry named like the lock's marker
+            // is only a name inside a message.
+            let code = if lock_observed.load(Ordering::SeqCst) {
                 error_code::SECRETS_LOCKED
             } else {
                 error_code::INTERNAL
@@ -87,18 +95,6 @@ async fn resolve_values(
             ))
         }
     }
-}
-
-/// Whether a failed value resolution is the store's lock: the profile reads
-/// from the store and the store cannot resolve right now (locked, missing, or
-/// replaced under its keys). A typed fact about the store and the profile's
-/// refs, not a reading of any message.
-fn lock_is_the_cause(store: &SecretStoreHandle, profile: &ConnectionProfile) -> bool {
-    let reads_the_store = profile.value_refs.values().any(|value_ref| {
-        matches!(value_ref, dbflux_core::ValueRef::Secret { provider, .. }
-            if provider == crate::store::STORE_PROVIDER_ID)
-    });
-    reads_the_store && store.status() != StoreStatus::Unlocked
 }
 
 /// An inline SSH tunnel that authenticates with a password keeps that
