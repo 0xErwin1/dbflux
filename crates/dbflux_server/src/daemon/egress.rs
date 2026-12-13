@@ -106,7 +106,11 @@ fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {
         .as_ref()
         .and_then(|settings| settings.get(key))
         .is_some_and(|value| value == "true");
+    // A value ref on the host replaces it before the driver dials, so the
+    // host the profile names is not the one that is dialed.
+    let host_is_resolved = profile.value_refs.contains_key("host");
     requested
+        && !host_is_resolved
         && profile.config.ssh_tunnel().is_some()
         && dials_only_the_bastion_loopback(&profile.config)
 }
@@ -129,10 +133,16 @@ fn is_bastion_loopback(host: &str) -> bool {
 pub(crate) fn harden_profile(profile: &mut ConnectionProfile) -> Result<(), EgressRefusal> {
     check_available(profile)?;
     if let Some(key) = strict_setting_of(&profile.driver_id()) {
-        profile
+        let settings = profile
             .connection_settings
-            .get_or_insert_with(FormValues::new)
-            .insert(key.to_string(), "true".to_string());
+            .get_or_insert_with(FormValues::new);
+        settings.insert(key.to_string(), "true".to_string());
+        // The exception is for drivers without a gate. A gated driver carries
+        // its own waiver behind the same key, which would let it connect
+        // without verifying the server.
+        if let Some(waiver) = loopback_exception_setting() {
+            settings.remove(waiver);
+        }
     }
     Ok(())
 }

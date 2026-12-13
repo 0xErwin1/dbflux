@@ -5,6 +5,8 @@
 //! run that is refused — that nothing was created: no socket in the development
 //! directory and no contact with `dbflux.db`.
 
+// The egress rules name the PostgreSQL driver's own setting keys.
+#[cfg(feature = "postgres")]
 mod egress;
 
 use std::fs;

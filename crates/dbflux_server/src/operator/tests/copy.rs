@@ -373,12 +373,13 @@ fn a_store_locator_naming_another_profile_is_refused_like_every_stored_reference
     // as `secrets`, which the daemon binds to the new id itself. A reference
     // that arrives already pointing at the store — at another profile's
     // entries, or at the copied profile's own source id — is refused.
-    let other_profile = Uuid::new_v4();
-    for locator in [
-        format!("{other_profile}/password"),
-        format!("{}/password", postgres_profile().id),
-    ] {
+    for names_its_own_id in [false, true] {
         let mut profile = postgres_profile();
+        let locator = if names_its_own_id {
+            format!("{}/password", profile.id)
+        } else {
+            format!("{}/password", Uuid::new_v4())
+        };
         profile.value_refs.insert(
             "password".to_string(),
             ValueRef::Secret {

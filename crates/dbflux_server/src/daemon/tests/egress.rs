@@ -1,7 +1,9 @@
 //! The daemon's strict egress rules (C1', F3): which profiles are served and
 //! what each one is hardened with.
 
-use dbflux_core::{ConnectionProfile, DbConfig, FormValues, SshAuthMethod, SshTunnelConfig};
+use dbflux_core::{
+    ConnectionProfile, DbConfig, FormValues, SshAuthMethod, SshTunnelConfig, ValueRef,
+};
 
 use crate::daemon::egress::{check_available, harden_profile};
 
@@ -123,18 +125,87 @@ fn the_bastion_loopback_exception_is_taken_only_when_requested_and_shaped_for_it
         );
     }
 
-    // Each missing part leaves the refusal in force.
+    // Each missing part leaves the refusal in force, starting from the
+    // fixture that is accepted and changing only that part.
+    let mut without_flag = mongodb("127.0.0.1", false, None);
+    without_flag.connection_settings = None;
     assert!(
-        check_available(&redis("127.0.0.1", true, false)).is_err(),
+        check_available(&without_flag).is_err(),
         "no flag: never taken by accident"
     );
+
+    let mut without_tunnel = mongodb("127.0.0.1", false, None);
+    if let DbConfig::MongoDB { ssh_tunnel, .. } = &mut without_tunnel.config {
+        *ssh_tunnel = None;
+    }
     assert!(
-        check_available(&redis("127.0.0.1", false, true)).is_err(),
+        check_available(&without_tunnel).is_err(),
         "no tunnel: the loopback would be the daemon's own"
     );
+
     assert!(
-        check_available(&redis("cache.example.com", true, true)).is_err(),
+        check_available(&mongodb("docs.example.com", false, None)).is_err(),
         "a target past the bastion is a network hop"
+    );
+
+    let mut flag_not_true = mongodb("127.0.0.1", false, None);
+    flag_not_true.connection_settings = Some(FormValues::from([(
+        EXCEPTION_KEY.to_string(),
+        "false".to_string(),
+    )]));
+    assert!(
+        check_available(&flag_not_true).is_err(),
+        "only 'true' requests the exception"
+    );
+
+    // Redis stays refused whatever it sets.
+    assert!(check_available(&redis("127.0.0.1", true, true)).is_err());
+}
+
+#[test]
+fn the_loopback_exception_is_refused_when_value_resolution_can_replace_the_host() {
+    let mut profile = mongodb("127.0.0.1", false, None);
+    assert!(check_available(&profile).is_ok());
+
+    profile
+        .value_refs
+        .insert("host".to_string(), ValueRef::literal("docs.example.com"));
+
+    assert!(
+        check_available(&profile).is_err(),
+        "the host the driver dials is not the one the profile names"
+    );
+}
+
+#[test]
+fn a_value_ref_that_leaves_the_host_alone_keeps_the_exception() {
+    let mut profile = mongodb("127.0.0.1", false, None);
+    profile
+        .value_refs
+        .insert("user".to_string(), ValueRef::literal("app"));
+
+    assert!(check_available(&profile).is_ok());
+}
+
+#[test]
+fn a_strict_gated_driver_never_keeps_the_drivers_own_loopback_waiver() {
+    let mut profile = postgres("127.0.0.1");
+    if let DbConfig::Postgres { ssh_tunnel, .. } = &mut profile.config {
+        *ssh_tunnel = Some(tunnel());
+    }
+    profile.connection_settings = Some(FormValues::from([(
+        EXCEPTION_KEY.to_string(),
+        "true".to_string(),
+    )]));
+
+    harden_profile(&mut profile).expect("a postgres profile is served");
+
+    let settings = profile.connection_settings.as_ref().expect("settings");
+    assert_eq!(settings.get(STRICT_KEY).map(String::as_str), Some("true"));
+    assert_eq!(
+        settings.get(EXCEPTION_KEY),
+        None,
+        "the daemon's exception is for drivers without a gate; the gate's own waiver is off"
     );
 }
 
