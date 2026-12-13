@@ -528,6 +528,14 @@ impl ActiveSettingsSection {
     }
 }
 
+#[cfg(test)]
+impl SettingsCoordinator {
+    /// The section the window shows, for tests outside this module.
+    pub(crate) fn shown_section(&self) -> SettingsSectionId {
+        self.active_section
+    }
+}
+
 pub struct SettingsCoordinator {
     app_state: Entity<AppStateEntity>,
     sidebar_tree: TreeNav,

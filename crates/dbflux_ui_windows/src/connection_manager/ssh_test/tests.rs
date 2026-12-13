@@ -618,3 +618,74 @@ fn the_host_key_refusal_detector_ignores_other_ssh_errors() {
         );
     }
 }
+
+/// The Settings windows currently open, with the section each shows.
+fn open_settings_windows(
+    window: &mut VisualTestContext,
+) -> Vec<crate::settings::SettingsSectionId> {
+    window.update(|_, cx| {
+        let handles: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<gpui_component::Root>())
+            .collect();
+
+        handles
+            .into_iter()
+            .filter_map(|handle| {
+                handle
+                    .read_with(cx, |root, cx| {
+                        root.view()
+                            .clone()
+                            .downcast::<crate::settings::SettingsCoordinator>()
+                            .ok()
+                            .map(|coordinator| coordinator.read(cx).shown_section())
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .collect()
+    })
+}
+
+/// Open Settings from the changed-key banner opens a Settings window at the
+/// SSH tunnels page, and does so again after that window was closed with the
+/// footer's Close.
+#[gpui::test]
+fn open_settings_reopens_the_settings_window_after_it_was_closed(cx: &mut TestAppContext) {
+    let (manager, window) = open_inline_ssh_form(cx, "127.0.0.1", "22");
+
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| manager.open_ssh_host_keys_settings(cx));
+    });
+    window.run_until_parked();
+    assert_eq!(
+        open_settings_windows(window),
+        vec![crate::settings::SettingsSectionId::SshTunnels],
+        "the first Open Settings opens a Settings window"
+    );
+
+    let handle = window
+        .update(|_, cx| manager.read(cx).app_state.read(cx).settings_window)
+        .expect("the opened Settings window is recorded");
+    window.update(|_, cx| {
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("close the Settings window as settings-close does");
+    });
+    window.run_until_parked();
+    assert!(
+        open_settings_windows(window).is_empty(),
+        "the Close removed the Settings window"
+    );
+
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| manager.open_ssh_host_keys_settings(cx));
+    });
+    window.run_until_parked();
+    assert_eq!(
+        open_settings_windows(window),
+        vec![crate::settings::SettingsSectionId::SshTunnels],
+        "Open Settings after a Close opens a new Settings window"
+    );
+}
