@@ -1373,7 +1373,7 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
         presented: "SHA256:8Yb2sKd0pRzVn6mQf4tLx1uHj7cWgEi3aT9oNs5rBdPk".to_string(),
     };
 
-    for width in [700.0_f32, 1500.0] {
+    for width in [700.0_f32, 1320.0, 1908.0] {
         for (status, refusal, spanning, others) in [
             (
                 SshTestStatus::UnknownHostKey,
@@ -1393,7 +1393,14 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
                     "ssh-host-key-presented",
                     "ssh-host-key-callout",
                 ],
-                vec!["ssh-host-key-banner-head", "ssh-host-key-chip"],
+                vec![
+                    "ssh-host-key-fill",
+                    "ssh-host-key-title",
+                    "ssh-host-key-body",
+                    "ssh-host-key-mismatch",
+                    "ssh-host-key-banner-head",
+                    "ssh-host-key-chip",
+                ],
             ),
         ] {
             with_ssh_section_harness(cx, |_app_state, section, window| {
@@ -1417,6 +1424,12 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
                         "{id} {child:?} must lie inside the banner {banner:?} at {width}px"
                     );
                 }
+                let fill = rect(window, "ssh-host-key-fill");
+                assert!(
+                    (fill.size.height - banner.size.height).abs() < px(1.)
+                        && (fill.size.width - banner.size.width).abs() < px(1.),
+                    "the fill {fill:?} must wrap the banner {banner:?} at {width}px"
+                );
                 for id in &spanning {
                     let child = rect(window, id);
                     assert!(

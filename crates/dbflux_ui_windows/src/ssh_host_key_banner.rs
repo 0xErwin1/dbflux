@@ -119,10 +119,10 @@ pub(crate) fn changed_host_key_banner(
                     ))
                     .danger(),
                 )
-                .child(Badge::new(
+                .child(div().id("ssh-host-key-mismatch").child(Badge::new(
                     dbflux_i18n::t!("settings.ssh_tunnels.host_key.mismatch"),
                     BadgeTone::Danger,
-                )),
+                ))),
         )
         .child(fingerprint_block(
             "ssh-host-key-presented",
@@ -196,9 +196,11 @@ fn host_key_banner_shell(
                 .color(accent),
         )
         .child(
-            Text::body(title)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ChromeColors::strong(theme)),
+            div().id("ssh-host-key-title").child(
+                Text::body(title)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ChromeColors::strong(theme)),
+            ),
         )
         .child(div().flex_1())
         .child(
@@ -221,9 +223,17 @@ fn host_key_banner_shell(
         .py(Feedback::BANNER_PADDING_Y)
         .px(Feedback::BANNER_PADDING_X)
         .child(
-            Chamfer::new(ChamferCut::INPUT)
-                .fill(field)
-                .left_edge(accent, Feedback::BANNER_STRIPE),
+            div()
+                .id("ssh-host-key-fill")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .child(
+                    Chamfer::new(ChamferCut::INPUT)
+                        .fill(field)
+                        .left_edge(accent, Feedback::BANNER_STRIPE),
+                ),
         )
         .child(head)
         .child(
@@ -233,7 +243,7 @@ fn host_key_banner_shell(
                 .flex()
                 .flex_col()
                 .gap(Spacing::XS)
-                .child(Text::body(body))
+                .child(div().id("ssh-host-key-body").child(Text::body(body)))
                 .child(content),
         )
 }
