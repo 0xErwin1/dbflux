@@ -1339,6 +1339,35 @@ impl PtyPair {
 }
 
 #[cfg(target_os = "linux")]
+fn wait_until_canonical_mode_is_off(file_descriptor: i32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        #[expect(
+            unsafe_code,
+            reason = "libc FFI: `tcgetattr` fills the termios struct this test owns for the \
+                      pty slave descriptor it holds; its result is checked"
+        )]
+        let canonical = unsafe {
+            let mut settings: libc::termios = std::mem::zeroed();
+            assert_eq!(
+                libc::tcgetattr(file_descriptor, &mut settings),
+                0,
+                "read the slave's terminal settings"
+            );
+            settings.c_lflag & libc::ICANON != 0
+        };
+        if !canonical {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader never left canonical mode"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
     let pty = PtyPair::open();
@@ -1346,7 +1375,8 @@ fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
     let (start_typer, typer_may_start) = std::sync::mpsc::channel::<()>();
     let master = pty.master.try_clone().expect("clone the master side");
     let typer = std::thread::spawn(move || {
-        // The reader must be parked on the slave before anything is typed.
+        // Released only once the slave has left canonical mode: bytes typed
+        // earlier would meet the 4096-byte line buffer.
         typer_may_start.recv().expect("the reader is listening");
         use std::io::Write;
         let mut master = master;
@@ -1363,7 +1393,6 @@ fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
     let (secret_sent, secret_ready) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
     let slave = pty.slave.try_clone().expect("clone the slave side");
     let reader = std::thread::spawn(move || {
-        start_typer.send(()).expect("the typer is waiting");
         let read = super::tty::read_sensitive_line_from(slave.as_raw_fd());
         secret_sent
             .send(
@@ -1372,6 +1401,9 @@ fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
             )
             .expect("the test is listening");
     });
+
+    wait_until_canonical_mode_is_off(pty.slave.as_raw_fd());
+    start_typer.send(()).expect("the typer is waiting");
 
     let secret = secret_ready
         .recv_timeout(Duration::from_secs(10))
@@ -1925,7 +1957,10 @@ fn a_file_rolled_back_under_a_live_handle_is_not_reported_current() {
         .expect_err("the rolled-back secret must not resolve");
     let message = super::secrets_locked_message(&error)
         .unwrap_or_else(|| panic!("a rollback answers secrets_locked, got {error:?}"));
-    assert!(message.contains("older"), "{message}");
+    assert!(
+        message.contains("older"),
+        "the rollback message names an older copy"
+    );
 
     let error = handle
         .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
