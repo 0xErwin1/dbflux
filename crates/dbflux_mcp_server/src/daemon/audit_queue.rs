@@ -42,7 +42,7 @@ pub(crate) enum Enqueued {
     /// The queue was full: the row was dropped and logged.
     Dropped,
     /// No writer is running: the caller owns the row and must write it itself.
-    NoWriter(AuditJob),
+    NoWriter(Box<AuditJob>),
 }
 
 /// The sending side of the accept loop's audit rows.
@@ -63,7 +63,7 @@ impl AuditQueue {
     pub(crate) fn enqueue(&self, job: AuditJob) -> Enqueued {
         let sender = self.lock().clone();
         let Some(sender) = sender else {
-            return Enqueued::NoWriter(job);
+            return Enqueued::NoWriter(Box::new(job));
         };
         match sender.try_send(job) {
             Ok(()) => Enqueued::Queued,
@@ -74,7 +74,7 @@ impl AuditQueue {
                 );
                 Enqueued::Dropped
             }
-            Err(TrySendError::Closed(job)) => Enqueued::NoWriter(job),
+            Err(TrySendError::Closed(job)) => Enqueued::NoWriter(Box::new(job)),
         }
     }
 
