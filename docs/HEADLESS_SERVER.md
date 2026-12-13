@@ -62,18 +62,23 @@ operator socket, and refuses to start on a configuration it cannot make safe.
 
 ### Startup refusals
 
-The daemon exits before binding or opening anything when:
+The daemon refuses to start, and exits with the reason, at these points:
 
-- it runs as uid 0, or the operator uid is 0 or the daemon's own uid;
-- `agents_gid` and `operator_gid` are the same group, so a member of one socket's
-  group could reach both;
-- the unit passed no agent or no operator socket descriptor, or `LISTEN_FDS` is
-  anything but a plain decimal (no sign, no padding);
-- an RPC auth provider or secret provider is enabled in the daemon's database.
+- **Before anything is bound or opened**, while it reads its configuration and the
+  unit's environment: it runs as uid 0, or the operator uid is 0 or the daemon's
+  own uid; `agents_gid` and `operator_gid` are the same group, so a member of one
+  socket's group could reach both; `LISTEN_FDS` is anything but a plain decimal
+  (no sign, no padding).
+- **While binding or adopting the sockets**: the unit passed no agent or no
+  operator socket descriptor, or a socket's directory, owner or group is wrong.
+- **After the sockets are bound or adopted, while it opens its storage**: an RPC
+  auth provider or secret provider is enabled in the daemon's database, and the
+  unit provides `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` while the
+  configuration does not declare `auto_unlock` (below). A development run removes
+  the sockets it bound when it refuses here; an adopted socket stays the unit's.
   Daemon mode resolves values through the encrypted store only, so disable or
-  remove the service first; disabled services and RPC drivers do not stop it;
-- the unit provides `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` and the
-  configuration does not declare `auto_unlock` (below).
+  remove an RPC provider service first; disabled services and RPC drivers do not
+  stop the daemon.
 
 ### Unlocking the store
 
@@ -112,10 +117,12 @@ database over verified TLS, or is not served.
   these hold: it reaches its database through an SSH tunnel; it sets
   `egress_tunnel_loopback = "true"` in its connection settings; and the one
   `host:port` the driver dials is the bastion's own loopback (`127.0.0.1`, `::1`
-  or `localhost`). A URI (`use_uri`), a Redis cluster or sentinel topology or any
-  `additional_nodes`, a MongoDB host list or `mongodb+srv`, and every driver that
-  does not reach a host through a tunnel are refused, because they can dial
-  addresses outside the tunnel.
+  or `localhost`). A URI (`use_uri`), a MongoDB host list or `mongodb+srv`, and
+  every driver that does not reach a host through a tunnel are refused, because
+  they can dial addresses outside the tunnel. **Redis is never eligible**: a
+  tunnelled connect probes the server's topology and, on a cluster, dials the node
+  addresses the server advertises, outside the tunnel, and the profile cannot prove
+  what the server will advertise.
 
 ### Operator statements
 
@@ -145,10 +152,13 @@ that is refused for reads with `read_only_unenforceable`, naming the driver.
 Requests are limited per uid with a token bucket of 100 requests that refills at
 50 per second.
 
-Copy, unlock, approve and reject are audited or they do not stand. A copy and an
-unlock write their row first and are undone, or never applied, when it cannot be
-written. An approval or rejection cannot be taken back, so when its row cannot be
-written the reply is `audit_unavailable` and says the decision was applied but not
-audited. A copy refused because the store is locked or missing is audited like any
+Copy, unlock, approve and reject are audited or they do not stand, each in its own
+order. An unlock verifies the passphrase, writes its audit row, and only then
+installs the store's keys, so a row that cannot be written leaves the store as it
+was. A copy publishes its store entries and profile row first, then writes its audit
+row within the bound, and is undone (entries and row removed, nothing registered)
+when the row cannot be written. An approval or rejection cannot be taken back, so
+when its row cannot be written the reply is `audit_unavailable` and says the
+decision was applied but not audited. A copy refused because the store is locked or missing is audited like any
 other refusal. Shutdown aborts statement tasks, and a copy interrupted between the
 store batch and the profile save removes the batch.

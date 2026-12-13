@@ -1142,20 +1142,30 @@ fn a_copied_profile_through_a_bastion_loopback_with_the_exception_flag_is_served
     let scratch = tempfile::tempdir().expect("the store's directory");
     let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
 
-    let mut profile = desktop_redis();
-    if let dbflux_core::DbConfig::Redis {
-        host, ssh_tunnel, ..
-    } = &mut profile.config
-    {
-        *host = "127.0.0.1".to_string();
-        *ssh_tunnel = Some(dbflux_core::SshTunnelConfig {
-            host: "bastion.example.com".to_string(),
-            port: 22,
-            user: "op".to_string(),
-            auth_method: dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
-            ssh_config_host: None,
-        });
-    }
+    let mut profile = dbflux_core::ConnectionProfile::new(
+        "docs",
+        dbflux_core::DbConfig::MongoDB {
+            use_uri: false,
+            uri: None,
+            host: "127.0.0.1".to_string(),
+            port: 27017,
+            user: None,
+            database: None,
+            auth_database: None,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: Some(dbflux_core::SshTunnelConfig {
+                host: "bastion.example.com".to_string(),
+                port: 22,
+                user: "op".to_string(),
+                auth_method: dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
+                ssh_config_host: None,
+            }),
+            ssh_tunnel_profile_id: None,
+        },
+    );
 
     // Without the explicit flag the shape alone is not enough.
     let (answer, raw) = copy(&mut client, &profile);

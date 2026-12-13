@@ -118,7 +118,7 @@ fn the_bastion_loopback_exception_is_taken_only_when_requested_and_shaped_for_it
     // Requested, through a tunnel, to the bastion's own loopback: allowed.
     for host in ["127.0.0.1", "::1", "localhost", "LOCALHOST"] {
         assert!(
-            check_available(&redis(host, true, true)).is_ok(),
+            check_available(&mongodb(host, false, None)).is_ok(),
             "{host} through a tunnel with the flag is the exception"
         );
     }
@@ -170,12 +170,6 @@ fn the_loopback_exception_is_refused_for_a_topology_that_dials_other_nodes() {
         *uri = Some("redis://127.0.0.1:6379".to_string());
     }
     assert!(check_available(&by_uri).is_err(), "a URI can name any host");
-
-    let mut standalone = redis("127.0.0.1", true, true);
-    if let DbConfig::Redis { topology, .. } = &mut standalone.config {
-        *topology = Some("standalone".to_string());
-    }
-    assert!(check_available(&standalone).is_ok());
 }
 
 fn mongodb(host: &str, use_uri: bool, uri: Option<&str>) -> ConnectionProfile {
@@ -241,4 +235,29 @@ fn the_loopback_exception_is_refused_for_a_uri_that_can_name_other_hosts() {
         ssh_tunnel_profile_id: None,
     };
     assert!(check_available(&profile).is_err());
+}
+
+#[test]
+fn redis_is_never_eligible_for_the_loopback_exception() {
+    // The tunnelled connect probes the server's topology and, on a cluster,
+    // dials the node addresses the server advertises, outside the tunnel; the
+    // profile cannot prove what the server will advertise.
+    for topology in [None, Some("standalone"), Some("cluster"), Some("sentinel")] {
+        let mut profile = redis("127.0.0.1", true, true);
+        if let DbConfig::Redis { topology: t, .. } = &mut profile.config {
+            *t = topology.map(str::to_string);
+        }
+        assert!(check_available(&profile).is_err(), "{topology:?}");
+    }
+}
+
+#[test]
+fn a_redis_topology_alone_refuses_the_loopback_exception() {
+    for topology in ["cluster", "sentinel"] {
+        let mut profile = redis("127.0.0.1", true, true);
+        if let DbConfig::Redis { topology: t, .. } = &mut profile.config {
+            *t = Some(topology.to_string());
+        }
+        assert!(check_available(&profile).is_err(), "{topology}");
+    }
 }
