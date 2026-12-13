@@ -250,3 +250,31 @@ fn purge_reports_the_expired_rows_it_held_back() {
         "the old row behind the future-dated one"
     );
 }
+
+#[test]
+fn the_anchor_event_actions_are_reserved_for_purge_and_clear() {
+    let (service, _path) = service_with_rows("chain-service-reserved.sqlite", 2);
+
+    for action in ["system_audit_purge", "system_audit_clear"] {
+        let forged = EventRecord::new(
+            1_000,
+            EventSeverity::Info,
+            EventCategory::System,
+            EventOutcome::Success,
+        )
+        .with_action(action)
+        .with_summary("forged anchor event")
+        .with_details_json(r#"{"anchor_seq":1,"anchor_hash":"00","deleted":0}"#);
+
+        let refused = service.record(forged).expect_err("the action is reserved");
+        assert!(
+            refused.to_string().contains("reserved"),
+            "the error names the reason: {refused}"
+        );
+    }
+
+    let verified = service
+        .verify_chain(None)
+        .expect("the chain still verifies");
+    assert_eq!(verified.last_seq, Some(2), "nothing was appended");
+}

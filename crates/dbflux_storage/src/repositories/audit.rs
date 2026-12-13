@@ -463,6 +463,8 @@ impl AuditRepository {
         &self,
         event: AppendAuditEventExtended<'_>,
     ) -> Result<AuditEventDto, RepositoryError> {
+        refuse_reserved_action(event.action)?;
+
         let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
             source: rusqlite::Error::InvalidParameterName(e.to_string()),
         })?;
@@ -762,6 +764,8 @@ impl AuditRepository {
     ) -> Result<Option<i64>, RepositoryError> {
         use std::sync::TryLockError;
 
+        refuse_reserved_action(event.action)?;
+
         // Arc<Mutex<T>>::try_lock returns Result<MutexGuard<'_, T>, TryLockError<MutexGuard<'_, T>>>
         match self.conn.try_lock() {
             Ok(mut conn) => {
@@ -782,6 +786,26 @@ impl AuditRepository {
                 Ok(None)
             }
         }
+    }
+}
+
+/// Refuses the actions only a purge or clear may write.
+///
+/// `system_audit_purge` and `system_audit_clear` events back the chain
+/// anchor; one recorded through the public append path would make
+/// verification report a break.
+pub fn refuse_reserved_action(action: Option<&str>) -> Result<(), RepositoryError> {
+    use dbflux_core::observability::actions::{SYSTEM_AUDIT_CLEAR, SYSTEM_AUDIT_PURGE};
+
+    match action {
+        Some(name)
+            if name == SYSTEM_AUDIT_PURGE.as_str() || name == SYSTEM_AUDIT_CLEAR.as_str() =>
+        {
+            Err(RepositoryError::Validation(format!(
+                "action `{name}` is reserved: only a purge or clear of the audit log may record it"
+            )))
+        }
+        _ => Ok(()),
     }
 }
 

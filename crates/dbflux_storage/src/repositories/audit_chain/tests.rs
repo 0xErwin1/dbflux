@@ -827,3 +827,24 @@ fn an_integer_and_the_same_digits_as_text_encode_differently() {
 
     assert_ne!(integer, text);
 }
+
+#[test]
+fn the_public_append_refuses_the_reserved_anchor_event_actions() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 1);
+
+    for action in ["system_audit_purge", "system_audit_clear"] {
+        let mut forged = event(2_000, "forged");
+        forged.action = Some(action);
+
+        let refused = fixture.repo.append_extended(forged.clone());
+        assert!(
+            matches!(&refused, Err(crate::error::RepositoryError::Validation(reason)) if reason.contains("reserved")),
+            "{refused:?}"
+        );
+        assert!(fixture.repo.try_record_panic(forged, "panic").is_err());
+    }
+
+    assert_eq!(fixture.repo.count().expect("count"), 1);
+    fixture.repo.verify_chain(None).expect("still verifies");
+}

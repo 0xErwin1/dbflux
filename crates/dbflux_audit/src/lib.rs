@@ -389,9 +389,13 @@ impl AuditService {
     ///
     /// # Errors
     ///
-    /// Returns `EventSinkError::MissingRequiredField` if a required field is absent.
+    /// Returns `EventSinkError::MissingRequiredField` if a required field is absent,
+    /// and a validation error for the actions reserved for the purge and clear
+    /// anchor events (`system_audit_purge`, `system_audit_clear`).
     pub fn validate_event(event: &EventRecord) -> Result<(), AuditError> {
         use dbflux_core::observability::types::{EventActorType, EventCategory};
+
+        dbflux_storage::repositories::audit::refuse_reserved_action(Some(event.action.as_str()))?;
 
         // Universal required fields
         if !Self::has_required_text(Some(event.action.as_str())) {
