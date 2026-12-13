@@ -99,6 +99,39 @@ const CATEGORY_COLUMN: usize = 11;
 const ACTION_COLUMN: usize = 12;
 const DETAILS_COLUMN: usize = 22;
 
+// The indexes above name columns of `HASHED_COLUMNS`; reordering that list
+// without updating them must fail the build, not misread events.
+const _: () = assert!(names_column(CATEGORY_COLUMN, "category"));
+const _: () = assert!(names_column(ACTION_COLUMN, "action"));
+const _: () = assert!(names_column(DETAILS_COLUMN, "details_json"));
+
+const fn names_column(index: usize, name: &str) -> bool {
+    nth_column_is(&HASHED_COLUMNS, index, name.as_bytes())
+}
+
+const fn nth_column_is(columns: &[&str], index: usize, name: &[u8]) -> bool {
+    match columns {
+        [] => false,
+        [first, rest @ ..] => {
+            if index == 0 {
+                bytes_equal(first.as_bytes(), name)
+            } else {
+                nth_column_is(rest, index - 1, name)
+            }
+        }
+    }
+}
+
+const fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
+    match (left, right) {
+        ([], []) => true,
+        ([left_first, left_rest @ ..], [right_first, right_rest @ ..]) => {
+            *left_first == *right_first && bytes_equal(left_rest, right_rest)
+        }
+        _ => false,
+    }
+}
+
 struct Walk {
     expected_seq: i64,
     expected_prev: String,
@@ -143,7 +176,7 @@ fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), Ch
             Some(id),
             ChainBreakKind::Missing,
             format!(
-                "sequence {} is absent; row {id} carries {seq}; {OLDER_BUILD_HINT}",
+                "sequence {} is absent; row {id} carries {seq}; {MISSING_HINT}",
                 walk.expected_seq
             ),
         ));
@@ -186,6 +219,8 @@ fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), Ch
 
 const OLDER_BUILD_HINT: &str =
     "an older DBFlux build may have written to this log; see Downgrades in docs/AUDIT.md";
+
+const MISSING_HINT: &str = "rows were deleted outside a recorded purge, or an older DBFlux build purged this log; see Downgrades in docs/AUDIT.md";
 
 /// The anchor a purge or clear event names in its `details_json`.
 fn named_anchor(details: Option<&str>) -> Option<ChainHead> {
