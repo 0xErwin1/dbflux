@@ -452,7 +452,8 @@ impl fmt::Display for DaemonStartupError {
 }
 
 /// The messages are split by the part of the startup they refuse; `fmt` routes
-/// every variant to exactly one of these, so the catch-all arms are never taken.
+/// every variant to exactly one of these, so the catch-all arms are never taken; if a
+/// routing mistake reaches one, it prints the variant instead of nothing.
 impl DaemonStartupError {
     fn fmt_configuration(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -501,7 +502,7 @@ impl DaemonStartupError {
                 "agents_gid and operator_gid are both {gid}; the agent and operator sockets must \
                  have different groups, so the daemon refuses to start"
             ),
-            _ => Ok(()),
+            other => write!(formatter, "{other:?}"),
         }
     }
 
@@ -552,7 +553,7 @@ impl DaemonStartupError {
                 "operator_group (or operator_gid) is required: adoption must check the group the \
                  unit gave the operator socket instead of trusting the socket file"
             ),
-            _ => Ok(()),
+            other => write!(formatter, "{other:?}"),
         }
     }
 
@@ -593,7 +594,7 @@ impl DaemonStartupError {
                 AutoUnlock::PHYSICAL_TPM
             ),
             Self::StoreProviderConflict { message } => write!(formatter, "{message}"),
-            _ => Ok(()),
+            other => write!(formatter, "{other:?}"),
         }
     }
 }
