@@ -662,6 +662,9 @@ impl AuditRepository {
     ///
     /// `expected_head` is a head recorded earlier outside the database; only
     /// against it can a truncated tail be detected.
+    ///
+    /// A database file is verified on a connection of its own (WAL snapshot),
+    /// so appends through this repository do not wait for a long check.
     pub fn verify_chain(
         &self,
         expected_head: Option<&ChainHead>,
@@ -670,7 +673,39 @@ impl AuditRepository {
             source: rusqlite::Error::InvalidParameterName(e.to_string()),
         })?;
 
-        verify_chain_rows(&mut conn, expected_head)
+        let path = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from);
+
+        let Some(path) = path else {
+            return verify_chain_rows(&mut conn, expected_head);
+        };
+        drop(conn);
+
+        let mut reader = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(RepositoryError::from)?;
+        reader
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(RepositoryError::from)?;
+
+        verify_chain_rows(&mut reader, expected_head)
+    }
+
+    /// Counts the events whose timestamp is before `cutoff_ms`.
+    pub fn count_older_than(&self, cutoff_ms: i64) -> Result<i64, RepositoryError> {
+        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
+            source: rusqlite::Error::InvalidParameterName(e.to_string()),
+        })?;
+
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM aud_audit_events WHERE created_at_epoch_ms < ?1",
+            [cutoff_ms],
+            |row| row.get(0),
+        )?)
     }
 
     /// Updates the `log_capture_min_level` column on the singleton `cfg_audit_settings` row.
@@ -760,7 +795,21 @@ fn append_chained(
 
     audit_chain::prepare_append(&tx)?;
 
-    tx.execute(
+    let id = insert_event(&tx, event)?;
+
+    audit_chain::seal_row(&tx, id)?;
+    tx.commit()?;
+
+    Ok(id)
+}
+
+/// Inserts the event without chain columns and returns its id. Callers seal
+/// the row in the same transaction.
+pub(crate) fn insert_event(
+    conn: &Connection,
+    event: &AppendAuditEventExtended<'_>,
+) -> Result<i64, RepositoryError> {
+    conn.execute(
         r#"
         INSERT INTO aud_audit_events (
             actor_id, tool_id, decision, reason,
@@ -804,12 +853,7 @@ fn append_chained(
         ],
     )?;
 
-    let id = tx.last_insert_rowid();
-
-    audit_chain::seal_row(&tx, id)?;
-    tx.commit()?;
-
-    Ok(id)
+    Ok(conn.last_insert_rowid())
 }
 
 /// Column to group by in aggregate queries.
@@ -931,12 +975,12 @@ impl Repository for AuditRepository {
         ))
     }
 
-    fn delete(&self, id: &Self::Id) -> Result<(), RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
-        conn.execute("DELETE FROM aud_audit_events WHERE id = ?1", [id])?;
-        Ok(())
+    fn delete(&self, _id: &Self::Id) -> Result<(), RepositoryError> {
+        // A row removed on its own breaks the hash chain; retention purge and
+        // clear are the only deletions, and each records an anchor event.
+        Err(RepositoryError::Validation(
+            "audit rows are deleted only by purge or clear".to_string(),
+        ))
     }
 }
 

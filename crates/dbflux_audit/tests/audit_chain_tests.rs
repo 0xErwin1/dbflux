@@ -126,7 +126,7 @@ fn purge_by_retention_keeps_the_chain_verifiable() {
 
     let verified = service.verify_chain(None).expect("verifies after purge");
     assert_eq!(verified.anchor.seq, 3);
-    assert_eq!((verified.first_seq, verified.verified_rows), (Some(4), 1));
+    assert_eq!((verified.first_seq, verified.verified_rows), (Some(4), 3));
 
     let anchor_hash = query_column_at(
         &path,
@@ -141,7 +141,7 @@ fn purge_by_retention_keeps_the_chain_verifiable() {
         .expect("record after purge");
     assert_eq!(
         service.verify_chain(None).expect("verifies").last_seq,
-        Some(5)
+        Some(7)
     );
 }
 
@@ -230,4 +230,23 @@ fn recording_still_stores_a_fingerprint_instead_of_the_query() {
     assert!(!details.contains("SELECT secret"), "{details}");
     assert!(details.contains("FINGERPRINT"), "{details}");
     service.verify_chain(None).expect("verifies");
+}
+
+#[test]
+fn purge_reports_the_expired_rows_it_held_back() {
+    let (service, _path) = service_with_rows("chain-service-held-back.sqlite", 1);
+    service
+        .record(query_event(i64::MAX / 2, "future dated"))
+        .expect("record");
+    service
+        .record(query_event(2_000, "old, but behind it"))
+        .expect("record");
+
+    let stats = service.purge_old_events(1, 100).expect("purge");
+
+    assert_eq!(stats.deleted_count, 1);
+    assert_eq!(
+        stats.held_back, 1,
+        "the old row behind the future-dated one"
+    );
 }

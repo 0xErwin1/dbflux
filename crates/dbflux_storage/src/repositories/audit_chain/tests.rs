@@ -379,15 +379,16 @@ fn purge_moves_the_anchor_and_verification_starts_at_the_boundary() {
         boundary_hash[..]
     );
     assert_eq!(verified.first_seq, Some(3));
-    assert_eq!(verified.last_seq, Some(5));
-    assert_eq!(verified.verified_rows, 3);
+    assert_eq!(verified.last_seq, Some(6), "rows 3..=5 and the purge event");
+    assert_eq!(verified.verified_rows, 4);
+    assert_eq!(verified.anchor_event_seq, Some(6));
 
     fixture
         .repo
         .append_extended(event(9_000, "after purge"))
         .expect("append after purge");
     let verified = fixture.repo.verify_chain(None).expect("still verifies");
-    assert_eq!(verified.last_seq, Some(6));
+    assert_eq!(verified.last_seq, Some(7));
 }
 
 #[test]
@@ -423,8 +424,11 @@ fn purge_respects_its_batch_limit() {
     assert_eq!(fixture.repo.delete_older_than(10_000, 2).expect("purge"), 1);
 
     let verified = fixture.repo.verify_chain(None).expect("verifies");
-    assert_eq!((verified.anchor.seq, verified.verified_rows), (5, 0));
-    assert_eq!(verified.head, verified.anchor);
+    assert_eq!(
+        (verified.anchor.seq, verified.verified_rows),
+        (5, 3),
+        "one purge event per batch"
+    );
 }
 
 #[test]
@@ -552,4 +556,274 @@ fn concurrent_appenders_produce_one_linear_chain() {
         [SqlValue::Integer(total)],
         "no two rows share a predecessor"
     );
+}
+
+fn anchor_hash_of(path: &std::path::Path, seq: i64) -> String {
+    match query_column_at(
+        path,
+        &format!("SELECT row_hash FROM aud_audit_events WHERE chain_seq = {seq}"),
+        &[],
+    )
+    .expect("read hash")
+    .remove(0)
+    {
+        SqlValue::Text(hash) => hash,
+        other => panic!("row_hash is text, got {other:?}"),
+    }
+}
+
+fn set_anchor_sql(seq: i64, hash: &str) -> String {
+    format!(
+        "INSERT INTO aud_audit_chain_anchor (id, anchor_seq, anchor_hash, updated_at_epoch_ms)
+         VALUES (1, {seq}, '{hash}', 0)
+         ON CONFLICT(id) DO UPDATE SET anchor_seq = excluded.anchor_seq,
+                                       anchor_hash = excluded.anchor_hash"
+    )
+}
+
+#[test]
+fn an_anchor_moved_by_a_raw_write_is_reported_even_against_the_head() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 5);
+    let head = fixture.repo.chain_head().expect("head");
+    let hash = anchor_hash_of(&fixture.path, 3);
+
+    execute_batch_at(
+        &fixture.path,
+        &format!(
+            "DELETE FROM aud_audit_events WHERE chain_seq <= 3; {}",
+            set_anchor_sql(3, &hash)
+        ),
+    )
+    .expect("tamper");
+
+    let found = expect_break(fixture.repo.verify_chain(Some(&head)));
+    assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
+    let found = expect_break(fixture.repo.verify_chain(None));
+    assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
+}
+
+#[test]
+fn deleting_every_row_and_anchoring_the_head_is_reported() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 4);
+    let head = fixture.repo.chain_head().expect("head");
+
+    execute_batch_at(
+        &fixture.path,
+        &format!(
+            "DELETE FROM aud_audit_events; {}",
+            set_anchor_sql(head.seq, &head.hash)
+        ),
+    )
+    .expect("tamper");
+
+    let found = expect_break(fixture.repo.verify_chain(Some(&head)));
+    assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
+}
+
+#[test]
+fn purge_appends_a_chained_event_that_names_the_new_anchor() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 5);
+    let boundary_hash = anchor_hash_of(&fixture.path, 2);
+
+    fixture.repo.delete_older_than(2_500, 100).expect("purge");
+
+    let newest = fixture
+        .repo
+        .query_chained(&AuditQueryFilter {
+            limit: Some(1),
+            ..Default::default()
+        })
+        .expect("query")
+        .remove(0);
+    assert_eq!(newest.chain_seq, Some(6));
+    assert_eq!(newest.event.action.as_deref(), Some("system_audit_purge"));
+    assert_eq!(newest.event.category.as_deref(), Some("system"));
+
+    let details: serde_json::Value =
+        serde_json::from_str(newest.event.details_json.as_deref().expect("details"))
+            .expect("details are JSON");
+    assert_eq!(details["anchor_seq"], 2);
+    assert_eq!(details["anchor_hash"], boundary_hash.as_str());
+    assert_eq!(details["deleted"], 2);
+
+    let verified = fixture.repo.verify_chain(None).expect("verifies");
+    assert_eq!(verified.anchor_event_seq, Some(6));
+}
+
+#[test]
+fn clear_appends_a_chained_event_and_a_purge_that_deletes_nothing_does_not() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 2);
+
+    assert_eq!(fixture.repo.delete_older_than(0, 100).expect("purge"), 0);
+    assert_eq!(fixture.repo.chain_head().expect("head").seq, 2);
+
+    fixture.repo.clear().expect("clear");
+
+    let rows = fixture
+        .repo
+        .query_chained(&AuditQueryFilter::default())
+        .expect("query");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event.action.as_deref(), Some("system_audit_clear"));
+    assert_eq!(rows[0].chain_seq, Some(3));
+    let verified = fixture.repo.verify_chain(None).expect("verifies");
+    assert_eq!(
+        (verified.anchor.seq, verified.anchor_event_seq),
+        (2, Some(3))
+    );
+}
+
+fn forge_event(path: &std::path::Path, action: &str, anchor_seq: i64, anchor_hash: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open");
+    let details = serde_json::json!({
+        "anchor_seq": anchor_seq,
+        "anchor_hash": anchor_hash,
+        "deleted": 0,
+    })
+    .to_string();
+
+    connection
+        .execute(
+            "INSERT INTO aud_audit_events
+                 (actor_id, tool_id, decision, created_at_epoch_ms, category, action, details_json)
+             VALUES ('system', 'x', 'success', 1, 'system', ?1, ?2)",
+            rusqlite::params![action, details],
+        )
+        .expect("insert forged event");
+    super::seal_row(&connection, connection.last_insert_rowid()).expect("seal forged event");
+}
+
+#[test]
+fn a_purge_event_naming_another_anchor_than_the_stored_one_is_reported() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 3);
+    let hash = anchor_hash_of(&fixture.path, 1);
+
+    forge_event(&fixture.path, "system_audit_purge", 1, &hash);
+
+    let found = expect_break(fixture.repo.verify_chain(None));
+    assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
+}
+
+#[test]
+fn an_older_event_naming_a_later_anchor_is_reported() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 3);
+    let later = anchor_hash_of(&fixture.path, 2);
+    let earlier = anchor_hash_of(&fixture.path, 1);
+
+    forge_event(&fixture.path, "system_audit_purge", 2, &later);
+    forge_event(&fixture.path, "system_audit_purge", 1, &earlier);
+
+    let found = expect_break(fixture.repo.verify_chain(None));
+    assert_eq!(
+        (found.seq, found.kind),
+        (5, ChainBreakKind::AnchorEventInvalid)
+    );
+}
+
+#[test]
+fn an_event_naming_an_anchor_that_is_not_older_than_itself_is_reported() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 2);
+
+    forge_event(&fixture.path, "system_audit_clear", 9, &"ab".repeat(32));
+
+    let found = expect_break(fixture.repo.verify_chain(None));
+    assert_eq!(
+        (found.seq, found.kind),
+        (3, ChainBreakKind::AnchorEventInvalid)
+    );
+}
+
+#[test]
+fn audit_rows_cannot_be_deleted_one_by_one() {
+    use crate::repositories::traits::Repository;
+
+    let fixture = fixture();
+    append_rows(&fixture.repo, 2);
+
+    assert!(Repository::delete(&fixture.repo, &1).is_err());
+    assert_eq!(fixture.repo.count().expect("count"), 2);
+}
+
+#[test]
+fn the_hashed_columns_are_the_table_columns_in_order() {
+    let fixture = fixture();
+    let connection = rusqlite::Connection::open(&fixture.path).expect("open");
+
+    assert_eq!(
+        super::tests_support_table_columns(&connection),
+        super::HASHED_COLUMNS
+    );
+}
+
+#[test]
+fn a_malformed_anchor_hash_is_refused_before_chaining() {
+    let fixture = fixture();
+    execute_batch_at(&fixture.path, &set_anchor_sql(4, "abcd")).expect("tamper");
+
+    let appended = fixture
+        .repo
+        .append_extended(event(1_000, "after a bad anchor"));
+
+    assert!(appended.is_err(), "a 2-byte hash is not a SHA-256 digest");
+    assert_eq!(
+        fixture.repo.count().expect("count"),
+        0,
+        "the insert rolled back"
+    );
+}
+
+#[test]
+fn editing_only_prev_hash_is_reported_at_that_row() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 4);
+
+    execute_batch_at(
+        &fixture.path,
+        &format!(
+            "UPDATE aud_audit_events SET prev_hash = '{}' WHERE chain_seq = 3",
+            "ef".repeat(32)
+        ),
+    )
+    .expect("tamper");
+
+    let found = expect_break(fixture.repo.verify_chain(None));
+    assert_eq!(found.seq, 3);
+}
+
+#[test]
+fn an_integer_and_the_same_digits_as_text_encode_differently() {
+    let connection = rusqlite::Connection::open_in_memory().expect("memory db");
+    let columns: Vec<String> = (0..27).map(|index| format!("c{index}")).collect();
+    connection
+        .execute_batch(&format!("CREATE TABLE t ({})", columns.join(", ")))
+        .expect("untyped table");
+
+    let encode = |value: rusqlite::types::Value| {
+        let mut values = vec![rusqlite::types::Value::Null; 27];
+        values[7] = value;
+        connection.execute("DELETE FROM t", []).expect("clear");
+        connection
+            .execute(
+                &format!("INSERT INTO t VALUES ({})", vec!["?"; 27].join(", ")),
+                rusqlite::params_from_iter(values),
+            )
+            .expect("insert");
+        connection
+            .query_row("SELECT * FROM t", [], |row| {
+                super::encode_row(&[0; 32], 1, row)
+            })
+            .expect("encode")
+    };
+
+    let integer = encode(rusqlite::types::Value::Integer(1000));
+    let text = encode(rusqlite::types::Value::Text("1000".to_string()));
+
+    assert_ne!(integer, text);
 }

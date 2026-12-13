@@ -112,3 +112,67 @@ fn rerunning_the_migration_keeps_the_chain() {
         .expect("verifies");
     assert_eq!(verified.verified_rows, 1);
 }
+
+const PRE_057_SCHEMA: &str = "DROP INDEX idx_aud_audit_events_chain_seq;
+     ALTER TABLE aud_audit_events DROP COLUMN chain_seq;
+     ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
+     ALTER TABLE aud_audit_events DROP COLUMN row_hash;
+     DROP TABLE aud_audit_chain_anchor;
+     DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';
+     INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+         VALUES ('a', 't', 'allow', 10), ('b', 't', 'allow', 20), ('c', 't', 'allow', 30);";
+
+#[test]
+fn an_interrupted_migration_rolls_back_and_a_retry_chains_every_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dbflux.db");
+
+    let conn = Connection::open(&path).unwrap();
+    let registry = MigrationRegistry::new();
+    registry.run_all(&conn).unwrap();
+    conn.execute_batch(PRE_057_SCHEMA).unwrap();
+    // Abort when the third row is chained.
+    conn.execute_batch(
+        "CREATE TRIGGER abort_chaining BEFORE UPDATE ON aud_audit_events
+         WHEN NEW.actor_id = 'c' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    )
+    .unwrap();
+
+    assert!(registry.run_all(&conn).is_err(), "the migration must fail");
+    assert!(
+        !columns(&conn, "aud_audit_events").contains("chain_seq"),
+        "the failed migration rolled its DDL back"
+    );
+    let applied: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sys_migrations WHERE name = '057_aud_audit_hash_chain'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 0);
+
+    conn.execute_batch("DROP TRIGGER abort_chaining;").unwrap();
+    registry.run_all(&conn).expect("retry");
+    drop(conn);
+
+    let verified = AuditRepository::open_at(&path)
+        .unwrap()
+        .verify_chain(None)
+        .expect("verifies");
+    assert_eq!(verified.verified_rows, 3);
+}
+
+#[test]
+fn the_migrated_table_columns_match_the_hashed_columns() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dbflux.db");
+
+    let conn = Connection::open(&path).unwrap();
+    MigrationRegistry::new().run_all(&conn).unwrap();
+
+    assert_eq!(
+        crate::repositories::audit_chain::tests_support_table_columns(&conn),
+        crate::repositories::audit_chain::HASHED_COLUMNS
+    );
+}

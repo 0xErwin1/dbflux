@@ -153,6 +153,13 @@ pub const SYSTEM_PANIC: AuditAction = AuditAction::new("system_panic");
 /// Startup stopped because the stored configuration could not be loaded.
 pub const SYSTEM_STARTUP_FAILED: AuditAction = AuditAction::new("system_startup_failed");
 
+/// Retention purge deleted the oldest rows of the audit hash chain. The
+/// event's `details_json` names the new chain anchor.
+pub const SYSTEM_AUDIT_PURGE: AuditAction = AuditAction::new("system_audit_purge");
+/// The audit log was cleared. The event's `details_json` names the new chain
+/// anchor.
+pub const SYSTEM_AUDIT_CLEAR: AuditAction = AuditAction::new("system_audit_clear");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +169,8 @@ mod tests {
         assert_eq!(MCP_AUTHORIZE.as_str(), "mcp_authorize");
         assert_eq!(QUERY_EXECUTE.as_str(), "query_execute");
         assert_eq!(SYSTEM_PANIC.as_str(), "system_panic");
+        assert_eq!(SYSTEM_AUDIT_PURGE.as_str(), "system_audit_purge");
+        assert_eq!(SYSTEM_AUDIT_CLEAR.as_str(), "system_audit_clear");
     }
 
     #[test]

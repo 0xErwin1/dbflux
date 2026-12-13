@@ -13,6 +13,9 @@ use crate::store::sqlite::SqliteAuditStore;
 pub struct PurgeStats {
     /// Total number of events deleted.
     pub deleted_count: i64,
+    /// Events older than the cutoff that are still stored because a newer
+    /// row comes before them in the hash chain.
+    pub held_back: i64,
     /// Number of batch iterations performed.
     pub batches: usize,
     /// Duration of the purge operation.
@@ -42,6 +45,11 @@ fn calculate_cutoff_ms_at(now: std::time::SystemTime, retention_days: u32) -> i6
 }
 
 /// Purges old audit events from the store.
+///
+/// Only the oldest prefix of the hash chain is deleted, and every batch that
+/// deletes rows appends a `system_audit_purge` event naming the new chain
+/// anchor. `PurgeStats::held_back` counts the expired rows that stay because
+/// a newer row comes before them.
 ///
 /// ## Arguments
 ///
@@ -74,10 +82,15 @@ pub fn purge_old_events(
         more_to_delete = deleted >= batch_size as i64;
     }
 
+    // The purge deletes a prefix of the hash chain only, so an expired row
+    // that follows a row that is still retained stays until that row expires.
+    let held_back = store.count_older_than(cutoff_ms)?;
+
     let duration_ms = start.elapsed().as_millis() as u64;
 
     Ok(PurgeStats {
         deleted_count: total_deleted,
+        held_back,
         batches,
         duration_ms,
     })

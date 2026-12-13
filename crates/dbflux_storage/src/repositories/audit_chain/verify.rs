@@ -32,6 +32,13 @@ pub enum ChainBreakKind {
     /// The recorded anchor is malformed or does not continue into the first
     /// row.
     AnchorInvalid,
+    /// The stored anchor is not the one named by the latest chained purge or
+    /// clear event (or by none, for the genesis anchor): the anchor was moved
+    /// without a recorded purge.
+    AnchorUnbacked,
+    /// A purge or clear event is malformed, names an anchor that is not older
+    /// than the event, or names an older anchor than an event before it.
+    AnchorEventInvalid,
     /// The expected head is older than the anchor, so purge removed what it
     /// would be compared with. Not tampering; the head cannot be confirmed.
     HeadPurged,
@@ -78,6 +85,9 @@ pub struct ChainVerification {
     /// Whether the head was compared with a head the caller supplied. A
     /// truncated tail is only detectable when it was.
     pub head_confirmed: bool,
+    /// Sequence number of the latest purge or clear event, which backs the
+    /// anchor; `None` while the anchor is the genesis anchor.
+    pub anchor_event_seq: Option<i64>,
     /// Rows without chain columns in a log whose chain was never started.
     pub unchained_rows: u64,
 }
@@ -85,6 +95,9 @@ pub struct ChainVerification {
 const SEQ_COLUMN: usize = HASHED_COLUMNS.len();
 const PREV_COLUMN: usize = SEQ_COLUMN + 1;
 const HASH_COLUMN: usize = SEQ_COLUMN + 2;
+const CATEGORY_COLUMN: usize = 11;
+const ACTION_COLUMN: usize = 12;
+const DETAILS_COLUMN: usize = 22;
 
 struct Walk {
     expected_seq: i64,
@@ -92,6 +105,9 @@ struct Walk {
     last_id: Option<i64>,
     verified_rows: u64,
     first_seq: Option<i64>,
+    /// The latest purge or clear event seen: its own sequence number and the
+    /// anchor it names.
+    latest_anchor_event: Option<(i64, ChainHead)>,
 }
 
 fn broken(seq: i64, row_id: Option<i64>, kind: ChainBreakKind, detail: String) -> ChainVerifyError {
@@ -127,7 +143,7 @@ fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), Ch
             Some(id),
             ChainBreakKind::Missing,
             format!(
-                "sequence {} is absent; row {id} carries {seq}",
+                "sequence {} is absent; row {id} carries {seq}; {OLDER_BUILD_HINT}",
                 walk.expected_seq
             ),
         ));
@@ -157,6 +173,8 @@ fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), Ch
         )?);
     }
 
+    check_anchor_event(walk, row, seq)?;
+
     walk.first_seq.get_or_insert(seq);
     walk.verified_rows += 1;
     walk.expected_seq = seq + 1;
@@ -164,6 +182,94 @@ fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), Ch
     walk.last_id = Some(id);
 
     Ok(())
+}
+
+const OLDER_BUILD_HINT: &str =
+    "an older DBFlux build may have written to this log; see Downgrades in docs/AUDIT.md";
+
+/// The anchor a purge or clear event names in its `details_json`.
+fn named_anchor(details: Option<&str>) -> Option<ChainHead> {
+    let value: serde_json::Value = serde_json::from_str(details?).ok()?;
+    let hash = value.get("anchor_hash")?.as_str()?.to_string();
+
+    Some(ChainHead {
+        seq: value.get("anchor_seq")?.as_i64()?,
+        hash,
+    })
+}
+
+/// Records the anchor a purge or clear event names and checks it is well
+/// formed, older than the event and not older than the previous event's.
+fn check_anchor_event(walk: &mut Walk, row: &Row<'_>, seq: i64) -> Result<(), ChainVerifyError> {
+    let category: Option<String> = row.get(CATEGORY_COLUMN)?;
+    let action: Option<String> = row.get(ACTION_COLUMN)?;
+
+    let is_anchor_event = category.as_deref() == Some("system")
+        && matches!(
+            action.as_deref(),
+            Some("system_audit_purge" | "system_audit_clear")
+        );
+
+    if !is_anchor_event {
+        return Ok(());
+    }
+
+    let id: i64 = row.get(0)?;
+    let details: Option<String> = row.get(DETAILS_COLUMN)?;
+    let invalid =
+        |detail: String| broken(seq, Some(id), ChainBreakKind::AnchorEventInvalid, detail);
+
+    let Some(named) = named_anchor(details.as_deref()) else {
+        return Err(invalid(format!(
+            "row {id} is a purge or clear event that does not name an anchor"
+        )));
+    };
+
+    if named.seq >= seq || named.seq < 0 || super::decode_hash(&named.hash).is_err() {
+        return Err(invalid(format!(
+            "row {id} names anchor seq {}, which is not a valid anchor before it",
+            named.seq
+        )));
+    }
+
+    if walk
+        .latest_anchor_event
+        .as_ref()
+        .is_some_and(|(_, previous)| named.seq < previous.seq)
+    {
+        return Err(invalid(format!(
+            "row {id} names anchor seq {}, older than the anchor an earlier event named",
+            named.seq
+        )));
+    }
+
+    walk.latest_anchor_event = Some((seq, named));
+
+    Ok(())
+}
+
+/// The stored anchor must be the one the latest purge or clear event names,
+/// or the genesis anchor when there is none.
+fn check_anchor_backed(anchor: &ChainHead, walk: &Walk) -> Result<(), ChainVerifyError> {
+    let backed = match &walk.latest_anchor_event {
+        Some((_, named)) => named == anchor,
+        None => *anchor == ChainHead::genesis(),
+    };
+
+    if backed {
+        return Ok(());
+    }
+
+    Err(broken(
+        anchor.seq,
+        None,
+        ChainBreakKind::AnchorUnbacked,
+        format!(
+            "the stored anchor (seq {}) is not the one named by the latest purge or clear event; \
+             it was moved without a recorded purge",
+            anchor.seq
+        ),
+    ))
 }
 
 fn classify_mismatch(
@@ -251,7 +357,7 @@ fn check_unchained(conn: &Connection, anchor: &ChainHead) -> Result<(), ChainVer
         seq,
         Some(id),
         ChainBreakKind::Inserted,
-        format!("row {id} has no chain columns inside a chained log"),
+        format!("row {id} has no chain columns inside a chained log; {OLDER_BUILD_HINT}"),
     ))
 }
 
@@ -266,6 +372,7 @@ fn walk_chain(
         last_id: None,
         verified_rows: 0,
         first_seq: None,
+        latest_anchor_event: None,
     };
     let mut hash_at_expected_head: Option<String> = None;
 
@@ -377,6 +484,7 @@ fn verify_in_transaction(
             last_seq: None,
             verified_rows: 0,
             head_confirmed: false,
+            anchor_event_seq: None,
             unchained_rows: u64::try_from(unchained_rows).unwrap_or_default(),
         });
     }
@@ -392,6 +500,8 @@ fn verify_in_transaction(
         (Ok(_), Err(unchained_break)) => return Err(unchained_break),
         (Ok(walked), Ok(())) => walked,
     };
+
+    check_anchor_backed(&anchor, &walk)?;
 
     let head = ChainHead {
         seq: walk.expected_seq - 1,
@@ -409,6 +519,7 @@ fn verify_in_transaction(
         head,
         anchor,
         head_confirmed: expected_head.is_some(),
+        anchor_event_seq: walk.latest_anchor_event.as_ref().map(|(seq, _)| *seq),
         unchained_rows: 0,
     })
 }

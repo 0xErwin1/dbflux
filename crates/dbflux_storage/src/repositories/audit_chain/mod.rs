@@ -29,7 +29,11 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use dbflux_core::observability::AuditAction;
+use dbflux_core::observability::actions;
+
 use crate::error::RepositoryError;
+use crate::repositories::audit::{AppendAuditEventExtended, insert_event};
 
 pub(crate) use verify::verify_chain_rows;
 pub use verify::{ChainBreak, ChainBreakKind, ChainVerification, ChainVerifyError};
@@ -157,19 +161,38 @@ pub(crate) fn encode_row(
     Ok(out)
 }
 
+/// Decodes a stored hash and rejects anything that is not 32 bytes.
+pub(crate) fn decode_hash(hash_hex: &str) -> Result<Vec<u8>, RepositoryError> {
+    let bytes = hex::decode(hash_hex).map_err(|error| {
+        RepositoryError::Validation(format!("malformed chain hash {hash_hex:?}: {error}"))
+    })?;
+
+    if bytes.len() != 32 {
+        return Err(RepositoryError::Validation(format!(
+            "malformed chain hash {hash_hex:?}: {} bytes, expected 32",
+            bytes.len()
+        )));
+    }
+
+    Ok(bytes)
+}
+
+/// Raw SHA-256 of a row given the raw hash of its predecessor.
+fn digest_row(prev_hash: &[u8], chain_seq: i64, row: &Row<'_>) -> rusqlite::Result<Vec<u8>> {
+    let encoded = encode_row(prev_hash, chain_seq, row)?;
+
+    Ok(Sha256::digest(&encoded).to_vec())
+}
+
 /// Hex hash of a row given the hex hash of its predecessor.
 pub(crate) fn hash_row(
     prev_hash_hex: &str,
     chain_seq: i64,
     row: &Row<'_>,
 ) -> Result<String, RepositoryError> {
-    let prev = hex::decode(prev_hash_hex).map_err(|error| {
-        RepositoryError::Validation(format!("malformed chain hash {prev_hash_hex:?}: {error}"))
-    })?;
+    let prev = decode_hash(prev_hash_hex)?;
 
-    let encoded = encode_row(&prev, chain_seq, row)?;
-
-    Ok(hex::encode(Sha256::digest(&encoded)))
+    Ok(hex::encode(digest_row(&prev, chain_seq, row)?))
 }
 
 /// Reads the anchor, or the genesis anchor when none was recorded.
@@ -262,26 +285,66 @@ pub(crate) fn seal_row(conn: &Connection, id: i64) -> Result<(), RepositoryError
     Ok(())
 }
 
+/// Rows read, hashed and written per round of [`backfill_unchained`].
+const BACKFILL_CHUNK: usize = 5_000;
+
 /// Chains every row that has no chain columns yet, in `id` order, after the
 /// current head.
+///
+/// One ordered pass: the previous hash stays in memory, the statements are
+/// prepared once, and rows are read in keyset chunks by `id` so no cursor is
+/// open on the table while it is updated.
 ///
 /// Migration 057 runs it over the rows that exist when the chain is
 /// introduced (the genesis anchor), and [`prepare_append`] runs it for a
 /// database whose schema was reconciled without that migration.
 pub(crate) fn backfill_unchained(conn: &Connection) -> Result<u64, RepositoryError> {
-    let ids = {
-        let mut statement =
-            conn.prepare("SELECT id FROM aud_audit_events WHERE chain_seq IS NULL ORDER BY id")?;
-        statement
-            .query_map([], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?
-    };
+    let head = read_head(conn)?;
+    let mut prev = decode_hash(&head.hash)?;
+    let mut seq = head.seq;
+    let mut last_id = i64::MIN;
+    let mut total = 0_u64;
 
-    for id in &ids {
-        seal_row(conn, *id)?;
+    let select = format!(
+        "SELECT {} FROM aud_audit_events WHERE chain_seq IS NULL AND id > ?1
+         ORDER BY id LIMIT {BACKFILL_CHUNK}",
+        hashed_select_list()
+    );
+
+    loop {
+        let mut sealed: Vec<(i64, i64, String, String)> = Vec::with_capacity(BACKFILL_CHUNK);
+
+        {
+            let mut statement = conn.prepare_cached(&select)?;
+            let mut rows = statement.query([last_id])?;
+
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                seq += 1;
+
+                let digest = digest_row(&prev, seq, row)?;
+                sealed.push((id, seq, hex::encode(&prev), hex::encode(&digest)));
+
+                prev = digest;
+                last_id = id;
+            }
+        }
+
+        if sealed.is_empty() {
+            return Ok(total);
+        }
+
+        let mut update = conn.prepare_cached(
+            "UPDATE aud_audit_events SET chain_seq = ?1, prev_hash = ?2, row_hash = ?3
+             WHERE id = ?4",
+        )?;
+
+        for (id, row_seq, prev_hex, hash_hex) in &sealed {
+            update.execute(rusqlite::params![row_seq, prev_hex, hash_hex, id])?;
+        }
+
+        total += sealed.len() as u64;
     }
-
-    Ok(ids.len() as u64)
 }
 
 /// Brings a log that predates the chain under it before the first append.
@@ -343,22 +406,103 @@ pub(crate) fn purge_prefix(
     let deleted = conn.execute(
         "DELETE FROM aud_audit_events WHERE chain_seq IS NOT NULL AND chain_seq <= ?1",
         [boundary.seq],
-    )?;
+    )? as i64;
 
     write_anchor(conn, &boundary)?;
+    append_anchor_event(conn, &actions::SYSTEM_AUDIT_PURGE, &boundary, deleted)?;
 
-    Ok(deleted as i64)
+    Ok(deleted)
 }
 
 /// Deletes every row and moves the anchor to the head, so the chain goes on
-/// from where it was.
+/// from where it was. Does nothing when the log is empty.
 pub(crate) fn clear_chain(conn: &Connection) -> Result<(), RepositoryError> {
     prepare_append(conn)?;
 
     let head = read_head(conn)?;
+    let deleted = conn.execute("DELETE FROM aud_audit_events", [])? as i64;
 
-    conn.execute("DELETE FROM aud_audit_events", [])?;
+    if deleted == 0 {
+        return Ok(());
+    }
+
     write_anchor(conn, &head)?;
+    append_anchor_event(conn, &actions::SYSTEM_AUDIT_CLEAR, &head, deleted)?;
 
     Ok(())
+}
+
+/// Appends the chained event that backs a moved anchor, in the transaction
+/// that moved it. Verification accepts a stored anchor only when the latest
+/// such event names it, so moving the anchor needs an append that changes the
+/// head.
+fn append_anchor_event(
+    conn: &Connection,
+    action: &AuditAction,
+    anchor: &ChainHead,
+    deleted: i64,
+) -> Result<(), RepositoryError> {
+    let details = serde_json::json!({
+        "anchor_seq": anchor.seq,
+        "anchor_hash": anchor.hash,
+        "deleted": deleted,
+    })
+    .to_string();
+    let summary = format!(
+        "Audit log {}: {deleted} row(s) removed up to chain seq {}",
+        if *action == actions::SYSTEM_AUDIT_CLEAR {
+            "cleared"
+        } else {
+            "purged"
+        },
+        anchor.seq
+    );
+
+    let event = AppendAuditEventExtended {
+        actor_id: "system",
+        tool_id: action.as_str(),
+        decision: "success",
+        reason: None,
+        profile_id: None,
+        classification: None,
+        duration_ms: None,
+        created_at_epoch_ms: chrono::Utc::now().timestamp_millis(),
+        level: Some("info"),
+        category: Some("system"),
+        action: Some(action.as_str()),
+        outcome: Some("success"),
+        actor_type: Some("system"),
+        source_id: Some("local"),
+        summary: Some(&summary),
+        connection_id: None,
+        database_name: None,
+        driver_id: None,
+        object_type: Some("audit_chain"),
+        object_id: Some("anchor"),
+        details_json: Some(&details),
+        error_code: None,
+        error_message: None,
+        session_id: None,
+        correlation_id: None,
+    };
+
+    let id = insert_event(conn, &event)?;
+
+    seal_row(conn, id)
+}
+
+/// Column names of `aud_audit_events` in table order, without the chain
+/// columns. Lets a test pin them against [`HASHED_COLUMNS`].
+#[cfg(test)]
+pub(crate) fn tests_support_table_columns(conn: &Connection) -> Vec<String> {
+    let mut statement = conn
+        .prepare("SELECT name FROM pragma_table_info('aud_audit_events') ORDER BY cid")
+        .expect("table info");
+
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("columns")
+        .filter_map(Result::ok)
+        .filter(|name| !["chain_seq", "prev_hash", "row_hash"].contains(&name.as_str()))
+        .collect()
 }

@@ -341,6 +341,13 @@ impl SqliteAuditStore {
             .map_err(to_audit_error)
     }
 
+    /// Counts the events whose timestamp is before `cutoff_ms`.
+    pub fn count_older_than(&self, cutoff_ms: i64) -> Result<i64, AuditError> {
+        self.repo
+            .count_older_than(cutoff_ms)
+            .map_err(to_audit_error)
+    }
+
     /// Persists the tracing bridge capture threshold to `cfg_audit_settings`.
     ///
     /// This table lives in the same `dbflux.db` file as the audit events, so
