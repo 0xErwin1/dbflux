@@ -1344,13 +1344,19 @@ fn the_remove_button_names_the_host_and_the_port(cx: &mut gpui::TestAppContext) 
                 "alpha.internal:2222",
             ),
         ] {
+            let name = accessible_name(&frame, id)
+                .unwrap_or_else(|| panic!("the Remove button {id} has an accessible name"));
+            assert!(
+                name.contains(host_port),
+                "the Remove button {id} must name {host_port}, got {name:?}"
+            );
             assert_eq!(
-                accessible_name(&frame, id),
-                Some(dbflux_i18n::t!(
+                name,
+                dbflux_i18n::t!(
                     "settings.ssh_tunnels.host_keys.remove_aria",
                     host = host_port
-                )),
-                "the Remove button {id} names the host and the port"
+                ),
+                "the Remove button {id} uses the localized name"
             );
         }
     });
@@ -1445,6 +1451,92 @@ fn changing_the_auth_method_bumps_the_form_revision(cx: &mut gpui::TestAppContex
     });
 }
 
+/// An edit that invalidates a running test also ends its busy state: the
+/// discarded completion would never do it, and the footer keeps Test disabled
+/// while the form reads Testing.
+#[gpui::test]
+fn an_edit_during_a_test_leaves_the_form_ready_to_test_again(cx: &mut gpui::TestAppContext) {
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        set_dead_endpoint(section, window);
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.test_ssh_tunnel(cx));
+        });
+        assert_eq!(
+            window.update(|_, cx| section.read(cx).ssh_test_status),
+            SshTestStatus::Testing
+        );
+
+        window.update(|_, cx| {
+            section.update(cx, |section, _| {
+                section.set_ssh_auth_method(SshAuthSelection::Password)
+            })
+        });
+        window.run_until_parked();
+
+        assert_eq!(
+            window.update(|_, cx| section.read(cx).ssh_test_status),
+            SshTestStatus::None,
+            "a method change that discards the test resets Testing"
+        );
+
+        window.update(|_, cx| {
+            section.update(cx, |section, _| {
+                section.ssh_test_status = SshTestStatus::Testing;
+                section.set_ssh_auth_method(SshAuthSelection::Password)
+            })
+        });
+        assert_eq!(
+            window.update(|_, cx| section.read(cx).ssh_test_status),
+            SshTestStatus::Testing,
+            "selecting the method already selected is a no-op"
+        );
+    });
+}
+
+/// Open Settings on a page that is already loaded reloads the shared store,
+/// so a key recorded since the last load is in the list it reveals.
+#[gpui::test]
+fn a_reveal_reloads_the_recorded_keys(cx: &mut gpui::TestAppContext) {
+    let fixture = HostKeyStoreFixture::new(
+        "alpha.internal\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    );
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.update(|_, cx| {
+            let store = fixture.store();
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx));
+        });
+        window.run_until_parked();
+
+        std::fs::write(
+            fixture.store(),
+            "alpha.internal\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+             omega.internal\t22\tSHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        )
+        .expect("record a key after the first load");
+
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.reveal_host_keys(cx));
+        });
+        window.run_until_parked();
+
+        let listed =
+            window.update(|_, cx| section.update(cx, |section, _| section.ssh_host_keys.clone()));
+        assert_eq!(
+            listed
+                .iter()
+                .map(|key| key.host.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha.internal", "omega.internal"],
+            "the reveal shows the key recorded since the last load"
+        );
+        assert!(
+            window.update(|_, cx| section.read(cx).pending_reveal_host_keys) > 0,
+            "the refreshed header is scrolled into view"
+        );
+    });
+}
+
 /// A test result that completes after the user picked another alias must not
 /// land on the form that names a different target.
 #[gpui::test]
@@ -1466,9 +1558,10 @@ fn a_late_test_result_does_not_land_after_the_alias_changed(cx: &mut gpui::TestA
                 (section.ssh_test_status, section.ssh_test_error.clone())
             })
         });
-        assert!(
-            !matches!(status, SshTestStatus::Failed),
-            "the failure of the previous target must not land on the new alias"
+        assert_eq!(
+            status,
+            SshTestStatus::None,
+            "the discarded test must not leave the form on Testing or Failed"
         );
         assert!(error.is_none(), "the stale detail must not land either");
     });
@@ -1507,6 +1600,7 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
                     "ssh-host-key-banner-head",
                     "ssh-host-key-chip",
                     "ssh-host-key-actions",
+                    "trust-ssh-host-key",
                     "ssh-host-key-trust-hint",
                 ],
             ),
@@ -1538,24 +1632,26 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
                     host_key_banner_node(&capture, window, id).1
                 };
                 let banner = rect(window, "ssh-host-key-banner");
+                let fill = rect(window, "ssh-host-key-fill");
                 let inner_right = banner.right() - Feedback::BANNER_PADDING_X;
 
-                for id in spanning.iter().chain(others.iter()) {
-                    let child = rect(window, id);
-                    assert!(
-                        child.left() >= banner.left()
-                            && child.right() <= banner.right()
-                            && child.top() >= banner.top()
-                            && child.bottom() <= banner.bottom(),
-                        "{id} {child:?} must lie inside the banner {banner:?} at {width}px"
-                    );
-                }
-                let fill = rect(window, "ssh-host-key-fill");
                 assert!(
-                    (fill.size.height - banner.size.height).abs() < px(1.)
+                    (fill.origin.x - banner.origin.x).abs() < px(1.)
+                        && (fill.origin.y - banner.origin.y).abs() < px(1.)
+                        && (fill.size.height - banner.size.height).abs() < px(1.)
                         && (fill.size.width - banner.size.width).abs() < px(1.),
                     "the fill {fill:?} must wrap the banner {banner:?} at {width}px"
                 );
+                for id in spanning.iter().chain(others.iter()) {
+                    let child = rect(window, id);
+                    assert!(
+                        child.left() >= fill.left()
+                            && child.right() <= fill.right()
+                            && child.top() >= fill.top()
+                            && child.bottom() <= fill.bottom(),
+                        "{id} {child:?} must lie inside the fill {fill:?} at {width}px"
+                    );
+                }
                 for id in &spanning {
                     let child = rect(window, id);
                     assert!(

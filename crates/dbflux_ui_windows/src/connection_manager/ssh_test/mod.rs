@@ -5,8 +5,8 @@
 
 use super::{AccessTabMode, ActiveTab, ConnectionManagerWindow, FormFocus, TestStatus};
 use crate::ssh_host_key_banner::HostKeyRefusal;
-use dbflux_core::SshTunnelConfig;
 use dbflux_core::secrecy::ExposeSecret;
+use dbflux_core::{SshTunnelConfig, SshTunnelProfile};
 use dbflux_ssh::SshTestOutcome;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::*;
@@ -46,21 +46,37 @@ impl SshHostKeyBanner {
 }
 
 impl ConnectionManagerWindow {
-    /// The tunnel config and secret the SSH tab currently describes: the
-    /// selected saved tunnel, or the inline fields.
+    /// The saved tunnel the SSH tab has selected, if any.
+    fn selected_ssh_tunnel(&self, cx: &Context<Self>) -> Option<SshTunnelProfile> {
+        let tunnel_id = self.access.selected_ssh_tunnel_id?;
+
+        self.app_state
+            .read(cx)
+            .ssh_tunnels()
+            .iter()
+            .find(|candidate| candidate.id == tunnel_id)
+            .cloned()
+    }
+
+    /// The tunnel config the SSH tab currently describes: the selected saved
+    /// tunnel, or the inline fields. It reads no secret, so the checks that
+    /// run on every render compare targets without touching the keyring.
+    pub(super) fn effective_ssh_test_config(&self, cx: &Context<Self>) -> Option<SshTunnelConfig> {
+        if self.access.selected_ssh_tunnel_id.is_some() {
+            return self.selected_ssh_tunnel(cx).map(|tunnel| tunnel.config);
+        }
+
+        self.build_ssh_config(cx)
+    }
+
+    /// The tunnel config and secret the SSH tab currently describes. Reads
+    /// the secret, so only a test start uses it.
     pub(super) fn effective_ssh_test_target(
         &self,
         cx: &Context<Self>,
     ) -> Option<(SshTunnelConfig, Option<String>)> {
-        if let Some(tunnel_id) = self.access.selected_ssh_tunnel_id {
-            let tunnel = self
-                .app_state
-                .read(cx)
-                .ssh_tunnels()
-                .iter()
-                .find(|candidate| candidate.id == tunnel_id)
-                .cloned()?;
-
+        if self.access.selected_ssh_tunnel_id.is_some() {
+            let tunnel = self.selected_ssh_tunnel(cx)?;
             let secret = self
                 .app_state
                 .read(cx)
@@ -87,7 +103,7 @@ impl ConnectionManagerWindow {
             return None;
         }
 
-        let (current, _secret) = self.effective_ssh_test_target(cx)?;
+        let current = self.effective_ssh_test_config(cx)?;
         (current == banner.target).then_some(banner)
     }
 
@@ -118,9 +134,14 @@ impl ConnectionManagerWindow {
     /// unknown host and Open Settings for a changed key. Returns whether the
     /// error was one; the driver text is only the trigger, the typed outcome
     /// of the test is what the banner shows.
+    ///
+    /// A refusal for a `tested` tunnel the form no longer names is consumed
+    /// without a probe: the user has edited past it and never asked to test
+    /// the new target.
     pub(super) fn route_ssh_host_key_refusal(
         &mut self,
         error: &str,
+        tested: Option<&SshTunnelConfig>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.access.ssh_enabled || !is_ssh_host_key_refusal(error) {
@@ -129,6 +150,13 @@ impl ConnectionManagerWindow {
 
         self.test_status = TestStatus::None;
         self.test_error = None;
+
+        let target_changed = tested
+            .is_some_and(|tested| self.effective_ssh_test_config(cx).as_ref() != Some(tested));
+        if target_changed {
+            return true;
+        }
+
         self.active_tab = ActiveTab::Access;
         self.access.access_tab_mode = AccessTabMode::Ssh;
         self.start_ssh_test(cx);
@@ -203,8 +231,8 @@ impl ConnectionManagerWindow {
         cx: &mut Context<Self>,
     ) {
         let still_current = self
-            .effective_ssh_test_target(cx)
-            .is_some_and(|(current, _secret)| current == tested);
+            .effective_ssh_test_config(cx)
+            .is_some_and(|current| current == tested);
         if !still_current {
             self.ssh_test_status = TestStatus::None;
             self.ssh_test_error = None;
@@ -312,17 +340,23 @@ impl ConnectionManagerWindow {
         cx: &mut Context<Self>,
     ) {
         let still_current = self
-            .effective_ssh_test_target(cx)
-            .is_some_and(|(current, _secret)| current == trusted_target);
+            .effective_ssh_test_config(cx)
+            .is_some_and(|current| current == trusted_target);
+
+        if !still_current {
+            // The result belongs to the host the trust was started for. Only
+            // the busy state that trust set is released; a banner or error
+            // the current host owns stays.
+            if self.ssh_host_key_banner.is_none() && self.ssh_test_status == TestStatus::Testing {
+                self.ssh_test_status = TestStatus::None;
+            }
+            return;
+        }
 
         match result {
-            Ok(()) if still_current => {
+            Ok(()) => {
                 self.ssh_host_key_banner = None;
                 self.start_ssh_test(cx);
-            }
-            Ok(()) => {
-                self.ssh_test_status = TestStatus::None;
-                self.ssh_host_key_banner = None;
             }
             Err(error) => {
                 self.ssh_host_key_banner = None;

@@ -62,7 +62,7 @@ pub(super) enum SshFormField {
     HostKeyRemove(usize),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SshTestStatus {
     None,
     Testing,
@@ -411,7 +411,7 @@ impl SshFormInputs {
         subscriptions.extend(self.all().into_iter().map(|input| {
             cx.subscribe(input, |this, _, event: &InputEvent, _cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.ssh_form_revision += 1;
+                    this.invalidate_ssh_test();
                 }
             })
         }));
@@ -425,7 +425,13 @@ impl SshTunnelsSection {
     /// block of the form.
     pub(in crate::settings) fn reveal_host_keys(&mut self, cx: &mut Context<Self>) {
         self.pending_reveal_host_keys = REVEAL_FRAMES;
-        self.reveal_host_keys_after_load = !self.ssh_host_keys_loaded;
+        self.reveal_host_keys_after_load = true;
+        if self.ssh_host_keys_loaded {
+            // A page that is already loaded may predate a key the Connection
+            // Manager has recorded since; the load in flight on a fresh page
+            // already ends in the same scroll.
+            self.refresh_host_keys(cx);
+        }
         cx.notify();
     }
 

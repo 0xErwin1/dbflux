@@ -316,6 +316,41 @@ fn a_late_outcome_for_an_earlier_target_is_dropped(cx: &mut TestAppContext) {
     assert_eq!(banner, None, "the stale refusal must not show");
 }
 
+/// A trust that finishes after the user edited the form to another host
+/// belongs to the host it was started for: it must not put its error on the
+/// current form or clear the banner the current host owns.
+#[gpui::test]
+fn a_trust_result_for_an_edited_away_target_leaves_the_current_banner(cx: &mut TestAppContext) {
+    for trust_fails in [true, false] {
+        let (manager, window) = open_inline_ssh_form(cx, "first.example.com", "22");
+        let trusted = current_target(&manager, window);
+        window.update(|window, cx| {
+            manager.update(cx, |manager, cx| {
+                set_inline_target(manager, "second.example.com", "22", window, cx);
+            })
+        });
+        show_refusal(&manager, window, unknown_refusal("second.example.com"));
+        let before = state_of(&manager, window);
+
+        let trust_outcome = if trust_fails {
+            Err(dbflux_core::DbError::connection_failed("host unreachable"))
+        } else {
+            Ok(())
+        };
+        window.update(|_, cx| {
+            manager.update(cx, |manager, cx| {
+                manager.finish_trust_ssh_host_key(trust_outcome, trusted, cx);
+            })
+        });
+
+        assert_eq!(
+            state_of(&manager, window),
+            before,
+            "the stale trust result must not change the current host's state"
+        );
+    }
+}
+
 /// A trust that fails — the host cannot be reached for the re-check — leaves
 /// the host untrusted: the banner goes, the failure says why, and the ring
 /// cursor leaves the removed Trust action.

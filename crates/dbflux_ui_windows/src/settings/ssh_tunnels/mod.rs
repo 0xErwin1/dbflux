@@ -328,7 +328,7 @@ impl SshTunnelsSection {
         // The alias is the dial target: a result of a task started for
         // another alias must not land on this one.
         if self.ssh_host_picker.read(cx).selected_alias() != alias {
-            self.ssh_form_revision += 1;
+            self.invalidate_ssh_test();
         }
 
         self.ssh_host_picker
@@ -341,7 +341,17 @@ impl SshTunnelsSection {
     pub(in crate::settings) fn set_ssh_auth_method(&mut self, method: SshAuthSelection) {
         if self.ssh_auth_method != method {
             self.ssh_auth_method = method;
-            self.ssh_form_revision += 1;
+            self.invalidate_ssh_test();
+        }
+    }
+
+    /// An edit makes the result of a running test stale: its completion is
+    /// discarded by the revision check, so the busy state it would have ended
+    /// is released here, leaving Test usable on the edited form.
+    pub(in crate::settings) fn invalidate_ssh_test(&mut self) {
+        self.ssh_form_revision += 1;
+        if self.ssh_test_status == SshTestStatus::Testing {
+            self.ssh_test_status = SshTestStatus::None;
         }
     }
 

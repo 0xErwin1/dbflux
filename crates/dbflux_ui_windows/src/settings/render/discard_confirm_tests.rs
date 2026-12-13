@@ -768,6 +768,39 @@ fn revealing_the_host_keys_waits_for_the_discard_confirmation(cx: &mut TestAppCo
     );
 }
 
+/// Cancelling the discard prompt drops the reveal that was waiting behind it:
+/// a later ordinary switch to the SSH tunnels page must not scroll.
+#[gpui::test]
+fn cancelling_the_discard_prompt_drops_the_pending_host_key_reveal(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx);
+    stage_unsaved_theme_change(&settings, window);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| settings.reveal_ssh_host_keys(window, cx));
+    });
+    window.update(|_, cx| {
+        settings.update(cx, |settings, cx| settings.cancel_section_transition(cx));
+    });
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.request_section_transition(SettingsSectionId::SshTunnels, window, cx);
+            settings.confirm_section_transition(window, cx);
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        active_section(window, &settings),
+        SettingsSectionId::SshTunnels
+    );
+    assert_eq!(
+        pending_host_key_reveal(window, &settings),
+        Some(0),
+        "the cancelled reveal must not fire on a later ordinary switch"
+    );
+}
+
 /// PRESERVE: a plain section switch does not scroll anything.
 #[gpui::test]
 fn an_ordinary_switch_to_the_ssh_tunnels_page_does_not_reveal(cx: &mut TestAppContext) {

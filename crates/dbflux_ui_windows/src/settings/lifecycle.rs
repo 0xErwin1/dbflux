@@ -448,6 +448,7 @@ impl SettingsCoordinator {
 
     pub(super) fn cancel_section_transition(&mut self, cx: &mut Context<Self>) {
         self.pending_section_confirm = None;
+        self.pending_reveal_ssh_host_keys = false;
         self.sidebar_tree
             .select_by_id(Self::tree_id_for_section(self.active_section));
         cx.notify();
