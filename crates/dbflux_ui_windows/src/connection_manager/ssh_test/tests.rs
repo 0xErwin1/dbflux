@@ -586,7 +586,10 @@ fn the_host_key_refusal_detector_matches_the_messages_dbflux_ssh_produces() {
         presented: PRESENTED_FINGERPRINT.to_string(),
     };
 
-    for message in surfaced_messages(unknown).into_iter().chain(surfaced_messages(changed)) {
+    for message in surfaced_messages(unknown)
+        .into_iter()
+        .chain(surfaced_messages(changed))
+    {
         assert!(
             is_ssh_host_key_refusal(&message),
             "a real host-key refusal must be detected: {message}"

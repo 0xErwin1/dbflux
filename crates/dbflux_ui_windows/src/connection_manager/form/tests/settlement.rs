@@ -354,9 +354,7 @@ fn a_host_key_refusal_on_test_connection_yields_the_host_key_state_not_raw_text(
     settle_with(
         &window,
         &mut cx,
-        failed_probe_outcome(TestConnectionFailure::Probe(
-            unknown_host_refusal(),
-        )),
+        failed_probe_outcome(TestConnectionFailure::Probe(unknown_host_refusal())),
         false,
     );
 
