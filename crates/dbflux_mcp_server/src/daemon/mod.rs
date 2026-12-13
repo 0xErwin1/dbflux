@@ -514,10 +514,8 @@ impl DaemonServer {
         drop(pending_slot);
 
         let Some(_slot) = self.budget.acquire(uid) else {
-            log::warn!(
-                "a peer is at the per-uid cap of {} connections; refusing",
-                self.limits.max_connections_per_uid()
-            );
+            let connection_cap = self.limits.max_connections_per_uid();
+            log::warn!("a peer is at the per-user cap of {connection_cap} connections; refusing");
             self.record_capped(uid, socket_path).await;
             // `stream` is dropped here: closed with nothing written.
             return;
@@ -545,15 +543,15 @@ impl DaemonServer {
     /// Logs a peer that stayed silent past the first-byte deadline, once per
     /// refusal window like the refusal rows, so a loop of silent connects is one
     /// line and an aggregate, not a line each.
-    fn note_silent_peer(&self, uid: u32, socket_path: &Path) {
+    fn note_silent_peer(&self, peer_user_number: u32, socket_path: &Path) {
         if !matches!(
-            self.refusal_record(uid, "first_byte_timeout"),
+            self.refusal_record(peer_user_number, "first_byte_timeout"),
             RefusalRecord::Suppressed
         ) {
+            let silent_seconds = FIRST_BYTE_WAIT.as_secs();
             log::warn!(
-                "a connection from uid {uid} on {} sent nothing for {}s and was closed",
+                "a connection from user number {peer_user_number} on {} sent nothing for {silent_seconds}s and was closed",
                 socket_path.display(),
-                FIRST_BYTE_WAIT.as_secs()
             );
         }
     }
