@@ -95,9 +95,11 @@ impl OperatorServer {
         }
         self.refuse_while_throttled(uid).await?;
 
-        let bytes = passphrase.expose().as_bytes().to_vec();
-        match self.verify_passphrase(bytes.clone()).await? {
-            Ok(()) => self.accept_unlock(uid, status, bytes).await,
+        // The bytes go straight into the zeroizing type and stay in it, on
+        // every path: the copies below are clones of it, never a plain Vec.
+        let passphrase = Passphrase::new(passphrase.expose().as_bytes().to_vec());
+        match self.verify_passphrase(passphrase.clone()).await? {
+            Ok(()) => self.accept_unlock(uid, status, passphrase).await,
             Err(StoreError::WrongPassphrase) => Err(self.refuse_wrong_passphrase(uid).await),
             Err(error) => Err(ChannelError::new(error_code::INTERNAL, error.to_string())),
         }
@@ -131,14 +133,12 @@ impl OperatorServer {
     /// drops them: the check changes nothing.
     async fn verify_passphrase(
         &self,
-        bytes: Vec<u8>,
+        passphrase: Passphrase,
     ) -> Result<Result<(), StoreError>, ChannelError> {
         let path = self.store.path().to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            Store::unlock(&path, &Passphrase::new(bytes)).map(|_verified| ())
-        })
-        .await
-        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))
+        tokio::task::spawn_blocking(move || Store::unlock(&path, &passphrase).map(|_verified| ()))
+            .await
+            .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))
     }
 
     /// The passphrase verified: its audit row is written first, and only then
@@ -148,7 +148,7 @@ impl OperatorServer {
         &self,
         uid: u32,
         status: StoreStatus,
-        bytes: Vec<u8>,
+        passphrase: Passphrase,
     ) -> Result<(), ChannelError> {
         let was_locked = status == StoreStatus::Locked;
         let event = if was_locked {
@@ -162,7 +162,7 @@ impl OperatorServer {
 
         if was_locked {
             let store = self.store.clone();
-            tokio::task::spawn_blocking(move || store.unlock(&Passphrase::new(bytes)))
+            tokio::task::spawn_blocking(move || store.unlock(&passphrase))
                 .await
                 .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
                 .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;

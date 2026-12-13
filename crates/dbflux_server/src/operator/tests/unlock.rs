@@ -79,3 +79,9 @@ fn a_verified_passphrase_clears_the_run_and_other_uids_are_untouched() {
         "the count starts over after a success"
     );
 }
+
+#[test]
+fn the_passphrase_type_the_unlock_carries_is_zeroized_on_drop() {
+    fn zeroizes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    zeroizes_on_drop::<crate::store::Passphrase>();
+}

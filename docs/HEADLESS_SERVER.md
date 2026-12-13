@@ -56,5 +56,99 @@ and CSV file sources) are not included.
 
 ## Daemon mode
 
-A daemon mode — one long-lived process on the server, serving agents and linked
-desktop machines over local sockets — is coming in a later change.
+`dbflux-server daemon` is one long-lived process on the server. It owns
+`dbflux.db`, serves agents over the agent socket and the desktop over the
+operator socket, and refuses to start on a configuration it cannot make safe.
+
+### Startup refusals
+
+The daemon exits before binding or opening anything when:
+
+- it runs as uid 0, or the operator uid is 0 or the daemon's own uid;
+- `agents_gid` and `operator_gid` are the same group, so a member of one socket's
+  group could reach both;
+- the unit passed no agent or no operator socket descriptor, or `LISTEN_FDS` is
+  anything but a plain decimal (no sign, no padding);
+- an RPC auth provider or secret provider is enabled in the daemon's database.
+  Daemon mode resolves values through the encrypted store only, so disable or
+  remove the service first; disabled services and RPC drivers do not stop it;
+- the unit provides `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` and the
+  configuration does not declare `auto_unlock` (below).
+
+### Unlocking the store
+
+```toml
+auto_unlock = "physical-tpm"
+```
+
+The unit's `dbflux-store.passphrase` credential unlocks the store at startup only
+when the configuration declares `auto_unlock = "physical-tpm"`, a TPM the operator
+controls physically. Seal the credential to it and load it with
+`LoadCredentialEncrypted=`, never `LoadCredential=` or `SetCredential=`. A vTPM
+counts as no TPM: on a VPS leave the key out, start the store locked and unlock it
+over the operator channel. No other value is accepted.
+
+**Breaking change.** A unit that ships `dbflux-store.passphrase` without
+`auto_unlock` used to unlock the store; the daemon now refuses to start and names
+the credential. Add the declaration (physical TPM only) or remove the credential.
+
+Unlock attempts over the operator channel are verified even when the store is
+already unlocked, and audited either way. After 3 wrong passphrases in a row from
+one uid, the next attempt is not checked and answers `unlock_throttled`; the wait
+starts at 2 s, doubles with each further failure and is capped at 300 s.
+
+### Strict egress
+
+Every profile the daemon loads at startup or receives through a copy reaches its
+database over verified TLS, or is not served.
+
+- PostgreSQL, MySQL and MariaDB profiles get `egress_tls = "true"` in their
+  connection settings, whatever the profile said, so the driver refuses every mode
+  that does not verify the server (`verify-full` for PostgreSQL), naming the mode.
+  A profile that never set an SSL mode is refused as `prefer`.
+- Every other driver is unavailable: a copy is refused, and a session on a loaded
+  profile is refused, with `driver_unavailable` naming the driver.
+- **Loopback exception.** A profile of another driver is served only when all of
+  these hold: it reaches its database through an SSH tunnel; it sets
+  `egress_tunnel_loopback = "true"` in its connection settings; and the one
+  `host:port` the driver dials is the bastion's own loopback (`127.0.0.1`, `::1`
+  or `localhost`). A URI (`use_uri`), a Redis cluster or sentinel topology or any
+  `additional_nodes`, a MongoDB host list or `mongodb+srv`, and every driver that
+  does not reach a host through a tunnel are refused, because they can dial
+  addresses outside the tunnel.
+
+### Operator statements
+
+A statement through the operator channel follows the profile's read-only flag, its
+environment rule and the dangerous-query check, in the same order as the headless
+commands. The channel has no field to type a confirmation, so a statement that
+needs one is refused before any connection is made with `confirmation_required`:
+an environment rule of typed confirmation or approval, or a dangerous statement
+such as `DELETE` without `WHERE`. A typed-confirmation field is future work.
+
+A read runs where the database itself refuses writes. A driver that cannot enforce
+that is refused for reads with `read_only_unenforceable`, naming the driver.
+
+### Limits and error codes
+
+| Code | Meaning |
+|---|---|
+| `confirmation_required` | The statement needs a confirmation the channel cannot carry. |
+| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. |
+| `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
+| `too_many_statements` | 32 statements already in flight on the connection. |
+| `too_many_sessions` | 8 open sessions on the connection, or 16 for the uid. |
+| `rate_limited` | The uid's request bucket is empty; the connection stays open. |
+| `unlock_throttled` | The uid is waiting out an unlock backoff. |
+| `audit_unavailable` | The action's audit row could not be written within 6 s. |
+
+Requests are limited per uid with a token bucket of 100 requests that refills at
+50 per second.
+
+Copy, unlock, approve and reject are audited or they do not stand. A copy and an
+unlock write their row first and are undone, or never applied, when it cannot be
+written. An approval or rejection cannot be taken back, so when its row cannot be
+written the reply is `audit_unavailable` and says the decision was applied but not
+audited. A copy refused because the store is locked or missing is audited like any
+other refusal. Shutdown aborts statement tasks, and a copy interrupted between the
+store batch and the profile save removes the batch.

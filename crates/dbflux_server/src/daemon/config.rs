@@ -421,6 +421,41 @@ pub enum DaemonStartupError {
 impl fmt::Display for DaemonStartupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ConfigUnreadable { .. }
+            | Self::ConfigInvalid { .. }
+            | Self::EmptyIdentityMap
+            | Self::AgentUidIsOperatorUid { .. }
+            | Self::AgentUidIsDaemonUid { .. }
+            | Self::IdentityMap { .. }
+            | Self::AgentUidIsRoot
+            | Self::DaemonIsRoot
+            | Self::SharedSocketGroup { .. } => self.fmt_configuration(formatter),
+            Self::MissingAgentListener
+            | Self::MissingOperatorListener
+            | Self::OperatorUidIsDaemonUid { .. }
+            | Self::OperatorUidIsRoot
+            | Self::ZeroConnectionCap
+            | Self::ZeroIdleTimeout
+            | Self::MissingAgentGroup
+            | Self::AmbiguousAgentGroup
+            | Self::MissingOperatorGroup => self.fmt_identities(formatter),
+            Self::AmbiguousOperatorGroup
+            | Self::UnknownAgentGroup { .. }
+            | Self::UnknownOperatorGroup { .. }
+            | Self::StoreUnlock { .. }
+            | Self::ForbiddenValueSource { .. }
+            | Self::UnknownAutoUnlock { .. }
+            | Self::UndeclaredStoreCredential { .. }
+            | Self::StoreProviderConflict { .. } => self.fmt_store(formatter),
+        }
+    }
+}
+
+/// The messages are split by the part of the startup they refuse; `fmt` routes
+/// every variant to exactly one of these, so the catch-all arms are never taken.
+impl DaemonStartupError {
+    fn fmt_configuration(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::ConfigUnreadable { path, source } => write!(
                 formatter,
                 "cannot read the daemon configuration {}: {source}",
@@ -466,6 +501,12 @@ impl fmt::Display for DaemonStartupError {
                 "agents_gid and operator_gid are both {gid}; the agent and operator sockets must \
                  have different groups, so the daemon refuses to start"
             ),
+            _ => Ok(()),
+        }
+    }
+
+    fn fmt_identities(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::MissingAgentListener => write!(
                 formatter,
                 "the unit passed no agent socket descriptor (socket activation named none); the \
@@ -511,6 +552,12 @@ impl fmt::Display for DaemonStartupError {
                 "operator_group (or operator_gid) is required: adoption must check the group the \
                  unit gave the operator socket instead of trusting the socket file"
             ),
+            _ => Ok(()),
+        }
+    }
+
+    fn fmt_store(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::AmbiguousOperatorGroup => write!(
                 formatter,
                 "operator_group and operator_gid are both set, and they could disagree; set one \
@@ -546,6 +593,7 @@ impl fmt::Display for DaemonStartupError {
                 AutoUnlock::PHYSICAL_TPM
             ),
             Self::StoreProviderConflict { message } => write!(formatter, "{message}"),
+            _ => Ok(()),
         }
     }
 }

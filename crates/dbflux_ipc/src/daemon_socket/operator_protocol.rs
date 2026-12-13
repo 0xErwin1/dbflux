@@ -422,8 +422,9 @@ pub mod error_code {
     /// and must wait before another attempt is even checked.
     pub const UNLOCK_THROTTLED: &str = "unlock_throttled";
     /// The action's audit row could not be written within its bound, so the
-    /// action is reported as failed and, where it changed state, undone: an
-    /// operator action that leaves no trace is not allowed to stand.
+    /// action is reported as failed. A copy and an unlock are undone or never
+    /// applied; an approve or reject cannot be taken back, so for those the
+    /// decision is applied but not audited, and the message says so.
     pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
     pub const INTERNAL: &str = "internal";
 }
