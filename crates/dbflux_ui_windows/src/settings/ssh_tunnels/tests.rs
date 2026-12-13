@@ -1375,11 +1375,7 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
         presented: "SHA256:8Yb2sKd0pRzVn6mQf4tLx1uHj7cWgEi3aT9oNs5rBdPk".to_string(),
     };
 
-    for (width, height) in [
-        (700.0_f32, 900.0_f32),
-        (1320.0, 900.0),
-        (1908.0, 900.0),
-    ] {
+    for (width, height) in [(700.0_f32, 900.0_f32), (1320.0, 900.0), (1908.0, 900.0)] {
         for (status, refusal, spanning, others) in [
             (
                 SshTestStatus::UnknownHostKey,
