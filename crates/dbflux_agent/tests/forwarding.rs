@@ -593,3 +593,29 @@ fn an_answer_written_before_the_client_is_done_reaches_stdout_within_a_second() 
     let status = wait_for_exit(&mut child);
     assert_eq!(status.code(), Some(0));
 }
+
+#[test]
+fn a_daemon_that_closes_before_any_reply_is_reported_and_exits_non_zero() {
+    let scratch = ScratchDir::new("closed-silent");
+    let socket = scratch.socket_path();
+    let listener = UnixListener::bind(&socket).expect("bind the stand-in agent socket");
+    let closer = std::thread::spawn(move || {
+        // Accepts and closes without a byte, as the daemon does with a client that
+        // stayed silent past its first-byte deadline.
+        listener.accept().map(|(stream, _address)| drop(stream))
+    });
+
+    let mut child = spawn_agent(&socket, &["--dev"]);
+    let status = wait_for_exit(&mut child);
+    closer
+        .join()
+        .expect("the stand-in thread")
+        .expect("the stand-in accepts");
+
+    assert_eq!(status.code(), Some(1), "no reply at all is a refusal");
+    let stderr = stderr_of(child);
+    assert!(
+        stderr.contains("closed the connection before replying"),
+        "the message says what happened: {stderr}"
+    );
+}

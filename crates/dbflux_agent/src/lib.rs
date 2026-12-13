@@ -114,7 +114,15 @@ fn forward(options: &Options) -> u8 {
     };
 
     match copy_until_either_side_closes(stream) {
-        Ok(()) => EXIT_OK,
+        Ok(0) => {
+            eprintln!(
+                "dbflux-agent: the daemon at {} closed the connection before replying; it closes \
+                 a connection that sends nothing for a few seconds, and one that is over a limit",
+                options.socket.display()
+            );
+            EXIT_REFUSED
+        }
+        Ok(_bytes) => EXIT_OK,
         Err(error) => {
             eprintln!(
                 "dbflux-agent: forwarding to {} failed: {error}",
@@ -128,9 +136,9 @@ fn forward(options: &Options) -> u8 {
 /// Opens the agent socket and refuses it unless the peer is the user who owns
 /// the socket file.
 ///
-/// A root peer is retried with an exponential backoff bounded in total: the kernel credits a connection queued before the
-/// daemon called `listen` to the process that listened first, which under socket
-/// activation is PID 1. Nothing is written to such a connection — it is dropped
+/// A root peer is retried with an exponential backoff bounded in total: the
+/// kernel credits a connection queued before the daemon called `listen` to the
+/// process that listened first, which under socket activation is PID 1. Nothing is written to such a connection — it is dropped
 /// and a new one is opened, because the credentials are copied at connect time.
 fn connect_verified(options: &Options) -> Result<UnixStream, AgentError> {
     // The directory first: the socket file's owner only means something if nobody
@@ -211,7 +219,7 @@ async fn connect_once(options: &Options, owner_uid: u32) -> Result<Option<UnixSt
 /// closes the socket, whatever stdin is doing. The writing half runs on its own
 /// thread and shuts the socket's write half down when stdin reaches EOF, so the
 /// daemon sees the end of the agent's stream instead of waiting for more.
-fn copy_until_either_side_closes(stream: UnixStream) -> io::Result<()> {
+fn copy_until_either_side_closes(stream: UnixStream) -> io::Result<u64> {
     let write_half = stream.try_clone()?;
 
     let stdin_forwarder = std::thread::spawn(move || {
@@ -237,20 +245,21 @@ fn forward_stdin(mut socket: UnixStream) -> io::Result<()> {
     }
 }
 
-fn forward_to_stdout(mut socket: UnixStream) -> io::Result<()> {
+fn forward_to_stdout(mut socket: UnixStream) -> io::Result<u64> {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     let mut buffer = [0u8; FORWARD_BUFFER_SIZE];
+    let mut forwarded: u64 = 0;
 
     loop {
         let read = match socket.read(&mut buffer) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(forwarded),
             Ok(read) => read,
-            Err(error) if is_closed_stream(&error) => return Ok(()),
+            Err(error) if is_closed_stream(&error) => return Ok(forwarded),
             Err(error) => return Err(error),
         };
         let Some(chunk) = buffer.get(..read) else {
-            return Ok(());
+            return Ok(forwarded);
         };
 
         // Every chunk is written and flushed on its own: stdout is the MCP
@@ -259,10 +268,11 @@ fn forward_to_stdout(mut socket: UnixStream) -> io::Result<()> {
         // stream ended, which for a request/response protocol is a deadlock.
         if let Err(error) = stdout.write_all(chunk).and_then(|()| stdout.flush()) {
             if is_closed_stream(&error) {
-                return Ok(());
+                return Ok(forwarded);
             }
             return Err(error);
         }
+        forwarded = forwarded.saturating_add(read as u64);
     }
 }
 
