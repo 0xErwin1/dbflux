@@ -23,6 +23,16 @@ use tokio::net::UnixStream;
 /// peer from holding a file descriptor for long.
 pub(crate) const FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
 
+/// How many connections of one uid may wait for their first byte at once.
+///
+/// Each pending connection holds a descriptor for up to [`FIRST_BYTE_WAIT`], and
+/// a connection that has not spoken takes no per-uid slot, so without this a uid
+/// could hold the daemon's descriptors (and starve the operator socket) with
+/// silent connects. A real client needs one or two while it reconnects; a
+/// connection over the cap is closed at accept and audited like the per-uid
+/// connection cap.
+pub(crate) const MAX_PENDING_PER_UID: usize = 8;
+
 /// How many bytes are read while waiting: the beginning of the first frame.
 const FIRST_READ_BYTES: usize = 4096;
 

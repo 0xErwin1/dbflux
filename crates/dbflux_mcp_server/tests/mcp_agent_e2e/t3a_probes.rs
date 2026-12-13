@@ -32,7 +32,10 @@ async fn serve_as(
     let (server_side, client_side) = tokio::net::UnixStream::pair().expect("pair");
     let (server, id) = (server.clone(), id.to_string());
     tokio::spawn(async move {
-        if let Err(error) = server.serve_peer(server_side, &id).await {
+        if let Err(error) = server
+            .serve_peer(server_side, dbflux_ipc::daemon_socket::current_uid(), &id)
+            .await
+        {
             eprintln!("{error}");
         }
     });
@@ -178,7 +181,7 @@ async fn slots_are_released_and_silent_peers_end() {
     assert!(
         tokio::time::timeout(
             Duration::from_secs(3),
-            server.serve_peer(server_side, AGENT)
+            server.serve_peer(server_side, dbflux_ipc::daemon_socket::current_uid(), AGENT)
         )
         .await
         .is_ok()
@@ -189,7 +192,7 @@ async fn slots_are_released_and_silent_peers_end() {
     assert!(
         tokio::time::timeout(
             Duration::from_secs(3),
-            server.serve_peer(server_side, AGENT)
+            server.serve_peer(server_side, dbflux_ipc::daemon_socket::current_uid(), AGENT)
         )
         .await
         .is_ok()

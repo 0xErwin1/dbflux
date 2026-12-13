@@ -608,7 +608,7 @@ fn own_identity() -> UidIdentityMap {
 /// reconnects close theirs unwritten. Those must not take the per-uid slots the
 /// real connection needs.
 #[tokio::test]
-async fn dead_connections_queued_before_the_accept_loop_do_not_take_the_per_uid_slots() {
+async fn dead_and_silent_connections_queued_before_the_accept_loop_do_not_take_the_per_uid_slots() {
     let audit_path = dbflux_audit::temp_sqlite_path("daemon_cold_start.sqlite");
     let audit_service =
         dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
@@ -627,6 +627,16 @@ async fn dead_connections_queued_before_the_accept_loop_do_not_take_the_per_uid_
                 .expect("queue a connection that is dropped unwritten"),
         );
     }
+    // Two silent connections that stay open: with a cap of 2, a slot taken at
+    // accept time would leave none for the real connection below.
+    let mut silent = Vec::new();
+    for _ in 0..2 {
+        silent.push(
+            tokio::net::UnixStream::connect(&socket_path)
+                .await
+                .expect("queue a silent connection"),
+        );
+    }
     let mut real = tokio::net::UnixStream::connect(&socket_path)
         .await
         .expect("queue the real connection");
@@ -641,16 +651,16 @@ async fn dead_connections_queued_before_the_accept_loop_do_not_take_the_per_uid_
     });
 
     let answer = initialize_over(&mut real, Duration::from_secs(10)).await;
+    drop(silent);
     accepting.abort();
 
     let answer = answer.expect("the real connection gets an initialize response, not EOF");
     assert!(answer.contains("\"result\""), "{answer}");
 }
 
-/// A connection that stays silent past the first-byte wait never takes a slot
-/// either, so a peer that connects and says nothing cannot starve the uid.
+/// A connection that has not spoken never takes a slot, so a peer that connects and says nothing cannot starve the uid.
 #[tokio::test]
-async fn a_silent_connection_releases_its_place_after_the_first_byte_wait() {
+async fn a_silent_connection_never_takes_the_uids_only_slot() {
     let audit_path = dbflux_audit::temp_sqlite_path("daemon_silent_peer.sqlite");
     let audit_service =
         dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
@@ -1034,5 +1044,164 @@ async fn an_unterminated_last_frame_is_charged() {
             .iter()
             .any(|l| l.contains("\"id\":3") && l.contains("\"result\"")),
         "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn silent_connections_of_one_uid_are_bounded() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_silent_flood.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(1, Duration::from_secs(30)),
+    );
+    let identities = own_identity();
+    let peer_policy = PeerPolicy::from_identity_map(&identities);
+    let (listener, socket_path) = bound_agent_socket().await;
+    let accepting = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .accept_peers(&listener, &peer_policy, &identities)
+                .await
+        }
+    });
+
+    const CONNECTS: usize = 64;
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..CONNECTS {
+        let mut stream = tokio::net::UnixStream::connect(&socket_path)
+            .await
+            .expect("connect silently");
+        reads.spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut byte = [0u8; 1];
+            stream.read(&mut byte).await.map(|_| ()).ok();
+        });
+    }
+
+    // The refused connections observe EOF at once; the pending ones stay open for
+    // the five-second first-byte wait, so seeing every excess one closed well
+    // before that proves the cap and not the deadline.
+    let excess = CONNECTS - super::first_byte::MAX_PENDING_PER_UID;
+    let mut closed = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while closed < excess {
+        match tokio::time::timeout_at(deadline, reads.join_next()).await {
+            Ok(Some(_)) => closed += 1,
+            _ => break,
+        }
+    }
+    accepting.abort();
+    assert_eq!(
+        closed, excess,
+        "connections past the pending cap are closed at accept"
+    );
+}
+
+fn probe_event<'daemon>(
+    daemon: &'daemon DaemonServer,
+    code: &'static str,
+) -> impl std::future::Future<Output = ()> + 'daemon {
+    daemon.record_peer_event(
+        7,
+        std::path::Path::new("/run/dbflux/agent.sock"),
+        code,
+        "probe".to_string(),
+        code,
+    )
+}
+
+async fn audit_rows_with(daemon: &DaemonServer, code: &str) -> usize {
+    daemon
+        .state
+        .runtime
+        .read()
+        .await
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("read the audit log")
+        .iter()
+        .filter(|event| event.error_code.as_deref() == Some(code))
+        .count()
+}
+
+#[tokio::test]
+async fn shutdown_writes_every_queued_audit_row() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_shutdown_drain.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    // The accept loop is gone (a signal dropped it): only the writer and the
+    // queue are left, which is exactly what `shutdown` must drain.
+    daemon.start_audit_writer(std::path::Path::new("/run/dbflux/agent.sock"));
+    for _ in 0..5 {
+        probe_event(&daemon, "shutdown_probe").await;
+    }
+
+    daemon.shutdown(Duration::from_secs(10)).await;
+
+    assert_eq!(audit_rows_with(&daemon, "shutdown_probe").await, 5);
+    assert_eq!(daemon.audit_queue.outstanding(), 0);
+}
+
+#[tokio::test]
+async fn dropped_audit_rows_are_reported_in_one_aggregate_when_room_returns() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_dropped_rows.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    // A queue nobody drains, so it fills.
+    let mut receiver = daemon.audit_queue.open();
+    for _ in 0..AUDIT_QUEUE_CAPACITY + 3 {
+        probe_event(&daemon, "drop_probe").await;
+    }
+    while receiver.try_recv().is_ok() {}
+
+    probe_event(&daemon, "drop_probe").await;
+
+    let mut aggregate = None;
+    while let Ok(job) = receiver.try_recv() {
+        if job.event.action == "system_audit_rows_dropped" {
+            aggregate = Some(job.event);
+        }
+    }
+    let aggregate = aggregate.expect("one aggregate row says rows were dropped");
+    assert!(
+        aggregate
+            .details_json
+            .as_deref()
+            .is_some_and(|details| details.contains("\"dropped_rows\":3")),
+        "{aggregate:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_event_row_is_handed_off_without_waiting_for_the_database() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_handoff.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    daemon.start_audit_writer(std::path::Path::new("/run/dbflux/agent.sock"));
+    hold_audit_write_lock(&audit_path);
+
+    // Whether or not the hold has begun, handing the row over must not wait on
+    // the database: it returns as soon as the row is queued.
+    let started = Instant::now();
+    probe_event(&daemon, "handoff_probe").await;
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "handing a row over took {}ms",
+        started.elapsed().as_millis()
     );
 }
