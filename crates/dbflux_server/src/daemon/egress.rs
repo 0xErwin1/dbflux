@@ -112,36 +112,10 @@ fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {
 }
 
 /// Whether every address the driver will dial for `config` is the bastion's
-/// own loopback (C1'). The match is exhaustive on purpose, with no wildcard
-/// arm: a driver added later is refused until someone decides what it dials.
-///
-/// Only a single `host:port` target qualifies. A URI can carry any host list,
-/// a replica set or an SRV name, and a Redis server advertises nodes the
-/// profile never names, so each of those is refused outright. Drivers that do not reach a database host over a tunnel
-/// are refused as well.
+/// own loopback (C1'). What a configuration dials is `DbConfig`'s to say; only
+/// a single `host:port` target qualifies.
 fn dials_only_the_bastion_loopback(config: &DbConfig) -> bool {
-    match config {
-        DbConfig::Postgres { use_uri, host, .. }
-        | DbConfig::MySQL { use_uri, host, .. }
-        | DbConfig::MongoDB { use_uri, host, .. }
-        | DbConfig::SqlServer { use_uri, host, .. }
-        | DbConfig::Redshift { use_uri, host, .. } => !*use_uri && is_bastion_loopback(host),
-        // Redis is never eligible: a tunnelled connect probes the server's
-        // topology and, on a cluster, dials the node addresses the server
-        // advertises, outside the tunnel. The profile cannot prove what the
-        // server will advertise, so the daemon refuses it.
-        DbConfig::Redis { .. } => false,
-        DbConfig::SQLite { .. }
-        | DbConfig::DynamoDB { .. }
-        | DbConfig::CloudWatchLogs { .. }
-        | DbConfig::InfluxDB { .. }
-        | DbConfig::S3 { .. }
-        | DbConfig::ClickHouse { .. }
-        | DbConfig::Turso { .. }
-        | DbConfig::DuckDB { .. }
-        | DbConfig::AwsSecrets { .. }
-        | DbConfig::External { .. } => false,
-    }
+    config.single_dial_host().is_some_and(is_bastion_loopback)
 }
 
 /// The tunnel targets that leave no network hop after the SSH channel:
