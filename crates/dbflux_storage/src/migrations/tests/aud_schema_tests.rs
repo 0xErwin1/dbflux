@@ -48,6 +48,9 @@ fn expected_columns() -> std::collections::BTreeSet<String> {
         "error_message",
         "session_id",
         "correlation_id",
+        "chain_seq",
+        "prev_hash",
+        "row_hash",
     ]
     .into_iter()
     .map(String::from)
@@ -65,7 +68,7 @@ fn standalone_helper_creates_all_expected_columns_without_cfg_tables() {
 
     assert_eq!(
         cols, expected,
-        "standalone helper must produce exactly the expected 27 columns"
+        "standalone helper must produce exactly the expected 30 columns"
     );
 
     // No cfg_connection_profiles table must have been created by the helper.

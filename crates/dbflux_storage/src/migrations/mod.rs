@@ -199,6 +199,7 @@ impl MigrationRegistry {
         registry.register(mod_054_general_settings_reduce_motion::MigrationImpl);
         registry.register(mod_055_general_settings_key_hints::MigrationImpl);
         registry.register(mod_056_cfg_environments::MigrationImpl);
+        registry.register(mod_057_aud_audit_hash_chain::MigrationImpl);
         registry
     }
 
@@ -449,6 +450,7 @@ mod mod_053_snp_snippets;
 mod mod_054_general_settings_reduce_motion;
 mod mod_055_general_settings_key_hints;
 mod mod_056_cfg_environments;
+mod mod_057_aud_audit_hash_chain;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -512,6 +514,7 @@ fn conn_path(conn: &Connection) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     mod aud_schema_tests;
+    mod audit_hash_chain_migration_057;
     mod audit_settings_migration_014;
     mod editor_row_limit_migration;
     mod general_settings_fonts_migration;
@@ -1285,6 +1288,7 @@ mod tests {
             "054_general_settings_reduce_motion",
             "055_general_settings_key_hints",
             "056_cfg_environments",
+            "057_aud_audit_hash_chain",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

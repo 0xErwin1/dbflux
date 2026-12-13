@@ -354,6 +354,106 @@ println!("Deleted {} events in {} batches", stats.deleted_count, stats.batches);
 
 清理操作分批进行，以避免长时间写入事务。它不会自动运行——请将其加入定时后台任务或运维手册。
 
+清理只会删除哈希链中最旧的行，并在同一事务中记录清理锚点，因此验证仍可通过，并从清理边界开始；参见**防篡改（哈希链）**。
+
+## 防篡改（哈希链）
+
+审计日志是一条哈希链：删除、修改、重排或插入 `aud_audit_events` 中的行都可以被发现。每一行带有三个链列：
+
+| 列 | 含义 |
+|----|------|
+| `chain_seq` | 链中的位置，从 1 开始，没有空缺，唯一。 |
+| `prev_hash` | `chain_seq - 1` 那一行的 `row_hash`（小写 hex）。第一行指向创世锚点：64 个 0。 |
+| `row_hash` | 下述规范编码的 SHA-256（小写 hex）。 |
+
+### 规范编码
+
+`row_hash = SHA-256(编码)`，编码是固定的字节串，而不是 JSON，因此不涉及键顺序或文本规范化。所有整数均为大端序。
+
+```
+u64 length | "dbflux.audit.chain.v1"          域标签
+32 bytes   | prev_hash （hex 的原始字节）
+i64        | chain_seq
+u32        | 27 后面列的数量
+每一列按以下顺序：id, actor_id, tool_id, decision, reason, profile_id,
+classification, duration_ms, created_at, created_at_epoch_ms, level, category,
+action, outcome, actor_type, source_id, summary, connection_id, database_name,
+driver_id, object_type, object_id, details_json, error_code, error_message,
+session_id, correlation_id:
+  0x00                          NULL
+  0x01 | i64                    INTEGER
+  0x02 | f64 bits               REAL
+  0x03 | u64 length | bytes     TEXT (UTF-8)
+  0x04 | u64 length | bytes     BLOB
+```
+
+哈希覆盖 SQLite 实际存储的值及其存储类别，因此把整数改成数字相同的文本也算一次修改。它包含 `id` 和 `chain_seq`，所以重新编号或交换行同样算修改。更改列清单或编码需要新的域标签。
+
+### 哪些内容被纳入链
+
+- **新行。** 每次追加（`AuditService::record`、panic 钩子、每个 `EventSink` 调用方）都在一个 `BEGIN IMMEDIATE` 事务中读取链头、插入该行并写入其链列。无论同一进程还是多个进程，两个写入方都无法使链分叉：后者等待前者。`chain_seq` 上的唯一索引是最后一道防线。
+- **链出现之前的行。** 迁移 057 按 `id` 顺序从创世锚点开始为它们建链。它们的哈希只能证明自迁移以来未被改动，无法证明此前发生过什么。仅由独立审计存储打开过的数据库（未运行迁移）会在第一次追加时以同样方式建链。一旦链已有行或锚点，没有链列的行就不再是遗留行：验证会将其报告为被插入。升级后由旧版 DBFlux 写入的行也属此类。
+- **脱敏和限制不变。** 哈希基于已存储的内容计算：脱敏之后，使用查询指纹而非文本，且 `details_json` 上限为 64 KiB。
+
+### 保留策略与锚点
+
+`purge_old_events` 只删除链最旧的*前缀*：遇到第一条比截止时间新的行即停止，即使更靠后的行时间戳更早。同一事务内，它把最后删除的行（`anchor_seq`、`anchor_hash`）记录到单行表 `aud_audit_chain_anchor`，验证从该锚点开始。清空整个日志会把锚点移到链头，之后的追加会接续这条链。
+
+### 验证
+
+```rust
+use dbflux_audit::{AuditService, ChainVerifyError};
+
+let head = service.chain_head()?;            // 保存在数据库之外
+
+match service.verify_chain(Some(&head)) {
+    Ok(verified) => println!(
+        "rows {:?}..={:?} verified from anchor {}",
+        verified.first_seq, verified.last_seq, verified.anchor.seq
+    ),
+    Err(ChainVerifyError::Broken(broken)) => {
+        eprintln!("broken at seq {}: {:?}: {}", broken.seq, broken.kind, broken.detail)
+    }
+    Err(ChainVerifyError::Storage(error)) => return Err(error.into()),
+}
+```
+
+`verify_chain` 在一个读事务中读取整条链。成功时返回其覆盖的范围：起点 `anchor`（创世锚点或清理边界：`anchor.seq` 及之前的行已被清理，不在覆盖范围内）、`first_seq`、`last_seq`、`verified_rows`、`head`、链头是否与调用方提供的链头比对过（`head_confirmed`），以及从未启用过链的日志的 `unchained_rows`。失败时返回第一个断裂的序号及原因：
+
+| 类型 | 含义 |
+|------|------|
+| `edited` | 已存储的某一列、`prev_hash` 或 `row_hash` 与哈希不再一致。 |
+| `missing` | 缺少某个序号：有行被删除（开头、中间，或未记录的清理边界）。 |
+| `reordered` | 序号顺序与 `id` 顺序不一致：行被交换或重新编号。 |
+| `inserted` | 没有链列的行，或重复了某个序号的行。报告的 `seq` 是该行按 `id` 所处的位置。 |
+| `link_broken` | 该行自身一致，但接在另一个前驱之后：相邻行被改写。 |
+| `truncated` | 链在调用方提供的链头之前结束：尾部被删除。 |
+| `head_mismatch` | 所提供链头序号处的行哈希不同。 |
+| `anchor_invalid` | 记录的锚点不是 SHA-256 的 hex 摘要。 |
+| `head_purged` | 所提供的链头早于锚点，因此无法核对。这不是篡改。 |
+
+分类是尽力而为的；可靠的是第一个断裂的序号。运行此验证的 `dbflux-server` 命令是后续工作：在它出现之前，请在代码中调用 `AuditService::verify_chain`。
+
+### 链头哈希与链做不到的事
+
+哈希链能发现无法重新计算链的人所做的篡改。**它无法阻止能够写入数据库文件的攻击者：他们可以重写第一处改动之后的每一行和每个哈希，链依然会通过验证。** 有两点可以缩小这一缺口：
+
+- **被截断的尾部本身可以通过验证。** 删除最新的行会留下一条更短但内部一致的链。只有对照你之前记录并保存在数据库之外的链头才能发现：把它作为 `expected_head` 传入。
+- **外部锚点是缓解手段。** 定期（每次清理之后、每天，或会话结束时）把链头哈希导出到数据库写入方无法改写的地方：工单、带保留策略的对象存储、签名日志、仅追加的远程存储。之后的 `verify_chain(Some(&head))` 会在该链头之前的任何行被重写时失败。
+
+用 `AuditService::chain_head()` 或 SQL 读取链头：
+
+```sql
+SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1;
+-- 日志为空或已全部清理：
+SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
+```
+
+扩展导出（`AuditService::export_extended`，JSON 和 CSV）为每一行包含 `chain_seq`、`prev_hash` 和 `row_hash`，因此导出的最新一行带有链头。基础导出不包含。导出会把为空的遗留 `tool_id` 或 `decision` 显示为其映射值；这样的行只能在数据库中重新计算哈希。
+
+验证也无法证明清理只删除了应删除的行：锚点取的是最后被删除行的已存储哈希。
+
+
 ## 从 tracing 到审计的桥接
 
 tracing 桥接会捕获所有 DBFlux crate 中由 `log::*!` 与 `tracing::*!` 宏发出的结构化事件，并写入同一张 `aud_audit_events` 表，无需改动调用点。
@@ -580,3 +680,5 @@ AuditRepository           (dbflux_storage/src/repositories/audit.rs)
 | `crates/dbflux_audit/src/purge.rs` | 基于保留策略的事件清理 |
 | `crates/dbflux_audit/src/store/sqlite.rs` | SQLite 存储适配器 |
 | `crates/dbflux_storage/src/repositories/audit.rs` | `AuditRepository` + `AuditEventDto` |
+| `crates/dbflux_storage/src/repositories/audit_chain/` | 哈希链：规范编码、封存、清理锚点、验证 |
+| `crates/dbflux_storage/src/migrations/mod_057_aud_audit_hash_chain.rs` | 链列、锚点表、为现有行建链 |

@@ -7,12 +7,13 @@
 use std::path::{Path, PathBuf};
 
 use dbflux_core::observability::EventRecord;
-use dbflux_storage::repositories::audit::AuditEventDto;
+use dbflux_storage::repositories::audit::{AuditEventDto, ChainedAuditEventDto};
 use dbflux_storage::{
     AppendAuditEventExtended, AuditAggregateParams, AuditQueryFilter as StorageAuditQueryFilter,
     AuditRepository,
     error::{RepositoryError, StorageError},
 };
+use dbflux_storage::{ChainHead, ChainVerification, ChainVerifyError};
 
 use crate::query::AuditQueryFilter;
 use crate::{AuditError, AuditEvent};
@@ -176,6 +177,29 @@ impl SqliteAuditStore {
         dtos.reverse();
 
         Ok(dtos)
+    }
+
+    /// Queries audit events with their hash-chain columns, newest first.
+    pub fn query_chained(
+        &self,
+        filter: &AuditQueryFilter,
+    ) -> Result<Vec<ChainedAuditEventDto>, AuditError> {
+        self.repo
+            .query_chained(&Self::to_storage_filter(filter))
+            .map_err(to_audit_error)
+    }
+
+    /// The head of the hash chain (sequence number and hash).
+    pub fn chain_head(&self) -> Result<ChainHead, AuditError> {
+        self.repo.chain_head().map_err(to_audit_error)
+    }
+
+    /// Verifies the hash chain. See [`crate::AuditService::verify_chain`].
+    pub fn verify_chain(
+        &self,
+        expected_head: Option<&ChainHead>,
+    ) -> Result<ChainVerification, ChainVerifyError> {
+        self.repo.verify_chain(expected_head)
     }
 
     /// Records an audit event using the extended schema.

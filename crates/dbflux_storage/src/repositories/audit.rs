@@ -6,12 +6,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{RepositoryError, StorageError};
 use crate::migrations::aud_schema;
 use crate::paths;
+use crate::repositories::audit_chain::{
+    self, ChainHead, ChainVerification, ChainVerifyError, verify_chain_rows,
+};
 use crate::repositories::traits::Repository;
 
 /// Extended DTO for audit events stored in the unified database.
@@ -89,6 +92,19 @@ impl AuditEventDto {
             Some(self.decision.as_str()),
         )
     }
+}
+
+/// An audit event together with its hash-chain columns.
+///
+/// The chain fields are `None` only for a row that was inserted without them,
+/// which verification reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainedAuditEventDto {
+    #[serde(flatten)]
+    pub event: AuditEventDto,
+    pub chain_seq: Option<i64>,
+    pub prev_hash: Option<String>,
+    pub row_hash: Option<String>,
 }
 
 /// Input struct for appending an audit event with extended fields.
@@ -447,55 +463,11 @@ impl AuditRepository {
         &self,
         event: AppendAuditEventExtended<'_>,
     ) -> Result<AuditEventDto, RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
+        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
             source: rusqlite::Error::InvalidParameterName(e.to_string()),
         })?;
 
-        conn.execute(
-            r#"
-            INSERT INTO aud_audit_events (
-                actor_id, tool_id, decision, reason,
-                profile_id, classification, duration_ms, created_at_epoch_ms,
-                level, category, action, outcome, actor_type, source_id, summary,
-                connection_id, database_name, driver_id, object_type, object_id,
-                details_json, error_code, error_message, session_id, correlation_id
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25
-            )
-            "#,
-            params![
-                event.actor_id,
-                event.tool_id,
-                event.decision,
-                event.reason,
-                event.profile_id,
-                event.classification,
-                event.duration_ms,
-                event.created_at_epoch_ms,
-                event.level,
-                event.category,
-                event.action,
-                event.outcome,
-                event.actor_type,
-                event.source_id,
-                event.summary,
-                event.connection_id,
-                event.database_name,
-                event.driver_id,
-                event.object_type,
-                event.object_id,
-                event.details_json,
-                event.error_code,
-                event.error_message,
-                event.session_id,
-                event.correlation_id,
-            ],
-        )?;
-
-        let id = conn.last_insert_rowid();
+        let id = append_chained(&mut conn, &event)?;
 
         Ok(AuditEventDto {
             id,
@@ -530,6 +502,18 @@ impl AuditRepository {
 
     /// Queries audit events with the given filter.
     pub fn query(&self, filter: &AuditQueryFilter) -> Result<Vec<AuditEventDto>, RepositoryError> {
+        Ok(self
+            .query_chained(filter)?
+            .into_iter()
+            .map(|chained| chained.event)
+            .collect())
+    }
+
+    /// Queries audit events together with their hash-chain columns.
+    pub fn query_chained(
+        &self,
+        filter: &AuditQueryFilter,
+    ) -> Result<Vec<ChainedAuditEventDto>, RepositoryError> {
         let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
             source: rusqlite::Error::InvalidParameterName(e.to_string()),
         })?;
@@ -539,7 +523,8 @@ impl AuditRepository {
                     profile_id, classification, duration_ms, created_at, created_at_epoch_ms,
                     level, category, action, outcome, actor_type, source_id, summary,
                     connection_id, database_name, driver_id, object_type, object_id,
-                    details_json, error_code, error_message, session_id, correlation_id
+                    details_json, error_code, error_message, session_id, correlation_id,
+                    chain_seq, prev_hash, row_hash
              FROM aud_audit_events",
         );
 
@@ -565,34 +550,39 @@ impl AuditRepository {
 
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
-            events.push(AuditEventDto {
-                id: row.get(0)?,
-                actor_id: row.get(1)?,
-                tool_id: row.get(2)?,
-                decision: row.get(3)?,
-                reason: row.get(4)?,
-                profile_id: row.get(5)?,
-                classification: row.get(6)?,
-                duration_ms: row.get(7)?,
-                created_at: row.get(8)?,
-                created_at_epoch_ms: row.get(9)?,
-                level: row.get(10)?,
-                category: row.get(11)?,
-                action: row.get(12)?,
-                outcome: row.get(13)?,
-                actor_type: row.get(14)?,
-                source_id: row.get(15)?,
-                summary: row.get(16)?,
-                connection_id: row.get(17)?,
-                database_name: row.get(18)?,
-                driver_id: row.get(19)?,
-                object_type: row.get(20)?,
-                object_id: row.get(21)?,
-                details_json: row.get(22)?,
-                error_code: row.get(23)?,
-                error_message: row.get(24)?,
-                session_id: row.get(25)?,
-                correlation_id: row.get(26)?,
+            events.push(ChainedAuditEventDto {
+                event: AuditEventDto {
+                    id: row.get(0)?,
+                    actor_id: row.get(1)?,
+                    tool_id: row.get(2)?,
+                    decision: row.get(3)?,
+                    reason: row.get(4)?,
+                    profile_id: row.get(5)?,
+                    classification: row.get(6)?,
+                    duration_ms: row.get(7)?,
+                    created_at: row.get(8)?,
+                    created_at_epoch_ms: row.get(9)?,
+                    level: row.get(10)?,
+                    category: row.get(11)?,
+                    action: row.get(12)?,
+                    outcome: row.get(13)?,
+                    actor_type: row.get(14)?,
+                    source_id: row.get(15)?,
+                    summary: row.get(16)?,
+                    connection_id: row.get(17)?,
+                    database_name: row.get(18)?,
+                    driver_id: row.get(19)?,
+                    object_type: row.get(20)?,
+                    object_id: row.get(21)?,
+                    details_json: row.get(22)?,
+                    error_code: row.get(23)?,
+                    error_message: row.get(24)?,
+                    session_id: row.get(25)?,
+                    correlation_id: row.get(26)?,
+                },
+                chain_seq: row.get(27)?,
+                prev_hash: row.get(28)?,
+                row_hash: row.get(29)?,
             });
         }
 
@@ -620,15 +610,23 @@ impl AuditRepository {
     }
 
     /// Clears all audit events.
+    ///
+    /// The chain anchor moves to the head, so appends continue the chain.
     pub fn clear(&self) -> Result<(), RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
+        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
             source: rusqlite::Error::InvalidParameterName(e.to_string()),
         })?;
-        conn.execute("DELETE FROM aud_audit_events", [])?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        audit_chain::clear_chain(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Deletes audit events older than the given cutoff timestamp.
+    /// Deletes the oldest audit events older than the given cutoff timestamp.
+    ///
+    /// Only a prefix of the hash chain is deleted (the scan stops at the first
+    /// row that is not old enough) and the chain anchor moves to the last
+    /// deleted row, so [`AuditRepository::verify_chain`] keeps passing.
     ///
     /// ## Arguments
     ///
@@ -639,16 +637,40 @@ impl AuditRepository {
     ///
     /// The number of events deleted.
     pub fn delete_older_than(&self, cutoff_ms: i64, limit: usize) -> Result<i64, RepositoryError> {
+        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
+            source: rusqlite::Error::InvalidParameterName(e.to_string()),
+        })?;
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = audit_chain::purge_prefix(&tx, cutoff_ms, limit)?;
+        tx.commit()?;
+
+        Ok(deleted)
+    }
+
+    /// The head of the hash chain: the last row's sequence number and hash,
+    /// or the anchor when no row is left.
+    pub fn chain_head(&self) -> Result<ChainHead, RepositoryError> {
         let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
             source: rusqlite::Error::InvalidParameterName(e.to_string()),
         })?;
 
-        let deleted = conn.execute(
-            "DELETE FROM aud_audit_events WHERE created_at_epoch_ms < ?1 LIMIT ?2",
-            rusqlite::params![cutoff_ms, limit as i64],
-        )?;
+        audit_chain::read_head(&conn)
+    }
 
-        Ok(deleted as i64)
+    /// Verifies the whole hash chain in one read transaction.
+    ///
+    /// `expected_head` is a head recorded earlier outside the database; only
+    /// against it can a truncated tail be detected.
+    pub fn verify_chain(
+        &self,
+        expected_head: Option<&ChainHead>,
+    ) -> Result<ChainVerification, ChainVerifyError> {
+        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
+            source: rusqlite::Error::InvalidParameterName(e.to_string()),
+        })?;
+
+        verify_chain_rows(&mut conn, expected_head)
     }
 
     /// Updates the `log_capture_min_level` column on the singleton `cfg_audit_settings` row.
@@ -707,53 +729,9 @@ impl AuditRepository {
 
         // Arc<Mutex<T>>::try_lock returns Result<MutexGuard<'_, T>, TryLockError<MutexGuard<'_, T>>>
         match self.conn.try_lock() {
-            Ok(conn) => {
+            Ok(mut conn) => {
                 // Lock acquired — write the event inline
-                conn.execute(
-                    r#"
-                    INSERT INTO aud_audit_events (
-                        actor_id, tool_id, decision, reason,
-                        profile_id, classification, duration_ms, created_at_epoch_ms,
-                        level, category, action, outcome, actor_type, source_id, summary,
-                        connection_id, database_name, driver_id, object_type, object_id,
-                        details_json, error_code, error_message, session_id, correlation_id
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                        ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18, ?19, ?20,
-                        ?21, ?22, ?23, ?24, ?25
-                    )
-                    "#,
-                    params![
-                        event.actor_id,
-                        event.tool_id,
-                        event.decision,
-                        event.reason,
-                        event.profile_id,
-                        event.classification,
-                        event.duration_ms,
-                        event.created_at_epoch_ms,
-                        event.level,
-                        event.category,
-                        event.action,
-                        event.outcome,
-                        event.actor_type,
-                        event.source_id,
-                        event.summary,
-                        event.connection_id,
-                        event.database_name,
-                        event.driver_id,
-                        event.object_type,
-                        event.object_id,
-                        event.details_json,
-                        event.error_code,
-                        event.error_message,
-                        event.session_id,
-                        event.correlation_id,
-                    ],
-                )?;
-
-                let id = conn.last_insert_rowid();
+                let id = append_chained(&mut conn, &event)?;
                 Ok(Some(id))
             }
             Err(TryLockError::WouldBlock) => {
@@ -770,6 +748,68 @@ impl AuditRepository {
             }
         }
     }
+}
+
+/// Inserts the event and chains it after the head in one immediate
+/// transaction, so concurrent writers serialize instead of forking the chain.
+fn append_chained(
+    conn: &mut Connection,
+    event: &AppendAuditEventExtended<'_>,
+) -> Result<i64, RepositoryError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    audit_chain::prepare_append(&tx)?;
+
+    tx.execute(
+        r#"
+        INSERT INTO aud_audit_events (
+            actor_id, tool_id, decision, reason,
+            profile_id, classification, duration_ms, created_at_epoch_ms,
+            level, category, action, outcome, actor_type, source_id, summary,
+            connection_id, database_name, driver_id, object_type, object_id,
+            details_json, error_code, error_message, session_id, correlation_id
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18, ?19, ?20,
+            ?21, ?22, ?23, ?24, ?25
+        )
+        "#,
+        params![
+            event.actor_id,
+            event.tool_id,
+            event.decision,
+            event.reason,
+            event.profile_id,
+            event.classification,
+            event.duration_ms,
+            event.created_at_epoch_ms,
+            event.level,
+            event.category,
+            event.action,
+            event.outcome,
+            event.actor_type,
+            event.source_id,
+            event.summary,
+            event.connection_id,
+            event.database_name,
+            event.driver_id,
+            event.object_type,
+            event.object_id,
+            event.details_json,
+            event.error_code,
+            event.error_message,
+            event.session_id,
+            event.correlation_id,
+        ],
+    )?;
+
+    let id = tx.last_insert_rowid();
+
+    audit_chain::seal_row(&tx, id)?;
+    tx.commit()?;
+
+    Ok(id)
 }
 
 /// Column to group by in aggregate queries.

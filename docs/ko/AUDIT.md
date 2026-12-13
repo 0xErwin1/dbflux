@@ -373,6 +373,106 @@ println!("Deleted {} events in {} batches", stats.deleted_count, stats.batches);
 
 제거는 긴 쓰기 트랜잭션을 피하기 위해 일괄 처리됩니다. 자동으로 실행되지 않으므로 예약된 백그라운드 작업이나 운영자 런북에 추가합니다.
 
+제거는 해시 체인의 가장 오래된 행만 삭제하고 같은 트랜잭션에서 제거 앵커를 기록하므로, 검증은 계속 통과하며 제거 경계에서 시작합니다. **변조 증거 (해시 체인)**를 참고하세요.
+
+## 변조 증거 (해시 체인)
+
+감사 로그는 해시 체인입니다. `aud_audit_events`의 행을 삭제, 수정, 재정렬하거나 삽입하면 탐지할 수 있습니다. 모든 행에는 세 개의 체인 열이 있습니다.
+
+| 열 | 의미 |
+|----|------|
+| `chain_seq` | 1부터 시작하고 빈틈이 없는 체인 내 위치. 고유합니다. |
+| `prev_hash` | `chain_seq - 1` 행의 `row_hash`(소문자 hex). 첫 행은 제네시스 앵커(0 64개)를 가리킵니다. |
+| `row_hash` | 아래 정규 인코딩의 SHA-256(소문자 hex). |
+
+### 정규 인코딩
+
+`row_hash = SHA-256(인코딩)`이며, 인코딩은 JSON이 아닌 고정 바이트열이므로 키 순서나 텍스트 정규화가 개입하지 않습니다. 모든 정수는 big-endian입니다.
+
+```
+u64 length | "dbflux.audit.chain.v1"          도메인 태그
+32 bytes   | prev_hash (hex의 원시 바이트)
+i64        | chain_seq
+u32        | 27 뒤따르는 열의 수
+열마다 다음 순서로: id, actor_id, tool_id, decision, reason, profile_id,
+classification, duration_ms, created_at, created_at_epoch_ms, level, category,
+action, outcome, actor_type, source_id, summary, connection_id, database_name,
+driver_id, object_type, object_id, details_json, error_code, error_message,
+session_id, correlation_id:
+  0x00                          NULL
+  0x01 | i64                    INTEGER
+  0x02 | f64 bits               REAL
+  0x03 | u64 length | bytes     TEXT (UTF-8)
+  0x04 | u64 length | bytes     BLOB
+```
+
+해시는 SQLite가 저장한 값을 저장 클래스까지 그대로 포함하므로, 정수를 같은 숫자의 텍스트로 바꾸는 것도 수정입니다. `id`와 `chain_seq`도 포함하므로 행의 번호를 다시 매기거나 바꾸는 것도 수정입니다. 열 목록이나 인코딩을 바꾸려면 새 도메인 태그가 필요합니다.
+
+### 체인에 포함되는 대상
+
+- **새 행.** 모든 추가(`AuditService::record`, 패닉 훅, 모든 `EventSink` 호출자)는 하나의 `BEGIN IMMEDIATE` 트랜잭션에서 헤드를 읽고, 행을 삽입하고, 체인 열을 기록합니다. 한 프로세스든 여러 프로세스든 두 작성자가 체인을 갈라지게 할 수 없습니다. 두 번째 작성자는 첫 번째를 기다립니다. `chain_seq`의 고유 인덱스가 마지막 방어선입니다.
+- **체인 이전에 있던 행.** 마이그레이션 057이 `id` 순서로 제네시스 앵커부터 체인에 연결합니다. 이 해시는 마이그레이션 이후 변경되지 않았음을 증명할 뿐, 그 이전에 무슨 일이 있었는지는 증명하지 못합니다. 독립 감사 저장소만 연 데이터베이스(마이그레이션 미실행)는 첫 추가 시 같은 방식으로 체인에 연결됩니다. 체인에 행이나 앵커가 생기면 체인 열이 없는 행은 더 이상 레거시 행이 아니며, 검증이 삽입된 행으로 보고합니다. 업그레이드 후 이전 DBFlux 빌드가 쓴 행도 포함됩니다.
+- **마스킹과 한도는 그대로입니다.** 해시는 저장된 값에 대해 계산됩니다. 마스킹 이후, 쿼리 텍스트 대신 지문을 사용하고 `details_json`을 64 KiB로 제한한 값입니다.
+
+### 보존과 앵커
+
+`purge_old_events`는 체인의 가장 오래된 *접두부*만 삭제합니다. 기준 시각보다 새로운 첫 행에서 멈추며, 뒤쪽 행의 타임스탬프가 더 오래되었더라도 마찬가지입니다. 같은 트랜잭션에서 마지막으로 삭제한 행(`anchor_seq`, `anchor_hash`)을 한 행짜리 테이블 `aud_audit_chain_anchor`에 기록하며, 검증은 이 앵커에서 시작합니다. 로그 전체를 비우면 앵커가 헤드로 이동하므로 이후 추가가 체인을 이어 갑니다.
+
+### 검증
+
+```rust
+use dbflux_audit::{AuditService, ChainVerifyError};
+
+let head = service.chain_head()?;            // 데이터베이스 밖에 보관합니다
+
+match service.verify_chain(Some(&head)) {
+    Ok(verified) => println!(
+        "rows {:?}..={:?} verified from anchor {}",
+        verified.first_seq, verified.last_seq, verified.anchor.seq
+    ),
+    Err(ChainVerifyError::Broken(broken)) => {
+        eprintln!("broken at seq {}: {:?}: {}", broken.seq, broken.kind, broken.detail)
+    }
+    Err(ChainVerifyError::Storage(error)) => return Err(error.into()),
+}
+```
+
+`verify_chain`은 하나의 읽기 트랜잭션에서 전체 체인을 읽습니다. 성공하면 검증한 범위를 반환합니다. 시작한 `anchor`(제네시스 앵커 또는 제거 경계. `anchor.seq`까지의 행은 제거되어 포함되지 않음), `first_seq`, `last_seq`, `verified_rows`, `head`, 호출자가 제공한 헤드와 비교했는지(`head_confirmed`), 그리고 체인이 시작된 적 없는 로그의 `unchained_rows`입니다. 실패하면 처음으로 깨진 시퀀스 번호와 이유를 반환합니다.
+
+| 종류 | 의미 |
+|------|------|
+| `edited` | 저장된 열, `prev_hash` 또는 `row_hash`가 더 이상 해시와 일치하지 않습니다. |
+| `missing` | 시퀀스 번호가 없습니다. 행이 삭제되었습니다(처음, 중간, 또는 기록되지 않은 제거 경계). |
+| `reordered` | 시퀀스 순서와 `id` 순서가 일치하지 않습니다. 행이 바뀌었거나 번호가 다시 매겨졌습니다. |
+| `inserted` | 체인 열이 없거나 시퀀스 번호가 중복된 행입니다. 보고되는 `seq`는 `id` 기준으로 그 행이 차지하는 위치입니다. |
+| `link_broken` | 행 자체는 일관되지만 다른 선행 행을 따릅니다. 이웃 행이 다시 쓰였습니다. |
+| `truncated` | 체인이 호출자가 제공한 헤드보다 먼저 끝납니다. 끝부분이 삭제되었습니다. |
+| `head_mismatch` | 제공된 헤드의 시퀀스 번호에 있는 행의 해시가 다릅니다. |
+| `anchor_invalid` | 기록된 앵커가 SHA-256 hex 다이제스트가 아닙니다. |
+| `head_purged` | 제공된 헤드가 앵커보다 오래되어 확인할 수 없습니다. 변조가 아닙니다. |
+
+분류는 최선의 추정이며, 믿을 수 있는 것은 처음 깨진 시퀀스 번호입니다. 이 검증을 실행하는 `dbflux-server` 명령은 후속 작업입니다. 그 전까지는 코드에서 `AuditService::verify_chain`을 호출하세요.
+
+### 헤드 해시와 체인이 하지 못하는 것
+
+해시 체인은 체인을 다시 계산할 수 없는 사람의 변조를 탐지합니다. **데이터베이스 파일에 쓸 수 있는 공격자는 막지 못합니다. 첫 변경 이후의 모든 행과 해시를 다시 쓸 수 있고, 그러면 체인은 검증을 통과합니다.** 두 가지가 이 틈을 줄입니다.
+
+- **잘린 끝부분은 단독으로 검증을 통과합니다.** 최신 행을 삭제하면 내부적으로 일관된 더 짧은 체인이 남습니다. 이전에 기록해 데이터베이스 밖에 보관한 헤드와 비교해야만 탐지됩니다. 그 헤드를 `expected_head`로 전달하세요.
+- **외부 앵커가 완화책입니다.** 헤드 해시를 주기적으로(제거 후마다, 매일, 또는 세션 종료 시) 데이터베이스 작성자가 다시 쓸 수 없는 곳(티켓, 보존 정책이 있는 오브젝트 스토어, 서명된 로그, 추가 전용 원격 저장소)으로 내보내세요. 이후 `verify_chain(Some(&head))`는 그 헤드까지의 행을 다시 쓴 경우 실패합니다.
+
+헤드는 `AuditService::chain_head()` 또는 SQL로 읽습니다.
+
+```sql
+SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1;
+-- 로그가 비었거나 전부 제거된 경우:
+SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
+```
+
+확장 내보내기(`AuditService::export_extended`, JSON 및 CSV)에는 모든 행의 `chain_seq`, `prev_hash`, `row_hash`가 포함되므로 내보낸 가장 최신 행이 헤드를 담습니다. 기본 내보내기에는 없습니다. 내보내기는 비어 있는 레거시 `tool_id`나 `decision`을 투영한 값으로 보여 주므로, 그런 행은 데이터베이스에서만 다시 해시할 수 있습니다.
+
+검증은 제거가 삭제해야 할 행만 삭제했는지도 증명할 수 없습니다. 앵커는 마지막으로 삭제한 행의 저장된 해시를 그대로 가져옵니다.
+
+
 ## Tracing 감사 브리지
 
 Tracing 브리지는 모든 DBFlux 크레이트에서 `log::*!`와 `tracing::*!` 매크로가 발행하는 구조화된 이벤트를 캡처하여, 호출 지점을 수정할 필요 없이 동일한 `aud_audit_events` 테이블에 기록합니다.
@@ -596,3 +696,5 @@ AuditRepository           (dbflux_storage/src/repositories/audit.rs)
 | `crates/dbflux_audit/src/purge.rs` | 보존 정책 기반 이벤트 제거 |
 | `crates/dbflux_audit/src/store/sqlite.rs` | SQLite 저장소 어댑터 |
 | `crates/dbflux_storage/src/repositories/audit.rs` | `AuditRepository` + `AuditEventDto` |
+| `crates/dbflux_storage/src/repositories/audit_chain/` | 해시 체인: 정규 인코딩, 봉인, 제거 앵커, 검증 |
+| `crates/dbflux_storage/src/migrations/mod_057_aud_audit_hash_chain.rs` | 체인 열, 앵커 테이블, 기존 행 체인 연결 |

@@ -1,5 +1,5 @@
 use crate::AuditEvent;
-use dbflux_storage::repositories::audit::AuditEventDto;
+use dbflux_storage::repositories::audit::{AuditEventDto, ChainedAuditEventDto};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditExportFormat {
@@ -52,17 +52,7 @@ pub fn export_extended(
     let normalized: Vec<_> = events
         .iter()
         .cloned()
-        .map(|mut event| {
-            if event.tool_id.trim().is_empty() {
-                event.tool_id = event.legacy_tool_id();
-            }
-
-            if event.decision.trim().is_empty() {
-                event.decision = event.legacy_decision();
-            }
-
-            event
-        })
+        .map(normalize_legacy_fields)
         .collect();
 
     match format {
@@ -71,54 +61,114 @@ pub fn export_extended(
     }
 }
 
+/// Column names of the extended CSV export, in row order.
+const EXTENDED_CSV_COLUMNS: &str = "id,actor_id,tool_id,decision,reason,profile_id,classification,\
+     duration_ms,created_at,created_at_epoch_ms,level,category,action,outcome,actor_type,\
+     source_id,summary,connection_id,database_name,driver_id,object_type,object_id,\
+     details_json,error_code,error_message,session_id,correlation_id";
+
 /// Exports extended audit events to CSV format with all DTO fields.
 fn export_extended_csv(events: &[AuditEventDto]) -> String {
-    let mut output = String::new();
-
-    // Header row with all extended fields
-    output.push_str(
-        "id,actor_id,tool_id,decision,reason,profile_id,classification,duration_ms,\
-         created_at,created_at_epoch_ms,level,category,action,outcome,actor_type,source_id,\
-         summary,connection_id,database_name,driver_id,object_type,object_id,\
-         details_json,error_code,error_message,session_id,correlation_id\n",
-    );
+    let mut output = format!("{EXTENDED_CSV_COLUMNS}\n");
 
     for event in events {
-        let quote = |s: Option<&str>| csv_quote(s.unwrap_or_default());
-
-        output.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-            event.id,
-            quote(Some(&event.actor_id)),
-            quote(Some(&event.tool_id)),
-            quote(Some(&event.decision)),
-            quote(event.reason.as_deref()),
-            quote(event.profile_id.as_deref()),
-            quote(event.classification.as_deref()),
-            event.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
-            quote(Some(&event.created_at)),
-            event.created_at_epoch_ms,
-            quote(event.level.as_deref()),
-            quote(event.category.as_deref()),
-            quote(event.action.as_deref()),
-            quote(event.outcome.as_deref()),
-            quote(event.actor_type.as_deref()),
-            quote(event.source_id.as_deref()),
-            quote(event.summary.as_deref()),
-            quote(event.connection_id.as_deref()),
-            quote(event.database_name.as_deref()),
-            quote(event.driver_id.as_deref()),
-            quote(event.object_type.as_deref()),
-            quote(event.object_id.as_deref()),
-            quote(event.details_json.as_deref()),
-            quote(event.error_code.as_deref()),
-            quote(event.error_message.as_deref()),
-            quote(event.session_id.as_deref()),
-            quote(event.correlation_id.as_deref()),
-        ));
+        output.push_str(&extended_csv_row(event));
+        output.push('\n');
     }
 
     output
+}
+
+/// One extended CSV row without its line terminator.
+fn extended_csv_row(event: &AuditEventDto) -> String {
+    let quote = |s: Option<&str>| csv_quote(s.unwrap_or_default());
+
+    format!(
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        event.id,
+        quote(Some(&event.actor_id)),
+        quote(Some(&event.tool_id)),
+        quote(Some(&event.decision)),
+        quote(event.reason.as_deref()),
+        quote(event.profile_id.as_deref()),
+        quote(event.classification.as_deref()),
+        event.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
+        quote(Some(&event.created_at)),
+        event.created_at_epoch_ms,
+        quote(event.level.as_deref()),
+        quote(event.category.as_deref()),
+        quote(event.action.as_deref()),
+        quote(event.outcome.as_deref()),
+        quote(event.actor_type.as_deref()),
+        quote(event.source_id.as_deref()),
+        quote(event.summary.as_deref()),
+        quote(event.connection_id.as_deref()),
+        quote(event.database_name.as_deref()),
+        quote(event.driver_id.as_deref()),
+        quote(event.object_type.as_deref()),
+        quote(event.object_id.as_deref()),
+        quote(event.details_json.as_deref()),
+        quote(event.error_code.as_deref()),
+        quote(event.error_message.as_deref()),
+        quote(event.session_id.as_deref()),
+        quote(event.correlation_id.as_deref()),
+    )
+}
+
+/// Exports extended audit events together with their hash-chain columns
+/// (`chain_seq`, `prev_hash`, `row_hash`).
+///
+/// The event fields are the same as [`export_extended`]; an empty legacy
+/// `tool_id` or `decision` is exported as its projection, so a verifier that
+/// recomputes hashes from the export needs the stored value for such rows.
+pub fn export_extended_chained(
+    events: &[ChainedAuditEventDto],
+    format: AuditExportFormat,
+) -> Result<String, serde_json::Error> {
+    let normalized: Vec<_> = events
+        .iter()
+        .cloned()
+        .map(|mut chained| {
+            chained.event = normalize_legacy_fields(chained.event);
+            chained
+        })
+        .collect();
+
+    match format {
+        AuditExportFormat::Json => serde_json::to_string_pretty(&normalized),
+        AuditExportFormat::Csv => {
+            let mut output = format!("{EXTENDED_CSV_COLUMNS},chain_seq,prev_hash,row_hash\n");
+
+            for chained in &normalized {
+                let optional = |value: Option<&str>| csv_quote(value.unwrap_or_default());
+
+                output.push_str(&format!(
+                    "{},{},{},{}\n",
+                    extended_csv_row(&chained.event),
+                    chained
+                        .chain_seq
+                        .map(|seq| seq.to_string())
+                        .unwrap_or_default(),
+                    optional(chained.prev_hash.as_deref()),
+                    optional(chained.row_hash.as_deref()),
+                ));
+            }
+
+            Ok(output)
+        }
+    }
+}
+
+fn normalize_legacy_fields(mut event: AuditEventDto) -> AuditEventDto {
+    if event.tool_id.trim().is_empty() {
+        event.tool_id = event.legacy_tool_id();
+    }
+
+    if event.decision.trim().is_empty() {
+        event.decision = event.legacy_decision();
+    }
+
+    event
 }
 
 #[cfg(test)]

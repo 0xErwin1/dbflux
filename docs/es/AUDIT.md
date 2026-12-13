@@ -427,6 +427,106 @@ La purga se ejecuta en lotes para evitar transacciones de escritura largas. No
 se ejecuta automáticamente — añádela a una tarea programada en segundo plano o a
 un runbook de operaciones.
 
+La purga borra solo las filas más antiguas de la cadena de hashes y registra un ancla de purga en la misma transacción, así que la verificación sigue pasando y parte del límite de la purga; consulta **Evidencia de manipulación (cadena de hashes)**.
+
+## Evidencia de manipulación (cadena de hashes)
+
+El registro de audit es una cadena de hashes: borrar, editar, reordenar o insertar una fila de `aud_audit_events` es detectable. Cada fila lleva tres columnas de cadena:
+
+| Columna | Significado |
+|---------|-------------|
+| `chain_seq` | Posición en la cadena, desde 1, sin huecos. Única. |
+| `prev_hash` | `row_hash` de la fila en `chain_seq - 1` (hex en minúsculas). La primera fila apunta al ancla génesis: 64 ceros. |
+| `row_hash` | SHA-256 en hex minúsculas de la codificación canónica descrita abajo. |
+
+### Codificación canónica
+
+`row_hash = SHA-256(codificación)`, donde la codificación es una cadena de bytes fija, no JSON, así que no intervienen el orden de claves ni la normalización de texto. Todos los enteros son big-endian.
+
+```
+u64 length | "dbflux.audit.chain.v1"          etiqueta de dominio
+32 bytes   | prev_hash (bytes crudos del hex)
+i64        | chain_seq
+u32        | 27 el número de columnas que siguen
+por columna, en este orden: id, actor_id, tool_id, decision, reason, profile_id,
+classification, duration_ms, created_at, created_at_epoch_ms, level, category,
+action, outcome, actor_type, source_id, summary, connection_id, database_name,
+driver_id, object_type, object_id, details_json, error_code, error_message,
+session_id, correlation_id:
+  0x00                          NULL
+  0x01 | i64                    INTEGER
+  0x02 | f64 bits               REAL
+  0x03 | u64 length | bytes     TEXT (UTF-8)
+  0x04 | u64 length | bytes     BLOB
+```
+
+El hash cubre los valores exactamente como SQLite los almacena, con su clase de almacenamiento, así que convertir un entero en los mismos dígitos como texto es una edición. Incluye `id` y `chain_seq`, así que renumerar o intercambiar filas también es una edición. Un cambio en la lista de columnas o en la codificación exige una etiqueta de dominio nueva.
+
+### Qué se encadena
+
+- **Filas nuevas.** Cada alta (`AuditService::record`, el hook de pánico, cada llamador de `EventSink`) se ejecuta en una sola transacción `BEGIN IMMEDIATE` que lee la cabeza, inserta la fila y escribe sus columnas de cadena. Dos escritores, en un proceso o en varios, no pueden bifurcar la cadena: el segundo espera al primero. Un índice único sobre `chain_seq` es la última línea de defensa.
+- **Filas anteriores a la cadena.** La migración 057 las encadena en orden de `id` desde el ancla génesis. Sus hashes demuestran que no han cambiado desde la migración; nada demuestra qué les pasó antes. Una base de datos que solo abrió el almacén de audit independiente (sin ejecutar migraciones) se encadena igual en su primera alta. Cuando la cadena ya tiene una fila o un ancla, una fila sin columnas de cadena deja de ser una fila heredada: la verificación la informa como insertada. Eso incluye una fila escrita por una versión anterior de DBFlux tras una actualización.
+- **La redacción y los límites no cambian.** El hash se calcula sobre lo almacenado: tras la redacción, con la huella de la consulta en lugar del texto y con `details_json` limitado a 64 KiB.
+
+### Retención y el ancla
+
+`purge_old_events` borra solo el *prefijo* más antiguo de la cadena: se detiene en la primera fila más reciente que el límite, aunque una fila posterior tenga una marca de tiempo más antigua. En la misma transacción registra la última fila borrada (`anchor_seq`, `anchor_hash`) en la tabla de una sola fila `aud_audit_chain_anchor`, y la verificación parte de esa ancla. Vaciar todo el registro mueve el ancla a la cabeza, así que las altas continúan la cadena.
+
+### Verificar
+
+```rust
+use dbflux_audit::{AuditService, ChainVerifyError};
+
+let head = service.chain_head()?;            // guárdala fuera de la base de datos
+
+match service.verify_chain(Some(&head)) {
+    Ok(verified) => println!(
+        "rows {:?}..={:?} verified from anchor {}",
+        verified.first_seq, verified.last_seq, verified.anchor.seq
+    ),
+    Err(ChainVerifyError::Broken(broken)) => {
+        eprintln!("broken at seq {}: {:?}: {}", broken.seq, broken.kind, broken.detail)
+    }
+    Err(ChainVerifyError::Storage(error)) => return Err(error.into()),
+}
+```
+
+`verify_chain` lee toda la cadena en una transacción de lectura. Si tiene éxito devuelve el rango que cubre: el `anchor` del que partió (el ancla génesis o el límite de purga: las filas hasta `anchor.seq` se purgaron y no están cubiertas), `first_seq`, `last_seq`, `verified_rows`, la `head`, si la cabeza se comparó con una aportada por quien llama (`head_confirmed`) y `unchained_rows` (solo en un registro cuya cadena nunca se inició). Si falla devuelve el primer número de secuencia roto y el motivo:
+
+| Tipo | Significado |
+|------|-------------|
+| `edited` | Una columna almacenada, `prev_hash` o `row_hash` ya no coincide con el hash. |
+| `missing` | Falta un número de secuencia: se borró una fila (al inicio, en medio, o frente a un límite de purga que no se registró). |
+| `reordered` | El orden por secuencia y el orden por `id` no coinciden: se intercambiaron o renumeraron filas. |
+| `inserted` | Una fila sin columnas de cadena, o que repite un número de secuencia. El `seq` informado es la posición que la fila ocupa por `id`. |
+| `link_broken` | La fila es coherente consigo misma pero sigue a otro predecesor: se reescribieron sus vecinas. |
+| `truncated` | La cadena termina antes de la cabeza que aportó quien llama: se borró la cola. |
+| `head_mismatch` | La fila en el número de secuencia de la cabeza aportada tiene otro hash. |
+| `anchor_invalid` | El ancla registrada no es un resumen SHA-256 en hex. |
+| `head_purged` | La cabeza aportada es anterior al ancla, así que no se puede comprobar. No es manipulación. |
+
+La clasificación es de mejor esfuerzo; lo fiable es el primer número de secuencia roto. El comando `dbflux-server` que ejecuta esta verificación es un seguimiento posterior: hasta que exista, llama a `AuditService::verify_chain` desde código.
+
+### El hash de cabeza y lo que la cadena no hace
+
+Una cadena de hashes detecta la manipulación por parte de alguien que no puede recalcular la cadena. **No detiene a un atacante que puede escribir el archivo de la base de datos: puede reescribir cada fila y cada hash posterior al primer cambio, y la cadena verificará.** Dos cosas reducen la brecha:
+
+- **Una cola truncada verifica por sí sola.** Borrar las filas más recientes deja una cadena más corta internamente coherente. Solo se detecta frente a una cabeza que registraste antes y guardaste fuera de la base de datos: pásala como `expected_head`.
+- **La mitigación es un ancla externa.** Exporta el hash de cabeza periódicamente (tras cada purga, a diario o al final de una sesión) a un lugar que quien escribe la base de datos no pueda reescribir: un ticket, un almacén de objetos con retención, un log firmado, un destino remoto de solo anexado. Un `verify_chain(Some(&head))` posterior falla ante cualquier reescritura de las filas hasta esa cabeza.
+
+Lee la cabeza con `AuditService::chain_head()` o con SQL:
+
+```sql
+SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1;
+-- registro vacío, o todo purgado:
+SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
+```
+
+La exportación extendida (`AuditService::export_extended`, JSON y CSV) incluye `chain_seq`, `prev_hash` y `row_hash` de cada fila, así que la fila exportada más reciente lleva la cabeza. La exportación básica no. Una exportación muestra un `tool_id` o `decision` heredado vacío como su proyección; esa fila solo se puede volver a hashear desde la base de datos.
+
+La verificación tampoco puede demostrar que una purga borró solo las filas debidas: el ancla toma el hash almacenado de la última fila borrada.
+
+
 ## Puente de Tracing a Audit
 
 El puente de tracing captura los eventos estructurados emitidos por las macros
@@ -750,3 +850,5 @@ Archivos clave:
 | `crates/dbflux_audit/src/purge.rs`                | Purga de eventos basada en retención          |
 | `crates/dbflux_audit/src/store/sqlite.rs`         | Adaptador del store de SQLite                 |
 | `crates/dbflux_storage/src/repositories/audit.rs` | `AuditRepository` + `AuditEventDto`           |
+| `crates/dbflux_storage/src/repositories/audit_chain/` | Cadena de hashes: codificación canónica, sellado, ancla de purga, verificación |
+| `crates/dbflux_storage/src/migrations/mod_057_aud_audit_hash_chain.rs` | Columnas de cadena, tabla de ancla, encadenado de filas existentes |

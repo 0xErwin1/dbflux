@@ -20,11 +20,13 @@ dbflux_approval.workspace = true
 dbflux_core.workspace = true
 dbflux_telemetry = { workspace = true, optional = true }
 dirs.workspace = true
+hex.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 
 chrono = { workspace = true }

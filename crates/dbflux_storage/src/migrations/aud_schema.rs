@@ -111,8 +111,49 @@ pub(crate) fn create_aud_audit_events(
     )?;
 
     add_extended_columns_if_missing(conn)?;
+    ensure_chain_schema(conn)?;
 
     Ok(())
+}
+
+/// The three hash-chain columns added to `aud_audit_events` by migration 057.
+const CHAIN_COLUMNS: &[(&str, &str)] = &[
+    ("chain_seq", "INTEGER"),
+    ("prev_hash", "TEXT"),
+    ("row_hash", "TEXT"),
+];
+
+/// Adds the hash-chain columns, the unique index over `chain_seq` and the
+/// `aud_audit_chain_anchor` table. Idempotent.
+///
+/// Called by [`create_aud_audit_events`] so the standalone audit store and
+/// the full migration path end up with the same schema, and by migration 057
+/// for databases that already hold rows.
+pub(crate) fn ensure_chain_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(aud_audit_events)")?;
+    let existing: std::collections::HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    for (column, column_type) in CHAIN_COLUMNS {
+        if !existing.contains(*column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE aud_audit_events ADD COLUMN {column} {column_type}"
+            ))?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aud_audit_events_chain_seq
+             ON aud_audit_events(chain_seq) WHERE chain_seq IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS aud_audit_chain_anchor (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             anchor_seq INTEGER NOT NULL,
+             anchor_hash TEXT NOT NULL,
+             updated_at_epoch_ms INTEGER NOT NULL
+         );",
+    )
 }
 
 /// Adds each of the 17 extended TEXT columns to `aud_audit_events` if they

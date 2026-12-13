@@ -1,0 +1,429 @@
+//! Verification of the audit hash chain.
+
+use rusqlite::{Connection, Row, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use super::{ChainHead, HASHED_COLUMNS, has_rows, hash_row, hashed_select_list, read_anchor};
+use crate::error::RepositoryError;
+
+/// Why verification stopped at a sequence number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainBreakKind {
+    /// A stored column, `prev_hash` or `row_hash` no longer matches the hash.
+    Edited,
+    /// A sequence number is absent: a row was deleted.
+    Missing,
+    /// Row ids do not grow with the sequence numbers: rows were swapped or
+    /// renumbered.
+    Reordered,
+    /// A row that is not part of the chain: it has no chain columns or
+    /// repeats a sequence number.
+    Inserted,
+    /// The row is self-consistent but follows a different predecessor than
+    /// the one in the chain: the neighbours were rewritten or spliced.
+    LinkBroken,
+    /// The chain ends before the head the caller expected: the tail was
+    /// deleted.
+    Truncated,
+    /// The row at the expected head's sequence number has another hash.
+    HeadMismatch,
+    /// The recorded anchor is malformed or does not continue into the first
+    /// row.
+    AnchorInvalid,
+    /// The expected head is older than the anchor, so purge removed what it
+    /// would be compared with. Not tampering; the head cannot be confirmed.
+    HeadPurged,
+}
+
+/// The first place where the chain does not hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainBreak {
+    /// The first broken sequence number. For a row without a sequence number
+    /// it is the position the row occupies by `id`.
+    pub seq: i64,
+    pub row_id: Option<i64>,
+    pub kind: ChainBreakKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Error)]
+pub enum ChainVerifyError {
+    #[error("audit chain broken at seq {}: {:?}: {}", .0.seq, .0.kind, .0.detail)]
+    Broken(ChainBreak),
+
+    #[error(transparent)]
+    Storage(#[from] RepositoryError),
+}
+
+impl From<rusqlite::Error> for ChainVerifyError {
+    fn from(source: rusqlite::Error) -> Self {
+        ChainVerifyError::Storage(RepositoryError::from(source))
+    }
+}
+
+/// What a successful verification covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainVerification {
+    /// Where the verified range starts: the genesis anchor, or the purge
+    /// boundary. Rows up to `anchor.seq` were purged and are not covered.
+    pub anchor: ChainHead,
+    /// First and last verified sequence numbers; `None` when no row is left.
+    pub first_seq: Option<i64>,
+    pub last_seq: Option<i64>,
+    pub verified_rows: u64,
+    /// The head at the end of the verified range (the anchor when empty).
+    pub head: ChainHead,
+    /// Whether the head was compared with a head the caller supplied. A
+    /// truncated tail is only detectable when it was.
+    pub head_confirmed: bool,
+    /// Rows without chain columns in a log whose chain was never started.
+    pub unchained_rows: u64,
+}
+
+const SEQ_COLUMN: usize = HASHED_COLUMNS.len();
+const PREV_COLUMN: usize = SEQ_COLUMN + 1;
+const HASH_COLUMN: usize = SEQ_COLUMN + 2;
+
+struct Walk {
+    expected_seq: i64,
+    expected_prev: String,
+    last_id: Option<i64>,
+    verified_rows: u64,
+    first_seq: Option<i64>,
+}
+
+fn broken(seq: i64, row_id: Option<i64>, kind: ChainBreakKind, detail: String) -> ChainVerifyError {
+    ChainVerifyError::Broken(ChainBreak {
+        seq,
+        row_id,
+        kind,
+        detail,
+    })
+}
+
+fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), ChainVerifyError> {
+    let id: i64 = row.get(0)?;
+    let seq: i64 = row.get(SEQ_COLUMN)?;
+    let stored_prev: Option<String> = row.get(PREV_COLUMN)?;
+    let stored_hash: Option<String> = row.get(HASH_COLUMN)?;
+
+    if seq < walk.expected_seq {
+        return Err(broken(
+            seq,
+            Some(id),
+            ChainBreakKind::Inserted,
+            format!(
+                "row {id} repeats sequence number {seq}; the next expected is {}",
+                walk.expected_seq
+            ),
+        ));
+    }
+
+    if seq > walk.expected_seq {
+        return Err(broken(
+            walk.expected_seq,
+            Some(id),
+            ChainBreakKind::Missing,
+            format!(
+                "sequence {} is absent; row {id} carries {seq}",
+                walk.expected_seq
+            ),
+        ));
+    }
+
+    if walk.last_id.is_some_and(|last| id <= last) {
+        return Err(broken(
+            seq,
+            Some(id),
+            ChainBreakKind::Reordered,
+            format!("row id {id} does not follow the previous row's id in sequence order"),
+        ));
+    }
+
+    let computed = hash_row(&walk.expected_prev, seq, row)?;
+
+    if stored_hash.as_deref() != Some(computed.as_str())
+        || stored_prev.as_deref() != Some(walk.expected_prev.as_str())
+    {
+        return Err(classify_mismatch(
+            conn,
+            walk,
+            row,
+            id,
+            seq,
+            stored_prev.as_deref(),
+        )?);
+    }
+
+    walk.first_seq.get_or_insert(seq);
+    walk.verified_rows += 1;
+    walk.expected_seq = seq + 1;
+    walk.expected_prev = computed;
+    walk.last_id = Some(id);
+
+    Ok(())
+}
+
+fn classify_mismatch(
+    conn: &Connection,
+    walk: &Walk,
+    row: &Row<'_>,
+    id: i64,
+    seq: i64,
+    stored_prev: Option<&str>,
+) -> Result<ChainVerifyError, ChainVerifyError> {
+    // Appends hand out ids and sequence numbers in the same order, so a later
+    // sequence number on an earlier id means rows were swapped or renumbered.
+    let inverted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM aud_audit_events WHERE chain_seq > ?1 AND id < ?2)",
+        rusqlite::params![seq, id],
+        |found| found.get(0),
+    )?;
+
+    if inverted {
+        return Ok(broken(
+            seq,
+            Some(id),
+            ChainBreakKind::Reordered,
+            format!(
+                "row {id} sits before rows with a lower id: sequence order and id order disagree"
+            ),
+        ));
+    }
+
+    let self_consistent_elsewhere = stored_prev
+        .filter(|prev| *prev != walk.expected_prev)
+        .and_then(|prev| hash_row(prev, seq, row).ok())
+        .zip(row.get::<_, Option<String>>(HASH_COLUMN).ok().flatten())
+        .is_some_and(|(recomputed, stored)| recomputed == stored);
+
+    Ok(if self_consistent_elsewhere {
+        broken(
+            seq,
+            Some(id),
+            ChainBreakKind::LinkBroken,
+            format!(
+                "row {id} does not continue the hash of sequence {}",
+                seq - 1
+            ),
+        )
+    } else {
+        broken(
+            seq,
+            Some(id),
+            ChainBreakKind::Edited,
+            format!("row {id} no longer matches its hash"),
+        )
+    })
+}
+
+/// Position an unchained row occupies by `id`, as a sequence number.
+fn unchained_position(
+    conn: &Connection,
+    id: i64,
+    anchor: &ChainHead,
+) -> Result<i64, ChainVerifyError> {
+    let preceding: Option<i64> = conn.query_row(
+        "SELECT MAX(chain_seq) FROM aud_audit_events WHERE chain_seq IS NOT NULL AND id < ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+
+    Ok(preceding.unwrap_or(anchor.seq) + 1)
+}
+
+fn check_unchained(conn: &Connection, anchor: &ChainHead) -> Result<(), ChainVerifyError> {
+    let first_id: Option<i64> = conn.query_row(
+        "SELECT MIN(id) FROM aud_audit_events WHERE chain_seq IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+
+    let Some(id) = first_id else {
+        return Ok(());
+    };
+
+    let seq = unchained_position(conn, id, anchor)?;
+
+    Err(broken(
+        seq,
+        Some(id),
+        ChainBreakKind::Inserted,
+        format!("row {id} has no chain columns inside a chained log"),
+    ))
+}
+
+fn walk_chain(
+    conn: &Connection,
+    anchor: &ChainHead,
+    expected_head: Option<&ChainHead>,
+) -> Result<(Walk, Option<String>), ChainVerifyError> {
+    let mut walk = Walk {
+        expected_seq: anchor.seq + 1,
+        expected_prev: anchor.hash.clone(),
+        last_id: None,
+        verified_rows: 0,
+        first_seq: None,
+    };
+    let mut hash_at_expected_head: Option<String> = None;
+
+    let select = format!(
+        "SELECT {}, chain_seq, prev_hash, row_hash FROM aud_audit_events
+         WHERE chain_seq IS NOT NULL ORDER BY chain_seq ASC, id ASC",
+        hashed_select_list()
+    );
+    let mut statement = conn.prepare(&select)?;
+    let mut rows = statement.query([])?;
+
+    while let Some(row) = rows.next()? {
+        check_row(conn, &mut walk, row)?;
+
+        if expected_head.is_some_and(|head| head.seq == walk.expected_seq - 1) {
+            hash_at_expected_head = Some(walk.expected_prev.clone());
+        }
+    }
+
+    Ok((walk, hash_at_expected_head))
+}
+
+fn check_expected_head(
+    expected: &ChainHead,
+    anchor: &ChainHead,
+    head: &ChainHead,
+    hash_at_expected: Option<&str>,
+) -> Result<(), ChainVerifyError> {
+    if expected.seq < anchor.seq {
+        return Err(broken(
+            expected.seq,
+            None,
+            ChainBreakKind::HeadPurged,
+            format!(
+                "the expected head (seq {}) is older than the anchor (seq {}); it was purged",
+                expected.seq, anchor.seq
+            ),
+        ));
+    }
+
+    if expected.seq > head.seq {
+        return Err(broken(
+            head.seq + 1,
+            None,
+            ChainBreakKind::Truncated,
+            format!(
+                "the chain ends at seq {} but a head at seq {} was expected",
+                head.seq, expected.seq
+            ),
+        ));
+    }
+
+    let actual = if expected.seq == anchor.seq {
+        Some(anchor.hash.as_str())
+    } else {
+        hash_at_expected
+    };
+
+    if actual != Some(expected.hash.as_str()) {
+        return Err(broken(
+            expected.seq,
+            None,
+            ChainBreakKind::HeadMismatch,
+            format!(
+                "the hash at seq {} differs from the expected head",
+                expected.seq
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn first_break_by_seq(first: ChainVerifyError, second: ChainVerifyError) -> ChainVerifyError {
+    match (&first, &second) {
+        (ChainVerifyError::Broken(a), ChainVerifyError::Broken(b)) if b.seq < a.seq => second,
+        _ => first,
+    }
+}
+
+fn verify_in_transaction(
+    conn: &Connection,
+    expected_head: Option<&ChainHead>,
+) -> Result<ChainVerification, ChainVerifyError> {
+    let anchor = read_anchor(conn)?;
+
+    if hex::decode(&anchor.hash).map_or(true, |bytes| bytes.len() != 32) {
+        return Err(broken(
+            anchor.seq,
+            None,
+            ChainBreakKind::AnchorInvalid,
+            "the recorded anchor hash is not a SHA-256 hex digest".to_string(),
+        ));
+    }
+
+    let chained = has_rows(conn, "chain_seq IS NOT NULL")?;
+    let anchored = anchor.seq != 0 || anchor.hash != super::GENESIS_HASH;
+
+    if !chained && !anchored {
+        let unchained_rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM aud_audit_events", [], |row| {
+                row.get(0)
+            })?;
+
+        return Ok(ChainVerification {
+            head: anchor.clone(),
+            anchor,
+            first_seq: None,
+            last_seq: None,
+            verified_rows: 0,
+            head_confirmed: false,
+            unchained_rows: u64::try_from(unchained_rows).unwrap_or_default(),
+        });
+    }
+
+    let walked = walk_chain(conn, &anchor, expected_head);
+    let unchained = check_unchained(conn, &anchor);
+
+    let (walk, hash_at_expected) = match (walked, unchained) {
+        (Err(chain_break), Err(unchained_break)) => {
+            return Err(first_break_by_seq(chain_break, unchained_break));
+        }
+        (Err(chain_break), Ok(())) => return Err(chain_break),
+        (Ok(_), Err(unchained_break)) => return Err(unchained_break),
+        (Ok(walked), Ok(())) => walked,
+    };
+
+    let head = ChainHead {
+        seq: walk.expected_seq - 1,
+        hash: walk.expected_prev.clone(),
+    };
+
+    if let Some(expected) = expected_head {
+        check_expected_head(expected, &anchor, &head, hash_at_expected.as_deref())?;
+    }
+
+    Ok(ChainVerification {
+        first_seq: walk.first_seq,
+        last_seq: walk.first_seq.map(|_| head.seq),
+        verified_rows: walk.verified_rows,
+        head,
+        anchor,
+        head_confirmed: expected_head.is_some(),
+        unchained_rows: 0,
+    })
+}
+
+/// Verifies the whole chain of the database behind `conn` in one read
+/// transaction.
+///
+/// `expected_head` is a head the caller recorded earlier and kept outside the
+/// database. Without it a truncated tail cannot be told from a log that never
+/// had those rows.
+pub(crate) fn verify_chain_rows(
+    conn: &mut Connection,
+    expected_head: Option<&ChainHead>,
+) -> Result<ChainVerification, ChainVerifyError> {
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+
+    verify_in_transaction(&transaction, expected_head)
+}

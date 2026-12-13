@@ -12,6 +12,9 @@ use dbflux_core::observability::{
     EventActorType, EventRecord, EventSink as CoreEventSink, EventSinkError, EventSourceId,
 };
 use dbflux_storage::error::RepositoryError;
+pub use dbflux_storage::{
+    ChainBreak, ChainBreakKind, ChainHead, ChainVerification, ChainVerifyError, GENESIS_HASH,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -307,8 +310,39 @@ impl AuditService {
         filter: &AuditQueryFilter,
         format: AuditExportFormat,
     ) -> Result<String, AuditError> {
-        let events = self.query_extended(filter)?;
-        export::export_extended(&events, format).map_err(AuditError::from)
+        let events = self.store.query_chained(filter)?;
+        export::export_extended_chained(&events, format).map_err(AuditError::from)
+    }
+
+    /// The head of the audit hash chain: the sequence number and hash of the
+    /// newest row (the purge anchor when no row is left).
+    ///
+    /// Copy it somewhere the database's writer cannot reach — a ticket, an
+    /// object store, a signed log — and pass it to
+    /// [`AuditService::verify_chain`] later: it is the only way to detect
+    /// that the newest rows were deleted. `chain_seq` and `row_hash` of the
+    /// newest row in `export_extended` are the same values.
+    pub fn chain_head(&self) -> Result<ChainHead, AuditError> {
+        self.store.chain_head()
+    }
+
+    /// Verifies the hash chain over `aud_audit_events`.
+    ///
+    /// Returns the verified range (`anchor` to `head`, with the rows it
+    /// covered) or the first broken sequence number and why: an edited,
+    /// missing, reordered or inserted row. Without `expected_head` a truncated
+    /// tail is indistinguishable from a log that never had those rows.
+    /// Hash-chaining does not stop someone who can write the database from
+    /// recomputing the whole chain; an `expected_head` kept outside the
+    /// database does.
+    ///
+    /// The `dbflux-server` command that runs this verification is a
+    /// follow-up; until then call it from code or a test.
+    pub fn verify_chain(
+        &self,
+        expected_head: Option<&ChainHead>,
+    ) -> Result<ChainVerification, ChainVerifyError> {
+        self.store.verify_chain(expected_head)
     }
 
     /// Records an audit event using the extended schema.
@@ -677,6 +711,12 @@ impl AuditService {
     }
 
     /// Purges old audit events based on retention policy.
+    ///
+    /// Only the oldest prefix of the hash chain is deleted: the purge stops at
+    /// the first row that is newer than the cutoff. The chain anchor moves to
+    /// the last deleted row in the same transaction, so
+    /// [`AuditService::verify_chain`] keeps passing and starts from the purge
+    /// boundary.
     ///
     /// ## Arguments
     ///

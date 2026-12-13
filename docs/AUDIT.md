@@ -396,6 +396,106 @@ println!("Deleted {} events in {} batches", stats.deleted_count, stats.batches);
 
 The purge is batched to avoid long write transactions. It is not run automatically — add it to a scheduled background task or operator runbook.
 
+The purge deletes only the oldest rows of the hash chain and records a purge anchor in the same transaction, so verification keeps passing and starts from the purge boundary; see [Tamper Evidence](#tamper-evidence-hash-chain).
+
+## Tamper Evidence (Hash Chain)
+
+The audit log is a hash chain: deleting, editing, reordering or inserting a row in `aud_audit_events` is detectable. Every row carries three chain columns:
+
+| Column | Meaning |
+|--------|---------|
+| `chain_seq` | Position in the chain, starting at 1, without gaps. Unique. |
+| `prev_hash` | `row_hash` of the row at `chain_seq - 1` (lowercase hex). The first row points at the genesis anchor: 64 zeros. |
+| `row_hash` | Lowercase hex SHA-256 of the canonical encoding below. |
+
+### Canonical encoding
+
+`row_hash = SHA-256(encoding)`, where the encoding is a fixed byte string, not JSON, so no key order or text normalization is involved. All integers are big-endian.
+
+```
+u64 length | "dbflux.audit.chain.v1"          domain tag
+32 bytes   | prev_hash (raw bytes of the hex)
+i64        | chain_seq
+u32        | 27, the number of columns that follow
+per column, in this order: id, actor_id, tool_id, decision, reason, profile_id,
+classification, duration_ms, created_at, created_at_epoch_ms, level, category,
+action, outcome, actor_type, source_id, summary, connection_id, database_name,
+driver_id, object_type, object_id, details_json, error_code, error_message,
+session_id, correlation_id:
+  0x00                          NULL
+  0x01 | i64                    INTEGER
+  0x02 | f64 bits               REAL
+  0x03 | u64 length | bytes     TEXT (UTF-8)
+  0x04 | u64 length | bytes     BLOB
+```
+
+The hash covers the values exactly as SQLite stores them, with their storage class, so turning an integer into the same digits as text is an edit. It includes `id` and `chain_seq`, so renumbering or swapping rows is an edit too. A change of the column list or the encoding needs a new domain tag.
+
+### What is chained
+
+- **New rows.** Every append (`AuditService::record`, the panic hook, every `EventSink` caller) runs in one `BEGIN IMMEDIATE` transaction that reads the head, inserts the row and writes its chain columns. Two writers, in one process or in several, cannot fork the chain: the second waits for the first. A unique index over `chain_seq` is the last line of defence.
+- **Rows that existed before the chain.** Migration 057 chains them in `id` order from the genesis anchor. Their hashes prove they have not changed since the migration; nothing proves what happened to them before it. A database that only the standalone audit store opened (no migration run) is chained the same way at its first append. Once a chain has a row or an anchor, a row without chain columns is no longer a legacy row: verification reports it as inserted. That includes a row written by an older DBFlux build after an upgrade.
+- **Redaction and limits are unchanged.** The hash is computed over what is stored: after redaction, with the query fingerprint instead of the text and with `details_json` capped at 64 KiB.
+
+### Retention and the anchor
+
+`purge_old_events` deletes only the oldest *prefix* of the chain: it stops at the first row that is newer than the cutoff, even when a later row carries an older timestamp. In the same transaction it records the last deleted row (`anchor_seq`, `anchor_hash`) in the single-row table `aud_audit_chain_anchor`, and verification starts from that anchor. Clearing the whole log moves the anchor to the head, so appends continue the chain.
+
+### Verifying
+
+```rust
+use dbflux_audit::{AuditService, ChainVerifyError};
+
+let head = service.chain_head()?;            // keep this outside the database
+
+match service.verify_chain(Some(&head)) {
+    Ok(verified) => println!(
+        "rows {:?}..={:?} verified from anchor {}",
+        verified.first_seq, verified.last_seq, verified.anchor.seq
+    ),
+    Err(ChainVerifyError::Broken(broken)) => {
+        eprintln!("broken at seq {}: {:?}: {}", broken.seq, broken.kind, broken.detail)
+    }
+    Err(ChainVerifyError::Storage(error)) => return Err(error.into()),
+}
+```
+
+`verify_chain` reads the whole chain in one read transaction. On success it returns the range it covers: the `anchor` it started from (the genesis anchor, or the purge boundary: rows up to `anchor.seq` were purged and are not covered), `first_seq`, `last_seq`, `verified_rows`, the `head`, whether the head was compared with a caller-supplied one (`head_confirmed`), and `unchained_rows` (only for a log whose chain was never started). On failure it returns the first broken sequence number and why:
+
+| Kind | Meaning |
+|------|---------|
+| `edited` | A stored column, `prev_hash` or `row_hash` no longer matches the hash. |
+| `missing` | A sequence number is absent: a row was deleted (at the start, in the middle, or against a purge boundary that was not recorded). |
+| `reordered` | Sequence order and `id` order disagree: rows were swapped or renumbered. |
+| `inserted` | A row without chain columns, or one that repeats a sequence number. The reported `seq` is the position the row occupies by `id`. |
+| `link_broken` | The row is self-consistent but follows a different predecessor: its neighbours were rewritten. |
+| `truncated` | The chain ends before the head the caller supplied: the tail was deleted. |
+| `head_mismatch` | The row at the supplied head's sequence number has another hash. |
+| `anchor_invalid` | The recorded anchor is not a SHA-256 hex digest. |
+| `head_purged` | The supplied head is older than the anchor, so it cannot be checked. This is not tampering. |
+
+The classification is best effort; the first broken sequence number is the reliable part. The `dbflux-server` command that runs this verification is a follow-up: until it exists, call `AuditService::verify_chain` from code.
+
+### The head hash and what the chain does not do
+
+Hash-chaining detects tampering by someone who cannot recompute the chain. **It does not stop an attacker who can write the database file: they can rewrite every row and every hash after the first change, and the chain will verify.** Two things narrow the gap:
+
+- **A truncated tail verifies on its own.** Deleting the newest rows leaves a shorter chain that is internally consistent. It is detected only against a head you recorded earlier and kept outside the database: pass it as `expected_head`.
+- **An external anchor is the mitigation.** Export the head hash on a schedule (after every purge, daily, or at the end of a session) to a place the database's writer cannot rewrite: a ticket, an object store with retention, a signed log, an append-only remote. A later `verify_chain(Some(&head))` then fails for any rewrite of the rows up to that head.
+
+Read the head with `AuditService::chain_head()`, or with SQL:
+
+```sql
+SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1;
+-- empty log, or everything purged:
+SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
+```
+
+The extended export (`AuditService::export_extended`, JSON and CSV) includes `chain_seq`, `prev_hash` and `row_hash` for every row, so the newest exported row carries the head. The basic export does not. An export shows an empty legacy `tool_id` or `decision` as its projection; such a row can only be re-hashed from the database.
+
+Verification also cannot prove that a purge deleted only rows it should have: the anchor takes the stored hash of the last deleted row.
+
+
 ## Tracing to Audit Bridge
 
 The tracing bridge captures structured events emitted by `log::*!` and `tracing::*!` macros across all DBFlux crates and writes them into the same `aud_audit_events` table without requiring call-site migration.
@@ -621,3 +721,5 @@ Key files:
 | `crates/dbflux_audit/src/purge.rs` | Retention-based event purge |
 | `crates/dbflux_audit/src/store/sqlite.rs` | SQLite store adapter |
 | `crates/dbflux_storage/src/repositories/audit.rs` | `AuditRepository` + `AuditEventDto` |
+| `crates/dbflux_storage/src/repositories/audit_chain/` | Hash chain: canonical encoding, sealing, purge anchor, verification |
+| `crates/dbflux_storage/src/migrations/mod_057_aud_audit_hash_chain.rs` | Chain columns, anchor table, chaining of existing rows |
