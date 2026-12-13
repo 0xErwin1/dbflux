@@ -246,15 +246,22 @@ fn a_truncated_file_is_refused() {
 #[test]
 fn a_structurally_corrupt_entries_region_is_refused_at_unlock() {
     let (directory, path) = store_with_entry();
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("the passphrase is right");
 
-    // A record header that claims an impossible name length, with the file
-    // length left exactly as the header declares: the unlock itself must
-    // refuse it, not the first resolution.
-    patch(&path, super::format::HEADER_LEN, &u16::MAX.to_le_bytes());
+    // A record with an impossible (empty) name, republished under an honest
+    // digest and a fresh sealed header: only the record parser is left to
+    // refuse it, and the unlock itself must, not the first resolution.
+    unlocked
+        .rewrite_records(|entries| entries[0].name = Vec::new())
+        .expect("republish the record with an empty name");
 
     let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
         .expect_err("a corrupt entries region must not unlock");
-    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    let StoreError::Corrupted { reason } = &error else {
+        panic!("expected a corrupted store, got {error:?}");
+    };
+    assert!(reason.contains("impossible name length"), "{reason}");
     drop(directory);
 }
 
@@ -395,6 +402,10 @@ fn every_store_error_renders_a_message() {
             source: std::io::Error::other("e"),
         },
         StoreError::Poisoned,
+        StoreError::NotDurable {
+            path: path.clone(),
+            source: std::io::Error::other("e"),
+        },
         StoreError::Io {
             path,
             source: std::io::Error::other("e"),
@@ -1106,6 +1117,37 @@ fn a_relative_credential_path_is_refused_at_startup_as_the_reader_refuses_it() {
     let error = enforce_daemon_value_sources(&profiles, Some(credentials.path()))
         .expect_err("a relative path cannot resolve in daemon mode");
     assert_eq!(error.source, ValueSourceKind::File);
+}
+
+#[test]
+fn a_credential_path_that_traverses_out_of_the_directory_is_refused() {
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let credentials = root.path().join("credentials");
+    std::fs::create_dir(&credentials).expect("create the credentials directory");
+    std::fs::write(credentials.join("password"), "value").expect("write the credential");
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).expect("create the outside directory");
+    // Resolves inside the credentials directory today; whoever controls
+    // `outside` can retarget it later.
+    std::os::unix::fs::symlink(credentials.join("password"), outside.join("link"))
+        .expect("link outside to the credential");
+
+    let traversing = format!("{}/../outside/link", credentials.display());
+    let profiles = vec![profile_with("password", ValueRef::file(traversing, None))];
+    let error = enforce_daemon_value_sources(&profiles, Some(&credentials))
+        .expect_err("a path that leaves the credentials directory is refused by its spelling");
+    assert_eq!(error.source, ValueSourceKind::File);
+
+    let alias = credentials.join("alias");
+    std::os::unix::fs::symlink(credentials.join("password"), &alias)
+        .expect("link inside the credentials directory");
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(alias.to_string_lossy(), None),
+    )];
+    enforce_daemon_value_sources(&profiles, Some(&credentials))
+        .expect("an alias inside the credentials directory stays accepted");
+    drop(root);
 }
 
 // ---------------------------------------------------------------------------
@@ -2222,6 +2264,78 @@ fn creating_a_store_syncs_its_parent_directory() {
 }
 
 #[test]
+fn creating_a_store_in_new_directories_syncs_each_directory_that_gained_one() {
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let path = root.path().join("outer").join("inner").join("store.dbf");
+    init_store(&path);
+
+    let synced = synced_directories();
+    for expected in [
+        root.path().to_path_buf(),
+        root.path().join("outer"),
+        root.path().join("outer").join("inner"),
+    ] {
+        assert!(
+            synced.contains(&expected),
+            "{} gained an entry and must be synced, synced: {synced:?}",
+            expected.display()
+        );
+    }
+    drop(root);
+}
+
+/// Makes the store's directory searchable and writable but not readable, so a
+/// rename into it works while opening it to sync fails. `false` when the
+/// process can open it anyway (it runs as root).
+fn make_directory_unsyncable(directory: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o300))
+        .expect("restrict the directory");
+    std::fs::File::open(directory).is_err()
+}
+
+fn restore_directory(directory: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+        .expect("restore the directory");
+}
+
+#[test]
+fn a_failed_directory_sync_after_the_rename_reports_not_durable_and_raises_the_floor() {
+    let (directory, path) = store_with_entry();
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    let snapshot = std::fs::read(&path).expect("snapshot the current generation");
+
+    if !make_directory_unsyncable(directory.path()) {
+        restore_directory(directory.path());
+        return;
+    }
+    let outcome = unlocked.set("p-1", "alpha", &secrecy::SecretString::from("rotated"));
+    // Put the older file back before anything reads: the floor must already
+    // know the generation the rename published.
+    restore_directory(directory.path());
+
+    let error = outcome.expect_err("the directory sync fails");
+    assert!(matches!(error, StoreError::NotDurable { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("new content is in place"),
+        "the report says the replacement happened: {error}"
+    );
+    assert_eq!(
+        read_u64(&path, super::format::GENERATION_OFFSET),
+        2,
+        "the rename published the next generation"
+    );
+
+    std::fs::write(&path, snapshot).expect("roll the whole file back");
+    let error = unlocked
+        .get("p-1", "alpha")
+        .expect_err("the older generation is refused");
+    assert!(matches!(error, StoreError::RolledBack { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
 fn replacing_a_store_syncs_its_parent_directory() {
     let (directory, _path) = store_with_entry();
     // `init` and the first `set` each published once.
@@ -2361,6 +2475,31 @@ fn a_truncated_region_with_patched_length_and_digest_is_refused() {
     let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
         .expect_err("refused at unlock too");
     assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn the_sealed_verifier_covers_the_region_digest() {
+    use super::format::Header;
+    let (directory, path) = store_with_entry();
+    let bytes = std::fs::read(&path).expect("read the store");
+    let mut header = Header::parse(&bytes).expect("parse the header");
+    let keys = super::crypto::derive_keys(
+        &Passphrase::new(PASSPHRASE.to_vec()),
+        &header.kdf_salt,
+        &header.params,
+    )
+    .expect("derive the keys");
+    assert!(
+        super::file::sealed_header_matches(&keys, &header),
+        "the untouched header matches its sealed copy"
+    );
+
+    header.entries_digest[0] ^= 1;
+    assert!(
+        !super::file::sealed_header_matches(&keys, &header),
+        "a digest that differs from the sealed one no longer matches"
+    );
     drop(directory);
 }
 

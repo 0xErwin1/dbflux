@@ -174,11 +174,19 @@ impl CredentialsDirectory {
     /// resolve inside it. The first rules out a link placed outside that
     /// points in (the link, not the credential, is what the reader opens, and
     /// its owner is not the unit); the second a link or `..` inside that leads
-    /// out.
+    /// out. A `..` component is refused whatever it resolves to: the prefix
+    /// test is lexical, so `<directory>/../elsewhere/link` would pass it, and
+    /// the link's owner could retarget it after startup.
     fn holds(&self, raw: &str) -> bool {
         let Some(path) = normalized_credential_path(raw) else {
             return false;
         };
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return false;
+        }
         (path.starts_with(&self.given) || path.starts_with(&self.canonical))
             && std::fs::canonicalize(&path)
                 .is_ok_and(|resolved| resolved.starts_with(&self.canonical))

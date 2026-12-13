@@ -545,6 +545,13 @@ pub enum StoreError {
     Hardening { source: std::io::Error },
     /// The lock protecting the unlock state was poisoned.
     Poisoned,
+    /// The store file was replaced or created, but syncing its directory
+    /// failed, so the new content is visible while its survival of a crash is
+    /// unconfirmed.
+    NotDurable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -684,6 +691,12 @@ impl StoreError {
                 formatter,
                 "the secret store's lock was poisoned by a panicked writer"
             ),
+            Self::NotDurable { path, source } => write!(
+                formatter,
+                "the secret store at {} was updated and the new content is in place, but \
+                 syncing its directory failed, so it may not survive a crash: {source}",
+                path.display()
+            ),
             Self::Io { path, source } => {
                 write!(
                     formatter,
@@ -699,7 +712,9 @@ impl StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } | Self::Hardening { source } => Some(source),
+            Self::Io { source, .. }
+            | Self::NotDurable { source, .. }
+            | Self::Hardening { source } => Some(source),
             _ => None,
         }
     }

@@ -503,10 +503,13 @@ impl UnlockedStore {
         let mut file = Vec::with_capacity(HEADER_LEN + region.len());
         file.extend_from_slice(&header.to_bytes());
         file.extend_from_slice(&region);
-        write_file(&self.path, &file)?;
+        let replaced = write_file(&self.path, &file)?;
         // What this process just wrote is the newest it knows of, so an older
-        // or forked file is refused from the very next read.
-        self.floor.observe(&header)
+        // or forked file is refused from the very next read. The floor rises
+        // as soon as the file is replaced, before the durability result is
+        // reported: a failed directory sync leaves the new generation visible.
+        self.floor.observe(&header)?;
+        replaced.durability
     }
 }
 
@@ -535,7 +538,7 @@ fn validate_batch(profile_id: &str, batch: &[(&str, &SecretString)]) -> Result<(
 
 /// Whether the header's sealed copy still opens and matches the cleartext
 /// header it seals.
-fn sealed_header_matches(keys: &crypto::DerivedKeys, header: &Header) -> bool {
+pub(super) fn sealed_header_matches(keys: &crypto::DerivedKeys, header: &Header) -> bool {
     crypto::open(
         &keys.verifier_key,
         &header.verifier_nonce,
@@ -672,10 +675,7 @@ fn lock_store(path: &Path) -> Result<StoreLock, StoreError> {
 
     let lock_path = lock_path_of(path);
     if let Some(parent) = lock_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+        create_directories_durably(parent)?;
     }
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -780,9 +780,18 @@ fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf, StoreError> {
     write.map(|()| temporary)
 }
 
+/// A store file that now holds the new content at its path. Whether that
+/// survives a crash is `durability`: the directory sync that follows the
+/// rename can fail after the replacement is already visible.
+struct Replaced {
+    durability: Result<(), StoreError>,
+}
+
 /// Writes the store file atomically: a sibling temporary file, owner-only
-/// from its first byte, synced, then renamed over the store.
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+/// from its first byte, synced, then renamed over the store. An `Err` means
+/// nothing was replaced; a failed directory sync comes back inside
+/// [`Replaced`], because the new file is by then what readers see.
+fn write_file(path: &Path, bytes: &[u8]) -> Result<Replaced, StoreError> {
     let temporary = write_temporary(path, bytes)?;
     let publication = std::fs::rename(&temporary, path).map_err(|source| StoreError::Io {
         path: path.to_path_buf(),
@@ -792,7 +801,9 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         remove_temporary(&temporary);
     }
     publication?;
-    sync_directory(parent_of(path))
+    Ok(Replaced {
+        durability: sync_published_entry(path),
+    })
 }
 
 /// Publishes a *new* store file, refusing a file that appeared at the path
@@ -816,7 +827,42 @@ fn write_file_new(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     // this function's leftover either way.
     remove_temporary(&temporary);
     publication?;
-    sync_directory(parent_of(path))
+    sync_published_entry(path)
+}
+
+/// Syncs the directory holding a store file that is already in place. A
+/// failure is [`StoreError::NotDurable`], not an I/O error: the file is there,
+/// and only its survival of a crash is unconfirmed.
+fn sync_published_entry(path: &Path) -> Result<(), StoreError> {
+    sync_directory(parent_of(path)).map_err(|error| match error {
+        StoreError::Io { source, .. } => StoreError::NotDurable {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
+}
+
+/// Creates `directory` and any missing ancestors, then syncs the directory
+/// each new one was added to: syncing a file or the new leaf does not persist
+/// the entries that name the directories above it.
+fn create_directories_durably(directory: &Path) -> Result<(), StoreError> {
+    let mut missing = Vec::new();
+    for ancestor in directory.ancestors() {
+        if ancestor.as_os_str().is_empty() || path_exists(ancestor)? {
+            break;
+        }
+        missing.push(ancestor);
+    }
+    std::fs::create_dir_all(directory).map_err(|source| StoreError::Io {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    // Outermost first: each sync covers the entry that created the next one.
+    for created in missing.iter().rev() {
+        sync_directory(parent_of(created))?;
+    }
+    Ok(())
 }
 
 /// The directory a store file lives in, `.` for a bare file name.

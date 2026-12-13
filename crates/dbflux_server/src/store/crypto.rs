@@ -51,7 +51,16 @@ pub(super) fn derive_keys(
     // hashes the crate owns, not this memory, so the daemon owns the blocks
     // itself and zeroes them on drop (C11): the tens of megabytes the
     // derivation touched do not outlive it as readable freed memory.
-    let mut workspace = Zeroizing::new(vec![Block::default(); block_count]);
+    // Reserved fallibly: `vec!` aborts the process when the allocator refuses
+    // the request, and a refusal must come back as a KDF error instead.
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(block_count)
+        .map_err(|error| StoreError::Kdf {
+            reason: format!("cannot reserve the key derivation workspace: {error}"),
+        })?;
+    blocks.resize(block_count, Block::default());
+    let mut workspace = Zeroizing::new(blocks);
     argon
         .hash_password_into_with_memory(
             passphrase.as_bytes(),
