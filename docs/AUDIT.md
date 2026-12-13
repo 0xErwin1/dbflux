@@ -439,7 +439,11 @@ The hash covers the values exactly as SQLite stores them, with their storage cla
 
 ### Retention and the anchor
 
-`purge_old_events` deletes only the oldest *prefix* of the chain: it stops at the first row that is newer than the cutoff, even when a later row carries an older timestamp. In the same transaction it records the last deleted row (`anchor_seq`, `anchor_hash`) in the single-row table `aud_audit_chain_anchor`, and verification starts from that anchor. Clearing the whole log moves the anchor to the head, so appends continue the chain.
+`purge_old_events` deletes only the oldest *prefix* of the chain: it stops at the first row that is newer than the cutoff, even when a later row carries an older timestamp. Those expired rows are not lost track of: `PurgeStats::held_back` counts them, and they go when the row in front of them expires. A purge never deletes a row before its retention.
+
+In the same transaction it records the last deleted row (`anchor_seq`, `anchor_hash`) in the single-row table `aud_audit_chain_anchor` and **appends a chained event** with `category` `system` and action `system_audit_purge`, whose `details_json` names that anchor (`anchor_seq`, `anchor_hash`) and the number of rows `deleted`. Clearing the log appends `system_audit_clear` the same way and moves the anchor to the head, so appends continue the chain. A purge that deletes nothing appends nothing; a purge in batches appends one event per batch, so a larger `batch_size` writes fewer events.
+
+Verification starts from the stored anchor and requires it to be backed: it must equal the anchor named by the latest chained purge or clear event, or be the genesis anchor when there is none. An anchor moved by a raw write, without such an event, is reported as `anchor_unbacked`; an event that is malformed, names an anchor that is not older than itself, or names an older anchor than an earlier event, is `anchor_event_invalid`. `verify_chain` returns the sequence number of the backing event as `anchor_event_seq`. Moving the anchor therefore needs an append, which changes the head.
 
 ### Verifying
 
@@ -460,7 +464,7 @@ match service.verify_chain(Some(&head)) {
 }
 ```
 
-`verify_chain` reads the whole chain in one read transaction. On success it returns the range it covers: the `anchor` it started from (the genesis anchor, or the purge boundary: rows up to `anchor.seq` were purged and are not covered), `first_seq`, `last_seq`, `verified_rows`, the `head`, whether the head was compared with a caller-supplied one (`head_confirmed`), and `unchained_rows` (only for a log whose chain was never started). On failure it returns the first broken sequence number and why:
+`verify_chain` reads the whole chain in one read transaction. It runs on a connection of its own (a WAL snapshot), so appends do not wait for a long check. On success it returns the range it covers: the `anchor` it started from (the genesis anchor, or the purge boundary: rows up to `anchor.seq` were purged and are not covered), `first_seq`, `last_seq`, `verified_rows`, the `head`, whether the head was compared with a caller-supplied one (`head_confirmed`), and `unchained_rows` (only for a log whose chain was never started). On failure it returns the first broken sequence number and why:
 
 | Kind | Meaning |
 |------|---------|
@@ -472,16 +476,29 @@ match service.verify_chain(Some(&head)) {
 | `truncated` | The chain ends before the head the caller supplied: the tail was deleted. |
 | `head_mismatch` | The row at the supplied head's sequence number has another hash. |
 | `anchor_invalid` | The recorded anchor is not a SHA-256 hex digest. |
+| `anchor_unbacked` | The stored anchor is not the one named by the latest purge or clear event: it was moved without a recorded purge. |
+| `anchor_event_invalid` | A purge or clear event is malformed, names an anchor that is not older than itself, or names an older anchor than an event before it. |
 | `head_purged` | The supplied head is older than the anchor, so it cannot be checked. This is not tampering. |
 
 The classification is best effort; the first broken sequence number is the reliable part. The `dbflux-server` command that runs this verification is a follow-up: until it exists, call `AuditService::verify_chain` from code.
 
+### Downgrades and recovery
+
+A DBFlux build that predates the chain writes rows without chain columns, and its retention purge deletes rows by timestamp. After an older build has written to the log, verification reports `inserted` (a row without chain columns) or `missing` (a gap), and says that an older build may have written to it. Do not run an older build against a chained log. To recover deliberately:
+
+1. Keep the evidence: `AuditService::export_extended` (JSON) includes the chain columns of every row, and `verify_chain` names the first broken sequence number. Rows before that number are still verified by the export.
+2. Re-anchor with `AuditRepository::clear` (or a purge past the damaged rows). It deletes the rows and appends a chained `system_audit_clear` event naming the new anchor, so the re-anchoring is itself recorded and the chain continues from the old head. Rows that were not exported are gone.
+
+If that is too much, treat the log as unverified from the first broken sequence number onwards and re-verify it from the export.
+
 ### The head hash and what the chain does not do
 
-Hash-chaining detects tampering by someone who cannot recompute the chain. **It does not stop an attacker who can write the database file: they can rewrite every row and every hash after the first change, and the chain will verify.** Two things narrow the gap:
+Hash-chaining detects tampering by someone who cannot recompute the chain. **It does not stop an attacker who can write the database file: they can rewrite every row and every hash after the first change, and the chain will verify.** An external head narrows the gap:
 
-- **A truncated tail verifies on its own.** Deleting the newest rows leaves a shorter chain that is internally consistent. It is detected only against a head you recorded earlier and kept outside the database: pass it as `expected_head`.
-- **An external anchor is the mitigation.** Export the head hash on a schedule (after every purge, daily, or at the end of a session) to a place the database's writer cannot rewrite: a ticket, an object store with retention, a signed log, an append-only remote. A later `verify_chain(Some(&head))` then fails for any rewrite of the rows up to that head.
+- **What an external head proves.** A head (`chain_seq`, `row_hash`) recorded earlier and kept outside the database, passed as `expected_head`, proves that the chain still holds a row with that sequence number and hash, that every row from the anchor to the current head is unedited and in order, and that the anchor moved only through a recorded purge or clear event. A shorter chain whose tail was deleted is `truncated`.
+- **What it does not prove.** That the rows before the anchor are still there: purge and clear remove them on purpose. A writer who can recompute hashes can delete old rows, append a forged `system_audit_purge` event naming the new anchor, and the chain verifies. That deletion is not silent, because it is a chained event at a new sequence number and the result's `anchor` and `anchor_event_seq` show it. Record the `anchor` next to the head, and treat an anchor that moved without a purge you ran as an alarm.
+- **A truncated tail verifies on its own.** Without `expected_head`, deleting the newest rows leaves a shorter chain that is internally consistent.
+- **An external anchor is the mitigation.** Export the head hash on a schedule (after every purge, daily, or at the end of a session) to a place the database's writer cannot rewrite: a ticket, an object store with retention, a signed log, an append-only remote. The recorded head pins the past; it does nothing for rows appended after it.
 
 Read the head with `AuditService::chain_head()`, or with SQL:
 
@@ -494,7 +511,6 @@ SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 The extended export (`AuditService::export_extended`, JSON and CSV) includes `chain_seq`, `prev_hash` and `row_hash` for every row, so the newest exported row carries the head. The basic export does not. An export shows an empty legacy `tool_id` or `decision` as its projection; such a row can only be re-hashed from the database.
 
 Verification also cannot prove that a purge deleted only rows it should have: the anchor takes the stored hash of the last deleted row.
-
 
 ## Tracing to Audit Bridge
 

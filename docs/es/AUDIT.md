@@ -470,7 +470,11 @@ El hash cubre los valores exactamente como SQLite los almacena, con su clase de 
 
 ### Retención y el ancla
 
-`purge_old_events` borra solo el *prefijo* más antiguo de la cadena: se detiene en la primera fila más reciente que el límite, aunque una fila posterior tenga una marca de tiempo más antigua. En la misma transacción registra la última fila borrada (`anchor_seq`, `anchor_hash`) en la tabla de una sola fila `aud_audit_chain_anchor`, y la verificación parte de esa ancla. Vaciar todo el registro mueve el ancla a la cabeza, así que las altas continúan la cadena.
+`purge_old_events` borra solo el *prefijo* más antiguo de la cadena: se detiene en la primera fila más reciente que el límite, aunque una fila posterior tenga una marca de tiempo más antigua. Esas filas vencidas no se pierden de vista: `PurgeStats::held_back` las cuenta, y se van cuando vence la fila que tienen delante. Una purga nunca borra una fila antes de que venza su retención.
+
+En la misma transacción registra la última fila borrada (`anchor_seq`, `anchor_hash`) en la tabla de una sola fila `aud_audit_chain_anchor` y **añade un evento encadenado** con `category` `system` y acción `system_audit_purge`, cuyo `details_json` nombra ese ancla (`anchor_seq`, `anchor_hash`) y el número de filas `deleted`. Vaciar el registro añade `system_audit_clear` del mismo modo y mueve el ancla a la cabeza, así que las altas continúan la cadena. Una purga que no borra nada no añade nada; una purga por lotes añade un evento por lote, así que un `batch_size` mayor escribe menos eventos.
+
+La verificación parte del ancla almacenada y exige que esté respaldada: debe ser igual al ancla que nombra el último evento encadenado de purga o vaciado, o ser el ancla génesis si no hay ninguno. Un ancla movida con una escritura directa, sin ese evento, se informa como `anchor_unbacked`; un evento mal formado, que nombra un ancla que no es anterior a él, o que nombra un ancla más antigua que la de un evento previo, es `anchor_event_invalid`. `verify_chain` devuelve el número de secuencia del evento de respaldo como `anchor_event_seq`. Mover el ancla exige, por tanto, una alta, que cambia la cabeza.
 
 ### Verificar
 
@@ -491,7 +495,7 @@ match service.verify_chain(Some(&head)) {
 }
 ```
 
-`verify_chain` lee toda la cadena en una transacción de lectura. Si tiene éxito devuelve el rango que cubre: el `anchor` del que partió (el ancla génesis o el límite de purga: las filas hasta `anchor.seq` se purgaron y no están cubiertas), `first_seq`, `last_seq`, `verified_rows`, la `head`, si la cabeza se comparó con una aportada por quien llama (`head_confirmed`) y `unchained_rows` (solo en un registro cuya cadena nunca se inició). Si falla devuelve el primer número de secuencia roto y el motivo:
+`verify_chain` lee toda la cadena en una transacción de lectura. Se ejecuta en una conexión propia (una instantánea WAL), así que las altas no esperan a una comprobación larga. Si tiene éxito devuelve el rango que cubre: el `anchor` del que partió (el ancla génesis o el límite de purga: las filas hasta `anchor.seq` se purgaron y no están cubiertas), `first_seq`, `last_seq`, `verified_rows`, la `head`, si la cabeza se comparó con una aportada por quien llama (`head_confirmed`) y `unchained_rows` (solo en un registro cuya cadena nunca se inició). Si falla devuelve el primer número de secuencia roto y el motivo:
 
 | Tipo | Significado |
 |------|-------------|
@@ -503,16 +507,29 @@ match service.verify_chain(Some(&head)) {
 | `truncated` | La cadena termina antes de la cabeza que aportó quien llama: se borró la cola. |
 | `head_mismatch` | La fila en el número de secuencia de la cabeza aportada tiene otro hash. |
 | `anchor_invalid` | El ancla registrada no es un resumen SHA-256 en hex. |
+| `anchor_unbacked` | El ancla almacenada no es la que nombra el último evento de purga o vaciado: se movió sin una purga registrada. |
+| `anchor_event_invalid` | Un evento de purga o vaciado está mal formado, nombra un ancla que no es anterior a él, o nombra un ancla más antigua que la de un evento previo. |
 | `head_purged` | La cabeza aportada es anterior al ancla, así que no se puede comprobar. No es manipulación. |
 
 La clasificación es de mejor esfuerzo; lo fiable es el primer número de secuencia roto. El comando `dbflux-server` que ejecuta esta verificación es un seguimiento posterior: hasta que exista, llama a `AuditService::verify_chain` desde código.
 
+### Versiones anteriores y recuperación
+
+Una versión de DBFlux anterior a la cadena escribe filas sin columnas de cadena, y su purga por retención borra filas por marca de tiempo. Cuando una versión anterior ha escrito en el registro, la verificación informa `inserted` (una fila sin columnas de cadena) o `missing` (un hueco) y avisa de que una versión anterior pudo escribir en él. No ejecutes una versión anterior sobre un registro encadenado. Para recuperarlo de forma deliberada:
+
+1. Conserva la evidencia: `AuditService::export_extended` (JSON) incluye las columnas de cadena de cada fila, y `verify_chain` nombra el primer número de secuencia roto. Las filas anteriores a ese número se siguen verificando con la exportación.
+2. Reancla con `AuditRepository::clear` (o con una purga que supere las filas dañadas). Borra las filas y añade un evento encadenado `system_audit_clear` que nombra el ancla nueva, así que el reanclaje queda registrado y la cadena continúa desde la cabeza anterior. Las filas que no se exportaron se pierden.
+
+Si es demasiado, trata el registro como no verificado desde el primer número de secuencia roto y vuelve a verificarlo desde la exportación.
+
 ### El hash de cabeza y lo que la cadena no hace
 
-Una cadena de hashes detecta la manipulación por parte de alguien que no puede recalcular la cadena. **No detiene a un atacante que puede escribir el archivo de la base de datos: puede reescribir cada fila y cada hash posterior al primer cambio, y la cadena verificará.** Dos cosas reducen la brecha:
+Una cadena de hashes detecta la manipulación por parte de alguien que no puede recalcular la cadena. **No detiene a un atacante que puede escribir el archivo de la base de datos: puede reescribir cada fila y cada hash posterior al primer cambio, y la cadena verificará.** Una cabeza externa reduce la brecha:
 
-- **Una cola truncada verifica por sí sola.** Borrar las filas más recientes deja una cadena más corta internamente coherente. Solo se detecta frente a una cabeza que registraste antes y guardaste fuera de la base de datos: pásala como `expected_head`.
-- **La mitigación es un ancla externa.** Exporta el hash de cabeza periódicamente (tras cada purga, a diario o al final de una sesión) a un lugar que quien escribe la base de datos no pueda reescribir: un ticket, un almacén de objetos con retención, un log firmado, un destino remoto de solo anexado. Un `verify_chain(Some(&head))` posterior falla ante cualquier reescritura de las filas hasta esa cabeza.
+- **Qué demuestra una cabeza externa.** Una cabeza (`chain_seq`, `row_hash`) registrada antes y guardada fuera de la base de datos, pasada como `expected_head`, demuestra que la cadena aún contiene una fila con ese número de secuencia y ese hash, que todas las filas desde el ancla hasta la cabeza actual están sin editar y en orden, y que el ancla solo se movió mediante un evento registrado de purga o vaciado. Una cadena más corta cuya cola se borró es `truncated`.
+- **Qué no demuestra.** Que las filas anteriores al ancla sigan ahí: la purga y el vaciado las eliminan a propósito. Quien puede recalcular hashes puede borrar filas antiguas, añadir un evento `system_audit_purge` falso que nombre el ancla nueva, y la cadena verifica. Ese borrado no es silencioso, porque es un evento encadenado con un número de secuencia nuevo y el `anchor` y el `anchor_event_seq` del resultado lo muestran. Registra el `anchor` junto a la cabeza y trata como alarma un ancla que se movió sin una purga que ejecutaste tú.
+- **Una cola truncada verifica por sí sola.** Sin `expected_head`, borrar las filas más recientes deja una cadena más corta internamente coherente.
+- **La mitigación es un ancla externa.** Exporta el hash de cabeza periódicamente (tras cada purga, a diario o al final de una sesión) a un lugar que quien escribe la base de datos no pueda reescribir: un ticket, un almacén de objetos con retención, un log firmado, un destino remoto de solo anexado. La cabeza registrada fija el pasado; no protege las filas añadidas después.
 
 Lee la cabeza con `AuditService::chain_head()` o con SQL:
 
@@ -525,7 +542,6 @@ SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 La exportación extendida (`AuditService::export_extended`, JSON y CSV) incluye `chain_seq`, `prev_hash` y `row_hash` de cada fila, así que la fila exportada más reciente lleva la cabeza. La exportación básica no. Una exportación muestra un `tool_id` o `decision` heredado vacío como su proyección; esa fila solo se puede volver a hashear desde la base de datos.
 
 La verificación tampoco puede demostrar que una purga borró solo las filas debidas: el ancla toma el hash almacenado de la última fila borrada.
-
 
 ## Puente de Tracing a Audit
 
