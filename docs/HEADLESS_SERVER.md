@@ -63,7 +63,8 @@ desktop machines over local sockets — is coming in a later change.
 
 Agents reach the daemon through `dbflux-agent`, the forced command of their SSH key,
 which forwards MCP to the agent socket. Every limit below is enforced by the daemon,
-per kernel-attested peer uid, and every refusal is audited.
+per kernel-attested peer uid. Every refusal is audited, except a connection
+closed for silence, which is only logged.
 
 - **First byte.** A connection that has not sent a byte within 5 seconds is closed
   and takes no connection slot. The daemon logs it once per refusal window.

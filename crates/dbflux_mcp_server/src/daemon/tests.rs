@@ -1084,6 +1084,7 @@ async fn silent_connections_of_one_uid_are_bounded() {
     // The refused connections observe EOF at once; the pending ones stay open for
     // the five-second first-byte wait, so seeing every excess one closed well
     // before that proves the cap and not the deadline.
+    const _: () = assert!(super::first_byte::MAX_PENDING_PER_UID < CONNECTS);
     let excess = CONNECTS - super::first_byte::MAX_PENDING_PER_UID;
     let mut closed = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
