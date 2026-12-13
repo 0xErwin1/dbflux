@@ -58,19 +58,30 @@ list_dependencies() {
   printf '%s\n' "$dependency_output" | awk '/=> \// {print $1, $3}'
 }
 
+# Fails when the binary requires a symbol version newer than the ceiling.
+check_version_ceiling() {
+  local binary_path="$1" version_information="$2" prefix="$3" ceiling="$4" required_version
+  while read -r required_version; do
+    [[ -n "$required_version" ]] || continue
+    if [[ $(printf '%s\n' "$ceiling" "$required_version" | sort -V | tail -1) != "$ceiling" ]]; then
+      echo "${prefix}_$required_version exceeds $ceiling: $binary_path" >&2
+      return 1
+    fi
+  done < <(printf '%s\n' "$version_information" | grep -oE "(^|[^A-Z])${prefix}_[0-9]+(\.[0-9]+)+" | grep -oE '[0-9]+(\.[0-9]+)+$' | sort -u)
+}
+
+# The ceilings are what stock Ubuntu 22.04 ships: glibc 2.35 and the
+# libstdc++ of GCC 12. The release links libstdc++ statically, so a
+# GLIBCXX or CXXABI requirement means it leaked back in as a shared library.
 check_glibc_requirements() {
-  local binary_path="$1" version_information glibc_version
+  local binary_path="$1" version_information
   if ! version_information=$(readelf --version-info "$binary_path"); then
     echo "Cannot inspect GLIBC requirements: $binary_path" >&2
     return 1
   fi
-  while read -r glibc_version; do
-    [[ -n "$glibc_version" ]] || continue
-    if [[ $(printf '%s\n' 2.35 "$glibc_version" | sort -V | tail -1) != 2.35 ]]; then
-      echo "GLIBC_$glibc_version exceeds 2.35: $binary_path" >&2
-      return 1
-    fi
-  done < <(printf '%s\n' "$version_information" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | cut -d_ -f2 | sort -u)
+  check_version_ceiling "$binary_path" "$version_information" GLIBC 2.35 || return 1
+  check_version_ceiling "$binary_path" "$version_information" GLIBCXX 3.4.30 || return 1
+  check_version_ceiling "$binary_path" "$version_information" CXXABI 1.3.13 || return 1
 }
 
 require_file() {

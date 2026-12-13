@@ -40,7 +40,7 @@ class LibraryPolicyTests(unittest.TestCase):
             tools = directory / "tools"
             tools.mkdir()
             for name, body in {
-                "readelf": 'printf "%s\\n" "${TEST_GLIBC:-GLIBC_2.35}"',
+                "readelf": 'printf "%s\\n" "${TEST_GLIBC:-GLIBC_2.35}" "${TEST_CXX:-}"',
                 "ldd": 'printf "%s\\n" "${TEST_LDD:-libc.so.6 => /lib/libc.so.6 (0x1)}"',
             }.items():
                 tool = tools / name
@@ -63,6 +63,25 @@ class LibraryPolicyTests(unittest.TestCase):
             too_new = verify(TEST_GLIBC="GLIBC_2.39")
             self.assertNotEqual(too_new.returncode, 0)
             self.assertIn("exceeds 2.35", too_new.stderr)
+            for jammy_runtime in ("GLIBCXX_3.4.30", "CXXABI_1.3.13"):
+                with self.subTest(jammy_runtime=jammy_runtime):
+                    accepted = verify(TEST_CXX=jammy_runtime)
+                    self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            for newer_runtime, diagnostic in (
+                ("GLIBCXX_3.4.32", "GLIBCXX_3.4.32 exceeds 3.4.30"),
+                ("CXXABI_1.3.15", "CXXABI_1.3.15 exceeds 1.3.13"),
+            ):
+                with self.subTest(newer_runtime=newer_runtime):
+                    rejected = verify(TEST_CXX=newer_runtime)
+                    self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                    self.assertIn(diagnostic, rejected.stderr)
+            glibc_only = subprocess.run(
+                ["bash", str(SCRIPT), "glibc", str(appdir / "usr/bin/dbflux")],
+                env=dict(environment, TEST_CXX="GLIBCXX_3.4.32"),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(glibc_only.returncode, 1, glibc_only.stderr)
+            self.assertIn("GLIBCXX_3.4.32 exceeds 3.4.30", glibc_only.stderr)
             missing = verify(TEST_LDD="libxkbcommon-x11.so.0 => not found")
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("not found", missing.stderr)
@@ -118,6 +137,72 @@ class LibraryPolicyTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("Required file not found:", result.stderr)
                 self.assertIn("usr/bin/dbflux", result.stderr)
+
+    def test_container_build_uses_a_current_cxx_toolchain(self):
+        # Jammy's GCC 11 and mold 1.0.3 produced a binary whose bundled DuckDB
+        # failed every file open (issue #1528).
+        build = (ROOT / "scripts/appimage-build.sh").read_text()
+        self.assertIn("ppa:ubuntu-toolchain-r/test", build)
+        self.assertIn("g++-13", build)
+        self.assertIn("mold-2.41.0-x86_64-linux.tar.gz", build)
+        self.assertIn(
+            "a3696680d99e692970590a178bc3a33d78d60d1c6dc9db7a11b557b02b751f5d", build
+        )
+        self.assertIn("sha256sum --check", build)
+        self.assertIn(
+            "-C link-arg=-Wl,-Bstatic -C link-arg=-lstdc++ -C link-arg=-Wl,-Bdynamic", build
+        )
+        self.assertIn('export "CXXSTDLIB_${target_variable}="', build)
+        self.assertIn('export "CARGO_TARGET_${target_variable^^}_LINKER=gcc-13"', build)
+        self.assertIn('link_flags="-C link-arg=-fuse-ld=mold"', build)
+        smoke_test = "cargo test --release --locked -p dbflux_driver_duckdb --lib"
+        self.assertIn(smoke_test, build)
+        self.assertLess(build.index("cargo build --release"), build.index(smoke_test))
+        self.assertLess(build.index(smoke_test), build.index("appimage-libraries.sh bundle"))
+
+    def test_version_ceilings_read_real_readelf_output(self):
+        accepted = [
+            "GLIBC_2.2.5", "GLIBC_2.34", "GLIBC_2.35", "GLIBC_PRIVATE",
+            "GLIBCXX_3.4", "GLIBCXX_3.4.9", "GLIBCXX_3.4.21", "GLIBCXX_3.4.30",
+            "CXXABI_1.3.9", "CXXABI_1.3.13", "CXXABI_TM_1",
+        ]
+        rejected = {
+            "GLIBC_2.36": "GLIBC_2.36 exceeds 2.35",
+            "GLIBC_3.0": "GLIBC_3.0 exceeds 2.35",
+            "GLIBCXX_3.4.31": "GLIBCXX_3.4.31 exceeds 3.4.30",
+            "GLIBCXX_3.4.100": "GLIBCXX_3.4.100 exceeds 3.4.30",
+            "CXXABI_1.3.14": "CXXABI_1.3.14 exceeds 1.3.13",
+        }
+        with tempfile.TemporaryDirectory(prefix="dbflux-ceiling-") as temporary:
+            directory = pathlib.Path(temporary)
+            tools = directory / "tools"
+            tools.mkdir()
+            readelf = tools / "readelf"
+            readelf.write_text('#!/bin/sh\ncat "$READELF_FIXTURE"\n')
+            readelf.chmod(0o755)
+            binary = directory / "dbflux"
+            binary.touch()
+            fixture = directory / "fixture"
+
+            def check(names):
+                fixture.write_text("".join(
+                    f"  0x{index:04x}:   Name: {name}  Flags: none  Version: {index + 2}\n"
+                    for index, name in enumerate(names)
+                ))
+                return subprocess.run(
+                    ["bash", str(SCRIPT), "glibc", str(binary)],
+                    env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
+                             READELF_FIXTURE=str(fixture)),
+                    capture_output=True, text=True,
+                )
+
+            result = check(accepted)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name, diagnostic in rejected.items():
+                with self.subTest(name=name):
+                    result = check(accepted + [name])
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
 
     def test_both_builds_use_older_environment(self):
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
