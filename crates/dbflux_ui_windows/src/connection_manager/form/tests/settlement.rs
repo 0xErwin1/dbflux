@@ -309,9 +309,17 @@ fn a_second_test_activation_while_one_is_running_is_rejected() {
         .expect("close the test window");
 }
 
-const UNKNOWN_HOST_REFUSAL: &str = "Connection failed: Connection failed: SSH host key for \
-127.0.0.1:1 is unknown, and host keys are never trusted on first use (presented \
-SHA256:nK5wR8tY3uJm7xQzP2vBc9dF1hG4eA6sL0oZiXwCqVb).";
+/// The message the connect path surfaces for an unknown host key, built from
+/// the real `dbflux_ssh` error and the driver's own wrapping.
+fn unknown_host_refusal() -> String {
+    let refusal = dbflux_core::DbError::from(dbflux_ssh::SshHostKeyError::Unknown {
+        host: "127.0.0.1".to_string(),
+        port: 1,
+        presented: "SHA256:nK5wR8tY3uJm7xQzP2vBc9dF1hG4eA6sL0oZiXwCqVb".to_string(),
+    });
+
+    dbflux_core::DbError::connection_failed(refusal.to_string()).to_string()
+}
 
 /// An SSH host-key refusal from the connect path is the same typed state the
 /// Test SSH action shows: the raw text is dropped, the Access tab opens and
@@ -347,7 +355,7 @@ fn a_host_key_refusal_on_test_connection_yields_the_host_key_state_not_raw_text(
         &window,
         &mut cx,
         failed_probe_outcome(TestConnectionFailure::Probe(
-            UNKNOWN_HOST_REFUSAL.to_string(),
+            unknown_host_refusal(),
         )),
         false,
     );

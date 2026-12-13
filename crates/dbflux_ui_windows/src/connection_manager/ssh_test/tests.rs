@@ -1,6 +1,6 @@
 // Explicit imports rather than a parent glob: combining `use super::*` with
 // `#[gpui::test]` sends the gpui_macros expansion into unbounded recursion.
-use super::{HostKeyAction, SshHostKeyBanner};
+use super::{HostKeyAction, SshHostKeyBanner, is_ssh_host_key_refusal};
 use crate::connection_manager::keyboard_coverage_tests::open_manager;
 use crate::connection_manager::navigation::SshNavState;
 use crate::connection_manager::{
@@ -561,4 +561,60 @@ fn a_hidden_banner_takes_its_failed_status_with_it(cx: &mut TestAppContext) {
     );
     assert_eq!(error, None);
     assert_eq!(banner, None);
+}
+
+/// The errors a driver surfaces for a refused host key: the SSH layer's own
+/// `DbError` conversion, wrapped again by the driver's connect path.
+fn surfaced_messages(error: dbflux_ssh::SshHostKeyError) -> Vec<String> {
+    let converted = dbflux_core::DbError::from(error);
+    let wrapped = dbflux_core::DbError::connection_failed(converted.to_string());
+
+    vec![converted.to_string(), wrapped.to_string()]
+}
+
+#[::core::prelude::v1::test]
+fn the_host_key_refusal_detector_matches_the_messages_dbflux_ssh_produces() {
+    let unknown = dbflux_ssh::SshHostKeyError::Unknown {
+        host: "127.0.0.1".to_string(),
+        port: 22,
+        presented: UNKNOWN_FINGERPRINT.to_string(),
+    };
+    let changed = dbflux_ssh::SshHostKeyError::Changed {
+        host: "127.0.0.1".to_string(),
+        port: 22,
+        recorded: RECORDED_FINGERPRINT.to_string(),
+        presented: PRESENTED_FINGERPRINT.to_string(),
+    };
+
+    for message in surfaced_messages(unknown).into_iter().chain(surfaced_messages(changed)) {
+        assert!(
+            is_ssh_host_key_refusal(&message),
+            "a real host-key refusal must be detected: {message}"
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn the_host_key_refusal_detector_ignores_other_ssh_errors() {
+    let mismatch = dbflux_ssh::SshHostKeyError::Mismatch {
+        host: "127.0.0.1".to_string(),
+        port: 22,
+        expected: RECORDED_FINGERPRINT.to_string(),
+        presented: PRESENTED_FINGERPRINT.to_string(),
+    };
+
+    let mut unrelated = surfaced_messages(mismatch);
+    for text in [
+        "SSH authentication failed for ec2-user",
+        "Connection refused (os error 111)",
+    ] {
+        unrelated.push(dbflux_core::DbError::connection_failed(text).to_string());
+    }
+
+    for message in unrelated {
+        assert!(
+            !is_ssh_host_key_refusal(&message),
+            "only the unknown and changed refusals need the user: {message}"
+        );
+    }
 }
