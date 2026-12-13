@@ -14,8 +14,10 @@ use dbflux_ipc::daemon_socket::{
 use tokio::io::AsyncRead;
 
 use super::governance::PendingDecision;
-use super::limits::{REQUEST_BURST, REQUESTS_PER_SECOND};
-use super::tasks::StatementTasks;
+use super::limits::{
+    CANCEL_BURST, CANCELS_PER_SECOND, REQUEST_BURST, REQUESTS_PER_SECOND, RequestKind, retry_millis,
+};
+use super::tasks::{StatementTasks, run_to_completion};
 use super::transport::FrameReader;
 use super::{
     ChannelError, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter,
@@ -30,6 +32,23 @@ struct ConnectionRefs<'a> {
     statements: &'a StatementTasks,
     dispatch_ended: &'a Arc<AtomicBool>,
     identity: ConnectionIdentity,
+}
+
+/// The refusal of a request whose uid has no token left for it.
+fn rate_limited_reply(id: u64, uid: u32, kind: RequestKind, wait: Duration) -> OperatorResponse {
+    let (what, per_second, burst) = match kind {
+        RequestKind::Ordinary => ("requests", REQUESTS_PER_SECOND, REQUEST_BURST),
+        RequestKind::Cancel => ("cancels", CANCELS_PER_SECOND, CANCEL_BURST),
+    };
+    OperatorResponse::error(
+        id,
+        error_code::RATE_LIMITED,
+        format!(
+            "uid {uid} is sending {what} faster than {per_second} per second (after a burst of \
+             {burst}); the request was not run, retry in {} ms",
+            retry_millis(wait)
+        ),
+    )
 }
 
 /// How a frame's reading ended: the request to serve, or the end of the
@@ -65,20 +84,11 @@ impl OperatorServer {
             };
 
             let id = request.id;
+            let kind = RequestKind::of(&request.op);
             if !matches!(request.op, OperatorOp::Hello { .. })
-                && let Err(wait) = self.take_request_token(identity.uid)
+                && let Err(wait) = self.take_request_token(identity.uid, kind)
             {
-                let limited = OperatorResponse::error(
-                    id,
-                    error_code::RATE_LIMITED,
-                    format!(
-                        "uid {} is sending requests faster than {REQUESTS_PER_SECOND} per \
-                         second (after a burst of {REQUEST_BURST}); the request was not run, \
-                         retry in {} ms",
-                        identity.uid,
-                        wait.as_millis().max(1)
-                    ),
-                );
+                let limited = rate_limited_reply(id, identity.uid, kind, wait);
                 if !send(writer, limited).await {
                     break;
                 }
@@ -126,12 +136,12 @@ impl OperatorServer {
     }
 
     /// Takes one request token for `uid`; `Err` is how long until it has one.
-    fn take_request_token(&self, uid: u32) -> Result<(), Duration> {
+    fn take_request_token(&self, uid: u32, kind: RequestKind) -> Result<(), Duration> {
         let mut rates = lock_or_recover(&self.request_rates);
-        if rates.try_take(uid, Instant::now()) {
+        if rates.try_take(uid, kind, Instant::now()) {
             Ok(())
         } else {
-            Err(rates.retry_after(uid))
+            Err(rates.retry_after(uid, kind))
         }
     }
 
@@ -176,9 +186,22 @@ impl OperatorServer {
         let dispatch_ended = Arc::clone(dispatch_ended);
         let task = tokio::spawn(async move {
             let _admission = admission;
-            let response = server
-                .execute_statement(identity, id, &session_id, request)
-                .await;
+            // The statement and its audit row are one unit that outlives this
+            // wrapper: aborting the wrapper cannot stop a driver call already
+            // on the blocking pool, and a statement that commits must still
+            // write its row. The connection's end sends the driver's own
+            // cancel first.
+            let statement = {
+                let server = Arc::clone(&server);
+                run_to_completion(async move {
+                    server
+                        .execute_statement(identity, id, &session_id, request)
+                        .await
+                })
+            };
+            let response = statement.await.unwrap_or_else(|error| {
+                OperatorResponse::error(id, error_code::INTERNAL, error.to_string())
+            });
             if !send(&writer, response).await {
                 // The reply could not be written; a later request must not
                 // run on a connection whose replies are already unreliable.
@@ -188,7 +211,6 @@ impl OperatorServer {
         statements.remember(task);
     }
 
-    /// The inline operations.
     async fn handle(
         &self,
         identity: ConnectionIdentity,
@@ -215,7 +237,6 @@ impl OperatorServer {
         }
     }
 
-    /// Profile listing and the session lifecycle.
     async fn handle_session_op(
         &self,
         identity: ConnectionIdentity,
@@ -252,7 +273,6 @@ impl OperatorServer {
         }
     }
 
-    /// Copy, approvals, the audit trail and the unlock.
     async fn handle_governance_op(
         &self,
         uid: u32,

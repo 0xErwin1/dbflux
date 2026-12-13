@@ -15,7 +15,7 @@ use dbflux_mcp_server::state::ServerState;
 use tokio::net::UnixStream;
 
 use super::audit::RefusalAudit;
-use super::limits::RequestRates;
+use super::limits::UidRates;
 use super::sessions::OperatorSession;
 use super::tasks::{ConnectionTasks, StatementTasks};
 use super::transport::FrameReader;
@@ -49,7 +49,7 @@ pub struct OperatorServer {
     pub(super) unlock_gate: Arc<tokio::sync::Mutex<()>>,
     /// One token bucket per operator uid, shared by all of its connections:
     /// the request rate is the uid's, not a connection's (C11).
-    pub(super) request_rates: Arc<StdMutex<RequestRates>>,
+    pub(super) request_rates: Arc<StdMutex<UidRates>>,
 }
 
 impl OperatorServer {
@@ -66,7 +66,7 @@ impl OperatorServer {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             unlock_throttle: Arc::new(StdMutex::new(UnlockThrottle::default())),
             unlock_gate: Arc::new(tokio::sync::Mutex::new(())),
-            request_rates: Arc::new(StdMutex::new(RequestRates::production())),
+            request_rates: Arc::new(StdMutex::new(UidRates::production())),
         }
     }
 

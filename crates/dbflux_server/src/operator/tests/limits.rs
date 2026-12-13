@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::operator::limits::RequestRates;
+use crate::operator::limits::{RequestKind, RequestRates, UidRates, retry_millis};
 
 #[test]
 fn a_fresh_bucket_serves_its_whole_burst_and_then_refuses() {
@@ -53,4 +53,56 @@ fn the_wait_names_when_a_token_returns() {
     assert!(!rates.try_take(1, now));
 
     assert_eq!(rates.retry_after(1), Duration::from_millis(500));
+}
+
+#[test]
+fn a_drained_request_bucket_still_leaves_the_cancel_allowance() {
+    let mut rates = UidRates::new(RequestRates::new(2, 1), RequestRates::new(2, 1));
+    let now = Instant::now();
+    assert!(rates.try_take(1, RequestKind::Ordinary, now));
+    assert!(rates.try_take(1, RequestKind::Ordinary, now));
+    assert!(!rates.try_take(1, RequestKind::Ordinary, now));
+
+    assert!(
+        rates.try_take(1, RequestKind::Cancel, now),
+        "ordinary traffic cannot consume the cancel allowance"
+    );
+}
+
+#[test]
+fn the_cancel_allowance_is_limited_on_its_own() {
+    let mut rates = UidRates::new(RequestRates::new(5, 1), RequestRates::new(1, 1));
+    let now = Instant::now();
+    assert!(rates.try_take(1, RequestKind::Cancel, now));
+    assert!(!rates.try_take(1, RequestKind::Cancel, now));
+    assert!(
+        rates.try_take(1, RequestKind::Ordinary, now),
+        "cancels cannot consume the ordinary bucket either"
+    );
+}
+
+#[test]
+fn only_a_cancel_request_draws_on_the_cancel_allowance() {
+    use dbflux_ipc::daemon_socket::OperatorOp;
+
+    let cancel = OperatorOp::CancelStatement {
+        session_id: "s".to_string(),
+    };
+    assert_eq!(RequestKind::of(&cancel), RequestKind::Cancel);
+    assert_eq!(
+        RequestKind::of(&OperatorOp::ListProfiles),
+        RequestKind::Ordinary
+    );
+}
+
+#[test]
+fn the_advertised_wait_rounds_up_to_a_whole_millisecond() {
+    assert_eq!(retry_millis(Duration::from_micros(19_500)), 20);
+    assert_eq!(retry_millis(Duration::from_millis(20)), 20);
+    assert_eq!(
+        retry_millis(Duration::ZERO),
+        1,
+        "the advertised wait is never zero"
+    );
+    assert_eq!(retry_millis(Duration::from_nanos(1)), 1);
 }

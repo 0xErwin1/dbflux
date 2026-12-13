@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use dbflux_ipc::daemon_socket::OperatorOp;
+
 /// How many sessions one protocol connection may hold open at once.
 ///
 /// A session is a cursor, not a connection: a desktop that works on a few
@@ -28,6 +30,13 @@ pub const REQUEST_BURST: u32 = 100;
 /// How many requests per second a uid's bucket refills with once the burst is
 /// spent: the sustained rate one operator may keep up.
 pub const REQUESTS_PER_SECOND: u32 = 50;
+
+/// The most cancels one uid can send in a burst, drawn from a bucket of their
+/// own so ordinary traffic cannot starve the request that stops a statement.
+pub const CANCEL_BURST: u32 = 10;
+
+/// How many cancels per second the cancel bucket refills with.
+pub const CANCELS_PER_SECOND: u32 = 5;
 
 /// One uid's tokens and when they were last topped up.
 #[derive(Debug)]
@@ -85,4 +94,64 @@ impl RequestRates {
         let missing = (1.0 - tokens).max(0.0);
         Duration::from_secs_f64(missing / self.per_second.max(1.0))
     }
+}
+
+/// Which allowance a request draws on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestKind {
+    Ordinary,
+    Cancel,
+}
+
+impl RequestKind {
+    pub(super) fn of(op: &OperatorOp) -> Self {
+        match op {
+            OperatorOp::CancelStatement { .. } => Self::Cancel,
+            _ => Self::Ordinary,
+        }
+    }
+}
+
+/// The request allowances of every uid: the ordinary bucket, and a separate
+/// small one for cancels, so a uid that drained the first can still stop the
+/// statement it is running.
+#[derive(Debug)]
+pub(super) struct UidRates {
+    ordinary: RequestRates,
+    cancel: RequestRates,
+}
+
+impl UidRates {
+    pub(super) fn new(ordinary: RequestRates, cancel: RequestRates) -> Self {
+        Self { ordinary, cancel }
+    }
+
+    /// The limits the operator socket runs with.
+    pub(super) fn production() -> Self {
+        Self::new(
+            RequestRates::production(),
+            RequestRates::new(CANCEL_BURST, CANCELS_PER_SECOND),
+        )
+    }
+
+    pub(super) fn try_take(&mut self, uid: u32, kind: RequestKind, now: Instant) -> bool {
+        self.rates_of(kind).try_take(uid, now)
+    }
+
+    pub(super) fn retry_after(&mut self, uid: u32, kind: RequestKind) -> Duration {
+        self.rates_of(kind).retry_after(uid)
+    }
+
+    fn rates_of(&mut self, kind: RequestKind) -> &mut RequestRates {
+        match kind {
+            RequestKind::Ordinary => &mut self.ordinary,
+            RequestKind::Cancel => &mut self.cancel,
+        }
+    }
+}
+
+/// The wait a refusal advertises, in whole milliseconds rounded up so a retry
+/// after it finds its token, and never zero.
+pub(super) fn retry_millis(wait: Duration) -> u128 {
+    wait.as_nanos().div_ceil(1_000_000).max(1)
 }
