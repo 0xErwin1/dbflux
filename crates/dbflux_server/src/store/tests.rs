@@ -2256,8 +2256,8 @@ fn creating_a_store_syncs_its_parent_directory() {
     let (directory, path) = fixture();
     init_store(&path);
     assert_eq!(
-        synced_directories(),
-        vec![directory.path().to_path_buf()],
+        synced_directories().last(),
+        Some(&directory.path().to_path_buf()),
         "the link that published the new store reached its directory sync"
     );
     drop(directory);
@@ -2301,6 +2301,37 @@ fn restore_directory(directory: &Path) {
 }
 
 #[test]
+fn a_retried_init_syncs_the_ancestors_a_failed_first_init_left_unsynced() {
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let path = root.path().join("outer").join("inner").join("store.dbf");
+
+    if !make_directory_unsyncable(root.path()) {
+        restore_directory(root.path());
+        return;
+    }
+    let first = Store::init(&path, &Passphrase::new(PASSPHRASE.to_vec()), &test_params());
+    restore_directory(root.path());
+    assert!(first.is_err(), "the sync of the root fails: {first:?}");
+    super::file::SYNCED_DIRECTORIES.with(|synced| synced.borrow_mut().clear());
+
+    init_store(&path);
+
+    let synced = synced_directories();
+    for expected in [
+        root.path().to_path_buf(),
+        root.path().join("outer"),
+        root.path().join("outer").join("inner"),
+    ] {
+        assert!(
+            synced.contains(&expected),
+            "{} must be synced by the retry, synced: {synced:?}",
+            expected.display()
+        );
+    }
+    drop(root);
+}
+
+#[test]
 fn a_failed_directory_sync_after_the_rename_reports_not_durable_and_raises_the_floor() {
     let (directory, path) = store_with_entry();
     let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
@@ -2339,9 +2370,12 @@ fn a_failed_directory_sync_after_the_rename_reports_not_durable_and_raises_the_f
 fn replacing_a_store_syncs_its_parent_directory() {
     let (directory, _path) = store_with_entry();
     // `init` and the first `set` each published once.
+    let parent_syncs = synced_directories()
+        .iter()
+        .filter(|synced| synced.as_path() == directory.path())
+        .count();
     assert_eq!(
-        synced_directories(),
-        vec![directory.path().to_path_buf(); 2],
+        parent_syncs, 2,
         "the rename that published the entry reached its directory sync"
     );
     drop(directory);

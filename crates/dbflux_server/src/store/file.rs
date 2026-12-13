@@ -31,6 +31,10 @@ impl Store {
         // set` the operator left running), so the existence check and the
         // publication below see the same world.
         let _lock = lock_store(path)?;
+        // An earlier init may have created directories and failed before
+        // syncing their entries; their existence now proves nothing, so the
+        // whole chain is synced on every init.
+        sync_ancestor_chain(parent_of(path))?;
         if path_exists(path)? {
             return Err(StoreError::AlreadyInitialized {
                 path: path.to_path_buf(),
@@ -861,6 +865,20 @@ fn create_directories_durably(directory: &Path) -> Result<(), StoreError> {
     // Outermost first: each sync covers the entry that created the next one.
     for created in missing.iter().rev() {
         sync_directory(parent_of(created))?;
+    }
+    Ok(())
+}
+
+/// Syncs the directory holding each of `directory`'s ancestors, outermost
+/// first, existing ones included: together they cover every entry from the
+/// outermost directory an init may have created down to `directory` itself.
+fn sync_ancestor_chain(directory: &Path) -> Result<(), StoreError> {
+    let chain: Vec<&Path> = directory
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.parent().is_some())
+        .collect();
+    for ancestor in chain.iter().rev() {
+        sync_directory(parent_of(ancestor))?;
     }
     Ok(())
 }
