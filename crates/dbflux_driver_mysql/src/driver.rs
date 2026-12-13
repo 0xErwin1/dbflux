@@ -1397,7 +1397,8 @@ fn build_mysql_opts(
             builder = builder.ssl_opts(apply_client_identity(ssl_opts, ssl_paths));
         }
         _ => {
-            // Unknown mode — treat as PREFERRED (accept-invalid, allow fallback).
+            // Unknown mode — TLS that accepts invalid certificates, like PREFERRED's
+            // first attempt, but never falling back to plaintext.
             let ssl_opts = SslOpts::default().with_danger_accept_invalid_certs(true);
             builder = builder.ssl_opts(apply_client_identity(ssl_opts, ssl_paths));
         }

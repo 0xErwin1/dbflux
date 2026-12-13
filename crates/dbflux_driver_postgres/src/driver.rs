@@ -1420,6 +1420,47 @@ where
         .connect(tls)
 }
 
+/// The keyword connection string a form or tunnel connection is made with.
+fn final_keyword_conn_string(params: &PostgresConnectParams, ssl_mode: PgSslMode) -> String {
+    with_client_identity(&with_keyword_sslmode(
+        &build_keyword_conn_string(
+            params.host,
+            params.port,
+            params.user,
+            params.password,
+            params.database,
+            params.tunnel_local_port,
+        ),
+        ssl_mode,
+    ))
+}
+
+/// C1': asks the client for the mode it would read from the final connection
+/// string, before the SSH tunnel is dialed. The mode does not depend on the
+/// tunnel's port, so a placeholder stands in for it.
+fn precheck_tunnel_stack_mode(
+    params: &PostgresConnectParams,
+    egress_policy: &EgressTlsPolicy,
+) -> Result<(), DbError> {
+    let ssl_mode = parse_pg_sslmode(params.ssl_mode);
+    let with_port = PostgresConnectParams {
+        host: params.host,
+        port: params.port,
+        user: params.user,
+        password: params.password,
+        database: params.database,
+        ssl_mode: params.ssl_mode,
+        tls_files: params.tls_files,
+        tunnel_local_port: Some(0),
+    };
+    enforce_stack_ssl_mode(
+        egress_policy,
+        &final_keyword_conn_string(&with_port, ssl_mode),
+        ssl_mode.protocol_sslmode(),
+    )
+    .map_err(DbError::from)
+}
+
 /// Establishes a PostgreSQL connection using the native sslmode identifier from the profile.
 ///
 /// Maps sslmode string values directly to the appropriate TLS strategy, matching PostgreSQL's
@@ -1435,18 +1476,7 @@ fn connect_postgres(
     notices: &NoticeBuffer,
 ) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
     let ssl_mode = parse_pg_sslmode(params.ssl_mode);
-
-    let conn_string = with_client_identity(&with_keyword_sslmode(
-        &build_keyword_conn_string(
-            params.host,
-            params.port,
-            params.user,
-            params.password,
-            params.database,
-            params.tunnel_local_port,
-        ),
-        ssl_mode,
-    ));
+    let conn_string = final_keyword_conn_string(params, ssl_mode);
 
     // C1': the gate decides on what the stack will run, so it is asked on the
     // final string the connection is made with.
@@ -1616,6 +1646,20 @@ impl PostgresDriver {
         // bastion-loopback exception was explicitly requested and applies.
         // Enforced before the tunnel is opened, so a refusal never dials SSH.
         enforce_verified_tls(egress_policy, ssl_mode, db_host, true).map_err(DbError::from)?;
+
+        precheck_tunnel_stack_mode(
+            &PostgresConnectParams {
+                host: db_host,
+                port: db_port,
+                user: db_user,
+                password: db_password,
+                database,
+                ssl_mode,
+                tls_files,
+                tunnel_local_port: None,
+            },
+            egress_policy,
+        )?;
 
         let total_start = Instant::now();
 

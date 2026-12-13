@@ -450,3 +450,17 @@ fn an_absent_host_key_pin_keeps_the_unpinned_ssh_dial() {
     );
     assert_eq!(peer.dials(), 1, "the connection must reach the SSH server");
 }
+
+#[test]
+fn the_loopback_exception_rejects_near_loopback_spellings_before_any_dial() {
+    let peer = HeldPeer::start();
+    for host in ["[::1]", "127.0.0.2", "localhost.", "0.0.0.0", " 127.0.0.1"] {
+        let message =
+            connect_error(&strict_tunnel_profile("DISABLED", host, true, peer.port())).to_string();
+        assert!(
+            message.contains("not the bastion's own loopback"),
+            "{host}: {message}"
+        );
+    }
+    assert_eq!(peer.dials(), 0);
+}

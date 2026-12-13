@@ -983,3 +983,38 @@ fn no_pin_setting_keeps_the_unknown_host_refusal() {
     );
     assert_eq!(read_store(&store), "");
 }
+
+#[test]
+fn a_stale_pin_on_a_changed_host_refuses_and_keeps_the_store() {
+    let (_dir, store) = scratch_store();
+    enroll_host_key_at(&store, HOST, PORT, KEY_B, None).unwrap();
+    let before = read_store(&store);
+    let pin = fingerprint_of(KEY_B);
+
+    let error = verify_host_key_at_typed(&store, HOST, PORT, KEY_A, Some(&pin))
+        .unwrap()
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SshHostKeyError::Changed { .. }),
+        "{error:?}"
+    );
+    assert_eq!(read_store(&store), before);
+}
+
+#[test]
+fn pins_with_padding_or_a_mixed_case_prefix_are_invalid() {
+    let fingerprint = fingerprint_of(KEY_A);
+    let payload = fingerprint.trim_start_matches("SHA256:");
+    for value in [
+        format!("{fingerprint}="),
+        format!("Sha256:{payload}"),
+        format!("SHA256: {payload}"),
+        payload.to_string(),
+    ] {
+        assert!(
+            parse_host_key_pin("ssh_host_key_pin", &value).is_err(),
+            "{value}"
+        );
+    }
+}

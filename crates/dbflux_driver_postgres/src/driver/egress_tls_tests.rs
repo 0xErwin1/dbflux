@@ -883,3 +883,64 @@ fn a_direct_connection_string_without_a_tunnel_dials_the_host_and_port_as_before
         "host=127.0.0.1 port=5432 user=testuser dbname=testdb connect_timeout=30"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The stack-mode check runs before the tunnel is dialed
+// ---------------------------------------------------------------------------
+
+fn tunnel_params<'a>(host: &'a str, tls_files: &'a PgTlsFiles) -> PostgresConnectParams<'a> {
+    PostgresConnectParams {
+        host,
+        port: 5432,
+        user: "app",
+        password: Some("pa?sslmode=verify-full&x="),
+        database: "app",
+        ssl_mode: "verify-full",
+        tls_files,
+        tunnel_local_port: None,
+    }
+}
+
+#[test]
+fn the_tunnel_precheck_asks_the_stack_for_the_granted_mode_without_a_tunnel_port() {
+    let strict = EgressTlsPolicy {
+        strict: true,
+        ..EgressTlsPolicy::default()
+    };
+    let files = PgTlsFiles::default();
+    let params = tunnel_params("db.internal", &files);
+
+    assert!(
+        super::precheck_tunnel_stack_mode(&params, &strict).is_ok(),
+        "a password that looks like a query must still read back as the granted mode"
+    );
+    assert!(
+        super::precheck_tunnel_stack_mode(&params, &EgressTlsPolicy::default()).is_ok(),
+        "the desktop default is never checked"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Near-miss URIs the gate must refuse without dialing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strict_egress_refuses_near_miss_uris_without_dialing() {
+    let peer = HeldPeer::start();
+    let port = peer.port();
+    let uris = [
+        format!("postgresql://u@127.0.0.1:{port}/db?sslmode=verify-full&ssl%6Dode=disable"),
+        format!("postgresql://u@127.0.0.1:{port}/db#&sslmode=disable"),
+        format!("postgresql://u@127.0.0.1:{port}/db?sslmode=verify%2Dfull"),
+        format!("POSTGRES://u@127.0.0.1:{port}/db?sslmode=verify-full"),
+        format!("postgres://u:pa?x@127.0.0.1:{port}/db"),
+    ];
+    for uri in &uris {
+        let message = connect_error(&strict_uri_profile(uri)).to_string();
+        assert!(
+            message.contains("strict egress") || message.contains("more than once"),
+            "{uri}: {message}"
+        );
+    }
+    assert_eq!(peer.dials(), 0, "a refusal must not dial");
+}
