@@ -142,6 +142,9 @@ pub(super) struct SshTunnelsSection {
     /// the group changes height when they arrive, so the scroll runs again
     /// then.
     pub(super) reveal_host_keys_after_load: bool,
+    /// Whether a recorded-host-keys load has completed, so a reveal can
+    /// scroll at once instead of waiting for one.
+    pub(super) ssh_host_keys_loaded: bool,
     /// Test seam (S7): read the recorded host keys from this file instead of
     /// the user's data directory. Production always reads the real store.
     pub(super) ssh_known_hosts_path: Option<PathBuf>,
@@ -422,7 +425,7 @@ impl SshTunnelsSection {
     /// block of the form.
     pub(in crate::settings) fn reveal_host_keys(&mut self, cx: &mut Context<Self>) {
         self.pending_reveal_host_keys = REVEAL_FRAMES;
-        self.reveal_host_keys_after_load = true;
+        self.reveal_host_keys_after_load = !self.ssh_host_keys_loaded;
         cx.notify();
     }
 
@@ -503,6 +506,7 @@ impl SshTunnelsSection {
             ssh_form_scroll: ScrollHandle::new(),
             pending_reveal_host_keys: 0,
             reveal_host_keys_after_load: false,
+            ssh_host_keys_loaded: false,
             ssh_known_hosts_path: None,
             content_focused: false,
             switching_input: false,

@@ -1133,6 +1133,52 @@ fn a_stale_host_key_refresh_cannot_overwrite_a_newer_list(cx: &mut gpui::TestApp
     });
 }
 
+/// A reveal that finds the keys already loaded scrolls once; a later reload
+/// (after removing a key) must not scroll to the header again.
+#[gpui::test]
+fn a_reload_after_a_consumed_reveal_does_not_scroll(cx: &mut gpui::TestAppContext) {
+    let fixture = HostKeyStoreFixture::new(
+        "alpha.internal\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    );
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.update(|_, cx| {
+            let store = fixture.store();
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx));
+        });
+        window.run_until_parked();
+
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.reveal_host_keys(cx));
+        });
+        assert!(
+            window.update(|_, cx| section.read(cx).pending_reveal_host_keys) > 0,
+            "the reveal with the keys loaded scrolls"
+        );
+        for _ in 0..6 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+        assert_eq!(
+            window.update(|_, cx| section.read(cx).pending_reveal_host_keys),
+            0,
+            "the scroll ran and stopped"
+        );
+
+        std::fs::write(fixture.store(), "").expect("remove the recorded key");
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.refresh_host_keys(cx));
+        });
+        window.run_until_parked();
+
+        assert_eq!(
+            window.update(|_, cx| section.read(cx).pending_reveal_host_keys),
+            0,
+            "a reload after the consumed reveal does not scroll again"
+        );
+    });
+}
+
 #[test]
 fn form_rows_add_the_trust_stop_only_for_the_unknown_host_state() {
     let mut nav = SshFormNav::new(

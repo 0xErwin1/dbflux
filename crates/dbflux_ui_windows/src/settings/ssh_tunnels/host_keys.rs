@@ -439,6 +439,7 @@ impl SshTunnelsSection {
                 ));
             }
         }
+        self.ssh_host_keys_loaded = true;
         self.reconcile_host_key_cursor();
         if self.reveal_host_keys_after_load {
             self.reveal_host_keys_after_load = false;
