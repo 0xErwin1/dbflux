@@ -112,6 +112,7 @@ impl SshTunnelsSection {
             } => {
                 self.ssh_test_status = SshTestStatus::UnknownHostKey;
                 self.ssh_test_error = None;
+                self.ssh_tested_target = Some(self.form_ssh_config(cx).0);
                 self.ssh_host_key_refusal = Some(HostKeyRefusal {
                     host,
                     port,
@@ -128,6 +129,7 @@ impl SshTunnelsSection {
                 self.leave_trust_row();
                 self.ssh_test_status = SshTestStatus::ChangedHostKey;
                 self.ssh_test_error = None;
+                self.ssh_tested_target = Some(self.form_ssh_config(cx).0);
                 self.ssh_host_key_refusal = Some(HostKeyRefusal {
                     host,
                     port,
@@ -154,20 +156,62 @@ impl SshTunnelsSection {
         }
     }
 
+    /// Drops a host-key refusal whose target the form no longer names: the
+    /// banner, its Trust action and the ring stop all go with it.
+    pub(in crate::settings) fn drop_stale_host_key_refusal(&mut self, cx: &App) {
+        let Some(tested) = self.ssh_tested_target.as_ref() else {
+            return;
+        };
+        let (current, _secret) = self.form_ssh_config(cx);
+        if *tested == current {
+            return;
+        }
+
+        self.leave_trust_row();
+        self.ssh_host_key_refusal = None;
+        self.ssh_tested_target = None;
+        if matches!(
+            self.ssh_test_status,
+            SshTestStatus::UnknownHostKey | SshTestStatus::ChangedHostKey
+        ) {
+            self.ssh_test_status = SshTestStatus::None;
+            self.ssh_test_error = None;
+        }
+    }
+
+    /// Scrolls the detail pane so the recorded-host-keys group header is at
+    /// the top of the view.
+    pub(in crate::settings) fn scroll_host_keys_header_to_top(&self) {
+        let group = self.ssh_host_keys_group_bounds.get();
+        let viewport = self.ssh_form_scroll.bounds();
+        if group.size.height <= px(0.) || viewport.size.height <= px(0.) {
+            return;
+        }
+
+        let offset = self.ssh_form_scroll.offset();
+        let lowest = -self.ssh_form_scroll.max_offset().y.abs();
+        let target = (offset.y - (group.top() - viewport.top())).clamp(lowest, px(0.));
+        self.ssh_form_scroll.set_offset(point(offset.x, target));
+    }
+
     /// The Trust this host action of the unknown-host banner: pins the host
     /// key, accepting only the fingerprint the banner showed (C1's
     /// show-then-pin flow). On success the recorded-keys group refreshes and
     /// the test runs again to prove the tunnel now connects; on failure the
     /// banner says why and the host stays untrusted.
     pub(in crate::settings) fn trust_ssh_host_key(&mut self, cx: &mut Context<Self>) {
+        self.drop_stale_host_key_refusal(cx);
         let Some(refusal) = self.ssh_host_key_refusal.clone() else {
             return;
         };
         if self.ssh_test_status != SshTestStatus::UnknownHostKey {
             return;
         }
-
-        let (config, _secret) = self.form_ssh_config(cx);
+        // The tested target, never the form's current values: the banner
+        // showed this host:port and fingerprint, so only they are enrolled.
+        let Some(config) = self.ssh_tested_target.clone() else {
+            return;
+        };
         let shown = refusal.presented.clone();
 
         self.leave_trust_row();
@@ -396,6 +440,10 @@ impl SshTunnelsSection {
             }
         }
         self.reconcile_host_key_cursor();
+        if self.reveal_host_keys_after_load {
+            self.reveal_host_keys_after_load = false;
+            self.pending_reveal_host_keys = crate::settings::ssh_tunnels_section::REVEAL_FRAMES;
+        }
     }
 
     /// Points the recorded-host-keys group at `known_hosts` instead of the

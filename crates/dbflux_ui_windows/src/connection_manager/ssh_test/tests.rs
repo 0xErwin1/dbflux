@@ -2,11 +2,13 @@
 // `#[gpui::test]` sends the gpui_macros expansion into unbounded recursion.
 use super::{HostKeyAction, SshHostKeyBanner};
 use crate::connection_manager::keyboard_coverage_tests::open_manager;
+use crate::connection_manager::navigation::SshNavState;
 use crate::connection_manager::{
     AccessTabMode, ActiveTab, ConnectionManagerWindow, FormFocus, TestStatus,
 };
 use crate::keyboard_coverage::CONNECTION_MANAGER;
 use crate::ssh_host_key_banner::HostKeyRefusal;
+use crate::ssh_shared::SshAuthSelection;
 use dbflux_core::SshTunnelConfig;
 use dbflux_ssh::SshTestOutcome;
 use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
@@ -390,4 +392,173 @@ fn the_banner_actions_are_covered_by_the_keyboard_registry(cx: &mut TestAppConte
             "{expected} in {checked:?}"
         );
     }
+}
+
+// --- SSH tab: the host-key banner action ---
+
+/// The banner's action sits between the test row and Test connection, in
+/// both directions, for an inline tunnel (Save as tunnel is on the ring).
+#[test]
+fn ssh_ring_walks_the_banner_action_below_the_test_row() {
+    for (action, stop) in [
+        (HostKeyAction::Trust, FormFocus::SshTrustHost),
+        (HostKeyAction::OpenSettings, FormFocus::SshOpenHostKeys),
+    ] {
+        let state = SshNavState::new(true, false, false, SshAuthSelection::PrivateKey, true)
+            .with_host_key_action(Some(action));
+
+        assert_eq!(FormFocus::TestSsh.down_ssh(state), FormFocus::SaveAsTunnel);
+        assert_eq!(FormFocus::SaveAsTunnel.down_ssh(state), stop);
+        assert_eq!(stop.down_ssh(state), FormFocus::TestConnection);
+
+        assert_eq!(FormFocus::TestConnection.up_ssh(state), stop);
+        assert_eq!(stop.up_ssh(state), FormFocus::SaveAsTunnel);
+    }
+}
+
+/// With a saved tunnel selected the test row has no Save as tunnel: the
+/// banner's action follows Test SSH directly.
+#[test]
+fn ssh_ring_walks_the_banner_action_for_a_saved_tunnel() {
+    let state = SshNavState::new(true, true, true, SshAuthSelection::PrivateKey, false)
+        .with_host_key_action(Some(HostKeyAction::OpenSettings));
+
+    assert_eq!(
+        FormFocus::TestSsh.down_ssh(state),
+        FormFocus::SshOpenHostKeys
+    );
+    assert_eq!(
+        FormFocus::SshOpenHostKeys.down_ssh(state),
+        FormFocus::TestConnection
+    );
+    assert_eq!(
+        FormFocus::TestConnection.up_ssh(state),
+        FormFocus::SshOpenHostKeys
+    );
+    assert_eq!(FormFocus::SshOpenHostKeys.up_ssh(state), FormFocus::TestSsh);
+}
+
+/// PRESERVE: without a banner the ring skips straight from the test row
+/// to Test connection, as before.
+#[test]
+fn ssh_ring_without_a_banner_is_unchanged() {
+    let inline = SshNavState::new(true, false, false, SshAuthSelection::PrivateKey, true);
+    assert_eq!(
+        FormFocus::SaveAsTunnel.down_ssh(inline),
+        FormFocus::TestConnection
+    );
+    assert_eq!(
+        FormFocus::TestConnection.up_ssh(inline),
+        FormFocus::SaveAsTunnel
+    );
+
+    let saved = SshNavState::new(true, true, true, SshAuthSelection::PrivateKey, false);
+    assert_eq!(
+        FormFocus::TestSsh.down_ssh(saved),
+        FormFocus::TestConnection
+    );
+    assert_eq!(FormFocus::TestConnection.up_ssh(saved), FormFocus::TestSsh);
+}
+
+/// Every child of the Connection Manager's banner lies inside the banner and
+/// the fingerprint rows reach its inner right edge, for both states at a
+/// narrow and a wide window.
+#[gpui::test]
+fn every_connection_manager_banner_child_lies_inside_the_banner(cx: &mut TestAppContext) {
+    use dbflux_components::tokens::Feedback;
+
+    for width in [700.0_f32, 1908.0] {
+        for (refusal, spanning, others) in [
+            (
+                unknown_refusal("bastion-lab.example.com"),
+                vec!["ssh-host-key-presented"],
+                vec![
+                    "ssh-host-key-fill",
+                    "ssh-host-key-title",
+                    "ssh-host-key-body",
+                    "ssh-host-key-banner-head",
+                    "ssh-host-key-chip",
+                    "ssh-host-key-actions",
+                    "ssh-host-key-trust-hint",
+                ],
+            ),
+            (
+                changed_refusal("bastion.example.com"),
+                vec![
+                    "ssh-host-key-recorded",
+                    "ssh-host-key-presented",
+                    "ssh-host-key-callout",
+                ],
+                vec![
+                    "ssh-host-key-fill",
+                    "ssh-host-key-title",
+                    "ssh-host-key-body",
+                    "ssh-host-key-mismatch",
+                    "ssh-host-key-presented-now",
+                    "ssh-host-key-banner-head",
+                    "ssh-host-key-chip",
+                    "ssh-host-key-actions",
+                ],
+            ),
+        ] {
+            let host = refusal.host.clone();
+            let (manager, window) = open_inline_ssh_form(cx, &host, "22");
+            window.simulate_resize(gpui::size(gpui::px(width), gpui::px(1400.)));
+            let capture = FrameCapture::observe(window);
+            show_refusal(&manager, window, refusal);
+
+            let rect = |window: &mut VisualTestContext, id: &str| {
+                capture
+                    .frame(window)
+                    .nodes()
+                    .find(|(_, node)| node.id() == id)
+                    .map(|(_, node)| node.bounds())
+                    .unwrap_or_else(|| panic!("{id} exists at {width}px"))
+            };
+            let banner = rect(window, "ssh-host-key-banner");
+            let inner_right = banner.right() - Feedback::BANNER_PADDING_X;
+            for id in spanning.iter().chain(others.iter()) {
+                let child = rect(window, id);
+                assert!(
+                    child.left() >= banner.left()
+                        && child.right() <= banner.right()
+                        && child.top() >= banner.top()
+                        && child.bottom() <= banner.bottom(),
+                    "{id} {child:?} must lie inside the banner {banner:?} at {width}px"
+                );
+            }
+            for id in &spanning {
+                let child = rect(window, id);
+                assert!(
+                    (child.right() - inner_right).abs() < gpui::px(1.),
+                    "{id} must reach the inner right edge at {width}px"
+                );
+            }
+        }
+    }
+}
+
+/// After an edit hides the banner, the failed status that came with it goes
+/// too: it described a target that was never tested.
+#[gpui::test]
+fn a_hidden_banner_takes_its_failed_status_with_it(cx: &mut TestAppContext) {
+    let (manager, window) = open_inline_ssh_form(cx, "bastion-lab.example.com", "22");
+    show_refusal(&manager, window, unknown_refusal("bastion-lab.example.com"));
+
+    window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            set_inline_target(manager, "other.example.com", "22", window, cx);
+        })
+    });
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let (status, error, banner) = state_of(&manager, window);
+    assert_eq!(
+        status,
+        TestStatus::None,
+        "no stale failure on an untested target"
+    );
+    assert_eq!(error, None);
+    assert_eq!(banner, None);
 }

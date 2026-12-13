@@ -435,15 +435,27 @@ impl SshTunnelsSection {
     /// The recorded-host-keys group. Removing a key is the recovery path
     /// after a rebuilt host: the next connection refuses the host until a
     /// new key is trusted again.
-    pub(super) fn render_host_keys_group(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_host_keys_group(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let bounds = self.ssh_host_keys_group_bounds.clone();
         let mut group = div()
+            .id("ssh-host-keys-group")
+            .relative()
             .flex()
             .flex_col()
             .mt(FormMetrics::ROW_GAP)
-            .child(dbflux_components::composites::section_header(
-                dbflux_i18n::t!("settings.ssh_tunnels.host_keys.title"),
-                Some(AppIcon::FingerprintPattern.into()),
-                cx,
+            .child(
+                canvas(move |measured, _, _| bounds.set(measured), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+            .child(div().id("ssh-host-keys-header").child(
+                dbflux_components::composites::section_header(
+                    dbflux_i18n::t!("settings.ssh_tunnels.host_keys.title"),
+                    Some(AppIcon::FingerprintPattern.into()),
+                    cx,
+                ),
             ))
             .child(
                 div().pt(Spacing::XS).pb(Spacing::XS).child(
@@ -525,7 +537,7 @@ impl SshTunnelsSection {
                     )
                     .danger()
                     .inline()
-                    .icon(AppIcon::X)
+                    .icon(AppIcon::Delete)
                     .aria_label(dbflux_i18n::t!(
                         "settings.ssh_tunnels.host_keys.remove_aria",
                         host = host_port

@@ -3,7 +3,7 @@
 //! Settings SSH tunnels form shows, so a new host on a profile-inline tunnel
 //! can be trusted here and a changed key is a hard stop.
 
-use super::{ConnectionManagerWindow, FormFocus, TestStatus};
+use super::{AccessTabMode, ActiveTab, ConnectionManagerWindow, FormFocus, TestStatus};
 use crate::ssh_host_key_banner::HostKeyRefusal;
 use dbflux_core::SshTunnelConfig;
 use dbflux_core::secrecy::ExposeSecret;
@@ -18,6 +18,13 @@ use gpui::*;
 pub(super) struct SshHostKeyBanner {
     pub(super) refusal: HostKeyRefusal,
     pub(super) target: SshTunnelConfig,
+}
+
+/// Whether a connect error is an SSH host-key refusal that needs the user
+/// (unknown or changed key), by the wording `SshHostKeyError` renders.
+fn is_ssh_host_key_refusal(error: &str) -> bool {
+    error.contains("SSH host key for ")
+        && (error.contains(" is unknown") || error.contains(" has changed"))
 }
 
 /// The action a visible host-key banner adds to the SSH form's ring.
@@ -84,11 +91,48 @@ impl ConnectionManagerWindow {
         (current == banner.target).then_some(banner)
     }
 
+    /// Drops a host-key refusal whose target the form no longer names, with
+    /// the failed status that came with it: that status describes a target
+    /// that was never tested.
+    pub(super) fn drop_stale_ssh_host_key_banner(&mut self, cx: &Context<Self>) {
+        if self.ssh_host_key_banner.is_some() && self.visible_ssh_host_key_banner(cx).is_none() {
+            self.ssh_host_key_banner = None;
+            if self.ssh_test_status == TestStatus::Failed {
+                self.ssh_test_status = TestStatus::None;
+                self.ssh_test_error = None;
+            }
+            self.leave_host_key_action();
+        }
+    }
+
     /// Where the SSH form's ring continues after the test row: the host-key
     /// banner's action, when a banner shows.
     pub(super) fn ssh_host_key_action(&self, cx: &Context<Self>) -> Option<HostKeyAction> {
         self.visible_ssh_host_key_banner(cx)
             .map(SshHostKeyBanner::action)
+    }
+
+    /// Routes an SSH host-key refusal of the connect path (Test connection) to
+    /// the same typed state Test SSH produces: the Access tab opens and the
+    /// typed SSH test runs, so the banner offers Trust this host for an
+    /// unknown host and Open Settings for a changed key. Returns whether the
+    /// error was one; the driver text is only the trigger, the typed outcome
+    /// of the test is what the banner shows.
+    pub(super) fn route_ssh_host_key_refusal(
+        &mut self,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.access.ssh_enabled || !is_ssh_host_key_refusal(error) {
+            return false;
+        }
+
+        self.test_status = TestStatus::None;
+        self.test_error = None;
+        self.active_tab = ActiveTab::Access;
+        self.access.access_tab_mode = AccessTabMode::Ssh;
+        self.start_ssh_test(cx);
+        true
     }
 
     /// A banner action is a ring stop only while its banner shows; a cursor
@@ -109,7 +153,7 @@ impl ConnectionManagerWindow {
     /// Runs the typed SSH test against the form's current target. Also the
     /// re-test after a trust, which runs from a task completion where no
     /// window handle is at hand.
-    fn start_ssh_test(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_ssh_test(&mut self, cx: &mut Context<Self>) {
         if !self.access.ssh_enabled {
             return;
         }

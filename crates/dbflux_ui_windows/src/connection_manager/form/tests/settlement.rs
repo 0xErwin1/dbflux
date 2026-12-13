@@ -308,3 +308,100 @@ fn a_second_test_activation_while_one_is_running_is_rejected() {
         .update(&mut cx, |_, window, _| window.remove_window())
         .expect("close the test window");
 }
+
+const UNKNOWN_HOST_REFUSAL: &str = "Connection failed: Connection failed: SSH host key for \
+127.0.0.1:1 is unknown, and host keys are never trusted on first use (presented \
+SHA256:nK5wR8tY3uJm7xQzP2vBc9dF1hG4eA6sL0oZiXwCqVb).";
+
+/// An SSH host-key refusal from the connect path is the same typed state the
+/// Test SSH action shows: the raw text is dropped, the Access tab opens and
+/// the typed SSH test runs for the banner (and its Trust action).
+#[::core::prelude::v1::test]
+fn a_host_key_refusal_on_test_connection_yields_the_host_key_state_not_raw_text() {
+    let mut cx = TestAppContext::single();
+    let _host = init_form_test_runtime(&mut cx);
+    let app_state = test_app_state(
+        &mut cx,
+        SecretStoreFixture::new(PasswordSaveOutcome::Success),
+    );
+    let window = open_new_profile_window(app_state, &mut cx);
+    window
+        .update(&mut cx, |manager, window, cx| {
+            manager.access.ssh_enabled = true;
+            manager
+                .access
+                .input_ssh_host
+                .update(cx, |state, cx| state.set_value("127.0.0.1", window, cx));
+            manager
+                .access
+                .input_ssh_port
+                .update(cx, |state, cx| state.set_value("1", window, cx));
+            manager
+                .access
+                .input_ssh_user
+                .update(cx, |state, cx| state.set_value("ec2-user", window, cx));
+        })
+        .expect("configure the inline tunnel");
+
+    settle_with(
+        &window,
+        &mut cx,
+        failed_probe_outcome(TestConnectionFailure::Probe(
+            UNKNOWN_HOST_REFUSAL.to_string(),
+        )),
+        false,
+    );
+
+    window
+        .update(&mut cx, |manager, _, _| {
+            assert_eq!(
+                manager.test_error, None,
+                "the raw refusal text must not be shown"
+            );
+            assert!(matches!(
+                manager.active_tab,
+                crate::connection_manager::ActiveTab::Access
+            ));
+            assert!(
+                matches!(manager.ssh_test_status, TestStatus::Testing),
+                "the typed SSH test runs for the banner"
+            );
+        })
+        .expect("window available");
+    window
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .expect("close the test window");
+}
+
+/// Every other error keeps one prefix: the driver already says "Connection
+/// failed", so the shown text never repeats it.
+#[::core::prelude::v1::test]
+fn a_doubled_connection_failed_prefix_is_shown_once() {
+    let mut cx = TestAppContext::single();
+    let _host = init_form_test_runtime(&mut cx);
+    let app_state = test_app_state(
+        &mut cx,
+        SecretStoreFixture::new(PasswordSaveOutcome::Success),
+    );
+    let window = open_new_profile_window(app_state, &mut cx);
+
+    settle_with(
+        &window,
+        &mut cx,
+        failed_probe_outcome(TestConnectionFailure::Probe(
+            "Connection failed: Connection failed: refused".to_string(),
+        )),
+        false,
+    );
+    window
+        .update(&mut cx, |manager, _, _| {
+            assert_eq!(
+                manager.test_error.as_deref(),
+                Some("Connection failed: refused")
+            );
+        })
+        .expect("window available");
+    window
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .expect("close the test window");
+}

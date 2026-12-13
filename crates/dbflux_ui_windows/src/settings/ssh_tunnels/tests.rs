@@ -861,6 +861,7 @@ fn a_failed_trust_moves_the_cursor_off_the_removed_trust_row(cx: &mut gpui::Test
                     presented: "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
                 });
                 section.ssh_form_field = SshFormField::TrustButton;
+                section.ssh_tested_target = Some(section.form_ssh_config(cx).0);
                 section.trust_ssh_host_key(cx);
             })
         });
@@ -1004,6 +1005,7 @@ fn a_late_trust_failure_does_not_land_on_the_profile_opened_afterwards(
                     recorded: None,
                     presented: "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
                 });
+                section.ssh_tested_target = Some(section.form_ssh_config(cx).0);
                 section.trust_ssh_host_key(cx);
             })
         });
@@ -1373,7 +1375,12 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
         presented: "SHA256:8Yb2sKd0pRzVn6mQf4tLx1uHj7cWgEi3aT9oNs5rBdPk".to_string(),
     };
 
-    for width in [700.0_f32, 1320.0, 1908.0] {
+    for (width, height) in [
+        (700.0_f32, 900.0_f32),
+        (1320.0, 900.0),
+        (1908.0, 900.0),
+        (1100.0, 260.0),
+    ] {
         for (status, refusal, spanning, others) in [
             (
                 SshTestStatus::UnknownHostKey,
@@ -1383,6 +1390,7 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
                     "ssh-host-key-banner-head",
                     "ssh-host-key-chip",
                     "ssh-host-key-actions",
+                    "ssh-host-key-trust-hint",
                 ],
             ),
             (
@@ -1398,13 +1406,14 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
                     "ssh-host-key-title",
                     "ssh-host-key-body",
                     "ssh-host-key-mismatch",
+                    "ssh-host-key-presented-now",
                     "ssh-host-key-banner-head",
                     "ssh-host-key-chip",
                 ],
             ),
         ] {
             with_ssh_section_harness(cx, |_app_state, section, window| {
-                window.simulate_resize(gpui::size(px(width), px(900.)));
+                window.simulate_resize(gpui::size(px(width), px(height)));
                 let capture = FrameCapture::observe(window);
                 set_host_key_refusal(section, window, status, refusal);
 
@@ -1442,4 +1451,113 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
             });
         }
     }
+}
+
+/// A banner belongs to the target it was produced for. After an unknown
+/// refusal for :1, editing the port hides the banner and its Trust action,
+/// and trusting does nothing: it must never enroll a host:port the banner
+/// did not show.
+#[gpui::test]
+fn an_edited_port_hides_the_unknown_banner_and_trust_enrolls_nothing(
+    cx: &mut gpui::TestAppContext,
+) {
+    let fixture = HostKeyStoreFixture::new("");
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.use_host_key_store(fixture.store(), cx)
+            })
+        });
+        set_dead_endpoint(section, window);
+        let capture = FrameCapture::observe(window);
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.apply_test_outcome(
+                    dbflux_ssh::SshTestOutcome::UnknownHostKey {
+                        host: "127.0.0.1".to_string(),
+                        port: 1,
+                        presented: "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    },
+                    cx,
+                );
+            })
+        });
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let ids = |window: &mut VisualTestContext| -> Vec<String> {
+            capture
+                .frame(window)
+                .nodes()
+                .map(|(_, node)| node.id().to_string())
+                .collect()
+        };
+        assert!(ids(window).iter().any(|id| id == "trust-ssh-host-key"));
+
+        window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section
+                    .input_ssh_port
+                    .update(cx, |state, cx| state.set_value("2", window, cx));
+            })
+        });
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+
+        let shown = ids(window);
+        assert!(
+            !shown
+                .iter()
+                .any(|id| id == "trust-ssh-host-key" || id == "ssh-host-key-presented"),
+            "the banner of the earlier target must not render for the edited port"
+        );
+
+        window.update(|_, cx| section.update(cx, |section, cx| section.trust_ssh_host_key(cx)));
+        window.run_until_parked();
+        let status = window.update(|_, cx| section.update(cx, |s, _| s.ssh_test_status));
+        assert!(
+            !matches!(status, SshTestStatus::Testing | SshTestStatus::TrustFailed),
+            "trust must not start for a target the banner did not show"
+        );
+        assert_eq!(fixture.content(), "", "nothing was enrolled");
+    });
+}
+
+/// Revealing the recorded host keys scrolls so the group header is in view
+/// (at the top), however many keys the group lists.
+#[gpui::test]
+fn revealing_the_host_keys_brings_the_group_header_into_view(cx: &mut gpui::TestAppContext) {
+    use dbflux_ssh::RecordedHostKey;
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.simulate_resize(gpui::size(px(1400.), px(900.)));
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.ssh_host_keys = (0..40)
+                    .map(|index| RecordedHostKey {
+                        host: format!("host{index}.internal"),
+                        port: 22,
+                        fingerprint: "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            .to_string(),
+                    })
+                    .collect();
+                section.reveal_host_keys(cx);
+            })
+        });
+        let capture = FrameCapture::observe(window);
+        for _ in 0..6 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+
+        let (_, scroll, _) = host_key_banner_node(&capture, window, "settings-detail-scroll");
+        let (_, header, _) = host_key_banner_node(&capture, window, "ssh-host-keys-header");
+        assert!(
+            header.top() >= scroll.top() - px(1.) && header.bottom() <= scroll.bottom(),
+            "the group header {header:?} must lie inside the scroll area {scroll:?}"
+        );
+        assert!(
+            header.top() - scroll.top() < px(80.),
+            "the group header sits at the top of the view, got {header:?} in {scroll:?}"
+        );
+    });
 }

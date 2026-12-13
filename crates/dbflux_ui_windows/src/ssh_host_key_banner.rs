@@ -66,8 +66,16 @@ pub(crate) fn unknown_host_key_banner(
                 .gap(Spacing::SM)
                 .child(trust_action)
                 .child(
-                    Text::caption(dbflux_i18n::t!("settings.ssh_tunnels.host_key.trust_hint"))
-                        .muted_foreground(),
+                    div()
+                        .id("ssh-host-key-trust-hint")
+                        .flex_1()
+                        .min_w(px(160.))
+                        .child(
+                            Text::caption(dbflux_i18n::t!(
+                                "settings.ssh_tunnels.host_key.trust_hint"
+                            ))
+                            .muted_foreground(),
+                        ),
                 ),
         );
 
@@ -109,6 +117,7 @@ pub(crate) fn changed_host_key_banner(
         ))
         .child(
             div()
+                .id("ssh-host-key-presented-now")
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -149,10 +158,16 @@ pub(crate) fn changed_host_key_banner(
                     .gap(Spacing::SM)
                     .child(action)
                     .child(
-                        Text::caption(dbflux_i18n::t!(
-                            "settings.ssh_tunnels.host_key.open_settings_hint"
-                        ))
-                        .muted_foreground(),
+                        div()
+                            .id("ssh-host-key-open-settings-hint")
+                            .flex_1()
+                            .min_w(px(160.))
+                            .child(
+                                Text::caption(dbflux_i18n::t!(
+                                    "settings.ssh_tunnels.host_key.open_settings_hint"
+                                ))
+                                .muted_foreground(),
+                            ),
                     ),
             )
         });
@@ -216,9 +231,9 @@ fn host_key_banner_shell(
         .flex_col()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         // A flex column child shrinks below its content when the pane is
         // short; the absolutely placed fill then ends above the content.
-        .flex_shrink_0()
         .gap(Spacing::XS)
         .py(Feedback::BANNER_PADDING_Y)
         .px(Feedback::BANNER_PADDING_X)
@@ -276,5 +291,7 @@ fn fingerprint_block(id: &'static str, fingerprint: &str, danger: bool, cx: &App
         } else {
             theme.background
         })
+        .border_1()
+        .border_color(if danger { theme.danger } else { theme.border })
         .child(block)
 }

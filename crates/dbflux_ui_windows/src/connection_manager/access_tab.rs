@@ -621,6 +621,7 @@ impl ConnectionManagerWindow {
     }
 
     pub(super) fn render_ssh_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.drop_stale_ssh_host_key_banner(cx);
         let ssh_enabled = self.access.ssh_enabled;
         let ssh_auth_method = self.access.ssh_auth_method;
         let keyring_available = self.app_state.read(cx).secret_store_available();
@@ -1088,7 +1089,7 @@ impl ConnectionManagerWindow {
                     "open-ssh-host-keys",
                     dbflux_i18n::t!("settings.ssh_tunnels.host_key.open_settings"),
                 )
-                .ghost()
+                .secondary()
                 .icon(AppIcon::ExternalLink)
                 .focused(show_focus && focus == FormFocus::SshOpenHostKeys)
                 .on_click(cx.listener(|this, _, _, cx| {

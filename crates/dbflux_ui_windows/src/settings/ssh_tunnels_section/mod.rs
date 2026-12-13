@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 /// Frames a reveal keeps scrolling: the first one has no layout to measure.
-const REVEAL_FRAMES: u8 = 3;
+pub(in crate::settings) const REVEAL_FRAMES: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum SshFocus {
@@ -110,6 +110,12 @@ pub(super) struct SshTunnelsSection {
     /// The host-key refusal the banner shows, set for the unknown-host and
     /// changed-key states.
     pub(super) ssh_host_key_refusal: Option<HostKeyRefusal>,
+    /// The target the refusal was produced for. The banner and its Trust
+    /// action only apply while the form still names it.
+    pub(super) ssh_tested_target: Option<dbflux_core::SshTunnelConfig>,
+    /// Bounds of the recorded-host-keys group, measured every frame so a
+    /// reveal can scroll its header to the top of the view.
+    pub(super) ssh_host_keys_group_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// The recorded host keys the group below the form lists.
     pub(super) ssh_host_keys: Vec<RecordedHostKey>,
     /// The host key the removal cursor points at, as `(host, port)`. Bound
@@ -132,6 +138,10 @@ pub(super) struct SshTunnelsSection {
     /// host keys: the first frames after a reveal have no layout yet, so the
     /// scroll is applied again until the extent is known.
     pub(super) pending_reveal_host_keys: u8,
+    /// A reveal was asked for before the recorded keys finished loading:
+    /// the group changes height when they arrive, so the scroll runs again
+    /// then.
+    pub(super) reveal_host_keys_after_load: bool,
     /// Test seam (S7): read the recorded host keys from this file instead of
     /// the user's data directory. Production always reads the real store.
     pub(super) ssh_known_hosts_path: Option<PathBuf>,
@@ -412,6 +422,7 @@ impl SshTunnelsSection {
     /// block of the form.
     pub(in crate::settings) fn reveal_host_keys(&mut self, cx: &mut Context<Self>) {
         self.pending_reveal_host_keys = REVEAL_FRAMES;
+        self.reveal_host_keys_after_load = true;
         cx.notify();
     }
 
@@ -482,6 +493,8 @@ impl SshTunnelsSection {
             ssh_test_status: SshTestStatus::None,
             ssh_test_error: None,
             ssh_host_key_refusal: None,
+            ssh_tested_target: None,
+            ssh_host_keys_group_bounds: Default::default(),
             ssh_host_keys: Vec::new(),
             ssh_host_key_target: None,
             ssh_host_keys_error: None,
@@ -489,6 +502,7 @@ impl SshTunnelsSection {
             ssh_form_revision: 0,
             ssh_form_scroll: ScrollHandle::new(),
             pending_reveal_host_keys: 0,
+            reveal_host_keys_after_load: false,
             ssh_known_hosts_path: None,
             content_focused: false,
             switching_input: false,
@@ -572,9 +586,11 @@ impl Render for SshTunnelsSection {
             self.ssh_form_field = SshFormField::KeyPath;
         }
 
+        self.drop_stale_host_key_refusal(cx);
+
         if self.pending_reveal_host_keys > 0 {
             self.pending_reveal_host_keys -= 1;
-            self.ssh_form_scroll.scroll_to_bottom();
+            self.scroll_host_keys_header_to_top();
             cx.notify();
         }
 

@@ -2878,7 +2878,6 @@ mod tests {
         AccessTabMode, ActiveTab, FormFocus, MainNavState, ProxyNavState, SshNavState,
         next_active_tab, prev_active_tab,
     };
-    use crate::connection_manager::ssh_test::HostKeyAction;
     use crate::ssh_shared::SshAuthSelection;
 
     fn ssh_disabled() -> SshNavState {
@@ -2911,71 +2910,6 @@ mod tests {
             can_save_password,
             extra_count: 0,
         }
-    }
-
-    // --- SSH tab: the host-key banner action ---
-
-    /// The banner's action sits between the test row and Test connection, in
-    /// both directions, for an inline tunnel (Save as tunnel is on the ring).
-    #[test]
-    fn ssh_ring_walks_the_banner_action_below_the_test_row() {
-        for (action, stop) in [
-            (HostKeyAction::Trust, FormFocus::SshTrustHost),
-            (HostKeyAction::OpenSettings, FormFocus::SshOpenHostKeys),
-        ] {
-            let state = ssh_enabled_no_tunnels().with_host_key_action(Some(action));
-
-            assert_eq!(FormFocus::TestSsh.down_ssh(state), FormFocus::SaveAsTunnel);
-            assert_eq!(FormFocus::SaveAsTunnel.down_ssh(state), stop);
-            assert_eq!(stop.down_ssh(state), FormFocus::TestConnection);
-
-            assert_eq!(FormFocus::TestConnection.up_ssh(state), stop);
-            assert_eq!(stop.up_ssh(state), FormFocus::SaveAsTunnel);
-        }
-    }
-
-    /// With a saved tunnel selected the test row has no Save as tunnel: the
-    /// banner's action follows Test SSH directly.
-    #[test]
-    fn ssh_ring_walks_the_banner_action_for_a_saved_tunnel() {
-        let state = ssh_enabled_with_tunnel_selected()
-            .with_host_key_action(Some(HostKeyAction::OpenSettings));
-
-        assert_eq!(
-            FormFocus::TestSsh.down_ssh(state),
-            FormFocus::SshOpenHostKeys
-        );
-        assert_eq!(
-            FormFocus::SshOpenHostKeys.down_ssh(state),
-            FormFocus::TestConnection
-        );
-        assert_eq!(
-            FormFocus::TestConnection.up_ssh(state),
-            FormFocus::SshOpenHostKeys
-        );
-        assert_eq!(FormFocus::SshOpenHostKeys.up_ssh(state), FormFocus::TestSsh);
-    }
-
-    /// PRESERVE: without a banner the ring skips straight from the test row
-    /// to Test connection, as before.
-    #[test]
-    fn ssh_ring_without_a_banner_is_unchanged() {
-        let inline = ssh_enabled_no_tunnels();
-        assert_eq!(
-            FormFocus::SaveAsTunnel.down_ssh(inline),
-            FormFocus::TestConnection
-        );
-        assert_eq!(
-            FormFocus::TestConnection.up_ssh(inline),
-            FormFocus::SaveAsTunnel
-        );
-
-        let saved = ssh_enabled_with_tunnel_selected();
-        assert_eq!(
-            FormFocus::TestSsh.down_ssh(saved),
-            FormFocus::TestConnection
-        );
-        assert_eq!(FormFocus::TestConnection.up_ssh(saved), FormFocus::TestSsh);
     }
 
     // --- Main tab ---
