@@ -51,14 +51,14 @@ pub(crate) enum EgressSettingError {
 }
 
 impl std::fmt::Display for EgressSettingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EgressSettingError::NotBoolean { key, value } => write!(
-                f,
+                formatter,
                 "the connection setting '{key}' must be 'true' or 'false' (in any case), but it \
                  is '{value}'"
             ),
-            EgressSettingError::MalformedHostKeyPin(error) => error.fmt(f),
+            EgressSettingError::MalformedHostKeyPin(error) => error.fmt(formatter),
         }
     }
 }
@@ -163,7 +163,7 @@ pub(crate) enum LoopbackExceptionMiss {
 }
 
 impl std::fmt::Display for StrictTlsRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StrictTlsRefusal::UnverifiedSslMode {
                 mode,
@@ -171,26 +171,26 @@ impl std::fmt::Display for StrictTlsRefusal {
                 exception,
             } => {
                 write!(
-                    f,
+                    formatter,
                     "strict egress requires sslmode=verify-full for host {host}, but the \
                      connection uses '{mode}'"
                 )?;
                 match exception {
                     None => Ok(()),
                     Some(LoopbackExceptionMiss::NoTunnel) => write!(
-                        f,
+                        formatter,
                         "; the bastion-loopback exception is requested, but the profile has \
                          no SSH tunnel"
                     ),
                     Some(LoopbackExceptionMiss::NonLoopbackTarget { target }) => write!(
-                        f,
+                        formatter,
                         "; the bastion-loopback exception is requested, but {target} is not \
                          the bastion's own loopback"
                     ),
                 }
             }
             StrictTlsRefusal::NotAPostgresUri => write!(
-                f,
+                formatter,
                 "strict egress requires sslmode=verify-full, and only a postgres:// or \
                  postgresql:// URI can be checked against it: a keyword connection string \
                  in the URI field is refused"
@@ -199,14 +199,14 @@ impl std::fmt::Display for StrictTlsRefusal {
                 stack_mode,
                 expected_mode,
             } => write!(
-                f,
+                formatter,
                 "strict egress requires sslmode=verify-full, but the PostgreSQL client would \
                  run the connection with sslmode '{stack_mode}' instead of '{expected_mode}': \
                  the connection string declares a different mode than the one it is read with \
                  (check the password and the query for a stray '?', '&' or '@')"
             ),
             StrictTlsRefusal::UnparseableConnectionString => write!(
-                f,
+                formatter,
                 "strict egress requires sslmode=verify-full, but the PostgreSQL client cannot \
                  parse the connection string, so the mode it would run cannot be checked"
             ),

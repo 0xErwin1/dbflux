@@ -23,9 +23,9 @@ pub struct InvalidHostKeyPin {
 }
 
 impl std::fmt::Display for InvalidHostKeyPin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
-            f,
+            formatter,
             "the connection setting '{}' must be an SSH host-key fingerprint in the form \
              SHA256:<43 base64 characters>, as printed by `ssh-keygen -lf`, but it is '{}'",
             self.key, self.value

@@ -64,14 +64,14 @@ pub(crate) enum EgressSettingError {
 }
 
 impl std::fmt::Display for EgressSettingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EgressSettingError::NotBoolean { key, value } => write!(
-                f,
+                formatter,
                 "the connection setting '{key}' must be 'true' or 'false' (in any case), but it \
                  is '{value}'"
             ),
-            EgressSettingError::MalformedHostKeyPin(error) => error.fmt(f),
+            EgressSettingError::MalformedHostKeyPin(error) => error.fmt(formatter),
         }
     }
 }
@@ -175,7 +175,7 @@ pub(crate) enum LoopbackExceptionMiss {
 }
 
 impl std::fmt::Display for MysqlStrictRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MysqlStrictRefusal::UnverifiedSslMode {
                 mode,
@@ -183,33 +183,33 @@ impl std::fmt::Display for MysqlStrictRefusal {
                 exception,
             } => {
                 write!(
-                    f,
+                    formatter,
                     "strict egress requires ssl-mode=VERIFY_IDENTITY for host {host}, but the \
                      connection uses '{mode}'"
                 )?;
                 match exception {
                     None => Ok(()),
                     Some(LoopbackExceptionMiss::NoTunnel) => write!(
-                        f,
+                        formatter,
                         "; the bastion-loopback exception is requested, but the profile has \
                          no SSH tunnel"
                     ),
                     Some(LoopbackExceptionMiss::NonLoopbackTarget { target }) => write!(
-                        f,
+                        formatter,
                         "; the bastion-loopback exception is requested, but {target} is not \
                          the bastion's own loopback"
                     ),
                 }
             }
             MysqlStrictRefusal::TunnelCannotVerifyHost { host } => write!(
-                f,
+                formatter,
                 "strict egress cannot verify the database host {host} through an SSH tunnel: \
                  the MySQL client verifies the address it dials, which is the tunnel's loopback \
                  listener, and has no server-name override. Use a direct connection, or target \
                  the bastion's own loopback with the bastion-loopback exception"
             ),
             MysqlStrictRefusal::UriProfilesCarryNoTls { host } => write!(
-                f,
+                formatter,
                 "strict egress requires ssl-mode=VERIFY_IDENTITY, but a URI profile cannot \
                  configure TLS in the MySQL driver (host {host})"
             ),

@@ -509,6 +509,27 @@ fn a_flag_that_is_not_a_boolean_refuses_the_connection_naming_the_key_and_the_va
     );
 }
 
+#[test]
+fn an_rds_iam_profile_with_a_malformed_flag_is_refused_before_any_credential_or_dial() {
+    let peer = HeldPeer::start();
+    let mut profile = strict_form_profile("verify-full", "127.0.0.1", peer.port());
+    profile.connection_settings = Some(FormValues::from([
+        ("rds_iam".to_string(), "true".to_string()),
+        (STRICT_EGRESS_TLS_SETTING.to_string(), "yes".to_string()),
+    ]));
+
+    let message = connect_error(&profile).to_string();
+    assert!(
+        message.contains(&format!("'{STRICT_EGRESS_TLS_SETTING}'")) && message.contains("'yes'"),
+        "the IAM path must report the malformed flag like every other path: {message}"
+    );
+    assert_eq!(
+        peer.dials(),
+        0,
+        "a malformed flag must refuse before any dial"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The pinned bastion host key (F8 plumbing)
 // ---------------------------------------------------------------------------
@@ -908,14 +929,14 @@ fn the_tunnel_precheck_asks_the_stack_for_the_granted_mode_without_a_tunnel_port
         ..EgressTlsPolicy::default()
     };
     let files = PgTlsFiles::default();
-    let params = tunnel_params("db.internal", &files);
+    let parameters = tunnel_params("db.internal", &files);
 
     assert!(
-        super::precheck_tunnel_stack_mode(&params, &strict).is_ok(),
+        super::precheck_tunnel_stack_mode(&parameters, &strict).is_ok(),
         "a password that looks like a query must still read back as the granted mode"
     );
     assert!(
-        super::precheck_tunnel_stack_mode(&params, &EgressTlsPolicy::default()).is_ok(),
+        super::precheck_tunnel_stack_mode(&parameters, &EgressTlsPolicy::default()).is_ok(),
         "the desktop default is never checked"
     );
 }

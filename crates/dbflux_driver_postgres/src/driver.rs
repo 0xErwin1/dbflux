@@ -863,6 +863,9 @@ impl DbDriver for PostgresDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
+
         if uses_rds_iam(profile) {
             #[cfg(feature = "aws")]
             return rds_iam::connect(profile);
@@ -872,8 +875,6 @@ impl DbDriver for PostgresDriver {
             ));
         }
         let config = extract_postgres_config(&profile.config)?;
-        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
-        let host_key_pin = host_key_pin_from_profile(profile)?;
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
