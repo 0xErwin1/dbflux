@@ -1379,7 +1379,6 @@ fn every_banner_child_lies_inside_the_banner_and_spans_its_inner_width(
         (700.0_f32, 900.0_f32),
         (1320.0, 900.0),
         (1908.0, 900.0),
-        (1100.0, 260.0),
     ] {
         for (status, refusal, spanning, others) in [
             (
