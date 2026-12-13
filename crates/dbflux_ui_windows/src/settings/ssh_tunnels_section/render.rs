@@ -524,11 +524,7 @@ impl SshTunnelsSection {
                         .min_w_0()
                         .flex_1()
                         .child(Text::code(host_port.clone()))
-                        .child(
-                            div()
-                                .truncate()
-                                .child(Text::code(&key.fingerprint).muted_foreground()),
-                        ),
+                        .child(div().truncate().child(Text::key_hint(&key.fingerprint))),
                 )
                 .child(
                     Button::new(

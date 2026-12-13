@@ -269,6 +269,24 @@ impl SshTunnelsSection {
         .detach();
     }
 
+    /// Clears the changed-key banner when it names `host:port`: the recorded
+    /// key it compares against is gone, so the user tests again.
+    fn clear_changed_banner_naming(&mut self, host: &str, port: u16) {
+        let names_removed_key = self
+            .ssh_host_key_refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.host == host && refusal.port == port);
+        if !names_removed_key || self.ssh_test_status != SshTestStatus::ChangedHostKey {
+            return;
+        }
+
+        self.leave_trust_row();
+        self.ssh_host_key_refusal = None;
+        self.ssh_tested_target = None;
+        self.ssh_test_status = SshTestStatus::None;
+        self.ssh_test_error = None;
+    }
+
     /// Removes the recorded host key of `host:port`, through the store the
     /// group reads; the group refreshes from the store afterwards.
     pub(in crate::settings) fn remove_ssh_host_key(
@@ -288,10 +306,13 @@ impl SshTunnelsSection {
         let host = host.to_string();
 
         let this = cx.entity().clone();
-        let task = cx.background_executor().spawn(async move {
-            match &store_path {
-                Some(path) => dbflux_ssh::remove_recorded_host_key_in(path, &host, port),
-                None => dbflux_ssh::remove_recorded_host_key(&host, port),
+        let task = cx.background_executor().spawn({
+            let host = host.clone();
+            async move {
+                match &store_path {
+                    Some(path) => dbflux_ssh::remove_recorded_host_key_in(path, &host, port),
+                    None => dbflux_ssh::remove_recorded_host_key(&host, port),
+                }
             }
         });
 
@@ -301,7 +322,10 @@ impl SshTunnelsSection {
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
                     match result {
-                        Ok(_removed) => this.refresh_host_keys(cx),
+                        Ok(_removed) => {
+                            this.clear_changed_banner_naming(&host, port);
+                            this.refresh_host_keys(cx);
+                        }
                         Err(error) => {
                             report_error(
                                 UserFacingError::new(

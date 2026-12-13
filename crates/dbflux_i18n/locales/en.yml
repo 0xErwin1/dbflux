@@ -6100,7 +6100,7 @@ settings:
       unknown_body: "This host is not recorded yet. Compare this fingerprint on a channel you already trust — the hoster console, not this connection — before trusting the host."
       presented_fingerprint: "Presented fingerprint"
       trust: "Trust this host"
-      trust_hint: "Records exactly this fingerprint. A key that changed before you click refuses."
+      trust_hint: "Records exactly this fingerprint. A key that changes before you click refuses."
       changed_title: "Host key changed"
       changed_body: "This host presented a different key than the one recorded. It can be a rebuilt server, or someone answering in its place. DBFlux stopped before sending SSH credentials or a database query."
       recorded: "Recorded"

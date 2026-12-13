@@ -796,6 +796,82 @@ fn the_recorded_keys_group_removes_a_key_from_the_store(cx: &mut gpui::TestAppCo
     });
 }
 
+/// Removing the recorded key a changed-key banner names clears that banner
+/// and its status, so the user tests again; removing another host's key
+/// leaves it.
+#[gpui::test]
+fn removing_the_key_the_changed_banner_names_clears_the_banner(cx: &mut gpui::TestAppContext) {
+    let fixture = HostKeyStoreFixture::new(
+        "bastion.example.com\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+     other.internal\t22\tSHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+    );
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        let store = fixture.store();
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx));
+        });
+        window.run_until_parked();
+
+        let capture = FrameCapture::observe(window);
+        set_host_key_refusal(
+            section,
+            window,
+            SshTestStatus::ChangedHostKey,
+            HostKeyRefusal {
+                host: "bastion.example.com".to_string(),
+                port: 22,
+                recorded: Some("SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+                presented: "SHA256:8Yb2sKd0pRzVn6mQf4tLx1uHj7cWgEi3aT9oNs5rBdPk".to_string(),
+            },
+        );
+
+        let banner_shown = |window: &mut VisualTestContext| {
+            let frame = capture.frame(window);
+            frame
+                .nodes()
+                .any(|(_, node)| node.id() == "ssh-host-key-banner")
+        };
+
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.remove_ssh_host_key("other.internal", 22, cx);
+            });
+        });
+        window.run_until_parked();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        assert!(
+            banner_shown(window),
+            "removing another host's key leaves the banner"
+        );
+
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.remove_ssh_host_key("bastion.example.com", 22, cx);
+            });
+        });
+        window.run_until_parked();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+
+        assert!(
+            !banner_shown(window),
+            "removing the key the banner names clears the banner"
+        );
+        let (refusal, status) = window.update(|_, cx| {
+            section.update(cx, |section, _| {
+                (
+                    section.ssh_host_key_refusal.clone(),
+                    section.ssh_test_status,
+                )
+            })
+        });
+        assert_eq!(refusal, None, "the refusal is dropped");
+        assert!(status == SshTestStatus::None, "the status is reset");
+    });
+}
+
 /// Presses the form's Remove-host-key key the way the keyboard handler
 /// receives it.
 fn press_remove_key(window: &mut VisualTestContext, section: &Entity<SshTunnelsSection>) {

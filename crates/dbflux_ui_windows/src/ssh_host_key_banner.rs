@@ -5,9 +5,7 @@
 //! handlers); this module owns the layout, the fingerprints and the copy.
 
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, Icon, Text,
-};
+use dbflux_components::primitives::{Badge, BadgeTone, Chamfer, Icon, Text};
 use dbflux_components::tokens::{ChamferCut, ChromeColors, Feedback, Spacing};
 use gpui::prelude::*;
 use gpui::*;
@@ -140,13 +138,10 @@ pub(crate) fn changed_host_key_banner(
             cx,
         ))
         .child(
-            div().id("ssh-host-key-callout").pt(Spacing::XS).child(
-                BannerBlock::new(
-                    BannerVariant::Warning,
-                    dbflux_i18n::t!("settings.ssh_tunnels.host_key.attack_title"),
-                )
-                .with_body(dbflux_i18n::t!("settings.ssh_tunnels.host_key.attack_body")),
-            ),
+            div()
+                .id("ssh-host-key-callout")
+                .pt(Spacing::XS)
+                .child(attack_callout(cx)),
         )
         .when_some(open_settings, |content, action| {
             content.child(
@@ -179,6 +174,53 @@ pub(crate) fn changed_host_key_banner(
         dbflux_i18n::t!("settings.ssh_tunnels.host_key.changed_body"),
         content,
     )
+}
+
+/// The "This can be an attack" callout of the changed-key banner: the
+/// artboards' warning stripe and fill with the title in the warning colour,
+/// which BannerBlock's title slot cannot colour.
+fn attack_callout(cx: &App) -> Div {
+    let theme = cx.theme();
+    let accent = theme.warning;
+
+    div()
+        .relative()
+        .flex()
+        .gap(Spacing::SM)
+        .w_full()
+        .min_w_0()
+        .py(Spacing::SM)
+        .px(Feedback::BANNER_PADDING_X)
+        .child(
+            div().absolute().top_0().left_0().size_full().child(
+                Chamfer::new(ChamferCut::INPUT)
+                    .fill(accent.opacity(Feedback::BANNER_FILL_ALPHA))
+                    .left_edge(accent, Feedback::BANNER_STRIPE),
+            ),
+        )
+        .child(
+            Icon::new(AppIcon::TriangleAlert)
+                .size(Feedback::BANNER_ICON)
+                .color(accent),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(Spacing::XXS)
+                .child(
+                    Text::body(dbflux_i18n::t!(
+                        "settings.ssh_tunnels.host_key.attack_title"
+                    ))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .warning(),
+                )
+                .child(Text::body(dbflux_i18n::t!(
+                    "settings.ssh_tunnels.host_key.attack_body"
+                ))),
+        )
 }
 
 /// The banner shell the two host-key states share: the chamfered field,
