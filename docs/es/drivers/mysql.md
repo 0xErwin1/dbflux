@@ -29,18 +29,8 @@ Base de datos relacional open-source popular.
   personalizada reemplaza el trust store del sistema en los modos que verifican,
   y un certificado de cliente + clave habilita mutual TLS. Usa el backend
   `rustls`/`aws-lc-rs`.
-- TLS egress estricto (C1', headless/daemon): un perfil cuya configuración de conexión lleva
- `egress_tls = "true"` solo se conecta con `VERIFY_IDENTITY`; cualquier otro modo — incluidos los
- que aceptan certificados inválidos (`PREFERRED`, `REQUIRED`, valores desconocidos), `DISABLED` y
- `VERIFY_CA` — se rechaza antes de cualquier intento de conexión con un error que nombra el modo
- y el host, tanto en la ruta del formulario como en la del túnel. Un perfil URI se rechaza
- directamente, porque una URI de mysql no puede llevar configuración de TLS en este driver. La
- única excepción es el loopback del bastion: con `egress_tunnel_loopback = "true"` establecido,
- un perfil con túnel SSH cuyo destino de base de datos es el propio loopback del bastion
- (`127.0.0.1`, `::1` o `localhost`) respeta el modo configurado, porque no queda ningún salto de
- red sin cifrar después del canal SSH. Las claves se re-exportan como
- `STRICT_EGRESS_TLS_SETTING` y `TUNNEL_LOOPBACK_EXCEPTION_SETTING`; el formulario de conexión del
- escritorio nunca las establece, así que el valor por defecto del escritorio no cambia.
+- El modo SSL se normaliza una sola vez, al leer el perfil: se recortan los espacios alrededor y el modo se pasa a mayúsculas, así que un `preferred`, `verify_ca` o `Verify_Identity` editado a mano se lee como el modo canónico. Esto cambió el comportamiento en el escritorio de las grafías no canónicas editadas a mano. Antes solo se reconocía la grafía exacta en mayúsculas y cualquier otra caía en la rama de modo desconocido, que se conecta con TLS, acepta certificados inválidos y nunca vuelve a texto plano. Ahora `preferred` en minúsculas vuelve a texto plano cuando el servidor no ofrece TLS, donde antes fallaba en lugar de conectarse sin TLS; `disabled` en minúsculas se conecta sin TLS, donde antes usaba TLS; `verify_ca` y `verify_identity` en minúsculas verifican la cadena (y el hostname en `verify_identity`), donde antes aceptaban certificados inválidos; `required` en minúsculas no cambia. La normalización se mantiene porque es la lectura más segura para los modos que verifican, y el Connection Manager escribe las grafías en mayúsculas, así que solo se ven afectados los perfiles editados a mano.
+- TLS egress estricto (C1', headless/daemon): un perfil cuya configuración de conexión lleva `egress_tls = "true"` solo se conecta con `VERIFY_IDENTITY`; cualquier otro modo — incluidos los que aceptan certificados inválidos (`PREFERRED`, `REQUIRED`, valores desconocidos), `DISABLED` y `VERIFY_CA` — se rechaza antes de cualquier intento de conexión con un error que nombra el modo y el host, tanto en la ruta del formulario como en la del túnel. A través de un túnel SSH incluso `VERIFY_IDENTITY` se rechaza con un error tipado que nombra el host de la base de datos, porque el cliente verificaría el listener de loopback del túnel en lugar del host de la base de datos (véase Limitaciones); solo la excepción del loopback del bastion se conecta a través de un túnel. Un perfil URI se rechaza directamente, porque una URI de mysql no puede llevar configuración de TLS en este driver. La única excepción es el loopback del bastion: con `egress_tunnel_loopback = "true"` establecido, un perfil con túnel SSH cuyo destino de base de datos es el propio loopback del bastion (`127.0.0.1`, `::1` o `localhost`) respeta el modo configurado, porque no queda ningún salto de red sin cifrar después del canal SSH. Los indicadores son booleanos: `true` o `false` con cualquier combinación de mayúsculas, y cualquier otro valor rechaza la conexión con un error que nombra la clave y el valor (un perfil editado a mano con otra grafía antes quedaba sin modo estricto en silencio; ahora también se rechaza en el escritorio). `ssh_host_key_pin = "SHA256:<huella>"` fija opcionalmente la clave de host del bastion: el túnel SSH solo se conecta a un bastion que presente exactamente esa clave (un host desconocido con una huella coincidente se registra como decisión explícita; cualquier otra clave se rechaza), una huella mal formada rechaza la conexión nombrando la clave, y sin ella deciden las claves de host registradas, como en el escritorio. Las claves se re-exportan como `STRICT_EGRESS_TLS_SETTING`, `TUNNEL_LOOPBACK_EXCEPTION_SETTING` y `SSH_HOST_KEY_PIN_SETTING`; el formulario de conexión del escritorio nunca las establece, así que un perfil que no las lleva conserva el valor por defecto del escritorio.
 - Soporta cancelación de queries a través de un camino de cancelación dedicado
   (flujo `KILL QUERY`).
 - Incluye generación de SQL/código para CRUD, índices, foreign keys, y
@@ -138,13 +128,7 @@ Expone snapshots tabulares del estado del servidor en ejecución:
 
 ## Limitaciones
 
-- TLS egress estricto a través de un túnel SSH: el cliente MySQL deriva el nombre del servidor TLS
- de la dirección a la que se conecta, así que `VERIFY_IDENTITY` a través de un túnel verifica el
- listener de loopback del túnel (`127.0.0.1`), no el nombre del host de la base de datos del
- perfil; el certificado del servidor tendría que cubrir el nombre del loopback. La excepción de
- loopback del bastion es la configuración de túnel soportada. A diferencia del driver de
- PostgreSQL, no existe una costura de nombre de servidor (el `SslOpts` del crate `mysql` no
- expone ninguna forma de sobrescribirlo).
+- El TLS egress estricto a través de un túnel SSH se rechaza en lugar de debilitarse: el cliente MySQL deriva el nombre del servidor TLS de la dirección a la que se conecta y el `SslOpts` del crate `mysql` no expone ninguna forma de sobrescribirlo, así que `VERIFY_IDENTITY` a través de un túnel verificaría el listener de loopback del túnel (`127.0.0.1`), no el nombre del host de la base de datos del perfil. El egress estricto rechaza esa combinación con un error tipado que nombra el host, antes de abrir el túnel, salvo que se aplique la excepción del loopback del bastion. A diferencia del driver de PostgreSQL, no existe una costura de nombre de servidor. Las compilaciones anteriores aceptaban la combinación y verificaban el listener de loopback.
 - El TLS egress estricto sigue aplicándose a un perfil redirigido por proxy, pero la identidad del
  nombre del host se pierde: `redirect_to_tunnel` (dbflux_core) sobrescribe el host y el puerto del
  perfil con el destino de la redirección mientras conserva la configuración de conexión del
