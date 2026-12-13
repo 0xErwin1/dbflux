@@ -19,6 +19,7 @@ use super::refusals::{
     REFUSAL_AUDIT_ROWS_PER_WINDOW, REFUSAL_AUDIT_WINDOW, RefusalAudit, RefusalRecord,
     RefusalWindowClosed,
 };
+use super::request_rate::{DEFAULT_REQUEST_BURST, DEFAULT_REQUEST_REFILL_PER_SECOND, RequestRates};
 use super::{
     ACCEPT_BACKOFF, ACCEPT_ESCALATION_THRESHOLD, ACCEPT_MAX_BACKOFF, AcceptFailureMonitor,
     AcceptStep, ConnectionTasks, DaemonLimits, DaemonServer, accept_escalation_summary,
@@ -822,4 +823,180 @@ fn the_daemons_own_audit_actions_are_named_in_one_place() {
         super::audit_actions::SYSTEM_CLIENT_TEARDOWN_FAILED,
         "system_client_teardown_failed"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_request_bucket_refuses_above_the_burst_and_refills_with_time() {
+    let rates = RequestRates::new(3, 1);
+    for _ in 0..3 {
+        assert!(rates.try_take(7), "inside the burst");
+    }
+    assert!(!rates.try_take(7), "the burst is spent");
+    assert!(rates.try_take(8), "another uid has its own bucket");
+
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(!rates.try_take(7), "one millisecond short of a token");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(rates.try_take(7), "a request after the refill succeeds");
+    assert!(!rates.try_take(7), "and that token is spent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_request_bucket_does_not_overflow_on_extreme_values() {
+    let rates = RequestRates::new(u32::MAX, u32::MAX);
+    assert!(rates.try_take(1));
+    tokio::time::advance(Duration::from_secs(10 * 365 * 24 * 3600)).await;
+    assert!(
+        rates.try_take(1),
+        "a very long idle refills to the cap, not past it"
+    );
+}
+
+#[test]
+fn the_production_request_rate_is_documented_and_bounded() {
+    assert_eq!(DEFAULT_REQUEST_BURST, 100);
+    assert_eq!(DEFAULT_REQUEST_REFILL_PER_SECOND, 50);
+    let limits = DaemonLimits::new(2, Duration::from_secs(30));
+    assert_eq!(limits.request_burst(), DEFAULT_REQUEST_BURST);
+    assert_eq!(
+        limits.request_refill_per_second(),
+        DEFAULT_REQUEST_REFILL_PER_SECOND
+    );
+}
+
+/// One line-oriented JSON-RPC client over a raw socket.
+struct RawClient {
+    reader: tokio::io::BufReader<tokio::io::ReadHalf<tokio::net::UnixStream>>,
+    writer: tokio::io::WriteHalf<tokio::net::UnixStream>,
+}
+
+impl RawClient {
+    async fn connect(path: &std::path::Path) -> Self {
+        let (read, writer) = tokio::io::split(
+            tokio::net::UnixStream::connect(path)
+                .await
+                .expect("connect"),
+        );
+        Self {
+            reader: tokio::io::BufReader::new(read),
+            writer,
+        }
+    }
+
+    async fn call(&mut self, line: &str) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("send");
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut answer))
+            .await
+            .expect("an answer inside the deadline")
+            .expect("read");
+        serde_json::from_str(&answer).expect("one JSON-RPC line")
+    }
+
+    async fn notify(&mut self, line: &str) {
+        use tokio::io::AsyncWriteExt;
+
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("send");
+    }
+}
+
+async fn rate_limited_daemon(
+    burst: u32,
+) -> (
+    tokio::task::JoinHandle<()>,
+    std::path::PathBuf,
+    DaemonServer,
+) {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_request_rate.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    // One token per hour: no refill happens inside a test, which keeps the
+    // end-to-end assertions free of clocks. Refill is proven on the bucket itself.
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(4, Duration::from_secs(30)).with_request_rate(burst, 0),
+    );
+    let identities = own_identity();
+    let peer_policy = PeerPolicy::from_identity_map(&identities);
+    let (listener, socket_path) = bound_agent_socket().await;
+    let accepting = tokio::spawn({
+        let daemon = daemon.clone();
+        async move {
+            let _ = daemon
+                .accept_peers(&listener, &peer_policy, &identities)
+                .await;
+        }
+    });
+    (accepting, socket_path, daemon)
+}
+
+const PING: &str = r#"{"jsonrpc":"2.0","id":ID,"method":"ping"}"#;
+
+#[tokio::test]
+async fn a_request_above_the_rate_gets_a_json_rpc_error_and_the_connection_stays_usable() {
+    let (accepting, socket_path, _daemon) = rate_limited_daemon(3).await;
+    let mut client = RawClient::connect(&socket_path).await;
+
+    let initialized = client.call(INITIALIZE_REQUEST.trim_end()).await;
+    assert!(initialized.get("result").is_some(), "{initialized}");
+    client
+        .notify(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await;
+    let allowed = client.call(&PING.replace("ID", "2")).await;
+    assert!(
+        allowed.get("result").is_some(),
+        "the third frame is the last token: {allowed}"
+    );
+
+    let refused = client.call(&PING.replace("ID", "3")).await;
+    assert_eq!(
+        refused["id"], 3,
+        "the refusal answers that request: {refused}"
+    );
+    assert_eq!(refused["error"]["code"], -32600);
+    assert_eq!(refused["error"]["data"]["code"], "rate_limited");
+    assert_eq!(refused["error"]["data"]["burst"], 3);
+
+    let again = client.call(&PING.replace("ID", "4")).await;
+    assert_eq!(
+        again["error"]["data"]["code"], "rate_limited",
+        "still open: {again}"
+    );
+    accepting.abort();
+}
+
+#[tokio::test]
+async fn reconnecting_does_not_reset_the_request_bucket() {
+    let (accepting, socket_path, _daemon) = rate_limited_daemon(2).await;
+
+    let mut first = RawClient::connect(&socket_path).await;
+    assert!(
+        first
+            .call(INITIALIZE_REQUEST.trim_end())
+            .await
+            .get("result")
+            .is_some()
+    );
+    first
+        .notify(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await;
+    let spent = first.call(&PING.replace("ID", "2")).await;
+    assert_eq!(spent["error"]["data"]["code"], "rate_limited");
+    drop(first);
+
+    let mut second = RawClient::connect(&socket_path).await;
+    let refused = second.call(INITIALIZE_REQUEST.trim_end()).await;
+    assert_eq!(
+        refused["error"]["data"]["code"], "rate_limited",
+        "a fresh connection of the same uid starts with the spent bucket: {refused}"
+    );
+    accepting.abort();
 }

@@ -24,6 +24,7 @@ mod frame;
 mod idle;
 mod limits;
 mod refusals;
+mod request_rate;
 mod shutdown;
 
 #[cfg(test)]
@@ -58,6 +59,10 @@ use audit_actions::{SYSTEM_ACCEPT_ESCALATED, SYSTEM_CLIENT_TEARDOWN_FAILED};
 use audit_queue::{AUDIT_DRAIN_BOUND, AuditJob, AuditQueue, CloseOnDrop, Enqueued};
 use first_byte::{FIRST_BYTE_WAIT, FirstByte, Replay, await_first_bytes};
 use frame::FrameLimit;
+use request_rate::{
+    AbortOnDrop, DEFAULT_REQUEST_BURST, DEFAULT_REQUEST_REFILL_PER_SECOND, PeerScope, RATE_LIMITED,
+    REFUSAL_QUEUE, RequestRates, forward_inbound, forward_outbound,
+};
 
 /// How long the accept loop waits after the first transient accept failure before
 /// trying again. Short enough that a connection arriving in the meantime is not
@@ -276,6 +281,17 @@ pub(crate) fn accept_step(error: &DaemonSocketError) -> AcceptStep {
 /// command) and its database sessions are still there, but the call in flight is
 /// lost. Set it above the slowest call an agent is expected to wait for.
 ///
+/// # The request rate is per uid, across connections
+///
+/// Every frame a peer sends takes one token from its uid's bucket: a burst of 100
+/// frames (`DEFAULT_REQUEST_BURST`) that refills at 50 frames per second
+/// (`DEFAULT_REQUEST_REFILL_PER_SECOND`). The bucket outlives connections, so
+/// reconnecting does not refill it. A request over the rate is answered with a
+/// JSON-RPC error (`-32600`, `error.data.code` = `rate_limited`) and never reaches
+/// the MCP server; the connection stays open. Each refusal is audited as
+/// `request_rate_limited` under the refusal audit's per-uid row allowance.
+/// [`DaemonLimits::with_request_rate`] changes both numbers.
+///
 /// # The connection cap counts speaking peers
 ///
 /// A per-uid slot is taken when the peer sends its first byte, within
@@ -284,6 +300,8 @@ pub(crate) fn accept_step(error: &DaemonSocketError) -> AcceptStep {
 pub struct DaemonLimits {
     max_connections_per_uid: usize,
     idle_timeout: Duration,
+    request_burst: u32,
+    request_refill_per_second: u32,
 }
 
 impl DaemonLimits {
@@ -293,7 +311,24 @@ impl DaemonLimits {
         Self {
             max_connections_per_uid,
             idle_timeout,
+            request_burst: DEFAULT_REQUEST_BURST,
+            request_refill_per_second: DEFAULT_REQUEST_REFILL_PER_SECOND,
         }
+    }
+
+    /// Replaces the request-rate bucket every peer uid gets (see the struct docs).
+    pub fn with_request_rate(mut self, burst: u32, refill_per_second: u32) -> Self {
+        self.request_burst = burst;
+        self.request_refill_per_second = refill_per_second;
+        self
+    }
+
+    pub fn request_burst(&self) -> u32 {
+        self.request_burst
+    }
+
+    pub fn request_refill_per_second(&self) -> u32 {
+        self.request_refill_per_second
     }
 
     pub fn max_connections_per_uid(&self) -> usize {
@@ -357,11 +392,17 @@ pub struct DaemonServer {
     /// Refusal, cap and escalation rows, written by one task so the accept loop
     /// never waits on the database (F18).
     audit_queue: Arc<AuditQueue>,
+    /// Per-uid request buckets, kept across connections.
+    request_rates: Arc<RequestRates>,
 }
 
 impl DaemonServer {
     pub fn new(state: ServerState, limits: DaemonLimits) -> Self {
         let budget = ConnectionBudget::new(limits.max_connections_per_uid());
+        let request_rates = Arc::new(RequestRates::new(
+            limits.request_burst(),
+            limits.request_refill_per_second(),
+        ));
         Self {
             state,
             limits,
@@ -371,6 +412,7 @@ impl DaemonServer {
             accept_failures: Arc::new(StdMutex::new(AcceptFailureMonitor::default())),
             connections: Arc::new(ConnectionTasks::default()),
             audit_queue: Arc::new(AuditQueue::default()),
+            request_rates,
         }
     }
 
@@ -396,31 +438,70 @@ impl DaemonServer {
     /// when it stays idle for [`DaemonLimits::idle_timeout`], or when the MCP
     /// session fails.
     pub async fn serve_peer(&self, stream: UnixStream, client_id: &str) -> Result<(), String> {
-        self.serve_peer_replaying(stream, client_id, Vec::new())
+        self.serve_peer_replaying(stream, client_id, Vec::new(), None)
             .await
     }
 
     /// [`Self::serve_peer`] for a stream whose first `already_read` bytes were
     /// taken off it to learn the peer was speaking; they are replayed ahead of
-    /// what the stream still carries.
+    /// what the stream still carries. With a `scope` the peer's frames are charged
+    /// against its uid's request bucket; without one (a caller that has no
+    /// kernel-attested uid) they are not limited.
     async fn serve_peer_replaying(
         &self,
         stream: UnixStream,
         client_id: &str,
         already_read: Vec<u8>,
+        scope: Option<PeerScope>,
     ) -> Result<(), String> {
         let state = self.state_for(client_id);
         let server = DbFluxServer::new(state);
 
         let (read, write) = tokio::io::split(stream);
-        let transport = agent_transport(
+        let (peer_read, peer_write) = agent_transport(
             Replay::new(already_read, read),
             write,
             self.limits.idle_timeout(),
         );
 
+        let Some(scope) = scope else {
+            let service = server
+                .serve((peer_read, peer_write))
+                .await
+                .map_err(|error| {
+                    format!("cannot start the MCP session for '{client_id}': {error}")
+                })?;
+            service
+                .waiting()
+                .await
+                .map_err(|error| format!("the MCP session for '{client_id}' failed: {error}"))?;
+            return Ok(());
+        };
+
+        // The MCP server talks to an in-memory pipe; the two tasks between the pipe
+        // and the peer charge each inbound frame and merge refusals into the output.
+        let (server_side, bridge_side) = tokio::io::duplex(64 * 1024);
+        let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+        let (refusal_sender, refusal_receiver) = tokio::sync::mpsc::channel(REFUSAL_QUEUE);
+        let _bridge = AbortOnDrop(vec![
+            tokio::spawn(forward_inbound(
+                peer_read,
+                bridge_write,
+                self.clone(),
+                scope,
+                refusal_sender,
+            )),
+            tokio::spawn(async move {
+                if let Err(error) =
+                    forward_outbound(bridge_read, peer_write, refusal_receiver).await
+                {
+                    log::info!("agent connection write ended: {error}");
+                }
+            }),
+        ]);
+
         let service = server
-            .serve(transport)
+            .serve(tokio::io::split(server_side))
             .await
             .map_err(|error| format!("cannot start the MCP session for '{client_id}': {error}"))?;
         service
@@ -622,7 +703,15 @@ impl DaemonServer {
         };
 
         if let Err(error) = self
-            .serve_peer_replaying(stream, client_id, first_bytes)
+            .serve_peer_replaying(
+                stream,
+                client_id,
+                first_bytes,
+                Some(PeerScope {
+                    uid,
+                    socket_path: socket_path.to_path_buf(),
+                }),
+            )
             .await
         {
             log::info!(
@@ -667,6 +756,43 @@ impl DaemonServer {
                 .await;
             }
         }
+    }
+
+    pub(crate) fn request_rates(&self) -> &RequestRates {
+        &self.request_rates
+    }
+
+    /// Records a request refused for exceeding the uid's rate (C11, F10), under
+    /// the same per-uid row allowance as the other refusals, so a flood writes a
+    /// bounded number of rows and an aggregate.
+    async fn record_rate_refusal(&self, scope: &PeerScope) {
+        let (uid, path) = (scope.uid, scope.socket_path.as_path());
+        match self.refusal_record(uid, RATE_LIMITED) {
+            RefusalRecord::Suppressed => {}
+            RefusalRecord::Row => self.record_rate_row(uid, path).await,
+            RefusalRecord::RowAndSuppressed(closed) => {
+                self.record_suppressed(uid, path, &closed, RATE_LIMITED)
+                    .await;
+                self.record_rate_row(uid, path).await;
+            }
+        }
+    }
+
+    async fn record_rate_row(&self, uid: u32, socket_path: &Path) {
+        self.record_peer_event(
+            uid,
+            socket_path,
+            RATE_LIMITED,
+            format!(
+                "Refused a request from uid {uid} on {}: it is over the rate of {} requests per \
+                 second (burst {})",
+                socket_path.display(),
+                self.request_rates.refill_per_second(),
+                self.request_rates.burst()
+            ),
+            RATE_LIMITED,
+        )
+        .await;
     }
 
     /// Records a peer that was allowed but arrived above its per-uid cap (C11).
