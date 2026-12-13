@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use dbflux_core::{ConnectionProfile, FormValues, ProfileManager};
+use dbflux_core::{ConnectionProfile, DbConfig, FormValues, ProfileManager};
 use dbflux_mcp_server::state::ServerState;
 
 /// The drivers that have a strict verified-TLS gate in this build, for the
@@ -106,11 +106,53 @@ fn loopback_exception_applies(profile: &ConnectionProfile) -> bool {
         .as_ref()
         .and_then(|settings| settings.get(key))
         .is_some_and(|value| value == "true");
-    let target_is_loopback = profile
-        .config
-        .host_port()
-        .is_some_and(|(host, _)| is_bastion_loopback(host));
-    requested && profile.config.ssh_tunnel().is_some() && target_is_loopback
+    requested
+        && profile.config.ssh_tunnel().is_some()
+        && dials_only_the_bastion_loopback(&profile.config)
+}
+
+/// Whether every address the driver will dial for `config` is the bastion's
+/// own loopback (C1'). The match is exhaustive on purpose, with no wildcard
+/// arm: a driver added later is refused until someone decides what it dials.
+///
+/// Only a single `host:port` target qualifies. A URI can carry any host list,
+/// a replica set or an SRV name, and a Redis cluster or sentinel topology
+/// discovers and dials nodes the profile never names, so each of those is
+/// refused outright. Drivers that do not reach a database host over a tunnel
+/// are refused as well.
+fn dials_only_the_bastion_loopback(config: &DbConfig) -> bool {
+    match config {
+        DbConfig::Postgres { use_uri, host, .. }
+        | DbConfig::MySQL { use_uri, host, .. }
+        | DbConfig::MongoDB { use_uri, host, .. }
+        | DbConfig::SqlServer { use_uri, host, .. }
+        | DbConfig::Redshift { use_uri, host, .. } => !*use_uri && is_bastion_loopback(host),
+        DbConfig::Redis {
+            use_uri,
+            host,
+            topology,
+            additional_nodes,
+            ..
+        } => {
+            let standalone = topology
+                .as_deref()
+                .is_none_or(|topology| topology.is_empty() || topology == "standalone");
+            let no_extra_nodes = additional_nodes
+                .as_deref()
+                .is_none_or(|nodes| nodes.trim().is_empty());
+            !*use_uri && standalone && no_extra_nodes && is_bastion_loopback(host)
+        }
+        DbConfig::SQLite { .. }
+        | DbConfig::DynamoDB { .. }
+        | DbConfig::CloudWatchLogs { .. }
+        | DbConfig::InfluxDB { .. }
+        | DbConfig::S3 { .. }
+        | DbConfig::ClickHouse { .. }
+        | DbConfig::Turso { .. }
+        | DbConfig::DuckDB { .. }
+        | DbConfig::AwsSecrets { .. }
+        | DbConfig::External { .. } => false,
+    }
 }
 
 /// The tunnel targets that leave no network hop after the SSH channel:

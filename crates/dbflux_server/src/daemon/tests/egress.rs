@@ -137,3 +137,108 @@ fn the_bastion_loopback_exception_is_taken_only_when_requested_and_shaped_for_it
         "a target past the bastion is a network hop"
     );
 }
+
+#[test]
+fn the_loopback_exception_is_refused_for_a_topology_that_dials_other_nodes() {
+    for topology in ["cluster", "sentinel"] {
+        let mut profile = redis("127.0.0.1", true, true);
+        if let DbConfig::Redis {
+            topology: t,
+            additional_nodes,
+            ..
+        } = &mut profile.config
+        {
+            *t = Some(topology.to_string());
+            *additional_nodes = Some("evil.example.com:6379".to_string());
+        }
+        assert!(check_available(&profile).is_err(), "{topology}");
+    }
+
+    // Extra nodes alone, or a topology alone, are enough to refuse.
+    let mut nodes_only = redis("127.0.0.1", true, true);
+    if let DbConfig::Redis {
+        additional_nodes, ..
+    } = &mut nodes_only.config
+    {
+        *additional_nodes = Some("evil.example.com:6379".to_string());
+    }
+    assert!(check_available(&nodes_only).is_err());
+
+    let mut by_uri = redis("127.0.0.1", true, true);
+    if let DbConfig::Redis { use_uri, uri, .. } = &mut by_uri.config {
+        *use_uri = true;
+        *uri = Some("redis://127.0.0.1:6379".to_string());
+    }
+    assert!(check_available(&by_uri).is_err(), "a URI can name any host");
+
+    let mut standalone = redis("127.0.0.1", true, true);
+    if let DbConfig::Redis { topology, .. } = &mut standalone.config {
+        *topology = Some("standalone".to_string());
+    }
+    assert!(check_available(&standalone).is_ok());
+}
+
+fn mongodb(host: &str, use_uri: bool, uri: Option<&str>) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new(
+        "docs",
+        DbConfig::MongoDB {
+            use_uri,
+            uri: uri.map(str::to_string),
+            host: host.to_string(),
+            port: 27017,
+            user: None,
+            database: None,
+            auth_database: None,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: Some(tunnel()),
+            ssh_tunnel_profile_id: None,
+        },
+    );
+    profile.connection_settings = Some(FormValues::from([(
+        EXCEPTION_KEY.to_string(),
+        "true".to_string(),
+    )]));
+    profile
+}
+
+#[test]
+fn the_loopback_exception_is_refused_for_mongodb_uris_and_host_lists() {
+    assert!(check_available(&mongodb("127.0.0.1", false, None)).is_ok());
+    for uri in [
+        "mongodb://127.0.0.1:27017,evil.example.com:27017/?replicaSet=rs0",
+        "mongodb+srv://cluster.example.com/db",
+        "mongodb://127.0.0.1:27017",
+    ] {
+        assert!(
+            check_available(&mongodb("127.0.0.1", true, Some(uri))).is_err(),
+            "{uri}"
+        );
+    }
+    assert!(
+        check_available(&mongodb("127.0.0.1,evil.example.com", false, None)).is_err(),
+        "a host list in the host field"
+    );
+}
+
+#[test]
+fn the_loopback_exception_is_refused_for_a_uri_that_can_name_other_hosts() {
+    let mut profile = redis("127.0.0.1", true, true);
+    profile.config = DbConfig::SqlServer {
+        use_uri: true,
+        uri: Some("sqlserver://127.0.0.1;failoverPartner=evil.example.com".to_string()),
+        host: "127.0.0.1".to_string(),
+        port: 1433,
+        user: "sa".to_string(),
+        database: None,
+        instance: None,
+        ssl_mode: None,
+        trust_server_certificate: false,
+        ssl_root_cert_path: None,
+        ssh_tunnel: Some(tunnel()),
+        ssh_tunnel_profile_id: None,
+    };
+    assert!(check_available(&profile).is_err());
+}
