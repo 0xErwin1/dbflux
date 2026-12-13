@@ -373,6 +373,7 @@ fn every_store_error_renders_a_message() {
         },
         StoreError::StoreChanged,
         StoreError::RolledBack { seen: 2, found: 1 },
+        StoreError::StoreIdentityLimit { limit: 16 },
         StoreError::Locked,
         StoreError::LockedStoreMissing { path: path.clone() },
         StoreError::NotFound {
@@ -2169,11 +2170,37 @@ fn a_store_that_is_not_there_is_still_missing() {
     drop(directory);
 }
 
-#[test]
-fn publishing_syncs_the_parent_directory() {
-    let (directory, _path) = fixture();
-    super::file::sync_directory(directory.path()).expect("a reachable directory syncs");
+fn synced_directories() -> Vec<PathBuf> {
+    super::file::SYNCED_DIRECTORIES.with(|synced| synced.borrow().clone())
+}
 
+#[test]
+fn creating_a_store_syncs_its_parent_directory() {
+    let (directory, path) = fixture();
+    init_store(&path);
+    assert_eq!(
+        synced_directories(),
+        vec![directory.path().to_path_buf()],
+        "the link that published the new store reached its directory sync"
+    );
+    drop(directory);
+}
+
+#[test]
+fn replacing_a_store_syncs_its_parent_directory() {
+    let (directory, _path) = store_with_entry();
+    // `init` and the first `set` each published once.
+    assert_eq!(
+        synced_directories(),
+        vec![directory.path().to_path_buf(); 2],
+        "the rename that published the entry reached its directory sync"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_directory_that_cannot_sync_is_an_io_error() {
+    let (directory, _path) = fixture();
     let missing = directory.path().join("absent");
     let error =
         super::file::sync_directory(&missing).expect_err("a directory that is gone cannot sync");
@@ -2201,4 +2228,134 @@ fn a_secret_buffer_is_copied_once_into_an_exactly_sized_string() {
         super::cli::exact_text(&invalid),
         Err(StoreError::InvalidEntry { .. })
     ));
+}
+
+#[test]
+fn a_rollback_through_an_intervening_store_identity_is_refused() {
+    let (directory, path) = store_with_entry();
+    let old_a = std::fs::read(&path).expect("snapshot A at generation 1");
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock A");
+    handle
+        .set("p-1", "alpha", &secrecy::SecretString::from("rotated"))
+        .expect("A generation 2");
+    let other = directory.path().join("b.db");
+    init_store(&other);
+    std::fs::copy(&other, &path).expect("swap in B");
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock B");
+    std::fs::write(&path, &old_a).expect("restore A generation 1");
+    let result = handle.unlock(&Passphrase::new(PASSPHRASE.to_vec()));
+    assert!(
+        matches!(result, Err(StoreError::RolledBack { .. })),
+        "{result:?}"
+    );
+    drop(directory);
+}
+
+#[test]
+fn the_floor_refuses_a_new_identity_at_its_bound_and_keeps_the_ones_it_has() {
+    let (directory, path) = fixture();
+    let handle = SecretStoreHandle::open(path.clone());
+    let passphrase = Passphrase::new(PASSPHRASE.to_vec());
+
+    let mut first_identity = None;
+    for _ in 0..super::file::MAX_TRACKED_STORE_IDENTITIES {
+        if path.exists() {
+            std::fs::remove_file(&path).expect("remove the previous store");
+        }
+        init_store(&path);
+        handle
+            .unlock(&passphrase)
+            .expect("a new identity within the bound");
+        if first_identity.is_none() {
+            first_identity = Some(std::fs::read(&path).expect("keep the first identity"));
+        }
+    }
+
+    std::fs::remove_file(&path).expect("remove the last store");
+    init_store(&path);
+    let error = handle
+        .unlock(&passphrase)
+        .expect_err("a new identity past the bound is refused, not evicted for");
+    assert!(
+        matches!(error, StoreError::StoreIdentityLimit { .. }),
+        "{error:?}"
+    );
+
+    // Nothing was evicted: the first identity is still judged against its
+    // own floor, and returning to it unchanged is accepted.
+    std::fs::write(&path, first_identity.expect("a first identity")).expect("restore it");
+    handle
+        .unlock(&passphrase)
+        .expect("an identity already tracked stays acceptable");
+    drop(directory);
+}
+
+#[test]
+fn a_truncated_region_with_patched_length_and_digest_is_refused() {
+    use super::format::{DIGEST_OFFSET, ENTRIES_LEN_OFFSET, HEADER_LEN};
+    let (directory, path) = store_with_entry();
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+    unlocked
+        .set("p-2", "beta", &secrecy::SecretString::from("b"))
+        .expect("second entry");
+
+    let mut bytes = std::fs::read(&path).expect("read the store");
+    let region = &bytes[HEADER_LEN..];
+    let first_record = 8
+        + usize::from(u16::from_le_bytes([region[0], region[1]]))
+        + usize::from(u16::from_le_bytes([region[2], region[3]]))
+        + 12
+        + u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
+    bytes.truncate(HEADER_LEN + first_record);
+    bytes[ENTRIES_LEN_OFFSET..ENTRIES_LEN_OFFSET + 8]
+        .copy_from_slice(&(first_record as u64).to_le_bytes());
+    let digest = super::format::digest_region(&bytes[HEADER_LEN..]);
+    bytes[DIGEST_OFFSET..DIGEST_OFFSET + 32].copy_from_slice(&digest);
+    std::fs::write(&path, &bytes).expect("write the truncated store");
+
+    let error = unlocked
+        .get("p-1", "alpha")
+        .expect_err("the cleartext fields no longer match their sealed copy");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("refused at unlock too");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn a_duplicated_record_is_refused() {
+    use super::format::{ENTRIES_LEN_OFFSET, HEADER_LEN};
+    let (directory, path) = store_with_entry();
+    let mut bytes = std::fs::read(&path).expect("read the store");
+    let record = bytes[HEADER_LEN..].to_vec();
+    bytes.extend_from_slice(&record);
+    bytes[ENTRIES_LEN_OFFSET..ENTRIES_LEN_OFFSET + 8]
+        .copy_from_slice(&((record.len() * 2) as u64).to_le_bytes());
+    std::fs::write(&path, &bytes).expect("write the duplicated store");
+
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("a duplicated record is refused");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn a_batch_publishes_one_generation() {
+    let (directory, path) = store_with_entry();
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+    let first = secrecy::SecretString::from("1");
+    let second = secrecy::SecretString::from("2");
+    unlocked
+        .set_batch("p-9", &[("a", &first), ("b", &second)])
+        .expect("publish the batch");
+    assert_eq!(read_u64(&path, super::format::GENERATION_OFFSET), 2);
+    drop(directory);
 }

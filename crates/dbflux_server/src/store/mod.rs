@@ -21,10 +21,17 @@
 //! - **Rollback under a live daemon is refused.** An older whole file is
 //!   internally consistent, so the file alone cannot prove it is the newest.
 //!   The daemon therefore remembers, in memory, the newest generation it has
-//!   read (and published) for the store's identity and refuses an older one, or
-//!   a different file at the same generation, for the life of the process
-//!   ([`StoreError::RolledBack`]; the handle reports locked). Locking and
-//!   unlocking again does not lower that floor.
+//!   read (and published) for each store identity (its KDF salt) and refuses
+//!   an older one, or a different file at the same generation, for the life of
+//!   the process ([`StoreError::RolledBack`]; the handle reports locked).
+//!   Locking and unlocking again does not lower a floor, and neither does
+//!   another store sitting at the path in between: returning to an identity
+//!   already seen is judged against that identity's newest generation. A
+//!   re-initialized store has a new salt and starts its own floor. The map is
+//!   bounded at 16 identities; a seventeenth is refused
+//!   ([`StoreError::StoreIdentityLimit`]) instead of evicting one, because a
+//!   forgotten floor is a rollback that goes unnoticed, and the operator
+//!   restarts the daemon to use another store.
 //! - **Out of scope: rollback across a restart.** A new process has no memory
 //!   of what the previous one read, so an older consistent copy put in place
 //!   while the daemon was down unlocks and resolves as it did at that time. The
@@ -506,6 +513,9 @@ pub enum StoreError {
     UnsupportedParameters { reason: String },
     /// The file changed identity (was reinitialized) after it was unlocked.
     StoreChanged,
+    /// The process already tracks as many distinct store identities as it
+    /// will; a further one is refused instead of evicting a floor.
+    StoreIdentityLimit { limit: usize },
     /// The file carries an older generation than this process already read
     /// from the same store, or a different content at the same generation: an
     /// older copy was put back, or the file forked.
@@ -612,6 +622,12 @@ impl StoreError {
                  (this build reads only version {}; versions 1 and 2 were never released, so \
                  a store in one of them is recreated with dbflux-server store init)",
                 format::FORMAT_VERSION
+            ),
+            Self::StoreIdentityLimit { limit } => write!(
+                formatter,
+                "this process has already read {limit} different secret stores and tracks no \
+                 more, so that nothing it tracks is forgotten; restart the daemon to use \
+                 another store"
             ),
             Self::RolledBack { seen, found } => write!(
                 formatter,

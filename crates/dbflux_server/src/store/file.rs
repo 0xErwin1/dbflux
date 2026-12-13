@@ -1,5 +1,6 @@
 //! The store's file operations: create, unlock, resolve and add entries.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -97,49 +98,69 @@ impl Store {
     }
 }
 
-/// What a process has read of one store: the highest generation, and the
-/// entries digest read at it, under the KDF salt that identifies the store.
+/// The most distinct store identities one process tracks a floor for. A daemon
+/// serves one store; the room is for a re-initialization or two during its
+/// life. At the bound a further identity is refused
+/// ([`StoreError::StoreIdentityLimit`]) rather than evicting one, because
+/// forgetting an identity's floor is exactly what would let that store be
+/// rolled back.
+pub(super) const MAX_TRACKED_STORE_IDENTITIES: usize = 16;
+
+/// What a process has read of each store it has seen: the highest generation,
+/// and the entries digest read at it, keyed by the KDF salt that identifies
+/// the store.
 ///
 /// The file alone cannot prove it is the newest one: an older, internally
 /// consistent copy verifies like the current one. What the daemon can do is
-/// remember, in memory, the newest it has read and refuse anything older (or a
-/// different file at the same generation) for as long as the process lives.
-/// A rollback between two daemon starts is out of scope; see the module's
-/// threat model.
+/// remember, in memory, the newest it has read of every store identity and
+/// refuse anything older (or a different file at the same generation) for as
+/// long as the process lives, including after another store sat at the path in
+/// between. A rollback between two daemon starts is out of scope; see the
+/// module's threat model.
 #[derive(Clone, Default)]
 pub(super) struct GenerationFloor {
-    seen: Arc<Mutex<Option<SeenGeneration>>>,
+    seen: Arc<Mutex<HashMap<[u8; format::SALT_LEN], SeenGeneration>>>,
 }
 
 #[derive(Clone, Copy)]
 struct SeenGeneration {
-    kdf_salt: [u8; format::SALT_LEN],
     generation: u64,
     entries_digest: [u8; format::DIGEST_LEN],
 }
 
 impl GenerationFloor {
     /// Records `header` as read, or refuses it when the process has already
-    /// read a newer generation of the same store. A store with another KDF
-    /// salt is another store (re-initialized), which starts its own floor.
+    /// read a newer generation of the same store identity. An identity this
+    /// process has not seen starts its own floor, up to
+    /// [`MAX_TRACKED_STORE_IDENTITIES`].
     fn observe(&self, header: &Header) -> Result<(), StoreError> {
         let mut seen = self.seen.lock().map_err(|_| StoreError::Poisoned)?;
-        if let Some(previous) = seen.as_ref().filter(|p| p.kdf_salt == header.kdf_salt) {
-            let older = header.generation < previous.generation;
-            let forked = header.generation == previous.generation
-                && header.entries_digest != previous.entries_digest;
-            if older || forked {
-                return Err(StoreError::RolledBack {
-                    seen: previous.generation,
-                    found: header.generation,
+        match seen.get(&header.kdf_salt) {
+            Some(previous) => {
+                let older = header.generation < previous.generation;
+                let forked = header.generation == previous.generation
+                    && header.entries_digest != previous.entries_digest;
+                if older || forked {
+                    return Err(StoreError::RolledBack {
+                        seen: previous.generation,
+                        found: header.generation,
+                    });
+                }
+            }
+            None if seen.len() >= MAX_TRACKED_STORE_IDENTITIES => {
+                return Err(StoreError::StoreIdentityLimit {
+                    limit: MAX_TRACKED_STORE_IDENTITIES,
                 });
             }
+            None => {}
         }
-        *seen = Some(SeenGeneration {
-            kdf_salt: header.kdf_salt,
-            generation: header.generation,
-            entries_digest: header.entries_digest,
-        });
+        seen.insert(
+            header.kdf_salt,
+            SeenGeneration {
+                generation: header.generation,
+                entries_digest: header.entries_digest,
+            },
+        );
         Ok(())
     }
 }
@@ -808,6 +829,8 @@ fn parent_of(path: &Path) -> &Path {
 /// Syncs a directory so the rename or link that published the store survives
 /// a crash: the file's own `fsync` does not cover its directory entry.
 pub(super) fn sync_directory(directory: &Path) -> Result<(), StoreError> {
+    #[cfg(test)]
+    SYNCED_DIRECTORIES.with(|synced| synced.borrow_mut().push(directory.to_path_buf()));
     std::fs::File::open(directory)
         .and_then(|handle| handle.sync_all())
         .map_err(|source| StoreError::Io {
@@ -842,4 +865,12 @@ fn remove_temporary(temporary: &Path) {
             temporary.display()
         ),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every directory this thread synced, so a test can see that a publication
+    /// reached its directory sync.
+    pub(super) static SYNCED_DIRECTORIES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
