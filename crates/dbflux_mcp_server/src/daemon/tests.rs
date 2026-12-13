@@ -930,9 +930,12 @@ async fn rate_limited_daemon(
     let accepting = tokio::spawn({
         let daemon = daemon.clone();
         async move {
-            let _ = daemon
+            if let Err(error) = daemon
                 .accept_peers(&listener, &peer_policy, &identities)
-                .await;
+                .await
+            {
+                eprintln!("the test accept loop stopped: {error}");
+            }
         }
     });
     (accepting, socket_path, daemon)
@@ -999,4 +1002,37 @@ async fn reconnecting_does_not_reset_the_request_bucket() {
         "a fresh connection of the same uid starts with the spent bucket: {refused}"
     );
     accepting.abort();
+}
+
+#[tokio::test]
+async fn an_unterminated_last_frame_is_charged() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (accepting, socket_path, _daemon) = rate_limited_daemon(3).await;
+    let mut stream = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect");
+    let script = format!(
+        "{INITIALIZE_REQUEST}{}\n{}\n{}",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        PING.replace("ID", "2"),
+        PING.replace("ID", "3")
+    );
+    stream.write_all(script.as_bytes()).await.expect("write");
+    stream.shutdown().await.expect("half-close");
+    let mut reader = tokio::io::BufReader::new(&mut stream);
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => lines.push(line),
+            _ => break,
+        }
+    }
+    accepting.abort();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("\"id\":3") && l.contains("\"result\"")),
+        "{lines:?}"
+    );
 }

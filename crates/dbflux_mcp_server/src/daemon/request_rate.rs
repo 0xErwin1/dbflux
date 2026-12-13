@@ -181,7 +181,6 @@ pub(crate) async fn forward_inbound<R, W>(
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let rates = daemon.request_rates();
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
@@ -197,25 +196,40 @@ pub(crate) async fn forward_inbound<R, W>(
 
         while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
             let frame: Vec<u8> = pending.drain(..=end).collect();
-            if rates.try_take(scope.uid) {
-                if server.write_all(&frame).await.is_err() {
-                    return;
-                }
-                continue;
-            }
-            daemon.record_rate_refusal(&scope).await;
-            if let Some(line) = refusal_line(&frame, rates)
-                && refusals.send(line).await.is_err()
-            {
+            if !charge_and_forward(&frame, &mut server, &daemon, &scope, &refusals).await {
                 return;
             }
         }
     }
-    if !pending.is_empty() && server.write_all(&pending).await.is_err() {
+    // The bytes left at half-close are a frame too: rmcp parses the last line
+    // without a newline, so it is charged like any other.
+    if !pending.is_empty()
+        && !charge_and_forward(&pending, &mut server, &daemon, &scope, &refusals).await
+    {
         return;
     }
     if let Err(error) = server.shutdown().await {
         log::debug!("closing the MCP input failed: {error}");
+    }
+}
+
+/// Charges one frame against the uid's bucket and forwards it, or refuses it.
+/// `false` means the connection is gone and the caller stops.
+async fn charge_and_forward<W: AsyncWrite + Unpin>(
+    frame: &[u8],
+    server: &mut W,
+    daemon: &DaemonServer,
+    scope: &PeerScope,
+    refusals: &mpsc::Sender<Vec<u8>>,
+) -> bool {
+    let rates = daemon.request_rates();
+    if rates.try_take(scope.uid) {
+        return server.write_all(frame).await.is_ok();
+    }
+    daemon.record_rate_refusal(scope).await;
+    match refusal_line(frame, rates) {
+        Some(line) => refusals.send(line).await.is_ok(),
+        None => true,
     }
 }
 

@@ -1040,7 +1040,14 @@ impl DaemonServer {
             })
             .to_string(),
         )
-        .with_error(error_code, "the agent connection was refused");
+        .with_error(
+            error_code,
+            if error_code == RATE_LIMITED {
+                "the request was refused; the connection stays open"
+            } else {
+                "the agent connection was refused"
+            },
+        );
 
         self.emit_audit_row(event, "unable to record the refused agent connection")
             .await;
