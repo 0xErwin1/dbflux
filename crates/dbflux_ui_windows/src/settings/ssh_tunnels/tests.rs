@@ -1537,6 +1537,43 @@ fn a_reveal_reloads_the_recorded_keys(cx: &mut gpui::TestAppContext) {
     });
 }
 
+/// Open Settings on a page whose first load is still in flight starts a new
+/// load: the read in flight may predate a key the Connection Manager has
+/// recorded since, and the request number discards its result.
+#[gpui::test]
+fn a_reveal_during_the_first_load_supersedes_it(cx: &mut gpui::TestAppContext) {
+    let fixture = HostKeyStoreFixture::new(
+        "alpha.internal\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    );
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.update(|_, cx| {
+            let store = fixture.store();
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx));
+        });
+        let before = window.update(|_, cx| section.read(cx).ssh_host_keys_request);
+        assert!(
+            !window.update(|_, cx| section.read(cx).ssh_host_keys_loaded),
+            "the first load has not completed"
+        );
+
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.reveal_host_keys(cx));
+        });
+
+        assert_eq!(
+            window.update(|_, cx| section.read(cx).ssh_host_keys_request),
+            before + 1,
+            "the reveal starts a newer load that supersedes the one in flight"
+        );
+        window.run_until_parked();
+        assert!(
+            window.update(|_, cx| section.read(cx).pending_reveal_host_keys) > 0,
+            "the newest load ends in the scroll"
+        );
+    });
+}
+
 /// A test result that completes after the user picked another alias must not
 /// land on the form that names a different target.
 #[gpui::test]

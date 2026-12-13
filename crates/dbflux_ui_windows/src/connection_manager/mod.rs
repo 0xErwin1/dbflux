@@ -649,6 +649,9 @@ pub struct ConnectionManagerWindow {
     ssh_test_error: Option<String>,
     /// The host-key refusal the Access tab's SSH test banner shows.
     ssh_host_key_banner: Option<ssh_test::SshHostKeyBanner>,
+    /// Generation of the SSH test or trust that owns `ssh_test_status`; a
+    /// completion from an older one must not touch the shared status.
+    ssh_operation: u64,
 
     // Keyboard navigation state
     focus_handle: FocusHandle,
@@ -1179,6 +1182,7 @@ impl ConnectionManagerWindow {
             ssh_test_status: TestStatus::None,
             ssh_test_error: None,
             ssh_host_key_banner: None,
+            ssh_operation: 0,
             focus_handle,
             driver_focus: DriverFocus::First,
             form_focus: FormFocus::Name,

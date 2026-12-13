@@ -426,12 +426,10 @@ impl SshTunnelsSection {
     pub(in crate::settings) fn reveal_host_keys(&mut self, cx: &mut Context<Self>) {
         self.pending_reveal_host_keys = REVEAL_FRAMES;
         self.reveal_host_keys_after_load = true;
-        if self.ssh_host_keys_loaded {
-            // A page that is already loaded may predate a key the Connection
-            // Manager has recorded since; the load in flight on a fresh page
-            // already ends in the same scroll.
-            self.refresh_host_keys(cx);
-        }
+        // The page may predate a key the Connection Manager has recorded
+        // since, and so may a first load still in flight; a newer request
+        // supersedes it and ends in the same scroll.
+        self.refresh_host_keys(cx);
         cx.notify();
     }
 

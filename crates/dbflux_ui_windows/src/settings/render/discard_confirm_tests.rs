@@ -763,8 +763,8 @@ fn revealing_the_host_keys_waits_for_the_discard_confirmation(cx: &mut TestAppCo
         SettingsSectionId::SshTunnels
     );
     assert!(
-        pending_host_key_reveal(window, &settings).is_some(),
-        "the SSH tunnels page is the one revealed"
+        pending_host_key_reveal(window, &settings).is_some_and(|frames| frames > 0),
+        "confirming starts the scroll on the SSH tunnels page"
     );
 }
 

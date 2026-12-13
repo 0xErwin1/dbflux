@@ -142,7 +142,8 @@ fn apply_outcome(
 ) {
     window.update(|_, cx| {
         manager.update(cx, |manager, cx| {
-            manager.apply_ssh_test_outcome(outcome, tested, cx);
+            let operation = manager.ssh_operation;
+            manager.apply_ssh_test_outcome(outcome, tested, operation, cx);
         })
     });
 }
@@ -339,7 +340,8 @@ fn a_trust_result_for_an_edited_away_target_leaves_the_current_banner(cx: &mut T
         };
         window.update(|_, cx| {
             manager.update(cx, |manager, cx| {
-                manager.finish_trust_ssh_host_key(trust_outcome, trusted, cx);
+                let operation = manager.ssh_operation;
+                manager.finish_trust_ssh_host_key(trust_outcome, trusted, operation, cx);
             })
         });
 
@@ -726,4 +728,36 @@ fn open_settings_reopens_the_settings_window_after_it_was_closed(cx: &mut TestAp
         vec![crate::settings::SettingsSectionId::SshTunnels],
         "Open Settings after a Close opens a new Settings window"
     );
+}
+
+/// A completion from an older SSH operation must not release the busy state
+/// a newer test owns: the spinner stays and the newer result still applies.
+#[gpui::test]
+fn a_stale_completion_leaves_the_newer_operations_busy_state(cx: &mut TestAppContext) {
+    for stale_is_trust in [false, true] {
+        let (manager, window) = open_inline_ssh_form(cx, "bastion-lab.example.com", "22");
+        let target = current_target(&manager, window);
+
+        window.update(|_, cx| {
+            manager.update(cx, |manager, cx| {
+                let stale = manager.begin_ssh_operation();
+                let _newer = manager.begin_ssh_operation();
+
+                if stale_is_trust {
+                    manager.finish_trust_ssh_host_key(Ok(()), target, stale, cx);
+                } else {
+                    manager.apply_ssh_test_outcome(SshTestOutcome::Connected, target, stale, cx);
+                }
+            })
+        });
+
+        let (status, error, banner) = state_of(&manager, window);
+        assert_eq!(
+            status,
+            TestStatus::Testing,
+            "the newer operation keeps the busy state (trust: {stale_is_trust})"
+        );
+        assert_eq!(error, None);
+        assert_eq!(banner, None);
+    }
 }

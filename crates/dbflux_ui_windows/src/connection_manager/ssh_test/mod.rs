@@ -178,6 +178,15 @@ impl ConnectionManagerWindow {
         self.start_ssh_test(cx);
     }
 
+    /// Marks the SSH status busy for a new operation and returns its
+    /// generation, which its completion presents to prove it still owns the
+    /// status.
+    pub(super) fn begin_ssh_operation(&mut self) -> u64 {
+        self.ssh_operation = self.ssh_operation.wrapping_add(1);
+        self.ssh_test_status = TestStatus::Testing;
+        self.ssh_operation
+    }
+
     /// Runs the typed SSH test against the form's current target. Also the
     /// re-test after a trust, which runs from a task completion where no
     /// window handle is at hand.
@@ -187,7 +196,7 @@ impl ConnectionManagerWindow {
         }
 
         self.leave_host_key_action();
-        self.ssh_test_status = TestStatus::Testing;
+        let operation = self.begin_ssh_operation();
         self.ssh_test_error = None;
         self.ssh_host_key_banner = None;
         cx.notify();
@@ -213,7 +222,7 @@ impl ConnectionManagerWindow {
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    this.apply_ssh_test_outcome(outcome, tested, cx);
+                    this.apply_ssh_test_outcome(outcome, tested, operation, cx);
                     cx.notify();
                 });
             });
@@ -228,8 +237,13 @@ impl ConnectionManagerWindow {
         &mut self,
         outcome: SshTestOutcome,
         tested: SshTunnelConfig,
+        operation: u64,
         cx: &mut Context<Self>,
     ) {
+        if operation != self.ssh_operation {
+            return;
+        }
+
         let still_current = self
             .effective_ssh_test_config(cx)
             .is_some_and(|current| current == tested);
@@ -308,7 +322,7 @@ impl ConnectionManagerWindow {
         }
 
         self.leave_host_key_action();
-        self.ssh_test_status = TestStatus::Testing;
+        let operation = self.begin_ssh_operation();
         self.ssh_test_error = None;
         cx.notify();
 
@@ -325,7 +339,12 @@ impl ConnectionManagerWindow {
 
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    this.finish_trust_ssh_host_key(result.map(|_enrolled| ()), banner.target, cx);
+                    this.finish_trust_ssh_host_key(
+                        result.map(|_enrolled| ()),
+                        banner.target,
+                        operation,
+                        cx,
+                    );
                     cx.notify();
                 });
             });
@@ -337,8 +356,13 @@ impl ConnectionManagerWindow {
         &mut self,
         result: Result<(), dbflux_core::DbError>,
         trusted_target: SshTunnelConfig,
+        operation: u64,
         cx: &mut Context<Self>,
     ) {
+        if operation != self.ssh_operation {
+            return;
+        }
+
         let still_current = self
             .effective_ssh_test_config(cx)
             .is_some_and(|current| current == trusted_target);

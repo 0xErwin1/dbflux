@@ -57,7 +57,11 @@ fn settings_files_reject_the_removed_layout_section_header_helper() {
         "settings/mcp_section.rs",
         "settings/proxies_section.rs",
         "settings/rpc_services.rs",
-        "settings/ssh_tunnels_section.rs",
+        "settings/ssh_tunnels/mod.rs",
+        "settings/ssh_tunnels/keys.rs",
+        "settings/ssh_tunnels/host_keys.rs",
+        "settings/ssh_tunnels_section/mod.rs",
+        "settings/ssh_tunnels_section/render.rs",
     ] {
         let source = read_windows_source(relative_path);
 

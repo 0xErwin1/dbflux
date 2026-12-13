@@ -369,11 +369,18 @@ fn a_host_key_refusal_on_test_connection_yields_the_host_key_state_not_raw_text(
         })
         .expect("configure the inline tunnel");
 
-    settle_with(
+    let tested = window
+        .update(&mut cx, |manager, _, cx| {
+            manager.effective_ssh_test_config(cx)
+        })
+        .expect("window available")
+        .expect("the inline form builds a target");
+
+    settle_with_ssh_target(
         &window,
         &mut cx,
         failed_probe_outcome(TestConnectionFailure::Probe(unknown_host_refusal())),
-        false,
+        Some(tested),
     );
 
     window
