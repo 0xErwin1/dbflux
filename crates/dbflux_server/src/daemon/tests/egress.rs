@@ -351,5 +351,9 @@ fn hardening_leaves_the_pinned_bastion_key_intact() {
     let settings = profile.connection_settings.as_ref().expect("settings");
     assert_eq!(settings.get(PIN_KEY).map(String::as_str), Some(PIN));
     assert_eq!(settings.get(STRICT_KEY).map(String::as_str), Some("true"));
-    assert_eq!(settings.get(EXCEPTION_KEY), None, "the waiver is still stripped");
+    assert_eq!(
+        settings.get(EXCEPTION_KEY),
+        None,
+        "the waiver is still stripped"
+    );
 }

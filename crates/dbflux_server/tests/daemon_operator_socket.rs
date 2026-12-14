@@ -2015,8 +2015,13 @@ fn a_copy_whose_store_directory_cannot_sync_is_kept_audited_and_answered_with_a_
         .expect("restore the store's directory");
 
     assert_eq!(answer["type"], "profile_copied", "{raw}");
-    let new_id = answer["profile_id"].as_str().expect("the new id").to_string();
-    let warning = answer["warning"].as_str().expect("the reply carries a warning");
+    let new_id = answer["profile_id"]
+        .as_str()
+        .expect("the new id")
+        .to_string();
+    let warning = answer["warning"]
+        .as_str()
+        .expect("the reply carries a warning");
     assert!(warning.contains("may not survive a crash"), "{warning}");
     assert!(!raw.contains(PLANTED_SECRET), "{raw}");
 
@@ -2052,7 +2057,10 @@ fn a_copy_whose_store_directory_cannot_sync_is_kept_audited_and_answered_with_a_
     let details = rows[0].details_json.as_deref().expect("the row's details");
     assert!(details.contains("\"durable\":false"), "{details}");
     assert!(
-        rows[0].summary.as_deref().is_some_and(|summary| summary.contains("not durable")),
+        rows[0]
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("not durable")),
         "{:?}",
         rows[0].summary
     );

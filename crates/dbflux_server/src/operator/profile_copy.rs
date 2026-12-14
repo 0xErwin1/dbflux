@@ -189,10 +189,7 @@ impl OperatorServer {
     /// blocking call — so the rollback lives inside it: a failure between the
     /// batch and the profile save removes the batch before the task returns.
     /// The values move into `SecretString`s, which zeroize on drop.
-    async fn publish_copy(
-        &self,
-        normalized: &NormalizedCopy,
-    ) -> Result<Publication, ChannelError> {
+    async fn publish_copy(&self, normalized: &NormalizedCopy) -> Result<Publication, ChannelError> {
         let entries: Vec<(String, SecretString)> = normalized
             .store_entries
             .iter()
