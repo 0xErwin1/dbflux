@@ -15,7 +15,6 @@ use super::tty;
 use super::{Argon2Params, Passphrase, StoreError};
 use crate::args::{StoreCommand, StoreInitArgs, StoreSetArgs};
 
-/// Runs one store command and returns the process exit code.
 pub fn run(command: StoreCommand) -> i32 {
     let result = match command {
         StoreCommand::Init(arguments) => init(&arguments),
@@ -80,27 +79,30 @@ fn set(arguments: &StoreSetArgs) -> Result<(), StoreError> {
     unlocked.set(&arguments.profile, &arguments.name, &secret)
 }
 
-/// Moves the secret the reader returned into the [`SecretString`] the store
-/// seals, with no plain copy in between (C11).
+/// Turns the secret the reader returned into the [`SecretString`] the store
+/// seals, with one copy and no reallocation (C11).
 ///
-/// The bytes stay in zeroizing memory from the read to the seal: the reader
-/// returns a zeroizing buffer, [`String::from_utf8`] reuses that buffer's
-/// allocation instead of copying it, and the [`SecretString`] the string moves
-/// into zeroizes it on drop. An invalid secret is refused by handing its bytes
-/// back to a zeroizing buffer, so not even the refusal leaks them.
-fn secret_string(mut secret: zeroize::Zeroizing<Vec<u8>>) -> Result<SecretString, StoreError> {
-    match String::from_utf8(std::mem::take(&mut *secret)) {
-        Ok(text) => Ok(SecretString::from(text)),
-        Err(error) => {
-            let _invalid = zeroize::Zeroizing::new(error.into_bytes());
-            Err(StoreError::InvalidEntry {
-                reason: "the secret is not valid UTF-8".to_string(),
-            })
-        }
-    }
+/// The reader's buffer is zeroizing and larger than the secret, so handing it
+/// to a `String` and then to a [`SecretString`] would shrink it with a realloc
+/// that frees the old block without clearing it. The secret is instead copied
+/// once into a buffer of exactly its length, and the reader's buffer, which the
+/// caller drops, is zeroized as it always was.
+fn secret_string(secret: zeroize::Zeroizing<Vec<u8>>) -> Result<SecretString, StoreError> {
+    Ok(SecretString::from(exact_text(&secret)?))
 }
 
-/// Prompts and reads one sensitive line, without echo.
+/// The secret as a `String` whose capacity is its length, so converting it
+/// into a boxed string never reallocates. An invalid secret is refused without
+/// copying it.
+pub(super) fn exact_text(secret: &zeroize::Zeroizing<Vec<u8>>) -> Result<String, StoreError> {
+    let text = std::str::from_utf8(secret).map_err(|_| StoreError::InvalidEntry {
+        reason: "the secret is not valid UTF-8".to_string(),
+    })?;
+    let mut exact = String::with_capacity(text.len());
+    exact.push_str(text);
+    Ok(exact)
+}
+
 fn read_sensitive_line(prompt: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, StoreError> {
     tty::show_prompt(prompt)?;
     tty::read_sensitive_line()

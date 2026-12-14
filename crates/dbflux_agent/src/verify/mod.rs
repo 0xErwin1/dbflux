@@ -31,9 +31,12 @@
 //! socket activation. That is exactly the connection that wakes the daemon on the
 //! first session after a boot or a socket-unit restart. A root peer is therefore
 //! treated as "activation still in progress": the forwarder drops that connection
-//! without writing to it and connects again, at most [`ACTIVATION_ATTEMPTS`] times.
-//! Root already owns the system, so giving it one more connection costs nothing,
-//! while any *other* uid that is not the socket's owner is refused at once.
+//! without writing to it and connects again, waiting longer between each try
+//! (see [`RetrySchedule`]) until [`ACTIVATION_TOTAL_WAIT`] has passed. A slow
+//! activation therefore still succeeds, while a daemon that never takes the socket
+//! over is refused after about fifteen seconds. Root already owns the system, so
+//! giving it more connections costs nothing, while any *other* uid that is not the
+//! socket's owner is refused at once.
 
 use std::fmt;
 use std::fs;
@@ -42,11 +45,57 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How many connections the forwarder opens before it gives up on a root peer.
-pub(crate) const ACTIVATION_ATTEMPTS: usize = 10;
+/// The wait before the second connection to a root peer. Each further wait doubles.
+pub(crate) const ACTIVATION_INITIAL_DELAY: Duration = Duration::from_millis(50);
 
-/// How long the forwarder waits between those attempts.
-pub(crate) const ACTIVATION_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// The longest single wait between connections, so a late daemon is noticed within
+/// this much of coming up.
+pub(crate) const ACTIVATION_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// The total the forwarder waits for a root peer to become the daemon. A cold
+/// start (socket unit restarted, service not yet listening) can take seconds; past
+/// this the daemon is considered not running.
+pub(crate) const ACTIVATION_TOTAL_WAIT: Duration = Duration::from_secs(15);
+
+/// The waits between connections to a root peer: exponential, capped per wait by
+/// [`ACTIVATION_MAX_DELAY`] and in total by [`ACTIVATION_TOTAL_WAIT`].
+///
+/// It holds no clock: the caller sleeps what [`Self::next_delay`] says, so the
+/// schedule is decided by attempts alone and a test can run it instantly.
+#[derive(Debug, Default)]
+pub(crate) struct RetrySchedule {
+    attempts: usize,
+    waited: Duration,
+}
+
+impl RetrySchedule {
+    /// The wait before the next connection, or `None` when the budget is spent.
+    /// The last wait is shortened to what is left, so the total never exceeds
+    /// [`ACTIVATION_TOTAL_WAIT`].
+    pub(crate) fn next_delay(&mut self) -> Option<Duration> {
+        let remaining = ACTIVATION_TOTAL_WAIT.checked_sub(self.waited)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let doublings = u32::try_from(self.attempts).unwrap_or(u32::MAX).min(16);
+        let delay = ACTIVATION_INITIAL_DELAY
+            .saturating_mul(1u32 << doublings)
+            .min(ACTIVATION_MAX_DELAY)
+            .min(remaining);
+        self.attempts = self.attempts.saturating_add(1);
+        self.waited += delay;
+        Some(delay)
+    }
+
+    /// Connections opened so far: the first, plus one per wait.
+    pub(crate) fn connections(&self) -> usize {
+        self.attempts.saturating_add(1)
+    }
+
+    pub(crate) fn waited(&self) -> Duration {
+        self.waited
+    }
+}
 
 /// What to do with a connection the forwarder just opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,19 +228,17 @@ pub(crate) fn socket_owner_uid(path: &Path) -> Result<u32, Refusal> {
     Ok(metadata.uid())
 }
 
-/// Decides what to do with the connection just opened, `attempt` of at most
-/// `attempts`.
+/// Decides what to do with the connection just opened.
 ///
 /// The peer is accepted only when it is the uid that owns the socket file. A root
-/// peer is retried while attempts remain, because that is what a connection queued
-/// before the daemon listened looks like; every other uid is refused at once.
+/// peer is a [`ServerDecision::Reconnect`], because that is what a connection
+/// queued before the daemon listened looks like; the caller owns the retry budget
+/// ([`RetrySchedule`]). Every other uid is refused at once.
 pub(crate) fn decide_server(
     path: &Path,
     owner_uid: u32,
     peer_uid: u32,
     development: bool,
-    attempt: usize,
-    attempts: usize,
 ) -> Result<ServerDecision, Refusal> {
     if owner_uid == 0 && !development {
         return Err(Refusal::ServerRunsAsRoot {
@@ -201,14 +248,8 @@ pub(crate) fn decide_server(
     if peer_uid == owner_uid {
         return Ok(ServerDecision::TalkTo);
     }
-    if peer_uid == 0 && attempt < attempts {
-        return Ok(ServerDecision::Reconnect);
-    }
     if peer_uid == 0 {
-        return Err(Refusal::ServerStillRoot {
-            path: path.to_path_buf(),
-            attempts,
-        });
+        return Ok(ServerDecision::Reconnect);
     }
     Err(Refusal::ServerUidMismatch {
         path: path.to_path_buf(),
@@ -270,6 +311,7 @@ pub(crate) enum Refusal {
     ServerStillRoot {
         path: PathBuf,
         attempts: usize,
+        waited: Duration,
     },
 }
 
@@ -326,11 +368,15 @@ impl fmt::Display for Refusal {
                  {expected_uid} but the peer is uid {actual_uid}",
                 path.display()
             ),
-            Self::ServerStillRoot { path, attempts } => write!(
+            Self::ServerStillRoot {
+                path,
+                attempts,
+                waited,
+            } => write!(
                 formatter,
                 "refusing to talk to the process on {}: the peer was uid 0 (root) on all \
-                 {attempts} attempts, so the daemon never took the socket over; is the service \
-                 unit running?",
+                 {attempts} attempts over {waited:?}, so the daemon never took the socket over; \
+                 is the service unit running?",
                 path.display()
             ),
         }

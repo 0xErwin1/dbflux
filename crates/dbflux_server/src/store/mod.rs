@@ -3,27 +3,71 @@
 //! A KeePass-like file holds named secret entries, each bound to the profile id
 //! it belongs to. The operator's passphrase never unlocks anything on its own:
 //! Argon2id turns it into two subkeys, one that seals the header (and proves the
-//! passphrase) and one that seals every entry, so a store file is
-//! confidential and tamper-evident per entry. An entry moved to another name or
-//! another profile fails its AEAD binding and refuses to open.
+//! passphrase) and one that seals every entry.
+//!
+//! # Threat model
+//!
+//! The store protects a file at rest and a file someone edits; it does not
+//! protect a process that is running.
+//!
+//! - **Confidentiality of the file.** Disk, backup and snapshot theft yield
+//!   ciphertext. The derived keys exist only in daemon memory (C9', C11).
+//! - **Edits of the file are refused.** Every record is sealed to its name, its
+//!   profile id and this file's identity, and the sealed header pins the
+//!   SHA-256 of the whole entries region, its length and a publication
+//!   generation. A modified, added, removed or reordered record, and a record
+//!   spliced in from an older file of the same store, changes the region and is
+//!   refused as [`StoreError::Corrupted`] at unlock and at every reload.
+//! - **Rollback under a live daemon is refused.** An older whole file is
+//!   internally consistent, so the file alone cannot prove it is the newest.
+//!   The daemon therefore remembers, in memory, the newest generation it has
+//!   read (and published) for each store identity (its KDF salt) and refuses
+//!   an older one, or a different file at the same generation, for the life of
+//!   the process ([`StoreError::RolledBack`]; the handle reports locked).
+//!   Locking and unlocking again does not lower a floor, and neither does
+//!   another store sitting at the path in between: returning to an identity
+//!   already seen is judged against that identity's newest generation. A
+//!   re-initialized store has a new salt and starts its own floor. The map is
+//!   bounded at 16 identities; a seventeenth is refused
+//!   ([`StoreError::StoreIdentityLimit`]) instead of evicting one, because a
+//!   forgotten floor is a rollback that goes unnoticed, and the operator
+//!   restarts the daemon to use another store.
+//! - **Out of scope: rollback across a restart.** A new process has no memory
+//!   of what the previous one read, so an older consistent copy put in place
+//!   while the daemon was down unlocks and resolves as it did at that time. The
+//!   store cannot close that: it would need a counter outside the file's trust
+//!   domain (a TPM NV counter, a remote witness), which this design does not
+//!   assume. Backup restores are therefore the operator's deliberate act.
+//! - **Out of scope: the running process.** Live memory capture, a debugger
+//!   attached by the same user or by root, and a hoster reading RAM remain the
+//!   accepted residual M10. Argon2 cost bounds how fast a stolen file's
+//!   passphrase can be guessed; it does not replace a strong passphrase.
+//! - **Out of scope: availability.** Anyone who can write the file can destroy
+//!   or roll it back (the latter only caught while the daemon runs); the store
+//!   never serves tampered content, it stops serving.
 //!
 //! # Format
 //!
-//! The 114-byte header records the format version, the suite (Argon2id +
+//! The 194-byte header records the format version (3), the suite (Argon2id +
 //! ChaCha20-Poly1305 is suite 1), the Argon2id parameters, the KDF salt, the
-//! verifier's nonce, its sealed copy of the header parameters, its tag, and the
-//! byte length of the entries region — so a
-//! future suite change is possible without ambiguity. The verifier is the
-//! header's own parameters sealed under the passphrase-derived verifier key:
-//! opening it proves the passphrase, and comparing it against the cleartext
-//! header detects a modified header. Tampering with the KDF salt or parameters
-//! changes the derived key, which is cryptographically indistinguishable from a
-//! wrong passphrase; both are refused, and the store stays locked.
+//! verifier's nonce, its sealed copy of the header fields, its tag, the byte
+//! length of the entries region, the publication generation and the SHA-256 of
+//! the entries region, so a future suite change is possible without ambiguity.
+//! The verifier is those header fields sealed under the passphrase-derived
+//! verifier key: opening it proves the passphrase, and comparing it against the
+//! cleartext header detects a modified header. Tampering with the KDF salt or
+//! parameters changes the derived key, which is cryptographically
+//! indistinguishable from a wrong passphrase; both are refused, and the store
+//! stays locked.
+//!
+//! Versions 1 and 2 were never released: they are refused as
+//! [`StoreError::UnsupportedVersion`], not migrated.
 //!
 //! The entries region is a sequence of records
-//! (`name_len | profile_len | ct_len | name | profile_id | nonce | ciphertext`),
-//! each sealed with the entry key and bound, through the AEAD's associated
-//! data, to the magic, version, suite, KDF salt, its name and its profile id.
+//! (`name_len | profile_len | ciphertext_len | name | profile_id | nonce |
+//! ciphertext`), each sealed with the entry key and bound, through the AEAD's
+//! associated data, to the magic, version, suite, KDF salt, its name and its
+//! profile id.
 //!
 //! # Unlock (C9')
 //!
@@ -45,6 +89,19 @@
 //! buffers or `secrecy::SecretString`, cleared on drop, and no plaintext secret
 //! is ever written to disk or a log. The process marks itself non-dumpable
 //! ([`crate::hardening`]) before any key material is held.
+//!
+//! Two plaintext copies are known residuals, not covered by those types:
+//!
+//! - `store set` reads the secret into a zeroizing buffer and copies it once
+//!   into a string of exactly its length, so no reallocation frees an
+//!   uncleared block; the reader's buffer is zeroized.
+//! - A passphrase that reaches the daemon through the operator channel's JSON
+//!   frame passes through `serde_json`'s scratch buffers while the frame is
+//!   deserialized, and those are not zeroizing. Closing that needs a
+//!   zeroizing deserializer for the passphrase field of the operator protocol
+//!   type, which lives outside this module (recorded for the operator task).
+//!   The passphrase is wrapped in [`Passphrase`] as soon as the frame is
+//!   parsed.
 
 mod cli;
 mod crypto;
@@ -72,6 +129,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use file::GenerationFloor;
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
@@ -114,53 +172,71 @@ impl fmt::Debug for Passphrase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Params {
     /// Memory cost in KiB.
-    pub m_kib: u32,
+    pub memory_kib: u32,
     /// Time cost (passes).
-    pub t: u32,
+    pub time_cost: u32,
     /// Parallelism (lanes).
-    pub p: u32,
+    pub parallelism: u32,
 }
 
 impl Argon2Params {
-    /// The store's calibrated parameters: 19 MiB, 2 passes, 1 lane, the
-    /// OWASP-recommended minimum for server-side passphrase storage. They
-    /// travel in the file header, so a store written with them opens with them.
-    pub const DEFAULT: Self = Self::new(19456, 2, 1);
+    /// The parameters `store init` uses: 64 MiB, 3 passes, 1 lane, above the
+    /// OWASP minimum for server-side passphrase storage. They travel in the
+    /// file header, so a store written with them opens with them.
+    ///
+    /// [`Argon2Params::new`] and [`Argon2Params::validate`] are the store-level
+    /// API for other costs, with the bounds below. The `--kdf-*` flags that
+    /// expose them on `store init` are a follow-up wired after the daemon
+    /// argument changes land; until then `store init` always writes these
+    /// defaults.
+    pub const DEFAULT: Self = Self::new(64 * 1024, 3, 1);
 
-    pub const fn new(m_kib: u32, t: u32, p: u32) -> Self {
-        Self { m_kib, t, p }
+    pub const fn new(memory_kib: u32, time_cost: u32, parallelism: u32) -> Self {
+        Self {
+            memory_kib,
+            time_cost,
+            parallelism,
+        }
     }
 
-    /// The widest parameters a file may carry, so a tampered header cannot turn
-    /// an unlock into an unbounded allocation.
-    pub const MAX_M_KIB: u32 = 64 * 1024;
-    /// The most passes a file may carry.
-    pub const MAX_T: u32 = 16;
-    /// The most lanes a file may carry.
-    pub const MAX_P: u32 = 8;
+    /// The largest memory cost (1 GiB, in KiB) a file may carry. An unlock
+    /// allocates this much before the KDF runs, so the cap is what a tampered
+    /// header can at most make the daemon allocate; it is checked before any
+    /// allocation.
+    pub const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+    pub const MAX_TIME_COST: u32 = 16;
+    pub const MAX_PARALLELISM: u32 = 8;
 
     /// Refuses parameters the KDF would reject or that no honest writer of this
     /// format would have chosen, before any memory is allocated for them.
     pub fn validate(&self) -> Result<(), StoreError> {
         // Argon2id needs at least eight 1 KiB blocks per lane.
-        if self.p == 0 || self.p > Self::MAX_P {
-            return Err(StoreError::UnsupportedParameters {
-                reason: format!("parallelism {} is outside 1..={}", self.p, Self::MAX_P),
-            });
-        }
-        if self.m_kib < 8 * self.p || self.m_kib > Self::MAX_M_KIB {
+        if self.parallelism == 0 || self.parallelism > Self::MAX_PARALLELISM {
             return Err(StoreError::UnsupportedParameters {
                 reason: format!(
-                    "memory cost {} KiB is outside {}..={}",
-                    self.m_kib,
-                    8 * self.p,
-                    Self::MAX_M_KIB
+                    "parallelism {} is outside 1..={}",
+                    self.parallelism,
+                    Self::MAX_PARALLELISM
                 ),
             });
         }
-        if self.t == 0 || self.t > Self::MAX_T {
+        if self.memory_kib < 8 * self.parallelism || self.memory_kib > Self::MAX_MEMORY_KIB {
             return Err(StoreError::UnsupportedParameters {
-                reason: format!("time cost {} is outside 1..={}", self.t, Self::MAX_T),
+                reason: format!(
+                    "memory cost {} KiB is outside {}..={}",
+                    self.memory_kib,
+                    8 * self.parallelism,
+                    Self::MAX_MEMORY_KIB
+                ),
+            });
+        }
+        if self.time_cost == 0 || self.time_cost > Self::MAX_TIME_COST {
+            return Err(StoreError::UnsupportedParameters {
+                reason: format!(
+                    "time cost {} is outside 1..={}",
+                    self.time_cost,
+                    Self::MAX_TIME_COST
+                ),
             });
         }
         Ok(())
@@ -204,6 +280,9 @@ pub struct SecretStoreHandle {
 struct HandleInner {
     path: PathBuf,
     unlocked: RwLock<Option<UnlockedStore>>,
+    /// The newest generation this process read, kept across lock and unlock so
+    /// an older copy put back under the daemon stays refused (threat model).
+    floor: GenerationFloor,
 }
 
 impl SecretStoreHandle {
@@ -213,6 +292,7 @@ impl SecretStoreHandle {
             inner: Arc::new(HandleInner {
                 path: path.into(),
                 unlocked: RwLock::new(None),
+                floor: GenerationFloor::default(),
             }),
         }
     }
@@ -226,8 +306,12 @@ impl SecretStoreHandle {
     /// re-created store is reported as locked, not as resolvable with stale
     /// keys.
     pub fn status(&self) -> StoreStatus {
-        if !self.inner.path.exists() {
-            return StoreStatus::MissingFile;
+        match file::path_exists(&self.inner.path) {
+            Ok(true) => {}
+            Ok(false) => return StoreStatus::MissingFile,
+            // A store that cannot be reached is not a store that is not there:
+            // it is locked until the operator fixes the access.
+            Err(_) => return StoreStatus::Locked,
         }
         if self.inner.unlocked.read().is_ok_and(|slot| {
             slot.as_ref()
@@ -243,7 +327,8 @@ impl SecretStoreHandle {
     ///
     /// A wrong passphrase is refused and the handle stays exactly as it was.
     pub fn unlock(&self, passphrase: &Passphrase) -> Result<(), StoreError> {
-        let unlocked = Store::unlock(&self.inner.path, passphrase)?;
+        let unlocked =
+            Store::unlock_with_floor(&self.inner.path, passphrase, self.inner.floor.clone())?;
         let mut slot = self
             .inner
             .unlocked
@@ -318,12 +403,12 @@ impl SecretStoreHandle {
     }
 
     fn locked_or_missing(&self) -> StoreError {
-        if self.inner.path.exists() {
-            StoreError::Locked
-        } else {
-            StoreError::LockedStoreMissing {
+        match file::path_exists(&self.inner.path) {
+            Ok(true) => StoreError::Locked,
+            Ok(false) => StoreError::LockedStoreMissing {
                 path: self.inner.path.clone(),
-            }
+            },
+            Err(error) => error,
         }
     }
 }
@@ -334,7 +419,9 @@ impl SecretStoreHandle {
 /// the same way. `None` for every other error, which stays distinct.
 pub(crate) fn secrets_locked_message(error: &StoreError) -> Option<String> {
     match error {
-        StoreError::Locked | StoreError::LockedStoreMissing { .. } => Some(error.to_string()),
+        StoreError::Locked
+        | StoreError::LockedStoreMissing { .. }
+        | StoreError::RolledBack { .. } => Some(error.to_string()),
         // A stale slot whose file is gone: the operator's step is the init
         // the missing-file refusal names.
         StoreError::NotInitialized { path } => {
@@ -426,6 +513,13 @@ pub enum StoreError {
     UnsupportedParameters { reason: String },
     /// The file changed identity (was reinitialized) after it was unlocked.
     StoreChanged,
+    /// The process already tracks as many distinct store identities as it
+    /// will; a further one is refused instead of evicting a floor.
+    StoreIdentityLimit { limit: usize },
+    /// The file carries an older generation than this process already read
+    /// from the same store, or a different content at the same generation: an
+    /// older copy was put back, or the file forked.
+    RolledBack { seen: u64, found: u64 },
     /// The store is locked; the operator must unlock it.
     Locked,
     /// The store is locked and no file exists to unlock yet: resolutions
@@ -451,6 +545,13 @@ pub enum StoreError {
     Hardening { source: std::io::Error },
     /// The lock protecting the unlock state was poisoned.
     Poisoned,
+    /// The store file was replaced or created, but syncing its directory
+    /// failed, so the new content is visible while its survival of a crash is
+    /// unconfirmed.
+    NotDurable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -459,7 +560,17 @@ pub enum StoreError {
 
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        self.fmt_access(formatter)
+            .or_else(|| self.fmt_format(formatter))
+            .or_else(|| self.fmt_runtime(formatter))
+            .unwrap_or(Err(fmt::Error))
+    }
+}
+
+impl StoreError {
+    /// The refusals about whether and how the store can be reached or unlocked.
+    fn fmt_access(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
             Self::NotInitialized { path } => write!(
                 formatter,
                 "no secret store at {}; run dbflux-server store init first",
@@ -487,26 +598,6 @@ impl fmt::Display for StoreError {
                 "the passphrase is wrong (or the store's key-derivation fields were modified); \
                  the store stays locked"
             ),
-            Self::Corrupted { reason } => {
-                write!(formatter, "the secret store is corrupted: {reason}")
-            }
-            Self::UnsupportedVersion { version } => write!(
-                formatter,
-                "the secret store's format version {version} is not one this build understands"
-            ),
-            Self::UnsupportedSuite { suite } => write!(
-                formatter,
-                "the secret store's suite {suite} is not one this build understands"
-            ),
-            Self::UnsupportedParameters { reason } => write!(
-                formatter,
-                "the secret store's Argon2id parameters are refused: {reason}"
-            ),
-            Self::StoreChanged => write!(
-                formatter,
-                "the secret store was replaced or reinitialized after it was unlocked; unlock \
-                 it again"
-            ),
             Self::Locked => write!(
                 formatter,
                 "secrets_locked: the encrypted secret store is locked; the operator must \
@@ -522,6 +613,56 @@ impl fmt::Display for StoreError {
                 formatter,
                 "no secret named '{name}' is bound to profile {profile_id}"
             ),
+            _ => return None,
+        })
+    }
+
+    /// The refusals about the file's contents.
+    fn fmt_format(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
+            Self::Corrupted { reason } => {
+                write!(formatter, "the secret store is corrupted: {reason}")
+            }
+            Self::UnsupportedVersion { version } => write!(
+                formatter,
+                "the secret store's format version {version} is not one this build understands \
+                 (this build reads only version {}; versions 1 and 2 were never released, so \
+                 a store in one of them is recreated with dbflux-server store init)",
+                format::FORMAT_VERSION
+            ),
+            Self::StoreIdentityLimit { limit } => write!(
+                formatter,
+                "this process has already read {limit} different secret stores and tracks no \
+                 more, so that nothing it tracks is forgotten; restart the daemon to use \
+                 another store"
+            ),
+            Self::RolledBack { seen, found } => write!(
+                formatter,
+                "secrets_locked: the secret store is an older copy (generation {found}) than \
+                 this process already read (generation {seen}), or a different file at the same \
+                 generation; restart the daemon only if the older file is the one you meant to \
+                 restore"
+            ),
+            Self::UnsupportedSuite { suite } => write!(
+                formatter,
+                "the secret store's suite {suite} is not one this build understands"
+            ),
+            Self::UnsupportedParameters { reason } => write!(
+                formatter,
+                "the secret store's Argon2id parameters are refused: {reason}"
+            ),
+            Self::StoreChanged => write!(
+                formatter,
+                "the secret store was replaced or reinitialized after it was unlocked; unlock \
+                 it again"
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The refusals about an entry, the KDF, the system and the file system.
+    fn fmt_runtime(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
             Self::InvalidEntry { reason } => {
                 write!(formatter, "the secret entry is refused: {reason}")
             }
@@ -550,6 +691,12 @@ impl fmt::Display for StoreError {
                 formatter,
                 "the secret store's lock was poisoned by a panicked writer"
             ),
+            Self::NotDurable { path, source } => write!(
+                formatter,
+                "the secret store at {} was updated and the new content is in place, but \
+                 syncing its directory failed, so it may not survive a crash: {source}",
+                path.display()
+            ),
             Self::Io { path, source } => {
                 write!(
                     formatter,
@@ -557,14 +704,17 @@ impl fmt::Display for StoreError {
                     path.display()
                 )
             }
-        }
+            _ => return None,
+        })
     }
 }
 
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } | Self::Hardening { source } => Some(source),
+            Self::Io { source, .. }
+            | Self::NotDurable { source, .. }
+            | Self::Hardening { source } => Some(source),
             _ => None,
         }
     }

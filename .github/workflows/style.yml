@@ -132,6 +132,15 @@ jobs:
       - name: Check storage boundary
         run: python3 scripts/lint.py storage-boundary
 
+      # dbflux-agent must stay a stdio forwarder: no storage, driver, governance
+      # or UI crate in its dependency tree.
+      - name: Check agent dependencies
+        run: python3 scripts/lint.py agent-deps
+
+      # dbflux-server must run without the desktop stack or embedded engines.
+      - name: Check server dependencies
+        run: python3 scripts/lint.py server-deps
+
   # Gated at the job level, unlike cross-platform-check in tests.yml: the
   # required "Clippy" context is carried by clippy-result below, not by these
   # matrix legs. Fail-open like every other gate: `always()` keeps this job

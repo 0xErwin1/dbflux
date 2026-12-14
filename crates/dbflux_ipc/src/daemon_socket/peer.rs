@@ -112,21 +112,8 @@ pub struct PeerConnection {
 }
 
 impl PeerConnection {
-    pub(crate) fn from_accepted(
-        stream: UnixStream,
-        path: &Path,
-    ) -> Result<Self, DaemonSocketError> {
-        let credentials =
-            stream
-                .peer_cred()
-                .map_err(|source| DaemonSocketError::PeerCredentialsUnavailable {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-        Ok(Self {
-            stream,
-            uid: credentials.uid(),
-        })
+    pub(crate) fn from_identified(stream: UnixStream, uid: u32) -> Self {
+        Self { stream, uid }
     }
 
     /// The uid the kernel reports for the peer, never one the peer stated.
