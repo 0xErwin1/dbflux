@@ -2073,6 +2073,7 @@ fn build_projected_relational_children(
     fn content(
         nodes: &[ObjectTreeNode],
         projection: &dbflux_ui_base::object_tree::ProjectedDatabase<'_>,
+        table_lookup: &dbflux_ui_base::object_tree::TableLookup<'_>,
         connected: &dbflux_core::ConnectedProfile,
         profile_id: Uuid,
         database: &str,
@@ -2084,16 +2085,20 @@ fn build_projected_relational_children(
         let tables: Vec<_> = nodes
             .iter()
             .filter_map(|node| match &node.key {
-                ObjectTreeKey::Table { .. } => projection.table(&node.key).map(|table| {
-                    Sidebar::build_table_item(
-                        profile_id,
-                        displayed_database,
-                        schema_name,
-                        table,
-                        &connected.table_details,
-                        &connected.dependents_cache,
-                    )
-                }),
+                // `nodes` are this projection's own, so the lookup needs no
+                // tree search to scope the key.
+                ObjectTreeKey::Table { schema, table, .. } => table_lookup
+                    .get(&(schema.as_deref(), table.as_str()))
+                    .map(|table| {
+                        Sidebar::build_table_item(
+                            profile_id,
+                            displayed_database,
+                            schema_name,
+                            table,
+                            &connected.table_details,
+                            &connected.dependents_cache,
+                        )
+                    }),
                 _ => None,
             })
             .collect();
@@ -2227,6 +2232,7 @@ fn build_projected_relational_children(
         return Vec::new();
     };
     let nodes = &projection.node.children;
+    let table_lookup = projection.table_lookup();
     // Unnamed primary snapshots keep the projected database identity for metadata,
     // while schema-scoped sidebar caches retain their historical context.
     let cache_database = if displayed_database.is_none() && database.is_empty() {
@@ -2256,6 +2262,7 @@ fn build_projected_relational_children(
         return content(
             nodes,
             projection,
+            &table_lookup,
             connected,
             *profile_id,
             cache_database,
@@ -2273,6 +2280,7 @@ fn build_projected_relational_children(
         return content(
             &nodes[0].children,
             projection,
+            &table_lookup,
             connected,
             *profile_id,
             cache_database,
@@ -2299,6 +2307,7 @@ fn build_projected_relational_children(
                 .children(content(
                     &node.children,
                     projection,
+                    &table_lookup,
                     connected,
                     *profile_id,
                     cache_database,
@@ -2324,6 +2333,7 @@ fn build_projected_relational_children(
         let direct_items = content(
             &direct,
             projection,
+            &table_lookup,
             connected,
             *profile_id,
             cache_database,
