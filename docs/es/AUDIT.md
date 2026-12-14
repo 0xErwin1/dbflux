@@ -427,7 +427,7 @@ La purga se ejecuta en lotes para evitar transacciones de escritura largas. No
 se ejecuta automáticamente — añádela a una tarea programada en segundo plano o a
 un runbook de operaciones.
 
-La purga borra solo las filas más antiguas de la cadena de hashes y registra un ancla de purga en la misma transacción, así que la verificación sigue pasando y parte del límite de la purga; consulta **Evidencia de manipulación (cadena de hashes)**.
+La purga borra solo las filas más antiguas de la cadena de hashes y registra un ancla de purga en la misma transacción, así que la verificación sigue pasando y parte del límite de la purga; consulta [Evidencia de manipulación](#evidencia-de-manipulación-cadena-de-hashes).
 
 ## Evidencia de manipulación (cadena de hashes)
 
@@ -444,11 +444,11 @@ El registro de audit es una cadena de hashes: borrar, editar, reordenar o insert
 `row_hash = SHA-256(codificación)`, donde la codificación es una cadena de bytes fija, no JSON, así que no intervienen el orden de claves ni la normalización de texto. Todos los enteros son big-endian.
 
 ```
-u64 length | "dbflux.audit.chain.v1"          etiqueta de dominio
+u64 length | "dbflux.audit.chain.v2"          etiqueta de dominio
 32 bytes   | prev_hash (bytes crudos del hex)
 i64        | chain_seq
-u32        | 27 el número de columnas que siguen
-por columna, en este orden: id, actor_id, tool_id, decision, reason, profile_id,
+u32        | 26 el número de columnas que siguen
+por columna, en este orden: id, actor_id, tool_id, decision, reason,
 classification, duration_ms, created_at, created_at_epoch_ms, level, category,
 action, outcome, actor_type, source_id, summary, connection_id, database_name,
 driver_id, object_type, object_id, details_json, error_code, error_message,
@@ -518,7 +518,7 @@ La clasificación es de mejor esfuerzo; lo fiable es el primer número de secuen
 Una versión de DBFlux anterior a la cadena escribe filas sin columnas de cadena, y su purga por retención borra filas por marca de tiempo. Cuando una versión anterior ha escrito en el registro, la verificación informa `inserted` (una fila sin columnas de cadena) o `missing` (un hueco) y avisa de que una versión anterior pudo escribir en él. No ejecutes una versión anterior sobre un registro encadenado. Para recuperarlo de forma deliberada:
 
 1. Conserva la evidencia: `AuditService::export_extended` (JSON) incluye las columnas de cadena de cada fila, y `verify_chain` nombra el primer número de secuencia roto. Las filas anteriores a ese número se siguen verificando con la exportación.
-2. Reancla con `AuditRepository::clear` (o con una purga que supere las filas dañadas). Borra las filas y añade un evento encadenado `system_audit_clear` que nombra el ancla nueva, así que el reanclaje queda registrado y la cadena continúa desde la cabeza anterior. Las filas que no se exportaron se pierden.
+2. Reancla con `AuditRepository::clear`. Una purga solo elimina filas encadenadas: puede reanclar más allá de un daño en filas encadenadas, pero nunca elimina una fila que una versión anterior escribió sin columnas de cadena; para esas, `clear` es la única vía. Borra las filas y añade un evento encadenado `system_audit_clear` que nombra el ancla nueva, así que el reanclaje queda registrado y la cadena continúa desde la cabeza anterior. Las filas que no se exportaron se pierden.
 
 Si es demasiado, trata el registro como no verificado desde el primer número de secuencia roto y vuelve a verificarlo desde la exportación.
 
@@ -539,7 +539,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-La exportación extendida (`AuditService::export_extended`, JSON y CSV) incluye `chain_seq`, `prev_hash` y `row_hash` de cada fila, así que la fila exportada más reciente lleva la cabeza. La exportación básica no. Una exportación muestra un `tool_id` o `decision` heredado vacío como su proyección; esa fila solo se puede volver a hashear desde la base de datos.
+La exportación extendida (`AuditService::export_extended`, JSON y CSV) incluye `chain_seq`, `prev_hash` y `row_hash` de cada fila, así que la fila exportada con el mayor `chain_seq` lleva la cabeza (no la de marca de tiempo más reciente: una fila puede llevar cualquier `created_at_epoch_ms`). Prefiere `AuditService::chain_head()`. La exportación básica no. Una exportación muestra un `tool_id` o `decision` heredado vacío como su proyección; esa fila solo se puede volver a hashear desde la base de datos.
 
 La verificación tampoco puede demostrar que una purga borró solo las filas debidas: el ancla toma el hash almacenado de la última fila borrada.
 

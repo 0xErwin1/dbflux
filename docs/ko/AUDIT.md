@@ -373,7 +373,7 @@ println!("Deleted {} events in {} batches", stats.deleted_count, stats.batches);
 
 제거는 긴 쓰기 트랜잭션을 피하기 위해 일괄 처리됩니다. 자동으로 실행되지 않으므로 예약된 백그라운드 작업이나 운영자 런북에 추가합니다.
 
-제거는 해시 체인의 가장 오래된 행만 삭제하고 같은 트랜잭션에서 제거 앵커를 기록하므로, 검증은 계속 통과하며 제거 경계에서 시작합니다. **변조 증거 (해시 체인)**를 참고하세요.
+제거는 해시 체인의 가장 오래된 행만 삭제하고 같은 트랜잭션에서 제거 앵커를 기록하므로, 검증은 계속 통과하며 제거 경계에서 시작합니다. [변조 증거](#변조-증거-해시-체인)를 참고하세요.
 
 ## 변조 증거 (해시 체인)
 
@@ -390,11 +390,11 @@ println!("Deleted {} events in {} batches", stats.deleted_count, stats.batches);
 `row_hash = SHA-256(인코딩)`이며, 인코딩은 JSON이 아닌 고정 바이트열이므로 키 순서나 텍스트 정규화가 개입하지 않습니다. 모든 정수는 big-endian입니다.
 
 ```
-u64 length | "dbflux.audit.chain.v1"          도메인 태그
+u64 length | "dbflux.audit.chain.v2"          도메인 태그
 32 bytes   | prev_hash (hex의 원시 바이트)
 i64        | chain_seq
-u32        | 27 뒤따르는 열의 수
-열마다 다음 순서로: id, actor_id, tool_id, decision, reason, profile_id,
+u32        | 26 뒤따르는 열의 수
+열마다 다음 순서로: id, actor_id, tool_id, decision, reason,
 classification, duration_ms, created_at, created_at_epoch_ms, level, category,
 action, outcome, actor_type, source_id, summary, connection_id, database_name,
 driver_id, object_type, object_id, details_json, error_code, error_message,
@@ -464,7 +464,7 @@ match service.verify_chain(Some(&head)) {
 체인 이전의 DBFlux 빌드는 체인 열 없이 행을 쓰고, 보존 제거도 타임스탬프로 행을 삭제합니다. 이전 빌드가 로그에 쓴 뒤에는 검증이 `inserted`(체인 열이 없는 행) 또는 `missing`(빈틈)을 보고하며, 이전 빌드가 이 로그에 썼을 수 있다고 알려 줍니다. 체인이 적용된 로그에 이전 빌드를 실행하지 마세요. 의도적으로 복구하려면 다음과 같이 합니다.
 
 1. 증거를 보관합니다. `AuditService::export_extended`(JSON)에는 모든 행의 체인 열이 포함되고, `verify_chain`은 처음 깨진 시퀀스 번호를 알려 줍니다. 그 번호 이전의 행은 내보내기로 계속 검증할 수 있습니다.
-2. `AuditRepository::clear`(또는 손상된 행을 넘어서는 제거)로 다시 앵커합니다. 행을 삭제하고 새 앵커를 지명하는 체인 `system_audit_clear` 이벤트를 추가하므로 재앵커 자체가 기록되고, 체인은 이전 헤드에서 이어집니다. 내보내지 않은 행은 사라집니다.
+2. `AuditRepository::clear`로 다시 앵커합니다. 제거는 체인 행만 삭제하므로 체인 행의 손상 너머로 재앵커할 수는 있지만, 이전 빌드가 체인 열 없이 쓴 행은 결코 삭제하지 못합니다. 그런 행에는 `clear`가 유일한 방법입니다. 행을 삭제하고 새 앵커를 지명하는 체인 `system_audit_clear` 이벤트를 추가하므로 재앵커 자체가 기록되고, 체인은 이전 헤드에서 이어집니다. 내보내지 않은 행은 사라집니다.
 
 너무 부담스럽다면, 처음 깨진 시퀀스 번호부터는 검증되지 않은 로그로 취급하고 내보내기에서 다시 검증하세요.
 
@@ -485,7 +485,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-확장 내보내기(`AuditService::export_extended`, JSON 및 CSV)에는 모든 행의 `chain_seq`, `prev_hash`, `row_hash`가 포함되므로 내보낸 가장 최신 행이 헤드를 담습니다. 기본 내보내기에는 없습니다. 내보내기는 비어 있는 레거시 `tool_id`나 `decision`을 투영한 값으로 보여 주므로, 그런 행은 데이터베이스에서만 다시 해시할 수 있습니다.
+확장 내보내기(`AuditService::export_extended`, JSON 및 CSV)에는 모든 행의 `chain_seq`, `prev_hash`, `row_hash`가 포함되므로 `chain_seq`가 가장 큰 내보낸 행이 헤드를 담습니다(타임스탬프가 가장 최신인 행이 아닙니다. 행의 `created_at_epoch_ms`는 어떤 값이든 될 수 있습니다). `AuditService::chain_head()`를 우선 사용하세요. 기본 내보내기에는 없습니다. 내보내기는 비어 있는 레거시 `tool_id`나 `decision`을 투영한 값으로 보여 주므로, 그런 행은 데이터베이스에서만 다시 해시할 수 있습니다.
 
 검증은 제거가 삭제해야 할 행만 삭제했는지도 증명할 수 없습니다. 앵커는 마지막으로 삭제한 행의 저장된 해시를 그대로 가져옵니다.
 

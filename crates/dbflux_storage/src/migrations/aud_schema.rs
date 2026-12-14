@@ -55,6 +55,37 @@ pub(crate) fn create_aud_audit_events(
     conn: &Connection,
     with_profile_fk: bool,
 ) -> rusqlite::Result<()> {
+    serialized(conn, |conn| create_and_reconcile(conn, with_profile_fk))
+}
+
+/// Runs `reconcile` inside one `BEGIN IMMEDIATE` transaction when `conn` has
+/// none open, so two processes that open the same old database take turns:
+/// the second one inspects the schema only after the first committed its
+/// `ADD COLUMN`s and finds nothing left to add. Inside a migration the
+/// runner's transaction already serializes writers and is used as is.
+fn serialized(
+    conn: &Connection,
+    reconcile: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    if !conn.is_autocommit() {
+        return reconcile(conn);
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+
+    match reconcile(conn) {
+        Ok(()) => conn.execute_batch("COMMIT"),
+        Err(error) => {
+            if let Err(rollback_error) = conn.execute_batch("ROLLBACK") {
+                log::warn!("rolling back the audit schema reconciliation failed: {rollback_error}");
+            }
+
+            Err(error)
+        }
+    }
+}
+
+fn create_and_reconcile(conn: &Connection, with_profile_fk: bool) -> rusqlite::Result<()> {
     let fk_clause = if with_profile_fk {
         ",\n    FOREIGN KEY (profile_id) REFERENCES cfg_connection_profiles(id) ON DELETE SET NULL"
     } else {
@@ -130,6 +161,10 @@ const CHAIN_COLUMNS: &[(&str, &str)] = &[
 /// the full migration path end up with the same schema, and by migration 057
 /// for databases that already hold rows.
 pub(crate) fn ensure_chain_schema(conn: &Connection) -> rusqlite::Result<()> {
+    serialized(conn, add_chain_schema)
+}
+
+fn add_chain_schema(conn: &Connection) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(aud_audit_events)")?;
     let existing: std::collections::HashSet<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?

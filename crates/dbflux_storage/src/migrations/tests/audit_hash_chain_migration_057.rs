@@ -176,3 +176,63 @@ fn the_migrated_table_columns_match_the_hashed_columns() {
         crate::repositories::audit_chain::HASHED_COLUMNS
     );
 }
+
+#[test]
+fn deleting_a_connection_profile_does_not_break_the_chain() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dbflux.db");
+
+    let conn = Connection::open(&path).unwrap();
+    MigrationRegistry::new().run_all(&conn).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn.execute(
+        "INSERT INTO cfg_connection_profiles (id, name) VALUES ('profile-1', 'p')",
+        [],
+    )
+    .unwrap();
+
+    let repo = AuditRepository::open_at(&path).unwrap();
+    repo.append_extended(AppendAuditEventExtended {
+        actor_id: "a",
+        tool_id: "t",
+        decision: "allow",
+        reason: None,
+        profile_id: Some("profile-1"),
+        classification: None,
+        duration_ms: None,
+        created_at_epoch_ms: 10,
+        level: None,
+        category: None,
+        action: None,
+        outcome: None,
+        actor_type: None,
+        source_id: None,
+        summary: None,
+        connection_id: None,
+        database_name: None,
+        driver_id: None,
+        object_type: None,
+        object_id: None,
+        details_json: None,
+        error_code: None,
+        error_message: None,
+        session_id: None,
+        correlation_id: None,
+    })
+    .unwrap();
+
+    conn.execute(
+        "DELETE FROM cfg_connection_profiles WHERE id = 'profile-1'",
+        [],
+    )
+    .unwrap();
+    let profile_id: Option<String> = conn
+        .query_row("SELECT profile_id FROM aud_audit_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(profile_id, None, "the foreign key still nulls the column");
+
+    repo.verify_chain(None)
+        .expect("a legitimate profile deletion is not tampering");
+}

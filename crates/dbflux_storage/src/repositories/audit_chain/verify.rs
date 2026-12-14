@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use super::{ChainHead, HASHED_COLUMNS, has_rows, hash_row, hashed_select_list, read_anchor};
 use crate::error::RepositoryError;
+use rusqlite::types::ValueRef;
 
 /// Why verification stopped at a sequence number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,9 +96,9 @@ pub struct ChainVerification {
 const SEQ_COLUMN: usize = HASHED_COLUMNS.len();
 const PREV_COLUMN: usize = SEQ_COLUMN + 1;
 const HASH_COLUMN: usize = SEQ_COLUMN + 2;
-const CATEGORY_COLUMN: usize = 11;
-const ACTION_COLUMN: usize = 12;
-const DETAILS_COLUMN: usize = 22;
+const CATEGORY_COLUMN: usize = 10;
+const ACTION_COLUMN: usize = 11;
+const DETAILS_COLUMN: usize = 21;
 
 // The indexes above name columns of `HASHED_COLUMNS`; reordering that list
 // without updating them must fail the build, not misread events.
@@ -152,11 +153,21 @@ fn broken(seq: i64, row_id: Option<i64>, kind: ChainBreakKind, detail: String) -
     })
 }
 
+/// The hash column as text. A NULL or a value of another storage class is
+/// returned as `None`, so it fails the comparison and is reported as an edit
+/// at its sequence number instead of surfacing as a storage error.
+fn stored_hash_text(row: &Row<'_>, index: usize) -> Result<Option<String>, ChainVerifyError> {
+    match row.get_ref(index)? {
+        ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)),
+        _ => Ok(None),
+    }
+}
+
 fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), ChainVerifyError> {
     let id: i64 = row.get(0)?;
     let seq: i64 = row.get(SEQ_COLUMN)?;
-    let stored_prev: Option<String> = row.get(PREV_COLUMN)?;
-    let stored_hash: Option<String> = row.get(HASH_COLUMN)?;
+    let stored_prev = stored_hash_text(row, PREV_COLUMN)?;
+    let stored_hash = stored_hash_text(row, HASH_COLUMN)?;
 
     if seq < walk.expected_seq {
         return Err(broken(
@@ -210,11 +221,22 @@ fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), Ch
 
     walk.first_seq.get_or_insert(seq);
     walk.verified_rows += 1;
-    walk.expected_seq = seq + 1;
+    walk.expected_seq = next_seq(seq, id)?;
     walk.expected_prev = computed;
     walk.last_id = Some(id);
 
     Ok(())
+}
+
+fn next_seq(seq: i64, row_id: i64) -> Result<i64, ChainVerifyError> {
+    seq.checked_add(1).ok_or_else(|| {
+        broken(
+            seq,
+            Some(row_id),
+            ChainBreakKind::Edited,
+            format!("row {row_id} carries the largest sequence number, which cannot be followed"),
+        )
+    })
 }
 
 const OLDER_BUILD_HINT: &str =
@@ -372,7 +394,7 @@ fn unchained_position(
         |row| row.get(0),
     )?;
 
-    Ok(preceding.unwrap_or(anchor.seq) + 1)
+    Ok(preceding.unwrap_or(anchor.seq).saturating_add(1))
 }
 
 fn check_unchained(conn: &Connection, anchor: &ChainHead) -> Result<(), ChainVerifyError> {
@@ -402,7 +424,7 @@ fn walk_chain(
     expected_head: Option<&ChainHead>,
 ) -> Result<(Walk, Option<String>), ChainVerifyError> {
     let mut walk = Walk {
-        expected_seq: anchor.seq + 1,
+        expected_seq: anchor.seq.saturating_add(1),
         expected_prev: anchor.hash.clone(),
         last_id: None,
         verified_rows: 0,
@@ -450,7 +472,7 @@ fn check_expected_head(
 
     if expected.seq > head.seq {
         return Err(broken(
-            head.seq + 1,
+            head.seq.saturating_add(1),
             None,
             ChainBreakKind::Truncated,
             format!(
@@ -503,10 +525,31 @@ fn verify_in_transaction(
         ));
     }
 
+    if anchor.seq < 0 || anchor.seq == i64::MAX {
+        return Err(broken(
+            anchor.seq,
+            None,
+            ChainBreakKind::AnchorInvalid,
+            "the recorded anchor sequence number is out of range".to_string(),
+        ));
+    }
+
     let chained = has_rows(conn, "chain_seq IS NOT NULL")?;
     let anchored = anchor.seq != 0 || anchor.hash != super::GENESIS_HASH;
 
     if !chained && !anchored {
+        if let Some(expected) = expected_head.filter(|expected| expected.seq > anchor.seq) {
+            return Err(broken(
+                anchor.seq.saturating_add(1),
+                None,
+                ChainBreakKind::Truncated,
+                format!(
+                    "the log is empty but a head at seq {} was expected",
+                    expected.seq
+                ),
+            ));
+        }
+
         let unchained_rows: i64 =
             conn.query_row("SELECT COUNT(*) FROM aud_audit_events", [], |row| {
                 row.get(0)

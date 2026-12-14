@@ -354,7 +354,7 @@ println!("Deleted {} events in {} batches", stats.deleted_count, stats.batches);
 
 清理操作分批进行，以避免长时间写入事务。它不会自动运行——请将其加入定时后台任务或运维手册。
 
-清理只会删除哈希链中最旧的行，并在同一事务中记录清理锚点，因此验证仍可通过，并从清理边界开始；参见**防篡改（哈希链）**。
+清理只会删除哈希链中最旧的行，并在同一事务中记录清理锚点，因此验证仍可通过，并从清理边界开始；参见[防篡改](#防篡改哈希链)。
 
 ## 防篡改（哈希链）
 
@@ -371,11 +371,11 @@ println!("Deleted {} events in {} batches", stats.deleted_count, stats.batches);
 `row_hash = SHA-256(编码)`，编码是固定的字节串，而不是 JSON，因此不涉及键顺序或文本规范化。所有整数均为大端序。
 
 ```
-u64 length | "dbflux.audit.chain.v1"          域标签
+u64 length | "dbflux.audit.chain.v2"          域标签
 32 bytes   | prev_hash （hex 的原始字节）
 i64        | chain_seq
-u32        | 27 后面列的数量
-每一列按以下顺序：id, actor_id, tool_id, decision, reason, profile_id,
+u32        | 26 后面列的数量
+每一列按以下顺序：id, actor_id, tool_id, decision, reason,
 classification, duration_ms, created_at, created_at_epoch_ms, level, category,
 action, outcome, actor_type, source_id, summary, connection_id, database_name,
 driver_id, object_type, object_id, details_json, error_code, error_message,
@@ -445,7 +445,7 @@ match service.verify_chain(Some(&head)) {
 早于哈希链的 DBFlux 版本写入的行没有链列，其保留清理也按时间戳删除行。旧版本写入日志后，验证会报告 `inserted`（没有链列的行）或 `missing`（序号空缺），并提示旧版本可能写入过该日志。不要对已启用链的日志运行旧版本。若要有意恢复：
 
 1. 保留证据：`AuditService::export_extended`（JSON）包含每一行的链列，`verify_chain` 会指出第一个断裂的序号。该序号之前的行仍可凭导出文件验证。
-2. 用 `AuditRepository::clear`（或越过受损行的清理）重新锚定。它会删除这些行，并追加一条指明新锚点的链式 `system_audit_clear` 事件，因此重新锚定本身也被记录，链从原来的链头继续。未导出的行将丢失。
+2. 用 `AuditRepository::clear` 重新锚定。清理只删除链式行，因此可以越过链式行的损坏重新锚定，但永远不会删除旧版本写入的、没有链列的行；对这类行，`clear` 是唯一办法。它会删除这些行，并追加一条指明新锚点的链式 `system_audit_clear` 事件，因此重新锚定本身也被记录，链从原来的链头继续。未导出的行将丢失。
 
 如果代价太大，则把日志从第一个断裂的序号起视为未验证，并凭导出文件重新验证。
 
@@ -466,7 +466,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-扩展导出（`AuditService::export_extended`，JSON 和 CSV）为每一行包含 `chain_seq`、`prev_hash` 和 `row_hash`，因此导出的最新一行带有链头。基础导出不包含。导出会把为空的遗留 `tool_id` 或 `decision` 显示为其映射值；这样的行只能在数据库中重新计算哈希。
+扩展导出（`AuditService::export_extended`，JSON 和 CSV）为每一行包含 `chain_seq`、`prev_hash` 和 `row_hash`，因此 `chain_seq` 最大的导出行带有链头（不是时间戳最新的行：行可以带任意 `created_at_epoch_ms`）。优先使用 `AuditService::chain_head()`。基础导出不包含。导出会把为空的遗留 `tool_id` 或 `decision` 显示为其映射值；这样的行只能在数据库中重新计算哈希。
 
 验证也无法证明清理只删除了应删除的行：锚点取的是最后被删除行的已存储哈希。
 

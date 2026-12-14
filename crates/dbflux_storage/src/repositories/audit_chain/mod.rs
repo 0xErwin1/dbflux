@@ -43,17 +43,21 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 
 /// Domain tag at the start of every encoded row. A change of the encoding or
 /// of [`HASHED_COLUMNS`] needs a new tag.
-const ENCODING_TAG: &[u8] = b"dbflux.audit.chain.v1";
+const ENCODING_TAG: &[u8] = b"dbflux.audit.chain.v2";
 
-/// Every stored column of `aud_audit_events` except the three chain columns,
-/// in the order they are hashed.
-pub(crate) const HASHED_COLUMNS: [&str; 27] = [
+/// Every stored column of `aud_audit_events` except the three chain columns
+/// and `profile_id`, in the order they are hashed.
+///
+/// `profile_id` is a foreign key with `ON DELETE SET NULL`: deleting a
+/// connection profile rewrites it without touching the hash, so covering it
+/// would report a legitimate deletion as an edit. `connection_id` and
+/// `object_id` carry the identity the log needs and are covered.
+pub(crate) const HASHED_COLUMNS: [&str; 26] = [
     "id",
     "actor_id",
     "tool_id",
     "decision",
     "reason",
-    "profile_id",
     "classification",
     "duration_ms",
     "created_at",
@@ -111,7 +115,7 @@ fn push_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Canonical encoding of one row, the exact input of the hash.
 ///
 /// ```text
-/// u64 BE len | "dbflux.audit.chain.v1"
+/// u64 BE len | "dbflux.audit.chain.v2"
 /// 32 bytes   | prev_hash
 /// i64 BE     | chain_seq
 /// u32 BE     | number of columns
@@ -503,6 +507,8 @@ pub(crate) fn tests_support_table_columns(conn: &Connection) -> Vec<String> {
         .query_map([], |row| row.get::<_, String>(0))
         .expect("columns")
         .filter_map(Result::ok)
-        .filter(|name| !["chain_seq", "prev_hash", "row_hash"].contains(&name.as_str()))
+        .filter(|name| {
+            !["chain_seq", "prev_hash", "row_hash", "profile_id"].contains(&name.as_str())
+        })
         .collect()
 }

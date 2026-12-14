@@ -320,8 +320,9 @@ impl AuditService {
     /// Copy it somewhere the database's writer cannot reach — a ticket, an
     /// object store, a signed log — and pass it to
     /// [`AuditService::verify_chain`] later: it is the only way to detect
-    /// that the newest rows were deleted. `chain_seq` and `row_hash` of the
-    /// newest row in `export_extended` are the same values.
+    /// that the newest rows were deleted. In `export_extended`, the row with
+    /// the greatest `chain_seq` carries the same values; the newest timestamp
+    /// does not identify the head, so prefer this method.
     pub fn chain_head(&self) -> Result<ChainHead, AuditError> {
         self.store.chain_head()
     }

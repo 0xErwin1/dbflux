@@ -413,11 +413,11 @@ The audit log is a hash chain: deleting, editing, reordering or inserting a row 
 `row_hash = SHA-256(encoding)`, where the encoding is a fixed byte string, not JSON, so no key order or text normalization is involved. All integers are big-endian.
 
 ```
-u64 length | "dbflux.audit.chain.v1"          domain tag
+u64 length | "dbflux.audit.chain.v2"          domain tag
 32 bytes   | prev_hash (raw bytes of the hex)
 i64        | chain_seq
-u32        | 27, the number of columns that follow
-per column, in this order: id, actor_id, tool_id, decision, reason, profile_id,
+u32        | 26, the number of columns that follow
+per column, in this order: id, actor_id, tool_id, decision, reason,
 classification, duration_ms, created_at, created_at_epoch_ms, level, category,
 action, outcome, actor_type, source_id, summary, connection_id, database_name,
 driver_id, object_type, object_id, details_json, error_code, error_message,
@@ -429,7 +429,7 @@ session_id, correlation_id:
   0x04 | u64 length | bytes     BLOB
 ```
 
-The hash covers the values exactly as SQLite stores them, with their storage class, so turning an integer into the same digits as text is an edit. It includes `id` and `chain_seq`, so renumbering or swapping rows is an edit too. A change of the column list or the encoding needs a new domain tag.
+The hash covers the values exactly as SQLite stores them, with their storage class, so turning an integer into the same digits as text is an edit. It includes `id` and `chain_seq`, so renumbering or swapping rows is an edit too. `profile_id` is not hashed: it is a foreign key that SQLite sets to NULL when its connection profile is deleted, which would otherwise read as an edit. `connection_id` and `object_id` are covered. A change of the column list or the encoding needs a new domain tag.
 
 ### What is chained
 
@@ -487,7 +487,7 @@ The classification is best effort; the first broken sequence number is the relia
 A DBFlux build that predates the chain writes rows without chain columns, and its retention purge deletes rows by timestamp. After an older build has written to the log, verification reports `inserted` (a row without chain columns) or `missing` (a gap), and says that an older build may have written to it. Do not run an older build against a chained log. To recover deliberately:
 
 1. Keep the evidence: `AuditService::export_extended` (JSON) includes the chain columns of every row, and `verify_chain` names the first broken sequence number. Rows before that number are still verified by the export.
-2. Re-anchor with `AuditRepository::clear` (or a purge past the damaged rows). It deletes the rows and appends a chained `system_audit_clear` event naming the new anchor, so the re-anchoring is itself recorded and the chain continues from the old head. Rows that were not exported are gone.
+2. Re-anchor with `AuditRepository::clear`. A purge only removes chained rows, so it can re-anchor past damage in chained rows but never removes a row an older build wrote without chain columns; for those, `clear` is the only way. It deletes the rows and appends a chained `system_audit_clear` event naming the new anchor, so the re-anchoring is itself recorded and the chain continues from the old head. Rows that were not exported are gone.
 
 If that is too much, treat the log as unverified from the first broken sequence number onwards and re-verify it from the export.
 
@@ -508,7 +508,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-The extended export (`AuditService::export_extended`, JSON and CSV) includes `chain_seq`, `prev_hash` and `row_hash` for every row, so the newest exported row carries the head. The basic export does not. An export shows an empty legacy `tool_id` or `decision` as its projection; such a row can only be re-hashed from the database.
+The extended export (`AuditService::export_extended`, JSON and CSV) includes `chain_seq`, `prev_hash` and `row_hash` for every row, so the exported row with the greatest `chain_seq` carries the head (not the newest timestamp: rows can carry any `created_at_epoch_ms`). Prefer `AuditService::chain_head()`. The basic export does not. An export shows an empty legacy `tool_id` or `decision` as its projection; such a row can only be re-hashed from the database.
 
 Verification also cannot prove that a purge deleted only rows it should have: the anchor takes the stored hash of the last deleted row.
 

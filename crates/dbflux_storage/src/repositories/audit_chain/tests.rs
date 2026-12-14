@@ -145,15 +145,14 @@ fn row_hash_follows_the_documented_encoding() {
     };
 
     expected.extend_from_slice(&21_u64.to_be_bytes());
-    expected.extend_from_slice(b"dbflux.audit.chain.v1");
+    expected.extend_from_slice(b"dbflux.audit.chain.v2");
     expected.extend_from_slice(&[0_u8; 32]);
     expected.extend_from_slice(&1_i64.to_be_bytes());
-    expected.extend_from_slice(&27_u32.to_be_bytes());
+    expected.extend_from_slice(&26_u32.to_be_bytes());
     integer(&mut expected, 1);
     text(&mut expected, "alice");
     text(&mut expected, "select_data");
     text(&mut expected, "allow");
-    expected.push(0x00);
     expected.push(0x00);
     text(&mut expected, "read");
     integer(&mut expected, 7);
@@ -800,18 +799,18 @@ fn editing_only_prev_hash_is_reported_at_that_row() {
 #[test]
 fn an_integer_and_the_same_digits_as_text_encode_differently() {
     let connection = rusqlite::Connection::open_in_memory().expect("memory db");
-    let columns: Vec<String> = (0..27).map(|index| format!("c{index}")).collect();
+    let columns: Vec<String> = (0..26).map(|index| format!("c{index}")).collect();
     connection
         .execute_batch(&format!("CREATE TABLE t ({})", columns.join(", ")))
         .expect("untyped table");
 
     let encode = |value: rusqlite::types::Value| {
-        let mut values = vec![rusqlite::types::Value::Null; 27];
+        let mut values = vec![rusqlite::types::Value::Null; 26];
         values[7] = value;
         connection.execute("DELETE FROM t", []).expect("clear");
         connection
             .execute(
-                &format!("INSERT INTO t VALUES ({})", vec!["?"; 27].join(", ")),
+                &format!("INSERT INTO t VALUES ({})", vec!["?"; 26].join(", ")),
                 rusqlite::params_from_iter(values),
             )
             .expect("insert");
@@ -847,4 +846,62 @@ fn the_public_append_refuses_the_reserved_anchor_event_actions() {
 
     assert_eq!(fixture.repo.count().expect("count"), 1);
     fixture.repo.verify_chain(None).expect("still verifies");
+}
+
+#[test]
+fn deleting_every_row_without_moving_the_anchor_is_truncation_against_a_known_head() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 2);
+    let head = fixture.repo.chain_head().expect("head");
+
+    execute_batch_at(&fixture.path, "DELETE FROM aud_audit_events").expect("tamper");
+
+    let found = expect_break(fixture.repo.verify_chain(Some(&head)));
+    assert_eq!(found.kind, ChainBreakKind::Truncated);
+    fixture
+        .repo
+        .verify_chain(None)
+        .expect("an empty log without a known head still verifies");
+    fixture
+        .repo
+        .verify_chain(Some(&ChainHead::genesis()))
+        .expect("the genesis head matches an empty log");
+}
+
+#[test]
+fn an_anchor_sequence_at_the_integer_limit_is_reported_not_overflowed() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 1);
+    let hash = anchor_hash_of(&fixture.path, 1);
+
+    for seq in [i64::MAX, -1] {
+        execute_batch_at(&fixture.path, &set_anchor_sql(seq, &hash)).expect("tamper");
+
+        let found = expect_break(fixture.repo.verify_chain(None));
+        assert_eq!(
+            found.kind,
+            ChainBreakKind::AnchorInvalid,
+            "anchor seq {seq}"
+        );
+    }
+}
+
+#[test]
+fn a_hash_column_of_the_wrong_storage_class_is_a_chain_break() {
+    for column in ["row_hash", "prev_hash"] {
+        let fixture = fixture();
+        append_rows(&fixture.repo, 3);
+
+        execute_batch_at(
+            &fixture.path,
+            &format!(
+                "UPDATE aud_audit_events SET {column} = CAST({column} AS BLOB) WHERE chain_seq = 2"
+            ),
+        )
+        .expect("tamper");
+
+        let found = expect_break(fixture.repo.verify_chain(None));
+        assert_eq!(found.seq, 2, "{column}");
+        assert_eq!(found.kind, ChainBreakKind::Edited, "{column}");
+    }
 }

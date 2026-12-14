@@ -112,3 +112,43 @@ fn standalone_helper_is_idempotent_on_second_call() {
     let cols = columns_for_table(&conn, "aud_audit_events");
     assert_eq!(cols, expected_columns());
 }
+
+#[test]
+fn concurrent_opens_of_a_pre_chain_database_all_succeed() {
+    const OPENERS: usize = 8;
+
+    for round in 0..15 {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(format!("audit-{round}.db"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            aud_schema::create_aud_audit_events(&conn, false).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_aud_audit_events_chain_seq;
+                 ALTER TABLE aud_audit_events DROP COLUMN chain_seq;
+                 ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
+                 ALTER TABLE aud_audit_events DROP COLUMN row_hash;
+                 DROP TABLE aud_audit_chain_anchor;",
+            )
+            .unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
+        let handles: Vec<_> = (0..OPENERS)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    crate::repositories::audit::AuditRepository::open_at(&path).map(|_| ())
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let opened = handle.join().expect("opener thread");
+            assert!(opened.is_ok(), "round {round}: {opened:?}");
+        }
+    }
+}
