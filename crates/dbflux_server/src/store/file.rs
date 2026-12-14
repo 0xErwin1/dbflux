@@ -873,12 +873,14 @@ fn create_directories_durably(directory: &Path) -> Result<(), StoreError> {
 /// first, existing ones included: together they cover every entry from the
 /// outermost directory an init may have created down to `directory` itself.
 ///
-/// A directory is synced only when the caller can write to it, because only
-/// then could this process have created an entry in it. One it cannot write
-/// (for example a search-only `0111` ancestor above a private child) cannot
-/// hold an entry `store init` made, so it is skipped rather than opened, which
-/// would fail for lack of read access. A writable directory whose sync fails
-/// still fails the init, so a retry covers what a failed attempt left unsynced.
+/// Every directory that can be opened is synced, whatever its current mode,
+/// so a retry still covers an entry an earlier attempt made in a directory
+/// that has since lost write access. Only a directory that cannot be opened
+/// for lack of permission and that the caller cannot write to is skipped (for
+/// example a search-only `0111` ancestor above a private child): no process
+/// can sync it, and the caller could not have created an entry in it. A
+/// writable directory that cannot be synced still fails the init, so a retry
+/// covers what a failed attempt left unsynced.
 fn sync_ancestor_chain(directory: &Path) -> Result<(), StoreError> {
     let chain: Vec<&Path> = directory
         .ancestors()
@@ -886,8 +888,12 @@ fn sync_ancestor_chain(directory: &Path) -> Result<(), StoreError> {
         .collect();
     for ancestor in chain.iter().rev() {
         let holder = parent_of(ancestor);
-        if is_writable(holder) {
-            sync_directory(holder)?;
+        match sync_directory(holder) {
+            Ok(()) => {}
+            Err(StoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+                    && !is_writable(holder) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(())

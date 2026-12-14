@@ -2360,9 +2360,29 @@ fn a_store_under_a_search_only_ancestor_initializes_and_syncs_the_child_chain() 
             expected.display()
         );
     }
+}
+
+#[test]
+fn a_read_only_ancestor_is_still_synced_on_a_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let read_only = root.path().join("read-only");
+    let child = read_only.join("child");
+    std::fs::create_dir_all(&child).expect("create the chain");
+    // An earlier attempt created `child` in `read-only`; the directory has
+    // since lost write access, but its entry may still be unsynced.
+    std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500))
+        .expect("drop write access");
+    let path = child.join("store.dbf");
+
+    let outcome = Store::init(&path, &Passphrase::new(PASSPHRASE.to_vec()), &test_params());
+    restore_directory(&read_only);
+
+    outcome.expect("a read-only ancestor that can be opened does not block the init");
+    let synced = synced_directories();
     assert!(
-        !synced.contains(&search_only),
-        "a directory the caller cannot write holds no entry the init made: {synced:?}"
+        synced.contains(&read_only),
+        "a directory that can be opened is synced whatever its mode: {synced:?}"
     );
 }
 
