@@ -6,10 +6,18 @@
 //! copied onto the machine carries (T6). While the store is locked, every
 //! resolution answers with a message that starts with `secrets_locked:`, so an
 //! agent or an operator can tell the lock from every other failure.
+//!
+//! The provider interface hands a provider the locator, not the profile that
+//! asks for it, so this provider cannot compare the locator's profile id with
+//! the requester's. That binding is enforced where the daemon loads its
+//! profiles ([`super::enforce_daemon_value_sources`]): a profile whose store
+//! locator names another profile is refused at startup, so no resolution ever
+//! carries one.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,11 +35,28 @@ pub const STORE_PROVIDER_ID: &str = "store";
 /// already resolves through.
 pub struct StoreSecretProvider {
     store: SecretStoreHandle,
+    lock_observed: Option<Arc<AtomicBool>>,
 }
 
 impl StoreSecretProvider {
     pub fn new(store: SecretStoreHandle) -> Self {
-        Self { store }
+        Self {
+            store,
+            lock_observed: None,
+        }
+    }
+
+    /// A provider that sets `observed` when the store refuses a resolution
+    /// because it cannot resolve right now (locked, missing, replaced).
+    ///
+    /// The flag is the typed cause of a failed resolution: it comes from the
+    /// store's own error at the moment of the refusal, so neither a later
+    /// change of the store's status nor the text of a message decides it.
+    pub fn observing_lock(store: SecretStoreHandle, observed: Arc<AtomicBool>) -> Self {
+        Self {
+            store,
+            lock_observed: Some(observed),
+        }
     }
 }
 
@@ -76,6 +101,9 @@ impl DynSecretProvider for StoreSecretProvider {
 
         self.store.get(profile_id, name).map_err(|error| {
             if let Some(refusal) = super::secrets_locked_message(&error) {
+                if let Some(observed) = &self.lock_observed {
+                    observed.store(true, Ordering::SeqCst);
+                }
                 // The typed refusal the MCP layer surfaces verbatim: the lock
                 // itself, and the stale unlocked slot whose store was removed
                 // or replaced — the operator's step is the same either way.

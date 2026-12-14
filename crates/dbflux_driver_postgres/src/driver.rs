@@ -58,14 +58,18 @@ use rds_iam_profile::{RdsIam, RdsIamEndpoint, uses_rds_iam};
 mod selected_schema;
 
 use self::selected_schema::SelectedSchemaSession;
-use crate::tls::egress::EgressTlsPolicy;
-use crate::tls::egress::enforce_verified_tls;
+use crate::tls::egress::{
+    EgressTlsPolicy, enforce_postgres_uri_form, enforce_stack_ssl_mode, enforce_verified_tls,
+    host_key_pin_from_profile,
+};
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
 
 /// `connection_settings` keys the headless/daemon path sets to opt a profile
 /// into hardened egress TLS (C1'). Re-exported so the daemon references the
 /// exact keys instead of restating them.
-pub use crate::tls::egress::{STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING};
+pub use crate::tls::egress::{
+    SSH_HOST_KEY_PIN_SETTING, STRICT_EGRESS_TLS_SETTING, TUNNEL_LOOPBACK_EXCEPTION_SETTING,
+};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -859,6 +863,9 @@ impl DbDriver for PostgresDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
+
         if uses_rds_iam(profile) {
             #[cfg(feature = "aws")]
             return rds_iam::connect(profile);
@@ -868,7 +875,6 @@ impl DbDriver for PostgresDriver {
             ));
         }
         let config = extract_postgres_config(&profile.config)?;
-        let egress_policy = EgressTlsPolicy::from_profile(profile);
 
         let password = password.map(|value| value.expose_secret());
         let ssh_secret = ssh_secret.map(|value| value.expose_secret());
@@ -893,6 +899,7 @@ impl DbDriver for PostgresDriver {
                 &config.ssl_mode,
                 &config.tls_files,
                 &egress_policy,
+                host_key_pin.as_deref(),
             )
         } else {
             self.connect_direct(
@@ -1414,6 +1421,47 @@ where
         .connect(tls)
 }
 
+/// The keyword connection string a form or tunnel connection is made with.
+fn final_keyword_conn_string(params: &PostgresConnectParams, ssl_mode: PgSslMode) -> String {
+    with_client_identity(&with_keyword_sslmode(
+        &build_keyword_conn_string(
+            params.host,
+            params.port,
+            params.user,
+            params.password,
+            params.database,
+            params.tunnel_local_port,
+        ),
+        ssl_mode,
+    ))
+}
+
+/// C1': asks the client for the mode it would read from the final connection
+/// string, before the SSH tunnel is dialed. The mode does not depend on the
+/// tunnel's port, so a placeholder stands in for it.
+fn precheck_tunnel_stack_mode(
+    params: &PostgresConnectParams,
+    egress_policy: &EgressTlsPolicy,
+) -> Result<(), DbError> {
+    let ssl_mode = parse_pg_sslmode(params.ssl_mode);
+    let with_port = PostgresConnectParams {
+        host: params.host,
+        port: params.port,
+        user: params.user,
+        password: params.password,
+        database: params.database,
+        ssl_mode: params.ssl_mode,
+        tls_files: params.tls_files,
+        tunnel_local_port: Some(0),
+    };
+    enforce_stack_ssl_mode(
+        egress_policy,
+        &final_keyword_conn_string(&with_port, ssl_mode),
+        ssl_mode.protocol_sslmode(),
+    )
+    .map_err(DbError::from)
+}
+
 /// Establishes a PostgreSQL connection using the native sslmode identifier from the profile.
 ///
 /// Maps sslmode string values directly to the appropriate TLS strategy, matching PostgreSQL's
@@ -1425,21 +1473,16 @@ where
 /// - `"verify-full"` — TLS required, certificate chain and hostname validated
 fn connect_postgres(
     params: &PostgresConnectParams,
+    egress_policy: &EgressTlsPolicy,
     notices: &NoticeBuffer,
 ) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
     let ssl_mode = parse_pg_sslmode(params.ssl_mode);
+    let conn_string = final_keyword_conn_string(params, ssl_mode);
 
-    let conn_string = with_client_identity(&with_keyword_sslmode(
-        &build_keyword_conn_string(
-            params.host,
-            params.port,
-            params.user,
-            params.password,
-            params.database,
-            params.tunnel_local_port,
-        ),
-        ssl_mode,
-    ));
+    // C1': the gate decides on what the stack will run, so it is asked on the
+    // final string the connection is made with.
+    enforce_stack_ssl_mode(egress_policy, &conn_string, ssl_mode.protocol_sslmode())
+        .map_err(DbError::from)?;
 
     connect_with_tls_policy(&conn_string, ssl_mode, params.tls_files, notices, |error| {
         format_pg_error(error, params.host, params.port)
@@ -1496,6 +1539,10 @@ impl PostgresDriver {
         let uri = inject_password_into_pg_uri(base_uri, password);
         let uri = with_client_identity(&uri);
 
+        // C1': the stack also accepts a keyword string in this field, which
+        // the URI-query reading below cannot see into.
+        enforce_postgres_uri_form(egress_policy, &uri).map_err(DbError::from)?;
+
         // One parse feeds both halves of the connection: the strict egress
         // gate and the TLS setup consume the same validated `sslmode`
         // (C1': only verify-full connects, and the bastion-loopback
@@ -1514,6 +1561,13 @@ impl PostgresDriver {
             .unwrap_or(PgSslMode::Prefer);
         let uri = with_protocol_sslmode(&uri);
         let (uri, tls_files) = take_uri_tls_files(&uri);
+
+        // C1': the reading above is ours. The stack reads credentials up to
+        // the first `@`, so a `?` in a password can hide the real query from
+        // it; the gate is only granted when the stack's own parse of the final
+        // string agrees.
+        enforce_stack_ssl_mode(egress_policy, &uri, ssl_mode.protocol_sslmode())
+            .map_err(DbError::from)?;
         let notices = NoticeBuffer::default();
 
         let (mut client, cancel_tls) =
@@ -1555,7 +1609,7 @@ impl PostgresDriver {
         );
 
         let notices = NoticeBuffer::default();
-        let (mut client, cancel_tls) = connect_postgres(params, &notices)?;
+        let (mut client, cancel_tls) = connect_postgres(params, egress_policy, &notices)?;
 
         let cancel_token = client.cancel_token();
         log::info!("Successfully connected to {}:{}", params.host, params.port);
@@ -1587,16 +1641,36 @@ impl PostgresDriver {
         ssl_mode: &str,
         tls_files: &PgTlsFiles,
         egress_policy: &EgressTlsPolicy,
+        host_key_pin: Option<&str>,
     ) -> Result<Box<dyn Connection>, DbError> {
         // C1': strict egress requires verify-full through a tunnel unless the
         // bastion-loopback exception was explicitly requested and applies.
         // Enforced before the tunnel is opened, so a refusal never dials SSH.
         enforce_verified_tls(egress_policy, ssl_mode, db_host, true).map_err(DbError::from)?;
 
+        precheck_tunnel_stack_mode(
+            &PostgresConnectParams {
+                host: db_host,
+                port: db_port,
+                user: db_user,
+                password: db_password,
+                database,
+                ssl_mode,
+                tls_files,
+                tunnel_local_port: None,
+            },
+            egress_policy,
+        )?;
+
         let total_start = Instant::now();
 
-        let OpenedSshTunnel { tunnel, ssh_host } =
-            dbflux_ssh::open_tunnel(tunnel_config, ssh_secret, db_host, db_port)?;
+        let OpenedSshTunnel { tunnel, ssh_host } = dbflux_ssh::open_tunnel_with_host_key_pin(
+            tunnel_config,
+            ssh_secret,
+            db_host,
+            db_port,
+            host_key_pin,
+        )?;
         let local_port = tunnel.local_port();
 
         log::info!("[DB] Connecting to PostgreSQL via tunnel");
@@ -1614,6 +1688,7 @@ impl PostgresDriver {
                 tls_files,
                 tunnel_local_port: Some(local_port),
             },
+            egress_policy,
             &notices,
         )?;
 

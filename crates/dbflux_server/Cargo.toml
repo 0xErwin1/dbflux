@@ -19,6 +19,9 @@ path = "src/main.rs"
 clap.workspace = true
 dbflux_ipc.workspace = true
 dbflux_mcp_server.workspace = true
+# The approval decision's store half and its audit half are separate calls, so
+# the operator channel can fail a decision whose audit row was not written.
+dbflux_mcp.workspace = true
 dbflux_core.workspace = true
 # The startup credential-path check mirrors the reader's `~/` expansion, so
 # both agree on which file refs resolve.
@@ -50,6 +53,9 @@ secrecy.workspace = true
 # crate's own dev-dependencies, so they add no second copy.
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = "0.10"
+# The sealed header carries the SHA-256 of the entries region, which is what
+# binds every record to the header (F5). Already locked through the workspace.
+sha2.workspace = true
 zeroize = "1.8"
 getrandom = "0.3"
 libc = "0.2"
@@ -65,6 +71,11 @@ tokio = { workspace = true, features = [
     "signal",
     "sync",
 ] }
+# The drivers whose strict egress gate the daemon turns on re-export the
+# connection-settings keys that turn it on, so the daemon names the gate
+# through the drivers' own constants instead of repeating a string (C1').
+dbflux_driver_postgres = { workspace = true, optional = true }
+dbflux_driver_mysql = { workspace = true, optional = true }
 # Path instead of `workspace = true`, for the same reason as `dbflux_cli`: Cargo
 # refuses to disable the defaults of an inherited workspace dependency, and the
 # defaults would put the embedded SQLite engine in the server's tree (S7).
@@ -123,8 +134,8 @@ default = [
     "mcp",
     "telemetry",
 ]
-postgres = ["dbflux_app/postgres"]
-mysql = ["dbflux_app/mysql"]
+postgres = ["dbflux_app/postgres", "dep:dbflux_driver_postgres"]
+mysql = ["dbflux_app/mysql", "dep:dbflux_driver_mysql"]
 mongodb = ["dbflux_app/mongodb"]
 redis = ["dbflux_app/redis"]
 dynamodb = ["dbflux_app/dynamodb"]

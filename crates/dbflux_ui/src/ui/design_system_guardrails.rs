@@ -16,15 +16,66 @@ fn read_ui_source(relative_path: &str) -> String {
         .to_string()
 }
 
+/// Reads a `dbflux_ui_windows` file with every `#[cfg(test)]` item removed
+/// (a `mod tests;` declaration, a test-only `use`, a test-only method or an
+/// inline `mod tests { .. }`), so production code after a mid-file test item is
+/// still scanned.
 fn read_windows_source(relative_path: &str) -> String {
-    fs::read_to_string(format!("{UI_WINDOWS_SRC}/{relative_path}"))
-        .unwrap_or_else(|error| panic!("failed to read windows/{relative_path}: {error}"))
-        .split("#[cfg(test)]")
-        .next()
-        .unwrap_or_else(|| {
-            panic!("windows/{relative_path} should contain production code before tests")
-        })
-        .to_string()
+    let source = fs::read_to_string(format!("{UI_WINDOWS_SRC}/{relative_path}"))
+        .unwrap_or_else(|error| panic!("failed to read windows/{relative_path}: {error}"));
+
+    strip_cfg_test_items(&source)
+}
+
+fn strip_cfg_test_items(source: &str) -> String {
+    const MARKER: &str = "#[cfg(test)]";
+
+    let mut production = String::new();
+    let mut rest = source;
+
+    while let Some(start) = rest.find(MARKER) {
+        production.push_str(&rest[..start]);
+        rest = skip_item(&rest[start + MARKER.len()..]);
+    }
+
+    production.push_str(rest);
+    production
+}
+
+/// Returns the text after the item that begins at `text`: up to the first `;`
+/// when it comes before any `{`, otherwise past the matching `}`.
+fn skip_item(text: &str) -> &str {
+    let mut depth = 0usize;
+
+    for (index, character) in text.char_indices() {
+        match character {
+            ';' if depth == 0 => return &text[index + 1..],
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &text[index + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ""
+}
+
+#[test]
+fn windows_source_reader_keeps_production_code_after_a_mid_file_test_item() {
+    let source = "fn before() {}\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\npub(super) fn helper(&mut self) {\n    if x { y }\n}\nfn after() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+
+    let stripped = strip_cfg_test_items(source);
+
+    assert!(stripped.contains("fn before()") && stripped.contains("fn after()"));
+    assert!(
+        !stripped.contains("mod tests")
+            && !stripped.contains("helper")
+            && !stripped.contains("fn t()")
+    );
 }
 
 #[test]
@@ -57,7 +108,11 @@ fn settings_files_reject_the_removed_layout_section_header_helper() {
         "settings/mcp_section.rs",
         "settings/proxies_section.rs",
         "settings/rpc_services.rs",
-        "settings/ssh_tunnels_section.rs",
+        "settings/ssh_tunnels/mod.rs",
+        "settings/ssh_tunnels/keys.rs",
+        "settings/ssh_tunnels/host_keys.rs",
+        "settings/ssh_tunnels_section/mod.rs",
+        "settings/ssh_tunnels_section/render.rs",
     ] {
         let source = read_windows_source(relative_path);
 

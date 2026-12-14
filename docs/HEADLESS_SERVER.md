@@ -54,7 +54,187 @@ Redshift, ClickHouse, Turso, S3 and AWS Secrets Manager, plus the auth, SSH and
 proxy machinery they use. The embedded engines (SQLite, DuckDB and the Parquet
 and CSV file sources) are not included.
 
+## Secret store
+
+The daemon keeps secrets in an encrypted file with two commands that touch it
+outside the daemon. Both ask for the passphrase on a terminal, never as an
+argument, and `--store <PATH>` names the file.
+
+```bash
+dbflux-server store init --store /var/lib/dbflux/store.dbf
+dbflux-server store set db-password --profile <PROFILE-ID> --store /var/lib/dbflux/store.dbf
+```
+
+`store init` creates an empty store and refuses to touch a path that is already
+occupied. `store set` adds or replaces one entry bound to a profile; a profile
+refers to it with the store locator `<profile-id>/<entry-name>`. Each write
+publishes the next generation of the file atomically and syncs the directory
+that holds it. When that sync fails after the file was replaced, the command
+exits non-zero with an error saying the new content is in place but may not
+survive a crash; run it again once the directory is reachable.
+
+The file is tamper-evident: a modified, spliced, reordered or truncated record
+and, while the daemon runs, an older copy of the file are refused. Reading an
+unreachable store reports its I/O error, not a missing entry.
+
+### Recreating a store from an earlier format
+
+Formats 1 and 2 were never released, and a store in either one is refused with
+an unsupported-version error. The file cannot be converted, and `store init`
+will not replace it. To move to format 3:
+
+1. Stop the daemon and move the old file aside so its entries stay available
+   while you re-enter them: `mv store.dbf store.dbf.old`. The lock file next to
+   it (`store.dbf.lock`) can stay.
+2. Run `dbflux-server store init --store store.dbf` and choose a passphrase.
+3. Run `dbflux-server store set <NAME> --profile <PROFILE-ID> --store store.dbf`
+   once for every entry the old store held.
+4. Start the daemon and unlock the store, then delete `store.dbf.old` once
+   every profile resolves.
+
+### Where profiles may read values from
+
+At startup the daemon checks every profile's value references and refuses to
+start on one that is not a literal, one of the profile's own store entries, or a
+file under the unit's credentials directory (`$CREDENTIALS_DIRECTORY`). A file
+path is refused when it is relative, when it contains a `..` component, when it
+does not start with the credentials directory, or when it resolves outside it
+through a symlink. A symlink that stays inside the directory is accepted.
+Environment variables, dotenv files, other providers and store locators naming
+another profile are refused.
+
 ## Daemon mode
 
-A daemon mode — one long-lived process on the server, serving agents and linked
-desktop machines over local sockets — is coming in a later change.
+`dbflux-server daemon` is one long-lived process on the server. It owns
+`dbflux.db`, serves agents over the agent socket and the desktop over the
+operator socket, and refuses to start on a configuration it cannot make safe.
+
+### Startup refusals
+
+The daemon refuses to start, and exits with the reason, at these points:
+
+- **Before anything is bound or opened**, while it reads its configuration and the
+  unit's environment: it runs as uid 0, or the operator uid is 0 or the daemon's
+  own uid; `agents_gid` and `operator_gid` are the same group, so a member of one
+  socket's group could reach both; `LISTEN_FDS` is anything but a plain decimal
+  (no sign, no padding).
+- **While binding or adopting the sockets**: the unit passed no agent or no
+  operator socket descriptor, or a socket's directory, owner or group is wrong.
+- **After the sockets are bound or adopted, while it opens its storage**: an RPC
+  auth provider or secret provider is enabled in the daemon's database, and the
+  unit provides `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` while the
+  configuration does not declare `auto_unlock` (below). A development run removes
+  the sockets it bound when it refuses here; an adopted socket stays the unit's.
+  Daemon mode resolves values through the encrypted store only, so disable or
+  remove an RPC provider service first; disabled services and RPC drivers do not
+  stop the daemon.
+
+### Unlocking the store
+
+```toml
+auto_unlock = "physical-tpm"
+```
+
+The unit's `dbflux-store.passphrase` credential unlocks the store at startup only
+when the configuration declares `auto_unlock = "physical-tpm"`, a TPM the operator
+controls physically. Seal the credential to it and load it with
+`LoadCredentialEncrypted=`, never `LoadCredential=` or `SetCredential=`. A vTPM
+counts as no TPM: on a VPS leave the key out, start the store locked and unlock it
+over the operator channel. No other value is accepted.
+
+**Breaking change.** A unit that ships `dbflux-store.passphrase` without
+`auto_unlock` used to unlock the store; the daemon now refuses to start and names
+the credential. Add the declaration (physical TPM only) or remove the credential.
+
+Unlock attempts over the operator channel are verified even when the store is
+already unlocked. A successful unlock is audited before it takes effect; the audit
+row of a refused attempt (wrong passphrase or throttled) is best effort, logged
+when it cannot be written. After 3 wrong passphrases in a row from
+one uid, the next attempt is not checked and answers `unlock_throttled`; the wait
+starts at 2 s, doubles with each further failure and is capped at 300 s.
+
+### Strict egress
+
+Every profile the daemon loads at startup or receives through a copy reaches its
+database over verified TLS, or is not served, except a profile admitted by the
+loopback exception below.
+
+- PostgreSQL, MySQL and MariaDB profiles get `egress_tls = "true"` in their
+  connection settings, whatever the profile said, so the driver refuses every mode
+  that does not verify the server (`verify-full` for PostgreSQL), naming the mode.
+  A profile that never set an SSL mode is refused as `prefer`. The daemon also
+  removes `egress_tunnel_loopback` from these profiles: the exception below is not
+  a way around verification for a driver that has the gate.
+- Every other driver is unavailable: a copy is refused, and a session on a loaded
+  profile is refused, with `driver_unavailable` naming the driver.
+- **Loopback exception.** A profile of another driver is served only when all of
+  these hold: it reaches its database through an SSH tunnel; it sets
+  `egress_tunnel_loopback = "true"` in its connection settings; and the one
+  `host:port` the driver dials is the bastion's own loopback (`127.0.0.1`, `::1`
+  or `localhost`), with no value ref on `host` that could replace it before the
+  driver dials. A URI (`use_uri`), a MongoDB host list or `mongodb+srv`, and
+  every driver that does not reach a host through a tunnel are refused, because
+  they can dial addresses outside the tunnel. **Redis is never eligible**: a
+  tunnelled connect probes the server's topology and, on a cluster, dials the node
+  addresses the server advertises, outside the tunnel, and the profile cannot prove
+  what the server will advertise. The exception does not verify TLS: the SSH
+  tunnel protects the hop to the bastion's loopback, but the database connection
+  itself uses whatever the profile asks for. A Redshift profile with
+  `ssl_mode=disable` is served and connects without TLS.
+
+### Operator statements
+
+A statement through the operator channel follows the profile's read-only flag, its
+environment rule and the dangerous-query check, in the same order as the headless
+commands. The channel has no field to type a confirmation, so a statement that
+needs one is refused with `confirmation_required`: an environment rule of typed
+confirmation or approval, or a dangerous statement such as `DELETE` without
+`WHERE`. For SQL the refusal comes before any connection is made. For other
+languages (MongoDB) the environment rule is checked first, but a dangerous
+statement is judged by the driver's language service after the connection opens,
+so the tunnel and database session are used before the refusal; nothing runs. A typed-confirmation field is future work.
+
+A read runs where the database itself refuses writes. A driver that cannot enforce
+that is refused for reads with `read_only_unenforceable`, naming the driver.
+
+### Limits and error codes
+
+| Code | Meaning |
+|---|---|
+| `confirmation_required` | The statement needs a confirmation the channel cannot carry. |
+| `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. |
+| `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
+| `too_many_statements` | 32 statements already in flight on the connection. |
+| `too_many_sessions` | 8 open sessions on the connection, or 16 for the uid. |
+| `rate_limited` | The uid's request bucket is empty; the connection stays open. |
+| `unlock_throttled` | The uid is waiting out an unlock backoff. |
+| `audit_unavailable` | The action's audit row could not be written within 6 s. |
+
+Requests are limited per uid with a token bucket of 100 requests that refills at
+50 per second. Cancelling a statement draws on a bucket of its own, 10 cancels
+refilling at 5 per second, so a uid that spent its request allowance can still stop
+the statement it is running. The wait a `rate_limited` reply advertises is rounded
+up to a whole millisecond, so a retry after it finds a token.
+
+Copy and unlock are audited first or they do not stand, each in its own
+order. An unlock verifies the passphrase, writes its audit row, and only then
+installs the store's keys, so a row that cannot be written leaves the store as it
+was. A copy publishes its store entries and profile row first, then writes its audit
+row within the bound, and is undone (entries and row removed, nothing registered)
+when the row cannot be written. A rollback that itself fails says so in the reply,
+names the copied profile's id and what remained, because that copy can come back
+at the next start. The whole copy, its audit row and its rollback run to their end
+even if the connection that asked for it goes away meanwhile.
+
+An approval or rejection cannot be taken back. When its audit row cannot be
+written the reply is `audit_unavailable` and says the decision was applied but not
+audited; the decision stays applied. When the decision does not finish within the
+6 s bound, the reply says it may or may not have been applied and recorded.
+
+A copy refused because the store is locked or missing is audited like any
+other refusal. A statement that
+started is audited even if its connection ends while it runs: the connection's end
+sends the driver's own cancel, but never drops the row. Statement audit rows are
+best effort: a row that cannot be written or times out is logged and the statement's
+result is still returned, so the row is not guaranteed to exist. A copy interrupted between the
+store batch and the profile save removes the batch.

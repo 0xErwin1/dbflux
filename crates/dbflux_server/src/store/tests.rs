@@ -192,11 +192,11 @@ fn tampered_header_fields_are_refused() {
     drop(directory);
 
     // The format version: same, its own refusal.
-    let (directory, path) = tampered_store(8, &3u16.to_le_bytes());
+    let (directory, path) = tampered_store(8, &4u16.to_le_bytes());
     let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
         .expect_err("an unknown version must be refused");
     assert!(
-        matches!(error, StoreError::UnsupportedVersion { version: 3 }),
+        matches!(error, StoreError::UnsupportedVersion { version: 4 }),
         "{error:?}"
     );
 
@@ -205,8 +205,12 @@ fn tampered_header_fields_are_refused() {
     // The entry-region length: the header carries a sealed copy of it, so a
     // mismatch is corruption, not a wrong passphrase.
     let (directory, path) = store_with_entry();
-    let entries_len = read_u64(&path, 106);
-    patch(&path, 106, &(entries_len + 1).to_le_bytes());
+    let entries_len = read_u64(&path, super::format::ENTRIES_LEN_OFFSET);
+    patch(
+        &path,
+        super::format::ENTRIES_LEN_OFFSET,
+        &(entries_len + 1).to_le_bytes(),
+    );
     let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
         .expect_err("a moved entry-region boundary must be refused");
     assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
@@ -242,28 +246,37 @@ fn a_truncated_file_is_refused() {
 #[test]
 fn a_structurally_corrupt_entries_region_is_refused_at_unlock() {
     let (directory, path) = store_with_entry();
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("the passphrase is right");
 
-    // A record header that claims an impossible name length, with the file
-    // length left exactly as the header declares: only walking the records
-    // catches it, so the unlock itself must walk them.
-    patch(&path, 114, &u16::MAX.to_le_bytes());
+    // A record with an impossible (empty) name, republished under an honest
+    // digest and a fresh sealed header: only the record parser is left to
+    // refuse it, and the unlock itself must, not the first resolution.
+    unlocked
+        .rewrite_records(|entries| entries[0].name = Vec::new())
+        .expect("republish the record with an empty name");
 
     let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
         .expect_err("a corrupt entries region must not unlock");
-    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    let StoreError::Corrupted { reason } = &error else {
+        panic!("expected a corrupted store, got {error:?}");
+    };
+    assert!(reason.contains("impossible name length"), "{reason}");
     drop(directory);
 }
 
 #[test]
 fn an_entry_moved_to_another_name_does_not_open() {
     let (directory, path) = store_with_entry();
-
-    // Record layout after the 114-byte header: name_len (2) + profile_len (2)
-    // + ct_len (4), then the 5-byte name "alpha" of the single entry.
-    patch(&path, 122, b"omega");
-
     let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
-        .expect("the passphrase is still right");
+        .expect("the passphrase is right");
+
+    // The file's digest is honest here (the records are republished), so the
+    // only thing left to refuse the relabelled record is its AEAD binding.
+    unlocked
+        .rewrite_records(|entries| entries[0].name = b"omega".to_vec())
+        .expect("republish the relabelled record");
+
     let error = unlocked
         .get("p-1", "omega")
         .expect_err("a blob moved to another name must fail its AEAD binding");
@@ -278,16 +291,15 @@ fn an_entry_moved_to_another_name_does_not_open() {
 fn an_entry_moved_to_another_profile_does_not_open() {
     let (directory, path) = fixture();
     init_store(&path);
-    Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
-        .expect("unlock")
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    unlocked
         .set("aaaa", "alpha", &secrecy::SecretString::from("v"))
         .expect("set the entry");
 
-    // Header (114) + lengths (8) + name "alpha" (5): the profile id starts here.
-    patch(&path, 127, b"bbbb");
+    unlocked
+        .rewrite_records(|entries| entries[0].profile_id = b"bbbb".to_vec())
+        .expect("republish the relabelled record");
 
-    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
-        .expect("the passphrase is still right");
     let error = unlocked
         .get("bbbb", "alpha")
         .expect_err("a blob moved to another profile must fail its AEAD binding");
@@ -311,29 +323,135 @@ fn the_store_refuses_kdf_parameters_it_would_never_have_written() {
     drop(directory);
 }
 
+#[test]
+fn the_default_kdf_parameters_are_64_mib_three_passes_one_lane() {
+    assert_eq!(Argon2Params::DEFAULT, Argon2Params::new(64 * 1024, 3, 1));
+    Argon2Params::DEFAULT
+        .validate()
+        .expect("the defaults are inside the accepted bounds");
+}
+
+#[test]
+fn the_memory_cap_admits_one_gibibyte_and_refuses_anything_above_it() {
+    let gibibyte_in_kib = 1024 * 1024;
+    Argon2Params::new(gibibyte_in_kib, 1, 1)
+        .validate()
+        .expect("a cost an operator may choose at init is a cost an unlock accepts");
+
+    let error = Argon2Params::new(gibibyte_in_kib + 1, 1, 1)
+        .validate()
+        .expect_err("a cost above the cap is refused before any allocation");
+    assert!(
+        matches!(error, StoreError::UnsupportedParameters { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_tampered_header_cannot_ask_for_more_than_the_cap_at_unlock() {
+    let (directory, path) = store_with_entry();
+    patch(&path, 12, &(1024u32 * 1024 + 1).to_le_bytes());
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("a memory cost past the cap is refused");
+    assert!(
+        matches!(error, StoreError::UnsupportedParameters { .. }),
+        "{error:?}"
+    );
+    drop(directory);
+}
+
+#[test]
+fn every_store_error_renders_a_message() {
+    let path = PathBuf::from("/srv/store.db");
+    let errors = [
+        StoreError::NotInitialized { path: path.clone() },
+        StoreError::AlreadyInitialized { path: path.clone() },
+        StoreError::NotATerminal,
+        StoreError::EmptyPassphrase,
+        StoreError::PassphraseMismatch,
+        StoreError::WrongPassphrase,
+        StoreError::Corrupted {
+            reason: "r".to_string(),
+        },
+        StoreError::UnsupportedVersion { version: 1 },
+        StoreError::UnsupportedSuite { suite: 9 },
+        StoreError::UnsupportedParameters {
+            reason: "r".to_string(),
+        },
+        StoreError::StoreChanged,
+        StoreError::RolledBack { seen: 2, found: 1 },
+        StoreError::StoreIdentityLimit { limit: 16 },
+        StoreError::Locked,
+        StoreError::LockedStoreMissing { path: path.clone() },
+        StoreError::NotFound {
+            name: "n".to_string(),
+            profile_id: "p".to_string(),
+        },
+        StoreError::InvalidEntry {
+            reason: "r".to_string(),
+        },
+        StoreError::SecretTooLarge { limit: 1 },
+        StoreError::EntriesTooLarge { limit: 1 },
+        StoreError::Kdf {
+            reason: "r".to_string(),
+        },
+        StoreError::Entropy {
+            reason: "r".to_string(),
+        },
+        StoreError::Hardening {
+            source: std::io::Error::other("e"),
+        },
+        StoreError::Poisoned,
+        StoreError::NotDurable {
+            path: path.clone(),
+            source: std::io::Error::other("e"),
+        },
+        StoreError::Io {
+            path,
+            source: std::io::Error::other("e"),
+        },
+    ];
+    for error in errors {
+        let mut rendered = String::new();
+        std::fmt::write(&mut rendered, format_args!("{error}"))
+            .unwrap_or_else(|_| panic!("{error:?} must render"));
+        assert!(!rendered.is_empty(), "{error:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Zeroization (C11)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dropped_plaintext_buffers_are_cleared() {
-    // `Zeroizing`'s drop clears whatever it wraps. Wrapping an iterator over a
-    // backing array the test still owns makes the clearing observable through
-    // the same path, instead of reading freed heap memory.
-    let mut backing = [0x41u8; 32];
-    {
-        // The buffer the store would hold: a live view of secret bytes,
-        // dropped without being consumed.
-        let _buffer = Zeroizing::new(backing.iter_mut());
-    }
-    assert!(
-        backing.iter().all(|byte| *byte == 0),
-        "dropping the buffer must clear it"
-    );
+fn every_buffer_that_holds_plaintext_or_key_material_is_zeroizing_by_type() {
+    use super::format::{NONCE_LEN, TAG_LEN};
 
-    // And the types the store carries secret material in are the zeroizing
-    // ones, asserted through the type.
+    // Function-pointer coercions: these stop compiling the moment `open` or
+    // `seal` hands back a plain `Vec`, which is what would let a decrypted
+    // secret outlive its use.
+    type Open = fn(
+        &[u8; 32],
+        &[u8; NONCE_LEN],
+        &[u8],
+        &[u8],
+        &[u8; TAG_LEN],
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError>;
+    type Seal = fn(
+        &[u8; 32],
+        &[u8; NONCE_LEN],
+        &[u8],
+        &[u8],
+    ) -> Result<(Zeroizing<Vec<u8>>, [u8; TAG_LEN]), StoreError>;
+    fn derives_zeroizing_keys(keys: &super::crypto::DerivedKeys) {
+        let _: &Zeroizing<[u8; 32]> = &keys.verifier_key;
+        let _: &Zeroizing<[u8; 32]> = &keys.entry_key;
+    }
     fn cleared_on_drop<T: ZeroizeOnDrop>() {}
+
+    let _open: Open = super::crypto::open;
+    let _seal: Seal = super::crypto::seal;
+    let _keys_check: fn(&super::crypto::DerivedKeys) = derives_zeroizing_keys;
     cleared_on_drop::<Passphrase>();
     cleared_on_drop::<secrecy::SecretString>();
 }
@@ -480,7 +598,7 @@ fn the_header_records_the_suite_the_kdf_parameters_and_the_salts() {
     assert_eq!(&content[0..8], b"DBFLXSTR", "the magic");
     assert_eq!(
         u16::from_le_bytes([content[8], content[9]]),
-        2,
+        3,
         "the format version"
     );
     assert_eq!(
@@ -512,7 +630,7 @@ fn the_header_records_the_suite_the_kdf_parameters_and_the_salts() {
         "the verifier nonce"
     );
     assert_eq!(
-        read_u64(&path, 106),
+        read_u64(&path, super::format::ENTRIES_LEN_OFFSET),
         0,
         "an empty store has an empty entries region"
     );
@@ -891,16 +1009,87 @@ fn a_missing_credentials_file_is_refused_rather_than_assumed_allowed() {
 }
 
 #[test]
-fn literal_and_store_refs_are_allowed_in_daemon_mode() {
-    let profiles = vec![
-        profile_with("host", ValueRef::literal("db.example.test")),
-        profile_with(
+fn literals_and_the_profiles_own_store_entries_are_allowed_in_daemon_mode() {
+    let mut profile = profile_with("host", ValueRef::literal("db.example.test"));
+    let own_locator = format!("{}/alpha", profile.id);
+    profile.value_refs.insert(
+        "password".to_string(),
+        ValueRef::secret(STORE_PROVIDER_ID, own_locator, None),
+    );
+    enforce_daemon_value_sources(&[profile], None)
+        .expect("literals and the profile's own store entries are the allowed sources");
+}
+
+#[test]
+fn a_secret_ref_to_any_other_provider_is_refused_with_field_and_source_named() {
+    for provider in [
+        "aws-secrets-manager",
+        "vault",
+        "rpc:custom",
+        "Store",
+        "store ",
+    ] {
+        let profiles = vec![profile_with(
             "password",
-            ValueRef::secret(STORE_PROVIDER_ID, "p-1/alpha", None),
+            ValueRef::secret(provider, "prod/db", None),
+        )];
+        let error = enforce_daemon_value_sources(&profiles, None)
+            .expect_err("only the encrypted store may serve a secret in daemon mode");
+        assert_eq!(error.source, ValueSourceKind::Secret, "{provider}: {error}");
+        assert_eq!(error.field, "password");
+        assert!(error.detail.contains(provider), "{error}");
+        assert!(error.to_string().contains("password"), "{error}");
+    }
+}
+
+#[test]
+fn a_store_locator_naming_another_profile_is_refused() {
+    let profile = profile_with(
+        "password",
+        ValueRef::secret(STORE_PROVIDER_ID, "someone-elses-id/password", None),
+    );
+    let error = enforce_daemon_value_sources(&[profile], None)
+        .expect_err("a profile may only resolve its own entries");
+    assert_eq!(error.source, ValueSourceKind::StoreLocator);
+    assert_eq!(error.field, "password");
+    assert!(error.detail.contains("someone-elses-id"), "{error}");
+}
+
+#[test]
+fn a_malformed_store_locator_is_refused() {
+    for locator in ["no-slash", "/entry", ""] {
+        let profile = profile_with(
+            "password",
+            ValueRef::secret(STORE_PROVIDER_ID, locator, None),
+        );
+        let error = enforce_daemon_value_sources(&[profile], None)
+            .expect_err("a locator must be '<profile-id>/<entry-name>' with this profile's id");
+        assert_eq!(error.source, ValueSourceKind::StoreLocator, "{locator}");
+    }
+}
+
+#[test]
+fn parameter_and_auth_refs_are_refused_with_field_and_source_named() {
+    let cases = [
+        (
+            ValueRef::parameter("aws-ssm", "/prod/db/password"),
+            ValueSourceKind::Parameter,
+            "/prod/db/password",
+        ),
+        (
+            ValueRef::auth("password"),
+            ValueSourceKind::Auth,
+            "password",
         ),
     ];
-    enforce_daemon_value_sources(&profiles, None)
-        .expect("literals and the encrypted store are the allowed sources");
+    for (value_ref, source, detail) in cases {
+        let profile = profile_with("password", value_ref);
+        let error = enforce_daemon_value_sources(&[profile], None)
+            .expect_err("daemon mode resolves no parameter or auth-profile value");
+        assert_eq!(error.source, source, "{error}");
+        assert_eq!(error.field, "password");
+        assert!(error.detail.contains(detail), "{error}");
+    }
 }
 
 #[test]
@@ -930,6 +1119,37 @@ fn a_relative_credential_path_is_refused_at_startup_as_the_reader_refuses_it() {
     assert_eq!(error.source, ValueSourceKind::File);
 }
 
+#[test]
+fn a_credential_path_that_traverses_out_of_the_directory_is_refused() {
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let credentials = root.path().join("credentials");
+    std::fs::create_dir(&credentials).expect("create the credentials directory");
+    std::fs::write(credentials.join("password"), "value").expect("write the credential");
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).expect("create the outside directory");
+    // Resolves inside the credentials directory today; whoever controls
+    // `outside` can retarget it later.
+    std::os::unix::fs::symlink(credentials.join("password"), outside.join("link"))
+        .expect("link outside to the credential");
+
+    let traversing = format!("{}/../outside/link", credentials.display());
+    let profiles = vec![profile_with("password", ValueRef::file(traversing, None))];
+    let error = enforce_daemon_value_sources(&profiles, Some(&credentials))
+        .expect_err("a path that leaves the credentials directory is refused by its spelling");
+    assert_eq!(error.source, ValueSourceKind::File);
+
+    let alias = credentials.join("alias");
+    std::os::unix::fs::symlink(credentials.join("password"), &alias)
+        .expect("link inside the credentials directory");
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(alias.to_string_lossy(), None),
+    )];
+    enforce_daemon_value_sources(&profiles, Some(&credentials))
+        .expect("an alias inside the credentials directory stays accepted");
+    drop(root);
+}
+
 // ---------------------------------------------------------------------------
 // A reload must prove the file is still the one these keys unlocked
 // ---------------------------------------------------------------------------
@@ -942,10 +1162,11 @@ fn shrink_to_first_record(path: &Path) {
     let region = &content[super::format::HEADER_LEN..];
     let name_len = u16::from_le_bytes([region[0], region[1]]) as usize;
     let profile_len = u16::from_le_bytes([region[2], region[3]]) as usize;
-    let ct_len = u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
-    let first_record = 8 + name_len + profile_len + 12 + ct_len;
+    let ciphertext_len = u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
+    let first_record = 8 + name_len + profile_len + 12 + ciphertext_len;
     content.truncate(super::format::HEADER_LEN + first_record);
-    content[106..114].copy_from_slice(&(first_record as u64).to_le_bytes());
+    let offset = super::format::ENTRIES_LEN_OFFSET;
+    content[offset..offset + 8].copy_from_slice(&(first_record as u64).to_le_bytes());
     std::fs::write(path, content).expect("write the shrunk store");
 }
 
@@ -984,8 +1205,8 @@ fn a_shrunk_entries_length_is_refused_instead_of_hiding_records() {
 fn an_entry_relabelled_across_the_field_boundary_does_not_open() {
     let (directory, path) = fixture();
     init_store(&path);
-    Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
-        .expect("unlock")
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    unlocked
         .set("c", "ab", &secrecy::SecretString::from("the-entry-secret"))
         .expect("set the entry");
 
@@ -993,13 +1214,13 @@ fn an_entry_relabelled_across_the_field_boundary_does_not_open() {
     // concatenated binding bytes stay "ab" + "c"; only the split moves. The
     // lengths are part of the entry's associated data, so the relabelled
     // record must fail its AEAD binding.
-    let mut content = std::fs::read(&path).expect("read the store");
-    content[114..116].copy_from_slice(&1u16.to_le_bytes());
-    content[116..118].copy_from_slice(&2u16.to_le_bytes());
-    std::fs::write(&path, content).expect("write the relabelled store");
+    unlocked
+        .rewrite_records(|entries| {
+            entries[0].name = b"a".to_vec();
+            entries[0].profile_id = b"bc".to_vec();
+        })
+        .expect("republish the relabelled record");
 
-    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
-        .expect("the passphrase still holds");
     let error = unlocked
         .get("bc", "a")
         .expect_err("a record must not open under a moved field boundary");
@@ -1160,6 +1381,35 @@ impl PtyPair {
 }
 
 #[cfg(target_os = "linux")]
+fn wait_until_canonical_mode_is_off(file_descriptor: i32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        #[expect(
+            unsafe_code,
+            reason = "libc FFI: `tcgetattr` fills the termios struct this test owns for the \
+                      pty slave descriptor it holds; its result is checked"
+        )]
+        let canonical = unsafe {
+            let mut settings: libc::termios = std::mem::zeroed();
+            assert_eq!(
+                libc::tcgetattr(file_descriptor, &mut settings),
+                0,
+                "read the slave's terminal settings"
+            );
+            settings.c_lflag & libc::ICANON != 0
+        };
+        if !canonical {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader never left canonical mode"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
     let pty = PtyPair::open();
@@ -1167,7 +1417,8 @@ fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
     let (start_typer, typer_may_start) = std::sync::mpsc::channel::<()>();
     let master = pty.master.try_clone().expect("clone the master side");
     let typer = std::thread::spawn(move || {
-        // The reader must be parked on the slave before anything is typed.
+        // Released only once the slave has left canonical mode: bytes typed
+        // earlier would meet the 4096-byte line buffer.
         typer_may_start.recv().expect("the reader is listening");
         use std::io::Write;
         let mut master = master;
@@ -1184,7 +1435,6 @@ fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
     let (secret_sent, secret_ready) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
     let slave = pty.slave.try_clone().expect("clone the slave side");
     let reader = std::thread::spawn(move || {
-        start_typer.send(()).expect("the typer is waiting");
         let read = super::tty::read_sensitive_line_from(slave.as_raw_fd());
         secret_sent
             .send(
@@ -1193,6 +1443,9 @@ fn a_terminal_secret_longer_than_the_canonical_line_buffer_is_not_truncated() {
             )
             .expect("the test is listening");
     });
+
+    wait_until_canonical_mode_is_off(pty.slave.as_raw_fd());
+    start_typer.send(()).expect("the typer is waiting");
 
     let secret = secret_ready
         .recv_timeout(Duration::from_secs(10))
@@ -1632,5 +1885,783 @@ async fn a_stale_unlocked_slot_answers_secrets_locked_when_the_store_is_gone_or_
         message.contains("unlock it again"),
         "the refusal keeps the operator's step: {message}"
     );
+    drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// The lock as a typed cause of a failed resolution
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_observing_provider_records_the_lock_when_the_store_refuses_for_it() {
+    let (directory, handle) = handle_with_entry();
+    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = StoreSecretProvider::observing_lock(handle, Arc::clone(&observed));
+
+    DynSecretProvider::get_secret(&provider, "p-1/alpha", None)
+        .await
+        .expect_err("a locked store refuses");
+
+    assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+    drop(directory);
+}
+
+#[tokio::test]
+async fn an_observing_provider_does_not_record_failures_that_are_not_the_lock() {
+    let (directory, handle) = handle_with_entry();
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = StoreSecretProvider::observing_lock(handle, Arc::clone(&observed));
+
+    for (locator, json_key) in [
+        ("p-1/missing", None),
+        ("just-a-name", None),
+        ("p-1/alpha", Some("field")),
+    ] {
+        DynSecretProvider::get_secret(&provider, locator, json_key)
+            .await
+            .expect_err("the resolution fails for a reason other than the lock");
+    }
+
+    assert!(
+        !observed.load(std::sync::atomic::Ordering::SeqCst),
+        "a missing entry or a bad locator is not the lock"
+    );
+    drop(directory);
+}
+
+// Records are bound to the header: splices and rollbacks (F5)
+// ---------------------------------------------------------------------------
+
+/// A store whose `p/password` record was replaced by the bytes of an older
+/// record of the same name, the way an attacker with a backup of the file
+/// splices. Every record still authenticates on its own: the older one was
+/// sealed under the same keys, name and profile.
+fn store_with_a_spliced_old_record() -> (tempfile::TempDir, PathBuf) {
+    let (directory, path) = fixture();
+    init_store(&path);
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+    unlocked
+        .set("p", "password", &secrecy::SecretString::from("old"))
+        .expect("write the old password");
+    let old_file = std::fs::read(&path).expect("keep the old file");
+    let old_record = old_file[super::format::HEADER_LEN..].to_vec();
+
+    unlocked
+        .set("p", "password", &secrecy::SecretString::from("new"))
+        .expect("write the new password");
+    unlocked
+        .set("q", "token", &secrecy::SecretString::from("tok"))
+        .expect("add another entry");
+
+    let mut current = std::fs::read(&path).expect("read the current file");
+    let start = super::format::HEADER_LEN;
+    current[start..start + old_record.len()].copy_from_slice(&old_record);
+    std::fs::write(&path, current).expect("write the spliced file");
+    (directory, path)
+}
+
+#[test]
+fn an_old_record_spliced_into_the_current_file_is_refused_at_unlock() {
+    let (directory, path) = store_with_a_spliced_old_record();
+
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("a spliced record must not unlock");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn an_old_record_spliced_in_after_unlock_is_refused_at_every_reload() {
+    let (directory, path) = fixture();
+    init_store(&path);
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+    unlocked
+        .set("p", "password", &secrecy::SecretString::from("old"))
+        .expect("write the old password");
+    let old_file = std::fs::read(&path).expect("keep the old file");
+    let old_record = old_file[super::format::HEADER_LEN..].to_vec();
+    unlocked
+        .set("p", "password", &secrecy::SecretString::from("new"))
+        .expect("write the new password");
+    unlocked
+        .set("q", "token", &secrecy::SecretString::from("tok"))
+        .expect("add another entry");
+
+    let mut current = std::fs::read(&path).expect("read the current file");
+    let start = super::format::HEADER_LEN;
+    current[start..start + old_record.len()].copy_from_slice(&old_record);
+    std::fs::write(&path, current).expect("write the spliced file");
+
+    let error = unlocked
+        .get("p", "password")
+        .expect_err("the old password must not resolve");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    assert!(!unlocked.still_current(), "a spliced file is not current");
+
+    let before = std::fs::read(&path).expect("read the spliced file");
+    let error = unlocked
+        .set("r", "x", &secrecy::SecretString::from("v"))
+        .expect_err("a set must not publish on top of a spliced file");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    assert_eq!(std::fs::read(&path).expect("reread"), before);
+    drop(directory);
+}
+
+#[test]
+fn a_file_rolled_back_under_a_live_handle_is_not_reported_current() {
+    let (directory, path) = store_with_entry();
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+    let snapshot = std::fs::read(&path).expect("snapshot the older, consistent file");
+
+    handle
+        .set(
+            "p-1",
+            "alpha",
+            &secrecy::SecretString::from("rotated-secret"),
+        )
+        .expect("rotate the secret");
+    assert_eq!(handle.status(), StoreStatus::Unlocked);
+
+    std::fs::write(&path, snapshot).expect("roll the whole file back");
+
+    assert_eq!(
+        handle.status(),
+        StoreStatus::Locked,
+        "an older generation than the handle already saw is refused"
+    );
+    let error = handle
+        .get("p-1", "alpha")
+        .expect_err("the rolled-back secret must not resolve");
+    let message = super::secrets_locked_message(&error)
+        .unwrap_or_else(|| panic!("a rollback answers secrets_locked, got {error:?}"));
+    assert!(
+        message.contains("older"),
+        "the rollback message names an older copy"
+    );
+
+    let error = handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("unlocking again does not lower the generation the process saw");
+    assert!(matches!(error, StoreError::RolledBack { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn a_store_from_format_version_two_is_refused_as_unsupported() {
+    let (directory, path) = store_with_entry();
+    patch(&path, 8, &2u16.to_le_bytes());
+
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("the unreleased v2 format is refused");
+    assert!(
+        matches!(error, StoreError::UnsupportedVersion { version: 2 }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("never released"),
+        "the refusal says the format was never released: {error}"
+    );
+    drop(directory);
+}
+
+#[test]
+fn every_publication_increments_the_generation() {
+    let (directory, path) = fixture();
+    init_store(&path);
+    let generation = |path: &Path| read_u64(path, super::format::GENERATION_OFFSET);
+    assert_eq!(generation(&path), 0, "a fresh store starts at generation 0");
+
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+    unlocked
+        .set("p", "a", &secrecy::SecretString::from("1"))
+        .expect("first set");
+    assert_eq!(generation(&path), 1);
+    unlocked
+        .set("p", "a", &secrecy::SecretString::from("2"))
+        .expect("second set");
+    assert_eq!(generation(&path), 2);
+    unlocked.remove_profile("p").expect("remove the profile");
+    assert_eq!(generation(&path), 3);
+
+    unlocked
+        .remove_profile("absent")
+        .expect("removing nothing succeeds");
+    assert_eq!(generation(&path), 3, "a no-op publishes nothing");
+    drop(directory);
+}
+
+#[test]
+fn the_generation_and_the_region_digest_are_sealed_in_the_header() {
+    for offset in [
+        super::format::GENERATION_OFFSET,
+        super::format::DIGEST_OFFSET,
+    ] {
+        let (directory, path) = store_with_entry();
+        flip_byte(&path, offset);
+        let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+            .expect_err("a header field outside its sealed copy is refused");
+        assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+        drop(directory);
+    }
+}
+
+#[test]
+fn a_different_file_at_the_generation_the_process_already_read_is_refused() {
+    let (directory, path) = store_with_entry();
+    let fork_path = directory.path().join("fork.db");
+    std::fs::copy(&path, &fork_path).expect("copy the store");
+
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+    handle
+        .set(
+            "p-1",
+            "beta",
+            &secrecy::SecretString::from("from-the-daemon"),
+        )
+        .expect("the daemon publishes the next generation");
+
+    // The same parent, published once more elsewhere: the same generation
+    // number, other content.
+    Store::unlock(&fork_path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock the fork")
+        .set("p-1", "beta", &secrecy::SecretString::from("from-the-fork"))
+        .expect("publish on the fork");
+    std::fs::copy(&fork_path, &path).expect("put the fork in place");
+
+    assert_eq!(handle.status(), StoreStatus::Locked);
+    let error = handle
+        .get("p-1", "beta")
+        .expect_err("a forked file must not resolve");
+    assert!(matches!(error, StoreError::RolledBack { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn a_newer_generation_published_by_another_process_is_accepted() {
+    let (directory, path) = store_with_entry();
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+
+    Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("the CLI's own unlock")
+        .set("p-1", "beta", &secrecy::SecretString::from("from-the-cli"))
+        .expect("the CLI publishes");
+
+    assert_eq!(handle.status(), StoreStatus::Unlocked);
+    assert_eq!(
+        handle
+            .get("p-1", "beta")
+            .expect("the newer entry resolves")
+            .expose_secret(),
+        "from-the-cli"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_reinitialized_store_starts_its_own_generation_floor() {
+    let (directory, path) = store_with_entry();
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+
+    std::fs::remove_file(&path).expect("remove the store");
+    init_store(&path);
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("a store with another identity is not a rollback of the old one");
+    assert_eq!(handle.status(), StoreStatus::Unlocked);
+    drop(directory);
+}
+
+// ---------------------------------------------------------------------------
+// Credential files, status errors, durability and plaintext copies (F16)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_symlink_from_outside_into_the_credentials_directory_is_refused() {
+    let credentials = tempfile::tempdir().expect("create the credentials directory");
+    let outside = tempfile::tempdir().expect("create another directory");
+    let secret = credentials.path().join("db-password");
+    std::fs::write(&secret, "value").expect("write the credentials file");
+    let link = outside.path().join("link");
+    std::os::unix::fs::symlink(&secret, &link).expect("link from outside into the directory");
+
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(link.to_string_lossy(), None),
+    )];
+    let error = enforce_daemon_value_sources(&profiles, Some(credentials.path()))
+        .expect_err("the ref's own path must name the credentials directory");
+    assert_eq!(error.source, ValueSourceKind::File);
+    assert!(error.detail.contains("link"), "{error}");
+}
+
+#[test]
+fn a_dot_dot_path_that_leaves_the_credentials_directory_is_refused() {
+    let credentials = tempfile::tempdir().expect("create the credentials directory");
+    let outside = tempfile::tempdir().expect("create another directory");
+    let secret = outside.path().join("db-password");
+    std::fs::write(&secret, "value").expect("write a file outside");
+
+    let escaping = credentials
+        .path()
+        .join("..")
+        .join(outside.path().file_name().expect("the directory's name"))
+        .join("db-password");
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(escaping.to_string_lossy(), None),
+    )];
+    let error = enforce_daemon_value_sources(&profiles, Some(credentials.path()))
+        .expect_err("a path that resolves outside is refused");
+    assert_eq!(error.source, ValueSourceKind::File);
+}
+
+#[test]
+fn a_symlink_inside_the_credentials_directory_to_a_file_inside_is_allowed() {
+    let credentials = tempfile::tempdir().expect("create the credentials directory");
+    let secret = credentials.path().join("db-password");
+    std::fs::write(&secret, "value").expect("write the credentials file");
+    let link = credentials.path().join("alias");
+    std::os::unix::fs::symlink(&secret, &link).expect("link inside the directory");
+
+    let profiles = vec![profile_with(
+        "password",
+        ValueRef::file(link.to_string_lossy(), None),
+    )];
+    enforce_daemon_value_sources(&profiles, Some(credentials.path()))
+        .expect("systemd credentials may be aliased inside their own directory");
+}
+
+#[test]
+fn a_store_behind_an_unreachable_parent_is_not_reported_missing() {
+    let (directory, _path) = fixture();
+    // The store's parent is a regular file: stat answers "not a directory",
+    // which is an I/O failure, not the absence of a store.
+    let barrier = directory.path().join("barrier");
+    std::fs::write(&barrier, b"not a directory").expect("write the barrier");
+    let handle = SecretStoreHandle::open(barrier.join("store.db"));
+
+    assert_ne!(
+        handle.status(),
+        StoreStatus::MissingFile,
+        "only a path that is not there is a missing store"
+    );
+    let error = handle
+        .get("p", "n")
+        .expect_err("a locked handle refuses to resolve");
+    assert!(
+        matches!(error, StoreError::Io { .. }),
+        "an unreachable store is reported as the I/O error it is: {error:?}"
+    );
+    assert!(
+        super::secrets_locked_message(&error).is_none(),
+        "it must not be dressed as a missing store"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_store_that_is_not_there_is_still_missing() {
+    let (directory, path) = fixture();
+    let handle = SecretStoreHandle::open(path.clone());
+    assert_eq!(handle.status(), StoreStatus::MissingFile);
+    let error = handle.get("p", "n").expect_err("nothing to resolve");
+    assert!(
+        matches!(error, StoreError::LockedStoreMissing { .. }),
+        "{error:?}"
+    );
+    drop(directory);
+}
+
+fn synced_directories() -> Vec<PathBuf> {
+    super::file::SYNCED_DIRECTORIES.with(|synced| synced.borrow().clone())
+}
+
+#[test]
+fn creating_a_store_syncs_its_parent_directory() {
+    let (directory, path) = fixture();
+    init_store(&path);
+    assert_eq!(
+        synced_directories().last(),
+        Some(&directory.path().to_path_buf()),
+        "the link that published the new store reached its directory sync"
+    );
+    drop(directory);
+}
+
+#[test]
+fn creating_a_store_in_new_directories_syncs_each_directory_that_gained_one() {
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let path = root.path().join("outer").join("inner").join("store.dbf");
+    init_store(&path);
+
+    let synced = synced_directories();
+    for expected in [
+        root.path().to_path_buf(),
+        root.path().join("outer"),
+        root.path().join("outer").join("inner"),
+    ] {
+        assert!(
+            synced.contains(&expected),
+            "{} gained an entry and must be synced, synced: {synced:?}",
+            expected.display()
+        );
+    }
+    drop(root);
+}
+
+/// Makes the store's directory searchable and writable but not readable, so a
+/// rename into it works while opening it to sync fails. `false` when the
+/// process can open it anyway (it runs as root).
+fn make_directory_unsyncable(directory: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o300))
+        .expect("restrict the directory");
+    std::fs::File::open(directory).is_err()
+}
+
+fn restore_directory(directory: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+        .expect("restore the directory");
+}
+
+#[test]
+fn a_retried_init_syncs_the_ancestors_a_failed_first_init_left_unsynced() {
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let path = root.path().join("outer").join("inner").join("store.dbf");
+
+    if !make_directory_unsyncable(root.path()) {
+        restore_directory(root.path());
+        return;
+    }
+    let first = Store::init(&path, &Passphrase::new(PASSPHRASE.to_vec()), &test_params());
+    restore_directory(root.path());
+    assert!(first.is_err(), "the sync of the root fails: {first:?}");
+    super::file::SYNCED_DIRECTORIES.with(|synced| synced.borrow_mut().clear());
+
+    init_store(&path);
+
+    let synced = synced_directories();
+    for expected in [
+        root.path().to_path_buf(),
+        root.path().join("outer"),
+        root.path().join("outer").join("inner"),
+    ] {
+        assert!(
+            synced.contains(&expected),
+            "{} must be synced by the retry, synced: {synced:?}",
+            expected.display()
+        );
+    }
+    drop(root);
+}
+
+#[test]
+fn a_store_under_a_search_only_ancestor_initializes_and_syncs_the_child_chain() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let search_only = root.path().join("search-only");
+    let child = search_only.join("child");
+    std::fs::create_dir_all(&child).expect("create the chain");
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).expect("child mode");
+    std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o111))
+        .expect("restrict the ancestor");
+    if std::fs::File::open(&search_only).is_ok() {
+        restore_directory(&search_only);
+        eprintln!("skipped: running as root, which bypasses directory modes");
+        return;
+    }
+    let path = child.join("store.dbf");
+
+    let outcome = Store::init(&path, &Passphrase::new(PASSPHRASE.to_vec()), &test_params());
+    restore_directory(&search_only);
+
+    outcome.expect("a search-only ancestor does not block the init");
+    let synced = synced_directories();
+    for expected in [root.path().to_path_buf(), child.clone()] {
+        assert!(
+            synced.contains(&expected),
+            "{} must be synced, synced: {synced:?}",
+            expected.display()
+        );
+    }
+}
+
+#[test]
+fn a_read_only_ancestor_is_still_synced_on_a_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let read_only = root.path().join("read-only");
+    let child = read_only.join("child");
+    std::fs::create_dir_all(&child).expect("create the chain");
+    // An earlier attempt created `child` in `read-only`; the directory has
+    // since lost write access, but its entry may still be unsynced.
+    std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500))
+        .expect("drop write access");
+    let path = child.join("store.dbf");
+
+    let outcome = Store::init(&path, &Passphrase::new(PASSPHRASE.to_vec()), &test_params());
+    restore_directory(&read_only);
+
+    outcome.expect("a read-only ancestor that can be opened does not block the init");
+    let synced = synced_directories();
+    assert!(
+        synced.contains(&read_only),
+        "a directory that can be opened is synced whatever its mode: {synced:?}"
+    );
+}
+
+#[test]
+fn a_failed_directory_sync_after_the_rename_reports_not_durable_and_raises_the_floor() {
+    let (directory, path) = store_with_entry();
+    let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");
+    let snapshot = std::fs::read(&path).expect("snapshot the current generation");
+
+    if !make_directory_unsyncable(directory.path()) {
+        restore_directory(directory.path());
+        return;
+    }
+    let outcome = unlocked.set("p-1", "alpha", &secrecy::SecretString::from("rotated"));
+    // Put the older file back before anything reads: the floor must already
+    // know the generation the rename published.
+    restore_directory(directory.path());
+
+    let error = outcome.expect_err("the directory sync fails");
+    assert!(matches!(error, StoreError::NotDurable { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("new content is in place"),
+        "the report says the replacement happened: {error}"
+    );
+    assert_eq!(
+        read_u64(&path, super::format::GENERATION_OFFSET),
+        2,
+        "the rename published the next generation"
+    );
+
+    std::fs::write(&path, snapshot).expect("roll the whole file back");
+    let error = unlocked
+        .get("p-1", "alpha")
+        .expect_err("the older generation is refused");
+    assert!(matches!(error, StoreError::RolledBack { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn replacing_a_store_syncs_its_parent_directory() {
+    let (directory, _path) = store_with_entry();
+    // `init` and the first `set` each published once.
+    let parent_syncs = synced_directories()
+        .iter()
+        .filter(|synced| synced.as_path() == directory.path())
+        .count();
+    assert_eq!(
+        parent_syncs, 2,
+        "the rename that published the entry reached its directory sync"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_directory_that_cannot_sync_is_an_io_error() {
+    let (directory, _path) = fixture();
+    let missing = directory.path().join("absent");
+    let error =
+        super::file::sync_directory(&missing).expect_err("a directory that is gone cannot sync");
+    assert!(matches!(error, StoreError::Io { .. }), "{error:?}");
+}
+
+#[test]
+fn a_secret_buffer_is_copied_once_into_an_exactly_sized_string() {
+    // A reader's buffer carries spare capacity; shrinking it into the final
+    // string would reallocate and free the old block without clearing it.
+    let mut buffer = Vec::with_capacity(4096);
+    buffer.extend_from_slice(b"hunter2");
+    let secret = Zeroizing::new(buffer);
+
+    let text = super::cli::exact_text(&secret).expect("valid UTF-8");
+    assert_eq!(text, "hunter2");
+    assert_eq!(
+        text.capacity(),
+        text.len(),
+        "no spare capacity, so converting it never reallocates"
+    );
+
+    let invalid = Zeroizing::new(vec![0xff, 0xfe]);
+    assert!(matches!(
+        super::cli::exact_text(&invalid),
+        Err(StoreError::InvalidEntry { .. })
+    ));
+}
+
+#[test]
+fn a_rollback_through_an_intervening_store_identity_is_refused() {
+    let (directory, path) = store_with_entry();
+    let old_a = std::fs::read(&path).expect("snapshot A at generation 1");
+    let handle = SecretStoreHandle::open(path.clone());
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock A");
+    handle
+        .set("p-1", "alpha", &secrecy::SecretString::from("rotated"))
+        .expect("A generation 2");
+    let other = directory.path().join("b.db");
+    init_store(&other);
+    std::fs::copy(&other, &path).expect("swap in B");
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock B");
+    std::fs::write(&path, &old_a).expect("restore A generation 1");
+    let result = handle.unlock(&Passphrase::new(PASSPHRASE.to_vec()));
+    assert!(
+        matches!(result, Err(StoreError::RolledBack { .. })),
+        "{result:?}"
+    );
+    drop(directory);
+}
+
+#[test]
+fn the_floor_refuses_a_new_identity_at_its_bound_and_keeps_the_ones_it_has() {
+    let (directory, path) = fixture();
+    let handle = SecretStoreHandle::open(path.clone());
+    let passphrase = Passphrase::new(PASSPHRASE.to_vec());
+
+    let mut first_identity = None;
+    for _ in 0..super::file::MAX_TRACKED_STORE_IDENTITIES {
+        if path.exists() {
+            std::fs::remove_file(&path).expect("remove the previous store");
+        }
+        init_store(&path);
+        handle
+            .unlock(&passphrase)
+            .expect("a new identity within the bound");
+        if first_identity.is_none() {
+            first_identity = Some(std::fs::read(&path).expect("keep the first identity"));
+        }
+    }
+
+    std::fs::remove_file(&path).expect("remove the last store");
+    init_store(&path);
+    let error = handle
+        .unlock(&passphrase)
+        .expect_err("a new identity past the bound is refused, not evicted for");
+    assert!(
+        matches!(error, StoreError::StoreIdentityLimit { .. }),
+        "{error:?}"
+    );
+
+    // Nothing was evicted: the first identity is still judged against its
+    // own floor, and returning to it unchanged is accepted.
+    std::fs::write(&path, first_identity.expect("a first identity")).expect("restore it");
+    handle
+        .unlock(&passphrase)
+        .expect("an identity already tracked stays acceptable");
+    drop(directory);
+}
+
+#[test]
+fn a_truncated_region_with_patched_length_and_digest_is_refused() {
+    use super::format::{DIGEST_OFFSET, ENTRIES_LEN_OFFSET, HEADER_LEN};
+    let (directory, path) = store_with_entry();
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+    unlocked
+        .set("p-2", "beta", &secrecy::SecretString::from("b"))
+        .expect("second entry");
+
+    let mut bytes = std::fs::read(&path).expect("read the store");
+    let region = &bytes[HEADER_LEN..];
+    let first_record = 8
+        + usize::from(u16::from_le_bytes([region[0], region[1]]))
+        + usize::from(u16::from_le_bytes([region[2], region[3]]))
+        + 12
+        + u32::from_le_bytes([region[4], region[5], region[6], region[7]]) as usize;
+    bytes.truncate(HEADER_LEN + first_record);
+    bytes[ENTRIES_LEN_OFFSET..ENTRIES_LEN_OFFSET + 8]
+        .copy_from_slice(&(first_record as u64).to_le_bytes());
+    let digest = super::format::digest_region(&bytes[HEADER_LEN..]);
+    bytes[DIGEST_OFFSET..DIGEST_OFFSET + 32].copy_from_slice(&digest);
+    std::fs::write(&path, &bytes).expect("write the truncated store");
+
+    let error = unlocked
+        .get("p-1", "alpha")
+        .expect_err("the cleartext fields no longer match their sealed copy");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("refused at unlock too");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn the_sealed_verifier_covers_the_region_digest() {
+    use super::format::Header;
+    let (directory, path) = store_with_entry();
+    let bytes = std::fs::read(&path).expect("read the store");
+    let mut header = Header::parse(&bytes).expect("parse the header");
+    let keys = super::crypto::derive_keys(
+        &Passphrase::new(PASSPHRASE.to_vec()),
+        &header.kdf_salt,
+        &header.params,
+    )
+    .expect("derive the keys");
+    assert!(
+        super::file::sealed_header_matches(&keys, &header),
+        "the untouched header matches its sealed copy"
+    );
+
+    header.entries_digest[0] ^= 1;
+    assert!(
+        !super::file::sealed_header_matches(&keys, &header),
+        "a digest that differs from the sealed one no longer matches"
+    );
+    drop(directory);
+}
+
+#[test]
+fn a_duplicated_record_is_refused() {
+    use super::format::{ENTRIES_LEN_OFFSET, HEADER_LEN};
+    let (directory, path) = store_with_entry();
+    let mut bytes = std::fs::read(&path).expect("read the store");
+    let record = bytes[HEADER_LEN..].to_vec();
+    bytes.extend_from_slice(&record);
+    bytes[ENTRIES_LEN_OFFSET..ENTRIES_LEN_OFFSET + 8]
+        .copy_from_slice(&((record.len() * 2) as u64).to_le_bytes());
+    std::fs::write(&path, &bytes).expect("write the duplicated store");
+
+    let error = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec()))
+        .expect_err("a duplicated record is refused");
+    assert!(matches!(error, StoreError::Corrupted { .. }), "{error:?}");
+    drop(directory);
+}
+
+#[test]
+fn a_batch_publishes_one_generation() {
+    let (directory, path) = store_with_entry();
+    let unlocked =
+        Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock the store");
+    let first = secrecy::SecretString::from("1");
+    let second = secrecy::SecretString::from("2");
+    unlocked
+        .set_batch("p-9", &[("a", &first), ("b", &second)])
+        .expect("publish the batch");
+    assert_eq!(read_u64(&path, super::format::GENERATION_OFFSET), 2);
     drop(directory);
 }

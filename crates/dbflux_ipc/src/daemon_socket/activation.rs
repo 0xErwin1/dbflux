@@ -67,7 +67,8 @@ impl InheritedSockets {
         }
 
         let descriptors = listen_fds
-            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<usize>().ok())
             .filter(|count| *count > 0)
             .ok_or_else(|| DaemonSocketError::ListenFdsInvalid {
                 value: listen_fds.map(str::to_string),

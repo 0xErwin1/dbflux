@@ -8,6 +8,7 @@
 
 pub mod connection_manager;
 pub mod settings;
+mod ssh_host_key_banner;
 pub mod ssh_host_picker;
 pub mod ssh_shared;
 

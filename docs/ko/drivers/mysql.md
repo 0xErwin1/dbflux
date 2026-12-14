@@ -16,16 +16,8 @@
 - `DECIMAL` 값을 MySQL이 저장한 정확한 십진수로 표시합니다.
 - 인증, SSH 터널링, URI/수동 연결 모드를 지원합니다.
 - 다섯 가지 고유 SSL 모드(`DISABLED`, `PREFERRED`, `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`)를 갖춘 TLS: `VERIFY_CA`는 호스트 이름 검증을 건너뛰면서 서버 인증서 체인을 검증하고, `VERIFY_IDENTITY`는 둘 다 검증합니다. 검증 모드에서는 사용자 지정 루트 CA가 시스템 신뢰 저장소를 대체하며, 클라이언트 인증서 + 키로 상호 TLS를 활성화할 수 있습니다. `rustls`/`aws-lc-rs` 백엔드를 사용합니다.
-- 엄격한 이그레스 TLS(C1', headless/daemon): 연결 설정에 `egress_tls = "true"`가 있는 프로필은
- `VERIFY_IDENTITY`로만 연결합니다. 다른 모든 모드 — 유효하지 않은 인증서를 허용하는 모드(`PREFERRED`,
- `REQUIRED`, 알 수 없는 값), `DISABLED`, `VERIFY_CA` — 는 연결을 시도하기 전에 모드와 호스트를 명시한
- 오류와 함께 거부되며, 폼 경로와 터널 경로 모두 동일합니다. URI 프로필은 아예 거부됩니다. 이 드라이버에서
- mysql URI는 TLS 설정을 전달할 수 없기 때문입니다. 유일한 예외는 bastion loopback입니다:
- `egress_tunnel_loopback = "true"`가 설정되어 있고 데이터베이스 대상이 bastion 자신의 loopback
- (`127.0.0.1`, `::1` 또는 `localhost`)인 SSH 터널 프로필은 설정된 모드를 그대로 사용합니다. SSH 채널
- 이후에 암호화되지 않은 네트워크 구간이 남지 않기 때문입니다. 두 키는
- `STRICT_EGRESS_TLS_SETTING`과 `TUNNEL_LOOPBACK_EXCEPTION_SETTING`으로 다시 내보내지며, 데스크톱 연결
- 폼은 이를 설정하지 않으므로 데스크톱 기본값은 그대로입니다.
+- SSL 모드는 프로필을 읽는 지점에서 한 번 정규화됩니다: 앞뒤 공백을 제거하고 대문자로 바꾸므로, 직접 편집한 `preferred`, `verify_ca`, `Verify_Identity`는 표준 모드로 읽힙니다. 이로 인해 직접 편집한 비표준 철자의 데스크톱 동작이 바뀌었습니다. 이전에는 정확한 대문자 철자만 인식되었고 다른 철자는 알 수 없는 모드 분기로 빠져, TLS로 연결하고 유효하지 않은 인증서를 허용하며 평문으로 되돌아가지 않았습니다. 이제 소문자 `preferred`는 서버가 TLS를 제공하지 않으면 평문으로 되돌아가는데, 이전에는 TLS 없이 연결하지 않고 실패했습니다. 소문자 `disabled`는 TLS 없이 연결하는데, 이전에는 TLS를 사용했습니다. 소문자 `verify_ca`와 `verify_identity`는 체인(`verify_identity`는 호스트 이름도)을 검증하는데, 이전에는 유효하지 않은 인증서를 허용했습니다. 소문자 `required`는 그대로입니다. 정규화는 검증 모드에 더 안전한 해석이므로 유지되며, Connection Manager는 대문자 철자를 기록하므로 직접 편집한 프로필만 영향을 받습니다.
+- 엄격한 이그레스 TLS(C1', headless/daemon): 연결 설정에 `egress_tls = "true"`가 있는 프로필은 `VERIFY_IDENTITY`로만 연결합니다. 다른 모든 모드 — 유효하지 않은 인증서를 허용하는 모드(`PREFERRED`, `REQUIRED`, 알 수 없는 값), `DISABLED`, `VERIFY_CA` — 는 연결을 시도하기 전에 모드와 호스트를 명시한 오류와 함께 거부되며, 폼 경로와 터널 경로 모두 동일합니다. SSH 터널을 통할 때는 `VERIFY_IDENTITY`조차 데이터베이스 호스트를 명시한 타입 오류로 거부됩니다. 클라이언트가 데이터베이스 호스트 대신 터널의 loopback 리스너를 검증하기 때문입니다(제한 사항 참조). 터널을 통해 연결되는 것은 bastion-loopback 예외뿐입니다. URI 프로필은 아예 거부됩니다. 이 드라이버에서 mysql URI는 TLS 설정을 전달할 수 없기 때문입니다. 유일한 예외는 bastion loopback입니다: `egress_tunnel_loopback = "true"`가 설정되어 있고 데이터베이스 대상이 bastion 자신의 loopback(`127.0.0.1`, `::1` 또는 `localhost`)인 SSH 터널 프로필은 설정된 모드를 그대로 사용합니다. SSH 채널 이후에 암호화되지 않은 네트워크 구간이 남지 않기 때문입니다. 플래그는 불리언입니다: 대소문자를 구분하지 않는 `true` 또는 `false`이며, 그 밖의 값은 키와 값을 명시한 오류와 함께 연결을 거부합니다(다른 철자를 가진 직접 편집한 프로필은 예전에는 조용히 엄격 모드가 아닌 상태로 남았지만, 이제는 데스크톱에서도 거부됩니다). `ssh_host_key_pin = "SHA256:<지문>"`은 선택적으로 bastion의 호스트 키를 고정합니다: SSH 터널은 정확히 그 키를 제시하는 bastion에만 연결하며(일치하는 고정값이 있는 알 수 없는 호스트는 명시적 결정으로 기록되고, 그 밖의 키는 거부됩니다), 형식이 잘못된 고정값은 키 이름을 명시하며 연결을 거부하고, 고정값이 없으면 데스크톱과 같이 기록된 호스트 키가 결정합니다. 키는 `STRICT_EGRESS_TLS_SETTING`, `TUNNEL_LOOPBACK_EXCEPTION_SETTING`, `SSH_HOST_KEY_PIN_SETTING`으로 다시 내보내지며, 데스크톱 연결 폼은 이를 설정하지 않으므로 이를 가지지 않은 프로필은 데스크톱 기본값을 유지합니다.
 - 전용 취소 경로(`KILL QUERY` 흐름)를 통한 쿼리 취소를 지원합니다.
 - CRUD, 인덱스, 외래 키, 테이블 DDL 작업을 위한 SQL/코드 생성을 포함합니다.
 - 루틴 탐색: `information_schema.ROUTINES`에서 저장 프로시저와 사용자 정의 함수를 매개변수 타입 및 반환 타입 힌트와 함께 나열합니다(함수만 해당).
@@ -67,11 +59,7 @@
 
 ## 제한 사항
 
-- SSH 터널을 통한 엄격한 이그레스 TLS: MySQL 클라이언트는 접속하는 주소에서 TLS 서버 이름을 얻으므로,
- 터널을 통한 `VERIFY_IDENTITY`는 프로필의 데이터베이스 호스트 이름이 아니라 터널의 loopback 리스너
- (`127.0.0.1`)를 검증합니다. 서버 인증서가 loopback 이름을 포함해야 합니다. bastion-loopback 예외가
- 지원되는 터널 구성입니다. PostgreSQL 드라이버와 달리 서버 이름 재정의 수단이 없습니다(`mysql` 크레이트의
- `SslOpts`는 재정의를 노출하지 않습니다).
+- SSH 터널을 통한 엄격한 이그레스 TLS는 약화되는 대신 거부됩니다: MySQL 클라이언트는 접속하는 주소에서 TLS 서버 이름을 얻고 `mysql` 크레이트의 `SslOpts`는 서버 이름 재정의를 노출하지 않으므로, 터널을 통한 `VERIFY_IDENTITY`는 프로필의 데이터베이스 호스트 이름이 아니라 터널의 loopback 리스너(`127.0.0.1`)를 검증하게 됩니다. 엄격한 이그레스는 bastion-loopback 예외가 적용되지 않는 한, 터널을 열기 전에 호스트를 명시한 타입 오류로 이 조합을 거부합니다. PostgreSQL 드라이버와 달리 서버 이름 재정의 수단이 없습니다. 이전 빌드는 이 조합을 허용하고 loopback 리스너를 검증했습니다.
 - 엄격한 이그레스 TLS는 프록시로 리디렉션된 프로필에도 여전히 적용되지만, 호스트 이름 아이덴티티는
  사라집니다: `redirect_to_tunnel`(dbflux_core)이 프로필의 연결 설정을 유지한 채 프로필의 호스트와
  포트를 리디렉션 대상으로 덮어쓰므로, 엄격한 게이트는 여전히 실행되어 약한 모드를 거부합니다 — 하지만

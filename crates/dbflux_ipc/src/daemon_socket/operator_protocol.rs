@@ -388,6 +388,12 @@ pub mod error_code {
     pub const READ_ONLY: &str = "read_only";
     /// The profile's environment rule refuses the statement.
     pub const ENVIRONMENT_REFUSED: &str = "environment_refused";
+    /// The statement needs a confirmation the channel cannot carry: the
+    /// environment asks for a typed confirmation or an approval, or the
+    /// statement is a dangerous one. There is no confirmation field in the
+    /// protocol yet (a typed-confirmation field is future work), so the
+    /// statement is refused before any connection is made.
+    pub const CONFIRMATION_REQUIRED: &str = "confirmation_required";
     pub const CONNECT_FAILED: &str = "connect_failed";
     pub const EXECUTION_FAILED: &str = "execution_failed";
     /// The encrypted store is locked; the operator must unlock it first.
@@ -403,6 +409,23 @@ pub mod error_code {
     /// The connection already has its allowance of statements in flight; the
     /// reader stays open, and the statement is refused without a task.
     pub const TOO_MANY_STATEMENTS: &str = "too_many_statements";
+    /// The connection, or the operator uid across its connections, already
+    /// has its allowance of open sessions; close one before opening another.
+    pub const TOO_MANY_SESSIONS: &str = "too_many_sessions";
+    /// The operator uid sent requests faster than the channel's rate limit
+    /// allows; the request was not run and the connection stays open.
+    pub const RATE_LIMITED: &str = "rate_limited";
+    /// A read cannot run on this driver: the channel runs every read where
+    /// writes are refused by the database, and the driver cannot do that.
+    pub const READ_ONLY_UNENFORCEABLE: &str = "read_only_unenforceable";
+    /// The operator uid failed to unlock the store too many times in a row
+    /// and must wait before another attempt is even checked.
+    pub const UNLOCK_THROTTLED: &str = "unlock_throttled";
+    /// The action's audit row could not be written within its bound, so the
+    /// action is reported as failed. A copy and an unlock are undone or never
+    /// applied; an approve or reject cannot be taken back, so for those the
+    /// decision is applied but not audited, and the message says so.
+    pub const AUDIT_UNAVAILABLE: &str = "audit_unavailable";
     pub const INTERNAL: &str = "internal";
 }
 

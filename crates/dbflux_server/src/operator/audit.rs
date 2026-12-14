@@ -55,6 +55,31 @@ pub(crate) fn operator_actor(uid: u32) -> String {
 /// a stalled runtime writer cannot hold a caller past it. A row that cannot
 /// be written is logged, never fatal: the channel's work already happened.
 pub(crate) async fn write(state: &ServerState, event: EventRecord, failure: &'static str) {
+    if let Err(reason) = write_bounded(state, event).await {
+        log::warn!("{failure}: {reason}");
+    }
+}
+
+/// Writes one event the action it records cannot stand without (C11): copy,
+/// approve, reject and unlock. `Err` names the action and why the row was not
+/// written, and the caller reports its action as failed — undoing it where
+/// it changed state.
+///
+/// A write that times out may still commit a moment later, so the failure
+/// says so: the operator learns the action did not stand, and a row that
+/// lands anyway can only over-report.
+pub(crate) async fn write_required(
+    state: &ServerState,
+    event: EventRecord,
+    action: &str,
+) -> Result<(), String> {
+    write_bounded(state, event).await.map_err(|reason| {
+        format!("{action} was not carried out because its audit row could not be written: {reason}")
+    })
+}
+
+/// One bounded write through the daemon's audit sink, off the async task.
+async fn write_bounded(state: &ServerState, event: EventRecord) -> Result<(), String> {
     let written = tokio::time::timeout(AUDIT_WRITE_BOUND, async {
         let sink: Arc<dyn EventSink> = {
             let runtime = state.runtime.read().await;
@@ -64,15 +89,13 @@ pub(crate) async fn write(state: &ServerState, event: EventRecord, failure: &'st
     })
     .await;
     match written {
-        Ok(Ok(Ok(_record))) => {}
-        Ok(Ok(Err(error))) => log::warn!("{failure}: {error}"),
-        Ok(Err(join_error)) => {
-            log::warn!("{failure}: the write did not finish cleanly ({join_error})")
-        }
-        Err(_) => log::warn!(
-            "{failure}: the write did not finish within {}ms",
+        Ok(Ok(Ok(_record))) => Ok(()),
+        Ok(Ok(Err(error))) => Err(error.to_string()),
+        Ok(Err(join_error)) => Err(format!("the write did not finish cleanly ({join_error})")),
+        Err(_) => Err(format!(
+            "the write did not finish within {}ms and may still commit",
             AUDIT_WRITE_BOUND.as_millis()
-        ),
+        )),
     }
 }
 
@@ -227,6 +250,53 @@ pub(crate) fn unlock_event(uid: u32, store_path: &std::path::Path) -> EventRecor
     ))
 }
 
+/// One passphrase verified against a store that was already unlocked: nothing
+/// changed, and the check is still an operator action worth a row.
+pub(crate) fn unlock_verified_event(uid: u32, store_path: &std::path::Path) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Info,
+        EventCategory::System,
+        EventOutcome::Success,
+    )
+    .with_action("operator_store_unlock_verified")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("secret_store", store_path.display().to_string())
+    .with_summary(format!(
+        "Operator uid {uid} verified the passphrase of the already unlocked encrypted secret \
+         store"
+    ))
+}
+
+/// One unlock attempt refused before it was checked, because its uid is
+/// waiting out a backoff.
+pub(crate) fn unlock_throttled_event(
+    uid: u32,
+    store_path: &std::path::Path,
+    wait: Duration,
+) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Warn,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_action("operator_store_unlock_throttled")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("secret_store", store_path.display().to_string())
+    .with_summary(format!(
+        "Operator uid {uid} tried to unlock the encrypted secret store during a backoff of \
+         {} s after repeated wrong passphrases; the attempt was not checked",
+        wait.as_secs().max(1)
+    ))
+    .with_error(
+        "unlock_throttled",
+        "the unlock attempt came before its backoff ended",
+    )
+}
+
 /// One refused unlock, with how many consecutive refusals preceded it.
 pub(crate) fn unlock_refused_event(
     uid: u32,
@@ -345,11 +415,11 @@ pub(crate) struct SuppressedRefusals {
 pub(crate) struct RefusalAudit {
     max_rows: usize,
     window: Duration,
-    windows: HashMap<(u32, &'static str), RefusalWindow>,
+    pub(super) windows: HashMap<(u32, &'static str), RefusalWindow>,
 }
 
 #[derive(Debug)]
-struct RefusalWindow {
+pub(super) struct RefusalWindow {
     opened: std::time::Instant,
     opened_at: SystemTime,
     rows: usize,
@@ -442,182 +512,5 @@ impl RefusalAudit {
         }
         self.windows.clear();
         pending
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rows_within_the_allowance_are_written() {
-        let mut audit = RefusalAudit::new(2, Duration::from_secs(60));
-        let now = std::time::Instant::now();
-
-        assert_eq!(
-            audit.decide(7, "peer_not_authorized", now),
-            RefusalRecord::Row
-        );
-        assert_eq!(
-            audit.decide(7, "peer_not_authorized", now),
-            RefusalRecord::Row
-        );
-    }
-
-    #[test]
-    fn rows_past_the_allowance_are_counted_and_reported_on_the_next_window() {
-        let mut audit = RefusalAudit::new(1, Duration::from_secs(60));
-        let now = std::time::Instant::now();
-
-        assert_eq!(
-            audit.decide(7, "peer_not_authorized", now),
-            RefusalRecord::Row
-        );
-        assert_eq!(
-            audit.decide(7, "peer_not_authorized", now),
-            RefusalRecord::Suppressed
-        );
-        assert_eq!(
-            audit.decide(7, "peer_not_authorized", now),
-            RefusalRecord::Suppressed
-        );
-
-        let later = now + Duration::from_secs(61);
-        match audit.decide(7, "peer_not_authorized", later) {
-            RefusalRecord::RowAndSuppressed(closed) => {
-                assert_eq!(closed.suppressed, 2, "both suppressed refusals are said");
-            }
-            other => panic!("the next window reports what it suppressed: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_reasons_are_counted_separately() {
-        let mut audit = RefusalAudit::new(1, Duration::from_secs(60));
-        let now = std::time::Instant::now();
-
-        assert_eq!(
-            audit.decide(7, "peer_not_authorized", now),
-            RefusalRecord::Row
-        );
-        assert_eq!(
-            audit.decide(7, "per_uid_connection_cap", now),
-            RefusalRecord::Row
-        );
-    }
-
-    #[test]
-    fn the_flush_reports_what_windows_suppressed_and_clears_the_registry() {
-        let mut audit = RefusalAudit::new(1, Duration::from_secs(60));
-        let now = std::time::Instant::now();
-
-        audit.decide(7, "peer_not_authorized", now);
-        audit.decide(7, "peer_not_authorized", now);
-        audit.decide(9, "peer_not_authorized", now);
-
-        let pending = audit.flush();
-        assert_eq!(pending.len(), 1, "only uid 7 suppressed a refusal");
-        assert_eq!(pending[0].uid, 7);
-        assert_eq!(pending[0].reason, "peer_not_authorized");
-        assert_eq!(pending[0].closed.suppressed, 1);
-
-        assert!(
-            audit.flush().is_empty(),
-            "a flushed window has nothing left to say"
-        );
-        assert!(
-            audit.windows.is_empty(),
-            "a flush leaves no window behind: over a long run a peer that never \
-             returns must not grow the registry"
-        );
-    }
-
-    #[test]
-    fn a_driver_failure_message_never_reaches_the_audit_row() {
-        let profile = ConnectionProfile::new(
-            "leaky",
-            dbflux_core::DbConfig::Postgres {
-                use_uri: false,
-                uri: None,
-                host: "db.example.com".to_string(),
-                port: 5432,
-                user: "app".to_string(),
-                database: "app".to_string(),
-                ssl_mode: None,
-                ssl_root_cert_path: None,
-                ssl_client_cert_path: None,
-                ssl_client_key_path: None,
-                ssh_tunnel: None,
-                ssh_tunnel_profile_id: None,
-            },
-        );
-
-        // A driver's failure text can quote the statement — the token a
-        // syntax error names, the value a cast refused. A secret inside such
-        // a fragment must not reach the audit database.
-        let event = statement_event(
-            7,
-            &profile,
-            StatementOutcome {
-                classification: "Write",
-                environment: "allow",
-                outcome: EventOutcome::Failure,
-                error_code: Some("execution_failed"),
-                error_message: Some(
-                    "the driver said: 'DROP TABLE users' with secret 'do-not-leak-this'",
-                ),
-            },
-        );
-
-        assert_eq!(
-            event.error_code.as_deref(),
-            Some("execution_failed"),
-            "the row keeps the code"
-        );
-        let message = event.error_message.as_deref().expect("a message");
-        assert!(
-            !message.contains("do-not-leak-this") && !message.contains("DROP TABLE"),
-            "the driver's raw text never reaches the audit row: {message}"
-        );
-    }
-
-    #[test]
-    fn the_channel_s_own_refusal_messages_reach_the_audit_row() {
-        let profile = ConnectionProfile::new(
-            "guarded",
-            dbflux_core::DbConfig::Postgres {
-                use_uri: false,
-                uri: None,
-                host: "db.example.com".to_string(),
-                port: 5432,
-                user: "app".to_string(),
-                database: "app".to_string(),
-                ssl_mode: None,
-                ssl_root_cert_path: None,
-                ssl_client_cert_path: None,
-                ssl_client_key_path: None,
-                ssh_tunnel: None,
-                ssh_tunnel_profile_id: None,
-            },
-        );
-
-        // The channel's own refusals are its own text, not a driver's: they
-        // stay in the row, where an operator reads why.
-        let event = statement_event(
-            7,
-            &profile,
-            StatementOutcome {
-                classification: "Write",
-                environment: "refuse",
-                outcome: EventOutcome::Failure,
-                error_code: Some("read_only"),
-                error_message: Some("profile 'guarded' is read-only; the channel refuses"),
-            },
-        );
-
-        assert_eq!(
-            event.error_message.as_deref(),
-            Some("profile 'guarded' is read-only; the channel refuses")
-        );
     }
 }

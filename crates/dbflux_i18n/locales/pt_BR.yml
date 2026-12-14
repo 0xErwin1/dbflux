@@ -6103,6 +6103,8 @@ settings:
       attack_body: "Aqui não há ação de confiança. Se você reconstruiu este host, remova a chave dele em Chaves de host registradas e teste de novo para comparar a chave nova. Se não, trate a conexão como interceptada."
       trust_failed_title: "Falha ao confiar neste host"
       trust_failed: "Falha ao confiar neste host: %{error}"
+      open_settings: "Abrir Configurações"
+      open_settings_hint: "Abre Túneis SSH em Chaves de host registradas, onde você pode remover a chave antiga."
     host_keys:
       title: "Chaves de host registradas"
       hint: "Hosts em que este desktop confia para túneis SSH. Remover uma chave faz a próxima conexão recusar o host até que você confie nele novamente."

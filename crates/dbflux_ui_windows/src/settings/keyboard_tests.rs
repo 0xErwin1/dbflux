@@ -1013,7 +1013,7 @@ fn the_ssh_host_key_states_are_covered(cx: &mut TestAppContext) {
     window.update(|_, cx| {
         section.update(cx, |section, cx| {
             section.ssh_test_status = super::ssh_tunnels_section::SshTestStatus::UnknownHostKey;
-            section.ssh_host_key_refusal = Some(super::ssh_tunnels_section::SshHostKeyRefusal {
+            section.ssh_host_key_refusal = Some(crate::ssh_host_key_banner::HostKeyRefusal {
                 host: "bastion-lab.example.com".to_string(),
                 port: 22,
                 recorded: None,

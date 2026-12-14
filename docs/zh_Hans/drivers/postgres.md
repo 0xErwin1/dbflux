@@ -17,13 +17,7 @@
 - 支持 schema、表、视图、索引、外键、CHECK 约束、唯一约束与自定义类型。
 - 在 Schema 树中呈现存储例程（函数、存储过程、聚合函数、窗口函数），并提供只读的定义查看器。
 - 支持身份认证、SSL、SSH 隧道，以及 URI/手动两种连接模式。与 libpq 一致，`verify-ca` 只校验证书链，`verify-full` 还会校验主机名。通过 SSH 隧道时，TLS 校验的是配置文件中的数据库主机名，而不是套接字所连接的回环监听器：连接字符串携带 libpq 的 `hostaddr` 拆分（与 RDS IAM 路径使用的机制相同），因此 `host` 继续提供 TLS 服务器名称和证书身份，而 TCP 连接到 `127.0.0.1:<隧道端口>`。
-- 严格出站 TLS（C1'，无头/守护进程）：连接设置中带有 `egress_tls = "true"` 的配置文件只能以
- `sslmode=verify-full` 连接；其他所有模式都会在任何连接尝试之前被拒绝，错误信息会指明模式和主机，表单
- 路径、隧道路径和 URI 路径均如此。唯一的例外是堡垒机回环：设置了
- `egress_tunnel_loopback = "true"` 且数据库目标是堡垒机自身回环（`127.0.0.1`、`::1` 或
- `localhost`）的 SSH 隧道配置文件会沿用其配置的 sslmode，因为 SSH 通道之后不再有未加密的网络跳。两个键以
- `STRICT_EGRESS_TLS_SETTING` 和 `TUNNEL_LOOPBACK_EXCEPTION_SETTING` 重新导出；桌面连接表单从不设置
- 它们，因此桌面默认值不变。
+- 严格出站 TLS（C1'，无头/守护进程）：连接设置中带有 `egress_tls = "true"` 的配置文件只能以 `sslmode=verify-full` 连接；其他所有模式都会在任何连接尝试之前被拒绝，错误信息会指明模式和主机，表单路径、隧道路径和 URI 路径均如此。这些标志是布尔值：`true` 或 `false`（不区分大小写），任何其他值都会拒绝连接，错误信息会指明键和值（以前手工编辑成其他写法的配置文件会悄悄保持非严格模式，现在在桌面端同样会被拒绝）。门禁依据 PostgreSQL 客户端实际将要运行的内容做决定：构建出最终连接字符串后，用客户端自己的解析器解析它，除非客户端读出的 TLS 模式与门禁所放行的一致，否则拒绝连接。密码中的 `?` 或 `@`，或 URI 字段中的关键字字符串，会让自行拆分文本的门禁读到 `verify-full`，而客户端实际运行 `sslmode=disable`；因此在严格出站下，URI 字段只接受 `postgres://` 和 `postgresql://` URI，其中的 libpq 关键字字符串会被拒绝。唯一的例外是堡垒机回环：设置了 `egress_tunnel_loopback = "true"` 且数据库目标是堡垒机自身回环（`127.0.0.1`、`::1` 或 `localhost`）的 SSH 隧道配置文件会沿用其配置的 sslmode，因为 SSH 通道之后不再有未加密的网络跳。`ssh_host_key_pin = "SHA256:<指纹>"` 可选地固定堡垒机的主机密钥：SSH 隧道只连接出示完全相同密钥的堡垒机（带有匹配指纹的未知主机会作为显式决定被记录，其他任何密钥都会被拒绝），格式错误的指纹会拒绝连接并指明键名，未设置时由已记录的主机密钥决定，与桌面端一致。这些键以 `STRICT_EGRESS_TLS_SETTING`、`TUNNEL_LOOPBACK_EXCEPTION_SETTING` 和 `SSH_HOST_KEY_PIN_SETTING` 重新导出；桌面连接表单从不设置它们，因此不带这些键的配置文件保持桌面默认值。
 - TLS 证书文件：Connection Manager 中的根证书、客户端证书和客户端密钥字段，或 libpq URI 参数 `sslrootcert`、`sslcert` 和 `sslkey`（例如 `postgresql://user@host/db?sslmode=verify-full&sslrootcert=/path/ca.pem`）。在 `verify-ca` 和 `verify-full` 下，根证书会加入受信任的根；其他模式不校验证书链，会忽略它。除 `disable` 外，所有模式都会出示客户端证书和密钥以进行双向 TLS。文件为 PEM 格式，客户端密钥必须是 PKCS#8。文件不存在、不可读或无效，或只有客户端证书而没有对应密钥（或相反）时，连接会在任何连接尝试之前失败，错误信息会指明该文件。`sslmode=disable` 时这些文件会被忽略。
 - 通过 PostgreSQL 的取消令牌支持查询取消。取消针对的是请求时正在执行的查询；如果取消在该查询结束后才到达驱动，则不会发送。PostgreSQL 异步应用取消请求，因此在语句结束的瞬间发送的请求仍可能作用于下一条语句。
 - 结构化查询计划（`Connection::query_plan`）：对恰好一条语句运行 `EXPLAIN (FORMAT JSON)`，除非请求分析计划，否则不使用 `ANALYZE`，因此该语句不会被执行，并把计划树（操作、关系、索引、预估成本与行数、其他属性）映射到与驱动程序无关的计划模型。包含多条语句的查询或空查询会在发送任何内容之前被拒绝。

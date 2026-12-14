@@ -5,14 +5,18 @@
 //! run that is refused — that nothing was created: no socket in the development
 //! directory and no contact with `dbflux.db`.
 
+// The egress rules name the PostgreSQL driver's own setting keys.
+#[cfg(feature = "postgres")]
+mod egress;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use dbflux_ipc::daemon_socket::current_uid;
 
 use super::config::{
-    DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_CONNECTIONS_PER_UID, DaemonMode, DaemonSettings,
-    DaemonStartupError,
+    AutoUnlock, DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_CONNECTIONS_PER_UID, DaemonMode,
+    DaemonSettings, DaemonStartupError,
 };
 use super::{DaemonError, run};
 use crate::args::DaemonArgs;
@@ -41,7 +45,14 @@ impl ConfigFixture {
     }
 
     fn load(&self, body: &str) -> Result<DaemonSettings, DaemonStartupError> {
-        DaemonSettings::load(&self.write(body), &DaemonMode::SocketActivated)
+        // A daemon that is root is refused for its own reason; the
+        // configuration rules under test are about the identities the file
+        // names, so a runner that is root still validates as an ordinary one.
+        let daemon_uid = match current_uid() {
+            0 => 4_000_000,
+            uid => uid,
+        };
+        self.load_for(body, daemon_uid)
     }
 
     /// [`Self::load`] against a fixed daemon uid: the uid rules are about
@@ -67,9 +78,8 @@ fn config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
 /// A production configuration that also satisfies the operator socket's group
 /// requirement, for the tests that need a fully valid one.
 fn valid_config_with_agents(operator_uid: u32, agents: &[(u32, &str)]) -> String {
-    let mut body = format!(
-        "operator_uid = {operator_uid}\noperator_group = \"root\"\nagents_group = \"root\"\n\n"
-    );
+    let mut body =
+        format!("operator_uid = {operator_uid}\noperator_gid = 4243\nagents_group = \"root\"\n\n");
     for (uid, client_id) in agents {
         body.push_str(&agent(*uid, client_id));
     }
@@ -331,7 +341,7 @@ fn the_agent_group_is_pinned_as_a_name_or_a_gid() {
     let by_name = ConfigFixture::new();
     let settings = by_name
         .load(&format!(
-            "operator_uid = {operator}\noperator_group = \"root\"\nagents_group = \"root\"\n\n[[agents]]\nuid = {agent}\n\
+            "operator_uid = {operator}\noperator_gid = 4243\nagents_group = \"root\"\n\n[[agents]]\nuid = {agent}\n\
              client_id = \"agent\"\n"
         ))
         .expect("a group name pins the socket group");
@@ -499,7 +509,7 @@ fn the_operator_can_turn_hooks_on_explicitly() {
     let fixture = ConfigFixture::new();
     let daemon = current_uid();
     let body = format!(
-        "operator_uid = {}\noperator_group = \"root\"\nagents_group = \"root\"\n\n[limits]\nhooks = true\n\
+        "operator_uid = {}\noperator_gid = 4243\nagents_group = \"root\"\n\n[limits]\nhooks = true\n\
          max_connections_per_uid = 5\nidle_timeout_seconds = 60\n\n[[agents]]\nuid = {}\n\
          client_id = \"agent\"\n",
         other_uid(daemon),
@@ -585,6 +595,92 @@ fn the_store_path_is_configurable() {
     let settings = fixture.load(&body).expect("a valid configuration");
 
     assert_eq!(settings.store_path(), Path::new("/srv/dbflux/secrets.db"));
+}
+
+// ---------------------------------------------------------------------------
+// Auto-unlock is declared, never inferred (C9', F6)
+// ---------------------------------------------------------------------------
+
+fn valid_body_with(extra: &str) -> String {
+    format!(
+        "{extra}\n{}",
+        valid_config_with_agents(
+            other_uid(current_uid()),
+            &[(other_uid(other_uid(current_uid())), "a")],
+        )
+    )
+}
+
+#[test]
+fn auto_unlock_is_off_unless_the_configuration_declares_it() {
+    let fixture = ConfigFixture::new();
+
+    let settings = fixture
+        .load(&valid_body_with(""))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.auto_unlock(), None);
+}
+
+#[test]
+fn a_declared_physical_tpm_turns_auto_unlock_on() {
+    let fixture = ConfigFixture::new();
+
+    let settings = fixture
+        .load(&valid_body_with("auto_unlock = \"physical-tpm\""))
+        .expect("a valid configuration");
+
+    assert_eq!(settings.auto_unlock(), Some(AutoUnlock::PhysicalTpm));
+}
+
+#[test]
+fn an_auto_unlock_value_the_daemon_does_not_know_is_refused() {
+    let fixture = ConfigFixture::new();
+
+    // A vTPM counts as no TPM (C9'): there is no value that declares one.
+    let error = fixture
+        .load(&valid_body_with("auto_unlock = \"vtpm\""))
+        .expect_err("only a physical TPM is a declaration");
+
+    assert!(
+        matches!(&error, DaemonStartupError::UnknownAutoUnlock { value } if value == "vtpm"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("physical-tpm"), "{error}");
+}
+
+#[test]
+fn a_daemon_that_is_root_is_refused() {
+    let fixture = ConfigFixture::new();
+    let body = valid_config_with_agents(
+        other_uid(current_uid()),
+        &[(other_uid(other_uid(current_uid())), "a")],
+    );
+
+    let error = fixture
+        .load_for(&body, 0)
+        .expect_err("a root daemon proves nothing");
+
+    assert!(matches!(error, DaemonStartupError::DaemonIsRoot), "{error}");
+}
+
+#[test]
+fn the_agent_and_operator_sockets_may_not_share_a_group() {
+    let fixture = ConfigFixture::new();
+    let body = format!(
+        "operator_uid = {}\noperator_gid = 777\nagents_gid = 777\n\n{}",
+        other_uid(current_uid()),
+        agent(other_uid(other_uid(current_uid())), "a")
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("one group for both sockets is refused");
+
+    assert!(
+        matches!(error, DaemonStartupError::SharedSocketGroup { gid: 777 }),
+        "{error}"
+    );
 }
 
 // ---------------------------------------------------------------------------

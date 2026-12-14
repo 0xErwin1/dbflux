@@ -23,7 +23,6 @@ pub(super) struct DerivedKeys {
     pub entry_key: Zeroizing<[u8; 32]>,
 }
 
-/// Derives the subkeys for `passphrase` under the header's salt and parameters.
 pub(super) fn derive_keys(
     passphrase: &Passphrase,
     salt: &[u8; 16],
@@ -31,12 +30,15 @@ pub(super) fn derive_keys(
 ) -> Result<DerivedKeys, StoreError> {
     params.validate()?;
 
-    let argon_params =
-        Params::new(params.m_kib, params.t, params.p, Some(64)).map_err(|error| {
-            StoreError::Kdf {
-                reason: error.to_string(),
-            }
-        })?;
+    let argon_params = Params::new(
+        params.memory_kib,
+        params.time_cost,
+        params.parallelism,
+        Some(64),
+    )
+    .map_err(|error| StoreError::Kdf {
+        reason: error.to_string(),
+    })?;
     // Read before the params move into the Argon2 instance: it sizes the
     // workspace below.
     let block_count = argon_params.block_count();
@@ -49,7 +51,16 @@ pub(super) fn derive_keys(
     // hashes the crate owns, not this memory, so the daemon owns the blocks
     // itself and zeroes them on drop (C11): the tens of megabytes the
     // derivation touched do not outlive it as readable freed memory.
-    let mut workspace = Zeroizing::new(vec![Block::default(); block_count]);
+    // Reserved fallibly: `vec!` aborts the process when the allocator refuses
+    // the request, and a refusal must come back as a KDF error instead.
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(block_count)
+        .map_err(|error| StoreError::Kdf {
+            reason: format!("cannot reserve the key derivation workspace: {error}"),
+        })?;
+    blocks.resize(block_count, Block::default());
+    let mut workspace = Zeroizing::new(blocks);
     argon
         .hash_password_into_with_memory(
             passphrase.as_bytes(),
@@ -73,7 +84,6 @@ pub(super) fn derive_keys(
     })
 }
 
-/// Fills a fixed buffer from the operating system's randomness.
 pub(super) fn random_bytes<const N: usize>() -> Result<[u8; N], StoreError> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|error| StoreError::Entropy {

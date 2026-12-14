@@ -1,0 +1,334 @@
+//! The daemon's strict egress rules (C1', F3): which profiles are served and
+//! what each one is hardened with.
+
+use dbflux_core::{
+    ConnectionProfile, DbConfig, FormValues, SshAuthMethod, SshTunnelConfig, ValueRef,
+};
+
+use crate::daemon::egress::{check_available, harden_profile};
+
+const STRICT_KEY: &str = dbflux_driver_postgres::driver::STRICT_EGRESS_TLS_SETTING;
+const EXCEPTION_KEY: &str = dbflux_driver_postgres::driver::TUNNEL_LOOPBACK_EXCEPTION_SETTING;
+
+fn postgres(host: &str) -> ConnectionProfile {
+    ConnectionProfile::new(
+        "pg",
+        DbConfig::Postgres {
+            use_uri: false,
+            uri: None,
+            host: host.to_string(),
+            port: 5432,
+            user: "app".to_string(),
+            database: "app".to_string(),
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+        },
+    )
+}
+
+fn tunnel() -> SshTunnelConfig {
+    SshTunnelConfig {
+        host: "bastion.example.com".to_string(),
+        port: 22,
+        user: "op".to_string(),
+        auth_method: SshAuthMethod::Password,
+        ssh_config_host: None,
+    }
+}
+
+/// A Redis profile: a driver with no strict gate.
+fn redis(host: &str, through_tunnel: bool, exception: bool) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new(
+        "cache",
+        DbConfig::Redis {
+            use_uri: false,
+            uri: None,
+            host: host.to_string(),
+            port: 6379,
+            user: None,
+            database: None,
+            tls: false,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: through_tunnel.then(tunnel),
+            ssh_tunnel_profile_id: None,
+            topology: None,
+            sentinel_master_name: None,
+            additional_nodes: None,
+        },
+    );
+    if exception {
+        profile.connection_settings = Some(FormValues::from([(
+            EXCEPTION_KEY.to_string(),
+            "true".to_string(),
+        )]));
+    }
+    profile
+}
+
+#[test]
+fn a_postgres_profile_is_hardened_with_the_drivers_own_strict_setting() {
+    let mut profile = postgres("db.example.com");
+    harden_profile(&mut profile).expect("a postgres profile is served");
+
+    let settings = profile.connection_settings.as_ref().expect("settings");
+    assert_eq!(settings.get(STRICT_KEY).map(String::as_str), Some("true"));
+}
+
+#[test]
+fn a_profile_that_switched_the_gate_off_is_hardened_anyway() {
+    let mut profile = postgres("db.example.com");
+    profile.connection_settings = Some(FormValues::from([(
+        STRICT_KEY.to_string(),
+        "false".to_string(),
+    )]));
+
+    harden_profile(&mut profile).expect("a postgres profile is served");
+
+    assert_eq!(
+        profile
+            .connection_settings
+            .as_ref()
+            .and_then(|settings| settings.get(STRICT_KEY))
+            .map(String::as_str),
+        Some("true"),
+        "the daemon's gate is not the profile's to turn off"
+    );
+}
+
+#[test]
+fn a_driver_without_a_strict_gate_is_refused_naming_the_driver() {
+    let mut profile = redis("cache.example.com", false, false);
+    let refusal = harden_profile(&mut profile).expect_err("redis has no strict gate");
+
+    let message = refusal.to_string();
+    assert!(message.contains("'redis'"), "{message}");
+    assert!(
+        message.contains("postgres"),
+        "names what is served: {message}"
+    );
+}
+
+#[test]
+fn the_bastion_loopback_exception_is_taken_only_when_requested_and_shaped_for_it() {
+    // Requested, through a tunnel, to the bastion's own loopback: allowed.
+    for host in ["127.0.0.1", "::1", "localhost", "LOCALHOST"] {
+        assert!(
+            check_available(&mongodb(host, false, None)).is_ok(),
+            "{host} through a tunnel with the flag is the exception"
+        );
+    }
+
+    // Each missing part leaves the refusal in force, starting from the
+    // fixture that is accepted and changing only that part.
+    let mut without_flag = mongodb("127.0.0.1", false, None);
+    without_flag.connection_settings = None;
+    assert!(
+        check_available(&without_flag).is_err(),
+        "no flag: never taken by accident"
+    );
+
+    let mut without_tunnel = mongodb("127.0.0.1", false, None);
+    if let DbConfig::MongoDB { ssh_tunnel, .. } = &mut without_tunnel.config {
+        *ssh_tunnel = None;
+    }
+    assert!(
+        check_available(&without_tunnel).is_err(),
+        "no tunnel: the loopback would be the daemon's own"
+    );
+
+    assert!(
+        check_available(&mongodb("docs.example.com", false, None)).is_err(),
+        "a target past the bastion is a network hop"
+    );
+
+    let mut flag_not_true = mongodb("127.0.0.1", false, None);
+    flag_not_true.connection_settings = Some(FormValues::from([(
+        EXCEPTION_KEY.to_string(),
+        "false".to_string(),
+    )]));
+    assert!(
+        check_available(&flag_not_true).is_err(),
+        "only 'true' requests the exception"
+    );
+
+    // Redis stays refused whatever it sets.
+    assert!(check_available(&redis("127.0.0.1", true, true)).is_err());
+}
+
+#[test]
+fn the_loopback_exception_is_refused_when_value_resolution_can_replace_the_host() {
+    let mut profile = mongodb("127.0.0.1", false, None);
+    assert!(check_available(&profile).is_ok());
+
+    profile
+        .value_refs
+        .insert("host".to_string(), ValueRef::literal("docs.example.com"));
+
+    assert!(
+        check_available(&profile).is_err(),
+        "the host the driver dials is not the one the profile names"
+    );
+}
+
+#[test]
+fn a_value_ref_that_leaves_the_host_alone_keeps_the_exception() {
+    let mut profile = mongodb("127.0.0.1", false, None);
+    profile
+        .value_refs
+        .insert("user".to_string(), ValueRef::literal("app"));
+
+    assert!(check_available(&profile).is_ok());
+}
+
+#[test]
+fn a_strict_gated_driver_never_keeps_the_drivers_own_loopback_waiver() {
+    let mut profile = postgres("127.0.0.1");
+    if let DbConfig::Postgres { ssh_tunnel, .. } = &mut profile.config {
+        *ssh_tunnel = Some(tunnel());
+    }
+    profile.connection_settings = Some(FormValues::from([(
+        EXCEPTION_KEY.to_string(),
+        "true".to_string(),
+    )]));
+
+    harden_profile(&mut profile).expect("a postgres profile is served");
+
+    let settings = profile.connection_settings.as_ref().expect("settings");
+    assert_eq!(settings.get(STRICT_KEY).map(String::as_str), Some("true"));
+    assert_eq!(
+        settings.get(EXCEPTION_KEY),
+        None,
+        "the daemon's exception is for drivers without a gate; the gate's own waiver is off"
+    );
+}
+
+#[test]
+fn the_loopback_exception_is_refused_for_a_topology_that_dials_other_nodes() {
+    for topology in ["cluster", "sentinel"] {
+        let mut profile = redis("127.0.0.1", true, true);
+        if let DbConfig::Redis {
+            topology: t,
+            additional_nodes,
+            ..
+        } = &mut profile.config
+        {
+            *t = Some(topology.to_string());
+            *additional_nodes = Some("evil.example.com:6379".to_string());
+        }
+        assert!(check_available(&profile).is_err(), "{topology}");
+    }
+
+    // Extra nodes alone, or a topology alone, are enough to refuse.
+    let mut nodes_only = redis("127.0.0.1", true, true);
+    if let DbConfig::Redis {
+        additional_nodes, ..
+    } = &mut nodes_only.config
+    {
+        *additional_nodes = Some("evil.example.com:6379".to_string());
+    }
+    assert!(check_available(&nodes_only).is_err());
+
+    let mut by_uri = redis("127.0.0.1", true, true);
+    if let DbConfig::Redis { use_uri, uri, .. } = &mut by_uri.config {
+        *use_uri = true;
+        *uri = Some("redis://127.0.0.1:6379".to_string());
+    }
+    assert!(check_available(&by_uri).is_err(), "a URI can name any host");
+}
+
+fn mongodb(host: &str, use_uri: bool, uri: Option<&str>) -> ConnectionProfile {
+    let mut profile = ConnectionProfile::new(
+        "docs",
+        DbConfig::MongoDB {
+            use_uri,
+            uri: uri.map(str::to_string),
+            host: host.to_string(),
+            port: 27017,
+            user: None,
+            database: None,
+            auth_database: None,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: Some(tunnel()),
+            ssh_tunnel_profile_id: None,
+        },
+    );
+    profile.connection_settings = Some(FormValues::from([(
+        EXCEPTION_KEY.to_string(),
+        "true".to_string(),
+    )]));
+    profile
+}
+
+#[test]
+fn the_loopback_exception_is_refused_for_mongodb_uris_and_host_lists() {
+    assert!(check_available(&mongodb("127.0.0.1", false, None)).is_ok());
+    for uri in [
+        "mongodb://127.0.0.1:27017,evil.example.com:27017/?replicaSet=rs0",
+        "mongodb+srv://cluster.example.com/db",
+        "mongodb://127.0.0.1:27017",
+    ] {
+        assert!(
+            check_available(&mongodb("127.0.0.1", true, Some(uri))).is_err(),
+            "{uri}"
+        );
+    }
+    assert!(
+        check_available(&mongodb("127.0.0.1,evil.example.com", false, None)).is_err(),
+        "a host list in the host field"
+    );
+}
+
+#[test]
+fn the_loopback_exception_is_refused_for_a_uri_that_can_name_other_hosts() {
+    let mut profile = redis("127.0.0.1", true, true);
+    profile.config = DbConfig::SqlServer {
+        use_uri: true,
+        uri: Some("sqlserver://127.0.0.1;failoverPartner=evil.example.com".to_string()),
+        host: "127.0.0.1".to_string(),
+        port: 1433,
+        user: "sa".to_string(),
+        database: None,
+        instance: None,
+        ssl_mode: None,
+        trust_server_certificate: false,
+        ssl_root_cert_path: None,
+        ssh_tunnel: Some(tunnel()),
+        ssh_tunnel_profile_id: None,
+    };
+    assert!(check_available(&profile).is_err());
+}
+
+#[test]
+fn redis_is_never_eligible_for_the_loopback_exception() {
+    // The tunnelled connect probes the server's topology and, on a cluster,
+    // dials the node addresses the server advertises, outside the tunnel; the
+    // profile cannot prove what the server will advertise.
+    for topology in [None, Some("standalone"), Some("cluster"), Some("sentinel")] {
+        let mut profile = redis("127.0.0.1", true, true);
+        if let DbConfig::Redis { topology: t, .. } = &mut profile.config {
+            *t = topology.map(str::to_string);
+        }
+        assert!(check_available(&profile).is_err(), "{topology:?}");
+    }
+}
+
+#[test]
+fn a_redis_topology_alone_refuses_the_loopback_exception() {
+    for topology in ["cluster", "sentinel"] {
+        let mut profile = redis("127.0.0.1", true, true);
+        if let DbConfig::Redis { topology: t, .. } = &mut profile.config {
+            *t = Some(topology.to_string());
+        }
+        assert!(check_available(&profile).is_err(), "{topology}");
+    }
+}
