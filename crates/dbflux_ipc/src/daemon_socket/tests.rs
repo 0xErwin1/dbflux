@@ -2058,3 +2058,22 @@ fn a_durable_copy_reply_has_no_warning_field_and_an_old_reply_still_parses() {
     .expect("serialize the reply");
     assert_eq!(warned["warning"], "may not survive a crash");
 }
+
+#[test]
+fn an_old_client_enum_ignores_the_copy_warning() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldReply {
+        ProfileCopied { profile_id: String },
+    }
+
+    let warned = serde_json::to_string(&OperatorReply::ProfileCopied {
+        profile_id: "p-1".to_string(),
+        warning: Some("may not survive a crash".to_string()),
+    })
+    .expect("serialize the reply");
+
+    let old: OldReply = serde_json::from_str(&warned).expect("an old client parses a new reply");
+    let OldReply::ProfileCopied { profile_id } = old;
+    assert_eq!(profile_id, "p-1");
+}

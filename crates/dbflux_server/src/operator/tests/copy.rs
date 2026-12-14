@@ -165,7 +165,7 @@ fn a_sent_secret_wins_over_the_literal_password() {
 }
 
 #[test]
-fn an_ssh_config_alias_is_refused_without_a_pinned_key() {
+fn an_ssh_config_alias_is_refused_even_without_a_pin_to_check() {
     let mut profile = postgres_profile();
     if let DbConfig::Postgres { ssh_tunnel, .. } = &mut profile.config {
         let mut config = tunnel();
@@ -235,12 +235,13 @@ fn a_pin_beside_the_profile_that_disagrees_with_the_setting_is_refused() {
     let mut profile = tunnelled_profile();
     profile.connection_settings = Some(dbflux_core::FormValues::from([(
         PIN_KEY.to_string(),
-        "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+        format!("SHA256:{}A", "B".repeat(42)),
     )]));
 
     let reason = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
         .expect_err("two different pins for one tunnel are refused");
 
+    assert!(reason.contains("two different"), "{reason}");
     assert!(reason.contains(PIN_KEY), "{reason}");
 }
 
@@ -261,6 +262,11 @@ fn a_malformed_pin_is_refused_naming_the_key() {
     let reason = normalize_copied_profile(tunnelled_profile(), vec![], Some("AAAAC3Nza..."))
         .expect_err("a malformed pin beside the profile is refused");
     assert!(reason.contains("AAAAC3Nza..."), "{reason}");
+    assert!(reason.contains("bastion_host_key"), "{reason}");
+    assert!(
+        !reason.contains("connection setting"),
+        "a frame field is not a connection setting: {reason}"
+    );
 }
 
 #[test]
@@ -537,4 +543,137 @@ fn a_pin_for_a_driver_that_does_not_enforce_it_is_refused() {
         .expect_err("a pin nothing enforces is refused, not carried");
 
     assert!(reason.contains("does not enforce"), "{reason}");
+}
+
+fn redis_profile(through_tunnel: bool) -> ConnectionProfile {
+    ConnectionProfile::new(
+        "cache",
+        DbConfig::Redis {
+            use_uri: false,
+            uri: None,
+            host: "cache.example.com".to_string(),
+            port: 6379,
+            user: None,
+            database: None,
+            tls: false,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: through_tunnel.then(tunnel),
+            ssh_tunnel_profile_id: None,
+            topology: None,
+            sentinel_master_name: None,
+            additional_nodes: None,
+        },
+    )
+}
+
+fn with_pin_setting(mut profile: ConnectionProfile, pin: &str) -> ConnectionProfile {
+    profile.connection_settings = Some(dbflux_core::FormValues::from([(
+        PIN_KEY.to_string(),
+        pin.to_string(),
+    )]));
+    profile
+}
+
+#[test]
+fn a_pin_in_the_setting_of_a_driver_that_does_not_enforce_it_is_refused() {
+    let profile = with_pin_setting(redis_profile(true), VALID_PIN);
+
+    let reason = normalize_copied_profile(profile, vec![], None)
+        .expect_err("a pin nothing enforces is refused, whichever way it arrives");
+
+    assert!(reason.contains("does not enforce"), "{reason}");
+}
+
+#[test]
+fn a_garbage_pin_without_a_tunnel_is_refused_for_every_driver() {
+    let profile = with_pin_setting(redis_profile(false), "garbage");
+
+    let reason = normalize_copied_profile(profile, vec![], None)
+        .expect_err("a pin with nothing to bind to is refused");
+
+    assert!(reason.contains("no SSH tunnel"), "{reason}");
+}
+
+#[test]
+fn a_mongodb_profile_with_a_pin_setting_is_refused_as_documented() {
+    let mut profile = ConnectionProfile::new(
+        "docs",
+        DbConfig::MongoDB {
+            use_uri: false,
+            uri: None,
+            host: "127.0.0.1".to_string(),
+            port: 27017,
+            user: None,
+            database: None,
+            auth_database: None,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: Some(tunnel()),
+            ssh_tunnel_profile_id: None,
+        },
+    );
+    profile.connection_settings = Some(dbflux_core::FormValues::from([
+        (PIN_KEY.to_string(), VALID_PIN.to_string()),
+        (
+            dbflux_driver_postgres::driver::TUNNEL_LOOPBACK_EXCEPTION_SETTING.to_string(),
+            "true".to_string(),
+        ),
+    ]));
+
+    let reason = normalize_copied_profile(profile, vec![], None)
+        .expect_err("nothing enforces a pin on this driver, so it is refused");
+
+    assert!(reason.contains("does not enforce"), "{reason}");
+}
+
+#[test]
+fn the_same_pin_in_two_spellings_is_one_pin() {
+    let profile = with_pin_setting(
+        tunnelled_profile(),
+        &format!("  {}  ", VALID_PIN.replacen("SHA256", "sha256", 1)),
+    );
+
+    let normalized = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
+        .expect("two spellings of one pin do not contradict");
+
+    assert_eq!(pin_of(&normalized.profile), Some(VALID_PIN));
+}
+
+#[test]
+fn a_padded_or_wrong_length_pin_is_refused() {
+    let wrong_length = format!("SHA256:{}", "A".repeat(44));
+    let padded = format!("{VALID_PIN}=");
+    for malformed in [padded.as_str(), wrong_length.as_str()] {
+        let profile = with_pin_setting(tunnelled_profile(), malformed);
+        normalize_copied_profile(profile, vec![], None)
+            .expect_err("a pin that is not a canonical 32-byte digest is refused");
+        normalize_copied_profile(tunnelled_profile(), vec![], Some(malformed))
+            .expect_err("the same holds beside the profile");
+    }
+}
+
+#[test]
+fn a_copied_pin_survives_the_daemons_hardening() {
+    let normalized = normalize_copied_profile(tunnelled_profile(), vec![], Some(VALID_PIN))
+        .expect("a valid pin is carried");
+    let mut profile = normalized.profile;
+
+    crate::daemon::egress::harden_profile(&mut profile).expect("a postgres profile is served");
+
+    assert_eq!(pin_of(&profile), Some(VALID_PIN));
+}
+
+#[test]
+fn the_shared_pin_key_is_the_one_the_drivers_read() {
+    assert_eq!(crate::daemon::egress::HOST_KEY_PIN_SETTING, PIN_KEY);
+    #[cfg(feature = "mysql")]
+    assert_eq!(
+        crate::daemon::egress::HOST_KEY_PIN_SETTING,
+        dbflux_driver_mysql::driver::SSH_HOST_KEY_PIN_SETTING
+    );
 }

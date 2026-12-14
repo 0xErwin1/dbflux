@@ -178,3 +178,19 @@ fn the_channel_s_own_refusal_messages_reach_the_audit_row() {
         Some("profile 'guarded' is read-only; the channel refuses")
     );
 }
+
+#[test]
+fn a_copy_that_is_not_durable_is_a_warning_event_and_a_durable_one_is_info() {
+    use dbflux_core::observability::types::EventSeverity;
+
+    let durable = copy_event(1000, "src", "new", "db", 2, None);
+    assert_eq!(durable.level, EventSeverity::Info);
+
+    let not_durable = copy_event(1000, "src", "new", "db", 2, Some("sync failed"));
+    assert_eq!(not_durable.level, EventSeverity::Warn);
+    assert!(
+        not_durable.summary.contains("not durable"),
+        "{}",
+        not_durable.summary
+    );
+}

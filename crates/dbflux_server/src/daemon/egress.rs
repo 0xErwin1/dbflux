@@ -59,6 +59,11 @@ pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
     }
 }
 
+/// The connection setting every driver reads a pinned bastion host key from,
+/// whether or not its connect path enforces it. A pin under this key on a
+/// driver that does not enforce it must be seen, so it can be refused.
+pub(crate) const HOST_KEY_PIN_SETTING: &str = "ssh_host_key_pin";
+
 /// The setting that explicitly requests the bastion-loopback exception. The
 /// drivers share one key; the first driver this build has names it.
 fn loopback_exception_setting() -> Option<&'static str> {

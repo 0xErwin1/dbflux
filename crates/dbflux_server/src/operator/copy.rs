@@ -39,7 +39,7 @@ use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
 
 use dbflux_ssh::parse_host_key_pin;
 
-use crate::daemon::egress::host_key_pin_setting_of;
+use crate::daemon::egress::{HOST_KEY_PIN_SETTING, host_key_pin_setting_of};
 use crate::store::STORE_PROVIDER_ID;
 
 /// The copy frame's field that carries a pin beside the profile, as a refusal
@@ -271,14 +271,14 @@ fn validate_tunnel(
     Ok(())
 }
 
-/// The pin the profile's connection settings carry under the key its driver
-/// reads, whatever its value.
+/// The pin the profile's connection settings carry under the shared pin key,
+/// whatever its value and whatever driver the profile uses: a driver that
+/// does not enforce pins must still have its pin seen, to be refused.
 fn setting_pin(profile: &ConnectionProfile) -> Option<&str> {
-    let key = host_key_pin_setting_of(&profile.driver_id())?;
     profile
         .connection_settings
         .as_ref()
-        .and_then(|settings| settings.get(key))
+        .and_then(|settings| settings.get(HOST_KEY_PIN_SETTING))
         .map(String::as_str)
 }
 
@@ -307,9 +307,17 @@ fn carry_host_key_pin(
         .transpose()
         .map_err(|error| error.to_string())?;
     let beside = bastion_host_key
-        .map(|value| parse_host_key_pin(BASTION_HOST_KEY_FIELD, value))
-        .transpose()
-        .map_err(|error| error.to_string())?;
+        .map(|value| {
+            parse_host_key_pin(BASTION_HOST_KEY_FIELD, value).map_err(|error| {
+                format!(
+                    "the copy field '{BASTION_HOST_KEY_FIELD}' must be an SSH host-key \
+                     fingerprint in the form SHA256:<43 base64 characters>, as printed by \
+                     `ssh-keygen -lf`, but it is '{}'",
+                    error.value
+                )
+            })
+        })
+        .transpose()?;
     let pin = match (from_settings, beside) {
         (Some(left), Some(right)) if left != right => {
             return Err(format!(
