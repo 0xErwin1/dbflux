@@ -39,7 +39,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// Put the editor's accessibility node on `frame`: its role, label, placeholder,
-    /// developer ID, value, text runs and the Focus and SetValue actions.
+    /// developer ID, expanded state, value, text runs and the Focus and SetValue actions.
     ///
     /// The ID given to the frame then names the one node that carries the text input,
     /// with the frame's bounds. The editor must have been told so with
@@ -74,6 +74,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         if let Some(id) = accessibility.accessibility_id() {
             frame = frame.accessibility_id(id.clone());
+        }
+        if let Some(expanded) = accessibility.expanded() {
+            frame = frame.aria_expanded(expanded);
         }
         if let Some(text) = exposed_text {
             frame = frame.aria_value(text);

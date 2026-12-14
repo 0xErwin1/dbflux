@@ -1,6 +1,6 @@
 //! A cached view that replays its previous output keeps the accessibility nodes it recorded
 //! when it last rendered. Run with
-//! `cargo test --manifest-path vendor/gpui-pre/Cargo.toml --features test-support --test replayed_view_accessibility`.
+//! `cargo test --manifest-path vendor/gpui/Cargo.toml --features test-support --test replayed_view_accessibility`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

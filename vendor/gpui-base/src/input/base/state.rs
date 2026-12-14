@@ -7119,6 +7119,56 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn a_frame_hosted_combo_box_projects_the_expanded_state(cx: &mut TestAppContext) {
+        struct Host {
+            state: gpui::Entity<crate::input::InputState>,
+        }
+
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl gpui::IntoElement {
+                InputBaseState::frame_semantics(
+                    &self.state,
+                    crate::InputBase::new("fruit-frame"),
+                    window,
+                    cx,
+                )
+            }
+        }
+
+        cx.update(crate::init);
+        let (host, cx) = cx.add_window_view(|window, cx| Host {
+            state: cx.new(|cx| crate::input::InputState::new(window, cx)),
+        });
+        let state = host.read_with(cx, |host, _| host.state.clone());
+        for expanded in [Some(true), Some(false), None] {
+            cx.update(|window, cx| {
+                state.update(cx, |state, cx| {
+                    state.set_accessibility(
+                        InputAccessibility::new(Some(gpui::Role::ComboBox))
+                            .with_label(Some("Fruit".into()))
+                            .with_frame_host(true)
+                            .with_expanded(expanded),
+                    );
+                    cx.notify();
+                });
+                host.update(cx, |_, cx| cx.notify());
+                window.draw(cx).clear(cx);
+                let frame = crate::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.role() == Some(gpui::Role::ComboBox))
+                    .expect("the frame carries the combo box node");
+                assert_eq!(frame.label(), Some("Fruit"));
+                assert_eq!(frame.expanded(), expanded);
+            });
+        }
+    }
+
     #[gpui::test]
     fn accessibility_set_value_preserves_exact_editor_text(cx: &mut TestAppContext) {
         cx.update(crate::init);

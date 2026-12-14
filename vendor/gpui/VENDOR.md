@@ -228,7 +228,7 @@ before. `can_drop` is shared between the two listeners, so `Interactivity::can_d
 is an `Rc`.
 
 The behaviour is covered by `linux::external_drop_tests` in the Linux platform crate
-(`vendor/gpui-pre-linux`, being renamed with the platform crates in T7), because this crate's own test suite does not build
+(`vendor/gpui-platform-linux`), because this crate's own test suite does not build
 outside Zed's tree.
 
 ### Background system fonts

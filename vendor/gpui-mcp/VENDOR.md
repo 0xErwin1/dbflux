@@ -19,15 +19,15 @@ screenshots. `docs/UI_AUTOMATION.md` describes how to use them.
 Upstream's `gpui-mcp-html` and `gpui-view-transitions` crates, its `examples/`, its own
 patched GPUI copies under `vendor/` and its `xtask` are not vendored. DBFlux does not use
 the HTML live-document preview or view transitions, the examples are separate GPUI
-applications, and DBFlux carries its own patched gpui-pre in `vendor/gpui-pre`.
+applications, and DBFlux carries its own patched gpui in `vendor/gpui`.
 
 ## Why vendor
 
-The bridge is written against the frame-observer hooks that `vendor/gpui-pre` carries as
-`frame-observer.patch` (see `vendor/gpui-pre/VENDOR.md`). No published crate provides it,
+The bridge is written against the frame-observer hooks that `vendor/gpui` carries as
+`frame-observer.patch` (see `vendor/gpui/VENDOR.md`). No published crate provides it,
 and a git dependency on the upstream repository would put `main` on a personal git source
 and pull in its own patched copy of Zed's gpui. Vendoring builds the crates against
-DBFlux's own `gpui` (`gpui-pre` 0.3.16 with its local patches applied), so the app links one
+DBFlux's own `gpui` (the official `gpui` 0.3.0 with its local patches applied), so the app links one
 gpui. The server and capture crates come from the same commit so the server speaks the
 bridge's exact protocol version.
 
@@ -35,7 +35,7 @@ bridge's exact protocol version.
 
 - Repository: `https://github.com/themixednuts/gpui-mcp`
 - Commit: `eb248ccf43847797b9067c47eeef1dd188dc03a6` (2026-10-09), vendored on 2026-10-31.
-  `vendor/gpui-pre/frame-observer.patch` is taken from the same commit, so the bridge and the
+  `vendor/gpui/frame-observer.patch` is taken from the same commit, so the bridge and the
   gpui hooks it calls come from one upstream snapshot. It is the commit ReqFlux pins, so both
   applications speak protocol version 14.
 - Previous commit: `7b834c1705cb3353650dfc681f29eaa29e4cf308` (2026-09-22, protocol 12). See
@@ -70,8 +70,9 @@ source and are described in [Text input automation](#text-input-automation),
   feature: `zed` (its default, Zed's gpui from git), `gpui-pre` and `gpui-ce`, each an
   optional dependency the source renames to `gpui`. The patch keeps only `gpui-pre`, makes it
   the default, and points `gpui_pre` at the root `gpui_pre` workspace entry, which is
-  `gpui-pre` `=0.3.16` like the root `gpui` entry and resolves to `vendor/gpui-pre` through
-  `[patch.crates-io]`. The `zed` and `gpui-ce` dependencies are dropped because Cargo locks
+  the `gpui` package `=0.3.0` like the root `gpui` entry and resolves to `vendor/gpui` through
+  `[patch.crates-io]`. The feature keeps upstream's `gpui-pre` name even though the crate
+  behind it is now the official `gpui`. The `zed` and `gpui-ce` dependencies are dropped because Cargo locks
   every optional dependency, so declaring them would put Zed's git tree and gpui-ce in
   DBFlux's `Cargo.lock`. The source still names them in its `cfg` checks, so the manifest
   declares them as expected `cfg` values for `unexpected_cfgs`; asking for either feature
@@ -97,7 +98,7 @@ source and are described in [Text input automation](#text-input-automation),
 `text-input-automation.patch` was written for DBFlux against this directory with
 `dbflux-port.patch` applied, and has no upstream counterpart. It depends on
 `Window::set_observed_element_value` and `Window::has_input_handler`, which
-`vendor/gpui-pre/text-input-automation.patch` adds. Five files, 432 diff lines.
+`vendor/gpui/text-input-automation.patch` adds. Five files, 432 diff lines.
 
 A text input rendered by gpui-component is addressed by the element id of its `Input` frame,
 whose focus handle is not the one the platform input handler belongs to. Upstream's
@@ -119,7 +120,7 @@ input it finds no handler; and the frame has no click listener, so `click_elemen
 ### Screenshot freshness
 
 `screenshot-freshness.patch` was written for DBFlux against this directory with the first two
-patches applied, and has no upstream counterpart. It needs no change to `vendor/gpui-pre`.
+patches applied, and has no upstream counterpart. It needs no change to `vendor/gpui`.
 Six files, 1167 diff lines.
 
 Upstream settles a screenshot on a completed frame. GPUI reports that from inside
@@ -156,7 +157,7 @@ could show the previous frame.
 
 `text-input-read-only-focus.patch` was written for DBFlux against this directory with the first
 three patches applied, and has no upstream counterpart. It acts on the read-only state that
-`aria_read_only` and `vendor/gpui-pre/read-only-accessibility.patch` set on AccessKit nodes.
+`aria_read_only` and `vendor/gpui/read-only-accessibility.patch` set on AccessKit nodes.
 Three files, 308 diff lines.
 
 Upstream reports that state itself since `eb248ccf`: `NodeState::read_only` is an
@@ -169,14 +170,14 @@ and focused to select and copy its text.
 - `gpui-mcp-server`: `set_text`, and `set_value` on text inputs, fail with "element ... is
   read-only and does not accept a new value" on a node that reports `read_only: Some(true)`,
   before any operation reaches the bridge. The app refuses the same write on its own (see
-  `vendor/gpui-pre/VENDOR.md`), so the bridge's `SetValue` now reports "semantic node is
+  `vendor/gpui/VENDOR.md`), so the bridge's `SetValue` now reports "semantic node is
   read-only or has no accessibility value handler" when `set_observed_element_value` fails.
 - `gpui-mcp-server`: `focus_element` on a node with the `SetText` action clicks it instead of
   sending `Focus`, the way `click_element` does, and settles after the click. `Focus` on a
   gpui-component input focused its frame, whose focus handle does not own the text input
   handler, so `type_text` failed after it. Other nodes keep `Focus`. Since `eb248ccf`,
   `Focus` runs the node's AccessKit `Focus` listener first, which reaches the editor (see
-  `vendor/gpui-pre/VENDOR.md`); the click stays because it also places the caret and does
+  `vendor/gpui/VENDOR.md`); the click stays because it also places the caret and does
   not depend on the control registering that listener.
 - `gpui-mcp-server`: `click_element`, `double_click_element` and `focus_element` click a node
   with the `SetText` action at a third of its width from the left edge, at most 40 logical
@@ -184,6 +185,13 @@ and focused to select and copy its text.
   center can land on a trailing clear or show-password button. The 40 pixel cap clears the
   left padding and a leading icon, which belong to the input frame: a click there focuses the
   frame, not the editor. Other nodes are still clicked at their center.
+
+### Move to gpui 0.3.0
+
+The official `gpui` 0.3.0 (zed-industries/gpui) replaced gpui-pre 0.3.16 under the same
+`gpui_pre` workspace alias. Its API is the one `gpui-0.3.16-port.patch` targets, so the move
+needed no new port patch and no source change here: the bridge, server and capture crates
+build and their tests pass against `vendor/gpui` unchanged.
 
 ### Port to gpui-pre 0.3.16
 
@@ -299,7 +307,7 @@ to `.get()` would be a refactor of upstream code for no behavior change:
   index guarded by a `len() == 4` check.
 
 Upstream code is exempt from the AGENTS.md rule against `let _ =` on fallible
-expressions, as `vendor/gpui-pre` is. The sites stay as upstream wrote them so the vendored
+expressions, as `vendor/gpui` is. The sites stay as upstream wrote them so the vendored
 source remains a byte-identical copy. DBFlux-authored code, including the code that
 installs the bridge, still follows AGENTS.md.
 
@@ -345,8 +353,8 @@ vendor/gpui-mcp/refresh.sh <full commit SHA>
 The script downloads that commit, rebuilds `crates/` and `LICENSE` from it and re-applies
 `dbflux-port.patch`, `text-input-automation.patch`, `screenshot-freshness.patch`,
 `text-input-read-only-focus.patch` and then `gpui-0.3.16-port.patch`, leaving a `<file>.<patch>.rej` file next to any hunk that
-no longer applies, for example `src/service.rs.screenshot-freshness.rej`. Refresh `vendor/gpui-pre/frame-observer.patch` from the same commit first (see
-`vendor/gpui-pre/VENDOR.md`); the bridge calls the hooks that patch adds.
+no longer applies, for example `src/service.rs.screenshot-freshness.rej`. Refresh `vendor/gpui/frame-observer.patch` from the same commit first (see
+`vendor/gpui/VENDOR.md`); the bridge calls the hooks that patch adds.
 
 Afterwards, update the commit in this file and re-check:
 
