@@ -401,6 +401,19 @@ pub(super) enum LanguageBinding {
 /// Groups the `InputState` entity and its subscription together with the fields
 /// that track editor-lifecycle concerns: content dirtiness, file path, language,
 /// and the incremental diagnostic refresh debounce.
+/// What a document's completion provider was built for; a provider is kept
+/// across `sync_editor_language` calls while this stays the same.
+#[derive(PartialEq)]
+pub(super) struct CompletionProviderKey {
+    pub(super) query_language: QueryLanguage,
+    pub(super) connection_id: Option<Uuid>,
+    /// The connection manager's session generation for the profile, which
+    /// changes on every connect.
+    pub(super) session_generation: Option<u64>,
+    pub(super) database: Option<String>,
+    pub(super) schema: Option<String>,
+}
+
 pub(super) struct EditorState {
     pub(super) input_state: Entity<GpuiEditorState>,
     pub(super) _input_subscriptions: Vec<Subscription>,
@@ -447,6 +460,9 @@ pub(super) struct EditorState {
     /// `cached_supports_connection_context` whenever the effective language can
     /// change (construction, connection change, query-mode switch).
     pub(super) cached_effective_language: QueryLanguage,
+    /// The completion provider installed by `sync_editor_language` and the
+    /// inputs it was built from; `None` until the first sync.
+    pub(super) completion_provider: Option<(CompletionProviderKey, Rc<QueryCompletionProvider>)>,
     /// Byte ranges of the buffer's statements from the language's statement
     /// splitter, refreshed on every edit. `None` when the language has no
     /// splitter, which also hides the statement gutter.
@@ -1238,6 +1254,7 @@ impl CodeDocument {
                 completion_query_generation,
                 last_completion_generation: 0,
                 cached_effective_language: query_language.clone(),
+                completion_provider: None,
                 language_binding,
                 query_language,
                 statement_ranges: None,

@@ -22,6 +22,20 @@ const RANK_PRIMARY: u8 = 0;
 const RANK_SECONDARY: u8 = 1;
 const RANK_KEYWORD: u8 = 2;
 
+/// What the SQL catalog of a document was built from: the connection
+/// manager's catalog generation, the connection and the database completion
+/// scoped to. The generation advances on every mutable access to a connected
+/// profile, so an equal key means no schema metadata can have changed.
+#[derive(Clone, PartialEq, Eq)]
+struct CatalogKey {
+    generation: u64,
+    connection_id: Uuid,
+    effective_database: Option<String>,
+}
+
+/// Catalog key and statement tables of a table-details prefetch check.
+type LastPrefetch = (CatalogKey, Vec<dbflux_core::QueryTableRef>);
+
 /// `(database, schema, table)` fetch key for a table-details prefetch.
 type PrefetchKey = (String, Option<String>, String);
 
@@ -52,6 +66,12 @@ pub(crate) struct QueryCompletionProvider {
     /// `None` for editors that do not expand snippets.
     snippets: Option<SnippetOffers>,
     snippet_warnings: Rc<SnippetWarnings>,
+    /// The last catalog built and the key of the sources it was built from;
+    /// see `sql_completion_metadata`.
+    metadata_cache: RefCell<Option<(CatalogKey, Rc<SqlCompletionMetadata>)>>,
+    /// Catalog key and statement tables of the last table-details
+    /// prefetch check; see `prefetch_sql_table_details`.
+    last_prefetch: Rc<RefCell<Option<LastPrefetch>>>,
 }
 
 impl QueryCompletionProvider {
@@ -75,6 +95,8 @@ impl QueryCompletionProvider {
             completion_query_generation,
             snippets: None,
             snippet_warnings: Rc::default(),
+            metadata_cache: RefCell::new(None),
+            last_prefetch: Rc::default(),
         }
     }
 
@@ -220,14 +242,21 @@ impl QueryCompletionProvider {
             })
     }
 
-    fn sql_completion_metadata(&self, cx: &App) -> SqlCompletionMetadata {
+    /// The SQL catalog for this document, rebuilt only when its sources change.
+    ///
+    /// Building it allocates every table, view and column name, so doing that
+    /// on each keystroke made typing lag on large schemas. The cache key holds
+    /// the connection manager's catalog generation (see [`CatalogKey`]), so
+    /// tables the prefetch adds without an `AppStateChanged` still show up on
+    /// the next keystroke.
+    fn sql_completion_metadata(&self, cx: &App) -> Rc<SqlCompletionMetadata> {
         let Some(connection_id) = self.connection_id else {
-            return SqlCompletionMetadata::default();
+            return Rc::default();
         };
 
         let state = self.app_state.read(cx);
         let Some(connected) = state.connections().get(&connection_id) else {
-            return SqlCompletionMetadata::default();
+            return Rc::default();
         };
 
         let is_document_category =
@@ -251,19 +280,36 @@ impl QueryCompletionProvider {
             database_slot_snapshot(connected, effective_database.as_deref()),
             effective_database.as_deref(),
         );
-
-        let mut metadata = build_sql_completion_metadata(
-            snapshot,
+        let database_schemas = || {
             connected
                 .database_schemas
                 .iter()
                 .filter(|(database, _)| database_in_scope(database))
-                .map(|(_, schema)| schema),
+                .map(|(_, schema)| schema)
+        };
+        let table_details = || {
             connected
                 .table_details
                 .iter()
                 .filter(|((database, _, _), _)| database_in_scope(database))
-                .map(|(_, details)| details),
+                .map(|(_, details)| details)
+        };
+
+        let key = CatalogKey {
+            generation: state.catalog_generation(),
+            connection_id,
+            effective_database: effective_database.clone(),
+        };
+        if let Some((cached_key, metadata)) = self.metadata_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return metadata.clone();
+        }
+
+        let mut metadata = build_sql_completion_metadata(
+            snapshot,
+            database_schemas(),
+            table_details(),
             is_document_category,
         );
 
@@ -282,6 +328,8 @@ impl QueryCompletionProvider {
             });
         }
 
+        let metadata = Rc::new(metadata);
+        *self.metadata_cache.borrow_mut() = Some((key, metadata.clone()));
         metadata
     }
 
@@ -425,6 +473,24 @@ impl QueryCompletionProvider {
             return;
         }
 
+        // Finding the tables to fetch walks every known table, so skip it
+        // while neither the statement's tables nor the catalog changed since
+        // the last keystroke. A failed fetch clears this, so it is retried.
+        let catalog_key = self
+            .metadata_cache
+            .borrow()
+            .as_ref()
+            .map(|(key, _)| key.clone());
+        {
+            let mut last_prefetch = self.last_prefetch.borrow_mut();
+            if last_prefetch.as_ref().is_some_and(|(key, tables)| {
+                Some(key) == catalog_key.as_ref() && *tables == referenced
+            }) {
+                return;
+            }
+            *last_prefetch = catalog_key.map(|key| (key, referenced.clone()));
+        }
+
         let keys = {
             let state = self.app_state.read(cx);
             let Some(connected) = state.connections().get(&connection_id) else {
@@ -484,6 +550,7 @@ impl QueryCompletionProvider {
 
             let app_state = self.app_state.clone();
             let prefetched_tables = self.prefetched_tables.clone();
+            let last_prefetch = self.last_prefetch.clone();
             let task = cx
                 .background_executor()
                 .spawn(async move { params.execute() });
@@ -512,6 +579,7 @@ impl QueryCompletionProvider {
                 Err(err) => {
                     // Release the key so a later keystroke can retry.
                     prefetched_tables.borrow_mut().remove(&key);
+                    last_prefetch.borrow_mut().take();
                     log::warn!(
                         "autocomplete: failed to prefetch table details for {}.{}: {}",
                         key.0,
@@ -848,6 +916,16 @@ struct SqlItemSink<'a> {
 const FUZZY_MIN_PREFIX_CHARS: usize = 3;
 const FUZZY_MAX_MATCHES: usize = 50;
 
+/// Whether `candidate`, uppercased, starts with `prefix_upper`; the same test
+/// as `candidate.to_uppercase().starts_with(prefix_upper)` without allocating
+/// an uppercase copy of every candidate on every keystroke.
+fn starts_with_uppercase(candidate: &str, prefix_upper: &str) -> bool {
+    let mut candidate_chars = candidate.chars().flat_map(char::to_uppercase);
+    prefix_upper
+        .chars()
+        .all(|expected| candidate_chars.next() == Some(expected))
+}
+
 struct FuzzyCandidate {
     score: i64,
     label: String,
@@ -876,8 +954,7 @@ impl SqlItemSink<'_> {
         rank: Option<u8>,
     ) {
         for candidate in candidates {
-            if self.prefix_upper.is_empty()
-                || candidate.to_uppercase().starts_with(&self.prefix_upper)
+            if self.prefix_upper.is_empty() || starts_with_uppercase(candidate, &self.prefix_upper)
             {
                 self.push_item(candidate, kind, rank);
             } else if let Some(score) = self
@@ -1493,8 +1570,11 @@ impl CompletionProvider for QueryCompletionProvider {
         );
 
         let mut items: Vec<CompletionItem> = if use_sql {
+            // Items first: they refresh the catalog fingerprint the prefetch
+            // check compares against.
+            let items = self.completion_items_for_sql(&source, cursor, _cx);
             self.prefetch_sql_table_details(&source, cursor, _cx);
-            self.completion_items_for_sql(&source, cursor, _cx)
+            items
         } else {
             match self.query_language {
                 dbflux_core::QueryLanguage::MongoQuery => {
@@ -2439,7 +2519,8 @@ mod tests {
     use super::{
         CompletionItem, KnownTableListing, SqlCompletionMetadata, append_table_aliases,
         build_sql_completion_metadata, known_relational_tables, should_use_sql_completion,
-        sql_completion_items_with_context, tables_needing_details, target_database_snapshot,
+        sql_completion_items_with_context, starts_with_uppercase, tables_needing_details,
+        target_database_snapshot,
     };
     use crate::completion_support::normalize_identifier;
     use dbflux_core::{
@@ -2727,6 +2808,25 @@ mod tests {
         let from_source = "SELECT * FROM ";
         let items = sql_completion_items(&metadata, from_source, from_source.len());
         assert!(labels(&items).contains(&"users".to_string()));
+    }
+
+    #[test]
+    fn the_prefix_test_matches_an_uppercased_copy() {
+        for (candidate, prefix) in [
+            ("users", "US"),
+            ("users", "USERS"),
+            ("users", "USERSX"),
+            ("users", "X"),
+            ("straße", "STRASS"),
+            ("straße", "STRAX"),
+            ("", "A"),
+        ] {
+            assert_eq!(
+                starts_with_uppercase(candidate, prefix),
+                candidate.to_uppercase().starts_with(prefix),
+                "{candidate} / {prefix}"
+            );
+        }
     }
 
     fn t1_table() -> TableInfo {
