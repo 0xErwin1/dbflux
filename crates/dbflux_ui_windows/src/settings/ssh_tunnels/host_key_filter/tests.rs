@@ -946,3 +946,65 @@ fn existing_removal_feedback_is_unchanged_by_the_filter(cx: &mut TestAppContext)
         assert_eq!(english("settings.ssh_tunnels.host_keys.remove"), "Remove");
     });
 }
+
+#[gpui::test]
+fn the_ring_reaching_the_group_scrolls_it_into_view(cx: &mut TestAppContext) {
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.simulate_resize(gpui::size(px(1400.), px(560.)));
+        let capture = FrameCapture::observe(window);
+        load_keys(section, window, numbered_keys(300));
+
+        let in_view = |window: &mut VisualTestContext| {
+            let frame = capture.frame(window);
+            let bounds_of = |id: &str| {
+                frame
+                    .nodes()
+                    .find(|(_, node)| node.id() == id)
+                    .map(|(_, node)| node.bounds())
+                    .unwrap_or_else(|| panic!("the node {id} exists in the frame"))
+            };
+            let scroll = bounds_of("settings-detail-scroll");
+            let header = bounds_of("ssh-host-keys-header");
+            header.top() >= scroll.top() - px(1.) && header.bottom() <= scroll.bottom()
+        };
+        assert!(
+            !in_view(window),
+            "the group starts below the fold in a short window"
+        );
+
+        ring_on(section, window, SshFormField::Passphrase);
+        press(window, section, "down");
+        render(window);
+
+        assert_eq!(field_of(section, window), SshFormField::HostKeySearch);
+        assert!(
+            in_view(window),
+            "the ring entering the group scrolls its header into view"
+        );
+    });
+}
+
+#[gpui::test]
+fn the_search_ring_follows_the_focus_of_its_input(cx: &mut TestAppContext) {
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        load_keys(section, window, three_keys());
+        assert!(
+            !with_section(section, window, |s| s.host_key_search_focused),
+            "nothing has focused the field yet"
+        );
+
+        window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section
+                    .input_host_key_search
+                    .update(cx, |input, cx| input.focus(window, cx));
+            })
+        });
+        render(window);
+
+        assert!(
+            with_section(section, window, |s| s.host_key_search_focused),
+            "a field focused any way, a click included, shows its ring"
+        );
+    });
+}

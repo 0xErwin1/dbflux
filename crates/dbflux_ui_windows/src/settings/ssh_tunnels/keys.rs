@@ -30,6 +30,7 @@ impl SshTunnelsSection {
         }
 
         let chord = key_chord_from_gpui(&event.keystroke);
+        let was_in_host_keys = self.ring_in_host_keys();
 
         match self.ssh_focus {
             SshFocus::ProfileList => {
@@ -42,6 +43,12 @@ impl SshTunnelsSection {
         // removal target bound to the key under the cursor.
         self.sync_host_key_cursor_target();
         self.scroll_host_key_cursor_into_view();
+
+        // The group is the last block of a long form: bring it into view
+        // when the ring first reaches it.
+        if !was_in_host_keys && self.ring_in_host_keys() {
+            self.scroll_host_keys_header_to_top();
+        }
     }
 
     pub(in crate::settings) fn sync_from_app_state(

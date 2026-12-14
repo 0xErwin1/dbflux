@@ -139,6 +139,9 @@ pub(super) struct SshTunnelsSection {
     /// The input must be set to `host_key_query` in the next render, which
     /// has the `Window` that `set_value` needs.
     pub(super) host_key_input_stale: bool,
+    /// The search input held the keyboard focus when the page last rendered,
+    /// so its ring shows however the focus got there (a click included).
+    pub(super) host_key_search_focused: bool,
     /// Scroll state of the virtualized recorded-host-keys list.
     pub(super) host_key_list_scroll: UniformListScrollHandle,
     /// Rows one PgUp or PgDn jumps: the rows the list showed last frame.
@@ -562,6 +565,7 @@ impl SshTunnelsSection {
             host_key_matches: Vec::new(),
             host_key_arrival: false,
             host_key_input_stale: false,
+            host_key_search_focused: false,
             host_key_list_scroll: UniformListScrollHandle::new(),
             host_key_page_rows: Default::default(),
             ssh_host_keys_error: None,
@@ -655,6 +659,12 @@ impl Render for SshTunnelsSection {
         }
 
         self.drop_stale_host_key_refusal(cx);
+
+        self.host_key_search_focused = self
+            .input_host_key_search
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
 
         if std::mem::take(&mut self.host_key_input_stale) {
             let query = self.host_key_query.clone();

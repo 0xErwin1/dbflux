@@ -113,9 +113,10 @@ impl SshTunnelsSection {
     /// button and the Esc keycap while a query is typed.
     fn render_host_key_search(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme();
-        let focused = self.content_focused
-            && self.ssh_focus == SshFocus::Form
-            && self.ssh_form_field == SshFormField::HostKeySearch;
+        let focused = self.host_key_search_focused
+            || (self.content_focused
+                && self.ssh_focus == SshFocus::Form
+                && self.ssh_form_field == SshFormField::HostKeySearch);
         let has_query = !self.host_key_query.is_empty();
 
         let mut shape = Chamfer::new(ChamferCut::CONTROL)
@@ -279,8 +280,9 @@ impl SshTunnelsSection {
             .vertical_scrollbar(&self.host_key_list_scroll)
     }
 
-    /// Height of the list: what the detail pane leaves under the group
-    /// header, never more than the rows need and never less than a few rows.
+    /// Height of the list: the whole rows the detail pane leaves under the
+    /// group header, never more than the keys need and never less than a few
+    /// rows.
     fn host_key_list_height(&self, count: usize, row_height: Pixels, cx: &App) -> Pixels {
         let needed = row_height * count as f32;
         let viewport = self.ssh_form_scroll.bounds().size.height;
@@ -293,8 +295,10 @@ impl SshTunnelsSection {
             reserved += dbflux_components::fonts::ui_px(cx, HOST_KEY_ARRIVAL_HEIGHT);
         }
 
-        let available = (viewport - reserved).max(row_height * HOST_KEY_MIN_ROWS as f32);
-        needed.min(available)
+        // Whole rows only, so the list never ends on a half-drawn one.
+        let fitting_rows = ((viewport - reserved) / row_height).floor();
+        let rows = fitting_rows.max(HOST_KEY_MIN_ROWS as f32);
+        needed.min(row_height * rows)
     }
 
     /// Under the list: how it is sorted, and the keys that work it.
