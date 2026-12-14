@@ -1983,6 +1983,41 @@ fn a_uid_policy_allows_exactly_its_own_uids() {
         .expect("the allowlisted uid is the operator");
 }
 
+/// A socket whose credentials cannot be read is one connection that is dropped,
+/// not a reason to stop accepting: the next peer is still served.
+#[tokio::test]
+async fn a_failed_peer_credential_read_drops_that_connection_and_accepting_continues() {
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let listener = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect("bind the agent socket");
+
+    let unlucky = connect_daemon_socket(listener.socket_path(), uid)
+        .await
+        .expect("connect the peer whose credentials fail");
+    let lucky = connect_daemon_socket(listener.socket_path(), uid)
+        .await
+        .expect("connect the next peer");
+
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let outcome = listener
+        .accept_authorized_with(&peer_policy_for(uid), |stream| {
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(io::Error::from_raw_os_error(libc::ENOTCONN))
+            } else {
+                stream.peer_cred().map(|credentials| credentials.uid())
+            }
+        })
+        .await
+        .expect("one unreadable peer must not fail the accept");
+
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "both peers were looked at");
+    assert_eq!(authorized_peer(outcome).uid(), uid);
+    drop((unlucky, lucky));
+}
+
 #[test]
 fn inherited_sockets_refuse_a_padded_or_signed_descriptor_count() {
     for descriptors in [" 2", "2 ", "+2", "99999999999999999999999"] {

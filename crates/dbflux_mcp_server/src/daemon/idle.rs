@@ -11,6 +11,17 @@
 //! The wrapper is a `tokio::io::AsyncRead`/`AsyncWrite` adapter, which is the
 //! layer rmcp's transport sits on: the MCP server needs no timeout of its own and
 //! a timed-out operation surfaces as a transport error that ends the session.
+//!
+//! # A long tool call counts as idle time
+//!
+//! The deadline is per connection and moves only on bytes read or written. A
+//! tool call that runs longer than the timeout without either side sending a
+//! byte (a slow query, an approval waiting on a human) ends the session when the
+//! timeout passes, and the agent must reconnect: its sessions survive the
+//! connection, but the call in flight is lost. The timeout is therefore the
+//! longest an agent may wait for one answer, and
+//! [`DaemonLimits::new`](super::DaemonLimits::new) is where an operator sets it
+//! above their slowest legitimate call.
 
 use std::future::Future;
 use std::io;

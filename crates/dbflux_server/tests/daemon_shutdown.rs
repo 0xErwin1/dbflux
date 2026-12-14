@@ -326,7 +326,9 @@ async fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
 async fn without_a_second_signal_the_wedged_teardown_still_stops_cleanly() {
     let (mut daemon, _wedge, shutdown_started) = wedged_mid_teardown().await;
 
-    let status = daemon.wait_for_exit_within(Duration::from_secs(20));
+    // The wedged teardown waits out the flush's busy timeout and then the
+    // agent socket's audit drain, which has its own 15 s bound.
+    let status = daemon.wait_for_exit_within(Duration::from_secs(40));
     assert_eq!(
         status.code(),
         Some(0),

@@ -74,25 +74,18 @@ fn the_owner_of_the_socket_file_is_the_expected_server_uid() {
 }
 
 #[test]
-fn a_root_peer_is_reconnected_until_the_owners_connection_arrives() {
+fn a_root_peer_is_a_reconnect_and_the_daemons_own_connection_is_used() {
     let path = PathBuf::from("/run/dbflux/agent.sock");
 
     // Socket activation: the connection that woke the daemon was queued before it
     // called `listen` again, so the kernel credits it to PID 1.
-    for attempt in 1..ACTIVATION_ATTEMPTS {
-        assert!(
-            matches!(
-                decide_server(&path, 1500, 0, false, attempt, ACTIVATION_ATTEMPTS),
-                Ok(ServerDecision::Reconnect)
-            ),
-            "attempt {attempt} is another try, not a refusal"
-        );
-    }
-
-    // The daemon's own connection, which is what a reconnect gets.
+    assert!(matches!(
+        decide_server(&path, 1500, 0, false),
+        Ok(ServerDecision::Reconnect)
+    ));
     assert!(
         matches!(
-            decide_server(&path, 1500, 1500, false, 2, ACTIVATION_ATTEMPTS),
+            decide_server(&path, 1500, 1500, false),
             Ok(ServerDecision::TalkTo)
         ),
         "the daemon's own connection is the one to use"
@@ -100,27 +93,56 @@ fn a_root_peer_is_reconnected_until_the_owners_connection_arrives() {
 }
 
 #[test]
-fn a_root_peer_that_stays_root_is_refused_after_the_bounded_attempts() {
-    let path = PathBuf::from("/run/dbflux/agent.sock");
-
-    match decide_server(
-        &path,
-        1500,
-        0,
-        false,
-        ACTIVATION_ATTEMPTS,
-        ACTIVATION_ATTEMPTS,
-    ) {
-        Err(Refusal::ServerStillRoot { attempts, .. }) => assert_eq!(attempts, ACTIVATION_ATTEMPTS),
-        other => panic!("root forever must end in a refusal, got {other:?}"),
+fn the_retry_schedule_backs_off_exponentially_and_stops_at_the_total() {
+    let mut schedule = RetrySchedule::default();
+    let mut delays = Vec::new();
+    while let Some(delay) = schedule.next_delay() {
+        delays.push(delay);
+        assert!(delays.len() < 100, "the schedule must end");
     }
+
+    assert_eq!(delays[0], ACTIVATION_INITIAL_DELAY);
+    assert_eq!(delays[1], ACTIVATION_INITIAL_DELAY * 2);
+    assert!(
+        delays
+            .windows(2)
+            .all(|pair| pair[1] >= pair[0] || pair[1] < ACTIVATION_MAX_DELAY),
+        "waits never shrink except the last one, which is cut to the remaining budget"
+    );
+    assert!(delays.iter().all(|delay| *delay <= ACTIVATION_MAX_DELAY));
+    let total: Duration = delays.iter().sum();
+    assert_eq!(
+        total, ACTIVATION_TOTAL_WAIT,
+        "the budget is used, never exceeded"
+    );
+    assert_eq!(schedule.waited(), ACTIVATION_TOTAL_WAIT);
+    assert_eq!(schedule.connections(), delays.len() + 1);
+    assert_eq!(schedule.next_delay(), None, "a spent budget stays spent");
+}
+
+#[test]
+fn the_total_wait_is_about_fifteen_seconds() {
+    assert_eq!(ACTIVATION_TOTAL_WAIT, Duration::from_secs(15));
+    assert!(ACTIVATION_INITIAL_DELAY < ACTIVATION_MAX_DELAY);
+}
+
+#[test]
+fn a_root_peer_that_stays_root_is_refused_with_the_attempts_and_the_wait() {
+    let refusal = Refusal::ServerStillRoot {
+        path: PathBuf::from("/run/dbflux/agent.sock"),
+        attempts: 12,
+        waited: ACTIVATION_TOTAL_WAIT,
+    };
+    let message = refusal.to_string();
+    assert!(message.contains("12 attempts"), "{message}");
+    assert!(message.contains("15s"), "{message}");
 }
 
 #[test]
 fn another_peer_uid_is_refused_at_once_without_a_reconnect() {
     let path = PathBuf::from("/run/dbflux/agent.sock");
 
-    match decide_server(&path, 1500, 1501, false, 1, ACTIVATION_ATTEMPTS) {
+    match decide_server(&path, 1500, 1501, false) {
         Err(Refusal::ServerUidMismatch {
             expected_uid,
             actual_uid,
@@ -142,16 +164,13 @@ fn a_daemon_owned_by_root_is_refused_unless_development_allows_it() {
 
     assert!(
         matches!(
-            decide_server(&path, 0, 0, false, 1, ACTIVATION_ATTEMPTS),
+            decide_server(&path, 0, 0, false),
             Err(Refusal::ServerRunsAsRoot { .. })
         ),
         "production never runs the daemon as root, so nothing may talk to one"
     );
     assert!(
-        matches!(
-            decide_server(&path, 0, 0, true, 1, ACTIVATION_ATTEMPTS),
-            Ok(ServerDecision::TalkTo)
-        ),
+        matches!(decide_server(&path, 0, 0, true), Ok(ServerDecision::TalkTo)),
         "a development run may say it accepts a root-owned daemon"
     );
 }

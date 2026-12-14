@@ -95,6 +95,18 @@ async fn cache_observed(state: &ServerState, key: String, connection: ObservedCo
         Arc::new(CachedConnection::new(Arc::new(connection), None)),
     );
 }
+/// Waits, bounded, until `counter` reaches `expected`: the event a worker-thread
+/// callback produces, instead of a guess at how long it takes.
+async fn wait_for_calls(counter: &AtomicUsize, expected: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while counter.load(Ordering::SeqCst) < expected {
+        assert!(
+            Instant::now() < deadline,
+            "{what} was not shut down within 20s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 fn blocking_profile(trace: &std::path::Path, id: u128) -> ConnectionProfile {
     let mut profile = ConnectionProfile::new("blocking", DbConfig::default_postgres());
     profile.id = uuid::Uuid::from_u128(id);
@@ -603,9 +615,13 @@ async fn first_profile_factory_survives_hook_timeout() {
     .await;
     let result =
         DbFluxServer::disconnect_all_with_timeout(state.clone(), Duration::from_secs(1)).await;
-    // Wait for the cancelled hook's blocking task as well, so a delayed
-    // callback cannot hide a call.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait until the cancelled hook's process has ended, so a delayed callback
+    // cannot hide a call.
+    wait_for_hook_processes_to_stop(&trace).await;
+    // After the deadline the factories are shut down on worker threads nobody
+    // awaits, so the hook process ending says nothing about their callbacks.
+    wait_for_calls(&first_calls, 1, "the first profile's factory").await;
+    wait_for_calls(&later_calls, 1, "the later profile's factory").await;
     assert_eq!(
         std::fs::read_to_string(trace).expect("hook started"),
         "pre_disconnect\n"

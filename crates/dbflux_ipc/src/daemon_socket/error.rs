@@ -186,6 +186,61 @@ pub enum DaemonSocketError {
 impl fmt::Display for DaemonSocketError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SocketDirectoryMissing { .. }
+            | Self::SocketDirectoryUnreadable { .. }
+            | Self::SocketDirectoryIsSymlink { .. }
+            | Self::SocketDirectoryNotADirectory { .. }
+            | Self::SocketDirectoryAccessibleByGroupOrOthers { .. }
+            | Self::SocketDirectoryOwnerNotAllowed { .. } => self.fmt_directory(formatter),
+            Self::InvalidSocketName { .. }
+            | Self::SocketPathOccupied { .. }
+            | Self::SocketPathUnreadable { .. }
+            | Self::SocketPathProbeFailed { .. }
+            | Self::SocketInUse { .. }
+            | Self::StaleSocketOwnerNotExpected { .. }
+            | Self::StaleSocketRemovalFailed { .. }
+            | Self::SocketBindFailed { .. }
+            | Self::SocketModeFailed { .. }
+            | Self::SocketGroupChangeFailed { .. } => self.fmt_socket_file(formatter),
+            Self::AdoptedSocketMissing { .. }
+            | Self::AdoptedSocketNotASocket { .. }
+            | Self::AdoptedSocketOwnerMismatch { .. }
+            | Self::AdoptedSocketGroupMismatch { .. }
+            | Self::AdoptedSocketModeMismatch { .. }
+            | Self::AdoptedSocketPathMismatch { .. }
+            | Self::AdoptedSocketNotStream { .. }
+            | Self::AdoptedSocketNotListening { .. }
+            | Self::AdoptedSocketOptionsUnavailable { .. }
+            | Self::AdoptedSocketSetupFailed { .. }
+            | Self::InheritedSocketSetupFailed { .. } => self.fmt_adoption(formatter),
+            Self::UnknownGroup { .. }
+            | Self::GroupLookupFailed { .. }
+            | Self::ListenPidInvalid { .. }
+            | Self::ListenPidMismatch { .. }
+            | Self::ListenFdsInvalid { .. }
+            | Self::ListenFdNamesMissing
+            | Self::ListenFdNamesMismatch { .. }
+            | Self::InvalidInheritedSocketName { .. }
+            | Self::DuplicateInheritedSocketName { .. }
+            | Self::InheritedSocketMissing { .. } => self.fmt_activation(formatter),
+            Self::AcceptFailed { .. }
+            | Self::PeerCredentialsUnavailable { .. }
+            | Self::ServerUidMismatch { .. }
+            | Self::ConnectFailed { .. } => self.fmt_peer(formatter),
+            Self::DuplicateUid { .. }
+            | Self::DuplicateClientId { .. }
+            | Self::InvalidClientId { .. }
+            | Self::UnknownUid { .. } => self.fmt_identity(formatter),
+        }
+    }
+}
+
+/// The message of each variant, grouped by the concern that raises it. `fmt` routes every
+/// variant to exactly one group, so a new variant fails to compile until it is routed;
+/// a group never sees a variant of another one.
+impl DaemonSocketError {
+    fn fmt_directory(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::SocketDirectoryMissing { path, source } => write!(
                 formatter,
                 "socket directory {} must exist: {source}",
@@ -222,6 +277,12 @@ impl fmt::Display for DaemonSocketError {
                  {allowed_uids:?}",
                 path.display()
             ),
+            other => write!(formatter, "{other:?}"),
+        }
+    }
+
+    fn fmt_socket_file(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::InvalidSocketName { name, problem } => {
                 write!(formatter, "invalid socket name '{name}': {problem}")
             }
@@ -273,6 +334,12 @@ impl fmt::Display for DaemonSocketError {
                 "cannot give socket {} to group {gid}: {source}",
                 path.display()
             ),
+            other => write!(formatter, "{other:?}"),
+        }
+    }
+
+    fn fmt_adoption(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::AdoptedSocketMissing { path } => write!(
                 formatter,
                 "cannot adopt an inherited listener: {} does not exist",
@@ -356,6 +423,12 @@ impl fmt::Display for DaemonSocketError {
                 formatter,
                 "cannot prepare the inherited descriptor {descriptor}: {source}"
             ),
+            other => write!(formatter, "{other:?}"),
+        }
+    }
+
+    fn fmt_activation(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::UnknownGroup { name } => {
                 write!(formatter, "the group '{name}' does not exist on this host")
             }
@@ -405,6 +478,12 @@ impl fmt::Display for DaemonSocketError {
             Self::InheritedSocketMissing { name } => {
                 write!(formatter, "no inherited descriptor is named '{name}'")
             }
+            other => write!(formatter, "{other:?}"),
+        }
+    }
+
+    fn fmt_peer(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::AcceptFailed { path, source } => write!(
                 formatter,
                 "cannot accept a connection on socket {}: {source}",
@@ -430,6 +509,12 @@ impl fmt::Display for DaemonSocketError {
                 "cannot connect to socket {}: {source}",
                 path.display()
             ),
+            other => write!(formatter, "{other:?}"),
+        }
+    }
+
+    fn fmt_identity(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::DuplicateUid { uid } => write!(
                 formatter,
                 "uid {uid} is mapped to more than one client id, which is refused"
@@ -444,6 +529,7 @@ impl fmt::Display for DaemonSocketError {
             Self::UnknownUid { uid } => {
                 write!(formatter, "uid {uid} has no registered client id")
             }
+            other => write!(formatter, "{other:?}"),
         }
     }
 }

@@ -102,7 +102,14 @@ async fn serve_as(
     let server = server.clone();
     let client_id = client_id.to_string();
     tokio::spawn(async move {
-        if let Err(error) = server.serve_peer(daemon_side, &client_id).await {
+        if let Err(error) = server
+            .serve_peer(
+                daemon_side,
+                dbflux_ipc::daemon_socket::current_uid(),
+                &client_id,
+            )
+            .await
+        {
             eprintln!("daemon connection ended: {error}");
         }
     });
