@@ -3,8 +3,31 @@
 //! and the socket's behavior against the real daemon in
 //! `tests/daemon_operator_socket.rs`.
 
-use super::*;
-use dbflux_core::DbConfig;
+mod audit;
+mod copy;
+mod limits;
+mod policy;
+mod profile_copy;
+mod tasks;
+
+#[test]
+fn a_peer_supplied_name_cannot_forge_a_log_line() {
+    let name = format!("bridge\nINFO forged {}", "x".repeat(200));
+    let clean = super::dispatch::sanitize_for_log(&name);
+    assert!(!clean.contains('\n'), "{clean}");
+    assert_eq!(clean.chars().count(), 64);
+}
+mod transport;
+mod unlock;
+
+use dbflux_core::{
+    ConnectionProfile, DbConfig, EnvironmentDecision, ExecutionClassification, ValueRef,
+};
+
+use super::listing::secret_source_of;
+use super::policy::{classification_rank, environment_decision_text};
+use super::session_nonce;
+use crate::store::STORE_PROVIDER_ID;
 
 #[test]
 fn mutations_rank_above_reads_and_metadata() {

@@ -1,0 +1,111 @@
+//! The statement rules as pure decisions (F1).
+
+use dbflux_core::{
+    DangerousQueryKind, EnvironmentDecision, EnvironmentRefusal, ExecutionClassification,
+};
+
+use crate::operator::policy::statement_refusal;
+
+fn code_of(
+    classification: ExecutionClassification,
+    read_only: bool,
+    environment: EnvironmentDecision,
+    dangerous: Option<DangerousQueryKind>,
+) -> Option<&'static str> {
+    statement_refusal(
+        "profile",
+        classification,
+        read_only,
+        &environment,
+        dangerous,
+    )
+    .err()
+    .map(|failure| failure.code)
+}
+
+#[test]
+fn an_environment_that_asks_a_human_refuses_with_confirmation_required() {
+    for decision in [
+        EnvironmentDecision::ConfirmTyped,
+        EnvironmentDecision::RequireApproval,
+    ] {
+        assert_eq!(
+            code_of(ExecutionClassification::Write, false, decision, None),
+            Some("confirmation_required")
+        );
+    }
+}
+
+#[test]
+fn a_dangerous_statement_refuses_with_confirmation_required_even_when_the_environment_allows() {
+    assert_eq!(
+        code_of(
+            ExecutionClassification::Destructive,
+            false,
+            EnvironmentDecision::Allow,
+            Some(DangerousQueryKind::DeleteNoWhere),
+        ),
+        Some("confirmation_required")
+    );
+}
+
+#[test]
+fn the_decisions_that_ask_nobody_let_the_statement_run() {
+    for decision in [EnvironmentDecision::Allow, EnvironmentDecision::Warn] {
+        assert_eq!(
+            code_of(ExecutionClassification::Write, false, decision, None),
+            None
+        );
+    }
+}
+
+#[test]
+fn read_only_and_environment_refusals_keep_their_codes() {
+    assert_eq!(
+        code_of(
+            ExecutionClassification::Write,
+            true,
+            EnvironmentDecision::Allow,
+            None
+        ),
+        Some("read_only")
+    );
+    assert_eq!(
+        code_of(
+            ExecutionClassification::Write,
+            false,
+            EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly),
+            None
+        ),
+        Some("environment_refused")
+    );
+}
+
+#[test]
+fn a_read_on_a_read_only_profile_is_not_refused() {
+    assert_eq!(
+        code_of(
+            ExecutionClassification::Read,
+            true,
+            EnvironmentDecision::Allow,
+            None
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_read_on_a_driver_that_cannot_enforce_read_only_is_refused_naming_the_driver() {
+    use crate::operator::policy::refuse_unenforceable_read;
+
+    let failure = refuse_unenforceable_read("redis", ExecutionClassification::Read, false)
+        .expect_err("an unenforceable read is refused");
+    assert_eq!(failure.code, "read_only_unenforceable");
+    assert!(failure.message.contains("'redis'"), "{}", failure.message);
+
+    assert!(refuse_unenforceable_read("postgres", ExecutionClassification::Read, true).is_ok());
+    assert!(
+        refuse_unenforceable_read("redis", ExecutionClassification::Write, false).is_ok(),
+        "a mutation is judged by the profile's rules, not by this check"
+    );
+}

@@ -1889,6 +1889,49 @@ async fn a_stale_unlocked_slot_answers_secrets_locked_when_the_store_is_gone_or_
 }
 
 // ---------------------------------------------------------------------------
+// The lock as a typed cause of a failed resolution
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_observing_provider_records_the_lock_when_the_store_refuses_for_it() {
+    let (directory, handle) = handle_with_entry();
+    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = StoreSecretProvider::observing_lock(handle, Arc::clone(&observed));
+
+    DynSecretProvider::get_secret(&provider, "p-1/alpha", None)
+        .await
+        .expect_err("a locked store refuses");
+
+    assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+    drop(directory);
+}
+
+#[tokio::test]
+async fn an_observing_provider_does_not_record_failures_that_are_not_the_lock() {
+    let (directory, handle) = handle_with_entry();
+    handle
+        .unlock(&Passphrase::new(PASSPHRASE.to_vec()))
+        .expect("unlock");
+    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = StoreSecretProvider::observing_lock(handle, Arc::clone(&observed));
+
+    for (locator, json_key) in [
+        ("p-1/missing", None),
+        ("just-a-name", None),
+        ("p-1/alpha", Some("field")),
+    ] {
+        DynSecretProvider::get_secret(&provider, locator, json_key)
+            .await
+            .expect_err("the resolution fails for a reason other than the lock");
+    }
+
+    assert!(
+        !observed.load(std::sync::atomic::Ordering::SeqCst),
+        "a missing entry or a bad locator is not the lock"
+    );
+    drop(directory);
+}
+
 // Records are bound to the header: splices and rollbacks (F5)
 // ---------------------------------------------------------------------------
 

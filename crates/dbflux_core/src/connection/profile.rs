@@ -691,6 +691,42 @@ impl DbConfig {
         }
     }
 
+    /// The one host this configuration dials, when the field alone decides it.
+    ///
+    /// `Some(host)` only when the driver connects to exactly the `host:port`
+    /// this configuration names: no URI that can carry its own host list, no
+    /// replica-set host list or SRV name, and no discovery, cluster or
+    /// sentinel topology that can reach addresses the profile never names.
+    /// `None` otherwise.
+    ///
+    /// Redis is always `None`: a tunnelled connect probes the server's
+    /// topology and, on a cluster, may dial the node addresses the server
+    /// advertises. The match is exhaustive with no wildcard arm, so a driver
+    /// added later must declare what it dials before a caller can trust it.
+    pub fn single_dial_host(&self) -> Option<&str> {
+        match self {
+            DbConfig::Postgres { use_uri, host, .. }
+            | DbConfig::MySQL { use_uri, host, .. }
+            | DbConfig::SqlServer { use_uri, host, .. }
+            | DbConfig::Redshift { use_uri, host, .. } => (!*use_uri).then_some(host.as_str()),
+            DbConfig::MongoDB { use_uri, host, .. } => {
+                let names_several_hosts = host.contains(',') || host.contains("://");
+                (!*use_uri && !names_several_hosts).then_some(host.as_str())
+            }
+            DbConfig::Redis { .. } => None,
+            DbConfig::SQLite { .. }
+            | DbConfig::DynamoDB { .. }
+            | DbConfig::CloudWatchLogs { .. }
+            | DbConfig::InfluxDB { .. }
+            | DbConfig::S3 { .. }
+            | DbConfig::ClickHouse { .. }
+            | DbConfig::Turso { .. }
+            | DbConfig::DuckDB { .. }
+            | DbConfig::AwsSecrets { .. }
+            | DbConfig::External { .. } => None,
+        }
+    }
+
     pub fn default_postgres() -> Self {
         DbConfig::Postgres {
             use_uri: false,
@@ -2878,5 +2914,98 @@ mod tests {
 
         let json = serde_json::to_value(&profile).expect("serialize profile");
         assert_eq!(json["environment"], "production");
+    }
+
+    fn with_host(mut config: DbConfig, new_host: &str, new_use_uri: bool) -> DbConfig {
+        match &mut config {
+            DbConfig::Postgres { host, use_uri, .. }
+            | DbConfig::MySQL { host, use_uri, .. }
+            | DbConfig::MongoDB { host, use_uri, .. }
+            | DbConfig::Redis { host, use_uri, .. }
+            | DbConfig::SqlServer { host, use_uri, .. }
+            | DbConfig::Redshift { host, use_uri, .. } => {
+                *host = new_host.to_string();
+                *use_uri = new_use_uri;
+            }
+            _ => panic!("the config has no host"),
+        }
+        config
+    }
+
+    #[test]
+    fn single_dial_host_names_the_host_of_every_single_host_driver() {
+        for config in [
+            DbConfig::default_postgres(),
+            DbConfig::default_mysql(),
+            DbConfig::default_mongodb(),
+            DbConfig::default_sqlserver(),
+            DbConfig::default_redshift(),
+        ] {
+            let config = with_host(config, "db.internal", false);
+            assert_eq!(config.single_dial_host(), Some("db.internal"));
+        }
+    }
+
+    #[test]
+    fn single_dial_host_is_none_when_a_uri_supplies_the_hosts() {
+        for config in [
+            DbConfig::default_postgres(),
+            DbConfig::default_mysql(),
+            DbConfig::default_mongodb(),
+            DbConfig::default_sqlserver(),
+            DbConfig::default_redshift(),
+        ] {
+            let config = with_host(config, "127.0.0.1", true);
+            assert_eq!(config.single_dial_host(), None);
+        }
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_a_mongodb_host_list_or_srv_name() {
+        for host in [
+            "one.internal,two.internal",
+            "127.0.0.1:27017,127.0.0.2:27017",
+            "mongodb+srv://cluster.example.net",
+        ] {
+            let config = with_host(DbConfig::default_mongodb(), host, false);
+            assert_eq!(config.single_dial_host(), None, "{host}");
+        }
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_redis_whatever_its_topology() {
+        let standalone = with_host(DbConfig::default_redis(), "127.0.0.1", false);
+        assert_eq!(standalone.single_dial_host(), None);
+
+        for topology in ["standalone", "cluster", "sentinel"] {
+            let mut config = with_host(DbConfig::default_redis(), "127.0.0.1", false);
+            if let DbConfig::Redis {
+                topology: slot,
+                additional_nodes,
+                ..
+            } = &mut config
+            {
+                *slot = Some(topology.to_string());
+                *additional_nodes = Some("10.0.0.2:6379".to_string());
+            }
+            assert_eq!(config.single_dial_host(), None, "{topology}");
+        }
+    }
+
+    #[test]
+    fn single_dial_host_is_none_for_drivers_without_a_host_field() {
+        for config in [
+            DbConfig::default_sqlite(),
+            DbConfig::default_clickhouse(),
+            DbConfig::External {
+                kind: DbKind::Postgres,
+                values: FormValues::default(),
+            },
+            DbConfig::Turso {
+                url: "libsql://127.0.0.1".to_string(),
+            },
+        ] {
+            assert_eq!(config.single_dial_host(), None);
+        }
     }
 }

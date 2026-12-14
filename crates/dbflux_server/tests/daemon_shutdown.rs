@@ -241,7 +241,18 @@ fn sigterm_with_an_idle_raw_connection_does_not_wait_for_the_idle_timeout() {
     // idle seconds, and a stop must not spend them.
     let _idle = std::os::unix::net::UnixStream::connect(daemon.socket_path())
         .expect("an agent that connects and stays silent");
-    std::thread::sleep(Duration::from_millis(100));
+    // The accept loop takes connections in order, so a second peer that
+    // completes its MCP handshake proves the idle one was accepted before it.
+    // (The daemon is non-dumpable, so its /proc entries are not readable to
+    // count descriptors.)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the marker handshake");
+    let marker = runtime
+        .block_on(daemon.connect(client_info("the-marker")))
+        .expect("the marker peer completes the handshake");
+    runtime.block_on(marker.cancel()).expect("close the marker");
 
     daemon.send_sigterm();
 
@@ -315,7 +326,9 @@ async fn a_second_signal_during_the_shutdown_stops_the_daemon_immediately() {
 async fn without_a_second_signal_the_wedged_teardown_still_stops_cleanly() {
     let (mut daemon, _wedge, shutdown_started) = wedged_mid_teardown().await;
 
-    let status = daemon.wait_for_exit_within(Duration::from_secs(20));
+    // The wedged teardown waits out the flush's busy timeout and then the
+    // agent socket's audit drain, which has its own 15 s bound.
+    let status = daemon.wait_for_exit_within(Duration::from_secs(40));
     assert_eq!(
         status.code(),
         Some(0),

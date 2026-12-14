@@ -2017,3 +2017,15 @@ async fn a_failed_peer_credential_read_drops_that_connection_and_accepting_conti
     assert_eq!(authorized_peer(outcome).uid(), uid);
     drop((unlucky, lucky));
 }
+
+#[test]
+fn inherited_sockets_refuse_a_padded_or_signed_descriptor_count() {
+    for descriptors in [" 2", "2 ", "+2", "99999999999999999999999"] {
+        let error = parse_inherited(Some(descriptors), Some("4242"), Some("agent:operator"))
+            .expect_err("only systemd's plain decimal is accepted");
+        assert!(
+            matches!(error, DaemonSocketError::ListenFdsInvalid { .. }),
+            "{descriptors:?}"
+        );
+    }
+}

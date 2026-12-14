@@ -304,8 +304,8 @@ impl DaemonServer {
     /// `accept_peers` calls it when the loop ends by itself. A caller that drops
     /// `accept_peers` instead (a signal handler racing it in a `select!`) must call
     /// it afterwards, after [`Self::stop_connections`] and
-    /// [`Self::shutdown_clients`], or the queued rows are not written. Wiring it
-    /// into `dbflux-server`'s signal path belongs to that crate's own change.
+    /// [`Self::shutdown_clients`], or the queued rows are not written;
+    /// `dbflux-server`'s teardown does. Calling it again is harmless.
     pub async fn shutdown(&self, bound: Duration) {
         let deadline = tokio::time::Instant::now() + bound;
         let socket_path = lock_ignoring_poison(&self.audit_socket).clone();
