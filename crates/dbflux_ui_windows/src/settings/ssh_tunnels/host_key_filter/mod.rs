@@ -5,10 +5,16 @@
 use super::*;
 
 /// The one case folding filtering and highlighting share: each character
-/// lowercased on its own, so context-dependent mappings (Greek final sigma)
-/// cannot make the two disagree.
+/// folded on its own, so context-dependent mappings cannot make the two
+/// disagree. The final sigma `ς` folds to `σ`, so `Σ`, `σ` and `ς` match.
 fn fold_case(text: &str) -> String {
-    text.chars().flat_map(char::to_lowercase).collect()
+    text.chars().flat_map(fold_character).collect()
+}
+
+fn fold_character(character: char) -> impl Iterator<Item = char> {
+    character
+        .to_lowercase()
+        .map(|lower| if lower == 'ς' { 'σ' } else { lower })
 }
 
 /// Whether `key` matches the folded `needle`: a plain substring match on
@@ -35,7 +41,7 @@ pub(in crate::settings) fn highlight_ranges(
     let mut origin: Vec<(usize, usize)> = Vec::with_capacity(text.len());
     for (start, character) in text.char_indices() {
         let end = start + character.len_utf8();
-        for lower in character.to_lowercase() {
+        for lower in fold_character(character) {
             haystack.push(lower);
             origin.extend(std::iter::repeat_n((start, end), lower.len_utf8()));
         }
@@ -136,7 +142,6 @@ pub(super) fn host_key_count_aria(
 }
 
 impl SshTunnelsSection {
-    /// How many keys the list shows: all of them, or the ones the query keeps.
     pub(in crate::settings) fn visible_host_key_count(&self) -> usize {
         if self.host_key_query.is_empty() {
             self.ssh_host_keys.len()
@@ -145,7 +150,6 @@ impl SshTunnelsSection {
         }
     }
 
-    /// The key at `index` of the list the user sees.
     pub(in crate::settings) fn visible_host_key(&self, index: usize) -> Option<&RecordedHostKey> {
         if self.host_key_query.is_empty() {
             self.ssh_host_keys.get(index)
@@ -156,7 +160,6 @@ impl SshTunnelsSection {
         }
     }
 
-    /// The header's count text for the current query.
     pub(in crate::settings) fn host_key_count_text(&self) -> String {
         host_key_count_label(
             dbflux_i18n::translate,
@@ -166,7 +169,6 @@ impl SshTunnelsSection {
         )
     }
 
-    /// The accessible name of the header count for the current query.
     pub(in crate::settings) fn host_key_count_aria_text(&self) -> String {
         host_key_count_aria(
             dbflux_i18n::translate,
@@ -198,9 +200,10 @@ impl SshTunnelsSection {
         self.refilter_host_keys();
         self.host_key_list_scroll
             .scroll_to_item(0, ScrollStrategy::Top);
+        // Reconciliation can keep the cursor on a row far from the top.
+        self.scroll_host_key_cursor_into_view();
     }
 
-    /// The user typed in the search field.
     pub(in crate::settings) fn host_key_query_typed(
         &mut self,
         typed: String,
@@ -225,7 +228,6 @@ impl SshTunnelsSection {
         self.host_key_arrival && !self.host_key_query.is_empty()
     }
 
-    /// Empties the filter and the arrival note.
     pub(in crate::settings) fn clear_host_key_filter(&mut self, cx: &mut Context<Self>) {
         self.set_host_key_query(String::new(), false);
         cx.notify();
@@ -289,7 +291,6 @@ impl SshTunnelsSection {
         )
     }
 
-    /// Scrolls the list so the row under the ring cursor is visible.
     pub(super) fn scroll_host_key_cursor_into_view(&self) {
         if let SshFormField::HostKeyRemove(index) = self.ssh_form_field {
             self.host_key_list_scroll

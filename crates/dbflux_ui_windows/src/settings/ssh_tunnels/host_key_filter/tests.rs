@@ -251,41 +251,41 @@ fn filtering_keeps_the_matching_keys_and_the_count_follows(cx: &mut TestAppConte
         load_keys(section, window, three_keys());
 
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             3
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 3"
         );
 
-        with_section(section, window, |s| {
-            s.set_host_key_query("2222".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("2222".into(), false)
         });
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             1
         );
         assert_eq!(
-            with_section(section, window, |s| s
+            with_section(section, window, |section| section
                 .visible_host_key(0)
-                .map(|k| k.host.clone())),
+                .map(|key| key.host.clone())),
             Some("omega.internal".to_string())
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 1 of 3"
         );
 
-        with_section(section, window, |s| {
-            s.set_host_key_query("zzzz-none".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("zzzz-none".into(), false)
         });
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             0
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 0 of 3"
         );
     });
@@ -295,11 +295,11 @@ fn filtering_keeps_the_matching_keys_and_the_count_follows(cx: &mut TestAppConte
 fn a_refreshed_store_list_is_filtered_by_the_query_already_typed(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("internal".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("internal".into(), false)
         });
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             2
         );
 
@@ -312,11 +312,11 @@ fn a_refreshed_store_list_is_filtered_by_the_query_already_typed(cx: &mut TestAp
         load_keys(section, window, grown);
 
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             3
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 3 of 4"
         );
     });
@@ -326,10 +326,11 @@ fn a_refreshed_store_list_is_filtered_by_the_query_already_typed(cx: &mut TestAp
 fn typing_in_the_search_field_filters_and_drops_the_arrival_note(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("alpha.internal:22".into(), true)
+        with_section(section, window, |section| {
+            section.set_host_key_query("alpha.internal:22".into(), true)
         });
-        assert!(with_section(section, window, |s| s.host_key_arrival_visible()));
+        assert!(with_section(section, window, |section| section
+            .host_key_arrival_visible()));
 
         // Typed the way a user does: the field has focus and receives text.
         render(window);
@@ -345,12 +346,13 @@ fn typing_in_the_search_field_filters_and_drops_the_arrival_note(cx: &mut TestAp
         render(window);
 
         assert_eq!(
-            with_section(section, window, |s| s.host_key_query.clone()),
+            with_section(section, window, |section| section.host_key_query.clone()),
             "omega"
         );
-        assert!(!with_section(section, window, |s| s.host_key_arrival_visible()));
+        assert!(!with_section(section, window, |section| section
+            .host_key_arrival_visible()));
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             1
         );
     });
@@ -360,8 +362,8 @@ fn typing_in_the_search_field_filters_and_drops_the_arrival_note(cx: &mut TestAp
 fn the_search_input_follows_the_query_set_by_the_page(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("2222".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("2222".into(), false)
         });
         render(window);
 
@@ -375,7 +377,7 @@ fn the_search_input_follows_the_query_set_by_the_page(cx: &mut TestAppContext) {
         });
         assert_eq!(typed, "2222");
 
-        window.update(|_, cx| section.update(cx, |s, cx| s.clear_host_key_filter(cx)));
+        window.update(|_, cx| section.update(cx, |section, cx| section.clear_host_key_filter(cx)));
         render(window);
         let typed = window.update(|_, cx| {
             section
@@ -387,7 +389,7 @@ fn the_search_input_follows_the_query_set_by_the_page(cx: &mut TestAppContext) {
         });
         assert_eq!(typed, "");
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             3
         );
     });
@@ -427,8 +429,8 @@ fn a_query_with_no_match_says_so_and_clear_filter_restores_the_list(cx: &mut Tes
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let capture = FrameCapture::observe(window);
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("gateway-7".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("gateway-7".into(), false)
         });
         render(window);
 
@@ -442,7 +444,7 @@ fn a_query_with_no_match_says_so_and_clear_filter_restores_the_list(cx: &mut Tes
         assert_eq!(remove_rows(&ids), 0);
         assert!(!has(&ids, "ssh-host-keys-footer"), "no list, no key hints");
 
-        window.update(|_, cx| section.update(cx, |s, cx| s.clear_host_key_filter(cx)));
+        window.update(|_, cx| section.update(cx, |section, cx| section.clear_host_key_filter(cx)));
         render(window);
         let ids = node_ids(&capture, window);
         assert!(!has(&ids, "ssh-host-keys-no-match"));
@@ -455,8 +457,8 @@ fn a_filter_shows_only_the_matching_rows(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let capture = FrameCapture::observe(window);
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("internal".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("internal".into(), false)
         });
         render(window);
 
@@ -473,7 +475,7 @@ fn a_filter_shows_only_the_matching_rows(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_search_field_is_a_ring_stop_before_the_filtered_rows(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
-        let rows = with_section(section, window, |s| s.form_rows());
+        let rows = with_section(section, window, |section| section.form_rows());
         assert!(
             !rows
                 .iter()
@@ -483,18 +485,18 @@ fn the_search_field_is_a_ring_stop_before_the_filtered_rows(cx: &mut TestAppCont
         );
 
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("internal".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("internal".into(), false)
         });
-        let rows = with_section(section, window, |s| s.form_rows());
+        let rows = with_section(section, window, |section| section.form_rows());
         let fields: Vec<_> = rows.iter().flatten().copied().collect();
         let search = fields
             .iter()
-            .position(|f| *f == SshFormField::HostKeySearch)
+            .position(|field| *field == SshFormField::HostKeySearch)
             .expect("search stop");
         let first = fields
             .iter()
-            .position(|f| *f == SshFormField::HostKeyRemove(0))
+            .position(|field| *field == SshFormField::HostKeyRemove(0))
             .expect("first row");
         assert_eq!(first, search + 1, "the rows follow the search field");
         assert!(fields.contains(&SshFormField::HostKeyRemove(1)));
@@ -521,22 +523,22 @@ fn ten_thousand_recorded_keys_build_only_the_visible_rows(cx: &mut TestAppContex
         assert!(rows > 0, "the list shows rows");
         assert!(rows < 60, "only the visible rows render, got {rows}");
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             10_000
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 10,000"
         );
 
-        with_section(section, window, |s| {
-            s.set_host_key_query("db-0999".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("db-0999".into(), false)
         });
         render(window);
         let filtered = remove_rows(&node_ids(&capture, window));
         assert_eq!(filtered, 10, "db-09990 to db-09999 match");
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 10 of 10,000"
         );
     });
@@ -565,7 +567,8 @@ fn the_list_grows_with_the_window_instead_of_a_fixed_height(cx: &mut TestAppCont
             "a taller window shows more rows: {short} then {tall}"
         );
         assert!(
-            with_section(section, window, |s| s.host_key_page_rows.get()) >= tall.saturating_sub(2)
+            with_section(section, window, |section| section.host_key_page_rows.get())
+                >= tall.saturating_sub(2)
         );
     });
 }
@@ -580,14 +583,14 @@ fn ring_on(
     field: SshFormField,
 ) {
     focus_form(section, window);
-    with_section(section, window, |s| {
-        s.ssh_form_field = field;
-        s.ssh_editing_field = false;
+    with_section(section, window, |section| {
+        section.ssh_form_field = field;
+        section.ssh_editing_field = false;
     });
 }
 
 fn field_of(section: &Entity<SshTunnelsSection>, window: &mut VisualTestContext) -> SshFormField {
-    with_section(section, window, |s| s.ssh_form_field)
+    with_section(section, window, |section| section.ssh_form_field)
 }
 
 #[gpui::test]
@@ -613,13 +616,13 @@ fn down_in_the_focused_search_field_enters_the_list(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         load_keys(section, window, numbered_keys(40));
         ring_on(section, window, SshFormField::HostKeySearch);
-        with_section(section, window, |s| s.ssh_editing_field = true);
+        with_section(section, window, |section| section.ssh_editing_field = true);
 
         press(window, section, "down");
 
         assert_eq!(field_of(section, window), SshFormField::HostKeyRemove(0));
         assert!(
-            !with_section(section, window, |s| s.ssh_editing_field),
+            !with_section(section, window, |section| section.ssh_editing_field),
             "the input lets go"
         );
     });
@@ -630,28 +633,28 @@ fn escape_clears_the_filter_first_and_leaves_the_field_second(cx: &mut TestAppCo
     with_ssh_section_harness(cx, |_app_state, section, window| {
         load_keys(section, window, three_keys());
         ring_on(section, window, SshFormField::HostKeySearch);
-        with_section(section, window, |s| {
-            s.set_host_key_query("internal".into(), false);
-            s.ssh_editing_field = true;
+        with_section(section, window, |section| {
+            section.set_host_key_query("internal".into(), false);
+            section.ssh_editing_field = true;
         });
 
         press(window, section, "escape");
         assert_eq!(
-            with_section(section, window, |s| s.host_key_query.clone()),
+            with_section(section, window, |section| section.host_key_query.clone()),
             ""
         );
         assert!(
-            with_section(section, window, |s| s.ssh_editing_field),
+            with_section(section, window, |section| section.ssh_editing_field),
             "still in the field"
         );
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             3
         );
 
         press(window, section, "escape");
         assert!(
-            !with_section(section, window, |s| s.ssh_editing_field),
+            !with_section(section, window, |section| section.ssh_editing_field),
             "an empty field is left"
         );
     });
@@ -663,20 +666,21 @@ fn escape_on_a_filtered_row_clears_the_filter_and_keeps_the_ring_on_the_list(
 ) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("internal".into(), true)
+        with_section(section, window, |section| {
+            section.set_host_key_query("internal".into(), true)
         });
         ring_on(section, window, SshFormField::HostKeyRemove(1));
 
         press(window, section, "escape");
 
         assert_eq!(
-            with_section(section, window, |s| s.host_key_query.clone()),
+            with_section(section, window, |section| section.host_key_query.clone()),
             ""
         );
-        assert!(!with_section(section, window, |s| s.host_key_arrival_visible()));
+        assert!(!with_section(section, window, |section| section
+            .host_key_arrival_visible()));
         assert_eq!(
-            with_section(section, window, |s| s.ssh_focus),
+            with_section(section, window, |section| section.ssh_focus),
             SshFocus::Form,
             "the first Escape clears, it does not leave the form"
         );
@@ -688,7 +692,7 @@ fn page_keys_jump_a_page_of_rows_and_stop_at_the_ends(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         window.simulate_resize(gpui::size(px(1400.), px(900.)));
         load_keys(section, window, numbered_keys(200));
-        let page = with_section(section, window, |s| s.host_key_page_rows.get());
+        let page = with_section(section, window, |section| section.host_key_page_rows.get());
         assert!(page >= 4, "the list reported its page size, got {page}");
 
         ring_on(section, window, SshFormField::HostKeyRemove(0));
@@ -709,8 +713,8 @@ fn page_keys_jump_a_page_of_rows_and_stop_at_the_ends(cx: &mut TestAppContext) {
             "stops at the first row"
         );
 
-        with_section(section, window, |s| {
-            s.ssh_form_field = SshFormField::HostKeyRemove(195)
+        with_section(section, window, |section| {
+            section.ssh_form_field = SshFormField::HostKeyRemove(195)
         });
         press(window, section, "pagedown");
         assert_eq!(
@@ -734,7 +738,7 @@ fn the_cursor_scrolls_its_row_into_view(cx: &mut TestAppContext) {
         }
         render(window);
 
-        let target = with_section(section, window, |s| match s.ssh_form_field {
+        let target = with_section(section, window, |section| match section.ssh_form_field {
             SshFormField::HostKeyRemove(index) => index,
             other => panic!("the ring left the list: {other:?}"),
         });
@@ -771,10 +775,12 @@ fn enter_removes_the_focused_filtered_row(cx: &mut TestAppContext) {
 
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let store = fixture.store();
-        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx))
+        });
         window.run_until_parked();
-        with_section(section, window, |s| {
-            s.set_host_key_query("omega".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("omega".into(), false)
         });
         ring_on(section, window, SshFormField::HostKeyRemove(0));
 
@@ -788,7 +794,7 @@ fn enter_removes_the_focused_filtered_row(cx: &mut TestAppContext) {
         );
         assert!(content.contains("alpha.internal") && content.contains("bastion.example.com"));
         assert_eq!(
-            with_section(section, window, |s| s.host_key_query.clone()),
+            with_section(section, window, |section| section.host_key_query.clone()),
             "omega",
             "a typed filter survives a removal"
         );
@@ -812,28 +818,31 @@ fn arriving_from_open_settings_filters_to_the_changed_host_and_shows_the_note(
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let capture = FrameCapture::observe(window);
         let store = fixture.store();
-        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx))
+        });
         window.run_until_parked();
 
         window.update(|_, cx| {
-            section.update(cx, |s, cx| {
-                s.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
+            section.update(cx, |section, cx| {
+                section.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
             })
         });
         window.run_until_parked();
         render(window);
 
         assert_eq!(
-            with_section(section, window, |s| s.host_key_query.clone()),
+            with_section(section, window, |section| section.host_key_query.clone()),
             "bastion.example.com:22"
         );
-        assert!(with_section(section, window, |s| s.host_key_arrival_visible()));
+        assert!(with_section(section, window, |section| section
+            .host_key_arrival_visible()));
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             1
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 1 of 3"
         );
         let typed = window.update(|_, cx| {
@@ -854,7 +863,7 @@ fn arriving_from_open_settings_filters_to_the_changed_host_and_shows_the_note(
         assert_eq!(remove_rows(&ids), 1);
 
         // Clear filter on the note returns the full list.
-        window.update(|_, cx| section.update(cx, |s, cx| s.clear_host_key_filter(cx)));
+        window.update(|_, cx| section.update(cx, |section, cx| section.clear_host_key_filter(cx)));
         render(window);
         let ids = node_ids(&capture, window);
         assert!(!has(&ids, "ssh-host-keys-arrival"));
@@ -874,11 +883,13 @@ fn removing_the_key_of_an_arrival_clears_the_filter_and_returns_the_full_list(
 
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let store = fixture.store();
-        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx))
+        });
         window.run_until_parked();
         window.update(|_, cx| {
-            section.update(cx, |s, cx| {
-                s.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
+            section.update(cx, |section, cx| {
+                section.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
             })
         });
         window.run_until_parked();
@@ -895,18 +906,19 @@ fn removing_the_key_of_an_arrival_clears_the_filter_and_returns_the_full_list(
             "the changed key is removed: {content}"
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_query.clone()),
+            with_section(section, window, |section| section.host_key_query.clone()),
             "",
             "the filter clears itself"
         );
-        assert!(!with_section(section, window, |s| s.host_key_arrival_visible()));
+        assert!(!with_section(section, window, |section| section
+            .host_key_arrival_visible()));
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             2,
             "the full list returns"
         );
         assert_eq!(
-            with_section(section, window, |s| s.host_key_count_text()),
+            with_section(section, window, |section| section.host_key_count_text()),
             "· 2"
         );
         let typed = window.update(|_, cx| {
@@ -930,7 +942,9 @@ fn existing_removal_feedback_is_unchanged_by_the_filter(cx: &mut TestAppContext)
 
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let store = fixture.store();
-        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx))
+        });
         window.run_until_parked();
 
         // A removal outside any filter keeps behaving as before: the key is
@@ -941,7 +955,7 @@ fn existing_removal_feedback_is_unchanged_by_the_filter(cx: &mut TestAppContext)
 
         assert!(!fixture.content().contains("alpha.internal"));
         assert_eq!(
-            with_section(section, window, |s| s.visible_host_key_count()),
+            with_section(section, window, |section| section.visible_host_key_count()),
             1
         );
         assert_eq!(field_of(section, window), SshFormField::TestButton);
@@ -991,7 +1005,7 @@ fn the_search_ring_follows_the_focus_of_its_input(cx: &mut TestAppContext) {
     with_ssh_section_harness(cx, |_app_state, section, window| {
         load_keys(section, window, three_keys());
         assert!(
-            !with_section(section, window, |s| s.host_key_search_focused),
+            !with_section(section, window, |section| section.host_key_search_focused),
             "nothing has focused the field yet"
         );
 
@@ -1005,7 +1019,7 @@ fn the_search_ring_follows_the_focus_of_its_input(cx: &mut TestAppContext) {
         render(window);
 
         assert!(
-            with_section(section, window, |s| s.host_key_search_focused),
+            with_section(section, window, |section| section.host_key_search_focused),
             "a field focused any way, a click included, shows its ring"
         );
     });
@@ -1063,8 +1077,8 @@ fn the_count_is_found_by_its_accessible_name(cx: &mut TestAppContext) {
             Some("3 recorded host keys".to_string())
         );
 
-        with_section(section, window, |s| {
-            s.set_host_key_query("2222".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("2222".into(), false)
         });
         render(window);
         let frame = capture.frame(window);
@@ -1080,8 +1094,8 @@ fn matched_text_is_marked_in_host_port_and_fingerprint(cx: &mut TestAppContext) 
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let capture = FrameCapture::observe(window);
         load_keys(section, window, three_keys());
-        with_section(section, window, |s| {
-            s.set_host_key_query("OMEGA".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("OMEGA".into(), false)
         });
         render(window);
         let marks = marked_texts(&capture, window);
@@ -1091,8 +1105,8 @@ fn matched_text_is_marked_in_host_port_and_fingerprint(cx: &mut TestAppContext) 
             "host match only: {marks:?}"
         );
 
-        with_section(section, window, |s| {
-            s.set_host_key_query("sha256:zz".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("sha256:zz".into(), false)
         });
         render(window);
         let marks = marked_texts(&capture, window);
@@ -1102,8 +1116,8 @@ fn matched_text_is_marked_in_host_port_and_fingerprint(cx: &mut TestAppContext) 
             "the fingerprint: {marks:?}"
         );
 
-        with_section(section, window, |s| {
-            s.set_host_key_query("omega.internal:2222".into(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query("omega.internal:2222".into(), false)
         });
         render(window);
         let marks = marked_texts(&capture, window);
@@ -1113,8 +1127,8 @@ fn matched_text_is_marked_in_host_port_and_fingerprint(cx: &mut TestAppContext) 
             "host:port as typed"
         );
 
-        with_section(section, window, |s| {
-            s.set_host_key_query(String::new(), false)
+        with_section(section, window, |section| {
+            section.set_host_key_query(String::new(), false)
         });
         render(window);
         assert!(
@@ -1135,28 +1149,21 @@ fn marked_texts(capture: &FrameCapture, window: &mut VisualTestContext) -> Vec<S
 
 #[test]
 fn highlighting_and_filtering_fold_case_the_same_way() {
-    for (host, query) in [
-        ("ΟΣ", "οσ"),
-        ("ΟΣ", "ος"),
-        ("ος", "οσ"),
-        ("İstanbul", "i"),
-        ("Bastion", "BAS"),
+    for (host, query, matches) in [
+        ("ΟΣ", "οσ", true),
+        ("ΟΣ", "ος", true),
+        ("ΟΣ", "ΟΣ", true),
+        ("ος", "οσ", true),
+        ("οσ", "ΟΣ", true),
+        ("İstanbul", "i", true),
+        ("Bastion", "BAS", true),
+        ("ΟΣ", "ον", false),
     ] {
         let keys = [key(host, 22, "SHA256:zzzz")];
         let filtered = matching_host_keys(&keys, query) == vec![0];
         let host_marked = !highlight_ranges(&format!("{host}:22"), query).is_empty();
-        let in_host = format!("{host}:22")
-            .chars()
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-            .contains(
-                &query
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .collect::<String>(),
-            );
+        assert_eq!(filtered, matches, "host {host:?} query {query:?}");
         assert_eq!(filtered, host_marked, "host {host:?} query {query:?}");
-        assert_eq!(filtered, in_host, "host {host:?} query {query:?}");
     }
 }
 
@@ -1323,5 +1330,41 @@ fn removing_another_key_that_matches_the_arrival_query_keeps_the_arrival_filter(
         assert!(with_section(section, window, |section| {
             section.host_key_arrival_visible()
         }));
+    });
+}
+
+#[gpui::test]
+fn clearing_the_arrival_filter_keeps_the_cursor_row_in_view(cx: &mut TestAppContext) {
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.simulate_resize(gpui::size(px(1400.), px(900.)));
+        let capture = FrameCapture::observe(window);
+        load_keys(section, window, numbered_keys(200));
+        with_section(section, window, |section| {
+            section.set_host_key_query("db-001".into(), true)
+        });
+        render(window);
+        assert_eq!(
+            with_section(section, window, |section| section.visible_host_key_count()),
+            100
+        );
+
+        ring_on(section, window, SshFormField::HostKeyRemove(80));
+        with_section(section, window, |section| {
+            section.sync_host_key_cursor_target()
+        });
+        window.update(|_, cx| section.update(cx, |section, cx| section.clear_host_key_filter(cx)));
+        render(window);
+
+        let target = with_section(section, window, |section| match section.ssh_form_field {
+            SshFormField::HostKeyRemove(index) => index,
+            other => panic!("the cursor left the list: {other:?}"),
+        });
+        assert_eq!(target, 180, "the cursor stays on its key");
+        let wanted = host_key_remove_id_for(&numbered_keys(200)[target]);
+        let ids = node_ids(&capture, window);
+        assert!(
+            has(&ids, &wanted),
+            "row {target} ({wanted}) is in view after clearing: {ids:?}"
+        );
     });
 }
