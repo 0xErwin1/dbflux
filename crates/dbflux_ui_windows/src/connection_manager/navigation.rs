@@ -1,3 +1,4 @@
+use super::ssh_test::HostKeyAction;
 use crate::settings::SettingsSectionId;
 use crate::ssh_shared::SshAuthSelection;
 use dbflux_app::keymap::{Command, ContextId};
@@ -72,6 +73,9 @@ pub(super) struct SshNavState {
     pub(super) has_selected_tunnel: bool,
     pub(super) auth_method: SshAuthSelection,
     pub(super) can_save_tunnel: bool,
+    /// The action of the host-key banner under Test SSH, when one shows: a
+    /// ring stop between the test row and the Test connection button.
+    pub(super) host_key_action: Option<HostKeyAction>,
 }
 
 impl SshNavState {
@@ -88,7 +92,13 @@ impl SshNavState {
             has_selected_tunnel,
             auth_method,
             can_save_tunnel,
+            host_key_action: None,
         }
+    }
+
+    pub(super) fn with_host_key_action(mut self, action: Option<HostKeyAction>) -> Self {
+        self.host_key_action = action;
+        self
     }
 }
 
@@ -348,6 +358,16 @@ impl FormFocus {
         }
     }
 
+    /// The stop below the Test SSH row (and Save as tunnel): the host-key
+    /// banner's action while one shows, else Test connection.
+    fn below_ssh_test_row(state: SshNavState) -> Self {
+        match state.host_key_action {
+            Some(HostKeyAction::Trust) => FormFocus::SshTrustHost,
+            Some(HostKeyAction::OpenSettings) => FormFocus::SshOpenHostKeys,
+            None => FormFocus::TestConnection,
+        }
+    }
+
     // === SSH Tab: Vertical Navigation (j/k) ===
 
     pub(super) fn down_ssh(self, state: SshNavState) -> Self {
@@ -374,7 +394,8 @@ impl FormFocus {
                 }
                 SshTunnelSelector | SshTunnelClear => SshEditInSettings,
                 SshEditInSettings => TestSsh,
-                TestSsh => TestConnection,
+                TestSsh => Self::below_ssh_test_row(state),
+                SshTrustHost | SshOpenHostKeys => TestConnection,
                 TestConnection => Save,
                 Save => Name,
                 _ => Name,
@@ -411,10 +432,11 @@ impl FormFocus {
                     if state.can_save_tunnel {
                         SaveAsTunnel
                     } else {
-                        TestConnection
+                        Self::below_ssh_test_row(state)
                     }
                 }
-                SaveAsTunnel => TestConnection,
+                SaveAsTunnel => Self::below_ssh_test_row(state),
+                SshTrustHost | SshOpenHostKeys => TestConnection,
                 TestConnection => Save,
                 Save => Name,
                 _ => Name,
@@ -447,7 +469,11 @@ impl FormFocus {
                     }
                 }
                 TestSsh => SshEditInSettings,
-                TestConnection => TestSsh,
+                SshTrustHost | SshOpenHostKeys => TestSsh,
+                TestConnection => match state.host_key_action {
+                    Some(_) => Self::below_ssh_test_row(state),
+                    None => TestSsh,
+                },
                 Save => TestConnection,
                 _ => Save,
             }
@@ -480,8 +506,17 @@ impl FormFocus {
                         SshPassword
                     }
                 }
-                TestConnection => {
+                SshTrustHost | SshOpenHostKeys => {
                     if state.can_save_tunnel {
+                        SaveAsTunnel
+                    } else {
+                        TestSsh
+                    }
+                }
+                TestConnection => {
+                    if state.host_key_action.is_some() {
+                        Self::below_ssh_test_row(state)
+                    } else if state.can_save_tunnel {
                         SaveAsTunnel
                     } else {
                         TestSsh
@@ -1679,6 +1714,7 @@ impl ConnectionManagerWindow {
             self.access.ssh_auth_method,
             can_save_tunnel,
         )
+        .with_host_key_action(self.ssh_host_key_action(cx))
     }
 
     pub(super) fn proxy_nav_state(&self, cx: &Context<Self>) -> ProxyNavState {
@@ -1821,7 +1857,9 @@ impl ConnectionManagerWindow {
                         SshKeyPath | SshKeyBrowse | SshPassphrase | SshSaveSecret | SshPassword => {
                             4 + tunnel_offset
                         }
-                        TestSsh | SaveAsTunnel => 5 + tunnel_offset,
+                        TestSsh | SaveAsTunnel | SshTrustHost | SshOpenHostKeys => {
+                            5 + tunnel_offset
+                        }
                         _ => 0,
                     }
                 }
@@ -2542,6 +2580,12 @@ impl ConnectionManagerWindow {
             }
             FormFocus::SaveAsTunnel => {
                 self.save_current_ssh_as_tunnel(cx);
+            }
+            FormFocus::SshTrustHost => {
+                self.trust_ssh_host_key(cx);
+            }
+            FormFocus::SshOpenHostKeys => {
+                self.open_ssh_host_keys_settings(cx);
             }
 
             FormFocus::SettingsRefreshPolicy => {

@@ -60,7 +60,7 @@ use snippets_section::SnippetsSection;
 use ssh_tunnels_section::SshTunnelsSection;
 use updates_section::UpdatesSection;
 
-pub use self::open_window::open_or_focus_settings;
+pub use self::open_window::{open_or_focus_settings, open_settings_at_ssh_host_keys};
 pub use self::section_trait::{SettingsSection, SettingsSectionId};
 
 const SETTINGS_SIDEBAR_DEFAULT_WIDTH: Pixels = crate::tokens::SettingsMetrics::NAV_WIDTH;
@@ -528,6 +528,14 @@ impl ActiveSettingsSection {
     }
 }
 
+#[cfg(test)]
+impl SettingsCoordinator {
+    /// The section the window shows, for tests outside this module.
+    pub(crate) fn shown_section(&self) -> SettingsSectionId {
+        self.active_section
+    }
+}
+
 pub struct SettingsCoordinator {
     app_state: Entity<AppStateEntity>,
     sidebar_tree: TreeNav,
@@ -539,6 +547,10 @@ pub struct SettingsCoordinator {
     active_section_entity: ActiveSettingsSection,
     active_section_view: AnyView,
     pending_section_confirm: Option<SettingsSectionId>,
+    /// The next SSH tunnels page scrolls to its recorded host keys: set by
+    /// the Open Settings action of the Connection Manager's changed-key
+    /// banner, taken once that page is the active one.
+    pending_reveal_ssh_host_keys: bool,
     /// Shared confirmation modal; currently hosts the section-switch discard
     /// confirmation rendered by `render`.
     section_confirm: Entity<ModalConfirm>,

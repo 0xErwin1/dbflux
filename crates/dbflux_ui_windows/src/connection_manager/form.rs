@@ -916,6 +916,11 @@ impl ConnectionManagerWindow {
         let password = self.form.input_password.read(cx).value().to_string();
         let password = (!password.is_empty()).then(|| SecretString::from(password));
         let ssh_secret = self.get_ssh_secret(cx).map(SecretString::from);
+        let ssh_target = self
+            .access
+            .ssh_enabled
+            .then(|| self.effective_ssh_test_config(cx))
+            .flatten();
 
         cx.spawn(async move |_this, cx| {
             let profile_id = profile.id;
@@ -1076,7 +1081,8 @@ impl ConnectionManagerWindow {
             )
             .await;
 
-            let settlement = TestSettlement::from_outcome(profile_name, outcome);
+            let settlement =
+                TestSettlement::from_outcome(profile_name, outcome).with_ssh_target(ssh_target);
 
             cx.update(|cx| {
                 let cancelled = settle_app_state.update(cx, |state, cx| {
@@ -1109,9 +1115,17 @@ struct TestSettlement {
     probe_failure: Option<String>,
     hook_failure: Option<String>,
     cleanup_failure: Option<String>,
+    /// The inline or saved SSH tunnel the test dialled, so a host-key refusal
+    /// is routed only while the form still names it.
+    ssh_target: Option<SshTunnelConfig>,
 }
 
 impl TestSettlement {
+    fn with_ssh_target(mut self, ssh_target: Option<SshTunnelConfig>) -> Self {
+        self.ssh_target = ssh_target;
+        self
+    }
+
     fn from_outcome(profile_name: String, outcome: TestConnectionOutcome) -> Self {
         let probe_failure = match &outcome.probe {
             Err(TestConnectionFailure::Probe(message)) => Some(message.clone()),
@@ -1129,6 +1143,7 @@ impl TestSettlement {
             probe_failure,
             hook_failure,
             cleanup_failure,
+            ssh_target: None,
         }
     }
 }
@@ -1150,6 +1165,7 @@ impl ConnectionManagerWindow {
             probe_failure,
             hook_failure,
             cleanup_failure,
+            ssh_target,
         } = settlement;
 
         if cancelled {
@@ -1185,8 +1201,16 @@ impl ConnectionManagerWindow {
             }
             Err(error) => {
                 info!("Test connection failed: {}", error);
+                if self.route_ssh_host_key_refusal(&error, ssh_target.as_ref(), cx) {
+                    self.test_result = None;
+                    cx.notify();
+                    return;
+                }
                 self.test_status = TestStatus::Failed;
-                let message = normalize_aws_credentials_error(&profile_name, &error);
+                let message = collapse_repeated_connection_failed(normalize_aws_credentials_error(
+                    &profile_name,
+                    &error,
+                ));
                 self.test_error = Some(message.clone());
                 self.test_result = None;
 
@@ -1511,6 +1535,20 @@ fn format_detached_hook_cleanup_failure(
         task_ids = task_ids,
         error = error.source().to_string()
     )
+}
+
+/// The driver error already starts with "Connection failed: ", and the paths
+/// that wrap it add the prefix again; the shown text carries it once.
+fn collapse_repeated_connection_failed(message: String) -> String {
+    const PREFIX: &str = "Connection failed: ";
+
+    let mut rest = message.as_str();
+    while let Some(inner) = rest.strip_prefix(PREFIX)
+        && inner.starts_with(PREFIX)
+    {
+        rest = inner;
+    }
+    rest.to_string()
 }
 
 /// Detect AWS SDK credential-resolution failures and replace them with a

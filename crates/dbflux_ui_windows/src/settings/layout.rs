@@ -118,6 +118,55 @@ pub(super) fn scrolled_form_section_shell(
         )
 }
 
+/// [`sticky_form_shell`] whose scrolling body follows `scroll`, so the section
+/// can scroll a group into view (the SSH tunnels page reveals its recorded
+/// host keys).
+pub(super) fn scrolled_sticky_form_shell(
+    header: impl IntoElement,
+    body: impl IntoElement,
+    footer: Option<AnyElement>,
+    scroll: &ScrollHandle,
+) -> Div {
+    div()
+        .flex_1()
+        .h_full()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("settings-detail-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .px(SettingsMetrics::BODY_PADDING_X)
+                        .pt(SettingsMetrics::DETAIL_PADDING_TOP)
+                        .pb(Spacing::XL)
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(body),
+                )
+                .vertical_scrollbar(scroll),
+        )
+        .when_some(footer, |shell, footer| {
+            shell.child(
+                div()
+                    .flex_shrink_0()
+                    .px(SettingsMetrics::BODY_PADDING_X)
+                    .py(Spacing::MD)
+                    .child(footer),
+            )
+        })
+}
+
 /// Detail pane of a master-detail page: `header` (normally the first section
 /// header) and the form body, scrolling together inside the page margins.
 /// `footer` is drawn under the scrolling area, when present.
@@ -480,7 +529,8 @@ mod tests {
             "mcp_section.rs",
             "proxies_section.rs",
             "rpc_services.rs",
-            "ssh_tunnels_section.rs",
+            "ssh_tunnels_section/mod.rs",
+            "ssh_tunnels_section/render.rs",
         ] {
             let source = read_settings_file(file_name);
 
@@ -508,7 +558,8 @@ mod tests {
             "mcp_section.rs",
             "proxies_section.rs",
             "rpc_services.rs",
-            "ssh_tunnels_section.rs",
+            "ssh_tunnels_section/mod.rs",
+            "ssh_tunnels_section/render.rs",
         ] {
             let source = read_settings_file(file_name);
 

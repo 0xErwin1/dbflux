@@ -1,6 +1,6 @@
 {
   "title": "DBFlux redesign: SSH host keys · dark",
-  "brief": "T5b closes the T5 regression: a new SSH host refuses to connect and the desktop had no way to trust it. The SSH tunnel settings form's test action shows the presented fingerprint with a Trust this host action for an unknown host, a hard stop with both fingerprints when the recorded key changed, and the SSH tunnels section lists every recorded host key with removal.",
+  "brief": "T5b closes the T5 regression: a new SSH host refuses to connect and the desktop had no way to trust it. The SSH tunnel settings form's test action shows the presented fingerprint with a Trust this host action for an unknown host, a hard stop with both fingerprints when the recorded key changed, and the SSH tunnels section lists every recorded host key with removal. T6 carries the same two states into the Connection Manager: the SSH tunnel configured inline on a connection's Access tab gets the same banner under Test SSH, so a new host can be trusted there and a changed key is a hard stop.",
   "feature": "odd/tasks/headless-server.md",
   "artboards": [
     {
@@ -23,6 +23,20 @@
       "tradeoff": "Recorded keys live in the SSH tunnels section right under the form that uses them; the pane scrolls, so the group sits below the fold instead of getting its own settings page.",
       "width": 1320,
       "height": 900
+    },
+    {
+      "file": "04-isl-ssh-conn-manager-unknown-host.html",
+      "title": "Connection Manager, Access tab: test fails, host key unknown",
+      "tradeoff": "The same banner sits under Test SSH, one step from the failure, instead of a raw error line; the form above it is the inline SSH tunnel form unchanged, so the banner sits below the fold on a shorter window.",
+      "width": 1040,
+      "height": 1300
+    },
+    {
+      "file": "05-isl-ssh-conn-manager-changed-key.html",
+      "title": "Connection Manager, Access tab: test fails, host key changed",
+      "tradeoff": "A hard stop with both fingerprints and no trust action, as in Settings; an Open Settings button opens SSH tunnels at Recorded host keys, where the old key is removed, so recovering a rebuilt host takes one extra window.",
+      "width": 1040,
+      "height": 1300
     }
   ]
 }
