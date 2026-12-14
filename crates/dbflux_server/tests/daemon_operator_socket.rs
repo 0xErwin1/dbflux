@@ -13,6 +13,7 @@
 // is the intended signal.
 #![expect(
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
     reason = "the client and fixture helpers abort when the socket, the store or \
               the database cannot be prepared, and a helper that cannot read a \
@@ -217,6 +218,43 @@ fn start_operator(seed: impl FnOnce(&StorageRuntime), extra_config: &str) -> Dae
     process
 }
 
+/// Connects once the daemon has a free slot for the uid, and returns how many
+/// attempts that took. A peer at the cap is dropped before its hello is
+/// answered, so an unanswered hello means "no slot yet".
+fn connect_once_a_slot_is_free(path: &Path) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set the read timeout");
+            let hello = concat!(
+                r#"{"id":0,"op":"hello","protocol_version":2,"#,
+                r#""client_name":"the slot probe","capabilities":[]}"#,
+                "\n"
+            );
+            let mut answer = Vec::new();
+            let answered = stream.write_all(hello.as_bytes()).is_ok()
+                && std::io::BufRead::read_until(
+                    &mut std::io::BufReader::new(&mut stream),
+                    b'\n',
+                    &mut answer,
+                )
+                .is_ok_and(|read| read > 0);
+            if answered {
+                return attempts;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no connection slot freed within 10 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A PostgreSQL profile that points at `host:port`, which the caller picks:
 /// 127.0.0.1:1 is the nothing-listens default, and a silent local listener
 /// is how a test holds statements in flight.
@@ -253,6 +291,10 @@ fn seed_postgres_profile_at(
     config.port = Some(port as i32);
     config.user = Some("nobody".to_string());
     config.database_name = Some("none".to_string());
+    // The daemon serves only verified TLS (C1'), so a profile that is meant
+    // to reach the dial — a refused port, a silent listener — carries the one
+    // mode the strict gate lets through.
+    config.ssl_mode = "verify-full".to_string();
     profile_repository
         .driver_configs()
         .upsert(&config)
@@ -675,13 +717,24 @@ fn an_unauthorized_uid_cannot_connect_and_the_refusal_is_audited_once() {
     }
 
     let uid = current_uid();
-    let refusals = wait_for_audit(&daemon, 1, |event| {
+    // A second refused connection is the marker: the accept loop handles
+    // connections in order, so once its row exists the first connection's
+    // refusal has been fully written, and a duplicate of it would show as a
+    // third row.
+    let second = std::os::unix::net::UnixStream::connect(daemon.operator_socket_path())
+        .expect("connect again");
+    second
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout");
+    let mut second = second;
+    let _closed = second.read(&mut buffer);
+    let refusals = wait_for_audit(&daemon, 2, |event| {
         event.error_code.as_deref() == Some("operator_peer_not_authorized")
     });
     assert_eq!(
         refusals.len(),
-        1,
-        "one refused connection is exactly one audit row"
+        2,
+        "two refused connections are exactly two audit rows, never a duplicate"
     );
     assert_eq!(
         refusals[0].actor_id,
@@ -848,6 +901,486 @@ fn a_statement_follows_the_read_only_and_environment_rules_and_is_audited() {
     assert!(codes.contains(&"read_only"), "{codes:?}");
     assert!(codes.contains(&"environment_refused"), "{codes:?}");
     assert!(codes.contains(&"connect_failed"), "{codes:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Statements honour what the headless gate honours (F1)
+// ---------------------------------------------------------------------------
+
+/// The profiles a rule test runs against, with the connections the silent
+/// one has accepted.
+struct RuleFixture {
+    daemon: DaemonProcess,
+    /// Points at a silent listener: a statement that is not refused shows up
+    /// as a connection the listener accepted, and then hangs.
+    silent_profile_id: String,
+    /// Points at a port nothing listens on: a statement that is not refused
+    /// fails at the TCP attempt, quickly.
+    dead_profile_id: String,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RuleFixture {
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn start_with_rule(environment_rule_override: Option<&'static str>) -> RuleFixture {
+    let (port, accepted) = silent_tcp_listener();
+    let mut silent_profile_id = String::new();
+    let mut dead_profile_id = String::new();
+    let rules = || ProfileRules {
+        read_only: false,
+        environment: None,
+        environment_rule_override,
+    };
+    let daemon = start_operator(
+        |runtime| {
+            silent_profile_id = seed_postgres_profile_at(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "silent",
+                ("127.0.0.1", port),
+                rules(),
+                None,
+            );
+            dead_profile_id = seed_postgres_profile_at(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "dead",
+                ("127.0.0.1", 1),
+                rules(),
+                None,
+            );
+        },
+        "",
+    );
+    RuleFixture {
+        daemon,
+        silent_profile_id,
+        dead_profile_id,
+        accepted,
+    }
+}
+
+#[test]
+fn an_environment_that_needs_a_typed_confirmation_or_approval_refuses_before_dialing() {
+    for (rule, decision) in [
+        ("typed_confirmation", "confirm_typed"),
+        ("require_approval", "require_approval"),
+    ] {
+        let fixture = start_with_rule(Some(rule));
+        let (mut client, _) = OperatorClient::connect(&fixture.daemon.operator_socket_path());
+        let silent = client.open_session(&fixture.silent_profile_id);
+
+        let (answer, raw) = client.execute(&silent, "UPDATE users SET active = false WHERE id = 1");
+        assert_eq!(answer["type"], "error", "{rule}: {raw}");
+        assert_eq!(answer["code"], "confirmation_required", "{rule}: {raw}");
+        assert!(
+            answer["message"]
+                .as_str()
+                .expect("the message")
+                .contains("confirmation"),
+            "{rule}: the refusal says a confirmation is missing: {raw}"
+        );
+        assert_eq!(
+            fixture.accepted(),
+            0,
+            "{rule}: the refusal comes before any connection is dialed"
+        );
+
+        // A read is not gated by the environment rule: it goes on to dial.
+        let dead = client.open_session(&fixture.dead_profile_id);
+        let (answer, raw) = client.execute(&dead, "SELECT 1");
+        assert_eq!(answer["code"], "connect_failed", "{rule}: {raw}");
+
+        let refused = wait_for_audit(&fixture.daemon, 1, |event| {
+            event.error_code.as_deref() == Some("confirmation_required")
+        });
+        assert_eq!(refused.len(), 1, "{rule}: the refusal is one audit row");
+        assert!(
+            refused[0]
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains(decision)),
+            "{rule}: the row names the environment decision: {:?}",
+            refused[0].summary
+        );
+    }
+}
+
+#[test]
+fn a_dangerous_statement_is_refused_before_dialing_on_an_unguarded_profile() {
+    let fixture = start_with_rule(None);
+    let (mut client, _) = OperatorClient::connect(&fixture.daemon.operator_socket_path());
+    let silent = client.open_session(&fixture.silent_profile_id);
+
+    for sql in [
+        "DELETE FROM users",
+        "UPDATE users SET active = false",
+        "TRUNCATE users",
+    ] {
+        let (answer, raw) = client.execute(&silent, sql);
+        assert_eq!(answer["type"], "error", "{sql}: {raw}");
+        assert_eq!(answer["code"], "confirmation_required", "{sql}: {raw}");
+    }
+    assert_eq!(
+        fixture.accepted(),
+        0,
+        "no dangerous statement dialed the database"
+    );
+
+    // The same statement with its guard, and a plain read, are not dangerous:
+    // they go on to dial.
+    let dead = client.open_session(&fixture.dead_profile_id);
+    for sql in ["DELETE FROM users WHERE id = 1", "SELECT 1"] {
+        let (answer, raw) = client.execute(&dead, sql);
+        assert_eq!(answer["code"], "connect_failed", "{sql}: {raw}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict egress on every profile the daemon serves (C1', F3)
+// ---------------------------------------------------------------------------
+
+/// Starts a daemon with an unlocked, empty store, so a copy can be written.
+fn start_with_unlocked_store(
+    seed: impl FnOnce(&StorageRuntime),
+    scratch: &Path,
+) -> (DaemonProcess, OperatorClient) {
+    let store_path = empty_store_file(scratch);
+    let daemon = start_operator(
+        seed,
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = client.request(json!({
+        "op": "unlock_store",
+        "passphrase": String::from_utf8_lossy(PASSPHRASE),
+    }));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+    (daemon, client)
+}
+
+/// Copies `profile` and returns the answer.
+fn copy(client: &mut OperatorClient, profile: &dbflux_core::ConnectionProfile) -> (Value, String) {
+    client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(profile).expect("serialize the profile"),
+        "secrets": [],
+        "bastion_host_key": null,
+    }))
+}
+
+/// A plain PostgreSQL profile for the desktop to send, with `ssl_mode`.
+fn desktop_postgres(ssl_mode: Option<&str>) -> dbflux_core::ConnectionProfile {
+    let mut profile = desktop_profile();
+    profile.hooks = None;
+    if let dbflux_core::DbConfig::Postgres { ssl_mode: mode, .. } = &mut profile.config {
+        *mode = ssl_mode.map(str::to_string);
+    }
+    profile
+}
+
+#[test]
+fn a_copied_postgres_profile_without_an_ssl_mode_is_refused_by_the_strict_gate() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let (answer, raw) = copy(&mut client, &desktop_postgres(None));
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    let session = client.open_session(answer["profile_id"].as_str().expect("the new id"));
+
+    // The profile never said how to verify the server: the driver's default
+    // is `prefer`, which the strict gate refuses, naming it.
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "connect_failed", "{raw}");
+    let message = answer["message"].as_str().expect("the message");
+    assert!(message.contains("verify-full"), "{raw}");
+    assert!(
+        message.contains("'prefer'"),
+        "the refusal names the mode: {raw}"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn a_copied_postgres_profile_that_verifies_the_server_reaches_the_dial() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let (answer, raw) = copy(&mut client, &desktop_postgres(Some("verify-full")));
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    let session = client.open_session(answer["profile_id"].as_str().expect("the new id"));
+
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "connect_failed", "{raw}");
+    let message = answer["message"].as_str().expect("the message");
+    assert!(
+        !message.contains("verify-full"),
+        "verify-full passes the gate and fails at the dial instead: {raw}"
+    );
+    assert!(
+        message.contains("Connection refused at 127.0.0.1:1"),
+        "the attempt reached TCP, where nothing listens: {raw}"
+    );
+    drop(daemon);
+}
+
+/// A Redis profile: a driver the daemon has no strict TLS gate for.
+fn desktop_redis() -> dbflux_core::ConnectionProfile {
+    dbflux_core::ConnectionProfile::new(
+        "cache",
+        dbflux_core::DbConfig::Redis {
+            use_uri: false,
+            uri: None,
+            host: "cache.example.com".to_string(),
+            port: 6379,
+            user: None,
+            database: None,
+            tls: false,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: None,
+            ssh_tunnel_profile_id: None,
+            topology: None,
+            sentinel_master_name: None,
+            additional_nodes: None,
+        },
+    )
+}
+
+#[test]
+fn a_copied_profile_of_a_driver_without_a_strict_gate_is_refused_naming_the_driver() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let (answer, raw) = copy(&mut client, &desktop_redis());
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "driver_unavailable", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("'redis'"),
+        "the refusal names the driver: {raw}"
+    );
+
+    let refused = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_copy_profile")
+            && event.error_code.as_deref() == Some("driver_unavailable")
+    });
+    assert_eq!(refused.len(), 1, "the refused copy is audited");
+}
+
+// The exception key is the PostgreSQL driver's own constant.
+#[cfg(feature = "postgres")]
+#[test]
+fn a_copied_profile_through_a_bastion_loopback_with_the_exception_flag_is_served() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+
+    let mut profile = dbflux_core::ConnectionProfile::new(
+        "docs",
+        dbflux_core::DbConfig::MongoDB {
+            use_uri: false,
+            uri: None,
+            host: "127.0.0.1".to_string(),
+            port: 27017,
+            user: None,
+            database: None,
+            auth_database: None,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: Some(dbflux_core::SshTunnelConfig {
+                host: "bastion.example.com".to_string(),
+                port: 22,
+                user: "op".to_string(),
+                auth_method: dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
+                ssh_config_host: None,
+            }),
+            ssh_tunnel_profile_id: None,
+        },
+    );
+
+    // Without the explicit flag the shape alone is not enough.
+    let (answer, raw) = copy(&mut client, &profile);
+    assert_eq!(answer["code"], "driver_unavailable", "{raw}");
+
+    profile.connection_settings = Some(dbflux_core::FormValues::from([(
+        dbflux_driver_postgres::driver::TUNNEL_LOOPBACK_EXCEPTION_SETTING.to_string(),
+        "true".to_string(),
+    )]));
+    let (answer, raw) = copy(&mut client, &profile);
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    drop(daemon);
+}
+
+#[test]
+fn a_loaded_profile_of_a_driver_without_a_strict_gate_refuses_its_session() {
+    let mut profile_id = String::new();
+    let daemon = start_operator(
+        |runtime| {
+            let uuid = uuid::Uuid::new_v4();
+            profile_id = uuid.to_string();
+            let mut record = ConnectionProfileDto::new(uuid, "cache".to_string());
+            record.driver_id = Some("redis".to_string());
+            let repository = runtime.connection_profiles();
+            repository.upsert(&record).expect("insert the profile");
+            let mut config =
+                ConnectionDriverConfigDto::new(profile_id.clone(), "Redis".to_string());
+            config.host = Some("cache.example.com".to_string());
+            config.port = Some(6379);
+            repository
+                .driver_configs()
+                .upsert(&config)
+                .expect("insert the driver config");
+        },
+        "",
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    let (answer, raw) = client.request(json!({
+        "op": "open_session",
+        "profile_id": profile_id,
+    }));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "driver_unavailable", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("'redis'"),
+        "the refusal names the driver: {raw}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sessions and requests are bounded (C11, F10)
+// ---------------------------------------------------------------------------
+
+fn open_session_answer(client: &mut OperatorClient, profile_id: &str) -> (Value, String) {
+    client.request(json!({"op": "open_session", "profile_id": profile_id}))
+}
+
+#[test]
+fn a_connection_and_a_uid_cannot_hold_sessions_without_limit() {
+    use dbflux_server::operator::{MAX_SESSIONS_PER_CONNECTION, MAX_SESSIONS_PER_UID};
+
+    let mut profile_id = String::new();
+    let daemon = start_operator(
+        |runtime| {
+            profile_id = seed_profile(
+                runtime,
+                uuid::Uuid::new_v4(),
+                "cursor",
+                false,
+                None,
+                None,
+                None,
+            );
+        },
+        "",
+    );
+
+    // One connection holds its allowance, and the next open is refused.
+    let (mut first, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let mut held = Vec::new();
+    for _ in 0..MAX_SESSIONS_PER_CONNECTION {
+        held.push(first.open_session(&profile_id));
+    }
+    let (answer, raw) = open_session_answer(&mut first, &profile_id);
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "too_many_sessions", "{raw}");
+
+    // Closing one frees one: the cap counts what is open, not what was opened.
+    let (answer, raw) = first.request(json!({"op": "close_session", "session_id": held[0]}));
+    assert_eq!(answer["type"], "session_closed", "{raw}");
+    held[0] = first.open_session(&profile_id);
+
+    // Another connection of the same uid takes the rest of the uid's
+    // allowance, and then the uid is out of sessions on every connection.
+    let (mut second, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let remaining = MAX_SESSIONS_PER_UID - MAX_SESSIONS_PER_CONNECTION;
+    assert!(
+        remaining <= MAX_SESSIONS_PER_CONNECTION,
+        "the second connection can hold what is left of the uid's allowance"
+    );
+    for _ in 0..remaining {
+        second.open_session(&profile_id);
+    }
+    let (mut third, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = open_session_answer(&mut third, &profile_id);
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "too_many_sessions", "{raw}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .expect("the message")
+            .contains("uid"),
+        "the refusal names the uid's cap: {raw}"
+    );
+
+    // A closed session frees the uid's allowance for any of its connections.
+    let (answer, raw) = first.request(json!({"op": "close_session", "session_id": held[1]}));
+    assert_eq!(answer["type"], "session_closed", "{raw}");
+    third.open_session(&profile_id);
+}
+
+#[test]
+fn a_uid_that_sends_requests_faster_than_the_rate_limit_is_answered_rate_limited() {
+    use dbflux_server::operator::REQUEST_BURST;
+
+    let daemon = start_operator(|_| {}, "");
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    // Far more requests than the burst, pipelined: the daemon reads them
+    // faster than the bucket refills.
+    let total = u64::from(REQUEST_BURST) + 200;
+    for number in 1..=total {
+        client.frame(json!({"op": "list_profiles"}), number + 1, number);
+    }
+    let mut served = 0u64;
+    let mut limited = 0u64;
+    for number in 1..=total {
+        let (answer, raw) = client.read_answer(number + 1);
+        match answer["type"].as_str() {
+            Some("profiles") => served += 1,
+            Some("error") => {
+                assert_eq!(answer["code"], "rate_limited", "{raw}");
+                limited += 1;
+            }
+            other => panic!("unexpected answer {other:?}: {raw}"),
+        }
+    }
+    assert!(
+        served >= u64::from(REQUEST_BURST),
+        "the burst is served: {served}"
+    );
+    assert!(
+        limited >= 1,
+        "requests past the burst are limited: {limited}"
+    );
+
+    // The refusal is a reply, not a disconnect: the connection still works
+    // once the bucket has refilled a token. The frames above were numbered by
+    // hand, so the client's counters continue after them.
+    client.next_id = total + 2;
+    client.next_sequence = total + 1;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (answer, raw) = client.request(json!({"op": "list_profiles"}));
+        if answer["type"] == "profiles" {
+            break;
+        }
+        assert_eq!(answer["code"], "rate_limited", "{raw}");
+        assert!(Instant::now() < deadline, "the bucket refills");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,6 +1824,231 @@ fn a_wrong_passphrase_is_refused_counted_and_audited() {
     }
 }
 
+/// A daemon whose store holds one entry and starts locked, with a profile
+/// that needs it.
+fn start_with_locked_store(scratch: &Path) -> (DaemonProcess, String) {
+    let profile_uuid = uuid::Uuid::new_v4();
+    let profile_id = profile_uuid.to_string();
+    let store_path = store_file_with_entry(scratch, &profile_id, "password", PLANTED_SECRET);
+    let daemon = start_operator(
+        |runtime| {
+            seed_profile(
+                runtime,
+                profile_uuid,
+                "store-backed",
+                false,
+                None,
+                None,
+                Some("password"),
+            );
+        },
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    (daemon, profile_id)
+}
+
+fn unlock(client: &mut OperatorClient, passphrase: &str) -> (Value, String) {
+    client.request(json!({"op": "unlock_store", "passphrase": passphrase}))
+}
+
+#[test]
+fn repeated_wrong_passphrases_throttle_the_next_attempt_even_with_the_right_one() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, profile_id) = start_with_locked_store(scratch.path());
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    for _ in 0..dbflux_server::operator::UNLOCK_FREE_ATTEMPTS {
+        let (answer, raw) = unlock(&mut client, "a wrong passphrase");
+        assert_eq!(answer["code"], "wrong_passphrase", "{raw}");
+    }
+
+    // The next attempt is not even checked: backoff, not a verdict.
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "unlock_throttled", "{raw}");
+
+    // The store stays locked, and the throttled attempt is audited.
+    let session = client.open_session(&profile_id);
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "secrets_locked", "{raw}");
+    let throttled = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_store_unlock_throttled")
+    });
+    assert_eq!(throttled.len(), 1, "the throttled attempt is one audit row");
+}
+
+#[test]
+fn an_unlock_on_an_unlocked_store_verifies_the_passphrase_and_is_audited() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, _) = start_with_locked_store(scratch.path());
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+
+    // Already unlocked: a wrong passphrase is still wrong.
+    let (answer, raw) = unlock(&mut client, "not the passphrase");
+    assert_eq!(answer["code"], "wrong_passphrase", "{raw}");
+    let refused = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_store_unlock_refused")
+    });
+    assert_eq!(refused.len(), 1, "the refused check is audited");
+
+    // And the right one is verified and audited as such.
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+    let verified = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_store_unlock_verified")
+    });
+    assert_eq!(verified.len(), 1, "the verification is audited");
+}
+
+/// Makes every audit row with `action` fail to be written, the way a full or
+/// broken audit table would.
+fn block_audit_rows(daemon: &DaemonProcess, action: &str) {
+    dbflux_storage::test_support::execute_batch_at(
+        &daemon.database_path(),
+        &format!(
+            "CREATE TRIGGER block_{action} BEFORE INSERT ON aud_audit_events \
+             WHEN NEW.action = '{action}' \
+             BEGIN SELECT RAISE(ABORT, 'the audit table refuses this row'); END;"
+        ),
+    )
+    .expect("block the audit rows");
+}
+
+fn unblock_audit_rows(daemon: &DaemonProcess, action: &str) {
+    dbflux_storage::test_support::execute_batch_at(
+        &daemon.database_path(),
+        &format!("DROP TRIGGER block_{action};"),
+    )
+    .expect("unblock the audit rows");
+}
+
+#[test]
+fn an_unlock_whose_audit_row_cannot_be_written_fails_and_leaves_the_store_locked() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, profile_id) = start_with_locked_store(scratch.path());
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    block_audit_rows(&daemon, "operator_store_unlocked");
+
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "audit_unavailable", "{raw}");
+
+    // Nothing was unlocked: the action did not stand without its row.
+    let session = client.open_session(&profile_id);
+    let (answer, raw) = client.execute(&session, "SELECT 1");
+    assert_eq!(answer["code"], "secrets_locked", "{raw}");
+
+    // Once the audit works again the same unlock goes through.
+    unblock_audit_rows(&daemon, "operator_store_unlocked");
+    let (answer, raw) = unlock(&mut client, &String::from_utf8_lossy(PASSPHRASE));
+    assert_eq!(answer["type"], "store_unlocked", "{raw}");
+}
+
+#[test]
+fn a_copy_refused_for_a_locked_or_missing_store_is_audited_like_any_other_refusal() {
+    // Locked: the store exists and nothing unlocked it.
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let store_path = empty_store_file(scratch.path());
+    let daemon = start_operator(
+        |_| {},
+        &format!("store_path = \"{}\"\n", store_path.display()),
+    );
+    let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+    let (answer, raw) = copy(&mut client, &desktop_postgres(Some("verify-full")));
+    assert_eq!(answer["code"], "secrets_locked", "{raw}");
+    let refused = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_copy_profile")
+            && event.error_code.as_deref() == Some("secrets_locked")
+    });
+    assert_eq!(refused.len(), 1, "the locked refusal is one audit row");
+
+    // Missing: there is no store file at all.
+    let nowhere = tempfile::tempdir().expect("an empty directory for the missing store");
+    let missing = start_operator(
+        |_| {},
+        &format!(
+            "store_path = \"{}\"\n",
+            nowhere.path().join("store.db").display()
+        ),
+    );
+    let (mut client, _) = OperatorClient::connect(&missing.operator_socket_path());
+    let (answer, raw) = copy(&mut client, &desktop_postgres(Some("verify-full")));
+    assert_eq!(answer["code"], "store_not_initialized", "{raw}");
+    let refused = wait_for_audit(&missing, 1, |event| {
+        event.action.as_deref() == Some("operator_copy_profile")
+            && event.error_code.as_deref() == Some("store_not_initialized")
+    });
+    assert_eq!(
+        refused.len(),
+        1,
+        "the missing-store refusal is one audit row"
+    );
+}
+
+#[test]
+fn a_copy_whose_audit_row_cannot_be_written_fails_and_is_rolled_back() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+    let store_path = scratch.path().join("store.db");
+    let empty_store_len = std::fs::metadata(&store_path)
+        .expect("the store file")
+        .len();
+    block_audit_rows(&daemon, "operator_copy_profile");
+
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_postgres(Some("verify-full")))
+            .expect("serialize the profile"),
+        "secrets": [{"field": "password", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+    }));
+    assert_eq!(answer["type"], "error", "{raw}");
+    assert_eq!(answer["code"], "audit_unavailable", "{raw}");
+
+    // Nothing of the copy stands: not in the live registry, not in the
+    // daemon's database, and not in the store.
+    let (answer, raw) = client.request(json!({"op": "list_profiles"}));
+    assert_eq!(answer["profiles"], json!([]), "{raw}");
+    let stored =
+        dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository::open_at(
+            &daemon.database_path(),
+        )
+        .expect("open the daemon's profile repository")
+        .all()
+        .expect("read the stored profiles");
+    assert!(stored.is_empty(), "no profile row survives: {stored:?}");
+    assert_eq!(
+        std::fs::metadata(&store_path)
+            .expect("the store file")
+            .len(),
+        empty_store_len,
+        "the copied secret left the store"
+    );
+}
+
+#[test]
+fn a_decision_whose_audit_row_cannot_be_written_is_reported_failed() {
+    for (op, action) in [
+        ("approve_execution", "mcp_approve_execution"),
+        ("reject_execution", "mcp_reject_execution"),
+    ] {
+        let mut pending_id = String::new();
+        let daemon = start_operator(
+            |runtime| pending_id = seed_pending(runtime, "delete_records"),
+            "",
+        );
+        let (mut client, _) = OperatorClient::connect(&daemon.operator_socket_path());
+        block_audit_rows(&daemon, action);
+
+        let (answer, raw) = client.request(json!({"op": op, "pending_id": pending_id}));
+        assert_eq!(answer["type"], "error", "{op}: {raw}");
+        assert_eq!(answer["code"], "audit_unavailable", "{op}: {raw}");
+    }
+}
+
 /// A store file with one planted secret entry bound to `profile_id`, started
 /// locked (no unit credential ever unlocks it).
 fn store_file_with_entry(
@@ -1565,9 +2323,16 @@ fn a_response_write_failure_stops_dispatching_further_requests() {
     wait_for_audit(&daemon, 1, |event| {
         event.action.as_deref() == Some("operator_store_unlock_refused")
     });
-    // The daemon had ample time to run the second request too; only the
-    // first may have run.
-    std::thread::sleep(Duration::from_millis(500));
+    // The daemon holds one slot per live connection, and the harness caps a
+    // uid at four. Three idle connections and the dying one fill the cap, so
+    // a new connection is accepted only after the dying connection's task
+    // has ended — which is after its dispatch loop returned, having run its
+    // already-buffered second request or not.
+    let slot_holders: Vec<_> = (0..3)
+        .map(|_| OperatorClient::connect(&daemon.operator_socket_path()).0)
+        .collect();
+    let attempts = connect_once_a_slot_is_free(&daemon.operator_socket_path());
+    drop(slot_holders);
     let refusals = daemon
         .audit_events()
         .into_iter()
@@ -1575,7 +2340,8 @@ fn a_response_write_failure_stops_dispatching_further_requests() {
         .count();
     assert_eq!(
         refusals, 1,
-        "a connection whose writes fail dispatches no further requests"
+        "a connection whose writes fail dispatches no further requests \
+         (a slot freed after {attempts} attempts)"
     );
 }
 
@@ -1601,7 +2367,7 @@ fn a_missing_entry_named_secrets_locked_is_not_the_locked_store() {
                     environment: None,
                     environment_rule_override: None,
                 },
-                Some("secrets_locked"),
+                Some("x': secrets_locked: y"),
             );
         },
         &format!("store_path = \"{}\"\n", store_path.display()),
