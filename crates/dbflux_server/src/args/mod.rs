@@ -165,6 +165,59 @@ pub struct StoreInitArgs {
     /// Path of the store file to create.
     #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]
     pub store: PathBuf,
+
+    /// Argon2id memory cost of the passphrase key, in MiB (1 to 1024). The cost
+    /// is written into the store's header, so a store opens with the cost it was
+    /// created with.
+    #[arg(long, value_name = "MIB", default_value_t = DEFAULT_KDF_MEMORY_MIB)]
+    pub kdf_memory_mib: u32,
+
+    /// Argon2id passes over that memory (1 to 16).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_KDF_ITERATIONS)]
+    pub kdf_iterations: u32,
+
+    /// Argon2id lanes (1 to 8).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_KDF_PARALLELISM)]
+    pub kdf_parallelism: u32,
+}
+
+/// The defaults of the `--kdf-*` flags: the cost `store init` has always
+/// written, 64 MiB, 3 passes and 1 lane.
+const DEFAULT_KDF_MEMORY_MIB: u32 = 64;
+const DEFAULT_KDF_ITERATIONS: u32 = 3;
+const DEFAULT_KDF_PARALLELISM: u32 = 1;
+
+#[cfg(unix)]
+impl StoreInitArgs {
+    /// The Argon2id cost the flags ask for, checked against the store's
+    /// bounds before anything is prompted or written. A refusal names the
+    /// flags and their ranges.
+    pub fn argon2_params(&self) -> Result<crate::store::Argon2Params, crate::store::StoreError> {
+        use crate::store::{Argon2Params, StoreError};
+
+        let flag_ranges = format!(
+            "--kdf-memory-mib 1..={}, --kdf-iterations 1..={}, --kdf-parallelism 1..={}",
+            Argon2Params::MAX_MEMORY_KIB / 1024,
+            Argon2Params::MAX_TIME_COST,
+            Argon2Params::MAX_PARALLELISM
+        );
+        let refused = |reason: String| StoreError::UnsupportedParameters {
+            reason: format!("{reason}; the accepted values are {flag_ranges}"),
+        };
+
+        let Some(memory_kib) = self.kdf_memory_mib.checked_mul(1024) else {
+            return Err(refused(format!(
+                "memory cost {} MiB is too large",
+                self.kdf_memory_mib
+            )));
+        };
+        let params = Argon2Params::new(memory_kib, self.kdf_iterations, self.kdf_parallelism);
+        match params.validate() {
+            Ok(()) => Ok(params),
+            Err(StoreError::UnsupportedParameters { reason }) => Err(refused(reason)),
+            Err(other) => Err(other),
+        }
+    }
 }
 
 /// Arguments of `dbflux-server store set`.

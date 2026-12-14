@@ -180,15 +180,14 @@ pub struct Argon2Params {
 }
 
 impl Argon2Params {
-    /// The parameters `store init` uses: 64 MiB, 3 passes, 1 lane, above the
-    /// OWASP minimum for server-side passphrase storage. They travel in the
-    /// file header, so a store written with them opens with them.
+    /// The parameters `store init` uses unless told otherwise: 64 MiB, 3
+    /// passes, 1 lane, above the OWASP minimum for server-side passphrase
+    /// storage. They travel in the file header, so a store written with them
+    /// opens with them.
     ///
     /// [`Argon2Params::new`] and [`Argon2Params::validate`] are the store-level
-    /// API for other costs, with the bounds below. The `--kdf-*` flags that
-    /// expose them on `store init` are a follow-up wired after the daemon
-    /// argument changes land; until then `store init` always writes these
-    /// defaults.
+    /// API for other costs, with the bounds below; `store init` exposes them
+    /// as `--kdf-memory-mib`, `--kdf-iterations` and `--kdf-parallelism`.
     pub const DEFAULT: Self = Self::new(64 * 1024, 3, 1);
 
     pub const fn new(memory_kib: u32, time_cost: u32, parallelism: u32) -> Self {

@@ -66,7 +66,12 @@ dbflux-server store set db-password --profile <PROFILE-ID> --store /var/lib/dbfl
 ```
 
 `store init` creates an empty store and refuses to touch a path that is already
-occupied. `store set` adds or replaces one entry bound to a profile; a profile
+occupied. Its passphrase key is Argon2id; the cost defaults to 64 MiB, 3 passes and
+1 lane and can be raised with `--kdf-memory-mib` (1 to 1024), `--kdf-iterations`
+(1 to 16) and `--kdf-parallelism` (1 to 8). The cost is written into the file's
+header, so a store opens with the cost it was created with, and an unlock takes as
+much memory as the header says. A value outside those ranges is refused with exit
+code 2, naming the flags, before any prompt and with no file created. `store set` adds or replaces one entry bound to a profile; a profile
 refers to it with the store locator `<profile-id>/<entry-name>`. Each write
 publishes the next generation of the file atomically and syncs the directory
 that holds it. When that sync fails after the file was replaced, the command
