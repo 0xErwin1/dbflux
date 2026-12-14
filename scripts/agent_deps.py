@@ -32,7 +32,7 @@ FORBIDDEN_PREFIXES = (
     # Every DBFlux crate: the forwarder may not link storage, a driver, the
     # governance stack, the IPC layer or a UI crate.
     "dbflux_",
-    # GPUI and its platform shells (gpui, gpui-component, gpui-pre-*).
+    # GPUI and its platform shells (gpui, gpui_platform_*, gpui-component).
     "gpui",
     # Native dialogs and the display, font and Vulkan stack.
     "rfd",

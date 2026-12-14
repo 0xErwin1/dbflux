@@ -163,7 +163,7 @@ impl<T> Line<T> {
     }
 
     /// The stroke through `dots`.
-    fn build_path(&self, dots: &[Point<Pixels>]) -> Option<Path<Pixels>> {
+    fn build_path(&self, dots: &[Point<Pixels>]) -> Option<Path> {
         let mut builder = PathBuilder::stroke(self.stroke_width);
 
         if dots.is_empty() {
@@ -199,13 +199,14 @@ impl<T> Line<T> {
                 }
             }
             Curve::StepAfter => {
-                builder.move_to(dots[0]);
-                for (i, p) in dots.windows(2).enumerate() {
-                    builder.line_to(Point::new(p[1].x, p[0].y));
-                    // Don't draw the vertical line for the last point
-                    if i < dots.len() - 2 {
-                        builder.line_to(p[1]);
-                    }
+                // Each step runs at the previous value to the next x, then
+                // turns to the next value - the last point included, as in
+                // d3's `curveStepAfter`: without its final turn the last
+                // datum's value would never be drawn.
+                let vertices = super::step_after_vertices(&dots);
+                builder.move_to(vertices[0]);
+                for p in &vertices[1..] {
+                    builder.line_to(*p);
                 }
             }
         }
@@ -213,7 +214,7 @@ impl<T> Line<T> {
         builder.build().ok()
     }
 
-    fn path(&self, bounds: &Bounds<Pixels>) -> (Option<Path<Pixels>>, Vec<PaintQuad>) {
+    fn path(&self, bounds: &Bounds<Pixels>) -> (Option<Path>, Vec<PaintQuad>) {
         let (dots, paint_dots) = self.dots(bounds.origin);
         (self.build_path(&dots), paint_dots)
     }
@@ -230,7 +231,7 @@ impl<T> Line<T> {
         cache: &mut PathCache,
         window: &mut Window,
     ) {
-        let (dots, paint_dots) = self.dots(Point::default());
+        let (dots, paint_dots) = self.dots(bounds.origin);
         let mut key = ShapeKey::new((self.curve, self.stroke_width.as_f32().to_bits()));
         for dot in &dots {
             key.point(*dot);
@@ -240,8 +241,6 @@ impl<T> Line<T> {
         }
         // Dots are quads: cheap, and positioned at this frame's origin.
         for dot in paint_dots {
-            let mut dot = dot;
-            dot.bounds.origin = dot.bounds.origin + bounds.origin;
             window.paint_quad(dot);
         }
     }

@@ -369,7 +369,7 @@ impl SchemaVizDocument {
                     this.finish_fk_drag(cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let mouse = this.viewport_local_position(event.position);
                 let delta = event.delta.pixel_delta(px(1.0)).y;
                 let pan = this.diagram_pan(window);

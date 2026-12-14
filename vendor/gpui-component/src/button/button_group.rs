@@ -2,11 +2,9 @@ use gpui::Corners;
 use gpui::InteractiveElement;
 use gpui::ParentElement;
 use gpui::{App, Axis, Edges, ElementId, IntoElement, Window};
-use gpui::{
-    RenderOnce, StatefulInteractiveElement as _, StyleRefinement, Styled, div,
-    prelude::FluentBuilder as _,
-};
-use std::{cell::Cell, rc::Rc};
+use gpui::{RenderOnce, StyleRefinement, Styled, div, prelude::FluentBuilder as _};
+use gpui_base::LogicalStyledExt as _;
+use std::rc::Rc;
 
 use crate::{
     Disableable, Sizable, Size, StyledExt,
@@ -59,7 +57,7 @@ impl ButtonGroup {
 
     /// Adds a button as a child to the ButtonGroup.
     pub fn child(mut self, child: Button) -> Self {
-        self.children.push(child.disabled(self.disabled));
+        self.children.push(child);
         self
     }
 
@@ -150,10 +148,9 @@ impl ButtonVariants for ButtonGroup {
 }
 
 impl RenderOnce for ButtonGroup {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let children_len = self.children.len();
         let mut selected_ixs: Vec<usize> = Vec::new();
-        let state = Rc::new(Cell::new(None));
 
         for (ix, child) in self.children.iter().enumerate() {
             if child.selected {
@@ -161,24 +158,38 @@ impl RenderOnce for ButtonGroup {
             }
         }
 
+        // A keyboard click runs only the focused child's listener, never the
+        // group's, so every child computes the group's next selection from
+        // this frame's snapshot.
+        let selected_ixs = Rc::new(selected_ixs);
+        let on_click: Option<Rc<dyn Fn(&Vec<usize>, &mut Window, &mut App)>> =
+            self.on_click.map(Rc::from);
+        let multiple = self.multiple;
+
         let vertical = self.layout == Axis::Vertical;
+        let group_disabled = self.disabled;
 
         div()
             .id(self.id)
             .flex()
             .when(vertical, |this| this.flex_col().justify_center())
-            .when(!vertical, |this| this.items_center())
+            .when(!vertical, |this| this.flex_row_dir(cx).items_center())
             .refine_style(&self.style)
             .children(
                 self.children
                     .into_iter()
                     .enumerate()
                     .map(|(child_index, child)| {
-                        let state = Rc::clone(&state);
+                        let selected_ixs = Rc::clone(&selected_ixs);
+                        let on_click = on_click.clone();
                         // The group as a whole is a toggle control, so every
                         // child advertises its pressed state.
                         let selected = child.selected;
-                        let child = child.toggled(selected);
+                        // A disabled group disables every child, however it was
+                        // added; an enabled group keeps each child's own state.
+                        let child = child
+                            .toggled(selected)
+                            .when(group_disabled, |this| this.disabled(true));
                         let child = if children_len == 1 {
                             child
                         } else if child_index == 0 {
@@ -231,36 +242,27 @@ impl RenderOnce for ButtonGroup {
                         .when_some(self.variant, |this, variant| this.with_variant(variant))
                         .when(self.compact, |this| this.compact())
                         .when(self.outline, |this| this.outline())
-                        .when(self.on_click.is_some(), |this| {
-                            this.on_click(move |_, _, _| {
-                                state.set(Some(child_index));
+                        .when_some(on_click, |this, on_click| {
+                            this.on_click(move |_, window, cx| {
+                                let mut next = selected_ixs.as_ref().clone();
+                                if multiple {
+                                    if let Some(position) =
+                                        next.iter().position(|&selected| selected == child_index)
+                                    {
+                                        next.remove(position);
+                                    } else {
+                                        next.push(child_index);
+                                    }
+                                } else {
+                                    next.clear();
+                                    next.push(child_index);
+                                }
+                                on_click(&next, window, cx);
                             })
                         });
 
                         child
                     }),
-            )
-            .when_some(
-                self.on_click.filter(|_| !self.disabled),
-                move |this, on_click| {
-                    this.on_click(move |_, window, cx| {
-                        let mut selected_ixs = selected_ixs.clone();
-                        if let Some(ix) = state.get() {
-                            if self.multiple {
-                                if let Some(pos) = selected_ixs.iter().position(|&i| i == ix) {
-                                    selected_ixs.remove(pos);
-                                } else {
-                                    selected_ixs.push(ix);
-                                }
-                            } else {
-                                selected_ixs.clear();
-                                selected_ixs.push(ix);
-                            }
-                        }
-
-                        on_click(&selected_ixs, window, cx);
-                    })
-                },
             )
     }
 }
@@ -329,7 +331,8 @@ mod tests {
     }
 
     fn activate_key(cx: &mut VisualTestContext, key: &str) {
-        let keystroke = Keystroke::parse(key).unwrap();
+        let keystroke =
+            cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
         cx.simulate_event(KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,
@@ -370,41 +373,62 @@ mod tests {
     }
 
     #[gpui::test]
-    fn legacy_keyboard_click_does_not_reach_the_group_callback(cx: &mut TestAppContext) {
+    fn keyboard_click_reaches_the_group_callback(cx: &mut TestAppContext) {
+        // Enter on a focused child reports the same single selection a
+        // pointer click does.
         let (cx, _, changes) = group_harness(cx, false, true);
         cx.update(|window, cx| window.focus_next(cx));
         activate_key(cx, "enter");
-        assert!(changes.borrow().is_empty());
+        assert_eq!(changes.borrow().as_slice(), &[vec![0]]);
+
+        // Space toggles the focused child in a multiple group, on top of the
+        // rendered selection.
+        let (cx, _, changes) = group_harness(cx, true, true);
+        cx.update(|window, cx| window.focus_next(cx));
+        activate_key(cx, "space");
+        assert_eq!(changes.borrow().as_slice(), &[vec![1, 0]]);
     }
 
     #[gpui::test]
-    fn legacy_disabled_state_depends_on_builder_order(cx: &mut TestAppContext) {
+    fn disabled_group_disables_children_in_any_builder_order(cx: &mut TestAppContext) {
         struct DisabledOrderHarness(Rc<Cell<usize>>);
 
         impl Render for DisabledOrderHarness {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let first = self.0.clone();
-                let second = self.0.clone();
+                let button = |id: &'static str, clicks: Rc<Cell<usize>>| {
+                    Button::new(id)
+                        .label("Button")
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                };
                 crate::v_flex()
                     .child(
                         ButtonGroup::new("disabled-before-child")
                             .size(px(120.))
                             .disabled(true)
-                            .child(
-                                Button::new("first")
-                                    .label("First")
-                                    .on_click(move |_, _, _| first.set(first.get() + 1)),
-                            ),
+                            .child(button("first", self.0.clone())),
                     )
                     .child(
                         ButtonGroup::new("disabled-after-child")
                             .size(px(120.))
-                            .child(
-                                Button::new("second")
-                                    .label("Second")
-                                    .on_click(move |_, _, _| second.set(second.get() + 1)),
-                            )
+                            .child(button("second", self.0.clone()))
                             .disabled(true),
+                    )
+                    .child(
+                        ButtonGroup::new("disabled-children")
+                            .size(px(120.))
+                            .disabled(true)
+                            .children([button("third", self.0.clone())]),
+                    )
+                    .child(
+                        ButtonGroup::new("enabled-group")
+                            .size(px(120.))
+                            .child(button("fourth", self.0.clone()).disabled(true)),
+                    )
+                    // Control: proves the click points land on the buttons.
+                    .child(
+                        ButtonGroup::new("enabled-control")
+                            .size(px(120.))
+                            .child(button("fifth", self.0.clone())),
                     )
             }
         }
@@ -416,9 +440,11 @@ mod tests {
             move |_, _| DisabledOrderHarness(clicks)
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        cx.simulate_click(point(px(10.), px(60.)), Modifiers::default());
+        for y in [60., 180., 300., 420.] {
+            cx.simulate_click(point(px(10.), px(y)), Modifiers::default());
+        }
         assert_eq!(clicks.get(), 0);
-        cx.simulate_click(point(px(10.), px(180.)), Modifiers::default());
+        cx.simulate_click(point(px(10.), px(540.)), Modifiers::default());
         assert_eq!(clicks.get(), 1);
     }
 

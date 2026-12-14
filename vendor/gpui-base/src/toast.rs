@@ -339,10 +339,11 @@ impl Styled for ToastStack {
 
 impl ParentElement for ToastStack {
     fn extend(&mut self, children: impl IntoIterator<Item = AnyElement>) {
+        let first = self.children.len();
         self.children
             .extend(children.into_iter().enumerate().map(|(index, child)| {
                 (
-                    ElementId::NamedInteger("toast-stack-child".into(), index as u64),
+                    ElementId::NamedInteger("toast-stack-child".into(), (first + index) as u64),
                     child,
                 )
             }));
@@ -526,7 +527,7 @@ impl RenderOnce for ToastStack {
                     cx,
                 );
                 div()
-                    .id(item_id.clone())
+                    .id(item_id)
                     .absolute()
                     .top_0()
                     .left_0()
@@ -569,7 +570,6 @@ impl RenderOnce for ToastStack {
                             }
                             bounds.size.height = collapsed_height;
                         }
-                        let hovered_state = hovered_state.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
                             let hovered = bounds.contains(&event.position);
                             if hovered_state.replace(hovered) != hovered {
@@ -1012,6 +1012,26 @@ mod tests {
         assert_eq!(
             cx.debug_bounds("bottom-first-toast").unwrap().origin.y,
             initial_y - px(14.)
+        );
+    }
+
+    #[test]
+    fn separately_extended_stack_children_keep_distinct_ids() {
+        let stack = ToastStack::new("stack", ToastStackState::default())
+            .children([div().h(px(10.)), div().h(px(20.))])
+            .child(div().h(px(30.)))
+            .children([div().h(px(40.))]);
+        let ids = stack
+            .children
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 4);
+        let distinct = ids.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            distinct.len(),
+            ids.len(),
+            "children added by separate extend calls must not share one id: {ids:?}"
         );
     }
 }

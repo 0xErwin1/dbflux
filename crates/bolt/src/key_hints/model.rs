@@ -8,7 +8,9 @@
 
 use std::time::Duration;
 
-use gpui::{Action, AsKeystroke, KeyBinding, KeybindingKeystroke, Keystroke, SharedString};
+use gpui::{
+    Action, AsKeystroke, KeyBinding, KeybindingKeystroke, Keystroke, OperatingSystem, SharedString,
+};
 
 use crate::tokens::KeyHintMetrics;
 
@@ -223,10 +225,30 @@ pub fn matches_leader(keystroke: &Keystroke, leader: &Keystroke) -> bool {
     keystroke.should_match(&KeybindingKeystroke::from_keystroke(leader.clone()))
 }
 
+/// The operating system whose modifier spellings (`super-`, `cmd-`, `win-`)
+/// chord strings use: the one the application was compiled for, which is what
+/// `Keystroke::unparse` resolved before it took the OS as an argument.
+pub const fn host_operating_system() -> OperatingSystem {
+    if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    }
+}
+
+/// Parses a keystroke written for the host OS, resolving the `secondary-`
+/// alias the way `Keystroke::parse` did before it required a `'static` source.
+pub fn parse_keystroke(source: &str) -> Result<Keystroke, gpui::InvalidKeystrokeError> {
+    Keystroke::parse_with_os(source, host_operating_system())
+}
+
 /// The keycap labels of one keystroke, one per key, through the palette's
 /// shortcut splitter with the named keys the palette does not title.
 pub fn keystroke_caps(keystroke: &Keystroke) -> Vec<SharedString> {
-    let mut parts = crate::command_palette::palette_shortcut_parts(&keystroke.unparse());
+    let mut parts =
+        crate::command_palette::palette_shortcut_parts(&keystroke.unparse(host_operating_system()));
 
     if let Some(last) = parts.last_mut() {
         *last = named_keycap(last);

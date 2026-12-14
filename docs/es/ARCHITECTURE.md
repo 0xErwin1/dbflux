@@ -1914,7 +1914,7 @@ IA con una capa completa de gobernanza:
   contenedores agregan identificadores descriptivos (`SidebarPanel`,
   `CodeEditor`, `ResultPanel`, …) solo para predicados del usuario. El GPUI
   vendorizado trae los cambios de dispatch que necesita el motor
-  (`vendor/gpui-pre/VENDOR.md`, keyboard dispatch).
+  (`vendor/gpui/VENDOR.md`, keyboard dispatch).
 - Modo Vim: `crates/dbflux_components/src/vim/` contiene la máquina de teclas
   (`machine.rs`) y `VimBinding`, el estado y los listeners que la aplican a un
   `EditorState`. Una vista que aloja editores implementa `VimHost`, nombrando

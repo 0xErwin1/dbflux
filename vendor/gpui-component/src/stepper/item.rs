@@ -3,7 +3,7 @@ use gpui::{
     Pixels, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
     div, prelude::FluentBuilder as _, px, relative,
 };
-use gpui_base::TestSupportExt as _;
+use gpui_base::{A11yDisabledExt as _, LogicalStyledExt as _, TestSupportExt as _};
 
 use crate::{
     ActiveTheme as _, AxisExt, Icon, Sizable, Size, StyledExt as _,
@@ -15,6 +15,7 @@ use crate::{
 pub struct StepperItem {
     step: usize,
     checked_step: usize,
+    total_items: usize,
     style: StyleRefinement,
     icon: Option<Icon>,
     children: Vec<AnyElement>,
@@ -31,6 +32,7 @@ impl StepperItem {
         Self {
             step: 0,
             checked_step: 0,
+            total_items: 0,
             style: StyleRefinement::default(),
             icon: None,
             layout: Axis::Horizontal,
@@ -74,6 +76,11 @@ impl StepperItem {
         self
     }
 
+    pub(super) fn total_items(mut self, total_items: usize) -> Self {
+        self.total_items = total_items;
+        self
+    }
+
     pub(super) fn layout(mut self, layout: Axis) -> Self {
         self.layout = layout;
         self
@@ -113,7 +120,7 @@ impl Styled for StepperItem {
 }
 
 impl RenderOnce for StepperItem {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let is_passed = self.step < self.checked_step;
         let icon_size = match self.size {
             Size::XSmall => px(8.),
@@ -127,8 +134,13 @@ impl RenderOnce for StepperItem {
             .test_support()
             .role(Role::ListItem)
             .aria_position_in_set(self.step + 1)
+            .when(self.total_items > 0, |this| {
+                this.aria_size_of_set(self.total_items)
+            })
             .relative()
-            .when(self.layout.is_horizontal(), |this| this.h_flex())
+            .when(self.layout.is_horizontal(), |this| {
+                this.h_flex().flex_row_dir(cx)
+            })
             .when(self.layout.is_vertical(), |this| this.v_flex())
             .when(!self.is_last, |this| this.flex_1())
             .when(self.text_center, |this| this.flex_1().justify_center())
@@ -162,6 +174,7 @@ impl RenderOnce for StepperItem {
                         .checked(is_passed),
                 )
             })
+            .a11y_disabled(self.disabled)
     }
 }
 
@@ -240,16 +253,16 @@ impl RenderOnce for StepperSeparator {
             .when(self.layout.is_horizontal(), |this| {
                 this.h(separator_wide).mt(icon_size.half()).map(|this| {
                     if !text_center {
-                        this.ml(icon_size + gap).mr(gap).left_0().right_0()
+                        this.ms(icon_size + gap, cx).me(gap, cx).left_0().right_0()
                     } else {
                         this.mx(icon_size.half() + gap)
-                            .left(relative(0.5))
-                            .right(relative(-0.5))
+                            .inset_s(relative(0.5), cx)
+                            .inset_e(relative(-0.5), cx)
                     }
                 })
             })
             .when(self.layout.is_vertical(), |this| {
-                this.w(separator_wide).ml(icon_size.half()).map(|this| {
+                this.w(separator_wide).ms(icon_size.half(), cx).map(|this| {
                     if !text_center {
                         this.mt(icon_size + gap).mb(gap).top_0().bottom_0()
                     } else {
@@ -262,5 +275,75 @@ impl RenderOnce for StepperSeparator {
             .refine_style(&self.style)
             .bg(cx.theme().border)
             .when(self.checked, |this| this.bg(cx.theme().tokens.primary))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Element as _;
+
+    struct Probe {
+        nodes: std::rc::Rc<std::cell::RefCell<Vec<(bool, gpui::accesskit::Node)>>>,
+    }
+
+    impl gpui::Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let nodes = self.nodes.clone();
+            gpui::canvas(
+                move |_, window, cx| {
+                    let mut nodes = nodes.borrow_mut();
+                    nodes.clear();
+                    for disabled in [false, true] {
+                        let element = StepperItem::new()
+                            .disabled(disabled)
+                            .step(1)
+                            .total_items(3)
+                            .render(window, cx)
+                            .into_element();
+                        let mut node = gpui::accesskit::Node::new(
+                            element.a11y_role().unwrap_or(Role::Unknown),
+                        );
+                        element.write_a11y_info(&mut node);
+                        nodes.push((disabled, node));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_disabled_stepper_item_marks_its_node_disabled(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::init(cx));
+        let nodes = std::rc::Rc::default();
+        let (_, cx) = cx.add_window_view({
+            let nodes = std::rc::Rc::clone(&nodes);
+            move |_, _| Probe { nodes }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let nodes = nodes.borrow();
+        assert_eq!(nodes.len(), 2);
+        for (disabled, node) in nodes.iter() {
+            assert_eq!(node.is_disabled(), *disabled);
+        }
+    }
+
+    #[gpui::test]
+    fn a_stepper_item_reports_its_position_and_set_size(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::init(cx));
+        let nodes = std::rc::Rc::default();
+        let (_, cx) = cx.add_window_view({
+            let nodes = std::rc::Rc::clone(&nodes);
+            move |_, _| Probe { nodes }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let nodes = nodes.borrow();
+        let (_, node) = &nodes[0];
+        assert_eq!(node.role(), Role::ListItem);
+        assert_eq!(node.position_in_set(), Some(2));
+        assert_eq!(node.size_of_set(), Some(3));
     }
 }

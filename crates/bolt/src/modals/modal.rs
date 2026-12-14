@@ -741,7 +741,7 @@ impl RenderOnce for Modal {
         }
 
         if self.block_scroll {
-            backdrop = backdrop.on_scroll_wheel(|_, _, cx| {
+            backdrop = backdrop.on_scroll(|_, _, cx| {
                 cx.stop_propagation();
             });
         }

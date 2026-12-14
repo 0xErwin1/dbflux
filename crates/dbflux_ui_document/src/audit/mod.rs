@@ -16,6 +16,7 @@ pub(crate) use view::LogStreamView;
 use std::collections::{HashMap, HashSet};
 
 use dbflux_app::keymap::{Command, ContextId};
+use dbflux_components::common::date::{from_naive_date, to_naive_date};
 use dbflux_components::common::time_range::view::{TimeRangeChanged, TimeRangePanel};
 use dbflux_components::components::filter_bar::{FilterBarItem, FilterBarMode, FilterBarState};
 use dbflux_components::components::multi_select::{MultiSelect, MultiSelectChanged};
@@ -1224,7 +1225,9 @@ impl AuditDocument {
         dbflux_core::chrono::NaiveDate,
     )> {
         match self.custom_date_range_picker.read(cx).date() {
-            Date::Range(Some(start), Some(end)) => Some((start, end)),
+            Date::Range(Some(start), Some(end)) => {
+                Some((to_naive_date(start)?, to_naive_date(end)?))
+            }
             _ => None,
         }
     }
@@ -1346,7 +1349,11 @@ impl AuditDocument {
             )
         });
         self.custom_date_range_picker.update(cx, |picker, cx| {
-            picker.set_date(Date::Range(Some(start_date), Some(end_date)), window, cx);
+            picker.set_date(
+                Date::Range(from_naive_date(start_date), from_naive_date(end_date)),
+                window,
+                cx,
+            );
         });
         for (dropdown, value) in [
             (&self.custom_start_hour_dropdown, start_hour),

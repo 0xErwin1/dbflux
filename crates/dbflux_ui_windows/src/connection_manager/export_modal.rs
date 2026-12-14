@@ -1266,10 +1266,8 @@ impl ExportBundleModal {
             ))
             .color(theme.muted_foreground)
             .into_any_element()
-        } else if let Some(dropdown) = self.auth_dropdown.as_ref() {
-            dropdown.clone().into_any_element()
         } else {
-            return None;
+            self.auth_dropdown.as_ref()?.clone().into_any_element()
         };
 
         let row = div()

@@ -2212,7 +2212,11 @@ output=json
         .expect("update");
         // Force a detectable mtime change by setting it explicitly.
         let new_time = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-        filetime::set_file_mtime(&creds_path, filetime::FileTime::from_system_time(new_time))
+        std::fs::File::options()
+            .write(true)
+            .open(&creds_path)
+            .expect("open credentials file")
+            .set_modified(new_time)
             .expect("set mtime");
 
         let second = cache.credentials_names().to_vec();

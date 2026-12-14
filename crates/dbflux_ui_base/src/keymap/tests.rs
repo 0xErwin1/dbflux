@@ -875,15 +875,20 @@ fn context_menu_layer_keeps_the_diagram_menu_keys() {
 // Native bindings
 // ============================================================================
 
+/// Runs `build` with the application context native bindings are loaded under.
+fn with_app<R>(build: impl FnOnce(&gpui::App) -> R) -> R {
+    gpui::TestAppContext::single().update(|cx| build(cx))
+}
+
 fn native_keymap() -> gpui::Keymap {
     let mut keymap = gpui::Keymap::default();
-    keymap.add_bindings(keymap_keybindings());
+    keymap.add_bindings(with_app(keymap_keybindings));
     keymap
 }
 
 fn parse_keys(text: &str) -> Vec<Keystroke> {
     text.split(' ')
-        .map(|keystroke| Keystroke::parse(keystroke).expect("valid keystroke"))
+        .map(|keystroke| bolt::key_hints::parse_keystroke(keystroke).expect("valid keystroke"))
         .collect()
 }
 
@@ -1333,10 +1338,9 @@ fn global_chords_in_text_roots_follow_the_overrides() {
     overrides.set_predicate(palette, Some("Editor && !Modal".to_string()));
 
     let mut keymap = gpui::Keymap::default();
-    keymap.add_bindings(native_bindings(
-        &overrides.effective_bindings(default_keymap()),
-        false,
-    ));
+    keymap.add_bindings(with_app(|cx| {
+        native_bindings(&overrides.effective_bindings(default_keymap()), false, cx)
+    }));
 
     let root = root_key_context(WORKSPACE_KEY_CONTEXT, ContextId::TextInput, &[]);
     let stack = std::slice::from_ref(&root);
@@ -1366,10 +1370,13 @@ fn ctrl_shift_digit_focus_chords_are_native_bindings() {
 
 fn native_keymap_for_layout(is_us_layout: bool) -> gpui::Keymap {
     let mut keymap = gpui::Keymap::default();
-    keymap.add_bindings(native_bindings(
-        &KeymapOverrides::new().effective_bindings(default_keymap()),
-        is_us_layout,
-    ));
+    keymap.add_bindings(with_app(|cx| {
+        native_bindings(
+            &KeymapOverrides::new().effective_bindings(default_keymap()),
+            is_us_layout,
+            cx,
+        )
+    }));
     keymap
 }
 
@@ -1697,17 +1704,17 @@ fn run_query_wins_over_the_inputs_own_primary_enter() {
     gpui::actions!(dbflux_test_only, [PriorEnterBinding]);
 
     let mut keymap = gpui::Keymap::default();
+    #[cfg(target_os = "macos")]
+    let (input_binding, run) = ("cmd-enter", "cmd-enter");
+    #[cfg(not(target_os = "macos"))]
+    let (input_binding, run) = ("ctrl-enter", "ctrl-enter");
+
     keymap.add_bindings([KeyBinding::new(
-        "secondary-enter",
+        input_binding,
         PriorEnterBinding,
         Some("Input"),
     )]);
-    keymap.add_bindings(keymap_keybindings());
-
-    #[cfg(target_os = "macos")]
-    let run = "cmd-enter";
-    #[cfg(not(target_os = "macos"))]
-    let run = "ctrl-enter";
+    keymap.add_bindings(with_app(keymap_keybindings));
 
     let stack = element_stack(
         root_key_context(WORKSPACE_KEY_CONTEXT, ContextId::Editor, &[]),
@@ -1720,7 +1727,7 @@ fn run_query_wins_over_the_inputs_own_primary_enter() {
 #[test]
 fn toggle_full_screen_has_a_global_default_chord() {
     let mut keymap = gpui::Keymap::default();
-    keymap.add_bindings(keymap_keybindings());
+    keymap.add_bindings(with_app(keymap_keybindings));
 
     #[cfg(target_os = "macos")]
     let chord = "ctrl-cmd-f";
@@ -2084,7 +2091,7 @@ fn user_sequences_with_predicates_become_native_bindings() {
         .into_iter()
         .find(|binding| binding.slot.command == Command::RunQuery && binding.is_user)
         .expect("the user binding");
-    let native = native_binding(&binding).expect("valid binding");
+    let native = with_app(|cx| native_binding(&binding, cx)).expect("valid binding");
 
     let mut keymap = gpui::Keymap::default();
     keymap.add_bindings([native]);
@@ -3278,10 +3285,9 @@ fn a_user_key_on_an_unbound_command_dispatches_and_reset_unbinds(cx: &mut gpui::
 /// The native keymap the user's overrides produce.
 fn native_keymap_with(overrides: &KeymapOverrides) -> gpui::Keymap {
     let mut keymap = gpui::Keymap::default();
-    keymap.add_bindings(native_bindings(
-        &overrides.effective_bindings(default_keymap()),
-        false,
-    ));
+    keymap.add_bindings(with_app(|cx| {
+        native_bindings(&overrides.effective_bindings(default_keymap()), false, cx)
+    }));
     keymap
 }
 

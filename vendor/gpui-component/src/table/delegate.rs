@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    SharedString, Stateful, Styled as _, Window, div,
+    App, Background, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, SharedString, Stateful, Styled as _, Window, div,
 };
 
 use crate::{
@@ -33,6 +33,44 @@ pub trait TableDelegate: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+    }
+
+    /// Sort by these column keys in priority order, highest priority first.
+    ///
+    /// Called for tables using [`TableState::multi_sort`]. An empty slice
+    /// restores the delegate's default order. The delegate owns the row data
+    /// and decides how to compare it, or how to request sorted rows remotely.
+    fn perform_multi_sort(
+        &mut self,
+        columns: &[(SharedString, ColumnSort)],
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+    }
+
+    /// Return the width the content of column `col_ix` needs to be read
+    /// whole, or `None` to leave the column as it is.
+    ///
+    /// Called when the column's resize handle is double-clicked. Measure the
+    /// widest of the column's cells and its header as drawn; the table adds
+    /// the cell padding, clamps the sum to the column's `min_width` and
+    /// `max_width`, and emits [`TableEvent::ColumnWidthsChanged`]. A sortable
+    /// column's header also holds the table's sort icon (a 0.75rem icon with
+    /// 2 px of padding on each side), which a header measurement must count.
+    ///
+    /// This is called from inside the table's own update, so an
+    /// implementation must not update the table's entity again.
+    ///
+    /// Returns `None` by default, so a double-click changes nothing.
+    ///
+    /// [`TableEvent::ColumnWidthsChanged`]: crate::table::TableEvent::ColumnWidthsChanged
+    fn fit_column(
+        &mut self,
+        col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        None
     }
 
     /// Render the table head row.
@@ -73,16 +111,25 @@ pub trait TableDelegate: Sized + 'static {
             .child(label.clone())
     }
 
-    /// Render the header cell at the given column index, default to the column name.
+    /// Override the background of a column's entire header cell, including
+    /// its padding, sort control and resize hit areas.
+    ///
+    /// Return `None` to inherit the header row's background.
+    fn th_bg(&self, col_ix: usize, cx: &App) -> Option<Background> {
+        None
+    }
+
+    /// Render the content of the header cell at the given column index.
+    ///
+    /// Defaults to the column name. For a fill across the entire cell, use
+    /// [`th_bg`](Self::th_bg).
     fn render_th(
         &mut self,
         col_ix: usize,
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        div()
-            .size_full()
-            .child(self.column(col_ix, cx).name.clone())
+        div().w_full().child(self.column(col_ix, cx).name)
     }
 
     /// Render the row at the given row and column.
@@ -116,6 +163,36 @@ pub trait TableDelegate: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement;
+
+    /// Return the text a screen reader should read for the cell at the given
+    /// row and column, usually the text [`render_td`](Self::render_td) draws.
+    ///
+    /// Plain text drawn by a cell is not exposed to assistive technology, so
+    /// without this a cell is announced with no content. Returns `None` by
+    /// default.
+    fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
+        None
+    }
+
+    /// Return the name a screen reader should read for the row at the given
+    /// index, such as when the row is selected and the table has focus.
+    ///
+    /// Defaults to the row's [`cell_label`](Self::cell_label)s, joined with
+    /// commas, or `None` when none of its cells has a label. A name returned
+    /// here replaces an `aria_label` set in [`render_tr`](Self::render_tr).
+    fn row_label(&self, row_ix: usize, cx: &App) -> Option<SharedString> {
+        let mut label = String::new();
+        for text in (0..self.columns_count(cx))
+            .filter_map(|col_ix| self.cell_label(row_ix, col_ix, cx))
+            .filter(|text| !text.is_empty())
+        {
+            if !label.is_empty() {
+                label.push_str(", ");
+            }
+            label.push_str(&text);
+        }
+        (!label.is_empty()).then(|| label.into())
+    }
 
     /// Move the column at the given `col_ix` so that it ends up at the index `to_ix`.
     ///
@@ -195,7 +272,8 @@ pub trait TableDelegate: Sized + 'static {
 
     /// Called when the visible range of the rows changed.
     ///
-    /// The range never ends past `rows_count`; a table whose rows drop to none
+    /// The range uses table row indices and excludes frozen leading rows.
+    /// It never ends past `rows_count`; a table whose rows drop to none
     /// reports `0..0`.
     ///
     /// NOTE: Make sure this method is fast, because it will be called frequently.

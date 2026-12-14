@@ -107,6 +107,10 @@ pub trait Panel: gpui_base::dock::Panel {
     }
 
     /// Entries the panel adds to the title bar's ellipsis menu.
+    ///
+    /// When the group can neither close the panel nor zoom it from the menu,
+    /// this is also called while the title bar draws, to decide whether the
+    /// menu button shows at all, so keep it free of side effects.
     fn dropdown_menu(
         &mut self,
         menu: PopupMenu,
@@ -475,7 +479,7 @@ mod tests {
         });
         cx.run_until_parked();
         recovered.borrow_mut().tab_names.clear();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| crate::test_redraw(window, cx));
 
         assert_eq!(
             recovered.borrow().tab_names,
@@ -523,7 +527,7 @@ mod tests {
         cx.update(|window, cx| area.update(cx, |area, cx| area.load(state, window, cx).unwrap()));
         cx.run_until_parked();
         recovered.borrow_mut().tab_names.clear();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| crate::test_redraw(window, cx));
 
         assert_eq!(
             recovered.borrow().tab_names,
@@ -555,7 +559,7 @@ mod tests {
         });
         cx.run_until_parked();
         recovered.borrow_mut().tab_names.clear();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| crate::test_redraw(window, cx));
 
         assert_eq!(
             recovered.borrow().tab_names,

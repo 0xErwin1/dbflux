@@ -1019,7 +1019,7 @@ fn the_wheel_zooms_the_diagram(cx: &mut TestAppContext) {
         .window
         .debug_bounds("plan-diagram")
         .expect("the diagram");
-    plan.window.simulate_event(gpui::ScrollWheelEvent {
+    plan.window.simulate_event(gpui::ScrollEvent {
         position: area.center(),
         delta: ScrollDelta::Pixels(point(px(0.0), px(40.0))),
         ..Default::default()

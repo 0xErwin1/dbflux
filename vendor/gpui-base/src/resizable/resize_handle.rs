@@ -1,19 +1,45 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Axis, Element, ElementId, Entity, GlobalElementId, Hitbox, HitboxBehavior,
-    InteractiveElement, IntoElement, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Axis, Div, Element, ElementId, Entity, GlobalElementId, Hitbox,
+    HitboxBehavior, InteractiveElement, Interactivity, IntoElement, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
+    StatefulInteractiveElement, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::{AxisExt as _, theme::ActiveTheme as _};
+use crate::{AxisExt as _, InteractiveElementExt, TestSupportExt as _, theme::ActiveTheme as _};
 
 pub(crate) const HANDLE_PADDING: Pixels = px(4.);
 pub(crate) const HANDLE_SIZE: Pixels = px(1.);
 
-/// Create a resize handle for a resizable panel.
-#[doc(hidden)]
+type DragConstructor<T, E> = Box<dyn Fn(&T, &Point<Pixels>, &mut Window, &mut App) -> Entity<E>>;
+
+/// Create a resize handle: a band that resizes whatever it edges when it is
+/// dragged.
+///
+/// Base owns the band -- where it sits, how wide it is, its cursor, and the
+/// Idle → Hovered → Pressed → Dragging progression its appearance is told
+/// about. What a drag resizes is the caller's. Give the handle a payload with
+/// [`ResizeHandle::on_drag`] and follow that payload with
+/// [`on_drag_move`](InteractiveElement::on_drag_move), the way a slider thumb
+/// does; any other listener -- a double click that restores a default size, a
+/// hover that a surrounding drawer has to count as its own -- goes on the
+/// handle through the interactive element traits.
+///
+/// The band occludes. While the pointer is on it nothing behind it reads as
+/// hovered, its own container included, so a container that has to know the
+/// pointer is still over it listens on the handle as well.
+///
+/// The band's element id, its `"handle"` group, its occlusion and its drag
+/// are base's: an `id`, `group`, hitbox behavior or `on_drag` set through the
+/// interactive element traits is replaced when the band is laid out.
+///
+/// ```ignore
+/// resize_handle("sidebar-edge", Axis::Horizontal)
+///     .inside(HandleEdge::Trailing)
+///     .on_drag(ResizeSidebar, |drag, _, _, cx| cx.new(|_| drag.clone()))
+///     .on_double_click(|_, _, cx| restore_default_width(cx))
+/// ```
 pub fn resize_handle<T: 'static, E: 'static + Render>(
     id: impl Into<ElementId>,
     axis: Axis,
@@ -124,26 +150,30 @@ pub enum HandleEdge {
     Trailing,
 }
 
-#[doc(hidden)]
+/// A band that resizes along one axis when it is dragged, carrying a `T` that
+/// the drag renders as an `E`. See [`resize_handle`].
 pub struct ResizeHandle<T: 'static, E: 'static + Render> {
     id: ElementId,
     axis: Axis,
-    drag_value: Option<Rc<T>>,
     edge: Option<HandleEdge>,
-    on_drag: Option<Rc<dyn Fn(&Point<Pixels>, &mut Window, &mut App) -> Entity<E>>>,
+    drag: Option<(T, DragConstructor<T, E>)>,
     appearance: Option<ResizeHandleRenderer>,
+    /// The band itself. Listeners a caller attaches through the interactive
+    /// element traits land here, on the element the pointer actually hits;
+    /// base places and sizes it when it is laid out.
+    base: Div,
 }
 
 impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
     fn new(id: impl Into<ElementId>, axis: Axis) -> Self {
         let id = id.into();
         Self {
-            id: id.clone(),
-            on_drag: None,
-            drag_value: None,
+            id,
             edge: None,
+            drag: None,
             appearance: None,
             axis,
+            base: div(),
         }
     }
 
@@ -153,16 +183,20 @@ impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
         self
     }
 
+    /// Start a drag carrying `value` when the band is pressed and moved.
+    ///
+    /// A band takes one drag, and this is it: use this rather than
+    /// [`StatefulInteractiveElement::on_drag`], which it shadows.
+    ///
+    /// GPUI tells drags apart by the type of their payload, so the drag
+    /// carries `value` itself, and a caller following it with
+    /// [`on_drag_move`](InteractiveElement::on_drag_move) listens for a `T`.
     pub fn on_drag(
         mut self,
         value: T,
-        f: impl Fn(Rc<T>, &Point<Pixels>, &mut Window, &mut App) -> Entity<E> + 'static,
+        f: impl Fn(&T, &Point<Pixels>, &mut Window, &mut App) -> Entity<E> + 'static,
     ) -> Self {
-        let value = Rc::new(value);
-        self.drag_value = Some(value.clone());
-        self.on_drag = Some(Rc::new(move |p, window, cx| {
-            f(value.clone(), p, window, cx)
-        }));
+        self.drag = Some((value, Box::new(f)));
         self
     }
 
@@ -173,6 +207,16 @@ impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
         self
     }
 }
+
+impl<T: 'static, E: 'static + Render> InteractiveElement for ResizeHandle<T, E> {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl<T: 'static, E: 'static + Render> StatefulInteractiveElement for ResizeHandle<T, E> {}
+
+impl<T: 'static, E: 'static + Render> InteractiveElementExt for ResizeHandle<T, E> {}
 
 /// One handle's [`ResizeHandleState`], shared between the element and the
 /// mouse listeners it registers.
@@ -191,19 +235,11 @@ impl SharedHandleState {
         self.state.get()
     }
 
-    /// Reports whether the state actually changed, so a listener repaints the
-    /// window only when there is something new to paint.
+    /// Reports whether the handle needs repainting.
     fn set(&self, state: ResizeHandleState) -> bool {
         let changed = self.state.get() != state;
         self.state.set(state);
         changed
-    }
-}
-
-impl<T: 'static, E: 'static + Render> IntoElement for ResizeHandle<T, E> {
-    type Element = ResizeHandle<T, E>;
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -237,23 +273,27 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
         // push it.
         let hug_extent = HANDLE_SIZE + HANDLE_PADDING;
         let straddle_extent = HANDLE_SIZE + HANDLE_PADDING * 2.;
+        // The caller's listeners are already on it; what base adds is where the
+        // band goes and what it holds.
+        let base = std::mem::replace(&mut self.base, div());
+        let drag = self.drag.take();
 
         window.with_element_state(id.unwrap(), |state, window| {
             let state: SharedHandleState = state.unwrap_or_default();
 
             let bg_color = handle_color(&cx.theme(), state.get().is_active());
 
-            let mut el = div()
+            let mut el = base
                 .id(self.id.clone())
+                .test_support()
                 .occlude()
                 .absolute()
                 .flex_shrink_0()
                 .group("handle")
-                .when_some(self.on_drag.clone(), |this, on_drag| {
-                    this.on_drag(
-                        self.drag_value.clone().unwrap(),
-                        move |_, position, window, cx| on_drag(&position, window, cx),
-                    )
+                .when_some(drag, |this, (value, on_drag)| {
+                    this.on_drag(value, move |value, position, window, cx| {
+                        on_drag(value, &position, window, cx)
+                    })
                 })
                 .map(|this| match (edge, axis) {
                     // Hugging an edge: the whole band is inside the container,
@@ -381,18 +421,32 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
         // handle, so a divider under a sheet lit up as the pointer crossed
         // where it lay; the hitbox is occluded by that sheet and says no.
         let hitbox = hitbox.clone();
-        // The handle's state is painted by the view that holds it, so only
-        // that view re-renders; `window.refresh()` would drop every cached view.
+        // Refreshing the window would also redraw unrelated cached views.
         let view = window.current_view();
 
         window.with_element_state(id.unwrap(), |state: Option<SharedHandleState>, window| {
             let state = state.unwrap_or_default();
+
+            // Capture prevents a divider press from focusing a tracked ancestor; check the
+            // live top hitbox so overlays and neighbouring controls keep normal focus behavior.
+            window.on_mouse_event({
+                let hitbox = hitbox.clone();
+                move |ev: &MouseDownEvent, phase, window, _| {
+                    if phase.capture()
+                        && ev.button == MouseButton::Left
+                        && hitbox.is_hovered_at(ev.position, window)
+                    {
+                        window.prevent_default();
+                    }
+                }
+            });
 
             window.on_mouse_event({
                 let state = state.clone();
                 let hitbox = hitbox.clone();
                 move |ev: &MouseDownEvent, phase, window, cx| {
                     if phase.bubble()
+                        && ev.button == MouseButton::Left
                         && hitbox.is_hovered_at(ev.position, window)
                         && state.set(ResizeHandleState::Pressed)
                     {
@@ -405,6 +459,14 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
                 let state = state.clone();
                 let hitbox = hitbox.clone();
                 move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture()
+                        && ev.pressed_button != Some(MouseButton::Left)
+                        && state.get().is_active()
+                    {
+                        state.set(ResizeHandleState::Idle);
+                        cx.stop_active_drag(window);
+                        cx.notify(view);
+                    }
                     if !phase.bubble() {
                         return;
                     }
@@ -421,6 +483,17 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
                         _ => ResizeHandleState::Idle,
                     };
                     if state.set(next) {
+                        cx.notify(view);
+                    }
+                }
+            });
+
+            window.on_mouse_event({
+                let state = state.clone();
+                move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase.capture() && state.get().is_active() {
+                        state.set(ResizeHandleState::Idle);
+                        cx.stop_active_drag(window);
                         cx.notify(view);
                     }
                 }
@@ -473,11 +546,16 @@ pub(crate) fn handle_color(theme: &crate::Theme, active: bool) -> gpui::Hsla {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use gpui::{
-        AnyElement, App, Axis, Bounds, Context, Empty, IntoElement, ParentElement as _, Pixels,
-        Render, Styled as _, TestAppContext, Window, deferred, div, hsla,
+        AnyElement, App, AppContext as _, Axis, Bounds, Context, DragMoveEvent, Empty, FocusHandle,
+        InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, VisualTestContext, Window, deferred, div, hsla, point,
         prelude::FluentBuilder as _, px,
     };
 
@@ -485,7 +563,7 @@ mod tests {
         HandleEdge, ResizeHandleContext, ResizeHandleState, SharedHandleState, handle_color,
         resize_handle,
     };
-    use crate::{ElementExt as _, ResizableTheme, Theme};
+    use crate::{ElementExt as _, InteractiveElementExt as _, ResizableTheme, Theme};
 
     /// What a hugging handle's renderer was told and drew, and where the
     /// drawing landed in the frame: under which mask, and before or after a
@@ -534,6 +612,89 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             Empty
         }
+    }
+
+    struct HandleView(Rc<Cell<ResizeHandleState>>);
+
+    impl Render for HandleView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let state = self.0.clone();
+            div().relative().size_full().child(
+                // Isolate the handle's own invalidations. GPUI's drag listener
+                // also refreshes the window on press and release.
+                resize_handle::<(), NoDrag>("edge", Axis::Horizontal)
+                    .inside(HandleEdge::Trailing)
+                    .with_appearance(Rc::new(move |handle, _, _| {
+                        state.set(handle.state());
+                        Some(div().size_full().into_any_element())
+                    })),
+            )
+        }
+    }
+
+    struct Sibling(Rc<Cell<usize>>);
+
+    impl Render for Sibling {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            div().size_full()
+        }
+    }
+
+    struct CachedPair {
+        handle: gpui::AnyView,
+        sibling: gpui::AnyView,
+    }
+
+    impl Render for CachedPair {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let style = gpui::StyleRefinement::default().w(px(200.)).h(px(100.));
+            div()
+                .flex()
+                .child(self.handle.clone().cached(style.clone()))
+                .child(self.sibling.clone().cached(style))
+        }
+    }
+
+    #[gpui::test]
+    fn handle_state_changes_leave_a_cached_sibling_alone(cx: &mut TestAppContext) {
+        use ResizeHandleState::{Hovered, Idle, Pressed};
+
+        let state = Rc::new(Cell::new(Idle));
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, cx| CachedPair {
+            handle: cx.new(|_| HandleView(state.clone())).into(),
+            sibling: cx.new(|_| Sibling(renders.clone())).into(),
+        });
+        let draw = |cx: &mut VisualTestContext, expected| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(state.get(), expected);
+            renders.replace(0)
+        };
+        let edge = point(px(198.), px(50.));
+        let outside = point(px(250.), px(50.));
+        assert!(draw(cx, Idle) > 0);
+        assert_eq!(draw(cx, Idle), 0);
+
+        cx.simulate_mouse_move(edge, None, Modifiers::default());
+        let enter = draw(cx, Hovered);
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        let leave = draw(cx, Idle);
+        cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
+        let press = draw(cx, Pressed);
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
+        let release = draw(cx, Idle);
+        assert_eq!([enter, leave, press, release], [0; 4]);
+
+        // A lost button or a window exit can end a press without a mouse up.
+        cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
+        assert_eq!(draw(cx, Pressed), 0);
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        assert_eq!(draw(cx, Idle), 0);
+        cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
+        assert_eq!(draw(cx, Pressed), 0);
+        cx.simulate_event(gpui::MouseExitEvent::default());
+        assert_eq!(draw(cx, Idle), 0);
     }
 
     /// A dock-shaped box: 200px along the axis, clipped to itself the way
@@ -773,5 +934,322 @@ mod tests {
             assert_eq!(handle_color(&theme, false), projected);
             assert_eq!(handle_color(&theme, true), active);
         });
+    }
+
+    /// The payload a caller drags a handle with.
+    #[derive(Clone)]
+    struct Resize;
+
+    impl Render for Resize {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
+
+    /// What the listeners a caller put on a handle, and on its container, heard.
+    #[derive(Default)]
+    struct Heard {
+        container_hovered: Cell<Option<bool>>,
+        handle_hovered: Cell<Option<bool>>,
+        double_clicks: Cell<usize>,
+        drag_moves: RefCell<Vec<Pixels>>,
+        /// Every state the appearance was drawn in, repeats collapsed.
+        states: RefCell<Vec<ResizeHandleState>>,
+    }
+
+    /// A 200px container whose trailing edge a handle hugs, listened to the way
+    /// an application's own sidebar would be.
+    struct CallerHarness {
+        heard: Rc<Heard>,
+    }
+
+    impl Render for CallerHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let heard = self.heard.clone();
+            div().w(px(400.)).h(px(100.)).child(
+                div()
+                    .id("container")
+                    .relative()
+                    .w(px(200.))
+                    .h_full()
+                    .on_hover({
+                        let heard = heard.clone();
+                        move |hovered: &bool, _, _| heard.container_hovered.set(Some(*hovered))
+                    })
+                    .on_drag_move({
+                        let heard = heard.clone();
+                        move |event: &DragMoveEvent<Resize>, _, _| {
+                            heard.drag_moves.borrow_mut().push(event.event.position.x)
+                        }
+                    })
+                    .child(
+                        resize_handle("edge", Axis::Horizontal)
+                            .inside(HandleEdge::Trailing)
+                            .with_appearance(Rc::new({
+                                let heard = heard.clone();
+                                move |handle: &ResizeHandleContext, _: &mut Window, _: &mut App| {
+                                    let mut states = heard.states.borrow_mut();
+                                    if states.last() != Some(&handle.state()) {
+                                        states.push(handle.state());
+                                    }
+                                    None
+                                }
+                            }))
+                            .on_hover({
+                                let heard = heard.clone();
+                                move |hovered: &bool, _, _| heard.handle_hovered.set(Some(*hovered))
+                            })
+                            .on_double_click(move |_, _, _| {
+                                heard.double_clicks.set(heard.double_clicks.get() + 1)
+                            })
+                            .on_drag(Resize, |drag, _, _, cx| cx.new(|_| drag.clone())),
+                    ),
+            )
+        }
+    }
+
+    /// Listeners a caller attaches to a handle reach the band, and leave the
+    /// progression base reports to the appearance as it was.
+    #[gpui::test]
+    fn a_callers_listeners_reach_the_band(cx: &mut TestAppContext) {
+        let heard = Rc::new(Heard::default());
+        let (_, cx) = cx.add_window_view({
+            let heard = heard.clone();
+            move |_, _| CallerHarness { heard }
+        });
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        let press = |cx: &mut VisualTestContext, click_count| {
+            cx.simulate_event(MouseDownEvent {
+                position: point(px(198.), px(50.)),
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count,
+                first_mouse: false,
+            });
+        };
+        let release = |cx: &mut VisualTestContext, x, click_count| {
+            cx.simulate_event(MouseUpEvent {
+                position: point(x, px(50.)),
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count,
+            });
+        };
+        draw(cx);
+
+        // The container spans 0..200, and the band hugs its last five pixels.
+        cx.simulate_mouse_move(point(px(100.), px(50.)), None, Modifiers::default());
+        draw(cx);
+        assert_eq!(heard.container_hovered.get(), Some(true));
+
+        cx.simulate_mouse_move(point(px(198.), px(50.)), None, Modifiers::default());
+        draw(cx);
+        assert_eq!(heard.handle_hovered.get(), Some(true));
+        // The band occludes, so its own container stops reading as hovered.
+        assert_eq!(heard.container_hovered.get(), Some(false));
+
+        for click_count in [1, 2] {
+            press(cx, click_count);
+            draw(cx);
+            release(cx, px(198.), click_count);
+            draw(cx);
+        }
+        assert_eq!(heard.double_clicks.get(), 1);
+
+        press(cx, 1);
+        draw(cx);
+        for x in [px(190.), px(120.)] {
+            cx.simulate_mouse_move(
+                point(x, px(50.)),
+                Some(MouseButton::Left),
+                Modifiers::default(),
+            );
+            draw(cx);
+        }
+        release(cx, px(120.), 1);
+        draw(cx);
+
+        // The drag carries `Resize` itself. When it carried an `Rc<Resize>`,
+        // the container's `on_drag_move::<Resize>` never heard a thing.
+        assert_eq!(heard.drag_moves.borrow().last(), Some(&px(120.)));
+        // A drag is no click, let alone a double one.
+        assert_eq!(heard.double_clicks.get(), 1);
+        assert_eq!(
+            *heard.states.borrow(),
+            vec![
+                ResizeHandleState::Idle,
+                ResizeHandleState::Hovered,
+                ResizeHandleState::Pressed,
+                ResizeHandleState::Hovered,
+                ResizeHandleState::Pressed,
+                ResizeHandleState::Hovered,
+                ResizeHandleState::Pressed,
+                ResizeHandleState::Dragging,
+                ResizeHandleState::Idle,
+            ]
+        );
+    }
+
+    struct FocusHarness {
+        workbench_focus: FocusHandle,
+        left_panel_focus: FocusHandle,
+        right_panel_focus: FocusHandle,
+        overlay_focus: FocusHandle,
+        show_overlay: Rc<Cell<bool>>,
+    }
+
+    impl Render for FocusHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut workbench = div()
+                .id("focus-workbench")
+                .relative()
+                .size_full()
+                .track_focus(&self.workbench_focus)
+                .child(
+                    div()
+                        .id("focus-layout")
+                        .flex()
+                        .flex_row()
+                        .w(px(400.))
+                        .h(px(100.))
+                        .child(
+                            div()
+                                .id("left-panel")
+                                .debug_selector(|| "left-panel".into())
+                                .w(px(100.))
+                                .h_full()
+                                .track_focus(&self.left_panel_focus),
+                        )
+                        .child(
+                            div()
+                                .id("resize-dock")
+                                .debug_selector(|| "focus-resize-dock".into())
+                                .relative()
+                                .w(px(200.))
+                                .h_full()
+                                .child(
+                                    resize_handle::<(), NoDrag>(
+                                        "focus-resize-handle",
+                                        Axis::Horizontal,
+                                    )
+                                    .inside(HandleEdge::Leading),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("right-panel")
+                                .w(px(100.))
+                                .h_full()
+                                .track_focus(&self.right_panel_focus),
+                        ),
+                );
+
+            if self.show_overlay.get() {
+                workbench = workbench.child(
+                    div()
+                        .id("focus-overlay")
+                        .debug_selector(|| "focus-overlay".into())
+                        .occlude()
+                        .absolute()
+                        .top_0()
+                        .left(px(50.))
+                        .w(px(300.))
+                        .h(px(100.))
+                        .track_focus(&self.overlay_focus),
+                );
+            }
+
+            workbench
+        }
+    }
+
+    #[gpui::test]
+    fn resize_handle_focus_guard_respects_top_hitbox_and_adjacent_controls(
+        cx: &mut TestAppContext,
+    ) {
+        let (workbench_focus, left_panel_focus, right_panel_focus, overlay_focus) =
+            cx.update(|cx| {
+                (
+                    cx.focus_handle(),
+                    cx.focus_handle(),
+                    cx.focus_handle(),
+                    cx.focus_handle(),
+                )
+            });
+        let show_overlay = Rc::new(Cell::new(false));
+        let (view, cx) = cx.add_window_view({
+            let show_overlay = show_overlay.clone();
+            let workbench_focus = workbench_focus.clone();
+            let left_panel_focus = left_panel_focus.clone();
+            let right_panel_focus = right_panel_focus.clone();
+            let overlay_focus = overlay_focus.clone();
+            move |_, _| FocusHarness {
+                workbench_focus,
+                left_panel_focus,
+                right_panel_focus,
+                overlay_focus,
+                show_overlay,
+            }
+        });
+
+        cx.update(|window, app| window.draw(app).clear(app));
+        let left_bounds = cx.debug_bounds("left-panel").expect("left panel bounds");
+        let dock_bounds = cx
+            .debug_bounds("focus-resize-dock")
+            .expect("resize dock bounds");
+        let handle_point = point(dock_bounds.left() + px(0.5), dock_bounds.center().y);
+
+        cx.update(|window, app| window.focus(&right_panel_focus, app));
+        cx.update(|window, app| window.draw(app).clear(app));
+        cx.simulate_mouse_down(handle_point, MouseButton::Left, Modifiers::default());
+        assert!(
+            cx.update(|window, _| right_panel_focus.is_focused(window)),
+            "left-clicking a resize handle must preserve the focused panel"
+        );
+        assert!(cx.update(|window, _| window.default_prevented()));
+        cx.simulate_mouse_up(handle_point, MouseButton::Left, Modifiers::default());
+
+        cx.simulate_mouse_down(handle_point, MouseButton::Right, Modifiers::default());
+        assert!(
+            cx.update(|window, _| !window.default_prevented()),
+            "the focus guard must not claim non-left mouse buttons"
+        );
+        assert!(
+            cx.update(|window, _| right_panel_focus.is_focused(window)),
+            "an occluding divider must leave the existing focus unchanged on right-click"
+        );
+        cx.simulate_mouse_up(handle_point, MouseButton::Right, Modifiers::default());
+
+        cx.update(|window, app| window.focus(&right_panel_focus, app));
+        cx.update(|window, app| window.draw(app).clear(app));
+        let adjacent_point = point(left_bounds.right() - px(1.), left_bounds.center().y);
+        assert!(adjacent_point.x < dock_bounds.left());
+        cx.simulate_click(adjacent_point, Modifiers::default());
+        assert!(
+            cx.update(|window, _| left_panel_focus.is_focused(window)),
+            "a control immediately beside the handle must keep normal focus behavior"
+        );
+
+        cx.update(|window, app| window.focus(&right_panel_focus, app));
+        cx.update(|window, app| window.draw(app).clear(app));
+        cx.simulate_mouse_move(handle_point, None::<MouseButton>, Modifiers::default());
+        show_overlay.set(true);
+        cx.update(|window, app| {
+            view.update(app, |_, cx| cx.notify());
+            window.draw(app).clear(app);
+        });
+        let overlay_bounds = cx.debug_bounds("focus-overlay").expect("overlay bounds");
+        assert!(
+            overlay_bounds.left() <= handle_point.x
+                && handle_point.x <= overlay_bounds.right()
+                && overlay_bounds.top() <= handle_point.y
+                && handle_point.y <= overlay_bounds.bottom(),
+            "the overlay must cover the point where the pointer hovered the divider"
+        );
+        cx.simulate_click(handle_point, Modifiers::default());
+        assert!(
+            cx.update(|window, _| overlay_focus.is_focused(window)),
+            "a topmost overlay must receive focus over a previously hovered divider"
+        );
     }
 }

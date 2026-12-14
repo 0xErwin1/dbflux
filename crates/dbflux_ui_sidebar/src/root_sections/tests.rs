@@ -397,7 +397,7 @@ impl SectionConnection {
 /// Consumes one of the remaining scripted failures, if any is left.
 fn take_failure(remaining: &AtomicUsize) -> bool {
     remaining
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
             left.checked_sub(1)
         })
         .is_ok()

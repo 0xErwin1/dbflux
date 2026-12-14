@@ -26,25 +26,32 @@ impl Workspace {
             dbflux_ui_windows::connection_manager::WINDOW_MIN_HEIGHT,
         );
 
-        match cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let manager = cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx));
             cx.new(|cx| Root::new(manager, window, cx))
-        }) {
-            Ok(handle) => {
-                // Explicitly activate the window and force initial render (X11 fix)
-                if let Err(e) = handle.update(cx, |_root, window, cx| {
-                    window.activate_window();
-                    cx.notify();
-                }) {
-                    log::warn!("Failed to activate connection manager window: {:?}", e);
+        });
+
+        cx.spawn(async move |_this, cx| {
+            match open_task.await {
+                Ok(handle) => {
+                    // Explicitly activate the window and force initial render (X11 fix)
+                    cx.update(|cx| {
+                        if let Err(e) = handle.update(cx, |_root, window, cx| {
+                            window.activate_window();
+                            cx.notify();
+                        }) {
+                            log::warn!("Failed to activate connection manager window: {:?}", e);
+                        }
+                    });
+                }
+                Err(error) => {
+                    log::warn!("Failed to open connection manager window: {:?}", error);
                 }
             }
-            Err(error) => {
-                log::warn!("Failed to open connection manager window: {:?}", error);
-            }
-        }
+        })
+        .detach();
     }
 
     pub(in crate::ui::views::workspace) fn open_connection_manager_for_edit(
@@ -87,7 +94,7 @@ impl Workspace {
             dbflux_ui_windows::connection_manager::WINDOW_MIN_HEIGHT,
         );
 
-        if let Err(error) = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let manager =
@@ -96,9 +103,14 @@ impl Workspace {
                 manager.update(cx, |manager, cx| manager.open_diagnostics(window, cx));
             }
             cx.new(|cx| Root::new(manager, window, cx))
-        }) {
-            log::warn!("Failed to open connection editor window: {:?}", error);
-        }
+        });
+
+        cx.spawn(async move |_this, _cx| {
+            if let Err(error) = open_task.await {
+                log::warn!("Failed to open connection editor window: {:?}", error);
+            }
+        })
+        .detach();
     }
 
     pub(in crate::ui::views::workspace) fn open_connection_manager_in_folder(
@@ -125,18 +137,23 @@ impl Workspace {
             dbflux_ui_windows::connection_manager::WINDOW_MIN_HEIGHT,
         );
 
-        if let Err(error) = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let manager = cx
                 .new(|cx| ConnectionManagerWindow::new_in_folder(app_state, folder_id, window, cx));
             cx.new(|cx| Root::new(manager, window, cx))
-        }) {
-            log::warn!(
-                "Failed to open connection manager window for folder: {:?}",
-                error
-            );
-        }
+        });
+
+        cx.spawn(async move |_this, _cx| {
+            if let Err(error) = open_task.await {
+                log::warn!(
+                    "Failed to open connection manager window for folder: {:?}",
+                    error
+                );
+            }
+        })
+        .detach();
     }
 
     /// Open the in-app export modal for a single connection profile.

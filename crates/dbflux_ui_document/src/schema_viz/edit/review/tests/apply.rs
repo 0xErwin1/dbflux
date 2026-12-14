@@ -2080,7 +2080,7 @@ impl Env<'_> {
         let rows = self
             .bounds("schema-review-rows")
             .expect("the body is drawn");
-        self.h.window.simulate_event(gpui::ScrollWheelEvent {
+        self.h.window.simulate_event(gpui::ScrollEvent {
             position: rows.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(delta_y))),
             ..Default::default()

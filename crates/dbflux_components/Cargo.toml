@@ -29,6 +29,7 @@ bolt = { workspace = true, features = [
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-base = { path = "../../vendor/gpui-base" }
+jiff.workspace = true
 dbflux_core.workspace = true
 dbflux_diagram.workspace = true
 dbflux_i18n.workspace = true

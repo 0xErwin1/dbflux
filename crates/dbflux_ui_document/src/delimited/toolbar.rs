@@ -12,7 +12,7 @@ use crate::pane::PaneAction;
 
 /// The delimiters the delimiter select offers, which are the ones detection
 /// chooses between.
-pub(super) const DELIMITERS: [u8; 4] = [b',', b'\t', b';', b'|'];
+pub(super) const DELIMITERS: [u8; 4] = *b",\t;|";
 
 /// The quotes the quote select offers. `None` is a file without quoting.
 pub(super) const QUOTES: [Option<u8>; 3] = [Some(b'"'), Some(b'\''), None];

@@ -6,7 +6,10 @@ use gpui::{
 };
 use rust_i18n::t;
 
-use gpui_base::{Pagination as BasePagination, PaginationItem as PageItem, PaginationState};
+use gpui_base::{
+    LayoutDirection, LogicalStyledExt as _, Pagination as BasePagination,
+    PaginationItem as PageItem, PaginationState,
+};
 
 use crate::{
     Disableable, Icon, Sizable, Size, StyledExt,
@@ -114,11 +117,17 @@ impl Pagination {
         self
     }
 
-    fn render_nav_button(&self, state: &PaginationState, is_prev: bool) -> Button {
-        let (id, label, icon) = if is_prev {
-            ("prev", t!("Pagination.previous"), IconName::ChevronLeft)
+    fn render_nav_button(&self, state: &PaginationState, is_prev: bool, rtl: bool) -> Button {
+        // Previous points back toward the start edge: the right in RTL.
+        let (id, label) = if is_prev {
+            ("prev", t!("Pagination.previous"))
         } else {
-            ("next", t!("Pagination.next"), IconName::ChevronRight)
+            ("next", t!("Pagination.next"))
+        };
+        let icon = if is_prev != rtl {
+            IconName::ChevronLeft
+        } else {
+            IconName::ChevronRight
         };
 
         let target_page = if is_prev {
@@ -140,7 +149,7 @@ impl Pagination {
                         .w_full()
                         .gap_2()
                         .flex_nowrap()
-                        .when(is_prev, |this| this.flex_row_reverse())
+                        .when(is_prev != rtl, |this| this.flex_row_reverse())
                         .child(SharedString::from(label))
                         .child(Icon::new(icon)),
                 )
@@ -178,7 +187,8 @@ impl Styled for Pagination {
 }
 
 impl RenderOnce for Pagination {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let rtl = LayoutDirection::global(cx).is_rtl();
         let mut state = PaginationState::new(self.current_page, self.total_pages)
             .visible_pages(self.visible_pages)
             .disabled(self.disabled);
@@ -193,12 +203,13 @@ impl RenderOnce for Pagination {
 
         BasePagination::new(self.id.clone(), state.clone())
             .h_flex()
+            .flex_row_dir(cx)
             .px_2()
             .py_2()
             .gap_1()
             .items_center()
             .refine_style(&self.style)
-            .child(self.render_nav_button(&state, true))
+            .child(self.render_nav_button(&state, true, rtl))
             .children({
                 page_numbers.into_iter().map(|item| match item {
                     PageItem::Page(page) => {
@@ -216,6 +227,7 @@ impl RenderOnce for Pagination {
                             .label(page.to_string())
                             .compact()
                             .disabled(is_disabled)
+                            .aria_selected(is_selected)
                             .when(!is_selected && item_state.has_on_change(), |this| {
                                 let state = item_state.clone();
                                 this.on_click(move |_, window, cx| {
@@ -232,6 +244,7 @@ impl RenderOnce for Pagination {
                     .with_size(self.size)
                     .compact()
                     .disabled(self.disabled)
+                    .accessibility_label(t!("Pagination.more_pages"))
                     .icon(IconName::Ellipsis)
                     .dropdown_menu({
                         let state = item_state.clone();
@@ -255,13 +268,51 @@ impl RenderOnce for Pagination {
                     .into_any_element(),
                 })
             })
-            .child(self.render_nav_button(&state, false))
+            .child(self.render_nav_button(&state, false, rtl))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn the_current_page_is_selected_for_assistive_technology(cx: &mut gpui::TestAppContext) {
+        use gpui::Render;
+        use gpui_base::test_support::find;
+
+        struct PageHarness;
+
+        impl Render for PageHarness {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                Pagination::new("pages")
+                    .current_page(3)
+                    .total_pages(10)
+                    .on_click(|_, _, _| {})
+            }
+        }
+
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, _| PageHarness);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, _| {
+            let selected = |page: usize| {
+                find(window, &[], &ElementId::from(page))
+                    .unwrap_or_else(|| panic!("page {page} is drawn"))
+                    .selected()
+            };
+            assert_eq!(selected(3), Some(true), "the current page is selected");
+            assert_eq!(selected(1), Some(false), "other pages are not selected");
+            assert_eq!(selected(2), Some(false), "other pages are not selected");
+            assert_eq!(selected(4), Some(false), "other pages are not selected");
+        });
+    }
 
     #[test]
     fn test_ellipsis_menu_pages() {
@@ -274,5 +325,42 @@ mod tests {
         assert_eq!(ellipsis_menu_pages(2..9_997, 10_000), 9_897..9_997);
         assert_eq!(ellipsis_menu_pages(5_003..10_000, 5_000), 5_003..5_103);
         assert_eq!(ellipsis_menu_pages(2..4_998, 5_000), 4_898..4_998);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn the_ellipsis_button_is_named_for_assistive_technology(cx: &mut gpui::TestAppContext) {
+        use gpui::{ElementId, Render};
+        use gpui_base::test_support::find;
+
+        struct Pager;
+
+        impl Render for Pager {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                // Page 3 of 10 collapses the run after page 4.
+                Pagination::new("pages").current_page(3).total_pages(10)
+            }
+        }
+
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, _| Pager);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, _| {
+            let ellipsis = ElementId::from("ellipsis-5-10".to_string());
+            let label = find(window, &[], &ellipsis)
+                .unwrap_or_else(|| panic!("the ellipsis button is drawn"))
+                .label()
+                .map(str::to_owned);
+            assert_eq!(
+                label,
+                Some(t!("Pagination.more_pages").to_string()),
+                "the ellipsis button must announce the pages it opens"
+            );
+        });
     }
 }
