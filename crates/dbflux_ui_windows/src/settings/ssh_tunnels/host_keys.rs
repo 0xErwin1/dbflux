@@ -305,7 +305,7 @@ impl SshTunnelsSection {
         let store_path = self.ssh_known_hosts_path.clone();
         let host = host.to_string();
         let filter_revision = self.host_key_filter_revision;
-        let arrival_at_start = self.host_key_arrival_visible();
+        let arrival_target = format!("{host}:{port}");
 
         let this = cx.entity().clone();
         let task = cx.background_executor().spawn({
@@ -326,11 +326,11 @@ impl SshTunnelsSection {
                     match result {
                         Ok(_removed) => {
                             this.clear_changed_banner_naming(&host, port);
-                            // The arrival's filter was for this one key: with
+                            // The arrival's filter was for exactly this key: with
                             // it gone, the full list returns.
-                            if arrival_at_start
-                                && this.host_key_filter_revision == filter_revision
+                            if this.host_key_filter_revision == filter_revision
                                 && this.host_key_arrival_visible()
+                                && this.host_key_query == arrival_target
                             {
                                 this.set_host_key_query(String::new(), false);
                             }

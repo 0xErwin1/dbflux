@@ -4,13 +4,18 @@
 
 use super::*;
 
-/// Whether `key` matches the lowercase `needle`: a plain substring match on
+/// The one case folding filtering and highlighting share: each character
+/// lowercased on its own, so context-dependent mappings (Greek final sigma)
+/// cannot make the two disagree.
+fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Whether `key` matches the folded `needle`: a plain substring match on
 /// `host:port` (as typed) and on the fingerprint.
 fn matches_lowercase(key: &RecordedHostKey, needle: &str) -> bool {
-    format!("{}:{}", key.host, key.port)
-        .to_lowercase()
-        .contains(needle)
-        || key.fingerprint.to_lowercase().contains(needle)
+    fold_case(&format!("{}:{}", key.host, key.port)).contains(needle)
+        || fold_case(&key.fingerprint).contains(needle)
 }
 
 /// Byte ranges of `text` the case-insensitive `query` matches, in order and
@@ -19,7 +24,7 @@ pub(in crate::settings) fn highlight_ranges(
     text: &str,
     query: &str,
 ) -> Vec<std::ops::Range<usize>> {
-    let needle = query.to_lowercase();
+    let needle = fold_case(query);
     if needle.is_empty() {
         return Vec::new();
     }
@@ -57,7 +62,7 @@ pub(in crate::settings) fn highlight_ranges(
 /// Indices of the keys `query` keeps, in the order of `keys`; the match is
 /// case-insensitive.
 pub(super) fn matching_host_keys(keys: &[RecordedHostKey], query: &str) -> Vec<usize> {
-    let needle = query.to_lowercase();
+    let needle = fold_case(query);
 
     keys.iter()
         .enumerate()

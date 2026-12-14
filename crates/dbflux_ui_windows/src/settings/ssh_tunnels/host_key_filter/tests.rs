@@ -1134,6 +1134,33 @@ fn marked_texts(capture: &FrameCapture, window: &mut VisualTestContext) -> Vec<S
 }
 
 #[test]
+fn highlighting_and_filtering_fold_case_the_same_way() {
+    for (host, query) in [
+        ("ΟΣ", "οσ"),
+        ("ΟΣ", "ος"),
+        ("ος", "οσ"),
+        ("İstanbul", "i"),
+        ("Bastion", "BAS"),
+    ] {
+        let keys = [key(host, 22, "SHA256:zzzz")];
+        let filtered = matching_host_keys(&keys, query) == vec![0];
+        let host_marked = !highlight_ranges(&format!("{host}:22"), query).is_empty();
+        let in_host = format!("{host}:22")
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+            .contains(
+                &query
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .collect::<String>(),
+            );
+        assert_eq!(filtered, host_marked, "host {host:?} query {query:?}");
+        assert_eq!(filtered, in_host, "host {host:?} query {query:?}");
+    }
+}
+
+#[test]
 fn highlight_ranges_stay_on_original_character_boundaries() {
     // `İ` lowercases to two characters and `K` (Kelvin) to one byte fewer,
     // so the total byte length survives while every offset shifts.
@@ -1163,7 +1190,7 @@ fn down_from_the_search_field_scrolls_the_first_row_into_view(cx: &mut TestAppCo
         render(window);
 
         ring_on(section, window, SshFormField::HostKeySearch);
-        with_section(section, window, |s| s.ssh_editing_field = true);
+        with_section(section, window, |section| section.ssh_editing_field = true);
         press(window, section, "down");
         render(window);
 
@@ -1185,15 +1212,19 @@ fn enter_after_down_from_search_removes_the_key_under_the_cursor(cx: &mut TestAp
 
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let store = fixture.store();
-        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx))
+        });
         window.run_until_parked();
         ring_on(section, window, SshFormField::HostKeyRemove(0));
-        with_section(section, window, |s| s.sync_host_key_cursor_target());
+        with_section(section, window, |section| {
+            section.sync_host_key_cursor_target()
+        });
 
         ring_on(section, window, SshFormField::HostKeySearch);
-        with_section(section, window, |s| {
-            s.ssh_editing_field = true;
-            s.set_host_key_query("omega".into(), false);
+        with_section(section, window, |section| {
+            section.ssh_editing_field = true;
+            section.set_host_key_query("omega".into(), false);
         });
         press(window, section, "down");
         press(window, section, "enter");
@@ -1217,11 +1248,13 @@ fn a_finished_removal_keeps_the_filter_of_a_later_arrival(cx: &mut TestAppContex
 
     with_ssh_section_harness(cx, |_app_state, section, window| {
         let store = fixture.store();
-        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx))
+        });
         window.run_until_parked();
         window.update(|_, cx| {
-            section.update(cx, |s, cx| {
-                s.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
+            section.update(cx, |section, cx| {
+                section.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
             })
         });
         window.run_until_parked();
@@ -1231,16 +1264,64 @@ fn a_finished_removal_keeps_the_filter_of_a_later_arrival(cx: &mut TestAppContex
         press(window, section, "enter");
         // A second changed-key warning arrives while the removal is in flight.
         window.update(|_, cx| {
-            section.update(cx, |s, cx| {
-                s.reveal_host_keys(Some("alpha.internal:22".into()), cx)
+            section.update(cx, |section, cx| {
+                section.reveal_host_keys(Some("alpha.internal:22".into()), cx)
             })
         });
         window.run_until_parked();
 
         assert_eq!(
-            with_section(section, window, |s| s.host_key_query.clone()),
+            with_section(section, window, |section| section.host_key_query.clone()),
             "alpha.internal:22"
         );
-        assert!(with_section(section, window, |s| s.host_key_arrival_visible()));
+        assert!(with_section(section, window, |section| section
+            .host_key_arrival_visible()));
+    });
+}
+
+#[gpui::test]
+fn removing_another_key_that_matches_the_arrival_query_keeps_the_arrival_filter(
+    cx: &mut TestAppContext,
+) {
+    let fixture = HostKeyStoreFixture::new(
+        "bastion.example.com\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+         bastion.example.com\t2222\tSHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+    );
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        let store = fixture.store();
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| section.use_host_key_store(store, cx))
+        });
+        window.run_until_parked();
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
+            })
+        });
+        window.run_until_parked();
+        render(window);
+        assert_eq!(
+            with_section(section, window, |section| section.visible_host_key_count()),
+            2,
+            "the substring query keeps both keys"
+        );
+
+        ring_on(section, window, SshFormField::HostKeyRemove(1));
+        press(window, section, "enter");
+        window.run_until_parked();
+
+        let content = fixture.content();
+        assert!(
+            !content.contains("2222"),
+            "the 2222 key is removed: {content}"
+        );
+        assert_eq!(
+            with_section(section, window, |section| section.host_key_query.clone()),
+            "bastion.example.com:22"
+        );
+        assert!(with_section(section, window, |section| {
+            section.host_key_arrival_visible()
+        }));
     });
 }
