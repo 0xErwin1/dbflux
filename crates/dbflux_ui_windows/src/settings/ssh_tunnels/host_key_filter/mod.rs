@@ -84,7 +84,7 @@ impl SshTunnelsSection {
     /// The header's count text for the current query.
     pub(in crate::settings) fn host_key_count_text(&self) -> String {
         host_key_count_label(
-            |key| dbflux_i18n::translate(key),
+            dbflux_i18n::translate,
             self.visible_host_key_count(),
             self.ssh_host_keys.len(),
             !self.host_key_query.is_empty(),
