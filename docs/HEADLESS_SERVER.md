@@ -126,8 +126,9 @@ closed for silence, which is only logged.
   (`DaemonLimits::new`); the next one is closed and audited as
   `per_uid_connection_cap`. A connection that is silent for the idle timeout is
   closed. The timeout is per connection, so a tool call that runs longer than it
-  without any byte moving ends the session; sessions opened by the agent survive and
-  the agent reconnects.
+  without any byte moving ends the session. The sessions the agent opened survive in
+  the daemon, but `dbflux-agent` does not reconnect once it has started forwarding: it
+  exits, and the MCP client has to start a new agent connection to reach them again.
 - **Frame size.** One MCP frame may carry at most 16 MiB; a larger one ends the
   connection.
 - **Request rate.** Every frame a uid sends takes a token from its bucket: a burst of
@@ -135,7 +136,11 @@ closed for silence, which is only logged.
   so reconnecting does not refill it. A request over the rate is not run: the peer
   gets a JSON-RPC error with code `-32600` and `error.data.code` set to
   `rate_limited` (with `burst` and `refill_per_second`), and the connection stays
-  open. A notification over the rate is dropped. Each refusal is audited as
+  open. A client that half-closes its side still receives the reply to a request
+  that was refused. Refusal replies waiting for a slow peer are held to 1 MiB per
+  connection; a refused request whose id is larger than that closes the connection.
+  A frame cut off by a read error, such as one past the size cap, is not charged.
+  A notification over the rate is dropped. Each refusal is audited as
   `request_rate_limited`, with at most five rows per minute per uid and one aggregate
   row for the rest.
 - **Audit queue.** Refusal, cap and escalation rows are written by a single task
@@ -145,7 +150,8 @@ closed for silence, which is only logged.
   `system_audit_rows_dropped` row with the count, and a count still unreported at
   shutdown is written then.
 - **Shutdown.** `DaemonServer::shutdown` writes the pending aggregate rows, closes
-  the queue and waits up to a bound for every queued row to be written; if the bound
-  passes, the number of rows lost is logged. `accept_peers` calls it when it ends by
+  the queue, waits for every queued row to be written and then writes the aggregate
+  of any rows the full queue dropped, all inside one bound; if the bound passes, the
+  number of rows lost is logged. `accept_peers` calls it when it ends by
   itself. A caller that drops `accept_peers` on a signal must call it afterwards;
   that wiring in `dbflux-server` is a separate change.

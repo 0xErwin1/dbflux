@@ -79,9 +79,9 @@ use audit::suppressed_refusal_summary;
 /// One deadline covers both directions of a connection and moves on every byte
 /// read or written. A tool call that takes longer than `idle_timeout` to answer
 /// leaves the connection silent, so the daemon ends that session when the
-/// timeout passes; the agent reconnects through `dbflux-agent` (its forced
-/// command) and its database sessions are still there, but the call in flight is
-/// lost. Set it above the slowest call an agent is expected to wait for.
+/// timeout passes. The agent's database sessions are still there, but the call in
+/// flight is lost, and `dbflux-agent` (the forced command) does not reconnect once
+/// it has started forwarding: the MCP client starts a new agent connection. Set it above the slowest call an agent is expected to wait for.
 ///
 /// # The request rate is per uid, across connections
 ///
