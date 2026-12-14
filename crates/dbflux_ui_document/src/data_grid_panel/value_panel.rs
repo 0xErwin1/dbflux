@@ -781,7 +781,7 @@ impl DataGridPanel {
         let edit_buffer = state.edit_buffer();
         let null_cell = CellValue::null();
 
-        let value = match edit_buffer.compute_visual_order().get(row).copied()? {
+        let value = match edit_buffer.visual_row_source(row)? {
             VisualRowSource::Base(base_idx) => {
                 let base = model.cell(base_idx, col).unwrap_or(&null_cell);
                 edit_buffer.get_cell(base_idx, col, base).edit_text()

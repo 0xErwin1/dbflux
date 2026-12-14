@@ -12,7 +12,7 @@ use gpui_component::input::EditorState;
 use std::sync::Arc;
 
 use super::events::{DocumentTreeEvent, TreeDirection};
-use super::node::{NodeId, TreeNode};
+use super::node::NodeId;
 use super::state::{DocumentTreeState, DocumentViewMode};
 
 actions!(
@@ -145,9 +145,16 @@ impl Render for DocumentTree {
         // Lazily initialize and update raw JSON input when in Raw mode
         let raw_json_input = if !is_tree_mode {
             let input = self.ensure_raw_json_input(window, cx);
-            let raw_json = self.state.update(cx, |s, _| s.raw_json().to_string());
-            let current_value = input.read(cx).value().to_string();
-            if current_value != raw_json {
+            // Compared by reference and copied only when it changed: this runs
+            // on every frame, and the JSON can be megabytes.
+            self.state.update(cx, |s, _| {
+                s.raw_json();
+            });
+            let raw_json = {
+                let raw_json = self.state.read(cx).built_raw_json();
+                (input.read(cx).value().as_ref() != raw_json).then(|| raw_json.to_string())
+            };
+            if let Some(raw_json) = raw_json {
                 input.update(cx, |input_state, cx| {
                     input_state.set_value(&raw_json, window, cx);
                 });
@@ -355,41 +362,57 @@ impl Render for DocumentTree {
                             uniform_list("document-tree-list", node_count, {
                                 let state = state.clone();
                                 move |range, _window, cx| {
-                                    let visible_nodes: Vec<TreeNode> =
-                                        state.update(cx, |s, _| s.visible_nodes().to_vec());
+                                    // Only the rows in `range` are read, by
+                                    // reference: cloning every visible node
+                                    // copied whole documents on each frame.
+                                    state.update(cx, |s, _| {
+                                        s.visible_node_count();
+                                    });
+                                    let row_views: Vec<DocumentTreeRowView> = {
+                                        let state_ref = state.read(cx);
+                                        let nodes = state_ref.built_visible_nodes();
+                                        let cursor = state_ref.cursor();
+                                        let editing_node = state_ref.editing_node();
+                                        let inline_edit_input = state_ref.inline_edit_input();
+                                        range
+                                            .filter_map(|ix| nodes.get(ix))
+                                            .map(|node| {
+                                                let is_expanded = state_ref.is_expanded(&node.id);
+                                                let value_text: SharedString =
+                                                    if let Some(summary) = node
+                                                        .summary
+                                                        .as_deref()
+                                                        .filter(|_| !is_expanded)
+                                                    {
+                                                        summary.to_owned().into()
+                                                    } else if is_expanded {
+                                                        node.value.full_preview().to_string().into()
+                                                    } else {
+                                                        node.value.preview().to_string().into()
+                                                    };
 
-                                    let cursor = state.read(cx).cursor().cloned();
-
-                                    let state_ref = state.read(cx);
-
-                                    let expanded_set: std::collections::HashSet<NodeId> =
-                                        visible_nodes
-                                            .iter()
-                                            .filter(|n| state_ref.is_expanded(&n.id))
-                                            .map(|n| n.id.clone())
-                                            .collect();
-
-                                    let expanded_values_set: std::collections::HashSet<NodeId> =
-                                        visible_nodes
-                                            .iter()
-                                            .filter(|n| state_ref.is_value_expanded(&n.id))
-                                            .map(|n| n.id.clone())
-                                            .collect();
-
-                                    let search_matches_set: std::collections::HashSet<NodeId> =
-                                        visible_nodes
-                                            .iter()
-                                            .filter(|n| state_ref.is_search_match(&n.id))
-                                            .map(|n| n.id.clone())
-                                            .collect();
-
-                                    let current_match: Option<NodeId> = visible_nodes
-                                        .iter()
-                                        .find(|n| state_ref.is_current_match(&n.id))
-                                        .map(|n| n.id.clone());
-
-                                    let editing_node = state_ref.editing_node().cloned();
-                                    let inline_edit_input = state_ref.inline_edit_input().cloned();
+                                                DocumentTreeRowView {
+                                                    id: node.id.clone(),
+                                                    depth: node.depth,
+                                                    key: node.key.to_string().into(),
+                                                    value_text,
+                                                    value_class: node.value.type_class(),
+                                                    type_label: node.value.type_label(),
+                                                    is_expandable: node.is_expandable(),
+                                                    is_expanded,
+                                                    is_value_expanded: state_ref
+                                                        .is_value_expanded(&node.id),
+                                                    is_cursor: cursor == Some(&node.id),
+                                                    is_current_match: state_ref
+                                                        .is_current_match(&node.id),
+                                                    is_search_match: state_ref
+                                                        .is_search_match(&node.id),
+                                                    is_editing: editing_node == Some(&node.id),
+                                                    inline_edit_input: inline_edit_input.cloned(),
+                                                }
+                                            })
+                                            .collect()
+                                    };
 
                                     let host = DocumentTreeRowHost {
                                         chevron_expanded: AppIcon::ChevronDown.into(),
@@ -464,54 +487,9 @@ impl Render for DocumentTree {
                                         },
                                     };
 
-                                    range
-                                        .filter_map(|ix| visible_nodes.get(ix).cloned())
-                                        .map(|node| {
-                                            let is_cursor = cursor.as_ref() == Some(&node.id);
-                                            let is_expanded = expanded_set.contains(&node.id);
-                                            let is_value_expanded =
-                                                expanded_values_set.contains(&node.id);
-                                            let is_search_match =
-                                                search_matches_set.contains(&node.id);
-                                            let is_current_match =
-                                                current_match.as_ref() == Some(&node.id);
-                                            let is_editing =
-                                                editing_node.as_ref() == Some(&node.id);
-
-                                            let value_text: SharedString =
-                                                if let Some(summary) = node
-                                                    .summary
-                                                    .as_deref()
-                                                    .filter(|_| !is_expanded)
-                                                {
-                                                    summary.to_owned().into()
-                                                } else if is_expanded {
-                                                    node.value.full_preview().to_string().into()
-                                                } else {
-                                                    node.value.preview().to_string().into()
-                                                };
-
-                                            render_row(
-                                                DocumentTreeRowView {
-                                                    id: node.id.clone(),
-                                                    depth: node.depth,
-                                                    key: node.key.to_string().into(),
-                                                    value_text,
-                                                    value_class: node.value.type_class(),
-                                                    type_label: node.value.type_label(),
-                                                    is_expandable: node.is_expandable(),
-                                                    is_expanded,
-                                                    is_value_expanded,
-                                                    is_cursor,
-                                                    is_current_match,
-                                                    is_search_match,
-                                                    is_editing,
-                                                    inline_edit_input: inline_edit_input.clone(),
-                                                },
-                                                &host,
-                                                cx,
-                                            )
-                                        })
+                                    row_views
+                                        .into_iter()
+                                        .map(|row_view| render_row(row_view, &host, cx))
                                         .collect()
                                 }
                             })

@@ -411,7 +411,7 @@ impl gpui::Render for DataTable {
 
                 if state.edit_buffer_mut().undo() {
                     // Validate selection after undo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -438,7 +438,7 @@ impl gpui::Render for DataTable {
 
                 if state.edit_buffer_mut().redo() {
                     // Validate selection after redo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -1266,6 +1266,7 @@ impl DataTable {
                     braces_icon: AppIcon::Braces.into(),
                     chevron_icon: AppIcon::ChevronRight.into(),
                     reference_icon: AppIcon::Crosshair.into(),
+                    visible_columns: state.visible_column_range(),
                 };
                 // The inline editor the editing cell draws: a dropdown when
                 // the cell enumerates values, the text input otherwise.
