@@ -2332,6 +2332,41 @@ fn a_retried_init_syncs_the_ancestors_a_failed_first_init_left_unsynced() {
 }
 
 #[test]
+fn a_store_under_a_search_only_ancestor_initializes_and_syncs_the_child_chain() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("create a scratch root");
+    let search_only = root.path().join("search-only");
+    let child = search_only.join("child");
+    std::fs::create_dir_all(&child).expect("create the chain");
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).expect("child mode");
+    std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o111))
+        .expect("restrict the ancestor");
+    if std::fs::File::open(&search_only).is_ok() {
+        restore_directory(&search_only);
+        eprintln!("skipped: running as root, which bypasses directory modes");
+        return;
+    }
+    let path = child.join("store.dbf");
+
+    let outcome = Store::init(&path, &Passphrase::new(PASSPHRASE.to_vec()), &test_params());
+    restore_directory(&search_only);
+
+    outcome.expect("a search-only ancestor does not block the init");
+    let synced = synced_directories();
+    for expected in [root.path().to_path_buf(), child.clone()] {
+        assert!(
+            synced.contains(&expected),
+            "{} must be synced, synced: {synced:?}",
+            expected.display()
+        );
+    }
+    assert!(
+        !synced.contains(&search_only),
+        "a directory the caller cannot write holds no entry the init made: {synced:?}"
+    );
+}
+
+#[test]
 fn a_failed_directory_sync_after_the_rename_reports_not_durable_and_raises_the_floor() {
     let (directory, path) = store_with_entry();
     let unlocked = Store::unlock(&path, &Passphrase::new(PASSPHRASE.to_vec())).expect("unlock");

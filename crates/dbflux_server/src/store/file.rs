@@ -872,15 +872,42 @@ fn create_directories_durably(directory: &Path) -> Result<(), StoreError> {
 /// Syncs the directory holding each of `directory`'s ancestors, outermost
 /// first, existing ones included: together they cover every entry from the
 /// outermost directory an init may have created down to `directory` itself.
+///
+/// A directory is synced only when the caller can write to it, because only
+/// then could this process have created an entry in it. One it cannot write
+/// (for example a search-only `0111` ancestor above a private child) cannot
+/// hold an entry `store init` made, so it is skipped rather than opened, which
+/// would fail for lack of read access. A writable directory whose sync fails
+/// still fails the init, so a retry covers what a failed attempt left unsynced.
 fn sync_ancestor_chain(directory: &Path) -> Result<(), StoreError> {
     let chain: Vec<&Path> = directory
         .ancestors()
         .filter(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.parent().is_some())
         .collect();
     for ancestor in chain.iter().rev() {
-        sync_directory(parent_of(ancestor))?;
+        let holder = parent_of(ancestor);
+        if is_writable(holder) {
+            sync_directory(holder)?;
+        }
     }
     Ok(())
+}
+
+/// Whether the calling process may write to `path` (`access(2)` with `W_OK`).
+/// Any failure to tell, a path that cannot be encoded included, reads as not
+/// writable.
+fn is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    #[expect(
+        unsafe_code,
+        reason = "libc FFI: `access` reads the NUL-terminated path `c_path` owns for the \
+                  duration of the call and returns a status; nothing is retained"
+    )]
+    let status = unsafe { libc::access(c_path.as_ptr(), libc::W_OK) };
+    status == 0
 }
 
 /// The directory a store file lives in, `.` for a bare file name.
