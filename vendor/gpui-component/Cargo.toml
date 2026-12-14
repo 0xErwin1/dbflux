@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-component"
-version = "0.13.0"
+version = "1.0.0"
 build = "build.rs"
 publish = true
 autolib = false
@@ -256,6 +256,7 @@ tree-sitter-toml = [
 tree-sitter-tsx = [
     "tree-sitter",
     "dep:tree-sitter-typescript",
+    "dep:tree-sitter-javascript",
 ]
 tree-sitter-typescript = [
     "tree-sitter",
@@ -276,8 +277,16 @@ path = "src/lib.rs"
 doctest = false
 
 [[test]]
+name = "alert_a11y"
+path = "tests/alert_a11y.rs"
+
+[[test]]
 name = "candlestick_bench"
 path = "tests/candlestick_bench.rs"
+
+[[test]]
+name = "command_bench"
+path = "tests/command_bench.rs"
 
 [[test]]
 name = "integration"
@@ -297,34 +306,28 @@ version = "2.1.0"
 version = "0.3"
 
 [dependencies.gpui]
-version = "=0.3.16"
+version = "=0.3.0"
 optional = true
-package = "gpui-pre"
 
 [dependencies.gpui-base]
-version = "0.13.0"
+version = "1.0.0"
 default-features = false
 
 [dependencies.gpui-component-macros]
-version = "0.13.0"
+version = "1.0.0"
 
 [dependencies.gpui-fast]
-version = "0.1.22"
-features = ["windows-manifest-provided-by-host"]
+version = "0.1.23"
 optional = true
 package = "gpui-fast"
 
 [dependencies.gpui-kit-assets]
-version = "0.13.0"
+version = "1.0.0"
 default-features = false
 
 [dependencies.gpui_macros]
 version = "=0.3.16"
 package = "gpui-pre-macros"
-
-[dependencies.instant]
-version = "0.1"
-features = ["wasm-bindgen"]
 
 [dependencies.itertools]
 version = "0.14.0"
@@ -390,8 +393,8 @@ features = ["unicode"]
 version = "1"
 
 [dependencies.sum-tree]
-version = "=0.3.16"
-package = "gpui-pre-sum-tree"
+version = "=0.3.0"
+package = "gpui_sum_tree"
 
 [dependencies.syntect]
 version = "5.3.0"
@@ -520,6 +523,9 @@ features = ["syntect-fancy"]
 optional = true
 default-features = false
 
+[dependencies.unicode-bidi]
+version = "0.3.18"
+
 [dependencies.unicode-segmentation]
 version = "1"
 
@@ -529,28 +535,34 @@ version = "0.2"
 [dependencies.uuid]
 version = "1.10"
 
+[dependencies.web-time]
+version = "1"
+
 [dev-dependencies.gpui]
-version = "=0.3.16"
+version = "=0.3.0"
 features = [
     "test-support",
     "bench-support",
 ]
-package = "gpui-pre"
 
 [dev-dependencies.gpui-fast]
-version = "0.1.22"
+version = "0.1.23"
 features = [
-    "windows-manifest-provided-by-host",
     "test-support",
     "bench-support",
 ]
 package = "gpui-fast"
 
+[dev-dependencies.gpui-kit-assets]
+version = "1.0.0"
+features = ["bundled"]
+default-features = false
+
 [dev-dependencies.indoc]
 version = "2"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dev-dependencies.gpui_platform]
-version = "=0.3.16"
+version = "=0.3.0"
 features = [
     "font-kit",
     "wayland",
@@ -558,7 +570,7 @@ features = [
     "x11",
 ]
 default-features = false
-package = "gpui-pre-platform"
+package = "gpui_platform"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies.cpal]
 version = "0.15.3"
@@ -576,11 +588,11 @@ version = "0.24.1"
 optional = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies.tree-sitter-c-sharp]
-version = "0.23.1"
+version = "0.23.5"
 optional = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies.tree-sitter-cmake]
-version = "0.7.1"
+version = "0.7.4"
 optional = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies.tree-sitter-cpp]
@@ -670,12 +682,12 @@ default-features = false
 version = "0.6.2"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies.gpui_apple]
-version = "=0.3.16"
+version = "=0.3.0"
 features = [
     "font-kit",
     "runtime_shaders",
 ]
-package = "gpui-pre-apple"
+package = "gpui_platform_apple"
 
 [target.'cfg(target_os = "windows")'.dependencies.raw-window-handle]
 version = "0.6.2"

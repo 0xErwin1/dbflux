@@ -142,6 +142,7 @@ pub struct Root {
     /// root element when nothing is focused, which is above the root's key
     /// context, so the bindings below match nothing there.
     _unfocused_tab: Subscription,
+    _keyboard_focus: Subscription,
 }
 
 impl Root {
@@ -234,6 +235,7 @@ impl Root {
                 .map(|(_, build)| build(window, cx))
                 .collect(),
             _unfocused_tab: unfocused_tab,
+            _keyboard_focus: crate::reveal_tab_focus::observe_navigation(window, cx),
         }
     }
 

@@ -124,7 +124,7 @@ impl CrossLine {
     /// solid band fills a `thickness`-wide strip centered on the data point.
     fn line(&self, vertical: bool, cx: &App) -> Div {
         let color = if self.dashed {
-            cx.theme().border.mix(cx.theme().foreground, 0.8)
+            cx.theme().border.mix(cx.theme().foreground, 0.2)
         } else {
             cx.theme().foreground.opacity(0.08)
         };
@@ -606,7 +606,7 @@ impl RenderOnce for Tooltip {
                             }
                         })
                 }))
-                .extend_beyond_window(),
+                .extend_beyond_window(cx),
             )
     }
 }

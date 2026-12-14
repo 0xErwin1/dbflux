@@ -829,13 +829,19 @@ impl RenderOnce for Input {
         let is_multi_line = presentation.is_multi_line();
         // Without a content type, a masked input is a password field to screen
         // readers, so they announce it as one.
-        let accessibility_role = accessibility_role(
-            is_multi_line,
-            content_type.or(presentation
-                .is_masked()
-                .then_some(InputContentType::Password)),
-            self.role,
-        );
+        // An input with a list is a combo box, which tells whether its popup
+        // is open, as an HTML `<input list>` is.
+        let list_expanded = list_popup.as_ref().map(|popup| popup.is_visible());
+        let accessibility_role = match (list_expanded, self.role) {
+            (Some(_), RoleOverride::Implicit) => Some(Role::ComboBox),
+            _ => accessibility_role(
+                is_multi_line,
+                content_type.or(presentation
+                    .is_masked()
+                    .then_some(InputContentType::Password)),
+                self.role,
+            ),
+        };
         let input_focused =
             presentation.focus_handle().is_focused(window) && !presentation.is_disabled();
         if input_focused {
@@ -893,6 +899,7 @@ impl RenderOnce for Input {
                 .with_label(aria_label)
                 .with_placeholder(placeholder)
                 .with_accessibility_id(self.accessibility_id)
+                .with_expanded(list_expanded)
                 .with_frame_host(true)
                 .with_value_exposed(
                     exposes_accessibility_value(content_type) && !self.redacted,
@@ -1264,7 +1271,7 @@ mod tests {
                 }
             })
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let editor = editor_slot.take();
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {
@@ -1637,7 +1644,7 @@ mod tests {
                 }
             })
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let editor = editor_slot.take();
         let input = input_slot.take();
         let other_focus = other_focus_slot.take();
@@ -1721,7 +1728,7 @@ mod tests {
                 }
             })
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let input = input_slot.take();
         let other_focus = other_focus_slot.take();
         let probe_entity = probe_entity_slot.take();

@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-base"
-version = "0.13.0"
+version = "1.0.0"
 build = false
 exclude = ["examples/"]
 publish = true
@@ -99,13 +99,11 @@ version = "0.3"
 version = "0.3"
 
 [dependencies.gpui]
-version = "=0.3.16"
+version = "=0.3.0"
 optional = true
-package = "gpui-pre"
 
 [dependencies.gpui-fast]
-version = "0.1.22"
-features = ["windows-manifest-provided-by-host"]
+version = "0.1.23"
 optional = true
 package = "gpui-fast"
 
@@ -120,10 +118,6 @@ version = "0.27"
 version = "0.25"
 optional = true
 default-features = false
-
-[dependencies.instant]
-version = "0.1"
-features = ["wasm-bindgen"]
 
 [dependencies.itertools]
 version = "0.14.0"
@@ -174,8 +168,8 @@ version = "1"
 version = "1"
 
 [dependencies.sum-tree]
-version = "=0.3.16"
-package = "gpui-pre-sum-tree"
+version = "=0.3.0"
+package = "gpui_sum_tree"
 
 [dependencies.sys-locale]
 version = "0.3"
@@ -199,24 +193,22 @@ version = "1"
 version = "0.8"
 
 [dev-dependencies.gpui]
-version = "=0.3.16"
+version = "=0.3.0"
 features = [
     "test-support",
     "bench-support",
 ]
-package = "gpui-pre"
 
 [dev-dependencies.gpui-fast]
-version = "0.1.22"
+version = "0.1.23"
 features = [
-    "windows-manifest-provided-by-host",
     "test-support",
     "bench-support",
 ]
 package = "gpui-fast"
 
 [dev-dependencies.gpui-fast-platform]
-version = "0.1.22"
+version = "0.1.23"
 features = [
     "font-kit",
     "wayland",
@@ -224,12 +216,13 @@ features = [
     "bench-support",
     "multithreaded",
     "x11",
+    "windows-manifest-provided-by-host",
 ]
 default-features = false
 package = "gpui-fast-platform"
 
 [dev-dependencies.gpui_platform]
-version = "=0.3.16"
+version = "=0.3.0"
 features = [
     "font-kit",
     "wayland",
@@ -239,17 +232,13 @@ features = [
     "x11",
 ]
 default-features = false
-package = "gpui-pre-platform"
+package = "gpui_platform"
 
 [dev-dependencies.image]
 version = "0.25"
 
 [dev-dependencies.indoc]
 version = "2"
-
-[dev-dependencies.reqwest_client]
-version = "=0.3.16"
-package = "gpui-pre-reqwest-client"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies.smol]
 version = "2"
@@ -276,6 +265,7 @@ version = "0.6"
 version = "0.3"
 features = [
     "NSAccessibility",
+    "NSEvent",
     "NSView",
     "NSWindow",
     "NSWorkspace",

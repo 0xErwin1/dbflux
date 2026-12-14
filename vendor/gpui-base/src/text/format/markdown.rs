@@ -194,6 +194,9 @@ fn shift_positions(node: &mut Node, origin: &Point) {
 enum InlineGroup<'a> {
     Node(&'a Node),
     Marked(TextMark, &'a [Node]),
+    /// A `<q>`: its children between the open and close tag nodes, drawn in
+    /// quotation marks.
+    Quoted(&'a Node, &'a [Node], &'a Node),
 }
 
 /// CommonMark hands each raw inline tag over as its own `Html` node, so
@@ -205,6 +208,18 @@ fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
     let mut groups = Vec::with_capacity(children.len());
     let mut ix = 0;
     while ix < children.len() {
+        if let Some((false, name, _)) = inline_html_tag(&children[ix])
+            && name == "q"
+            && let Some(close) = matching_close_tag(children, ix, &name)
+        {
+            groups.push(InlineGroup::Quoted(
+                &children[ix],
+                &children[ix + 1..close],
+                &children[close],
+            ));
+            ix = close + 1;
+            continue;
+        }
         if let Some((false, name, attrs)) = inline_html_tag(&children[ix])
             && let Some(mark) = inline_html_mark(&name, attrs)
             && let Some(close) = matching_close_tag(children, ix, &name)
@@ -217,6 +232,43 @@ fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
         ix += 1;
     }
     groups
+}
+
+thread_local! {
+    static QUOTE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Draws a `<q>` in quotation marks, as a browser does with `open-quote` and
+/// `close-quote`: double marks outside, single ones for a `<q>` inside
+/// another. Each mark maps back to its tag in the source.
+fn parse_quoted(
+    source: &str,
+    paragraph: &mut Paragraph,
+    open: &Node,
+    children: &[Node],
+    close: &Node,
+    cx: &mut NodeContext,
+) -> String {
+    let depth = QUOTE_DEPTH.with(|d| d.get());
+    let (open_mark, close_mark) = super::html::quote_marks(depth);
+    let mut text = String::from(open_mark);
+    paragraph.push(mapped_inline(source, open_mark, open, cx));
+    QUOTE_DEPTH.with(|d| d.set(depth + 1));
+    for group in inline_groups(children) {
+        text.push_str(&match group {
+            InlineGroup::Node(child) => parse_paragraph(source, paragraph, child, cx),
+            InlineGroup::Marked(mark, nodes) => {
+                merge_children_with_mark(source, paragraph, nodes, mark, cx)
+            }
+            InlineGroup::Quoted(open, nodes, close) => {
+                parse_quoted(source, paragraph, open, nodes, close, cx)
+            }
+        });
+    }
+    QUOTE_DEPTH.with(|d| d.set(depth));
+    paragraph.push(mapped_inline(source, close_mark, close, cx));
+    text.push_str(close_mark);
+    text
 }
 
 fn inline_html_tag(node: &Node) -> Option<(bool, String, &str)> {
@@ -339,6 +391,9 @@ fn parse_inline_children(
             InlineGroup::Marked(mark, nodes) => {
                 merge_children_with_mark(source, paragraph, nodes, mark, cx);
             }
+            InlineGroup::Quoted(open, nodes, close) => {
+                parse_quoted(source, paragraph, open, nodes, close, cx);
+            }
         }
     }
     normalize_inline_boundaries(paragraph)
@@ -365,9 +420,11 @@ fn normalize_inline_boundaries(paragraph: &mut Paragraph) -> String {
             previous_white_space = false;
             continue;
         }
-        if node.text == "\n" && node.marks.is_empty() {
+        if node.text == "\n" {
             // A rendered line break, from `<br>` or a hard break. White
-            // space held before it is trailing and goes with the line.
+            // space held before it is trailing and goes with the line. The
+            // marks on it change nothing: a newline has no glyphs, and the
+            // run after it is trimmed whether or not the break is marked.
             at_line_start = true;
             previous_white_space = false;
             text.push('\n');
@@ -414,6 +471,10 @@ fn trim_leading_white_space(node: &mut InlineNode, count: usize) {
     }
     node.marks.retain(|(range, _)| range.start < range.end);
 
+    for range in &mut node.soft_break_ranges {
+        *range = range.start.saturating_sub(count)..range.end.saturating_sub(count);
+    }
+
     for segment in &mut node.source_segments {
         if segment.rendered.end <= count {
             // Wholly inside the dropped white space.
@@ -449,8 +510,9 @@ fn trim_leading_white_space(node: &mut InlineNode, count: usize) {
 /// wrapped. This is CSS Text 3's segment break transformation, which drops
 /// the break between two such characters; CommonMark leaves the choice to
 /// the renderer.
-fn join_soft_breaks(text: &str) -> String {
+fn join_soft_breaks(text: &str) -> (String, Vec<Range<usize>>) {
     let mut joined = String::with_capacity(text.len());
+    let mut breaks: Vec<Range<usize>> = Vec::new();
     let mut rest = text;
     while let Some(line_end) = rest.find(['\r', '\n']) {
         let break_len = if rest[line_end..].starts_with("\r\n") {
@@ -458,7 +520,7 @@ fn join_soft_breaks(text: &str) -> String {
         } else {
             1
         };
-        joined.push_str(&rest[..line_end]);
+        push_collapsed_white_space(&mut joined, &rest[..line_end]);
         rest = &rest[line_end + break_len..];
 
         let line = joined.trim_end_matches([' ', '\t']);
@@ -466,14 +528,25 @@ fn join_soft_breaks(text: &str) -> String {
         if line.chars().next_back().is_some_and(is_east_asian_wide)
             && next.chars().next().is_some_and(is_east_asian_wide)
         {
-            joined.truncate(line.len());
+            let offset = line.len();
+            joined.truncate(offset);
+            for range in breaks
+                .iter_mut()
+                .rev()
+                .take_while(|range| range.end > offset)
+            {
+                *range = offset..offset;
+            }
+            breaks.push(offset..offset);
             rest = next;
         } else {
-            joined.push(' ');
+            push_collapsed_white_space(&mut joined, " ");
+            let end = joined.len();
+            breaks.push(end - 1..end);
         }
     }
-    joined.push_str(rest);
-    joined
+    push_collapsed_white_space(&mut joined, rest);
+    (joined, breaks)
 }
 
 /// Whether `c` belongs to a script written without spaces between words, as
@@ -499,14 +572,10 @@ fn is_east_asian_wide(c: char) -> bool {
     )
 }
 
-/// Folds each run of spaces and tabs in drawn text to a single space, the
-/// way `white-space: normal` renders it (#3710). Line endings have already
-/// been joined here; white space inside inline code never reaches this
-/// path, and runs at a line break are dropped by
-/// `normalize_inline_boundaries`.
-fn collapse_white_space(text: &str) -> String {
-    let mut collapsed = String::with_capacity(text.len());
-    let mut in_white_space = false;
+/// Appends text while folding runs of spaces and tabs to one space, including
+/// a run continued from the end of the existing text (#3710).
+fn push_collapsed_white_space(collapsed: &mut String, text: &str) {
+    let mut in_white_space = collapsed.ends_with(' ');
     for ch in text.chars() {
         if matches!(ch, ' ' | '\t') {
             if !in_white_space {
@@ -518,7 +587,6 @@ fn collapse_white_space(text: &str) -> String {
             in_white_space = false;
         }
     }
-    collapsed
 }
 
 fn parse_table_row(source: &str, table: &mut Table, node: &mdast::TableRow, cx: &mut NodeContext) {
@@ -562,6 +630,7 @@ fn push_merged(
     text: String,
     marks: Vec<(Range<usize>, TextMark)>,
     source_segments: Vec<SourceSegment>,
+    soft_break_ranges: Vec<Range<usize>>,
     new_mark: TextMark,
 ) {
     if text.is_empty() {
@@ -571,6 +640,7 @@ fn push_merged(
     let mut node = InlineNode::new(text)
         .marks(marks)
         .source_segments(source_segments);
+    node.soft_break_ranges = soft_break_ranges;
     let len = node.text.len();
     if let Some(last) = node.marks.last_mut()
         && last.0.start == 0
@@ -601,6 +671,7 @@ fn merge_children_with_mark(
     let mut merged_text = String::new();
     let mut merged_marks = Vec::new();
     let mut merged_source_segments = Vec::new();
+    let mut merged_soft_breaks = Vec::new();
 
     for group in inline_groups(children) {
         let mut child_paragraph = Paragraph::default();
@@ -608,6 +679,9 @@ fn merge_children_with_mark(
             InlineGroup::Node(child) => parse_paragraph(source, &mut child_paragraph, child, cx),
             InlineGroup::Marked(child_mark, nodes) => {
                 merge_children_with_mark(source, &mut child_paragraph, nodes, child_mark, cx)
+            }
+            InlineGroup::Quoted(open, nodes, close) => {
+                parse_quoted(source, &mut child_paragraph, open, nodes, close, cx)
             }
         };
         text.push_str(&child_text);
@@ -619,6 +693,7 @@ fn merge_children_with_mark(
                     std::mem::take(&mut merged_text),
                     std::mem::take(&mut merged_marks),
                     std::mem::take(&mut merged_source_segments),
+                    std::mem::take(&mut merged_soft_breaks),
                     mark.clone(),
                 );
                 if let Some((_, existing)) = node.marks.first_mut() {
@@ -629,6 +704,23 @@ fn merge_children_with_mark(
                 paragraph.push(node);
                 continue;
             }
+            // A rendered line break ends the run: the white space after it
+            // is folded like any other line start by
+            // `normalize_inline_boundaries`, which only sees the break when
+            // it is a node of its own.
+            if node.text == "\n" {
+                push_merged(
+                    paragraph,
+                    std::mem::take(&mut merged_text),
+                    std::mem::take(&mut merged_marks),
+                    std::mem::take(&mut merged_source_segments),
+                    std::mem::take(&mut merged_soft_breaks),
+                    mark.clone(),
+                );
+                paragraph.push(node);
+                continue;
+            }
+
             let merged_offset = merged_text.len();
             merged_text.push_str(&node.text);
             merged_source_segments.extend(node.source_segments.drain(..).map(|mut segment| {
@@ -636,6 +728,12 @@ fn merge_children_with_mark(
                 segment.rendered.end += merged_offset;
                 segment
             }));
+
+            merged_soft_breaks.extend(
+                node.soft_break_ranges
+                    .into_iter()
+                    .map(|range| range.start + merged_offset..range.end + merged_offset),
+            );
 
             for (range, child_mark) in node.marks {
                 merged_marks.push((
@@ -657,6 +755,7 @@ fn merge_children_with_mark(
                     std::mem::take(&mut merged_text),
                     std::mem::take(&mut merged_marks),
                     std::mem::take(&mut merged_source_segments),
+                    std::mem::take(&mut merged_soft_breaks),
                     mark.clone(),
                 );
                 paragraph.push(InlineNode::image(image));
@@ -669,6 +768,7 @@ fn merge_children_with_mark(
         merged_text,
         merged_marks,
         merged_source_segments,
+        merged_soft_breaks,
         mark,
     );
     text
@@ -1045,8 +1145,11 @@ fn parse_paragraph(
             // re-aligns over the folded bytes on its own. Leading runs at a
             // line break — after `<br>` or a hard break — are dropped by
             // `normalize_inline_boundaries`, which sees the nodes whole.
-            text = collapse_white_space(&join_soft_breaks(&val.value));
-            paragraph.push(mapped_inline(source, text.clone(), node, cx))
+            let (joined, soft_break_ranges) = join_soft_breaks(&val.value);
+            text = joined;
+            let mut inline = mapped_inline(source, text.clone(), node, cx);
+            inline.soft_break_ranges = soft_break_ranges;
+            paragraph.push(inline);
         }
         Node::Emphasis(val) => {
             text = merge_children_with_mark(
@@ -2672,6 +2775,32 @@ mod tests {
         );
     }
 
+    /// A line break inside an inline element folds the white space after
+    /// it like any other line start: the marks the break carries change
+    /// nothing, and the run after it is trimmed the same way.
+    #[test]
+    fn white_space_folds_after_a_marked_break() {
+        for (source, expected) in [
+            ("**line one<br>\nline two**", "line one\nline two"),
+            ("<u>line one<br></u>\nline two", "line one\nline two"),
+            ("<b>a<br></b>\nb", "a\nb"),
+            ("**a<br>\n   b**", "a\nb"),
+            ("a<br><br>b", "a\n\nb"),
+        ] {
+            let mut cx = NodeContext::default();
+            let document = parse(source, &mut cx).unwrap();
+            let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+                panic!("expected paragraph, source {source:?}");
+            };
+            let text: String = paragraph
+                .children
+                .iter()
+                .map(|node| node.text.as_ref())
+                .collect();
+            assert_eq!(text, expected, "source {source:?}");
+        }
+    }
+
     /// A code span keeps its white space, so a fold that starts when the run
     /// before the span ends with a space must not reach into the span
     /// (follow-up to #3710, from the review of #3949).
@@ -3080,7 +3209,34 @@ mod tests {
                 "this sentence continues as a soft wrap",
                 "source: {source:?}"
             );
+            assert_eq!(paragraph.children[0].soft_break_ranges(), &[13..14]);
         }
+    }
+
+    #[test]
+    fn editor_host_can_distinguish_soft_breaks_from_typed_spaces() {
+        let mut cx = NodeContext::default();
+        let document = parse("# T\n\nLine four.\nLine five.\n", &mut cx).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[1] else {
+            panic!("expected paragraph");
+        };
+        let run = &paragraph.children()[0];
+
+        assert_eq!(run.text(), "Line four. Line five.");
+        assert_eq!(run.soft_break_ranges(), &[10..11]);
+    }
+
+    #[test]
+    fn soft_break_ranges_follow_marked_runs_and_cjk_joins() {
+        let mut cx = NodeContext::default();
+        let document = parse("**前*中文\n日文* tail\nend**", &mut cx).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let run = &paragraph.children()[0];
+
+        assert_eq!(run.text(), "前中文日文 tail end");
+        assert_eq!(run.soft_break_ranges(), &[9..9, 20..21]);
     }
 
     /// The two breaks stay distinguishable in one paragraph: the soft one
@@ -3103,6 +3259,8 @@ mod tests {
             .map(|child| child.text.as_ref())
             .collect();
         assert_eq!(texts, ["a b", "\n", "c"]);
+        assert_eq!(paragraph.children()[0].soft_break_ranges(), &[1..2]);
+        assert!(paragraph.children()[1].soft_break_ranges().is_empty());
     }
 
     /// A soft break between two characters of a script written without
@@ -3532,6 +3690,24 @@ mod tests {
                     gpui::Rgba::try_from("#336699").unwrap().into()
                 ),
             ]
+        );
+    }
+
+    /// `<q>` is drawn in quotation marks, single ones when nested, in a
+    /// Markdown paragraph and in an HTML block alike (#4425).
+    #[test]
+    fn q_is_drawn_in_quotation_marks() {
+        let source = concat!(
+            "A <q>quotation</q> in a line, and one <q>with a <q>quotation</q> in it</q>, ",
+            "<strong><q>bold</q></strong>.\n\n",
+            "<p>A <q>quotation</q> and <q>a <q>nested</q> one</q>.</p>\n"
+        );
+        let mut cx = NodeContext::default();
+        let document = parse(source, &mut cx).unwrap();
+        assert_eq!(
+            document.text(),
+            "A \u{201C}quotation\u{201D} in a line, and one \u{201C}with a \u{2018}quotation\u{2019} in it\u{201D}, \u{201C}bold\u{201D}.\n\
+             A \u{201C}quotation\u{201D} and \u{201C}a \u{2018}nested\u{2019} one\u{201D}.\n\n"
         );
     }
 

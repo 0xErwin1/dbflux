@@ -939,6 +939,38 @@ pub struct Span {
     pub end: usize,
 }
 
+/// The vertical position of an inline image in its line, named after the CSS
+/// `vertical-align` keywords.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum VerticalAlign {
+    /// The image bottom sits on the text baseline, as in browsers.
+    #[default]
+    Baseline,
+    /// The image is centered on the text line.
+    Middle,
+    /// The image top lines up with the top of the text.
+    TextTop,
+    /// The image top lines up with the top of the line.
+    Top,
+    /// The image bottom lines up with the bottom of the line.
+    Bottom,
+}
+
+impl VerticalAlign {
+    /// Parses the legacy HTML `<img align>` attribute, mapped as the HTML
+    /// standard's rendering section does. Horizontal values return `None`.
+    pub fn from_html_align(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "baseline" | "bottom" => Some(Self::Baseline),
+            "middle" | "absmiddle" | "center" | "abscenter" => Some(Self::Middle),
+            "texttop" => Some(Self::TextTop),
+            "top" => Some(Self::Top),
+            "absbottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+}
+
 #[allow(unused)]
 #[derive(Default, Clone)]
 pub struct ImageNode {
@@ -948,6 +980,8 @@ pub struct ImageNode {
     pub alt: Option<SharedString>,
     pub width: Option<DefiniteLength>,
     pub height: Option<DefiniteLength>,
+    /// How the image sits against the text line, like CSS `vertical-align`.
+    pub vertical_align: VerticalAlign,
     pub(crate) span: Option<Span>,
     /// The image a `data:` URL carries, decoded on first render and kept for
     /// the node's lifetime so it is not decoded again every frame.
@@ -986,6 +1020,7 @@ impl std::fmt::Debug for ImageNode {
             .field("alt", &self.alt)
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("vertical_align", &self.vertical_align)
             .field("span", &self.span)
             .finish()
     }
@@ -999,6 +1034,7 @@ impl PartialEq for ImageNode {
             && self.alt == other.alt
             && self.width == other.width
             && self.height == other.height
+            && self.vertical_align == other.vertical_align
             && self.span == other.span
     }
 }
@@ -1102,6 +1138,7 @@ pub struct InlineNode {
     pub(crate) marks: Vec<(Range<usize>, TextMark)>,
     /// Rendered UTF-8 byte spans paired with their exact Markdown source spans.
     pub(crate) source_segments: Vec<SourceSegment>,
+    pub(crate) soft_break_ranges: Vec<Range<usize>>,
 
     pub(super) state: Arc<Mutex<InlineState>>,
 }
@@ -1113,6 +1150,7 @@ impl PartialEq for InlineNode {
             && self.custom == other.custom
             && self.marks == other.marks
             && self.source_segments == other.source_segments
+            && self.soft_break_ranges == other.soft_break_ranges
     }
 }
 
@@ -1250,22 +1288,44 @@ impl MarkdownSource {
         if start >= end {
             return;
         }
-        let mut cursor = start;
-        for (range, mark) in marks {
+        // Marks overlap (a parent mark covers its children's) and need not be
+        // sorted, but one piece carries one mark: cut the selection at every
+        // mark edge and merge the marks active on each part. Emitting each
+        // mark's range over the text would write the overlap twice.
+        let mut boundaries = vec![start, end];
+        for (range, _) in marks {
             let lo = range.start.max(start);
             let hi = range.end.min(end);
-            if lo >= hi {
-                continue;
+            if lo < hi {
+                boundaries.push(lo);
+                boundaries.push(hi);
             }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut cursor = start;
+        for part in boundaries.windows(2) {
+            let (lo, hi) = (part[0], part[1]);
             if cursor < lo {
                 self.push_str(&text[cursor..lo]);
             }
-            self.push_marked(&text[lo..hi], mark);
+            let mut mark = TextMark::default();
+            let mut marked = false;
+            for (range, candidate) in marks {
+                if range.start <= lo && hi <= range.end {
+                    mark.merge(candidate.clone());
+                    marked = true;
+                }
+            }
+            if marked {
+                self.push_marked(&text[lo..hi], &mark);
+            } else {
+                self.push_str(&text[lo..hi]);
+            }
             cursor = hi;
         }
-        if cursor < end {
-            self.push_str(&text[cursor..end]);
-        }
+        debug_assert_eq!(cursor, end);
     }
 
     fn push_images(&mut self, images: &[String]) {
@@ -1602,6 +1662,7 @@ impl InlineNode {
             custom_selection: Arc::default(),
             marks: vec![],
             source_segments: vec![],
+            soft_break_ranges: vec![],
             state: Arc::new(Mutex::new(InlineState::default())),
         }
     }
@@ -1629,6 +1690,14 @@ impl InlineNode {
     /// The text of the run (the fallback text of a custom node, empty for an image).
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The Markdown soft breaks as UTF-8 byte ranges in [Self::text].
+    ///
+    /// Each range covers the space displayed for the break, or is empty at
+    /// the join when the break displays no space. Hard breaks are excluded.
+    pub fn soft_break_ranges(&self) -> &[Range<usize>] {
+        &self.soft_break_ranges
     }
 
     /// The image, when this run is an image.
@@ -3251,6 +3320,7 @@ impl Paragraph {
                     .object_fit(ObjectFit::Contain)
                     .max_w(relative(1.))
                     .when_some(image.width, |this, width| this.w(width))
+                    .when_some(image.height, |this, height| this.h(height))
                     .with_fallback(move || BrokenImage::new(alt.clone()).into_any_element())
                     .when_some(image_link, |this, link| {
                         linked_image(this, link.url, link_click_handler.clone())
@@ -3455,6 +3525,7 @@ impl Paragraph {
                     alt: image.alt.clone().unwrap_or_default(),
                     width: image.width,
                     height: image.height,
+                    vertical_align: image.vertical_align,
                     span: image.span.map(|span| span.start..span.end),
                 });
             }
@@ -7318,6 +7389,27 @@ mod tests {
             })),
             "[x](https://example.com \"Tip\")"
         );
+    }
+
+    /// A parent mark covers its children's, so the marks of one run overlap.
+    /// Copying such a run writes each byte once, with every mark on it.
+    #[test]
+    fn paragraph_selected_source_keeps_overlapping_marks() {
+        let children = vec![InlineNode::new("abcd").marks(vec![
+            (0..2, TextMark::default().underline()),
+            (0..4, TextMark::default().strikethrough()),
+        ])];
+        let paragraph = paragraph_with_children(children);
+        set_paragraph_selection(&paragraph, 0..4);
+        assert_eq!(paragraph.selected_source(), "~~<u>ab</u>cd~~");
+
+        let children = vec![InlineNode::new("bold code").marks(vec![
+            (5..9, TextMark::default().code()),
+            (0..9, TextMark::default().bold()),
+        ])];
+        let paragraph = paragraph_with_children(children);
+        set_paragraph_selection(&paragraph, 0..9);
+        assert_eq!(paragraph.selected_source(), "**bold `code`**");
     }
 
     /// A block the selection covers whole comes straight from the source, so it
