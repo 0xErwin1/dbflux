@@ -1132,3 +1132,115 @@ fn marked_texts(capture: &FrameCapture, window: &mut VisualTestContext) -> Vec<S
         .map(|(_, node)| node.content_text().to_owned())
         .collect()
 }
+
+#[test]
+fn highlight_ranges_stay_on_original_character_boundaries() {
+    // `İ` lowercases to two characters and `K` (Kelvin) to one byte fewer,
+    // so the total byte length survives while every offset shifts.
+    let text = "İİK.example:22";
+    let ranges = highlight_ranges(text, "i");
+
+    assert!(!ranges.is_empty());
+    for range in &ranges {
+        assert!(
+            text.get(range.clone()).is_some(),
+            "{range:?} splits a character"
+        );
+    }
+    assert_eq!(text.get(ranges[0].clone()), Some("İ"));
+}
+
+#[gpui::test]
+fn down_from_the_search_field_scrolls_the_first_row_into_view(cx: &mut TestAppContext) {
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        window.simulate_resize(gpui::size(px(1400.), px(900.)));
+        let capture = FrameCapture::observe(window);
+        load_keys(section, window, numbered_keys(200));
+        ring_on(section, window, SshFormField::HostKeyRemove(0));
+        for _ in 0..4 {
+            press(window, section, "pagedown");
+        }
+        render(window);
+
+        ring_on(section, window, SshFormField::HostKeySearch);
+        with_section(section, window, |s| s.ssh_editing_field = true);
+        press(window, section, "down");
+        render(window);
+
+        let wanted = host_key_remove_id_for(&numbered_keys(200)[0]);
+        let ids = node_ids(&capture, window);
+        assert!(
+            has(&ids, &wanted),
+            "row 0 ({wanted}) is scrolled to: {ids:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn enter_after_down_from_search_removes_the_key_under_the_cursor(cx: &mut TestAppContext) {
+    let fixture = HostKeyStoreFixture::new(
+        "alpha.internal\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+         omega.internal\t2222\tSHA256:ccccccccccccccccccccccccccccccccccccccccccc\n",
+    );
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        let store = fixture.store();
+        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.run_until_parked();
+        ring_on(section, window, SshFormField::HostKeyRemove(0));
+        with_section(section, window, |s| s.sync_host_key_cursor_target());
+
+        ring_on(section, window, SshFormField::HostKeySearch);
+        with_section(section, window, |s| {
+            s.ssh_editing_field = true;
+            s.set_host_key_query("omega".into(), false);
+        });
+        press(window, section, "down");
+        press(window, section, "enter");
+        window.run_until_parked();
+
+        let content = fixture.content();
+        assert!(
+            !content.contains("omega.internal"),
+            "omega removed: {content}"
+        );
+        assert!(content.contains("alpha.internal"), "alpha kept: {content}");
+    });
+}
+
+#[gpui::test]
+fn a_finished_removal_keeps_the_filter_of_a_later_arrival(cx: &mut TestAppContext) {
+    let fixture = HostKeyStoreFixture::new(
+        "alpha.internal\t22\tSHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+         bastion.example.com\t22\tSHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+    );
+
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        let store = fixture.store();
+        window.update(|_, cx| section.update(cx, |s, cx| s.use_host_key_store(store, cx)));
+        window.run_until_parked();
+        window.update(|_, cx| {
+            section.update(cx, |s, cx| {
+                s.reveal_host_keys(Some("bastion.example.com:22".into()), cx)
+            })
+        });
+        window.run_until_parked();
+        render(window);
+
+        ring_on(section, window, SshFormField::HostKeyRemove(0));
+        press(window, section, "enter");
+        // A second changed-key warning arrives while the removal is in flight.
+        window.update(|_, cx| {
+            section.update(cx, |s, cx| {
+                s.reveal_host_keys(Some("alpha.internal:22".into()), cx)
+            })
+        });
+        window.run_until_parked();
+
+        assert_eq!(
+            with_section(section, window, |s| s.host_key_query.clone()),
+            "alpha.internal:22"
+        );
+        assert!(with_section(section, window, |s| s.host_key_arrival_visible()));
+    });
+}

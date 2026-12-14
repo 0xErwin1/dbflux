@@ -136,6 +136,9 @@ pub(super) struct SshTunnelsSection {
     /// The query was pre-set by the Connection Manager's Open Settings; the
     /// arrival note shows until the user edits or clears it.
     pub(super) host_key_arrival: bool,
+    /// Bumped whenever the query changes, so a removal that finishes later
+    /// can tell whether the filter it saw at the start still holds.
+    pub(super) host_key_filter_revision: u64,
     /// The input must be set to `host_key_query` in the next render, which
     /// has the `Window` that `set_value` needs.
     pub(super) host_key_input_stale: bool,
@@ -564,6 +567,7 @@ impl SshTunnelsSection {
             host_key_query: String::new(),
             host_key_matches: Vec::new(),
             host_key_arrival: false,
+            host_key_filter_revision: 0,
             host_key_input_stale: false,
             host_key_search_focused: false,
             host_key_list_scroll: UniformListScrollHandle::new(),

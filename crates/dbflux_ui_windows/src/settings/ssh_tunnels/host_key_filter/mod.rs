@@ -20,16 +20,38 @@ pub(in crate::settings) fn highlight_ranges(
     query: &str,
 ) -> Vec<std::ops::Range<usize>> {
     let needle = query.to_lowercase();
-    let haystack = text.to_lowercase();
-    // Lowercasing that changes the byte length would shift every range.
-    if needle.is_empty() || haystack.len() != text.len() {
+    if needle.is_empty() {
         return Vec::new();
     }
 
-    haystack
-        .match_indices(&needle)
-        .map(|(start, found)| start..start + found.len())
-        .collect()
+    // Lowercasing can change a character's length, so every byte of the
+    // lowercase text remembers the original character it came from.
+    let mut haystack = String::with_capacity(text.len());
+    let mut origin: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (start, character) in text.char_indices() {
+        let end = start + character.len_utf8();
+        for lower in character.to_lowercase() {
+            haystack.push(lower);
+            origin.extend(std::iter::repeat_n((start, end), lower.len_utf8()));
+        }
+    }
+
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut previous_end = 0;
+    for (start, found) in haystack.match_indices(&needle) {
+        let (Some(first), Some(last)) = (
+            origin.get(start),
+            origin.get(start + found.len().saturating_sub(1)),
+        ) else {
+            continue;
+        };
+        let range = first.0.max(previous_end)..last.1;
+        if range.start < range.end {
+            previous_end = range.end;
+            ranges.push(range);
+        }
+    }
+    ranges
 }
 
 /// Indices of the keys `query` keeps, in the order of `keys`; the match is
@@ -165,6 +187,7 @@ impl SshTunnelsSection {
     /// Settings, which shows the arrival note.
     pub(in crate::settings) fn set_host_key_query(&mut self, query: String, arrival: bool) {
         self.host_key_query = query;
+        self.host_key_filter_revision += 1;
         self.host_key_arrival = arrival && !self.host_key_query.is_empty();
         self.host_key_input_stale = true;
         self.refilter_host_keys();
@@ -183,6 +206,7 @@ impl SshTunnelsSection {
         }
 
         self.host_key_query = typed;
+        self.host_key_filter_revision += 1;
         self.host_key_arrival = false;
         self.refilter_host_keys();
         self.host_key_list_scroll
@@ -242,6 +266,8 @@ impl SshTunnelsSection {
             "down" => {
                 self.ssh_editing_field = false;
                 self.move_down();
+                self.sync_host_key_cursor_target();
+                self.scroll_host_key_cursor_into_view();
                 cx.emit(SectionFocusEvent::RequestFocusReturn);
                 cx.notify();
                 true
