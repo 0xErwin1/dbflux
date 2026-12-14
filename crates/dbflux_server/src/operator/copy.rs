@@ -21,18 +21,30 @@
 //!   through the store, so the copy never depends on the desktop's keyring. A
 //!   literal `password` moves into the store too: the daemon's profile
 //!   database keeps literals in the clear, and a password is never that.
-//! - A pinned bastion host key is refused, not carried: the daemon's connect
-//!   path cannot enforce it yet, and a pin that is stored but ignored would
-//!   report a verification that never happens. When the enforcement path
-//!   exists, the pin will land as a store entry bound to the new profile id
-//!   and the bastion's host (C1).
+//! - A pinned bastion host key is carried as the connection setting
+//!   `ssh_host_key_pin`, which the PostgreSQL and MySQL/MariaDB drivers hand
+//!   to the SSH layer: the tunnel connects only to a bastion presenting that
+//!   key (C1). The pin may arrive in that setting of the profile or beside it
+//!   in the copy frame; both are validated with the SSH layer's own parser and
+//!   a malformed or contradicting pin refuses the copy. A pin for a driver
+//!   that does not enforce it is refused, because it would report a
+//!   verification that never happens. A tunnel copied without a pin is
+//!   accepted: the SSH layer refuses an unknown host, so the copy connects
+//!   only when the daemon's own known-hosts already holds the bastion's key.
 
 use dbflux_core::{ConnectionProfile, ValueRef};
 use uuid::Uuid;
 
 use dbflux_ipc::daemon_socket::{OperatorSecret, SecretValue};
 
+use dbflux_ssh::parse_host_key_pin;
+
+use crate::daemon::egress::host_key_pin_setting_of;
 use crate::store::STORE_PROVIDER_ID;
+
+/// The copy frame's field that carries a pin beside the profile, as a refusal
+/// names it.
+const BASTION_HOST_KEY_FIELD: &str = "bastion_host_key";
 
 /// The store entry name carrying an SSH tunnel's password or key passphrase.
 /// It is a connect-time parameter, not a driver config field, so it never
@@ -74,6 +86,7 @@ pub(crate) fn normalize_copied_profile(
 
     let mut store_entries = collect_store_entries(secrets)?;
     validate_tunnel(&profile, &store_entries, bastion_host_key)?;
+    carry_host_key_pin(&mut profile, bastion_host_key)?;
 
     // A literal password never reaches the profile database: the desktop's
     // config loader would persist it in the clear. It moves into the store
@@ -213,8 +226,7 @@ fn collect_store_entries(secrets: Vec<OperatorSecret>) -> Result<Vec<StoreEntry>
     Ok(store_entries)
 }
 
-/// The tunnel the copy carries must be one the daemon can dial itself, and a
-/// pinned bastion host key must be one the daemon can enforce.
+/// The tunnel the copy carries must be one the daemon can dial itself.
 fn validate_tunnel(
     profile: &ConnectionProfile,
     store_entries: &[StoreEntry],
@@ -223,7 +235,7 @@ fn validate_tunnel(
     let tunnel = profile.config.ssh_tunnel();
 
     // A pin with nothing to bind to is refused before anything else about it.
-    if bastion_host_key.is_some() && tunnel.is_none() {
+    if tunnel.is_none() && (bastion_host_key.is_some() || setting_pin(profile).is_some()) {
         return Err(
             "a pinned bastion host key arrived for a profile with no SSH tunnel to bind \
              it to; the key would pin nothing"
@@ -242,19 +254,6 @@ fn validate_tunnel(
         );
     }
 
-    // A pin is refused outright: the daemon's connect path cannot enforce it
-    // yet — the Postgres resolver drops the field and the SSH layer falls
-    // back to its own known-hosts check — so carrying it would report a
-    // verification that never happens.
-    if bastion_host_key.is_some() {
-        return Err(
-            "the daemon cannot enforce a pinned bastion host key yet: its connect path \
-             would fall back to its own known-hosts check and report the pin as verified. \
-             Copy the tunnel without the pin, or wait for the daemon to enforce pins"
-                .to_string(),
-        );
-    }
-
     // A tunnel that authenticates with a password needs that password in the
     // store, or the copied profile can never connect.
     if let Some(tunnel) = tunnel
@@ -269,6 +268,62 @@ fn validate_tunnel(
             tunnel.host
         ));
     }
+    Ok(())
+}
+
+/// The pin the profile's connection settings carry under the key its driver
+/// reads, whatever its value.
+fn setting_pin(profile: &ConnectionProfile) -> Option<&str> {
+    let key = host_key_pin_setting_of(&profile.driver_id())?;
+    profile
+        .connection_settings
+        .as_ref()
+        .and_then(|settings| settings.get(key))
+        .map(String::as_str)
+}
+
+/// Validates the pinned bastion key — the profile's setting and the one sent
+/// beside it — and leaves the canonical pin in the profile's connection
+/// settings, where the driver reads it.
+fn carry_host_key_pin(
+    profile: &mut ConnectionProfile,
+    bastion_host_key: Option<&str>,
+) -> Result<(), String> {
+    let from_settings = setting_pin(profile).map(str::to_string);
+    if bastion_host_key.is_none() && from_settings.is_none() {
+        return Ok(());
+    }
+    let Some(key) = host_key_pin_setting_of(&profile.driver_id()) else {
+        return Err(format!(
+            "the driver '{}' does not enforce a pinned bastion host key, so the pin would be \
+             reported as verified while its tunnel checks the daemon's recorded keys; copy \
+             the tunnel without the pin",
+            profile.driver_id()
+        ));
+    };
+
+    let from_settings = from_settings
+        .map(|value| parse_host_key_pin(key, &value))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let beside = bastion_host_key
+        .map(|value| parse_host_key_pin(BASTION_HOST_KEY_FIELD, value))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let pin = match (from_settings, beside) {
+        (Some(left), Some(right)) if left != right => {
+            return Err(format!(
+                "the copy names two different bastion host keys: '{key}' says {left} and the \
+                 key sent beside the profile says {right}"
+            ));
+        }
+        (Some(pin), _) | (None, Some(pin)) => pin,
+        (None, None) => return Ok(()),
+    };
+    profile
+        .connection_settings
+        .get_or_insert_with(dbflux_core::FormValues::new)
+        .insert(key.to_string(), pin);
     Ok(())
 }
 

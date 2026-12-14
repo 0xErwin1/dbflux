@@ -185,24 +185,104 @@ fn an_ssh_config_alias_is_refused_without_a_pinned_key() {
     );
 }
 
-#[test]
-fn a_pinned_bastion_key_is_refused_until_the_daemon_enforces_it() {
+const PIN_KEY: &str = dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING;
+const VALID_PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn tunnelled_profile() -> ConnectionProfile {
     let mut profile = postgres_profile();
     if let DbConfig::Postgres { ssh_tunnel, .. } = &mut profile.config {
         *ssh_tunnel = Some(tunnel());
     }
+    profile
+}
 
-    // The pin has no enforcement path yet: the Postgres resolver drops
-    // fields it does not recognize, so a carried pin would be reported as
-    // verified while the tunnel actually falls back to known-hosts.
-    // Carrying it silently is worse than refusing it.
-    let reason = normalize_copied_profile(profile, vec![], Some("AAAAC3Nza..."))
-        .expect_err("a pin the daemon cannot enforce is refused, not carried");
+fn pin_of(profile: &ConnectionProfile) -> Option<&str> {
+    profile
+        .connection_settings
+        .as_ref()
+        .and_then(|settings| settings.get(PIN_KEY))
+        .map(String::as_str)
+}
 
-    assert!(
-        reason.contains("cannot enforce"),
-        "the refusal names what is missing: {reason}"
+#[test]
+fn a_pin_in_the_connection_settings_travels_with_the_copy() {
+    let mut profile = tunnelled_profile();
+    profile.connection_settings = Some(dbflux_core::FormValues::from([(
+        PIN_KEY.to_string(),
+        format!("  {}  ", VALID_PIN.replacen("SHA256", "sha256", 1)),
+    )]));
+
+    let normalized = normalize_copied_profile(profile, vec![], None)
+        .expect("a tunnel that carries a valid pin is copied");
+
+    assert_eq!(
+        pin_of(&normalized.profile),
+        Some(VALID_PIN),
+        "the pin is kept, in the canonical form the driver compares"
     );
+}
+
+#[test]
+fn a_pin_sent_beside_the_profile_becomes_the_connection_setting() {
+    let normalized = normalize_copied_profile(tunnelled_profile(), vec![], Some(VALID_PIN))
+        .expect("a valid pin for a tunnel is carried");
+
+    assert_eq!(pin_of(&normalized.profile), Some(VALID_PIN));
+}
+
+#[test]
+fn a_pin_beside_the_profile_that_disagrees_with_the_setting_is_refused() {
+    let mut profile = tunnelled_profile();
+    profile.connection_settings = Some(dbflux_core::FormValues::from([(
+        PIN_KEY.to_string(),
+        "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+    )]));
+
+    let reason = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
+        .expect_err("two different pins for one tunnel are refused");
+
+    assert!(reason.contains(PIN_KEY), "{reason}");
+}
+
+#[test]
+fn a_malformed_pin_is_refused_naming_the_key() {
+    for malformed in ["AAAAC3Nza...", "SHA256:short", "MD5:ab:cd"] {
+        let mut profile = tunnelled_profile();
+        profile.connection_settings = Some(dbflux_core::FormValues::from([(
+            PIN_KEY.to_string(),
+            malformed.to_string(),
+        )]));
+        let reason = normalize_copied_profile(profile, vec![], None)
+            .expect_err("a malformed pin is refused");
+        assert!(reason.contains(&format!("'{PIN_KEY}'")), "{reason}");
+        assert!(reason.contains(malformed), "{reason}");
+    }
+
+    let reason = normalize_copied_profile(tunnelled_profile(), vec![], Some("AAAAC3Nza..."))
+        .expect_err("a malformed pin beside the profile is refused");
+    assert!(reason.contains("AAAAC3Nza..."), "{reason}");
+}
+
+#[test]
+fn a_tunnel_without_a_pin_is_copied_without_inventing_one() {
+    let normalized = normalize_copied_profile(tunnelled_profile(), vec![], None)
+        .expect("an unpinned tunnel is copied; the daemon refuses an unknown host at connect");
+
+    assert_eq!(pin_of(&normalized.profile), None);
+}
+
+#[test]
+fn a_pin_for_a_profile_without_a_tunnel_is_refused() {
+    let mut profile = postgres_profile();
+    profile.connection_settings = Some(dbflux_core::FormValues::from([(
+        PIN_KEY.to_string(),
+        VALID_PIN.to_string(),
+    )]));
+
+    let reason = normalize_copied_profile(profile, vec![], None)
+        .expect_err("a pin setting with nothing to pin is refused");
+
+    assert!(reason.contains("no SSH tunnel"), "{reason}");
 }
 
 #[test]
@@ -426,4 +506,35 @@ fn parameter_and_auth_references_are_refused() {
 
         assert!(reason.contains(named), "{reason}");
     }
+}
+
+#[test]
+fn a_pin_for_a_driver_that_does_not_enforce_it_is_refused() {
+    let mut profile = ConnectionProfile::new(
+        "cache",
+        DbConfig::Redis {
+            use_uri: false,
+            uri: None,
+            host: "cache.example.com".to_string(),
+            port: 6379,
+            user: None,
+            database: None,
+            tls: false,
+            ssl_mode: None,
+            ssl_root_cert_path: None,
+            ssl_client_cert_path: None,
+            ssl_client_key_path: None,
+            ssh_tunnel: Some(tunnel()),
+            ssh_tunnel_profile_id: None,
+            topology: None,
+            sentinel_master_name: None,
+            additional_nodes: None,
+        },
+    );
+    profile.connection_settings = None;
+
+    let reason = normalize_copied_profile(profile, vec![], Some(VALID_PIN))
+        .expect_err("a pin nothing enforces is refused, not carried");
+
+    assert!(reason.contains("does not enforce"), "{reason}");
 }

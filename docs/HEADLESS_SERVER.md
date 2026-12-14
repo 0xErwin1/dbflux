@@ -182,6 +182,26 @@ loopback exception below.
   itself uses whatever the profile asks for. A Redshift profile with
   `ssl_mode=disable` is served and connects without TLS.
 
+### Copying a profile with an SSH tunnel
+
+A copy carries an inline SSH tunnel (host, port and user), never a reference to a
+tunnel profile or an alias into the desktop's SSH config. The bastion's host key
+travels as the connection setting `ssh_host_key_pin`, a `SHA256:<base64>`
+fingerprint as `ssh-keygen -lf` prints it. The copy frame's existing
+`bastion_host_key` field, sent beside the profile, is accepted too and is stored
+as the same setting; the frame did not change. The copy validates the pin with
+the parser the drivers use when they connect: a malformed pin, two different pins
+(one in the setting, one beside the profile), or a pin on a profile with no tunnel
+refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
+that does not enforce it (every driver but PostgreSQL, MySQL and MariaDB) is
+refused too, because it would be reported as verified while nothing checks it.
+Strict egress leaves the pin as it is.
+
+The daemon never trusts a host key on first use. A tunnel with a pin connects
+only to a bastion presenting that key. A tunnel copied without a pin is accepted,
+but its connections are refused for an unknown host, so it connects only when the
+daemon's own known-hosts file already holds the bastion's key.
+
 ### Operator statements
 
 A statement through the operator channel follows the profile's read-only flag, its
