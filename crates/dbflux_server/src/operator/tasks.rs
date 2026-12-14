@@ -26,6 +26,26 @@ where
     tokio::spawn(work).await
 }
 
+/// Runs `prepare` in the caller, then hands its output to `dispatch` as a task
+/// of its own that runs to its end.
+///
+/// Aborting the caller while `prepare` waits drops it and `dispatch` never
+/// starts; once `prepare` finishes the caller is only waiting, and aborting it
+/// no longer stops `dispatch`. A statement uses it so that connection setup
+/// stays cancellable and only the driver call with its audit row cannot be
+/// interrupted.
+pub(super) async fn run_after_cancellable_stage<S, T, F>(
+    prepare: impl Future<Output = S>,
+    dispatch: impl FnOnce(S) -> F,
+) -> Result<T, tokio::task::JoinError>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let prepared = prepare.await;
+    run_to_completion(dispatch(prepared)).await
+}
+
 /// The tasks serving operator connections, mirroring the agent side's
 /// registry: handles of ended connections are dropped when the next one is
 /// remembered.

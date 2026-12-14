@@ -14,6 +14,7 @@ use dbflux_ipc::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
 
 use super::policy::{classification_rank, environment_decision_text, refuse_unenforceable_read};
 use super::sessions::SessionInFlight;
+use super::tasks::run_after_cancellable_stage;
 use super::{ChannelError, ConnectionIdentity, MAX_RETURNED_ROWS, OperatorServer, audit};
 
 /// How a statement is rated: its classification and what the environment
@@ -29,7 +30,30 @@ impl Rating {
     }
 }
 
+/// A statement that passed every check and holds its connection: the next
+/// step hands it to the driver.
+struct ReadyStatement {
+    connection: Arc<dyn Connection>,
+    request: QueryRequestDto,
+}
+
+/// What the cancellable stage of a statement leaves for the dispatch stage.
+struct Prepared {
+    _in_flight: SessionInFlight,
+    profile: ConnectionProfile,
+    rating: Rating,
+    ready: Result<ReadyStatement, ChannelError>,
+}
+
 impl OperatorServer {
+    /// Runs one statement.
+    ///
+    /// Everything up to the driver call — session lookup, rating, the rules
+    /// and the lazy connection setup — can be aborted with the connection, and
+    /// an abandoned request executes nothing and writes no row, as any other
+    /// aborted request. The statement's hand-off to the driver, the driver
+    /// call and the audit row of its outcome are one unit that runs to its
+    /// end, because a statement that commits must still write its row.
     pub(super) async fn execute_statement(
         &self,
         identity: ConnectionIdentity,
@@ -37,27 +61,58 @@ impl OperatorServer {
         session_id: &str,
         request: QueryRequestDto,
     ) -> OperatorResponse {
-        let session = match self.session_of(identity.connection_id, session_id) {
-            Ok(session) => session,
-            Err(failure) => {
-                return OperatorResponse::error(id, failure.code, failure.message);
-            }
-        };
-        let _in_flight = SessionInFlight::enter(&session);
-        let profile = match self.profile_of_session(&session).await {
-            Ok(profile) => profile,
-            Err(failure) => {
-                return OperatorResponse::error(id, failure.code, failure.message);
-            }
-        };
+        let prepare = async {
+            let session = self.session_of(identity.connection_id, session_id)?;
+            let in_flight = SessionInFlight::enter(&session);
+            let profile = self.profile_of_session(&session).await?;
 
-        // The rules are checked before anything is sent anywhere: the
-        // profile's read-only flag and its environment rules (S5), never the
-        // MCP approval queue.
-        let mut rating = self.rate_statement(&profile, &request.sql).await;
-        let outcome = self
-            .run_rated_statement(&session, &profile, &mut rating, request)
-            .await;
+            // The rules are checked before anything is sent anywhere: the
+            // profile's read-only flag and its environment rules (S5), never
+            // the MCP approval queue.
+            let mut rating = self.rate_statement(&profile, &request.sql).await;
+            let ready = self
+                .prepare_rated_statement(&session, &profile, &mut rating, request)
+                .await;
+            Ok(Prepared {
+                _in_flight: in_flight,
+                profile,
+                rating,
+                ready,
+            })
+        };
+        let server = self.clone_shallow();
+        let dispatched = run_after_cancellable_stage(
+            prepare,
+            move |prepared: Result<Prepared, ChannelError>| async move {
+                match prepared {
+                    Ok(prepared) => server.dispatch_statement(identity, id, prepared).await,
+                    Err(failure) => OperatorResponse::error(id, failure.code, failure.message),
+                }
+            },
+        )
+        .await;
+        dispatched.unwrap_or_else(|error| {
+            OperatorResponse::error(id, error_code::INTERNAL, error.to_string())
+        })
+    }
+
+    /// The uninterruptible stage: the driver call and the audit row.
+    async fn dispatch_statement(
+        &self,
+        identity: ConnectionIdentity,
+        id: u64,
+        prepared: Prepared,
+    ) -> OperatorResponse {
+        let Prepared {
+            _in_flight,
+            profile,
+            rating,
+            ready,
+        } = prepared;
+        let outcome = match ready {
+            Ok(ready) => run_query(ready.connection, ready.request, rating.classification).await,
+            Err(failure) => Err(failure),
+        };
 
         let classification = format!("{:?}", rating.classification);
         let environment = rating.environment_text();
@@ -118,15 +173,15 @@ impl OperatorServer {
         }
     }
 
-    /// Checks the rules, opens the connection, re-rates at the driver's own
-    /// rating and runs the statement.
-    async fn run_rated_statement(
+    /// Checks the rules, opens the connection and re-rates at the driver's
+    /// own rating. Nothing here reaches the driver's `execute`.
+    async fn prepare_rated_statement(
         &self,
         session: &super::sessions::OperatorSession,
         profile: &ConnectionProfile,
         rating: &mut Rating,
         request: QueryRequestDto,
-    ) -> Result<QueryResultSetsDto, ChannelError> {
+    ) -> Result<ReadyStatement, ChannelError> {
         let dangerous = self.dangerous_before_connect(profile, &request.sql);
         self.check_profile_rules(
             profile,
@@ -178,7 +233,10 @@ impl OperatorServer {
         )
         .await?;
 
-        run_query(connection, request, rating.classification).await
+        Ok(ReadyStatement {
+            connection,
+            request,
+        })
     }
 
     pub(super) async fn record_statement(

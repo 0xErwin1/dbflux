@@ -17,7 +17,7 @@ use super::governance::PendingDecision;
 use super::limits::{
     CANCEL_BURST, CANCELS_PER_SECOND, REQUEST_BURST, REQUESTS_PER_SECOND, RequestKind, retry_millis,
 };
-use super::tasks::{StatementTasks, run_to_completion};
+use super::tasks::StatementTasks;
 use super::transport::FrameReader;
 use super::{
     ChannelError, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter,
@@ -186,22 +186,13 @@ impl OperatorServer {
         let dispatch_ended = Arc::clone(dispatch_ended);
         let task = tokio::spawn(async move {
             let _admission = admission;
-            // The statement and its audit row are one unit that outlives this
-            // wrapper: aborting the wrapper cannot stop a driver call already
-            // on the blocking pool, and a statement that commits must still
-            // write its row. The connection's end sends the driver's own
-            // cancel first.
-            let statement = {
-                let server = Arc::clone(&server);
-                run_to_completion(async move {
-                    server
-                        .execute_statement(identity, id, &session_id, request)
-                        .await
-                })
-            };
-            let response = statement.await.unwrap_or_else(|error| {
-                OperatorResponse::error(id, error_code::INTERNAL, error.to_string())
-            });
+            // Only the driver call and its audit row outlive this wrapper
+            // (see `execute_statement`); everything before the hand-off stops
+            // with the connection. The connection's end sends the driver's
+            // own cancel first.
+            let response = server
+                .execute_statement(identity, id, &session_id, request)
+                .await;
             if !send(&writer, response).await {
                 // The reply could not be written; a later request must not
                 // run on a connection whose replies are already unreliable.
