@@ -619,3 +619,47 @@ fn a_daemon_that_closes_before_any_reply_is_reported_and_exits_non_zero() {
         "the message says what happened: {stderr}"
     );
 }
+
+/// The consumer of stdout hanging up is the local end of the session, not the
+/// daemon closing it: the daemon did reply, so the exit stays clean.
+#[test]
+fn a_closed_stdout_before_the_first_reply_is_a_clean_end_not_a_daemon_close() {
+    let scratch = ScratchDir::new("stdout-closed");
+    let socket = scratch.socket_path();
+    let listener = UnixListener::bind(&socket).expect("bind the stand-in agent socket");
+    let (connected, accepted) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let daemon = std::thread::spawn(move || {
+        let (mut stream, _address) = listener.accept().expect("accept the forwarder");
+        connected.send(()).expect("report the connection");
+        released.recv().expect("wait until stdout is closed");
+        stream
+            .write_all(b"the-daemon-did-reply\n")
+            .expect("the daemon writes its reply");
+        let mut buffer = [0u8; 64];
+        while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+    });
+
+    let mut child = spawn_agent(&socket, &["--dev"]);
+    let stdin = child.stdin.take().expect("the forwarder's stdin");
+    accepted
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the forwarder connects");
+    drop(child.stdout.take());
+    release.send(()).expect("let the daemon reply");
+
+    let status = wait_for_exit(&mut child);
+    drop(stdin);
+    daemon.join().expect("the stand-in daemon thread");
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "a reader that closed stdout ended the session locally"
+    );
+    let stderr = stderr_of(child);
+    assert!(
+        !stderr.contains("closed the connection before replying"),
+        "the daemon did reply, so it must not be blamed: {stderr}"
+    );
+}

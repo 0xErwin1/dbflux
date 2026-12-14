@@ -114,7 +114,7 @@ fn forward(options: &Options) -> u8 {
     };
 
     match copy_until_either_side_closes(stream) {
-        Ok(0) => {
+        Ok(Ended::DaemonClosed { forwarded: 0 }) => {
             eprintln!(
                 "dbflux-agent: the daemon at {} closed the connection before replying; it closes \
                  a connection that sends nothing for a few seconds, and one that is over a limit",
@@ -122,7 +122,7 @@ fn forward(options: &Options) -> u8 {
             );
             EXIT_REFUSED
         }
-        Ok(_bytes) => EXIT_OK,
+        Ok(Ended::DaemonClosed { .. } | Ended::StdoutClosed) => EXIT_OK,
         Err(error) => {
             eprintln!(
                 "dbflux-agent: forwarding to {} failed: {error}",
@@ -213,13 +213,22 @@ async fn connect_once(options: &Options, owner_uid: u32) -> Result<Option<UnixSt
     Ok(Some(stream))
 }
 
+/// Which side ended the forwarding.
+enum Ended {
+    /// The daemon closed the socket after `forwarded` bytes reached stdout.
+    DaemonClosed { forwarded: u64 },
+    /// The consumer of stdout closed it, so the session ended locally even if the
+    /// daemon had already replied.
+    StdoutClosed,
+}
+
 /// Copies both directions until either side closes.
 ///
 /// The reading half is this thread, so the process ends as soon as the daemon
 /// closes the socket, whatever stdin is doing. The writing half runs on its own
 /// thread and shuts the socket's write half down when stdin reaches EOF, so the
 /// daemon sees the end of the agent's stream instead of waiting for more.
-fn copy_until_either_side_closes(stream: UnixStream) -> io::Result<u64> {
+fn copy_until_either_side_closes(stream: UnixStream) -> io::Result<Ended> {
     let write_half = stream.try_clone()?;
 
     let stdin_forwarder = std::thread::spawn(move || {
@@ -245,7 +254,7 @@ fn forward_stdin(mut socket: UnixStream) -> io::Result<()> {
     }
 }
 
-fn forward_to_stdout(mut socket: UnixStream) -> io::Result<u64> {
+fn forward_to_stdout(mut socket: UnixStream) -> io::Result<Ended> {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     let mut buffer = [0u8; FORWARD_BUFFER_SIZE];
@@ -253,13 +262,15 @@ fn forward_to_stdout(mut socket: UnixStream) -> io::Result<u64> {
 
     loop {
         let read = match socket.read(&mut buffer) {
-            Ok(0) => return Ok(forwarded),
+            Ok(0) => return Ok(Ended::DaemonClosed { forwarded }),
             Ok(read) => read,
-            Err(error) if is_closed_stream(&error) => return Ok(forwarded),
+            Err(error) if is_closed_stream(&error) => {
+                return Ok(Ended::DaemonClosed { forwarded });
+            }
             Err(error) => return Err(error),
         };
         let Some(chunk) = buffer.get(..read) else {
-            return Ok(forwarded);
+            return Ok(Ended::DaemonClosed { forwarded });
         };
 
         // Every chunk is written and flushed on its own: stdout is the MCP
@@ -268,7 +279,7 @@ fn forward_to_stdout(mut socket: UnixStream) -> io::Result<u64> {
         // stream ended, which for a request/response protocol is a deadlock.
         if let Err(error) = stdout.write_all(chunk).and_then(|()| stdout.flush()) {
             if is_closed_stream(&error) {
-                return Ok(forwarded);
+                return Ok(Ended::StdoutClosed);
             }
             return Err(error);
         }
