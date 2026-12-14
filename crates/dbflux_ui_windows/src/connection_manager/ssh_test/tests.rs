@@ -761,3 +761,38 @@ fn a_stale_completion_leaves_the_newer_operations_busy_state(cx: &mut TestAppCon
         assert_eq!(banner, None);
     }
 }
+
+/// A trust that finishes after the target changed, before the next render has
+/// dropped the old banner, still releases the busy state it set: otherwise
+/// Test SSH stays disabled once the render clears the banner.
+#[gpui::test]
+fn a_stale_trust_result_releases_its_busy_state_while_the_old_banner_shows(
+    cx: &mut TestAppContext,
+) {
+    let (manager, window) = open_inline_ssh_form(cx, "first.example.com", "22");
+    let trusted = current_target(&manager, window);
+    show_refusal(&manager, window, unknown_refusal("first.example.com"));
+
+    let (operation, banner) = window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            let banner = manager.ssh_host_key_banner.clone();
+            let operation = manager.begin_ssh_operation();
+            set_inline_target(manager, "second.example.com", "22", window, cx);
+            (operation, banner)
+        })
+    });
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| {
+            // The old banner is still held until the next render drops it.
+            manager.ssh_host_key_banner = banner;
+            manager.finish_trust_ssh_host_key(Ok(()), trusted, operation, cx);
+        })
+    });
+
+    let (status, _, _) = state_of(&manager, window);
+    assert_ne!(
+        status,
+        TestStatus::Testing,
+        "the stale trust must release the busy state it set"
+    );
+}

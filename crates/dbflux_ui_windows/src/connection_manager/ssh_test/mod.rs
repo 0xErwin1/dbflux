@@ -369,9 +369,10 @@ impl ConnectionManagerWindow {
 
         if !still_current {
             // The result belongs to the host the trust was started for. Only
-            // the busy state that trust set is released; a banner or error
-            // the current host owns stays.
-            if self.ssh_host_key_banner.is_none() && self.ssh_test_status == TestStatus::Testing {
+            // the busy state that trust set is released, whether or not the
+            // old banner is still held; a banner or error the current host
+            // owns stays.
+            if self.ssh_test_status == TestStatus::Testing {
                 self.ssh_test_status = TestStatus::None;
             }
             return;
