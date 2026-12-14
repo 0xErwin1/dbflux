@@ -469,13 +469,8 @@ fn parse_type_name(chars: &[char], pos: usize) -> Option<usize> {
 
     loop {
         if chars.get(pos) == Some(&'.') {
-            match parse_ident_segment(chars, pos + 1) {
-                Some(next) => {
-                    pos = next;
-                    continue;
-                }
-                None => return None,
-            }
+            pos = parse_ident_segment(chars, pos + 1)?;
+            continue;
         }
 
         let spaced = skip_ascii_spaces(chars, pos);

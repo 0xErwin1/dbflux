@@ -105,7 +105,9 @@ impl KeyCapture {
                     cx.stop_propagation();
                     this.update(cx, |capture, cx| capture.stop(cx));
                 } else {
-                    let chord = SharedString::from(keystroke.unparse());
+                    let chord = SharedString::from(
+                        keystroke.unparse(crate::key_hints::host_operating_system()),
+                    );
                     cx.stop_propagation();
                     let mut report = None;
                     this.update(cx, |capture, cx| {

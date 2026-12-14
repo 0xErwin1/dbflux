@@ -12,8 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-pre"
-version = "0.3.9"
-authors = ["Nathan Sobo <nathan@zed.dev>"]
+version = "0.3.16"
 build = "build.rs"
 publish = true
 autolib = false
@@ -21,7 +20,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Zed's GPU-accelerated UI framework (gpui-pre snapshot of zed@93d7456)"
+description = "Zed's GPU-accelerated UI framework (gpui-pre snapshot of zed@344bcda)"
 homepage = "https://gpui.rs"
 readme = "README.md"
 keywords = [
@@ -40,12 +39,15 @@ ignored = [
     "objc2",
     "objc2-metal",
 ]
-ignored-paths = ["src/_ownership_and_data_flow.rs"]
+ignored-paths = [
+    "src/_ownership_and_data_flow.rs",
+    "benches/focus_cleanup.rs",
+]
 
 [package.metadata.gpui-pre]
 zed-crate = "gpui"
 zed-version = "0.2.2"
-zed-rev = "93d745668805029476e6d7fbb19652116fed51de"
+zed-rev = "344bcda06a42124147911e689684d48a8853ef6b"
 
 [features]
 bench = ["bench-support"]
@@ -61,13 +63,20 @@ default = [
     "windows-manifest",
 ]
 font-kit = []
+hot-reload = [
+    "dep:async-tungstenite",
+    "dep:dioxus-cli-config",
+    "dep:dioxus-devtools-types",
+    "dep:smol",
+    "dep:subsecond",
+]
 inspector = ["gpui_macros/inspector"]
 leak-detection = []
 profiler = ["dep:hdrhistogram"]
 screen-capture = ["scap"]
 stacker = ["dep:stacksafe"]
 test-support = [
-    "collections/test-support",
+    "bench_metrics?/test-support",
     "http_client/test-support",
     "wayland",
     "x11",
@@ -84,14 +93,10 @@ x11 = ["scap?/x11"]
 name = "gpui"
 path = "src/gpui.rs"
 
-[[test]]
-name = "replayed_view_accessibility"
-path = "tests/replayed_view_accessibility.rs"
-required-features = ["test-support"]
-
 [dependencies.accesskit]
-version = "0.24.0"
+version = "0.25.2"
 features = ["enumn"]
+package = "accesskit"
 
 [dependencies.anyhow]
 version = "1.0.86"
@@ -103,32 +108,17 @@ version = "4.7"
 version = "0.3"
 
 [dependencies.bench_metrics]
-version = "=0.3.9"
+version = "=0.3.16"
 optional = true
 package = "gpui-pre-bench-metrics"
 
 [dependencies.bitflags]
 version = "2.6.0"
 
-[dependencies.chrono]
-version = "0.4"
-features = [
-    "std",
-    "serde",
-]
-default-features = true
-
-[dependencies.collections]
-version = "=0.3.9"
-package = "gpui-pre-collections"
-
 [dependencies.criterion]
 version = "0.8.2"
 features = ["html_reports"]
 optional = true
-
-[dependencies.ctor]
-version = "1.0.12"
 
 [dependencies.derive_more]
 version = "2.1"
@@ -154,15 +144,15 @@ version = "7.7.1"
 optional = true
 
 [dependencies.gpui_macros]
-version = "=0.3.9"
+version = "=0.3.16"
 package = "gpui-pre-macros"
 
 [dependencies.gpui_shared_string]
-version = "=0.3.9"
+version = "=0.3.16"
 package = "gpui-pre-shared-string"
 
 [dependencies.gpui_util]
-version = "=0.3.9"
+version = "=0.3.16"
 package = "gpui-pre-util"
 
 [dependencies.hdrhistogram]
@@ -174,8 +164,13 @@ default-features = false
 version = "0.9.2"
 
 [dependencies.http_client]
-version = "=0.3.9"
+version = "=0.3.16"
 package = "gpui-pre-http-client"
+
+[dependencies.icu_segmenter]
+version = "2.3.0"
+features = ["compiled_data"]
+default-features = false
 
 [dependencies.image]
 version = "0.25.1"
@@ -204,13 +199,16 @@ version = "0.3.19"
 [dependencies.itertools]
 version = "0.14.0"
 
+[dependencies.jiff]
+version = "0.2"
+
 [dependencies.log]
 version = "0.4"
 features = ["std"]
 default-features = false
 
-[dependencies.lyon]
-version = "1.0"
+[dependencies.lyon_path]
+version = "1.0.19"
 
 [dependencies.num_cpus]
 version = "1.13"
@@ -254,7 +252,7 @@ default-features = false
 version = "0.6"
 
 [dependencies.refineable]
-version = "=0.3.9"
+version = "=0.3.16"
 package = "gpui-pre-refineable"
 
 [dependencies.regex]
@@ -266,7 +264,7 @@ features = [
 default-features = true
 
 [dependencies.resvg]
-version = "0.46.0"
+version = "0.49"
 features = [
     "text",
     "system-fonts",
@@ -276,7 +274,7 @@ features = [
 default-features = false
 
 [dependencies.scheduler]
-version = "=0.3.9"
+version = "=0.3.16"
 package = "gpui-pre-scheduler"
 
 [dependencies.schemars]
@@ -333,33 +331,38 @@ version = "0.28"
 features = ["derive"]
 
 [dependencies.sum_tree]
-version = "=0.3.9"
+version = "=0.3.16"
 package = "gpui-pre-sum-tree"
 
 [dependencies.taffy]
-version = "0.13.0"
+version = "0.16.1"
 features = [
     "std",
     "taffy_tree",
     "flexbox",
     "grid",
     "block_layout",
-    "float_layout",
-    "content_size",
 ]
 default-features = false
 
 [dependencies.thiserror]
 version = "2.0.12"
 
+[dependencies.tiny-skia-path]
+version = "0.12"
+
 [dependencies.ttf-parser]
 version = "0.25"
+
+[dependencies.unicode-segmentation]
+version = "1.10"
 
 [dependencies.url]
 version = "2.2"
 
 [dependencies.usvg]
-version = "0.46.0"
+version = "0.49"
+features = ["svgz"]
 default-features = false
 
 [dependencies.uuid]
@@ -406,6 +409,26 @@ features = [
 ]
 default-features = false
 
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.async-tungstenite]
+version = "0.33"
+optional = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.dioxus-cli-config]
+version = "0.7.10"
+optional = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.dioxus-devtools-types]
+version = "0.7.10"
+optional = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.smol]
+version = "2.0"
+optional = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies.subsecond]
+version = "0.7.10"
+optional = true
+
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.async-channel]
 version = "2.5"
 features = ["std"]
@@ -417,6 +440,10 @@ version = "0.4.0"
 [target.'cfg(target_family = "wasm")'.dependencies.getrandom]
 version = "0.3.4"
 features = ["wasm_js"]
+
+[target.'cfg(target_family = "wasm")'.dependencies.jiff]
+version = "0.2"
+features = ["js"]
 
 [target.'cfg(target_family = "wasm")'.dependencies.uuid]
 version = "1.1"
@@ -461,6 +488,9 @@ features = [
     "Win32_System_WindowsProgramming",
 ]
 
+[lints.cargo]
+unused_dependencies = "allow"
+
 [lints.clippy]
 dbg_macro = "deny"
 declare_interior_mutable_const = "deny"
@@ -491,3 +521,9 @@ priority = 0
 # reason.
 [package.metadata.cargo-machete]
 ignored = ["tracing"]
+
+# The one integration test that builds outside Zed's tree (see VENDOR.md).
+[[test]]
+name = "replayed_view_accessibility"
+path = "tests/replayed_view_accessibility.rs"
+required-features = ["test-support"]

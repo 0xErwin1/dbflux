@@ -1298,6 +1298,7 @@ impl McpAccessManager {
         Self {}
     }
 
+    #[allow(clippy::result_large_err)]
     async fn open_managed(
         &self,
         provider: &str,

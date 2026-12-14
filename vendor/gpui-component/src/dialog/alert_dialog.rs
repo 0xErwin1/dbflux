@@ -2,6 +2,7 @@ use gpui::{
     AnyElement, App, ClickEvent, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
     StyleRefinement, Styled, Window, prelude::FluentBuilder as _,
 };
+use gpui_base::LogicalStyledExt as _;
 
 use crate::{
     StyledExt as _, WindowExt as _,
@@ -166,16 +167,24 @@ impl AlertDialog {
 
     /// Sets the title of the alert dialog.
     #[track_caller]
-    pub fn title(mut self, title: impl IntoElement) -> Self {
+    ///
+    /// A plain-text title (`&str`, `String` or `SharedString`) also names the
+    /// alert dialog for assistive technology.
+    pub fn title(mut self, title: impl IntoElement + 'static) -> Self {
         self.debug_assert_no_trigger();
+        self.base.accessible_title = super::dialog::plain_text(&title);
         self.title = Some(title.into_any_element());
         self
     }
 
     /// Sets the description of the alert dialog.
     #[track_caller]
-    pub fn description(mut self, description: impl IntoElement) -> Self {
+    ///
+    /// A plain-text description also describes the alert dialog for assistive
+    /// technology.
+    pub fn description(mut self, description: impl IntoElement + 'static) -> Self {
         self.debug_assert_no_trigger();
+        self.base.accessible_description = super::dialog::plain_text(&description);
         self.description = Some(description.into_any_element());
         self
     }
@@ -271,6 +280,13 @@ impl AlertDialog {
         self
     }
 
+    /// Centers the alert dialog vertically in the window, whatever its
+    /// height, in place of the [`Self::margin_top`] offset.
+    pub fn centered(mut self) -> Self {
+        self.base = self.base.centered();
+        self
+    }
+
     /// Sets how the alert dialog enters, defaulting to [`DialogEntrance::SlideDown`].
     ///
     /// Shares the surface, backdrop, and reduced-motion policy of [`Dialog::entrance`].
@@ -324,6 +340,7 @@ impl AlertDialog {
                 this.header(
                     DialogHeader::new().child(
                         h_flex()
+                            .flex_row_dir(cx)
                             .gap_2()
                             .items_start()
                             .when_some(self.icon, |row, icon| row.child(icon))
@@ -532,6 +549,33 @@ mod tests {
         assert!(
             (bounds.origin.y - px(100.)).abs() <= px(0.5),
             "expected the surface within 0.5px of y=100, got {bounds:?}"
+        );
+    }
+
+    /// `centered` seats the surface in the vertical middle of the window,
+    /// whatever its height.
+    #[gpui::test]
+    fn centered_seats_the_alert_surface_in_the_middle(cx: &mut TestAppContext) {
+        let cx = window(cx, size(px(800.), px(600.)));
+        cx.update(|window, cx| {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert
+                    .title("Unsaved changes")
+                    .description("Discard the draft?")
+                    .confirm()
+                    .centered()
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let bounds = cx
+            .debug_bounds("dialog-0")
+            .expect("the alert dialog surface was not painted");
+        assert!(
+            (bounds.center().y - px(300.)).abs() <= px(0.5),
+            "expected the surface centered on y=300, got {bounds:?}"
         );
     }
 }

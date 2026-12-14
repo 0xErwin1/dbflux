@@ -27,7 +27,7 @@ The bridge is written against the frame-observer hooks that `vendor/gpui-pre` ca
 `frame-observer.patch` (see `vendor/gpui-pre/VENDOR.md`). No published crate provides it,
 and a git dependency on the upstream repository would put `main` on a personal git source
 and pull in its own patched copy of Zed's gpui. Vendoring builds the crates against
-DBFlux's own `gpui` (`gpui-pre` 0.3.9 with its local patches applied), so the app links one
+DBFlux's own `gpui` (`gpui-pre` 0.3.16 with its local patches applied), so the app links one
 gpui. The server and capture crates come from the same commit so the server speaks the
 bridge's exact protocol version.
 
@@ -43,17 +43,19 @@ bridge's exact protocol version.
 - License: Apache-2.0. `LICENSE` is upstream's license file, copied verbatim.
 - Contents: `crates/gpui-mcp/`, `crates/gpui-mcp-protocol/`, `crates/gpui-mcp-server/` and
   `crates/gpui-mcp-capture/` as they are at that commit, with `dbflux-port.patch`,
-  `text-input-automation.patch`, `screenshot-freshness.patch` and then
-  `text-input-read-only-focus.patch` applied. `refresh.sh` rebuilds exactly this tree.
+  `text-input-automation.patch`, `screenshot-freshness.patch`,
+  `text-input-read-only-focus.patch` and then `gpui-0.3.16-port.patch` applied. `refresh.sh`
+  rebuilds exactly this tree.
 
 ## The DBFlux delta
 
-Four patches, applied in this order. `dbflux-port.patch` changes only the four `Cargo.toml`
-files. `text-input-automation.patch`, `screenshot-freshness.patch` and
-`text-input-read-only-focus.patch` are the only changes to Rust source and are described in
-[Text input automation](#text-input-automation),
-[Screenshot freshness](#screenshot-freshness) and
-[Read-only state and text input focus](#read-only-state-and-text-input-focus) below.
+Five patches, applied in this order. `dbflux-port.patch` changes only the four `Cargo.toml`
+files. `text-input-automation.patch`, `screenshot-freshness.patch`,
+`text-input-read-only-focus.patch` and `gpui-0.3.16-port.patch` are the only changes to Rust
+source and are described in [Text input automation](#text-input-automation),
+[Screenshot freshness](#screenshot-freshness),
+[Read-only state and text input focus](#read-only-state-and-text-input-focus) and
+[Port to gpui-pre 0.3.16](#port-to-gpui-pre-0316) below.
 
 - Package metadata. Upstream inherits `version`, `edition`, `license`, `repository` and
   `homepage` from its own workspace root, which is not vendored. Inheriting from DBFlux's
@@ -68,15 +70,15 @@ files. `text-input-automation.patch`, `screenshot-freshness.patch` and
   feature: `zed` (its default, Zed's gpui from git), `gpui-pre` and `gpui-ce`, each an
   optional dependency the source renames to `gpui`. The patch keeps only `gpui-pre`, makes it
   the default, and points `gpui_pre` at the root `gpui_pre` workspace entry, which is
-  `gpui-pre` `=0.3.9` like the root `gpui` entry and resolves to `vendor/gpui-pre` through
+  `gpui-pre` `=0.3.16` like the root `gpui` entry and resolves to `vendor/gpui-pre` through
   `[patch.crates-io]`. The `zed` and `gpui-ce` dependencies are dropped because Cargo locks
   every optional dependency, so declaring them would put Zed's git tree and gpui-ce in
   DBFlux's `Cargo.lock`. The source still names them in its `cfg` checks, so the manifest
   declares them as expected `cfg` values for `unexpected_cfgs`; asking for either feature
   fails at resolution. `test-support` forwards only to `gpui_pre`, and the unit tests keep
   gpui-pre's `test-support` through a dev-dependency, as before, so `cargo test -p gpui-mcp`
-  needs no extra flag. No API fixups were needed: the frame-observer patch gives gpui-pre
-  0.3.9 the API this commit expects.
+  needs no extra flag. The Cargo.toml side needed no fixups; the source fixups gpui-pre 0.3.16
+  forced are in [Port to gpui-pre 0.3.16](#port-to-gpui-pre-0316).
 - A consumer that writes `gpui-mcp = { ..., default-features = false, features =
   ["gpui-pre"] }`, as ReqFlux does for upstream, gets the same build as one that takes the
   defaults. `default-features = false` alone leaves no backend and fails with upstream's
@@ -182,6 +184,20 @@ and focused to select and copy its text.
   center can land on a trailing clear or show-password button. The 40 pixel cap clears the
   left padding and a leading icon, which belong to the input frame: a click there focuses the
   frame, not the editor. Other nodes are still clicked at their center.
+
+### Port to gpui-pre 0.3.16
+
+`gpui-0.3.16-port.patch` is applied last, on top of the four patches above, and carries the
+source changes gpui-pre 0.3.16 and the 1.100 toolchain forced. Three files, 107 diff lines.
+It changes no behavior.
+
+- `gpui-mcp/src/input.rs`: `ScrollWheelEvent` is now `ScrollEvent` and `PlatformInput::ScrollWheel`
+  is `PlatformInput::Scroll`; the new `ScrollEvent::source` field is `ScrollSource::Pointer`, which
+  is what a synthetic wheel is. `Keystroke::parse` takes only `&'static str` now, so keyboard
+  commands, which own their strings, go through `Keystroke::parse_with_os` with the OS the build
+  targets (`parse_keystroke`); `secondary-` is the only spelling that depends on it.
+- `gpui-mcp-server/src/client.rs` and `src/tools/visual.rs`: `AtomicU64::fetch_update` is
+  deprecated in favor of `try_update`, which has the same arguments and result.
 
 ### What the refresh to `eb248ccf` changed
 
@@ -327,8 +343,8 @@ vendor/gpui-mcp/refresh.sh <full commit SHA>
 ```
 
 The script downloads that commit, rebuilds `crates/` and `LICENSE` from it and re-applies
-`dbflux-port.patch`, `text-input-automation.patch`, `screenshot-freshness.patch` and then
-`text-input-read-only-focus.patch`, leaving a `<file>.<patch>.rej` file next to any hunk that
+`dbflux-port.patch`, `text-input-automation.patch`, `screenshot-freshness.patch`,
+`text-input-read-only-focus.patch` and then `gpui-0.3.16-port.patch`, leaving a `<file>.<patch>.rej` file next to any hunk that
 no longer applies, for example `src/service.rs.screenshot-freshness.rej`. Refresh `vendor/gpui-pre/frame-observer.patch` from the same commit first (see
 `vendor/gpui-pre/VENDOR.md`); the bridge calls the hooks that patch adds.
 

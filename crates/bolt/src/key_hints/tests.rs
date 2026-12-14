@@ -40,7 +40,7 @@ fn test_labels() -> impl Fn(&dyn Action) -> Option<SharedString> {
 /// A test keystroke: every input here is a literal key the parser accepts,
 /// so the fallback branch only keeps the helper total.
 fn keystroke(source: &str) -> Keystroke {
-    match Keystroke::parse(source) {
+    match super::parse_keystroke(source) {
         Ok(keystroke) => keystroke,
         Err(_) => Keystroke {
             modifiers: Modifiers::default(),
@@ -54,7 +54,7 @@ fn parse_keystrokes(source: &str) -> Vec<Keystroke> {
     source.split_whitespace().map(keystroke).collect()
 }
 
-fn binding(keystrokes: &str, action: impl Action) -> KeyBinding {
+fn binding(keystrokes: &'static str, action: impl Action) -> KeyBinding {
     KeyBinding::new(keystrokes, action, None)
 }
 

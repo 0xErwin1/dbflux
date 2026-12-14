@@ -3,6 +3,7 @@ use std::{ops::Range, sync::Arc};
 use gpui::SharedString;
 
 use super::conflict::DiffConflict;
+use super::parser::{DiffParseError, DiffParseOptions};
 use smallvec::{SmallVec, smallvec};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -51,6 +52,38 @@ impl DiffLinePosition {
     }
     pub fn line(&self) -> usize {
         self.line
+    }
+}
+
+/// One character of a source line, as the pointer finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffTextPosition {
+    position: DiffLinePosition,
+    offset: usize,
+    text: SharedString,
+}
+
+impl DiffTextPosition {
+    pub(crate) fn new(position: DiffLinePosition, offset: usize, text: SharedString) -> Self {
+        Self {
+            position,
+            offset,
+            text,
+        }
+    }
+    /// The line the character is on.
+    pub fn position(&self) -> &DiffLinePosition {
+        &self.position
+    }
+    /// The character's byte offset in the line's content, before tab
+    /// expansion: the unit [`super::DiffSpanHighlight`] spans use.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+    /// The line's content, so the handler can read the word around the
+    /// offset without a copy of the patch.
+    pub fn text(&self) -> &SharedString {
+        &self.text
     }
 }
 
@@ -259,8 +292,10 @@ pub(crate) struct Hunk {
     original: Range<usize>,
     modified: Range<usize>,
     label: SharedString,
-    /// The one-based original lines the header declares.
+    /// The one-based original lines the hunk supplies.
     original_lines: Range<usize>,
+    /// Whether the hunk ended before its declared line counts.
+    truncated: bool,
 }
 
 impl Hunk {
@@ -270,6 +305,7 @@ impl Hunk {
         modified: Range<usize>,
         label: SharedString,
         original_lines: Range<usize>,
+        truncated: bool,
     ) -> Self {
         Self {
             pairs,
@@ -277,6 +313,7 @@ impl Hunk {
             modified,
             label,
             original_lines,
+            truncated,
         }
     }
     /// Original lines between the previous hunk, or the file start, and this
@@ -297,6 +334,9 @@ impl Hunk {
     /// The `@@` header line.
     pub(crate) fn label(&self) -> &SharedString {
         &self.label
+    }
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.truncated
     }
 }
 
@@ -394,8 +434,15 @@ impl DiffFile {
     /// Parses every file in a unified or Git diff, in patch order, without
     /// computing differences. Syntax emphasis is prepared later by
     /// [`super::DiffState`] on a background thread.
-    pub fn parse(patch: &str) -> Result<Vec<Self>, super::parser::DiffParseError> {
-        super::parser::parse(patch)
+    pub fn parse(patch: &str) -> Result<Vec<Self>, DiffParseError> {
+        super::parser::parse(patch, DiffParseOptions::default())
+    }
+
+    /// Parses like [`DiffFile::parse`], applying the relaxations `options`
+    /// enables. Malformed headers, invalid paths and unordered hunks are still
+    /// errors.
+    pub fn parse_with(patch: &str, options: DiffParseOptions) -> Result<Vec<Self>, DiffParseError> {
+        super::parser::parse(patch, options)
     }
 
     /// Assembles a parsed file, pairing counterpart lines and deriving its
@@ -496,6 +543,11 @@ impl DiffFile {
     pub fn is_binary(&self) -> bool {
         self.inner.binary
     }
+    /// Whether a hunk ended before its declared line counts, which only
+    /// [`DiffParseOptions::truncated_hunks`] accepts.
+    pub fn is_truncated(&self) -> bool {
+        self.inner.hunks.iter().any(Hunk::is_truncated)
+    }
     pub fn additions(&self) -> usize {
         self.inner.additions
     }
@@ -530,6 +582,28 @@ impl DiffFile {
             .expect("a newly built file is not shared")
             .conflicts = conflicts;
         self
+    }
+
+    /// The lines the patch supplies, in the order a unified diff shows
+    /// them: an unchanged line once, at its modified side, and a change's
+    /// deleted lines before its added ones. Each comes with its position,
+    /// which [`DiffSpanHighlight`](super::DiffSpanHighlight) and
+    /// [`DiffState::scroll_to_line`](super::DiffState::scroll_to_line) take,
+    /// and its text without the line ending, for finding text in a diff,
+    /// copying it or linking to a line.
+    pub fn source_lines(&self) -> impl Iterator<Item = (DiffLinePosition, &SharedString)> + '_ {
+        self.patch_lines().iter().filter_map(|line| {
+            let (side, ix) = match (line.line(DiffSide::Modified), line.line(DiffSide::Original)) {
+                (Some(ix), _) => (DiffSide::Modified, ix),
+                (None, Some(ix)) => (DiffSide::Original, ix),
+                (None, None) => return None,
+            };
+            let source = &self.lines(side)[ix];
+            Some((
+                DiffLinePosition::new(self.path().clone(), side, source.line_number()),
+                source.text(),
+            ))
+        })
     }
 
     pub(crate) fn lines_count(&self, side: DiffSide) -> usize {

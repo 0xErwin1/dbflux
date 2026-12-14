@@ -36,7 +36,7 @@ futures = "0.3"
 # opens). The crate already reaches every GPUI app through `gpui`; declaring it makes the call
 # reachable from `open_external`.
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_linux = { package = "gpui-pre-linux", version = "=0.3.9" }
+gpui_linux = { package = "gpui-pre-linux", version = "=0.3.16" }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

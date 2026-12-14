@@ -1,7 +1,7 @@
 //! Speech input: capture audio, recognize it and hand the text to the caller.
 //!
-//! [`SpeechState`] owns a session and [`SpeechButton`] and [`SpeechWaveform`]
-//! render it. Recognition and audio capture are both replaceable:
+//! [`SpeechState`] owns a session and [`SpeechButton`], [`SpeechIndicator`] and
+//! [`SpeechWaveform`] render it. Recognition and audio capture are both replaceable:
 //! implement [`SpeechRecognizer`] to use any speech service and [`AudioInput`]
 //! to feed audio from anywhere.
 //!
@@ -11,9 +11,11 @@
 //! only with an application recognizer.
 
 mod button;
+mod indicator;
 mod level;
 mod recognizer;
 mod state;
+mod surface;
 mod waveform;
 
 #[cfg(all(feature = "speech", not(target_family = "wasm")))]
@@ -24,6 +26,7 @@ mod system;
 use std::rc::Rc;
 
 pub use button::SpeechButton;
+pub use indicator::SpeechIndicator;
 #[cfg(all(feature = "speech", not(target_family = "wasm")))]
 pub use microphone::Microphone;
 pub use recognizer::{
@@ -32,7 +35,7 @@ pub use recognizer::{
 };
 pub use state::{SpeechEvent, SpeechState, SpeechStatus};
 #[cfg(all(feature = "speech", not(target_family = "wasm")))]
-pub use system::SystemRecognizer;
+pub use system::{SpeechLocale, SystemRecognizer};
 pub use waveform::SpeechWaveform;
 
 /// The input a [`SpeechState`] captures from unless told otherwise.

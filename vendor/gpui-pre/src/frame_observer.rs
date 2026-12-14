@@ -8,7 +8,7 @@
 
 use crate::{App, Bounds, EntityId, GlobalElementId, Pixels, Window};
 use accesskit::{Node, NodeId, Role, TreeUpdate};
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,

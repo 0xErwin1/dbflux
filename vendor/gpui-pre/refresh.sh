@@ -9,7 +9,7 @@
 # element-transform.patch, frame-observer.patch, subscription-drop-log.patch,
 # text-input-automation.patch, read-only-accessibility.patch, letter-spacing.patch,
 # keyboard-dispatch.patch, external-drop-acceptance.patch, background-system-fonts.patch
-# and replayed-view-accessibility.patch in that order and leaves
+# replayed-view-accessibility.patch and clipboard-files.patch in that order and leaves
 # .rej files for hunks that no longer apply. See VENDOR.md for what to check afterwards.
 
 set -euo pipefail
@@ -84,6 +84,7 @@ patches=(
     external-drop-acceptance.patch
     background-system-fonts.patch
     replayed-view-accessibility.patch
+    clipboard-files.patch
 )
 
 cd "$repo_root"

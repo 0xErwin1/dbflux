@@ -7,6 +7,22 @@ pub(crate) struct InlineFragment {
     pub(crate) x: Pixels,
     pub(crate) width: Pixels,
     pub(crate) text: Option<ShapedLine>,
+    /// For an inlay, whose `range` is empty: whether the caret at its offset is drawn
+    /// before it rather than after.
+    pub(crate) caret_before: bool,
+}
+impl InlineFragment {
+    fn x_for_index(&self, ix: usize) -> Pixels {
+        self.x
+            + self.text.as_ref().map_or(
+                if ix <= self.range.start {
+                    px(0.)
+                } else {
+                    self.width
+                },
+                |line| line.x_for_index(ix.saturating_sub(self.range.start)),
+            )
+    }
 }
 
 pub(crate) struct InputLine {
@@ -15,11 +31,12 @@ pub(crate) struct InputLine {
     pub(crate) text: SharedString,
     content: Content,
 }
-// Keep the ordinary shaped row inline: boxing it would add an allocation to
-// every existing plain-text row. Only token rows allocate fragment storage.
-#[allow(clippy::large_enum_variant)]
+// A shaped row is boxed: `ShapedLine` keeps its decoration runs inline, kilobytes
+// per row, and a long wrapped line lays out tens of thousands of unshaped rows
+// that would otherwise each be that large. Only shaped rows near the viewport
+// pay the allocation.
 enum Content {
-    Text(ShapedLine),
+    Text(Box<ShapedLine>),
     Inline(Vec<InlineFragment>),
 }
 impl From<ShapedLine> for InputLine {
@@ -28,7 +45,7 @@ impl From<ShapedLine> for InputLine {
             len: line.len,
             width: line.width,
             text: line.text.clone(),
-            content: Content::Text(line),
+            content: Content::Text(Box::new(line)),
         }
     }
 }
@@ -42,17 +59,25 @@ impl InputLine {
             content: Content::Inline(fragments),
         }
     }
+    /// A row away from the viewport, keeping its length without being shaped.
+    ///
+    /// It has no glyphs and no width: it is never painted where it can be seen, and only its
+    /// length is needed to place the rows after it.
+    pub(crate) fn unshaped(len: usize) -> Self {
+        Self {
+            len,
+            width: px(0.),
+            text: SharedString::default(),
+            content: Content::Inline(Vec::new()),
+        }
+    }
     pub(crate) fn x_for_index(&self, ix: usize) -> Pixels {
         match &self.content {
             Content::Text(line) => line.x_for_index(ix),
             Content::Inline(fragments) => {
                 for f in fragments {
-                    if ix < f.range.end {
-                        return f.x
-                            + f.text.as_ref().map_or(
-                                if ix <= f.range.start { px(0.) } else { f.width },
-                                |line| line.x_for_index(ix.saturating_sub(f.range.start)),
-                            );
+                    if ix < f.range.end || (ix == f.range.start && f.caret_before) {
+                        return f.x_for_index(ix);
                     }
                 }
                 self.width
@@ -65,7 +90,8 @@ impl InputLine {
             Content::Inline(fragments) => {
                 for f in fragments {
                     if x <= f.x + f.width {
-                        return f.text.as_ref().map_or(
+                        // A click on an inlay lands on its offset.
+                        return f.text.as_ref().filter(|_| !f.range.is_empty()).map_or(
                             if x - f.x < f.width / 2. {
                                 f.range.start
                             } else {
@@ -77,6 +103,19 @@ impl InputLine {
                 }
                 self.len
             }
+        }
+    }
+    /// The left and right edges of the characters in `range`, which lie in one fragment.
+    /// Unlike [`Self::x_for_index`], an inlay at either end is outside them.
+    pub(crate) fn x_range_for_chars(&self, range: Range<usize>) -> (Pixels, Pixels) {
+        match &self.content {
+            Content::Text(line) => (line.x_for_index(range.start), line.x_for_index(range.end)),
+            Content::Inline(fragments) => fragments
+                .iter()
+                .find(|f| f.range.start <= range.start && range.start < f.range.end)
+                .map_or((self.width, self.width), |f| {
+                    (f.x_for_index(range.start), f.x_for_index(range.end))
+                }),
         }
     }
     pub(crate) fn index_for_x(&self, x: Pixels) -> Option<usize> {

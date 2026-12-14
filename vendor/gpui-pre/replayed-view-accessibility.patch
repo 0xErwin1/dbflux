@@ -1,18 +1,50 @@
 diff --git a/crates/gpui/src/view.rs b/crates/gpui/src/view.rs
-index 1ebf3dfd5..20f72d354 100644
+index dc1b193..7545b6e 100644
 --- a/crates/gpui/src/view.rs
 +++ b/crates/gpui/src/view.rs
-@@ -377,6 +377,8 @@ struct ViewElementState {
-     paint_range: Range<PaintIndex>,
-     cache_key: ViewElementCacheKey,
+@@ -140,6 +140,7 @@ mod tests {
+             opacity: 1.0,
+             transform: TransformationMatrix::unit(),
+             text_redacted: false,
++            a11y_read_only: false,
+         };
+         let translated = ViewElementCacheKey {
+             bounds,
+@@ -149,6 +150,7 @@ mod tests {
+             transform: TransformationMatrix::unit()
+                 .translate(point(ScaledPixels(10.), ScaledPixels(0.))),
+             text_redacted: false,
++            a11y_read_only: false,
+         };
+ 
+         assert!(untransformed != translated);
+@@ -168,6 +170,7 @@ mod tests {
+             opacity: 1.0,
+             transform,
+             text_redacted: false,
++            a11y_read_only: false,
+         };
+         let second = ViewElementCacheKey {
+             bounds,
+@@ -176,6 +179,7 @@ mod tests {
+             opacity: 1.0,
+             transform,
+             text_redacted: false,
++            a11y_read_only: false,
+         };
+ 
+         assert!(first == second);
+@@ -387,6 +391,8 @@ struct ViewElementState {
+     /// The entities the view accessed while it was last drawn, in any phase,
+     /// restored when its prepaint is reused so the window stays subscribed.
      accessed_entities: FxHashSet<EntityId>,
 +    /// Whether the accessibility nodes of this output were recorded, which a replay needs.
 +    a11y_recorded: bool,
  }
  
  #[derive(PartialEq)]
-@@ -386,6 +388,9 @@ struct ViewElementCacheKey {
-     text_style: TextStyle,
+@@ -397,6 +403,9 @@ struct ViewElementCacheKey {
+     opacity: f32,
      transform: TransformationMatrix,
      text_redacted: bool,
 +    /// Whether a read-only mark was pending when the output was drawn: a replay cannot
@@ -20,8 +52,8 @@ index 1ebf3dfd5..20f72d354 100644
 +    a11y_read_only: bool,
  }
  
- impl<V: View> Element for ViewElement<V> {
-@@ -583,11 +588,18 @@ fn view_cache_miss(
+ #[cfg(not(gpui_hot_reload))]
+@@ -603,11 +612,18 @@ fn view_cache_miss(
      if window.dirty_views.contains(&entity_id) {
          return Some(ViewRenderCause::Notified);
      }
@@ -40,24 +72,24 @@ index 1ebf3dfd5..20f72d354 100644
      if element_state.cache_key.text_redacted != window.next_frame.observed.text_is_redacted() {
          return Some(ViewRenderCause::ObservationChanged);
      }
-@@ -639,6 +651,8 @@ fn prepaint_view(
+@@ -660,6 +676,8 @@ fn prepaint_view(
                  let text_style = window.text_style();
+                 let opacity = window.element_opacity();
                  let transform = window.current_transform();
- 
 +                // Read before the render below hands the mark to the first node it builds.
 +                let a11y_read_only = window.a11y.read_only_next;
-                 let miss = view_cache_miss(
-                     entity_id,
-                     element_state.as_ref(),
-@@ -660,6 +674,7 @@ fn prepaint_view(
-                         .extend_accessed(&element_state.accessed_entities);
+ 
+                 // Opacity is compared by bits so that a NaN opacity still matches itself
+                 // and the view keeps using its cache.
+@@ -685,6 +703,7 @@ fn prepaint_view(
+                         .extend_accessed(element_state.accessed_entities.iter().copied());
                      let prepaint_end = window.prepaint_index();
                      element_state.prepaint_range = prepaint_start..prepaint_end;
 +                    element_state.a11y_recorded &= window.a11y.is_active();
  
                      return (None, element_state);
                  }
-@@ -685,6 +700,7 @@ fn prepaint_view(
+@@ -710,6 +729,7 @@ fn prepaint_view(
                      Some(element),
                      ViewElementState {
                          accessed_entities,
@@ -65,8 +97,8 @@ index 1ebf3dfd5..20f72d354 100644
                          prepaint_range: prepaint_start..prepaint_end,
                          paint_range: PaintIndex::default()..PaintIndex::default(),
                          cache_key: ViewElementCacheKey {
-@@ -693,6 +709,7 @@ fn prepaint_view(
-                             text_style,
+@@ -719,6 +739,7 @@ fn prepaint_view(
+                             opacity,
                              transform,
                              text_redacted: window.next_frame.observed.text_is_redacted(),
 +                            a11y_read_only,
@@ -74,10 +106,10 @@ index 1ebf3dfd5..20f72d354 100644
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 7a50ba5c6..a44e421d7 100644
+index b8f9d51..34f6618 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -1167,6 +1167,7 @@ pub(crate) struct PrepaintStateIndex {
+@@ -1184,6 +1184,7 @@ pub(crate) struct PrepaintStateIndex {
      accessed_element_states_index: usize,
      line_layout_index: LineLayoutIndex,
      observed: FrameCheckpoint,
@@ -85,15 +117,15 @@ index 7a50ba5c6..a44e421d7 100644
  }
  
  #[derive(Clone, Default)]
-@@ -1180,6 +1181,7 @@ pub(crate) struct PaintIndex {
-     accessed_element_states_index: usize,
+@@ -1198,6 +1199,7 @@ pub(crate) struct PaintIndex {
      tab_handle_index: usize,
      line_layout_index: LineLayoutIndex,
+     painted_images_index: usize,
 +    a11y_listeners_index: usize,
  }
  
  impl Frame {
-@@ -4484,6 +4486,7 @@ impl Window {
+@@ -5211,6 +5213,7 @@ impl Window {
              accessed_element_states_index: self.next_frame.accessed_element_states.len(),
              line_layout_index: self.text_system.layout_index(),
              observed: self.next_frame.observed.checkpoint(),
@@ -101,7 +133,7 @@ index 7a50ba5c6..a44e421d7 100644
          }
      }
  
-@@ -4493,6 +4496,12 @@ impl Window {
+@@ -5220,6 +5223,12 @@ impl Window {
              &range.start.observed,
              &range.end.observed,
          );
@@ -114,10 +146,10 @@ index 7a50ba5c6..a44e421d7 100644
          self.next_frame.hitboxes.extend(
              self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                  .iter()
-@@ -4564,10 +4573,15 @@ impl Window {
-             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
+@@ -5293,10 +5302,15 @@ impl Window {
              tab_handle_index: self.next_frame.tab_stops.paint_index(),
              line_layout_index: self.text_system.layout_index(),
+             painted_images_index: self.next_frame.painted_images.len(),
 +            a11y_listeners_index: self.a11y.listener_log.len(),
          }
      }
@@ -130,7 +162,7 @@ index 7a50ba5c6..a44e421d7 100644
          // Cached elements still exist in the frame even when their paint methods don't run.
          #[cfg(any(test, feature = "test-support"))]
          for (selector, bounds) in &self.rendered_frame.debug_bounds_records
-@@ -7774,6 +7788,7 @@ impl Window {
+@@ -8758,6 +8772,7 @@ impl Window {
              .entry(node_id)
              .or_default()
              .push((action, Box::new(listener)));
@@ -139,11 +171,11 @@ index 7a50ba5c6..a44e421d7 100644
  
      /// Mark the first accessibility node that `f` builds as read-only.
 diff --git a/crates/gpui/src/window/a11y.rs b/crates/gpui/src/window/a11y.rs
-index 65f519ca1..a9c6fafbe 100644
+index 1bb1042..ea141a3 100644
 --- a/crates/gpui/src/window/a11y.rs
 +++ b/crates/gpui/src/window/a11y.rs
-@@ -107,6 +107,8 @@ use accesskit::{Action, NodeId, TreeUpdate};
- use collections::{FxHashMap, FxHashSet};
+@@ -108,6 +108,8 @@ use accesskit::{Action, NodeId, TreeUpdate};
+ use gpui_util::collections::{FxHashMap, FxHashSet};
  use smallvec::SmallVec;
  use std::hash::{Hash, Hasher};
 +use std::mem;
@@ -151,7 +183,7 @@ index 65f519ca1..a9c6fafbe 100644
  use std::sync::{
      Arc,
      atomic::{AtomicBool, Ordering},
-@@ -149,6 +151,11 @@ pub(crate) struct A11y {
+@@ -150,6 +152,11 @@ pub(crate) struct A11y {
      pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
      pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
      pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
@@ -163,7 +195,7 @@ index 65f519ca1..a9c6fafbe 100644
      /// Whether the next node built is marked read-only, set by
      /// [`crate::Window::with_accessibility_read_only`].
      pub(crate) read_only_next: bool,
-@@ -182,6 +189,8 @@ impl A11y {
+@@ -183,6 +190,8 @@ impl A11y {
              focus_ids: FxHashMap::default(),
              node_bounds: FxHashMap::default(),
              action_listeners: FxHashMap::default(),
@@ -172,7 +204,7 @@ index 65f519ca1..a9c6fafbe 100644
              read_only_next: false,
              read_only_nodes: FxHashSet::default(),
              window_title,
-@@ -285,16 +294,18 @@ impl A11y {
+@@ -286,16 +295,18 @@ impl A11y {
  
      /// Clear per-frame state and push the root node to start a new frame.
      pub(crate) fn begin_frame(&mut self) {
@@ -195,7 +227,7 @@ index 65f519ca1..a9c6fafbe 100644
          let update = self.nodes.finalize();
          self.debug.capture(
              &update,
-@@ -308,11 +319,142 @@ impl A11y {
+@@ -309,11 +320,142 @@ impl A11y {
          update
      }
  
@@ -302,7 +334,7 @@ index 65f519ca1..a9c6fafbe 100644
 +        let Some(registered) = self.previous.listener_log.get(range) else {
 +            return;
 +        };
-+        for (id, action) in registered.to_vec() {
++        for (id, action) in registered.iter().copied() {
 +            let Some(listeners) = self.previous.action_listeners.get_mut(&id) else {
 +                continue;
 +            };
@@ -338,16 +370,16 @@ index 65f519ca1..a9c6fafbe 100644
  /// Builder API for synthetic children. See the docs for
  /// [`Element::a11y_synthetic_children`].
  pub struct A11ySubtreeBuilder<'a> {
-@@ -388,7 +530,7 @@ pub(crate) struct A11yNodeBuilder {
+@@ -389,7 +531,7 @@ pub(crate) struct A11yNodeBuilder {
      /// This is the exact type required by accesskit, so we can't just make it a
-     /// `HashMap<NodeId, Node>` to remove the need for `seen_ids`
+     /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
      all_nodes: Vec<(NodeId, accesskit::Node)>,
 -    seen_ids: FxHashSet<NodeId>,
 +    pub(super) seen_ids: FxHashSet<NodeId>,
      /// The node that GPUI considers focused. Note that this may be different to
      /// what is reported to accesskit - see [`Self::active_descendant`]
      focus: Option<NodeId>,
-@@ -470,6 +612,26 @@ impl A11yNodeBuilder {
+@@ -471,6 +613,26 @@ impl A11yNodeBuilder {
          true
      }
  

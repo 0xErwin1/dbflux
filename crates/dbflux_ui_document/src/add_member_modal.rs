@@ -424,10 +424,6 @@ impl EventEmitter<AddMemberEvent> for AddMemberModal {}
 // ---------------------------------------------------------------------------
 
 impl Render for AddMemberModal {
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "index runs 0..row_count, read from value_rows.len() above, and value_rows is not mutated in between"
-    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.visible {
             return div().into_any_element();
@@ -437,7 +433,6 @@ impl Render for AddMemberModal {
         let ring_color = theme.ring;
         let show_ring = self.edit_state == FormEditState::Navigating;
         let focus = self.form_focus;
-        let row_count = self.value_rows.len();
         let two_cols = self.needs_two_columns();
 
         let entity = cx.entity().downgrade();
@@ -455,9 +450,7 @@ impl Render for AddMemberModal {
 
         let mut rows_container = div().flex().flex_col().gap(Spacing::SM);
 
-        for index in 0..row_count {
-            let row = &self.value_rows[index];
-
+        for (index, row) in self.value_rows.iter().enumerate() {
             let mut row_div = div().flex().items_center().gap(Spacing::SM);
 
             row_div = row_div.child(

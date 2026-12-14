@@ -1,5 +1,5 @@
 use crate::input::InputModeKind;
-use gpui::{Context, Pixels, Point, Window};
+use gpui::{App, Context, Pixels, Point, Window};
 use sum_tree::Bias;
 
 use crate::input::{
@@ -7,6 +7,10 @@ use crate::input::{
     MoveToEnd, MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveUp, RopeExt as _,
     cursor::CursorSelection,
 };
+
+/// Whether plain Up on the first visual row and Down on the last go to the start
+/// and end of the text, as in macOS text views. Elsewhere the caret stays put.
+pub(super) const PLAIN_MOVE_REACHES_EDGE: bool = cfg!(target_os = "macos");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoveDirection {
@@ -126,9 +130,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                     .nearest_visible_display_row(display_point.row)
             });
         let max_display_row = self.display_map.display_row_count().saturating_sub(1);
-        let target_display_row = current_display_row
-            .saturating_add_signed(move_lines)
-            .min(max_display_row);
+        // A spacer row holds no text: the caret steps past it.
+        let target_display_row = self.display_map.text_display_row(
+            current_display_row
+                .saturating_add_signed(move_lines)
+                .min(max_display_row),
+            move_lines > 0,
+        );
         let target_wrap_row = self
             .display_map
             .display_row_to_wrap_row(target_display_row)
@@ -175,8 +183,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// Extend to the document edge when there is no further visual row. Plain
-    /// movement retains its column there, but selection must still reach the
-    /// remaining text on the first or last row.
+    /// movement does the same only on macOS (see `PLAIN_MOVE_REACHES_EDGE`), but
+    /// selection must reach the remaining text on the first or last row everywhere.
     pub(super) fn vertical_selection_target(
         &self,
         offset: usize,
@@ -185,17 +193,27 @@ impl<M: InputModeKind> InputBaseState<M> {
         move_lines: isize,
     ) -> (usize, bool) {
         let target = self.vertical_target(offset, column_anchor, line_end_affinity, move_lines);
-        if self.last_layout.is_some() {
-            let row = |offset, affinity| {
-                self.display_map
-                    .offset_to_wrap_display_point_with_affinity(offset, affinity)
-                    .row
-            };
-            if row(offset, line_end_affinity) == row(target.0, target.1) {
-                return (if move_lines < 0 { 0 } else { self.text.len() }, false);
-            }
-        }
-        target
+        self.document_edge_past(offset, line_end_affinity, target, move_lines)
+            .map_or(target, |edge| (edge, false))
+    }
+
+    /// The start (moving up) or end (moving down) of the document when a vertical
+    /// move from `offset` to `target` stays on the same visual row.
+    fn document_edge_past(
+        &self,
+        offset: usize,
+        line_end_affinity: bool,
+        target: (usize, bool),
+        move_lines: isize,
+    ) -> Option<usize> {
+        self.last_layout.as_ref()?;
+        let row = |offset, affinity| {
+            self.display_map
+                .offset_to_wrap_display_point_with_affinity(offset, affinity)
+                .row
+        };
+        (row(offset, line_end_affinity) == row(target.0, target.1))
+            .then(|| if move_lines < 0 { 0 } else { self.text.len() })
     }
 
     /// Move every cursor through `f`, which maps each selection to a
@@ -240,11 +258,13 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// When `collapse` is set, a non-empty selection first collapses to just
     /// outside its start (up) or end (down) before moving, otherwise the cursor
-    /// offset is used.
+    /// offset is used. When `reach_document_edge` is set, a move with no further
+    /// visual row goes to the start or end of the document.
     fn move_vertical(
         &mut self,
         move_lines: isize,
         collapse: bool,
+        reach_document_edge: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -281,7 +301,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                 };
                 let anchor =
                     anchor.or_else(|| s.preferred_column_for_with_affinity(effective, affinity));
-                let (offset, affinity) = s.vertical_target(effective, anchor, affinity, move_lines);
+                let target = s.vertical_target(effective, anchor, affinity, move_lines);
+                let edge = if reach_document_edge {
+                    s.document_edge_past(effective, affinity, target, move_lines)
+                } else {
+                    None
+                };
+                let (offset, affinity) = edge.map_or(target, |edge| (edge, false));
                 (offset, anchor, affinity)
             },
             Some(direction),
@@ -290,7 +316,31 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
+    /// Whether Left and Right arrows are mirrored: a right-to-left paragraph
+    /// reads from the right, so Right moves back toward its start. Source code
+    /// stays left to right in any layout direction.
+    pub(super) fn arrows_mirrored(&self, cx: &App) -> bool {
+        crate::LayoutDirection::global(cx).is_rtl() && !self.is_code_editor()
+    }
+
     pub(super) fn left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.arrows_mirrored(cx) {
+            self.move_forward(window, cx);
+        } else {
+            self.move_backward(window, cx);
+        }
+    }
+
+    pub(super) fn right(&mut self, _: &MoveRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.arrows_mirrored(cx) {
+            self.move_backward(window, cx);
+        } else {
+            self.move_forward(window, cx);
+        }
+    }
+
+    /// Moves every caret one character toward the start of the text.
+    fn move_backward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // With a lone cursor at the very start there is nowhere to move.
         // Propagate the keystroke so an ancestor (e.g. a navigable command
         // palette) can act on it. This is harmless when nothing is bound there.
@@ -316,8 +366,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         );
     }
 
-    pub(super) fn right(&mut self, _: &MoveRight, window: &mut Window, cx: &mut Context<Self>) {
-        // Mirror `left`: a lone cursor at the end of the text has nowhere to
+    /// Moves every caret one character toward the end of the text.
+    fn move_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Mirror `move_backward`: a lone cursor at the end of the text has nowhere to
         // move, so let the keystroke bubble to an ancestor.
         if self.selections.is_single()
             && self.active_selection().is_empty()
@@ -347,7 +398,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        self.move_vertical(-1, true, window, cx);
+        self.move_vertical(-1, true, PLAIN_MOVE_REACHES_EDGE, window, cx);
     }
 
     pub(super) fn down(&mut self, action: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
@@ -355,7 +406,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        self.move_vertical(1, true, window, cx);
+        self.move_vertical(1, true, PLAIN_MOVE_REACHES_EDGE, window, cx);
     }
 
     pub(super) fn page_up(&mut self, _: &MovePageUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -368,7 +419,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
 
         let display_lines = (self.input_bounds.size.height / last_layout.line_height) as isize;
-        self.move_vertical(-display_lines, false, window, cx);
+        self.move_vertical(-display_lines, false, false, window, cx);
     }
 
     pub(super) fn page_down(
@@ -386,7 +437,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
 
         let display_lines = (self.input_bounds.size.height / last_layout.line_height) as isize;
-        self.move_vertical(display_lines, false, window, cx);
+        self.move_vertical(display_lines, false, false, window, cx);
     }
 
     pub(super) fn home(&mut self, _: &MoveHome, window: &mut Window, cx: &mut Context<Self>) {
@@ -433,9 +484,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mirrored = self.arrows_mirrored(cx);
         self.move_all_cursors(
-            |s, sel| {
-                let offset = s.previous_start_of_word_at(sel.cursor_offset());
+            move |s, sel| {
+                let offset = if mirrored {
+                    s.next_end_of_word_at(sel.cursor_offset())
+                } else {
+                    s.previous_start_of_word_at(sel.cursor_offset())
+                };
                 (offset, s.preferred_column_for(offset), false)
             },
             None,
@@ -450,9 +506,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mirrored = self.arrows_mirrored(cx);
         self.move_all_cursors(
-            |s, sel| {
-                let offset = s.next_end_of_word_at(sel.cursor_offset());
+            move |s, sel| {
+                let offset = if mirrored {
+                    s.previous_start_of_word_at(sel.cursor_offset())
+                } else {
+                    s.next_end_of_word_at(sel.cursor_offset())
+                };
                 (offset, s.preferred_column_for(offset), false)
             },
             None,

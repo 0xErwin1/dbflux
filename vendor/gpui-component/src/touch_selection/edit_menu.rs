@@ -5,9 +5,10 @@ use gpui::{
     ParentElement as _, Pixels, RenderOnce, SharedString, Styled as _, Window, canvas, deferred,
     div, prelude::FluentBuilder as _, px,
 };
-use gpui_base::{Placement, Positioner};
+use gpui_base::{LogicalStyledExt as _, Placement, Positioner};
 
 use super::handle::SurfaceHandler;
+use crate::beyond_window::ExtendBeyondWindow as _;
 use crate::{
     ActiveTheme as _, Sizable as _, ThemeStyled as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -132,6 +133,7 @@ impl RenderOnce for EditMenu {
                 .occlude()
                 .child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .id(id)
                         .relative()
                         .items_stretch()
@@ -152,5 +154,6 @@ impl RenderOnce for EditMenu {
                 ),
         )
         .with_priority(gpui_base::POPUP_PRIORITY)
+        .extend_beyond_window()
     }
 }

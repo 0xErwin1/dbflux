@@ -1,40 +1,40 @@
 diff --git a/crates/gpui/src/elements/text.rs b/crates/gpui/src/elements/text.rs
-index 0e73d03..b0a89d0 100644
+index a5d9e54..5655e85 100644
 --- a/crates/gpui/src/elements/text.rs
 +++ b/crates/gpui/src/elements/text.rs
-@@ -738,7 +738,14 @@ impl TextLayout {
-                         )
-                     } else if let Some(unclipped) = window
-                         .text_system()
--                        .shape_text(text.clone(), font_size, &runs, None, None)
-+                        .shape_text_with_letter_spacing(
-+                            text.clone(),
-+                            font_size,
-+                            &runs,
-+                            None,
-+                            None,
-+                            text_style.letter_spacing,
-+                        )
-                         .log_err()
-                         && unclipped
-                             .iter()
-@@ -767,12 +774,13 @@ impl TextLayout {
- 
-                 let Some(lines) = window
-                     .text_system()
--                    .shape_text(
-+                    .shape_text_with_letter_spacing(
-                         text,
-                         font_size,
-                         &runs,
-                         wrap_width,            // Wrap if we know the width.
-                         text_style.line_clamp, // Limit the number of lines if line_clamp is set.
-+                        text_style.letter_spacing,
-                     )
-                     .log_err()
-                 else {
+@@ -747,7 +747,14 @@ impl TextMeasure {
+                 )
+             } else if let Some(unclipped) = window
+                 .text_system()
+-                .shape_text(text.clone(), font_size, &runs, None, None)
++                .shape_text_with_letter_spacing(
++                    text.clone(),
++                    font_size,
++                    &runs,
++                    None,
++                    None,
++                    text_style.letter_spacing,
++                )
+                 .log_err()
+                 && unclipped
+                     .iter()
+@@ -777,12 +784,13 @@ impl TextMeasure {
+         // Text that fails to shape is measured as empty.
+         let (lines, len) = window
+             .text_system()
+-            .shape_text(
++            .shape_text_with_letter_spacing(
+                 text,
+                 font_size,
+                 &runs,
+                 wrap_width,            // Wrap if we know the width.
+                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
++                text_style.letter_spacing,
+             )
+             .log_err()
+             .map(|lines| (lines, len))
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
-index 35411c3..15266f8 100644
+index 46e20d0..1532067 100644
 --- a/crates/gpui/src/style.rs
 +++ b/crates/gpui/src/style.rs
 @@ -539,6 +539,9 @@ pub struct TextStyle {
@@ -56,7 +56,7 @@ index 35411c3..15266f8 100644
      }
  }
 diff --git a/crates/gpui/src/styled.rs b/crates/gpui/src/styled.rs
-index 3e0fcff..774245b 100644
+index 134d892..b12edfd 100644
 --- a/crates/gpui/src/styled.rs
 +++ b/crates/gpui/src/styled.rs
 @@ -2,7 +2,7 @@ use crate::{
@@ -83,10 +83,10 @@ index 3e0fcff..774245b 100644
      fn font_features(mut self, features: FontFeatures) -> Self {
          self.text_style().font_features = Some(features);
 diff --git a/crates/gpui/src/text_system.rs b/crates/gpui/src/text_system.rs
-index cf6bb10..d79908b 100644
+index 90eb72a..f5a395f 100644
 --- a/crates/gpui/src/text_system.rs
 +++ b/crates/gpui/src/text_system.rs
-@@ -754,6 +754,27 @@ impl WindowTextSystem {
+@@ -733,6 +733,27 @@ impl WindowTextSystem {
          runs: &[TextRun],
          wrap_width: Option<Pixels>,
          line_clamp: Option<usize>,
@@ -113,8 +113,8 @@ index cf6bb10..d79908b 100644
 +        letter_spacing: Pixels,
      ) -> Result<SmallVec<[WrappedLine; 1]>> {
          let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
-         let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
-@@ -821,6 +842,7 @@ impl WindowTextSystem {
+         let mut font_runs = self.font_runs_buffer.take();
+@@ -800,6 +821,7 @@ impl WindowTextSystem {
                  &font_runs,
                  wrap_width,
                  max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
@@ -123,10 +123,10 @@ index cf6bb10..d79908b 100644
              wrapped_lines += layout.wrap_boundaries.len();
  
 diff --git a/crates/gpui/src/text_system/line_layout.rs b/crates/gpui/src/text_system/line_layout.rs
-index f0bf121..b5a5c40 100644
+index 5f586d1..4eb9d27 100644
 --- a/crates/gpui/src/text_system/line_layout.rs
 +++ b/crates/gpui/src/text_system/line_layout.rs
-@@ -606,6 +606,7 @@ impl LineLayoutCache {
+@@ -802,6 +802,7 @@ impl LineLayoutCache {
          runs: &[FontRun],
          wrap_width: Option<Pixels>,
          max_lines: Option<usize>,
@@ -134,17 +134,17 @@ index f0bf121..b5a5c40 100644
      ) -> Arc<WrappedLineLayout>
      where
          Text: AsRef<str>,
-@@ -618,6 +619,7 @@ impl LineLayoutCache {
-             runs,
+@@ -815,6 +816,7 @@ impl LineLayoutCache {
              wrap_width,
+             max_lines,
              force_width: None,
 +            letter_spacing,
          } as &dyn AsCacheKeyRef;
  
-         let current_frame = self.current_frame.upgradable_read();
-@@ -636,7 +638,15 @@ impl LineLayoutCache {
+         let state = self.state.borrow();
+@@ -835,7 +837,15 @@ impl LineLayoutCache {
          } else {
-             drop(current_frame);
+             drop(state);
              let text = SharedString::from(text);
 -            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
 +            let mut unwrapped_layout =
@@ -157,33 +157,33 @@ index f0bf121..b5a5c40 100644
 +                ));
 +            }
              let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                 unwrapped_layout.compute_wrap_boundaries(text.as_ref(), wrap_width, max_lines)
-             } else {
-@@ -653,6 +663,7 @@ impl LineLayoutCache {
-                 runs: SmallVec::from(runs),
+                 unwrapped_layout.compute_wrap_boundaries(
+                     text.as_ref(),
+@@ -858,6 +868,7 @@ impl LineLayoutCache {
                  wrap_width,
+                 max_lines,
                  force_width: None,
 +                letter_spacing,
              });
  
-             let mut current_frame = self.current_frame.write();
-@@ -683,6 +694,7 @@ impl LineLayoutCache {
-             runs,
+             let mut state = self.state.borrow_mut();
+@@ -890,6 +901,7 @@ impl LineLayoutCache {
              wrap_width: None,
+             max_lines: None,
              force_width,
 +            letter_spacing: Pixels::ZERO,
          } as &dyn AsCacheKeyRef;
  
-         let current_frame = self.current_frame.upgradable_read();
-@@ -711,6 +723,7 @@ impl LineLayoutCache {
-                 runs: SmallVec::from(runs),
+         let state = self.state.borrow();
+@@ -924,6 +936,7 @@ impl LineLayoutCache {
                  wrap_width: None,
+                 max_lines: None,
                  force_width,
 +                letter_spacing: Pixels::ZERO,
              });
              let layout = Arc::new(layout);
              current_frame.lines.insert(key.clone(), layout.clone());
-@@ -921,6 +934,44 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
+@@ -980,6 +993,44 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
      }
  }
  
@@ -228,33 +228,56 @@ index f0bf121..b5a5c40 100644
  /// A run of text with a single font.
  #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
  #[expect(missing_docs)]
-@@ -940,6 +991,7 @@ struct CacheKey {
-     runs: SmallVec<[FontRun; 1]>,
+@@ -1000,6 +1051,7 @@ struct CacheKey {
      wrap_width: Option<Pixels>,
+     max_lines: Option<usize>,
      force_width: Option<Pixels>,
 +    letter_spacing: Pixels,
  }
  
  #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-@@ -949,6 +1001,7 @@ struct CacheKeyRef<'a> {
-     runs: &'a [FontRun],
+@@ -1010,6 +1062,7 @@ struct CacheKeyRef<'a> {
      wrap_width: Option<Pixels>,
+     max_lines: Option<usize>,
      force_width: Option<Pixels>,
 +    letter_spacing: Pixels,
  }
  
- #[derive(Clone, Debug)]
-@@ -1041,6 +1094,7 @@ impl AsCacheKeyRef for CacheKey {
-             runs: self.runs.as_slice(),
+ impl PartialEq for dyn AsCacheKeyRef + '_ {
+@@ -1035,6 +1088,7 @@ impl AsCacheKeyRef for CacheKey {
              wrap_width: self.wrap_width,
+             max_lines: self.max_lines,
              force_width: self.force_width,
 +            letter_spacing: self.letter_spacing,
          }
      }
  }
-@@ -1187,4 +1241,24 @@ mod tests {
-         let positions = glyph_x_positions(&layout);
-         assert_eq!(positions, vec![0.5, 0.5]);
+@@ -1361,11 +1415,11 @@ mod tests {
+         }];
+ 
+         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
++        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None, Pixels::ZERO);
+ 
+         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+-        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
+-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
++        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None, Pixels::ZERO);
++        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None, Pixels::ZERO);
+ 
+         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
+     }
+@@ -1379,10 +1433,30 @@ mod tests {
+         }];
+         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+ 
+-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
++        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None, Pixels::ZERO);
+         assert!(unclamped.wrap_boundaries.len() > 1);
+ 
+-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
++        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1), Pixels::ZERO);
+         assert!(clamped.wrap_boundaries.is_empty());
      }
 +
 +    #[test]

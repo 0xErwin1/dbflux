@@ -1,27 +1,28 @@
 //! The gpui-component appearance for the dock area: the outer frame, the
 //! split frames, and one dock's chrome.
 
-use std::{ops::Deref as _, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, App, AppContext as _, Axis, Context, Div, Element, Empty, InteractiveElement as _,
     IntoElement, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, Stateful, Style,
-    Styled as _, Window, div,
+    Styled as _, Window, div, px,
 };
 use gpui_base::{
     HandleEdge, ResizeHandleContext,
     dock::{
-        DockAreaRenderer, DockContext, DockEvent, DockPlacement, NodeId, PanelState, PanelView,
-        TabGroupRenderer,
+        CLOSED_BOTTOM_STRIP, DockAreaRenderer, DockContext, DockEvent, DockPlacement, NodeId,
+        PanelState, PanelView, TabGroupRenderer,
     },
 };
 
 use crate::{
     ActiveTheme as _,
     dock::{
-        DockSkin, SkinShared, invalid_panel::InvalidPanel, panel_handle, tab_panel::TabGroupSkin,
+        DockSkin, SkinShared, invalid_panel::InvalidPanel, panel_handle, report_user_toggle,
+        tab_panel::TabGroupSkin,
     },
-    resizable::{render_resize_handle, resize_handle_appearance},
+    resizable::render_resize_handle_with,
     resize_handle,
 };
 
@@ -37,6 +38,15 @@ impl Render for ResizePanel {
 }
 
 impl DockAreaRenderer for DockSkin {
+    fn closed_dock_extent(&self, placement: DockPlacement) -> Pixels {
+        match placement {
+            DockPlacement::Bottom if self.shared().collapsed_tab_bar_visible.get() => {
+                CLOSED_BOTTOM_STRIP
+            }
+            _ => px(0.),
+        }
+    }
+
     // The row, the fill and the clip are base's now -- applied around whatever
     // these return -- so a skin that has no appearance to add returns a bare
     // frame and still gets a dock area the right shape.
@@ -54,7 +64,8 @@ impl DockAreaRenderer for DockSkin {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        Some(render_resize_handle(handle, window, cx))
+        let line = self.shared().split_divider_line_visible.get();
+        Some(render_resize_handle_with(handle, line, window, cx))
     }
 
     fn split_frame(&self, node: NodeId, _: Axis, _: &mut Window, cx: &mut App) -> Stateful<Div> {
@@ -100,9 +111,7 @@ impl DockAreaRenderer for DockSkin {
         cx: &mut App,
     ) -> Option<Arc<dyn PanelView>> {
         let state = state.clone();
-        Some(panel_handle(cx.new(|cx| {
-            InvalidPanel::new(state.panel_name.clone(), state, cx)
-        })))
+        Some(panel_handle(cx.new(|cx| InvalidPanel::new(state, cx))))
     }
 
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
@@ -115,9 +124,11 @@ impl DockSkin {
         &self,
         dock: &DockContext,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> impl IntoElement {
         let placement = dock.placement();
+        let physical = placement.physical(gpui_base::LayoutDirection::global(cx));
+        let open = dock.is_open();
         let shared = self.shared().clone();
 
         // One id per placement: the docks all render under the same stateful
@@ -134,19 +145,20 @@ impl DockSkin {
         // Every dock's handle lives inside the dock, because `dock_frame` clips
         // to the dock's box. The left dock hugs its trailing edge; the right
         // and bottom docks hug their leading one.
-        let edge = match placement {
+        let edge = match physical {
             DockPlacement::Left => HandleEdge::Trailing,
             _ => HandleEdge::Leading,
         };
 
-        resize_handle(id, placement.axis())
-            .with_appearance(resize_handle_appearance())
-            .inside(edge)
-            .on_drag(ResizePanel, move |info, _, _, cx| {
+        resize_handle(id, placement.axis()).inside(edge).on_drag(
+            ResizePanel,
+            move |info, _, _, cx| {
                 cx.stop_propagation();
                 shared.resizing_dock().set(Some(placement));
-                cx.new(|_| info.deref().clone())
-            })
+                shared.resize_started_open().set(open);
+                cx.new(|_| info.clone())
+            },
+        )
     }
 }
 
@@ -161,14 +173,6 @@ impl DockSkin {
 struct DockResizeTracker {
     dock: DockContext,
     shared: Rc<SkinShared>,
-}
-
-impl IntoElement for DockResizeTracker {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for DockResizeTracker {
@@ -238,11 +242,13 @@ impl Element for DockResizeTracker {
                 }
                 shared.resizing_dock().set(None);
                 dock.end_resize(window, cx);
+                let was_open = shared.resize_started_open().get();
                 // The size lives on the dock, not in the layout tree, so
                 // nothing else tells a subscriber to persist it.
-                _ = shared
-                    .area()
-                    .update(cx, |_, cx| cx.emit(DockEvent::LayoutChanged));
+                _ = shared.area().update(cx, |area, cx| {
+                    cx.emit(DockEvent::LayoutChanged);
+                    report_user_toggle(area, placement, was_open, cx);
+                });
             }
         });
     }
@@ -264,7 +270,7 @@ mod tests {
     use gpui_base::PANEL_MIN_SIZE;
 
     use crate::dock::{
-        DockArea, DockLayout, DockPlacement, DockSkin,
+        CLOSED_BOTTOM_STRIP, DockArea, DockLayout, DockPlacement, DockSkin,
         test_support::{MeasuredProbe, SizedProbe},
     };
 
@@ -452,6 +458,78 @@ mod tests {
         assert_eq!(left, Some(px(240.)), "the left dock follows the pointer");
     }
     #[gpui::test]
+    fn dragging_the_bottom_dock_closed_and_open_reports_each_toggle(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::init(cx));
+        let (area, cx) = cx.add_window_view(|window, cx| {
+            DockArea::new("test", None, window, cx).with_renderer(DockSkin::new(cx))
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.set_center(
+                    DockLayout::tabs().panel(MeasuredProbe::new(Rc::default(), cx)),
+                    window,
+                    cx,
+                );
+                area.set_dock(
+                    DockPlacement::Bottom,
+                    DockLayout::tabs().panel(MeasuredProbe::new(Rc::default(), cx)),
+                    window,
+                    cx,
+                );
+                area.set_dock_size(DockPlacement::Bottom, px(200.), window, cx);
+            });
+            let events = events.clone();
+            cx.subscribe(&area, move |_, event: &crate::dock::DockToggleEvent, _| {
+                events
+                    .borrow_mut()
+                    .push((event.placement(), event.is_open()));
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+
+        let drag = |cx: &mut VisualTestContext, ys: &[f32]| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let (first, rest) = ys.split_first().unwrap();
+            cx.simulate_mouse_down(
+                point(px(400.), px(*first)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            for y in rest {
+                cx.simulate_mouse_move(
+                    point(px(400.), px(*y)),
+                    MouseButton::Left,
+                    Modifiers::none(),
+                );
+            }
+            cx.simulate_mouse_up(
+                point(px(400.), px(*ys.last().unwrap())),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+        };
+
+        // A resize that keeps the dock open is not a toggle.
+        drag(cx, &[400.5, 380., 350.]);
+        assert!(events.borrow().is_empty(), "a plain resize is not reported");
+
+        // Same handle, same strip geometry as the snapping test below.
+        drag(cx, &[350.5, 356., 580., 540.]);
+        drag(cx, &[571.5, 565., 520.]);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (DockPlacement::Bottom, false),
+                (DockPlacement::Bottom, true)
+            ]
+        );
+    }
+
+    #[gpui::test]
     fn dragging_the_bottom_handle_below_the_minimum_snaps_to_the_nearer_end(
         cx: &mut TestAppContext,
     ) {
@@ -524,5 +602,49 @@ mod tests {
             (true, Some(PANEL_MIN_SIZE)),
             "released nearer the minimum, the dock opens at the minimum"
         );
+    }
+
+    /// #3856: an application with its own toggle hides the collapsed tab bar,
+    /// and a closed bottom dock then gives the centre its whole height.
+    #[gpui::test]
+    fn a_closed_bottom_dock_takes_no_space_without_its_tab_bar(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::init(cx));
+        let mut skin = None;
+        let (area, cx) = cx.add_window_view(|window, cx| {
+            let this = DockSkin::new(cx);
+            skin = Some(this.clone());
+            DockArea::new("test", None, window, cx).with_renderer(this)
+        });
+        let skin = skin.unwrap();
+        cx.simulate_resize(size(px(800.), px(600.)));
+        let center = Rc::new(std::cell::Cell::new(px(0.)));
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.set_center(
+                    DockLayout::tabs().panel(MeasuredProbe::new(center.clone(), cx)),
+                    window,
+                    cx,
+                );
+                area.set_dock(
+                    DockPlacement::Bottom,
+                    DockLayout::tabs().panel(MeasuredProbe::new(Rc::default(), cx)),
+                    window,
+                    cx,
+                );
+                area.toggle_dock(DockPlacement::Bottom, window, cx);
+            });
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(cx);
+        assert!(!cx.update(|_, cx| area.read(cx).is_dock_open(DockPlacement::Bottom)));
+        let with_strip = center.get();
+
+        assert!(skin.is_collapsed_tab_bar_visible());
+        cx.update(|_, cx| skin.set_collapsed_tab_bar_visible(false, cx));
+        draw(cx);
+        assert_eq!(center.get() - with_strip, CLOSED_BOTTOM_STRIP);
     }
 }

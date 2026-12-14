@@ -1,14 +1,23 @@
 # Vendored `gpui-pre-linux`
 
-This directory is the complete published `gpui-pre-linux` 0.3.9 crate (Zed's `gpui_linux` at
-`zed@93d7456`) with local patches to the Wayland and X11 clients, listed below.
+This directory is the complete published `gpui-pre-linux` 0.3.16 crate (Zed's `gpui_linux`; the published
+archive carries no `.cargo_vcs_info.json`, so the Zed commit is not recorded) with local patches to the Wayland and X11 clients, listed below.
 
-- Upstream: [`gpui-pre-linux` 0.3.9 on crates.io](https://crates.io/crates/gpui-pre-linux/0.3.9), from the crates.io registry archive `gpui-pre-linux-0.3.9.crate`.
+- Upstream: [`gpui-pre-linux` 0.3.16 on crates.io](https://crates.io/crates/gpui-pre-linux/0.3.16), from the crates.io registry archive `gpui-pre-linux-0.3.16.crate`.
 - License: Apache-2.0; see `LICENSE-APACHE` and the published `Cargo.toml`.
-- Archive SHA-256: `e28213c3fde6f13e91ba0b74b90cbaadec9373e36a031eda98561d31059870f3` (the checksum the crates.io index records for 0.3.9).
+- Archive SHA-256: `19d6edadbc622a7421c08ba17b2b75a6dcc8a31947f9ec34dca5aeb96ce8d662` (the checksum the crates.io index records for 0.3.16).
 
-The first commit that added this directory carries the published source unchanged, so
-`git diff` against it shows the whole local delta.
+The first commit that added this directory carries the published 0.3.9 source unchanged, so
+`git diff` against it shows the local delta of that release. The 0.3.16 refresh re-applied every
+patch below by a three-way merge of the 0.3.9 archive, the previous vendored tree and the 0.3.16
+archive; no patch was dropped, because 0.3.16 ships none of these behaviors (it still has no
+`keymap_state_keeping_modifiers`, no frame-callback stall handling, no XDND source, no
+`wl_data_source` drop handling, no `new_without_system_fonts` use and no Vulkan driver selection).
+Two ports were by hand: upstream 0.3.16 removed `scheduled_frame_at` from the Wayland window and
+now stamps the frame signal when the scheduled frame fires, so the frame-loop patch no longer
+stores that field; and the `platform.rs` tests sit next to upstream's new
+`power_mode_callbacks_can_reenter_and_replace_themselves`. The `src/linux/power.rs` module and the
+`FxHashMap`/background-effect changes are upstream's.
 
 ## Local patch list
 

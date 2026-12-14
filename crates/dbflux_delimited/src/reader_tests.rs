@@ -959,7 +959,7 @@ fn line_break_as_delimiter_or_quote_is_refused() {
             .map(|_reader| ())
     };
 
-    for byte in [b'\n', b'\r'] {
+    for byte in *b"\n\r" {
         for encoding in [UTF_8, UTF_16LE, WINDOWS_1252] {
             let as_delimiter = Dialect {
                 delimiter: byte,

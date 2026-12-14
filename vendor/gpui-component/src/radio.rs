@@ -1,8 +1,13 @@
 use std::{rc::Rc, time::Duration};
 
 use crate::{
-    ActiveTheme, AxisExt, Sizable, Size, StyledExt, checkbox::checkbox_check_icon, h_flex,
-    text::Text, tooltip::ComponentTooltip, v_flex,
+    ActiveTheme, AxisExt, IconName, Sizable, Size, StyledExt,
+    checkbox::{checkbox_check_icon, unchecked_border_color},
+    h_flex,
+    styled::is_focus_visible,
+    text::Text,
+    tooltip::ComponentTooltip,
+    v_flex,
 };
 use crate::{StyleSized as _, ThemeStyled as _};
 use gpui::{
@@ -10,7 +15,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
     prelude::FluentBuilder, relative, rems,
 };
-use gpui_base::{Radio as BaseRadio, RadioGroup as BaseRadioGroup};
+use gpui_base::{LogicalStyledExt as _, Radio as BaseRadio, RadioGroup as BaseRadioGroup};
 
 /// A Radio element.
 ///
@@ -183,7 +188,7 @@ impl RenderOnce for Radio {
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let is_focused = focus_handle.is_focused(window);
+        let focus_visible = is_focus_visible(&focus_handle, window);
         let disabled = self.disabled;
         let accessibility_label = self
             .accessibility_label
@@ -193,7 +198,10 @@ impl RenderOnce for Radio {
         let (border_color, bg) = if checked {
             (cx.theme().primary, cx.theme().primary)
         } else {
-            (cx.theme().input, cx.theme().input.opacity(0.5))
+            (
+                unchecked_border_color(cx.theme()),
+                cx.theme().input.opacity(0.5),
+            )
         };
         let (border_color, bg) = if disabled {
             (border_color.opacity(0.5), bg.opacity(0.5))
@@ -216,12 +224,14 @@ impl RenderOnce for Radio {
                 |this, (position, size)| this.set_position(position, size),
             )
             .h_flex()
+            // The indicator leads, on the start edge.
+            .flex_row_dir(cx)
             .gap_x_2()
             .text_color(cx.theme().foreground)
             .items_start()
             .line_height(relative(1.))
             .rounded(cx.theme().radius * 0.5)
-            .when(is_focused && self.focus_ring_enabled, |this| {
+            .when(focus_visible && self.focus_ring_enabled, |this| {
                 this.focus_ring_style(window, cx)
             })
             .map(|this| match self.size {
@@ -245,7 +255,12 @@ impl RenderOnce for Radio {
                         true => this.bg(cx.theme().tokens.primary),
                     })
                     .child(checkbox_check_icon(
-                        self.id, self.size, checked, disabled, window, cx,
+                        self.id,
+                        self.size,
+                        checked.then_some(IconName::Check),
+                        disabled,
+                        window,
+                        cx,
                     )),
             )
             .when(!self.children.is_empty() || self.label.is_some(), |this| {
@@ -388,7 +403,7 @@ impl From<String> for Radio {
 }
 
 impl RenderOnce for RadioGroup {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let on_click = self.on_click;
         let disabled = self.disabled;
         let selected_ix = self.selected_index;
@@ -396,7 +411,7 @@ impl RenderOnce for RadioGroup {
         let base = if self.layout.is_vertical() {
             v_flex()
         } else {
-            h_flex().w_full().flex_wrap()
+            h_flex().flex_row_dir(cx).w_full().flex_wrap()
         };
 
         let total = self.radios.len();
@@ -408,7 +423,6 @@ impl RenderOnce for RadioGroup {
                     .children(self.radios.into_iter().enumerate().map(|(ix, mut radio)| {
                         let checked = selected_ix == Some(ix);
 
-                        radio.id = ix.into();
                         radio.position_in_set = Some(ix + 1);
                         radio.size_of_set = Some(total);
                         let item_disabled = radio.disabled;
@@ -451,5 +465,35 @@ mod tests {
             ),
             "and must not change what is drawn"
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn radios_in_a_group_keep_their_ids(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render};
+
+        struct Harness;
+
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                RadioGroup::vertical("delivery")
+                    .selected_index(Some(1))
+                    .child(Radio::new("standard").label("Standard"))
+                    .child(Radio::new("express").label("Express"))
+            }
+        }
+
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, _| Harness);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, _| {
+            let find = |id: &'static str| {
+                gpui_base::test_support::find(window, &[], &ElementId::from(id))
+                    .expect("the radio keeps the id it was given")
+            };
+            assert_eq!(find("standard").checked(), Some(false));
+            assert_eq!(find("express").checked(), Some(true));
+        });
     }
 }

@@ -329,14 +329,6 @@ struct ReadOnlyWrap {
     child: AnyElement,
 }
 
-impl IntoElement for ReadOnlyWrap {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ReadOnlyWrap {
     type RequestLayoutState = ();
     type PrepaintState = ();

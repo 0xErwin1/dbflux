@@ -1,8 +1,8 @@
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index fc292f2..afaf5be 100644
+index 217e337..6f65153 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
-@@ -2384,21 +2384,23 @@ impl Interactivity {
+@@ -2474,36 +2474,38 @@ impl Interactivity {
                  }
  
                  window.with_text_style(style.text_style().cloned(), |window| {
@@ -24,15 +24,44 @@ index fc292f2..afaf5be 100644
 +                                    None
 +                                };
  
+-                            // Window prepaint checks whether the active tooltip is still hovered
+-                            // after this, so it needs the bounds from this frame rather than the
+-                            // ones from when the tooltip was scheduled.
+-                            if self.tooltip_builder.is_some()
+-                                && let Some(hitbox) = hitbox.as_ref()
+-                                && let Some(element_state) = element_state.as_mut()
+-                            {
+-                                element_state
+-                                    .tooltip_source_bounds
+-                                    .get_or_insert_with(Default::default)
+-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+-                            }
++                                // Window prepaint checks whether the active tooltip is still hovered
++                                // after this, so it needs the bounds from this frame rather than the
++                                // ones from when the tooltip was scheduled.
++                                if self.tooltip_builder.is_some()
++                                    && let Some(hitbox) = hitbox.as_ref()
++                                    && let Some(element_state) = element_state.as_mut()
++                                {
++                                    element_state
++                                        .tooltip_source_bounds
++                                        .get_or_insert_with(Default::default)
++                                        .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
++                                }
+ 
 -                            let scroll_offset =
 -                                self.clamp_scroll_position(bounds, &style, window, cx);
--                            let result = f(&style, scroll_offset, hitbox, window, cx);
+-                            let result = window.with_element_opacity(style.opacity, |window| {
+-                                f(&style, scroll_offset, hitbox, window, cx)
+-                            });
 -                            (result, element_state)
 -                        },
 -                    )
 +                                let scroll_offset =
 +                                    self.clamp_scroll_position(bounds, &style, window, cx);
-+                                let result = f(&style, scroll_offset, hitbox, window, cx);
++                                let result = window.with_element_opacity(style.opacity, |window| {
++                                    f(&style, scroll_offset, hitbox, window, cx)
++                                });
 +                                (result, element_state)
 +                            },
 +                        )
@@ -40,7 +69,7 @@ index fc292f2..afaf5be 100644
                  })
              },
          )
-@@ -2542,95 +2544,104 @@ impl Interactivity {
+@@ -2656,95 +2658,104 @@ impl Interactivity {
                  }
  
                  window.with_element_opacity(style.opacity, |window| {
@@ -177,9 +206,9 @@ index fc292f2..afaf5be 100644
                                                  }
                                              }
 -                                        }
- 
--                                        f(&style, window, cx);
 -
+-                                        f(&style, window, cx);
+ 
 -                                        if let Some(_hitbox) = hitbox {
 -                                            #[cfg(any(feature = "inspector", debug_assertions))]
 -                                            window.insert_inspector_hitbox(
@@ -220,71 +249,114 @@ index fc292f2..afaf5be 100644
                  });
  
                  ((), element_state)
+diff --git a/crates/gpui/src/path_builder.rs b/crates/gpui/src/path_builder.rs
+index 0e54d0b..9856590 100644
+--- a/crates/gpui/src/path_builder.rs
++++ b/crates/gpui/src/path_builder.rs
+@@ -402,6 +402,37 @@ impl Path {
+         self.even_odd
+     }
+ 
++    /// The path with every point moved by `map`, which must be an affine map
++    /// in logical pixels. Curves are split again where the map makes them
++    /// non-monotone, as a rotation does.
++    pub(crate) fn transformed(&self, map: impl Fn(Point<f32>) -> Point<f32>) -> Self {
++        let mut curves = Vec::with_capacity(self.curves.len());
++        for curve in self.curves.iter() {
++            let (from, to) = if curve.sign < 0.0 {
++                (curve.p1, curve.p0)
++            } else {
++                (curve.p0, curve.p1)
++            };
++            let from = map(from);
++            let to = map(to);
++            if curve.a == point(0.0, 0.0) {
++                if from != to {
++                    curves.push(PathCurve::line(from, to));
++                }
++                continue;
++            }
++            let control = map(point(
++                curve.p0.x + curve.b.x / 2.0,
++                curve.p0.y + curve.b.y / 2.0,
++            ));
++            PathCurve::push_monotone(&mut curves, from, control, to);
++        }
++        Self {
++            curves: curves.into(),
++            even_odd: self.even_odd,
++        }
++    }
++
+     /// Bin the curves into tiles in device pixels, for painting at the given
+     /// display scale.
+     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
 diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
-index be37813..c640f26 100644
+index b9f2d82..20ad1f4 100644
 --- a/crates/gpui/src/scene.rs
 +++ b/crates/gpui/src/scene.rs
-@@ -42,6 +42,7 @@ pub struct Scene {
+@@ -54,6 +54,7 @@ pub struct Scene {
      pub(crate) paint_operations: Vec<PaintOperation>,
-     primitive_bounds: BoundsTree<ScaledPixels>,
-     layer_stack: Vec<DrawOrder>,
+     primitive_bounds: BoundsTree,
+     layer_stack: Vec<usize>,
 +    transform_stack: Vec<TransformationMatrix>,
+     layers: VecDeque<Layer>,
      pub shadows: Vec<Shadow>,
      pub quads: Vec<Quad>,
-     pub paths: Vec<Path<ScaledPixels>>,
-@@ -58,6 +59,7 @@ impl Scene {
+@@ -73,6 +74,7 @@ impl Scene {
          self.paint_operations.clear();
          self.primitive_bounds.clear();
          self.layer_stack.clear();
 +        self.transform_stack.clear();
+         self.layers.clear();
          self.paths.clear();
          self.shadows.clear();
-         self.quads.clear();
-@@ -73,21 +75,38 @@ impl Scene {
-     }
- 
-     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-+        let bounds = transform_bounds(bounds, self.current_transform());
-+        self.push_replayed_layer(bounds);
+@@ -92,7 +94,16 @@ impl Scene {
+         &mut self,
+         mut sprite: MonochromeSprite,
+         mut animation: SpriteAnimation,
++        transform: TransformationMatrix,
+     ) {
++        animation.parent_transform = transform;
++        sprite.transformation = transform.compose(sprite.transformation);
++        self.insert_animation(sprite, animation);
 +    }
 +
-+    fn push_replayed_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-         let order = self.primitive_bounds.insert(bounds);
-         self.layer_stack.push(order);
-         self.paint_operations
-             .push(PaintOperation::StartLayer(bounds));
++    /// Inserts an animated sprite that already carries its parent transform,
++    /// as it does when replayed.
++    fn insert_animation(&mut self, mut sprite: MonochromeSprite, mut animation: SpriteAnimation) {
+         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+         animation.base_color = sprite.color;
+         if self.try_insert_primitive(sprite.into()) {
+@@ -123,7 +134,9 @@ impl Scene {
+                 continue;
+             };
+             let pose = animation.transformation.at(elapsed);
+-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
++            sprite.transformation = animation
++                .parent_transform
++                .compose(pose.into_matrix(animation.center, animation.scale_factor));
+             sprite.color = animation.base_color.opacity(pose.alpha_factor());
+         }
      }
- 
-+    pub(crate) fn push_transformed_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-+        self.push_replayed_layer(bounds);
-+    }
-+
-     pub fn pop_layer(&mut self) {
-         self.layer_stack.pop();
-         self.paint_operations.push(PaintOperation::EndLayer);
+@@ -218,7 +231,34 @@ impl Scene {
      }
  
      pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
--        let mut primitive = primitive.into();
+-        self.try_insert_primitive(primitive.into());
 +        self.insert_transformed_primitive(primitive, self.current_transform());
 +    }
 +
++    /// Inserts a primitive moved by `transform`, which is applied on top of
++    /// whatever the primitive already carries.
 +    pub(crate) fn insert_transformed_primitive(
 +        &mut self,
 +        primitive: impl Into<Primitive>,
 +        transform: TransformationMatrix,
 +    ) {
-+        let mut primitive = primitive.into().transform(transform);
-         let clipped_bounds = primitive
--            .bounds()
-+            .visual_bounds()
-             .intersect(&primitive.content_mask().bounds);
- 
-         if clipped_bounds.is_empty() {
-@@ -138,11 +157,29 @@ impl Scene {
-             .push(PaintOperation::Primitive(primitive));
-     }
- 
++        self.try_insert_primitive(primitive.into().transform(transform));
++    }
++
 +    #[allow(dead_code)]
 +    pub(crate) fn with_transform<R>(
 +        &mut self,
@@ -300,36 +372,33 @@ index be37813..c640f26 100644
 +
 +    pub(crate) fn current_transform(&self) -> TransformationMatrix {
 +        self.transform_stack.last().copied().unwrap_or_default()
-+    }
-+
-     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-         for operation in &prev_scene.paint_operations[range] {
+     }
+ 
+     /// Returns whether the primitive was kept, rather than clipped away.
+@@ -288,13 +328,17 @@ impl Scene {
              match operation {
--                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
--                PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
-+                PaintOperation::Primitive(primitive) => self
-+                    .insert_transformed_primitive(primitive.clone(), TransformationMatrix::unit()),
-+                PaintOperation::StartLayer(bounds) => self.push_replayed_layer(*bounds),
-                 PaintOperation::EndLayer => self.pop_layer(),
-             }
-         }
-@@ -257,6 +294,99 @@ impl Primitive {
-             Primitive::Surface(surface) => &surface.content_mask,
+                 PaintOperation::Primitive(primitive) => {
+                     // Animation ids index the scene they were inserted into.
++                    // Primitives were transformed when they were first inserted.
+                     if let Primitive::MonochromeSprite(sprite) = primitive
+                         && let Some(animation) =
+                             prev_scene.animations.get(sprite.animation.0 as usize)
+                     {
+-                        self.insert_animated_sprite(*sprite, *animation);
++                        self.insert_animation(*sprite, *animation);
+                     } else {
+-                        self.insert_primitive(primitive.clone());
++                        self.insert_transformed_primitive(
++                            primitive.clone(),
++                            TransformationMatrix::unit(),
++                        );
+                     }
+                 }
+                 PaintOperation::StartLayer => self.push_layer(),
+@@ -540,6 +584,50 @@ impl Primitive {
          }
      }
-+
-+    fn visual_bounds(&self) -> Bounds<ScaledPixels> {
-+        match self {
-+            Primitive::MonochromeSprite(sprite) => {
-+                transform_bounds(sprite.bounds, sprite.transformation)
-+            }
-+            Primitive::SubpixelSprite(sprite) => {
-+                transform_bounds(sprite.bounds, sprite.transformation)
-+            }
-+            _ => *self.bounds(),
-+        }
-+    }
-+
+ 
 +    fn transform(self, transform: TransformationMatrix) -> Self {
 +        if transform == TransformationMatrix::unit() {
 +            return self;
@@ -337,19 +406,18 @@ index be37813..c640f26 100644
 +
 +        match self {
 +            Primitive::Shadow(mut shadow) => {
-+                shadow.bounds = transform_bounds(shadow.bounds, transform);
++                shadow.bounds = transform.transform_bounds(shadow.bounds);
 +                Primitive::Shadow(shadow)
 +            }
 +            Primitive::Quad(mut quad) => {
-+                quad.bounds = transform_bounds(quad.bounds, transform);
++                quad.bounds = transform.transform_bounds(quad.bounds);
 +                Primitive::Quad(quad)
 +            }
-+            Primitive::Path(mut path) => {
-+                path.transform(transform);
-+                Primitive::Path(path)
-+            }
++            // A path is binned into device-pixel tiles when it is painted, so the
++            // window transforms its curves first (`Path::transformed`).
++            Primitive::Path(path) => Primitive::Path(path),
 +            Primitive::Underline(mut underline) => {
-+                underline.bounds = transform_bounds(underline.bounds, transform);
++                underline.bounds = transform.transform_bounds(underline.bounds);
 +                Primitive::Underline(underline)
 +            }
 +            Primitive::MonochromeSprite(mut sprite) => {
@@ -361,59 +429,24 @@ index be37813..c640f26 100644
 +                Primitive::SubpixelSprite(sprite)
 +            }
 +            Primitive::PolychromeSprite(mut sprite) => {
-+                sprite.bounds = transform_bounds(sprite.bounds, transform);
++                sprite.bounds = transform.transform_bounds(sprite.bounds);
 +                Primitive::PolychromeSprite(sprite)
 +            }
 +            Primitive::Surface(mut surface) => {
-+                surface.bounds = transform_bounds(surface.bounds, transform);
++                surface.bounds = transform.transform_bounds(surface.bounds);
 +                Primitive::Surface(surface)
++            }
++            Primitive::NativeView(mut native_view) => {
++                native_view.bounds = transform.transform_bounds(native_view.bounds);
++                Primitive::NativeView(native_view)
 +            }
 +        }
 +    }
-+}
 +
-+pub(crate) fn transform_bounds(
-+    bounds: Bounds<ScaledPixels>,
-+    transform: TransformationMatrix,
-+) -> Bounds<ScaledPixels> {
-+    let top_left = transform.apply_scaled(bounds.origin);
-+    let top_right = transform.apply_scaled(point(bounds.right(), bounds.top()));
-+    let bottom_left = transform.apply_scaled(point(bounds.left(), bounds.bottom()));
-+    let bottom_right = transform.apply_scaled(point(bounds.right(), bounds.bottom()));
-+
-+    let left = top_left
-+        .x
-+        .0
-+        .min(top_right.x.0)
-+        .min(bottom_left.x.0)
-+        .min(bottom_right.x.0);
-+    let top = top_left
-+        .y
-+        .0
-+        .min(top_right.y.0)
-+        .min(bottom_left.y.0)
-+        .min(bottom_right.y.0);
-+    let right = top_left
-+        .x
-+        .0
-+        .max(top_right.x.0)
-+        .max(bottom_left.x.0)
-+        .max(bottom_right.x.0);
-+    let bottom = top_left
-+        .y
-+        .0
-+        .max(top_right.y.0)
-+        .max(bottom_left.y.0)
-+        .max(bottom_right.y.0);
-+
-+    Bounds::from_corners(
-+        point(ScaledPixels(left), ScaledPixels(top)),
-+        point(ScaledPixels(right), ScaledPixels(bottom)),
-+    )
- }
- 
- #[cfg_attr(
-@@ -603,7 +733,7 @@ pub enum BorderStyle {
+     fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+         self.transformation()
+             .transform_bounds(*self.bounds())
+@@ -933,7 +1021,7 @@ pub enum BorderStyle {
  }
  
  /// A data type representing a 2 dimensional transformation that can be applied to an element.
@@ -422,8 +455,8 @@ index be37813..c640f26 100644
  #[repr(C)]
  pub struct TransformationMatrix {
      /// 2x2 matrix containing rotation and scale,
-@@ -686,6 +816,31 @@ impl TransformationMatrix {
-         }
+@@ -1041,6 +1129,31 @@ impl TransformationMatrix {
+         Bounds::from_corners(top_left, bottom_right)
      }
  
 +    pub(crate) fn inverse(self) -> Option<TransformationMatrix> {
@@ -454,7 +487,7 @@ index be37813..c640f26 100644
      /// Apply transformation to a point, mainly useful for debugging
      pub fn apply(&self, point: Point<Pixels>) -> Point<Pixels> {
          let input = [point.x.0, point.y.0];
-@@ -697,6 +852,17 @@ impl TransformationMatrix {
+@@ -1052,6 +1165,24 @@ impl TransformationMatrix {
          }
          Point::new(output[0].into(), output[1].into())
      }
@@ -469,238 +502,36 @@ index be37813..c640f26 100644
 +        }
 +        Point::new(ScaledPixels(output[0]), ScaledPixels(output[1]))
 +    }
++}
++
++pub(crate) fn transform_bounds(
++    bounds: Bounds<ScaledPixels>,
++    transform: TransformationMatrix,
++) -> Bounds<ScaledPixels> {
++    transform.transform_bounds(bounds)
  }
  
  impl Default for TransformationMatrix {
-@@ -922,12 +1088,226 @@ where
-     }
+@@ -1101,6 +1232,9 @@ pub(crate) struct SpriteAnimation {
+     scale_factor: f32,
+     base_color: Hsla,
+     sprite_index: usize,
++    /// The element transform in effect where the sprite was painted, which
++    /// every pose is applied inside of.
++    parent_transform: TransformationMatrix,
  }
  
-+impl Path<ScaledPixels> {
-+    fn transform(&mut self, transform: TransformationMatrix) {
-+        self.bounds = transform_bounds(self.bounds, transform);
-+        self.start = transform.apply_scaled(self.start);
-+        self.current = transform.apply_scaled(self.current);
-+
-+        for vertex in &mut self.vertices {
-+            vertex.xy_position = transform.apply_scaled(vertex.xy_position);
-+        }
-+    }
-+}
-+
- impl From<Path<ScaledPixels>> for Primitive {
-     fn from(path: Path<ScaledPixels>) -> Self {
-         Primitive::Path(path)
+ impl SpriteAnimation {
+@@ -1115,6 +1249,7 @@ impl SpriteAnimation {
+             scale_factor,
+             base_color: Hsla::default(),
+             sprite_index: usize::MAX,
++            parent_transform: TransformationMatrix::unit(),
+         }
      }
  }
- 
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use crate::{AtlasTextureKind, DevicePixels, TileId, size};
-+
-+    #[test]
-+    fn transform_stack_composes_parent_then_child() {
-+        let mut scene = Scene::default();
-+        let parent =
-+            TransformationMatrix::unit().translate(point(ScaledPixels(10.), ScaledPixels(0.)));
-+        let child = TransformationMatrix::unit().scale(size(2., 2.));
-+
-+        scene.with_transform(parent, |scene| {
-+            scene.with_transform(child, |scene| {
-+                let transformed = scene
-+                    .current_transform()
-+                    .apply(point(Pixels(3.), Pixels(4.)));
-+
-+                assert_eq!(transformed, point(Pixels(16.), Pixels(8.)));
-+            });
-+        });
-+    }
-+
-+    #[test]
-+    fn nested_transform_matches_direct_composed_sprite() {
-+        let parent =
-+            TransformationMatrix::unit().translate(point(ScaledPixels(10.), ScaledPixels(0.)));
-+        let child = TransformationMatrix::unit().scale(size(2., 2.));
-+        let direct_transform = parent.compose(child);
-+
-+        let mut direct_scene = Scene::default();
-+        direct_scene.with_transform(direct_transform, |scene| {
-+            scene.insert_primitive(test_sprite());
-+        });
-+
-+        let mut nested_scene = Scene::default();
-+        nested_scene.with_transform(parent, |scene| {
-+            scene.with_transform(child, |scene| {
-+                scene.insert_primitive(test_sprite());
-+            });
-+        });
-+
-+        assert_eq!(direct_scene.monochrome_sprites.len(), 1);
-+        assert_eq!(nested_scene.monochrome_sprites.len(), 1);
-+
-+        let Some(direct_sprite) = direct_scene.monochrome_sprites.first() else {
-+            panic!("direct scene should emit one monochrome sprite");
-+        };
-+        let Some(nested_sprite) = nested_scene.monochrome_sprites.first() else {
-+            panic!("nested scene should emit one monochrome sprite");
-+        };
-+
-+        assert_eq!(nested_sprite.transformation, direct_sprite.transformation,);
-+    }
-+
-+    #[test]
-+    fn replay_preserves_previously_transformed_primitives() {
-+        let transform =
-+            TransformationMatrix::unit().translate(point(ScaledPixels(10.), ScaledPixels(20.)));
-+
-+        let mut previous_scene = Scene::default();
-+        previous_scene.with_transform(transform, |scene| {
-+            scene.insert_primitive(test_quad());
-+        });
-+
-+        let mut replayed_scene = Scene::default();
-+        replayed_scene.with_transform(transform, |scene| {
-+            scene.replay(0..previous_scene.len(), &previous_scene);
-+        });
-+
-+        assert_eq!(previous_scene.quads.len(), 1);
-+        assert_eq!(replayed_scene.quads.len(), 1);
-+
-+        let Some(previous_quad) = previous_scene.quads.first() else {
-+            panic!("previous scene should emit one quad");
-+        };
-+        let Some(replayed_quad) = replayed_scene.quads.first() else {
-+            panic!("replayed scene should emit one quad");
-+        };
-+
-+        assert_eq!(replayed_quad.bounds, previous_quad.bounds);
-+    }
-+
-+    #[test]
-+    fn transformed_monochrome_sprite_is_culled_by_visual_bounds() {
-+        let transform =
-+            TransformationMatrix::unit().translate(point(ScaledPixels(100.), ScaledPixels(0.)));
-+
-+        let mut sprite = test_sprite();
-+        sprite.content_mask = ContentMask {
-+            bounds: Bounds::new(
-+                point(ScaledPixels(100.), ScaledPixels(0.)),
-+                size(ScaledPixels(10.), ScaledPixels(10.)),
-+            ),
-+        };
-+
-+        let mut scene = Scene::default();
-+        scene.insert_transformed_primitive(sprite, transform);
-+
-+        assert_eq!(scene.monochrome_sprites.len(), 1);
-+
-+        let Some(sprite) = scene.monochrome_sprites.first() else {
-+            panic!("scene should emit one transformed monochrome sprite");
-+        };
-+
-+        assert_eq!(sprite.bounds, test_sprite().bounds);
-+        assert_eq!(sprite.transformation, transform);
-+    }
-+
-+    #[test]
-+    fn transformed_subpixel_sprite_is_culled_by_visual_bounds() {
-+        let transform =
-+            TransformationMatrix::unit().translate(point(ScaledPixels(0.), ScaledPixels(100.)));
-+
-+        let mut sprite = test_subpixel_sprite();
-+        sprite.content_mask = ContentMask {
-+            bounds: Bounds::new(
-+                point(ScaledPixels(0.), ScaledPixels(100.)),
-+                size(ScaledPixels(10.), ScaledPixels(10.)),
-+            ),
-+        };
-+
-+        let mut scene = Scene::default();
-+        scene.insert_transformed_primitive(sprite, transform);
-+
-+        assert_eq!(scene.subpixel_sprites.len(), 1);
-+
-+        let Some(sprite) = scene.subpixel_sprites.first() else {
-+            panic!("scene should emit one transformed subpixel sprite");
-+        };
-+
-+        assert_eq!(sprite.bounds, test_subpixel_sprite().bounds);
-+        assert_eq!(sprite.transformation, transform);
-+    }
-+
-+    fn test_quad() -> Quad {
-+        Quad {
-+            order: 0,
-+            border_style: BorderStyle::default(),
-+            bounds: Bounds::new(
-+                point(ScaledPixels(1.), ScaledPixels(2.)),
-+                size(ScaledPixels(3.), ScaledPixels(4.)),
-+            ),
-+            content_mask: ContentMask {
-+                bounds: Bounds::new(
-+                    point(ScaledPixels(0.), ScaledPixels(0.)),
-+                    size(ScaledPixels(100.), ScaledPixels(100.)),
-+                ),
-+            },
-+            background: Background::default(),
-+            border_color: Hsla::default(),
-+            corner_radii: Corners::default(),
-+            border_widths: Edges::default(),
-+        }
-+    }
-+
-+    fn test_sprite() -> MonochromeSprite {
-+        MonochromeSprite {
-+            order: 0,
-+            pad: 0,
-+            bounds: Bounds::new(
-+                point(ScaledPixels(0.), ScaledPixels(0.)),
-+                size(ScaledPixels(10.), ScaledPixels(10.)),
-+            ),
-+            content_mask: ContentMask {
-+                bounds: Bounds::new(
-+                    point(ScaledPixels(0.), ScaledPixels(0.)),
-+                    size(ScaledPixels(100.), ScaledPixels(100.)),
-+                ),
-+            },
-+            color: Hsla::default(),
-+            tile: AtlasTile {
-+                texture_id: AtlasTextureId {
-+                    index: 0,
-+                    kind: AtlasTextureKind::Monochrome,
-+                },
-+                tile_id: TileId(0),
-+                padding: 0,
-+                bounds: Bounds::new(
-+                    point(DevicePixels(0), DevicePixels(0)),
-+                    size(DevicePixels(10), DevicePixels(10)),
-+                ),
-+            },
-+            transformation: TransformationMatrix::unit(),
-+        }
-+    }
-+
-+    fn test_subpixel_sprite() -> SubpixelSprite {
-+        let sprite = test_sprite();
-+
-+        SubpixelSprite {
-+            order: sprite.order,
-+            pad: sprite.pad,
-+            bounds: sprite.bounds,
-+            content_mask: sprite.content_mask,
-+            color: sprite.color,
-+            tile: sprite.tile,
-+            transformation: sprite.transformation,
-+        }
-+    }
-+}
-+
- #[derive(Clone, Debug)]
- #[repr(C)]
- #[expect(missing_docs)]
 diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
-index 9150fdd..35411c3 100644
+index 7ec12d3..46e20d0 100644
 --- a/crates/gpui/src/style.rs
 +++ b/crates/gpui/src/style.rs
 @@ -8,8 +8,8 @@ use crate::{
@@ -712,7 +543,7 @@ index 9150fdd..35411c3 100644
 +    PointRefinement, Rgba, ScaledPixels, SharedString, Size, SizeRefinement, Styled, TextRun,
 +    TransformationMatrix, Window, black, phi, point, px, quad, rems, size,
  };
- use collections::HashSet;
+ use gpui_util::collections::FxHashSet;
  use refineable::Refineable;
 @@ -301,6 +301,9 @@ pub struct Style {
      /// The opacity of this element
@@ -796,7 +627,7 @@ index 9150fdd..35411c3 100644
              grid_cols: None,
              grid_location: None,
 diff --git a/crates/gpui/src/styled.rs b/crates/gpui/src/styled.rs
-index a24982a..3e0fcff 100644
+index aa77a20..134d892 100644
 --- a/crates/gpui/src/styled.rs
 +++ b/crates/gpui/src/styled.rs
 @@ -1,8 +1,8 @@
@@ -825,7 +656,7 @@ index a24982a..3e0fcff 100644
      fn border_dashed(mut self) -> Self {
          self.style().border_style = Some(BorderStyle::Dashed);
 diff --git a/crates/gpui/src/text_system/line.rs b/crates/gpui/src/text_system/line.rs
-index f521005..f03214d 100644
+index e4f9e57..fa837cd 100644
 --- a/crates/gpui/src/text_system/line.rs
 +++ b/crates/gpui/src/text_system/line.rs
 @@ -1,7 +1,8 @@
@@ -839,7 +670,7 @@ index f521005..f03214d 100644
  };
  use derive_more::{Deref, DerefMut};
  use smallvec::SmallVec;
-@@ -729,7 +730,12 @@ fn paint_line(
+@@ -732,7 +733,12 @@ fn paint_line(
                  };
  
                  let content_mask = window.content_mask();
@@ -853,7 +684,7 @@ index f521005..f03214d 100644
                      let vertical_offset = point(px(0.0), glyph.position.y);
                      if glyph.is_emoji {
                          window.paint_emoji(
-@@ -1006,6 +1012,22 @@ fn aligned_origin_x(
+@@ -968,6 +974,22 @@ fn aligned_origin_x(
      }
  }
  
@@ -876,7 +707,7 @@ index f521005..f03214d 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1976,4 +1998,33 @@ mod tests {
+@@ -1975,4 +1997,33 @@ mod tests {
              .is_err()
          );
      }
@@ -911,7 +742,7 @@ index f521005..f03214d 100644
 +    }
  }
 diff --git a/crates/gpui/src/view.rs b/crates/gpui/src/view.rs
-index 081edd9..84853e1 100644
+index 8173b28..9d03f85 100644
 --- a/crates/gpui/src/view.rs
 +++ b/crates/gpui/src/view.rs
 @@ -2,7 +2,7 @@ use crate::{
@@ -923,7 +754,7 @@ index 081edd9..84853e1 100644
  };
  use crate::{Empty, Window};
  use anyhow::Result;
-@@ -114,6 +114,58 @@ impl<V: 'static + Render> IntoElement for Entity<V> {
+@@ -122,6 +122,62 @@ impl<V: 'static + Render> IntoElement for Entity<V> {
      }
  }
  
@@ -942,12 +773,14 @@ index 081edd9..84853e1 100644
 +            bounds,
 +            content_mask,
 +            text_style: text_style.clone(),
++            opacity: 1.0,
 +            transform: TransformationMatrix::unit(),
 +        };
 +        let translated = ViewElementCacheKey {
 +            bounds,
 +            content_mask,
 +            text_style,
++            opacity: 1.0,
 +            transform: TransformationMatrix::unit()
 +                .translate(point(ScaledPixels(10.), ScaledPixels(0.))),
 +        };
@@ -966,12 +799,14 @@ index 081edd9..84853e1 100644
 +            bounds,
 +            content_mask,
 +            text_style: TextStyle::default(),
++            opacity: 1.0,
 +            transform,
 +        };
 +        let second = ViewElementCacheKey {
 +            bounds,
 +            content_mask,
 +            text_style: TextStyle::default(),
++            opacity: 1.0,
 +            transform,
 +        };
 +
@@ -982,7 +817,7 @@ index 081edd9..84853e1 100644
  impl IntoElement for AnyView {
      type Element = ViewElement<AnyView>;
  
-@@ -319,10 +371,12 @@ struct ViewElementState {
+@@ -321,11 +377,13 @@ struct ViewElementState {
      accessed_entities: FxHashSet<EntityId>,
  }
  
@@ -991,49 +826,49 @@ index 081edd9..84853e1 100644
      bounds: Bounds<Pixels>,
      content_mask: ContentMask<Pixels>,
      text_style: TextStyle,
+     opacity: f32,
 +    transform: TransformationMatrix,
  }
  
- impl<V: View> Element for ViewElement<V> {
-@@ -526,11 +580,13 @@ fn prepaint_view(
-             |element_state, window| {
+ #[cfg(not(gpui_hot_reload))]
+@@ -538,6 +596,7 @@ fn prepaint_view(
                  let content_mask = window.content_mask();
                  let text_style = window.text_style();
+                 let opacity = window.element_opacity();
 +                let transform = window.current_transform();
  
-                 if let Some(mut element_state) = element_state
-                     && element_state.cache_key.bounds == bounds
+                 // Opacity is compared by bits so that a NaN opacity still matches itself
+                 // and the view keeps using its cache.
+@@ -546,6 +605,7 @@ fn prepaint_view(
                      && element_state.cache_key.content_mask == content_mask
                      && element_state.cache_key.text_style == text_style
+                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
 +                    && element_state.cache_key.transform == transform
                      && !window.dirty_views.contains(&entity_id)
                      && !window.refreshing
                  {
-@@ -566,6 +622,7 @@ fn prepaint_view(
-                             bounds,
+@@ -582,6 +642,7 @@ fn prepaint_view(
                              content_mask,
                              text_style,
+                             opacity,
 +                            transform,
                          },
                      },
                  )
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 1214b03..3b07284 100644
+index 929e5bf..d643322 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -8,8 +8,9 @@ use crate::{
-     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
-     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
--    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
--    EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-+    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect,
-+    ElementTransform, Entity, EntityId, EventEmitter, FileDropEvent, FontId,
-+    Global, GlobalElementId, GlyphId, GpuSpecs,
-     Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-     Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
-     MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels,
-@@ -79,6 +80,87 @@ use crate::util::{
+@@ -12,7 +12,7 @@ use crate::{
+     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
+     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
+-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
++    Edges, Effect, ElementTransform, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
+     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
+     KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
+     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
+@@ -88,6 +88,87 @@ use crate::util::{
  };
  pub use prompts::*;
  
@@ -1121,7 +956,7 @@ index 1214b03..3b07284 100644
  /// Default window size used when no explicit size is provided.
  pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(1095.));
  
-@@ -842,6 +924,14 @@ pub struct Hitbox {
+@@ -859,6 +940,14 @@ pub struct Hitbox {
      pub behavior: HitboxBehavior,
  }
  
@@ -1136,7 +971,7 @@ index 1214b03..3b07284 100644
  impl Hitbox {
      /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
      /// so that keyboard navigation suppresses hover highlights. Except when handling
-@@ -1028,6 +1118,7 @@ pub(crate) struct DeferredDraw {
+@@ -1042,6 +1131,7 @@ pub(crate) struct DeferredDraw {
      text_style_stack: Vec<TextStyleRefinement>,
      content_mask: Option<ContentMask<Pixels>>,
      rem_size: Pixels,
@@ -1144,7 +979,7 @@ index 1214b03..3b07284 100644
      element: Option<AnyElement>,
      absolute_offset: Point<Pixels>,
      prepaint_range: Range<PrepaintStateIndex>,
-@@ -1043,6 +1134,7 @@ pub(crate) struct Frame {
+@@ -1060,6 +1150,7 @@ pub(crate) struct Frame {
      pub(crate) dispatch_tree: DispatchTree,
      pub(crate) scene: Scene,
      pub(crate) hitboxes: Vec<Hitbox>,
@@ -1152,7 +987,7 @@ index 1214b03..3b07284 100644
      pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
      pub(crate) deferred_draws: Vec<DeferredDraw>,
      pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
-@@ -1062,6 +1154,7 @@ pub(crate) struct Frame {
+@@ -1080,6 +1171,7 @@ pub(crate) struct Frame {
  #[derive(Clone, Default)]
  pub(crate) struct PrepaintStateIndex {
      hitboxes_index: usize,
@@ -1160,7 +995,7 @@ index 1214b03..3b07284 100644
      tooltips_index: usize,
      deferred_draws_index: usize,
      dispatch_tree_index: usize,
-@@ -1099,6 +1192,7 @@ impl Frame {
+@@ -1118,6 +1210,7 @@ impl Frame {
              dispatch_tree,
              scene: Scene::default(),
              hitboxes: Vec::new(),
@@ -1168,15 +1003,15 @@ index 1214b03..3b07284 100644
              window_control_hitboxes: Vec::new(),
              deferred_draws: Vec::new(),
              input_handlers: Vec::new(),
-@@ -1129,6 +1223,7 @@ impl Frame {
-         self.tooltip_requests.clear();
+@@ -1150,6 +1243,7 @@ impl Frame {
          self.cursor_styles.clear();
+         self.painted_images.clear();
          self.hitboxes.clear();
 +        self.hitbox_transform_metadata.clear();
          self.window_control_hitboxes.clear();
          self.deferred_draws.clear();
          self.tab_stops.clear();
-@@ -1166,8 +1261,7 @@ impl Frame {
+@@ -1187,8 +1281,7 @@ impl Frame {
          let mut set_hover_hitbox_count = false;
          let mut hit_test = HitTest::default();
          for hitbox in self.hitboxes.iter().rev() {
@@ -1186,7 +1021,7 @@ index 1214b03..3b07284 100644
                  hit_test.ids.push(hitbox.id);
                  if !set_hover_hitbox_count
                      && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
-@@ -1186,6 +1280,31 @@ impl Frame {
+@@ -1207,6 +1300,31 @@ impl Frame {
          hit_test
      }
  
@@ -1218,7 +1053,7 @@ index 1214b03..3b07284 100644
      pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
          self.focus
              .map(|focus_id| self.dispatch_tree.focus_path(focus_id))
-@@ -1239,6 +1358,7 @@ pub struct Window {
+@@ -1474,6 +1592,7 @@ pub struct Window {
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
      pub(crate) element_opacity: f32,
@@ -1226,7 +1061,7 @@ index 1214b03..3b07284 100644
      pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
      pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
      /// The [`TextInputConfiguration`] most recently forwarded to the platform
-@@ -2142,6 +2262,7 @@ impl Window {
+@@ -2680,6 +2799,7 @@ impl Window {
              text_style_stack: Vec::new(),
              rendered_entity_stack: Vec::new(),
              element_offset_stack: Vec::new(),
@@ -1234,7 +1069,7 @@ index 1214b03..3b07284 100644
              content_mask_stack: Vec::new(),
              element_opacity: 1.0,
              requested_autoscroll: None,
-@@ -3224,7 +3345,7 @@ impl Window {
+@@ -3889,7 +4009,7 @@ impl Window {
          self.invalidator.debug_assert_paint();
          let underline = self.underline(origin, width, style);
          if exclusions.is_empty() {
@@ -1243,7 +1078,7 @@ index 1214b03..3b07284 100644
              return;
          }
  
-@@ -3242,13 +3363,13 @@ impl Window {
+@@ -3907,13 +4027,13 @@ impl Window {
              })
              .collect::<SmallVec<[_; 4]>>();
          if exclusions.is_empty() {
@@ -1259,7 +1094,7 @@ index 1214b03..3b07284 100644
                  content_mask: ContentMask {
                      bounds: Bounds::from_corners(
                          point(start, bounds.top()),
-@@ -3895,7 +4016,16 @@ impl Window {
+@@ -4610,7 +4730,16 @@ impl Window {
              traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
  
              for deferred_draw_ix in traversal_order {
@@ -1277,7 +1112,7 @@ index 1214b03..3b07284 100644
                      let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                      self.element_id_stack
                          .clone_from(&deferred_draw.element_id_stack);
-@@ -3908,6 +4038,8 @@ impl Window {
+@@ -4623,20 +4752,25 @@ impl Window {
                          deferred_draw.rem_size,
                          deferred_draw.absolute_offset,
                          deferred_draw.prepaint_range.clone(),
@@ -1286,45 +1121,51 @@ index 1214b03..3b07284 100644
                      )
                  };
                  self.next_frame.dispatch_tree.set_active_node(parent_node);
-@@ -3915,9 +4047,16 @@ impl Window {
+ 
                  let prepaint_start = self.prepaint_index();
                  if let Some(mut element) = element {
-                     self.with_rendered_view(current_view, |window| {
--                        window.with_rem_size(Some(rem_size), |window| {
--                            window.with_absolute_element_offset(absolute_offset, |window| {
--                                element.prepaint(window, cx);
-+                        window.with_transform(transform, |window| {
-+                            window.with_content_mask(content_mask, |window| {
-+                                window.with_rem_size(Some(rem_size), |window| {
-+                                    window.with_absolute_element_offset(
-+                                        absolute_offset,
-+                                        |window| {
-+                                            element.prepaint(window, cx);
-+                                        },
-+                                    );
-+                                });
+-                    let content_mask =
+-                        self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                         self.with_rendered_view(current_view, |window| {
+-                            window.with_rem_size(Some(rem_size), |window| {
+-                                window.with_absolute_element_offset(absolute_offset, |window| {
+-                                    window.with_content_mask(content_mask, |window| {
+-                                        element.prepaint(window, cx);
++                            window.with_transform(transform, |window| {
++                                window.with_content_mask(content_mask, |window| {
++                                    window.with_rem_size(Some(rem_size), |window| {
++                                        window.with_absolute_element_offset(
++                                            absolute_offset,
++                                            |window| {
++                                                element.prepaint(window, cx);
++                                            },
++                                        );
+                                     });
+                                 });
                              });
-                         });
-                     });
-@@ -3957,11 +4096,14 @@ impl Window {
+@@ -4686,13 +4820,16 @@ impl Window {
  
              let paint_start = self.paint_index();
              let content_mask = deferred_draw.content_mask;
 +            let transform = deferred_draw.transform;
              if let Some(element) = deferred_draw.element.as_mut() {
-                 self.with_rendered_view(deferred_draw.current_view, |window| {
--                    window.with_content_mask(content_mask, |window| {
--                        window.with_rem_size(Some(deferred_draw.rem_size), |window| {
--                            element.paint(window, cx);
-+                    window.with_transform(transform, |window| {
-+                        window.with_content_mask(content_mask, |window| {
-+                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-+                                element.paint(window, cx);
-+                            });
-                         });
+                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                     self.with_rendered_view(deferred_draw.current_view, |window| {
+-                        window.with_content_mask(content_mask, |window| {
+-                            window.with_rem_size(Some(deferred_draw.rem_size), |window| {
+-                                element.paint(window, cx);
+-                            });
++                        window.with_transform(transform, |window| {
++                            window.with_content_mask(content_mask, |window| {
++                                window.with_rem_size(Some(deferred_draw.rem_size), |window| {
++                                    element.paint(window, cx);
++                                });
++                            })
+                         })
                      })
-                 })
-@@ -3985,6 +4127,7 @@ impl Window {
+                 });
+@@ -4717,6 +4854,7 @@ impl Window {
      pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
          PrepaintStateIndex {
              hitboxes_index: self.next_frame.hitboxes.len(),
@@ -1332,7 +1173,7 @@ index 1214b03..3b07284 100644
              tooltips_index: self.next_frame.tooltip_requests.len(),
              deferred_draws_index: self.next_frame.deferred_draws.len(),
              dispatch_tree_index: self.next_frame.dispatch_tree.len(),
-@@ -3999,6 +4142,14 @@ impl Window {
+@@ -4731,6 +4869,14 @@ impl Window {
                  .iter()
                  .cloned(),
          );
@@ -1347,7 +1188,7 @@ index 1214b03..3b07284 100644
          self.next_frame.tooltip_requests.extend(
              self.rendered_frame.tooltip_requests
                  [range.start.tooltips_index..range.end.tooltips_index]
-@@ -4035,6 +4186,7 @@ impl Window {
+@@ -4767,6 +4913,7 @@ impl Window {
                      text_style_stack: deferred_draw.text_style_stack.clone(),
                      content_mask: deferred_draw.content_mask,
                      rem_size: deferred_draw.rem_size,
@@ -1355,7 +1196,7 @@ index 1214b03..3b07284 100644
                      priority: deferred_draw.priority,
                      element: None,
                      absolute_offset: deferred_draw.absolute_offset,
-@@ -4167,7 +4319,9 @@ impl Window {
+@@ -4905,7 +5052,9 @@ impl Window {
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();
          if let Some(mask) = mask {
@@ -1366,7 +1207,7 @@ index 1214b03..3b07284 100644
              self.content_mask_stack.push(mask);
              let result = f(self);
              self.content_mask_stack.pop();
-@@ -4177,6 +4331,72 @@ impl Window {
+@@ -4915,6 +5064,72 @@ impl Window {
          }
      }
  
@@ -1439,7 +1280,7 @@ index 1214b03..3b07284 100644
      /// Updates the global element offset relative to the current offset. This is used to implement
      /// scrolling. This method should only be called during the prepaint phase of element drawing.
      pub fn with_element_offset<R>(
-@@ -4517,6 +4737,7 @@ impl Window {
+@@ -5255,6 +5470,7 @@ impl Window {
              text_style_stack: self.text_style_stack.clone(),
              content_mask,
              rem_size: self.rem_size(),
@@ -1447,70 +1288,89 @@ index 1214b03..3b07284 100644
              priority,
              element: Some(element),
              absolute_offset,
-@@ -4534,11 +4755,11 @@ impl Window {
-         self.invalidator.debug_assert_paint();
- 
-         let content_mask = self.content_mask();
--        let clipped_bounds = bounds.intersect(&content_mask.bounds);
-+        let transformed_bounds =
-+            crate::scene::transform_bounds(self.cover_bounds(bounds), self.current_transform());
-+        let clipped_bounds = transformed_bounds.intersect(&self.cover_bounds(content_mask.bounds));
-         if !clipped_bounds.is_empty() {
--            self.next_frame
--                .scene
--                .push_layer(self.cover_bounds(clipped_bounds));
-+            self.next_frame.scene.push_transformed_layer(clipped_bounds);
-         }
- 
-         let result = f(self);
-@@ -4573,7 +4794,7 @@ impl Window {
+@@ -5307,7 +5523,7 @@ impl Window {
                  continue;
              }
-             let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
+             let blur_radius = shadow.blur_radius.scale(scale_factor);
+-            self.next_frame.scene.insert_primitive(Shadow {
++            self.insert_primitive(Shadow {
+                 order: 0,
+                 blur_radius,
+                 // Leave room for the tail of the blur.
+@@ -5353,7 +5569,7 @@ impl Window {
+                 bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
+                 bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
+             };
 -            self.next_frame.scene.insert_primitive(Shadow {
 +            self.insert_primitive(Shadow {
                  order: 0,
                  blur_radius: shadow.blur_radius.scale(scale_factor),
-                 bounds: self.cover_bounds(shadow_bounds),
-@@ -4699,7 +4920,7 @@ impl Window {
+                 bounds: element_bounds,
+@@ -5449,7 +5665,7 @@ impl Window {
+         let is_rectangle =
+             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
+         if has_background && is_rectangle {
+-            self.next_frame.scene.insert_primitive(quad);
++            self.insert_primitive(quad);
+             return;
+         }
+ 
+@@ -5480,12 +5696,12 @@ impl Window {
          };
  
-         if !quad.background.is_transparent() {
--            self.next_frame.scene.insert_primitive(quad);
-+            self.insert_primitive(quad);
-             return;
-         }
- 
-@@ -4709,7 +4930,7 @@ impl Window {
-         let inner_bounds = Self::largest_border_interior(&quad);
- 
          if inner_bounds.is_empty() {
--            self.next_frame.scene.insert_primitive(quad);
-+            self.insert_primitive(quad);
+-            self.next_frame.scene.insert_primitive(strip_quad);
++            self.insert_primitive(strip_quad);
              return;
          }
  
-@@ -4739,7 +4960,7 @@ impl Window {
+         if has_background {
+-            self.next_frame.scene.insert_primitive(Quad {
++            self.insert_primitive(Quad {
+                 content_mask: ContentMask {
+                     bounds: quad.content_mask.bounds.intersect(&inner_bounds),
+                 },
+@@ -5519,7 +5735,7 @@ impl Window {
+         ];
+ 
          for strip in strips {
-             let content_mask_bounds = quad.content_mask.bounds.intersect(&strip);
-             if !content_mask_bounds.is_empty() {
--                self.next_frame.scene.insert_primitive(Quad {
-+                self.insert_primitive(Quad {
-                     content_mask: ContentMask {
-                         bounds: content_mask_bounds,
-                     },
-@@ -4761,9 +4982,7 @@ impl Window {
-         path.content_mask = content_mask;
+-            self.next_frame.scene.insert_primitive(Quad {
++            self.insert_primitive(Quad {
+                 content_mask: ContentMask {
+                     bounds: quad.content_mask.bounds.intersect(&strip),
+                 },
+@@ -5538,12 +5754,24 @@ impl Window {
+         let content_mask = self.content_mask();
+         let opacity = self.element_opacity();
          let color: Background = color.into();
-         path.color = color.opacity(opacity);
--        self.next_frame
--            .scene
--            .insert_primitive(path.scale(scale_factor));
-+        self.insert_primitive(path.scale(scale_factor));
+-        self.next_frame.scene.insert_primitive(PaintedPath::new(
+-            path,
+-            scale_factor,
+-            content_mask,
+-            color.opacity(opacity),
+-        ));
++        let transform = self.current_transform();
++        // Paths are binned into device-pixel tiles right here, so they are moved
++        // before binning instead of by the scene.
++        let path = if transform == TransformationMatrix::unit() {
++            path
++        } else {
++            path.transformed(|vertex| {
++                let moved = transform.apply_scaled(point(
++                    ScaledPixels(vertex.x * scale_factor),
++                    ScaledPixels(vertex.y * scale_factor),
++                ));
++                point(moved.x.0 / scale_factor, moved.y.0 / scale_factor)
++            })
++        };
++        self.next_frame.scene.insert_transformed_primitive(
++            PaintedPath::new(path, scale_factor, content_mask, color.opacity(opacity)),
++            TransformationMatrix::unit(),
++        );
      }
  
      /// Paint an underline into the scene for the next frame at the current z-index.
-@@ -4777,7 +4996,7 @@ impl Window {
+@@ -5557,7 +5785,7 @@ impl Window {
      ) {
          self.invalidator.debug_assert_paint();
          let underline = self.underline(origin, width, style);
@@ -1519,7 +1379,7 @@ index 1214b03..3b07284 100644
      }
  
      /// Paint a strikethrough into the scene for the next frame at the current z-index.
-@@ -4799,7 +5018,7 @@ impl Window {
+@@ -5579,7 +5807,7 @@ impl Window {
          };
          let opacity = self.element_opacity();
  
@@ -1528,7 +1388,7 @@ index 1214b03..3b07284 100644
              order: 0,
              pad: 0,
              bounds,
-@@ -4830,6 +5049,9 @@ impl Window {
+@@ -5610,6 +5838,9 @@ impl Window {
  
          let element_opacity = self.element_opacity();
          let scale_factor = self.scale_factor();
@@ -1538,7 +1398,7 @@ index 1214b03..3b07284 100644
          let glyph_origin = origin.scale(scale_factor);
  
          let quantized_origin = Point::new(
-@@ -4850,7 +5072,7 @@ impl Window {
+@@ -5630,7 +5861,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant,
@@ -1547,7 +1407,7 @@ index 1214b03..3b07284 100644
              is_emoji: false,
              subpixel_rendering,
              dilation,
-@@ -4865,14 +5087,21 @@ impl Window {
+@@ -5645,14 +5876,21 @@ impl Window {
                      Ok(Some((size, Cow::Owned(bytes))))
                  })?
                  .expect("Callback above only errors or returns Some");
@@ -1572,16 +1432,16 @@ index 1214b03..3b07284 100644
                      order: 0,
                      pad: 0,
                      bounds,
-@@ -4882,7 +5111,7 @@ impl Window {
+@@ -5662,7 +5900,7 @@ impl Window {
                      transformation: TransformationMatrix::unit(),
                  });
              } else {
 -                self.next_frame.scene.insert_primitive(MonochromeSprite {
 +                self.insert_primitive(MonochromeSprite {
                      order: 0,
-                     pad: 0,
+                     animation: SpriteAnimationId::NONE,
                      bounds,
-@@ -4905,6 +5134,10 @@ impl Window {
+@@ -5687,6 +5925,10 @@ impl Window {
              return false;
          }
  
@@ -1592,7 +1452,7 @@ index 1214b03..3b07284 100644
          let mode = match self.text_rendering_mode.get() {
              TextRenderingMode::PlatformDefault => self
                  .text_system()
-@@ -4933,6 +5166,9 @@ impl Window {
+@@ -5715,6 +5957,9 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -1602,7 +1462,7 @@ index 1214b03..3b07284 100644
          let glyph_origin = origin.scale(scale_factor);
          let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
          let params = RenderGlyphParams {
-@@ -4940,7 +5176,7 @@ impl Window {
+@@ -5722,7 +5967,7 @@ impl Window {
              glyph_id,
              font_size,
              subpixel_variant: Default::default(),
@@ -1611,7 +1471,7 @@ index 1214b03..3b07284 100644
              is_emoji: true,
              subpixel_rendering: false,
              dilation: 0,
-@@ -4956,14 +5192,21 @@ impl Window {
+@@ -5738,14 +5983,21 @@ impl Window {
                  })?
                  .expect("Callback above only errors or returns Some");
  
@@ -1636,16 +1496,18 @@ index 1214b03..3b07284 100644
                  order: 0,
                  pad: 0,
                  grayscale: false.into(),
-@@ -5029,7 +5272,7 @@ impl Window {
-             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
-             .map_size(|size| size.ceil());
+@@ -5839,8 +6091,8 @@ impl Window {
+             Some(animation) => self
+                 .next_frame
+                 .scene
+-                .insert_animated_sprite(sprite, animation),
+-            None => self.next_frame.scene.insert_primitive(sprite),
++                .insert_animated_sprite(sprite, animation, self.current_transform()),
++            None => self.insert_primitive(sprite),
+         }
  
--        self.next_frame.scene.insert_primitive(MonochromeSprite {
-+        self.insert_primitive(MonochromeSprite {
-             order: 0,
-             pad: 0,
-             bounds: final_bounds,
-@@ -5135,7 +5378,7 @@ impl Window {
+         Ok(())
+@@ -5955,7 +6207,7 @@ impl Window {
              .scale(self.scale_factor());
          let opacity = self.element_opacity();
  
@@ -1654,7 +1516,7 @@ index 1214b03..3b07284 100644
              order: 0,
              pad: 0,
              grayscale: grayscale.into(),
-@@ -5163,7 +5406,7 @@ impl Window {
+@@ -5983,7 +6235,7 @@ impl Window {
  
          let bounds = self.snap_bounds(bounds);
          let content_mask = self.snapped_content_mask();
@@ -1663,12 +1525,12 @@ index 1214b03..3b07284 100644
              order: 0,
              bounds,
              content_mask,
-@@ -5296,14 +5539,28 @@ impl Window {
+@@ -6225,14 +6477,28 @@ impl Window {
          self.invalidator.debug_assert_prepaint();
  
          let content_mask = self.content_mask();
 +        let transform = self.current_transform();
-         let mut id = self.next_hitbox_id;
+         let id = self.next_hitbox_id;
          self.next_hitbox_id = self.next_hitbox_id.next();
 +        let transformed_bounds = self.transform_hitbox_bounds(bounds, transform);
          let hitbox = Hitbox {
@@ -1693,15 +1555,23 @@ index 1214b03..3b07284 100644
          self.next_frame.hitboxes.push(hitbox.clone());
          hitbox
      }
-@@ -7871,6 +8128,7 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8846,6 +9112,7 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
  
  #[cfg(test)]
  mod tests {
 +    use super::*;
      use std::{
+         borrow::Cow,
          cell::{Cell, RefCell},
-         path::PathBuf,
-@@ -9078,6 +9336,828 @@ mod tests {
+@@ -8871,6 +9138,7 @@ mod tests {
+         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+         prelude::FluentBuilder as _, px, size,
+     };
++    use crate::{InspectorElementId, radians};
+ 
+     #[gpui::test]
+     async fn test_focus_handle_release(cx: &mut TestAppContext) {
+@@ -10594,6 +10862,808 @@ mod tests {
          assert_eq!(b_focus_count.get(), 1);
      }
  
@@ -1772,14 +1642,6 @@ index 1214b03..3b07284 100644
 +        }
 +    }
 +
-+    impl IntoElement for TestQuadElement {
-+        type Element = Self;
-+
-+        fn into_element(self) -> Self::Element {
-+            self
-+        }
-+    }
-+
 +    struct TestHitboxElement {
 +        bounds: Bounds<Pixels>,
 +    }
@@ -1843,14 +1705,6 @@ index 1214b03..3b07284 100644
 +            _window: &mut Window,
 +            _cx: &mut App,
 +        ) {
-+        }
-+    }
-+
-+    impl IntoElement for TestHitboxElement {
-+        type Element = Self;
-+
-+        fn into_element(self) -> Self::Element {
-+            self
 +        }
 +    }
 +
@@ -2064,10 +1918,10 @@ index 1214b03..3b07284 100644
 +
 +        assert_eq!(base_params, translated_params);
 +
-+        let mut base_hasher = collections::FxHasher::default();
++        let mut base_hasher = gpui_util::collections::FxHasher::default();
 +        base_params.hash(&mut base_hasher);
 +
-+        let mut translated_hasher = collections::FxHasher::default();
++        let mut translated_hasher = gpui_util::collections::FxHasher::default();
 +        translated_params.hash(&mut translated_hasher);
 +
 +        assert_eq!(base_hasher.finish(), translated_hasher.finish());
@@ -2361,7 +2215,7 @@ index 1214b03..3b07284 100644
 +        let window = cx.add_window(|_, _| Empty);
 +        let window = window.into();
 +
-+        let layer_bounds = cx
++        let quad = cx
 +            .update_window(window, |_, window, _| {
 +                window.next_frame.scene.clear();
 +                window.invalidator.set_phase(DrawPhase::Paint);
@@ -2374,15 +2228,12 @@ index 1214b03..3b07284 100644
 +
 +                window.with_transform(transform, |window| {
 +                    window.with_content_mask(Some(mask), |window| {
-+                        window.paint_layer(
-+                            Bounds::new(point(px(1.), px(2.)), size(px(3.), px(4.))),
-+                            |window| {
-+                                window.paint_quad(fill(
-+                                    Bounds::new(point(px(1.), px(2.)), size(px(3.), px(4.))),
-+                                    crate::black(),
-+                                ));
-+                            },
-+                        );
++                        window.paint_layer(|window| {
++                            window.paint_quad(fill(
++                                Bounds::new(point(px(1.), px(2.)), size(px(3.), px(4.))),
++                                crate::black(),
++                            ));
++                        });
 +                    });
 +                });
 +
@@ -2390,23 +2241,21 @@ index 1214b03..3b07284 100644
 +                assert_eq!(window.content_mask_stack.len(), 0);
 +
 +                window.invalidator.set_phase(DrawPhase::None);
-+                window.next_frame.scene.paint_operations.iter().find_map(
-+                    |operation| match operation {
-+                        crate::scene::PaintOperation::StartLayer(bounds) => Some(*bounds),
-+                        _ => None,
-+                    },
-+                )
++                window.next_frame.scene.quads.first().copied()
 +            })
 +            .expect("test window should still exist");
 +
-+        let Some(layer_bounds) = layer_bounds else {
-+            panic!("transformed paint_layer should push a layer");
++        let Some(quad) = quad else {
++            panic!("transformed paint_layer should paint its quad");
 +        };
 +        assert_eq!(
-+            layer_bounds.origin,
++            quad.content_mask.bounds.origin,
 +            point(ScaledPixels(12.), ScaledPixels(24.))
 +        );
-+        assert_eq!(layer_bounds.size, size(ScaledPixels(6.), ScaledPixels(8.)));
++        assert_eq!(
++            quad.content_mask.bounds.size,
++            size(ScaledPixels(6.), ScaledPixels(8.))
++        );
 +    }
 +
 +    #[gpui::test]
@@ -2474,7 +2323,8 @@ index 1214b03..3b07284 100644
 +            deferred_quad.bounds.size,
 +            size(ScaledPixels(6.), ScaledPixels(8.))
 +        );
-+        assert!(immediate_quad.order < deferred_quad.order);
++        // Overlapping quads share a draw order and are drawn in the order they were painted.
++        assert!(immediate_quad.order <= deferred_quad.order);
 +    }
 +
 +    #[gpui::test]

@@ -69,7 +69,7 @@ mod writer_tests;
 
 /// Delimiters that detection chooses between, in the order that decides a tie
 /// no other rule settles.
-const CANDIDATE_DELIMITERS: [u8; 4] = [b',', b'\t', b';', b'|'];
+const CANDIDATE_DELIMITERS: [u8; 4] = *b",\t;|";
 
 /// The quote character detection always reports and scans with.
 const DEFAULT_QUOTE: u8 = b'"';

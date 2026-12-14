@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{App, ElementId, Window};
 
-use super::{MotionStatus, Transition, TransitionId, scaled_duration};
+use super::{MotionStatus, Transition, TransitionId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PresencePhase {
@@ -88,7 +88,10 @@ impl Presence {
             } else {
                 1.0
             };
-            let duration = scaled_duration(self.transition.duration, reversing_factor);
+            let duration = self
+                .transition
+                .duration
+                .mul_f64(f64::from(reversing_factor));
             state.update(cx, |state, _| {
                 state.from = sampled;
                 state.target = target;
@@ -101,6 +104,8 @@ impl Presence {
                 interpolate(sampled, target, self.transition.sample(initial)),
                 status,
             )
+        } else if snapshot.from == snapshot.target {
+            return stable_sample(self.present);
         } else {
             (sampled, status)
         };

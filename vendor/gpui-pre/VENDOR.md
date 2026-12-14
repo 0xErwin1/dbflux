@@ -1,6 +1,6 @@
 # Vendored `gpui-pre`
 
-This directory is the published `gpui-pre` crate source plus ten patches. It exists so the
+This directory is the published `gpui-pre` crate source plus eleven patches. It exists so the
 schema visualizer can pan and zoom, and so agents can drive a running DBFlux window, without
 DBFlux depending on a fork of Zed. The third patch makes a dropped window-bound subscription
 delivery visible in the log. The fourth lets the automation bridge fill a text input by its
@@ -10,9 +10,22 @@ visibility for the app keymap. The eighth reports to the platform whether a drag
 be taken where the pointer is. The ninth lets a platform install its system fonts after the
 first window, without that window waiting for them, and keeps the text drawn before they
 arrive from aborting the process. The tenth makes a cached view that replays its previous
-output keep the accessibility nodes it recorded.
+output keep the accessibility nodes it recorded. The eleventh adds file items to the
+clipboard (`ClipboardItem::new_files`, `file_paths`, `file_operation`, `FileOperation`) that
+`gpui-pre-linux` writes and reads on X11 and Wayland.
 
 ## Why
+
+### Clipboard files
+
+`clipboard-files.patch` is the `vendor/gpui-pre/src/platform.rs` part of #1384 (copy and cut
+files through the clipboard on Linux). That change edited the vendored source directly and was
+not kept as a patch, so `refresh.sh` dropped it on the move to 0.3.16; it is now a patch of its
+own, applied last. A `ClipboardItem` holding files carries an `ExternalPaths` entry plus a
+string entry with the paths joined by newlines and a metadata marker recording copy or cut, so
+`ClipboardEntry` keeps no file-operation variant. `ExternalPaths` text is joined with newlines.
+Every local change to this crate must live in one of the patch files, because `refresh.sh`
+rebuilds `src/` from the published crate and those files alone.
 
 ### Element transform
 
@@ -27,7 +40,7 @@ let diagram_transform = ElementTransform::default()
 
 `ElementTransform` is a visual parent transform whose hit testing, culling and glyph
 rasterization stay coherent with the transformed subtree. Upstream gpui does not have it:
-`gpui-pre` 0.3.9 only wires `TransformationMatrix` into sprite primitives, so `div` cannot
+`gpui-pre` 0.3.16 only wires `TransformationMatrix` into sprite primitives, so `div` cannot
 be transformed and zooming text would either not render or scale a low-resolution glyph
 atlas. The feature is proposed upstream in
 [zed-industries/zed#53306](https://github.com/zed-industries/zed/discussions/53306) and
@@ -344,51 +357,52 @@ delta to this directory.
 
 ## Provenance
 
-- Base: the `gpui-pre` 0.3.9 crate published on crates.io (a snapshot of Zed's
-  `crates/gpui` at `zed@93d7456`), trimmed of `examples/`, `docs/`, `tests/` and their
+- Base: the `gpui-pre` 0.3.16 crate published on crates.io (a snapshot of Zed's
+  `crates/gpui`; the crate marks its own modified files as `zed@344bcda`), trimmed of `examples/`, `docs/`, `tests/` and their
   target tables.
 - Patch 1: `element-transform.patch`, the diff of
   `0xErwin1/zed@978c6b45cb966f2d02bfc11cd8c1c4696b7c3fd8` (branch
   `feature/53306-gpui-transforms`) against Zed's `main` at its merge base — 14 commits over
-  seven files, rebased onto gpui-pre 0.3.9, 2532 diff lines.
+  eight files (`src/path_builder.rs` is new in the delta), rebased onto gpui-pre 0.3.16, 2382 diff lines.
 - Patch 2: `frame-observer.patch`, the GPUI delta of
   `themixednuts/gpui-mcp@eb248ccf43847797b9067c47eeef1dd188dc03a6` (2026-10-09; `vendor/gpui`,
   licensed Apache-2.0 like the rest of this crate) against the Zed commit it snapshots,
   `zed@16c9aa7ea6d897a8044d9501cde1b295256722f2`, rebased onto this directory with patch 1
-  already applied — nine files, 2152 diff lines. Refreshed on 2026-10-31 from `7b834c17`
+  already applied — nine files, 2191 diff lines (rebased onto 0.3.16). Refreshed on 2026-10-31 from `7b834c17`
   (2026-09-22, eight files, 1596 diff lines) together with `vendor/gpui-mcp`; the refresh
   added frame cost and view-cache observation, `request_frame` / `frame_pending`, the
   AccessKit `Focus` redirect in `focus_observed_element`, wrapper interaction provenance and
   redaction of text inside redacted elements, and touched `src/view.rs` for the first time.
   Patches 3 to 8 apply on top of it unchanged.
 - Patch 3: `subscription-drop-log.patch`, written for DBFlux against this directory with
-  patches 1 and 2 applied — three files, 168 diff lines. It has no upstream counterpart.
+  patches 1 and 2 applied — three files, 172 diff lines. It has no upstream counterpart.
 - Patch 4: `text-input-automation.patch`, written for DBFlux against this directory with
   patches 1 to 3 applied — one file, 105 diff lines. It has no upstream counterpart.
 - Patch 5: `read-only-accessibility.patch`, written for DBFlux against this directory with
   patches 1 to 4 applied — three files, 108 diff lines. It has no upstream counterpart.
 - Patch 6: `letter-spacing.patch`, written for DBFlux against this directory with
-  patches 1 to 5 applied — five files, 279 diff lines. It has no upstream counterpart.
+  patches 1 to 5 applied — five files, 302 diff lines. It has no upstream counterpart.
 - Patch 7: `keyboard-dispatch.patch`, written for DBFlux against this directory with
   patches 1 to 6 applied — three files, 171 diff lines. It has no upstream counterpart.
 - Patch 8: `external-drop-acceptance.patch`, written for DBFlux against this directory with
   patches 1 to 7 applied — two files, 145 diff lines. It has no upstream counterpart.
 - Patch 9: `background-system-fonts.patch`, written for DBFlux against this directory with
-  patches 1 to 8 applied — three files, 171 added and 5 removed lines. It has no upstream
+  patches 1 to 8 applied — three files, 175 added and 5 removed lines. It has no upstream
   counterpart. `App::install_system_fonts` logs the batch it installed and the size of the
   family set the text system now shapes with: both probes that ride `App::on_fonts_changed`
   stay silent when they have nothing to correct, so without it a cold-start log cannot tell a
   finished install from one that never ran.
 - Patch 10: `replayed-view-accessibility.patch`, written for DBFlux against this directory
   with patches 1 to 9 applied — three files (`src/window.rs`, `src/window/a11y.rs`,
-  `src/view.rs`), 191 added and 5 removed lines. It has no upstream counterpart.
+  `src/view.rs`), 195 added and 5 removed lines. It has no upstream counterpart.
 - `[workspace]` is appended to `Cargo.toml` so Cargo does not expect this crate in the
   parent workspace's member list.
 
 The patches are applied in that order, and each one is written against the tree the
-previous ones produce. They were regenerated against 0.3.9 when the base moved from 0.3.5, so
-`refresh.sh 0.3.9` applies all ten without a reject and reproduces `src/` exactly. All use the same path layout (`a/crates/gpui/src/...`, applied with
-`-p3`).
+previous ones produce. They were regenerated against 0.3.16 when the base moved from 0.3.9, so
+`refresh.sh 0.3.16` applies all ten without a reject and reproduces `src/` exactly. All use
+the same path layout (`a/crates/gpui/src/...`, applied with `-p3`). None of the ten was
+dropped for 0.3.16: upstream has none of what they add.
 
 ### Manual merges
 
@@ -422,6 +436,60 @@ next refresh starts clean again.
    view's AccessKit nodes and action listeners next to the hitboxes and scene ranges, and the
    `view_cache_miss` check in `src/view.rs`, which patch 10 extends with `a11y_recorded`.
    Upstream edits both reuse paths whenever it adds a new per-frame range.
+
+### Port to 0.3.16
+
+The move from 0.3.9 to 0.3.16 rejected 71 hunks and needed these semantic ports; a later
+refresh that rejects in the same places should keep them:
+
+- **`src/scene.rs` was reworked upstream** (deferred layers, `Scene::push_layer()` without
+  bounds, native views, animated sprites, `PaintedPath` tiles). Patch 1 now works like this:
+  `Scene::insert_transformed_primitive` applies the transform with `Primitive::transform`
+  and then calls upstream's `try_insert_primitive`, so culling and layer bounds use the
+  transformed geometry (`Primitive::clipped_bounds` already honours sprite transformations).
+  A layer needs no transform of its own, so `push_transformed_layer` and the bounds of
+  `Window::paint_layer` are gone; the transformed-layer unit test checks the painted quad.
+  `scene::transform_bounds` is a thin wrapper over upstream's
+  `TransformationMatrix::transform_bounds`.
+- **Paths** are binned into device-pixel tiles inside `Window::paint_path`, so the scene
+  cannot move them. `paint_path` moves the curves first with the new `Path::transformed`
+  (`src/path_builder.rs`, which splits curves again where a rotation breaks monotonicity)
+  and inserts the result with the unit transform.
+- **Animated sprites** keep the transform they were painted under in
+  `SpriteAnimation::parent_transform`; `advance_animations` composes it with each pose, so
+  an animation inside a transformed element is not reset to the untransformed pose.
+  `Scene::replay` inserts them through `insert_animation`, which does not transform twice.
+  The window passes `current_transform()` to `Scene::insert_animated_sprite` when it paints an animated SVG.
+- **`ViewElementCacheKey`** now also holds `opacity`, which upstream compares by bits;
+  `view_cache_miss` takes it as a parameter next to the transform.
+- **Pointer ownership** also covers upstream's new `BackGesture` and `Scroll` inputs.
+- **`App::window_update_stack`** now holds `WindowUpdateEntry` values, so
+  `warn_if_window_on_update_stack` (patch 3) matches on `entry.window_id`.
+- **Letter spacing** is part of upstream's wrapped-line cache key next to `max_lines`, and
+  the unwrapped layout is an `Arc<LineLayout>`, so `letter_spaced_layout` wraps its result
+  in a new `Arc`. The `layout_wrapped_line` tests pass a zero spacing.
+- **System fonts**: upstream caches font resolution as `CachedFont::{Direct, Fallback,
+  Missing}`. The installed-family substitution of `resolve_font` is cached as `Fallback`
+  under the requested font (cleared by `add_fonts`), and `try_resolve_font` and the
+  substitution look families up through `installed_font_id`, which only accepts `Direct`
+  entries, so a cached substitution never answers `try_resolve_font`.
+  `fonts_changed_observers` is a `SingleSubscriberSet`, like its siblings.
+- **`IntoElement`** is now implemented for every `Element` by upstream, so an element type
+  that also writes `impl IntoElement for X` no longer compiles (E0119). The test target
+  `tests/replayed_view_accessibility.rs` dropped its own impl; so must any wrapper in the
+  app crates.
+- **Toolchain**: `gpui-pre-macros` 0.3.16 calls `str::trim_prefix`, so the workspace needs
+  rustc 1.100 or newer.
+- clippy (`unnecessary_to_owned`) flags `to_vec` in `A11y::reuse_listeners`; it iterates
+  `registered.iter().copied()` instead.
+
+The library's own unit tests still do not build outside Zed's tree, but the ones the
+patches added can be run from a throwaway copy of this directory placed three levels deep
+(`x/y/gpui-pre`), with empty placeholder files at `x/assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf`,
+`x/assets/fonts/lilex/Lilex-Regular.ttf` and `examples/image/exif-orientation-rotate-180.jpg`,
+and the `#[gpui::property_test]` attribute removed from `src/randomized_element_tree.rs`:
+`cargo test --features test-support --lib` then passes everything except the six tests
+that need those real assets (`platform::image_tests::*` and five in `svg_renderer::tests`).
 
 ### Deliberate deviations
 

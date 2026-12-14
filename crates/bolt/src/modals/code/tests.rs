@@ -240,7 +240,7 @@ fn long_numbered(_cx: &mut App) -> gpui::AnyElement {
 /// gutter stays where it is.
 #[gpui::test]
 fn a_long_line_scrolls_the_code_column(cx: &mut TestAppContext) {
-    use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px};
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
 
     let (_frame, window) = code_window(cx, long_numbered);
 
@@ -255,7 +255,7 @@ fn a_long_line_scrolls_the_code_column(cx: &mut TestAppContext) {
         "the long line keeps its full width inside the column"
     );
 
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position: column.center(),
         delta: ScrollDelta::Pixels(point(px(-200.0), px(0.0))),
         modifiers: Modifiers::default(),
@@ -281,7 +281,7 @@ fn a_long_line_scrolls_the_code_column(cx: &mut TestAppContext) {
 /// the scrolling dialog body instead of turning into a sideways scroll.
 #[gpui::test]
 fn a_vertical_wheel_does_not_scroll_the_code_sideways(cx: &mut TestAppContext) {
-    use gpui::{ScrollDelta, ScrollWheelEvent, point, px};
+    use gpui::{ScrollDelta, ScrollEvent, point, px};
 
     let (_frame, window) = code_window(cx, long_numbered);
     let column = window
@@ -291,7 +291,7 @@ fn a_vertical_wheel_does_not_scroll_the_code_sideways(cx: &mut TestAppContext) {
         .debug_bounds("long-code-line-1")
         .expect("line 1 is laid out");
 
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position: column.center(),
         delta: ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
         ..Default::default()

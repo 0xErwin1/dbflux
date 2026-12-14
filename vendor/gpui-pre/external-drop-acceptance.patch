@@ -1,8 +1,8 @@
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index 2a9ff9bde..11ddd0616 100644
+index c7fd956..912827b 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
-@@ -582,7 +582,7 @@ impl Interactivity {
+@@ -604,7 +604,7 @@ impl Interactivity {
          &mut self,
          predicate: impl Fn(&dyn Any, &mut Window, &mut App) -> bool + 'static,
      ) {
@@ -11,7 +11,7 @@ index 2a9ff9bde..11ddd0616 100644
      }
  
      /// Bind the given callback to click events of this element.
-@@ -1815,7 +1815,7 @@ type ExternalDragPayloadResolver =
+@@ -1863,7 +1863,7 @@ type ExternalDragPayloadResolver =
  
  type DropListener = Box<dyn Fn(&dyn Any, &mut Window, &mut App) + 'static>;
  
@@ -20,7 +20,7 @@ index 2a9ff9bde..11ddd0616 100644
  
  pub(crate) struct TooltipBuilder {
      build: Rc<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>,
-@@ -2982,6 +2982,24 @@ impl Interactivity {
+@@ -3102,6 +3102,24 @@ impl Interactivity {
          let can_drop_predicate = mem::take(&mut self.can_drop_predicate);
  
          if !drop_listeners.is_empty() {
@@ -46,10 +46,10 @@ index 2a9ff9bde..11ddd0616 100644
              window.on_mouse_event({
                  move |_: &MouseUpEvent, phase, window, cx| {
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 992cb2d69..7a50ba5c6 100644
+index 8fc5928..b8f9d51 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -2452,6 +2452,20 @@ impl Window {
+@@ -2992,6 +2992,20 @@ impl Window {
  pub struct DispatchEventResult {
      pub propagate: bool,
      pub default_prevented: bool,
@@ -70,7 +70,7 @@ index 992cb2d69..7a50ba5c6 100644
  }
  
  /// Indicates which region of the window is visible. Content falling outside of this mask will not be
-@@ -6216,6 +6230,7 @@ impl Window {
+@@ -7177,6 +7191,7 @@ impl Window {
              return DispatchEventResult {
                  propagate: true,
                  default_prevented: false,
@@ -78,7 +78,7 @@ index 992cb2d69..7a50ba5c6 100644
              };
          }
          #[cfg(feature = "profiler")]
-@@ -6249,6 +6264,10 @@ impl Window {
+@@ -7210,6 +7225,10 @@ impl Window {
          cx.propagate_event = true;
          // Handlers may set this to true by calling `prevent_default`.
          self.default_prevented = false;
@@ -89,7 +89,7 @@ index 992cb2d69..7a50ba5c6 100644
  
          let event = match event {
              // Track the mouse position with our own state, since accessing the platform
-@@ -6396,12 +6415,52 @@ impl Window {
+@@ -7361,12 +7380,52 @@ impl Window {
          #[cfg(feature = "profiler")]
          self.window_profiler.end_input(caused_invalidation);
  

@@ -818,16 +818,13 @@ fn main() {
                 cx,
             );
 
-            let window = cx.open_window(options, |window, cx| {
+            cx.open_window(options, move |window, cx| {
                 let demo = cx.new(|cx| MenuTreeDemo::new(scenario, cx));
                 let focus = demo.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
                 cx.new(|cx| Root::new(demo, window, cx))
-            });
-
-            if let Err(error) = window {
-                eprintln!("menu_tree_demo: failed to open the demo window: {error}");
-            }
+            })
+            .detach_and_log_err(cx);
 
             cx.activate(true);
         });

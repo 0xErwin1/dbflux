@@ -772,7 +772,7 @@ fn section_key(command: Command) -> Option<gpui::Keystroke> {
         _ => return None,
     };
 
-    gpui::Keystroke::parse(key).ok()
+    dbflux_components::key_hints::parse_keystroke(key).ok()
 }
 
 /// Whether `chord` is one of the keys the FormNavigation or Settings context

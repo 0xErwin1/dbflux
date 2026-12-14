@@ -115,7 +115,7 @@ fn long_numbered(_cx: &mut gpui::App) -> gpui::AnyElement {
 /// gutter stays where it is, and a vertical wheel does not scroll it.
 #[gpui::test]
 fn a_long_line_scrolls_the_code_column_beside_a_fixed_gutter(cx: &mut TestAppContext) {
-    use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point};
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, point};
 
     let (_frame, window) = code_window(cx, long_numbered);
 
@@ -128,7 +128,7 @@ fn a_long_line_scrolls_the_code_column_beside_a_fixed_gutter(cx: &mut TestAppCon
         "the long line keeps its full width inside the column"
     );
 
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position: column.center(),
         delta: ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
         modifiers: Modifiers::default(),
@@ -143,7 +143,7 @@ fn a_long_line_scrolls_the_code_column_beside_a_fixed_gutter(cx: &mut TestAppCon
         "a vertical wheel is left to the host"
     );
 
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position: column.center(),
         delta: ScrollDelta::Pixels(point(px(-200.0), px(0.0))),
         modifiers: Modifiers::default(),

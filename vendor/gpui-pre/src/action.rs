@@ -1,7 +1,7 @@
-// Modified for gpui-pre (snapshot of zed@93d7456): the `actions!` derive paths are crate-relative.
+// Modified for gpui-pre (snapshot of zed@344bcda): the `actions!` derive paths are crate-relative.
 use anyhow::{Context as _, Result};
-use collections::{HashMap, TypeIdHashMap};
 pub use gpui_macros::Action;
+use gpui_util::collections::{FxHashMap, TypeIdHashMap};
 pub use no_action::{NoAction, Unbind, is_no_action, is_unbind};
 use serde_json::json;
 use std::{
@@ -195,13 +195,13 @@ pub enum ActionBuildError {
     /// Indicates that an action with this name has not been registered.
     NotFound {
         /// Name of the action that was not found.
-        name: String,
+        name: Box<str>,
     },
     /// Indicates that an error occurred while building the action, typically a JSON deserialization
     /// error.
     BuildError {
         /// Name of the action that was attempting to be built.
-        name: String,
+        name: Box<str>,
         /// Error that occurred while building the action.
         error: anyhow::Error,
     },
@@ -232,12 +232,12 @@ impl Display for ActionBuildError {
 type ActionBuilder = fn(json: serde_json::Value) -> anyhow::Result<Box<dyn Action>>;
 
 pub(crate) struct ActionRegistry {
-    by_name: HashMap<&'static str, ActionData>,
+    by_name: FxHashMap<&'static str, ActionData>,
     names_by_type_id: TypeIdHashMap<&'static str>,
     all_names: Vec<&'static str>, // So we can return a static slice.
-    deprecated_aliases: HashMap<&'static str, &'static str>, // deprecated name -> preferred name
-    deprecation_messages: HashMap<&'static str, &'static str>, // action name -> deprecation message
-    documentation: HashMap<&'static str, &'static str>, // action name -> documentation
+    deprecated_aliases: FxHashMap<&'static str, &'static str>, // deprecated name -> preferred name
+    deprecation_messages: FxHashMap<&'static str, &'static str>, // action name -> deprecation message
+    documentation: FxHashMap<&'static str, &'static str>,        // action name -> documentation
 }
 
 impl Default for ActionRegistry {
@@ -357,13 +357,11 @@ impl ActionRegistry {
         let build_action = self
             .by_name
             .get(name)
-            .ok_or_else(|| ActionBuildError::NotFound {
-                name: name.to_owned(),
-            })?
+            .ok_or_else(|| ActionBuildError::NotFound { name: name.into() })?
             .build;
         (build_action)(params.unwrap_or_else(|| json!({}))).map_err(|e| {
             ActionBuildError::BuildError {
-                name: name.to_owned(),
+                name: name.into(),
                 error: e,
             }
         })
@@ -400,15 +398,15 @@ impl ActionRegistry {
             .map(|action_data| (action_data.json_schema)(generator))
     }
 
-    pub fn deprecated_aliases(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn deprecated_aliases(&self) -> &FxHashMap<&'static str, &'static str> {
         &self.deprecated_aliases
     }
 
-    pub fn deprecation_messages(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn deprecation_messages(&self) -> &FxHashMap<&'static str, &'static str> {
         &self.deprecation_messages
     }
 
-    pub fn documentation(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn documentation(&self) -> &FxHashMap<&'static str, &'static str> {
         &self.documentation
     }
 }

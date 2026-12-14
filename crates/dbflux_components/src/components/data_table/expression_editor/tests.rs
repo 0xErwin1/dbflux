@@ -1,8 +1,7 @@
 use super::suggestion_step;
-use gpui::Keystroke;
 
 fn step(keystroke: &str) -> Option<isize> {
-    suggestion_step(&Keystroke::parse(keystroke).expect("valid keystroke"))
+    suggestion_step(&bolt::key_hints::parse_keystroke(keystroke).expect("valid keystroke"))
 }
 
 #[test]

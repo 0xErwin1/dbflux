@@ -29,11 +29,12 @@ fn open_section_window(
         })
     });
     let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
+        .foreground_executor()
+        .block_test(cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.new(|cx| GeneralSection::new(app_state, page, window, cx))
             })
-        })
+        }))
         .expect("general settings window opens");
 
     (window, toast_host)
@@ -154,14 +155,16 @@ fn zoom_with_settings_open(
             .expect("test app state")
         })
     });
+    let app_state_for_window = app_state.clone();
     let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
+        .foreground_executor()
+        .block_test(cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), move |window, cx| {
                 cx.new(|cx| {
-                    GeneralSection::new(app_state.clone(), GeneralPage::Appearance, window, cx)
+                    GeneralSection::new(app_state_for_window, GeneralPage::Appearance, window, cx)
                 })
             })
-        })
+        }))
         .expect("general settings window opens");
 
     window
@@ -1798,13 +1801,15 @@ fn render_general_checkboxes(cx: &mut TestAppContext) -> HashMap<String, Option<
     });
 
     let capture = Arc::new(FrameCapture::default());
+    let capture_for_window = capture.clone();
     let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                window.observe_frames(&capture);
+        .foreground_executor()
+        .block_test(cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), move |window, cx| {
+                window.observe_frames(&capture_for_window);
                 cx.new(|cx| GeneralSection::new(app_state, GeneralPage::General, window, cx))
             })
-        })
+        }))
         .expect("general settings window opens");
     cx.run_until_parked();
 
@@ -2138,7 +2143,7 @@ fn a_rejected_save_scrolls_the_invalid_field_below_the_page_head(cx: &mut TestAp
         |section| section.input_key_value_size_limit.clone(),
         "10",
     );
-    window.simulate_event(gpui::ScrollWheelEvent {
+    window.simulate_event(gpui::ScrollEvent {
         position: gpui::point(gpui::px(600.0), gpui::px(300.0)),
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-5000.0))),
         ..Default::default()

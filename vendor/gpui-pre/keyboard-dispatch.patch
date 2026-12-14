@@ -1,8 +1,8 @@
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index db480f3..b2e8784 100644
+index 91789c0..c7fd956 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
-@@ -3088,6 +3088,10 @@ impl Interactivity {
+@@ -3215,6 +3215,10 @@ impl Interactivity {
                  });
  
                  if is_focused {
@@ -14,7 +14,7 @@ index db480f3..b2e8784 100644
                      // down event happened on this element. The next key up
                      // event will be mapped to a click event if both of the
 diff --git a/crates/gpui/src/key_dispatch.rs b/crates/gpui/src/key_dispatch.rs
-index 2f755b1..4ff7429 100644
+index 753253d..9a38a4d 100644
 --- a/crates/gpui/src/key_dispatch.rs
 +++ b/crates/gpui/src/key_dispatch.rs
 @@ -86,6 +86,9 @@ pub(crate) struct DispatchNode {
@@ -47,10 +47,10 @@ index 2f755b1..4ff7429 100644
          self.active_node()
              .modifiers_changed_listeners
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 86d6321..d7e223e 100644
+index 18ac785..8fc5928 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -1409,6 +1409,7 @@ pub struct Window {
+@@ -1648,6 +1648,7 @@ pub struct Window {
      #[cfg(feature = "profiler")]
      pub(crate) window_profiler: profiler::WindowProfiler,
      last_input_modality: InputModality,
@@ -58,7 +58,7 @@ index 86d6321..d7e223e 100644
      touch_gestures: TouchGestureRecognizer,
      touch_prediction_enabled: bool,
      long_press_timer: Option<Task<()>>,
-@@ -1585,6 +1586,12 @@ pub(crate) enum DrawPhase {
+@@ -1884,6 +1885,12 @@ pub(crate) enum DrawPhase {
  
  pub(crate) const PENDING_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
  
@@ -71,7 +71,7 @@ index 86d6321..d7e223e 100644
  /// Pending input for a potential multi-stroke key binding.
  pub struct PendingInputStatus<'a> {
      keystrokes: &'a [Keystroke],
-@@ -2399,6 +2406,7 @@ impl Window {
+@@ -2939,6 +2946,7 @@ impl Window {
              #[cfg(feature = "profiler")]
              window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
              last_input_modality: InputModality::Mouse,
@@ -79,7 +79,7 @@ index 86d6321..d7e223e 100644
              touch_gestures: TouchGestureRecognizer::new(
                  cx.platform
                      .gestures()
-@@ -3753,6 +3761,14 @@ impl Window {
+@@ -4490,6 +4498,14 @@ impl Window {
          self.last_input_modality == InputModality::Touch
      }
  
@@ -94,7 +94,7 @@ index 86d6321..d7e223e 100644
      /// The current state of the keyboard's capslock
      pub fn capslock(&self) -> Capslock {
          self.capslock
-@@ -6145,6 +6161,16 @@ impl Window {
+@@ -7180,6 +7196,16 @@ impl Window {
              self.refresh();
          }
  
@@ -111,7 +111,7 @@ index 86d6321..d7e223e 100644
          // Handlers may set this to false by calling `stop_propagation`.
          cx.propagate_event = true;
          // Handlers may set this to true by calling `prevent_default`.
-@@ -6642,6 +6668,29 @@ impl Window {
+@@ -7688,6 +7714,29 @@ impl Window {
              return;
          }
  
@@ -141,7 +141,7 @@ index 86d6321..d7e223e 100644
          let mut currently_pending = self.pending_input.take().unwrap_or_default();
          if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
              currently_pending = PendingInput::default();
-@@ -6726,6 +6775,14 @@ impl Window {
+@@ -7774,6 +7823,14 @@ impl Window {
          self.pending_input_changed(cx);
      }
  
@@ -156,7 +156,7 @@ index 86d6321..d7e223e 100644
      fn new_pending_input_timeout(&self, duration: Duration, cx: &App) -> PendingInputTimeout {
          let (started_at, task) = self.start_pending_input_timeout(duration, cx);
          PendingInputTimeout {
-@@ -6813,6 +6870,12 @@ impl Window {
+@@ -7871,6 +7928,12 @@ impl Window {
          dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
          cx: &mut App,
      ) {

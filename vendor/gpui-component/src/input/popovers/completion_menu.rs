@@ -1,20 +1,55 @@
-use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc};
+use std::{cmp::Reverse, collections::BinaryHeap, ops::Range, rc::Rc};
 
 use fuzzy_matcher::FuzzyMatcher as _;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use gpui::{
     Action, AnyElement, App, AppContext, AvailableSpace, Context, DismissEvent, Empty, Entity,
-    EventEmitter, FontStyle, Half as _, HighlightStyle, InteractiveElement as _, IntoElement,
-    ParentElement, Pixels, Render, RenderOnce, SharedString, Styled, StyledText, Subscription,
-    WeakEntity, Window, deferred, div, prelude::FluentBuilder, px, relative,
+    EventEmitter, FontStyle, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement,
+    Pixels, Render, RenderOnce, SharedString, Styled, StyledText, Subscription, WeakEntity, Window,
+    deferred, div, prelude::FluentBuilder, px, rems,
 };
 use gpui_base::TestSupportExt as _;
+use gpui_base::input::CompletionHighlighter;
 use lsp_types::{CompletionItem, CompletionItemKind};
-use std::ops::Range;
 
 const MAX_MENU_HEIGHT: Pixels = px(240.);
 const POPOVER_GAP: Pixels = px(4.);
 const MAX_WIDTH_CANDIDATES: usize = 32;
+
+/// Drop ranges a custom highlighter cannot safely paint, then order the rest.
+///
+/// A range past the label, or one that begins or ends inside a character,
+/// would split a glyph. Empty ranges paint nothing, so they go too. What
+/// remains is sorted and merged: GPUI builds text runs assuming highlights
+/// are ordered and do not overlap, and an overlap makes the run longer than
+/// the label.
+fn retained_highlight_ranges(
+    label: &str,
+    ranges: impl IntoIterator<Item = Range<usize>>,
+) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = ranges
+        .into_iter()
+        .filter(|range| {
+            range.start < range.end
+                && range.end <= label.len()
+                && label.is_char_boundary(range.start)
+                && label.is_char_boundary(range.end)
+        })
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
 
 fn width_measurement_candidates(items: &[Rc<CompletionItem>]) -> Vec<usize> {
     let mut candidates = BinaryHeap::with_capacity(MAX_WIDTH_CANDIDATES + 1);
@@ -87,8 +122,9 @@ pub fn kind_label_style(
     colors.style(kind_highlight_capture(kind)?)
 }
 
+use crate::beyond_window::{ExtendBeyondWindow as _, beyond_window_area};
 use crate::{
-    ActiveTheme, IndexPath, Selectable, actions, h_flex,
+    ActiveTheme, IndexPath, Selectable, ThemeStyled as _, actions, h_flex,
     highlighter::SyntaxColors,
     input::{
         self, EditorState,
@@ -96,6 +132,7 @@ use crate::{
     },
     label::Label,
     list::{List, ListDelegate, ListEvent, ListState},
+    menu::MenuItemElement,
 };
 
 struct ContextMenuDelegate {
@@ -103,6 +140,7 @@ struct ContextMenuDelegate {
     menu: Entity<CompletionMenu>,
     items: Vec<Rc<CompletionItem>>,
     selected_ix: usize,
+    highlight: Rc<CompletionHighlighter>,
 }
 
 impl ContextMenuDelegate {
@@ -122,23 +160,25 @@ struct CompletionMenuItem {
     item: Rc<CompletionItem>,
     children: Vec<AnyElement>,
     selected: bool,
-    highlight_prefix: SharedString,
+    query: SharedString,
+    highlight: Rc<CompletionHighlighter>,
 }
 
 impl CompletionMenuItem {
-    fn new(ix: usize, item: Rc<CompletionItem>) -> Self {
+    fn new(
+        ix: usize,
+        item: Rc<CompletionItem>,
+        query: SharedString,
+        highlight: Rc<CompletionHighlighter>,
+    ) -> Self {
         Self {
             ix,
             item,
             children: vec![],
             selected: false,
-            highlight_prefix: "".into(),
+            query,
+            highlight,
         }
-    }
-
-    fn highlight_prefix(mut self, s: impl Into<SharedString>) -> Self {
-        self.highlight_prefix = s.into();
-        self
     }
 }
 impl Selectable for CompletionMenuItem {
@@ -162,66 +202,88 @@ impl RenderOnce for CompletionMenuItem {
         let item = self.item;
 
         let deprecated = item.deprecated.unwrap_or(false);
-        let query = item
-            .filter_text
-            .as_deref()
-            .unwrap_or(self.highlight_prefix.as_ref());
         let highlight_style = HighlightStyle {
             color: Some(cx.theme().blue),
             ..Default::default()
         };
         let kind_style = kind_label_style(item.kind, &cx.theme().highlight_theme.style.syntax);
-        let highlights: Vec<_> = fuzzy_match_ranges(&item.label, query)
-            .into_iter()
-            .map(|range| (range, highlight_style))
-            .collect();
+        let highlights = retained_highlight_ranges(
+            &item.label,
+            highlight_ranges(self.highlight.as_ref(), self.query.as_ref(), item.as_ref()),
+        )
+        .into_iter()
+        .map(|range| (range, highlight_style))
+        .collect::<Vec<_>>();
 
-        h_flex()
-            .id(self.ix)
-            .gap_2()
-            .p_1()
-            .text_xs()
-            .line_height(relative(1.))
-            .rounded(cx.theme().radius.half())
+        MenuItemElement::new(self.ix)
+            .aria_label(item.label.clone())
+            .selected(self.selected)
+            .text_sm()
+            .py_0()
+            .px_2()
+            .h(rems(26. / 16.))
+            .mb_0p5()
+            .rounded(cx.theme().radius)
             .when(item.deprecated.unwrap_or(false), |this| this.line_through())
-            .hover(|this| this.bg(cx.theme().accent.opacity(0.8)))
-            .when(self.selected, |this| {
-                this.bg(cx.theme().tokens.accent)
-                    .text_color(cx.theme().accent_foreground)
-            })
             .child(
-                div()
-                    .when_some(kind_style, |this, style| {
-                        this.when(!self.selected, |this| {
-                            this.when_some(style.color, |this, color| this.text_color(color))
-                        })
-                        .when_some(style.font_weight, |this, weight| this.font_weight(weight))
-                        .when(style.font_style == Some(FontStyle::Italic), |this| {
-                            this.italic()
-                        })
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .justify_between()
+                    .child(
+                        div()
+                            .when_some(kind_style, |this, style| {
+                                this.when(!self.selected, |this| {
+                                    this.when_some(style.color, |this, color| this.text_color(color))
+                                })
+                                .when_some(style.font_weight, |this, weight| this.font_weight(weight))
+                                .when(style.font_style == Some(FontStyle::Italic), |this| {
+                                    this.italic()
+                                })
+                            })
+                            .child(StyledText::new(item.label.clone()).with_highlights(highlights)),
+                    )
+                    .when_some(item.detail.as_ref(), |this, detail| {
+                        this.child(
+                            Label::new(detail.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .when(deprecated, |this| this.line_through())
+                                .italic(),
+                        )
                     })
-                    .child(StyledText::new(item.label.clone()).with_highlights(highlights)),
+                    .when_some(item_description(&item), |this, description| {
+                        this.child(
+                            div()
+                                .ml_auto()
+                                .when(!self.selected, |this| {
+                                    this.text_color(cx.theme().muted_foreground)
+                                })
+                                .child(description.to_string()),
+                        )
+                    }),
             )
-            .when(item.detail.is_some(), |this| {
-                this.child(
-                    Label::new(item.detail.as_deref().unwrap_or("").to_string())
-                        .text_color(cx.theme().muted_foreground)
-                        .when(deprecated, |this| this.line_through())
-                        .italic(),
-                )
-            })
-            .when_some(item_description(&item), |this, description| {
-                this.child(
-                    div()
-                        .ml_auto()
-                        .when(!self.selected, |this| {
-                            this.text_color(cx.theme().muted_foreground)
-                        })
-                        .child(description.to_string()),
-                )
-            })
             .children(self.children)
     }
+}
+
+/// The byte ranges a row paints as the match.
+///
+/// The editor's default highlighter paints a leading prefix, which marks the
+/// wrong letters for a fuzzy match such as `alarm_message` for `messa`. While
+/// the editor still uses that default, the row highlights the fuzzy match
+/// instead; a highlighter the application installed is used as-is.
+fn highlight_ranges(
+    highlighter: &CompletionHighlighter,
+    query: &str,
+    item: &CompletionItem,
+) -> Vec<Range<usize>> {
+    let ranges = highlighter(query, item);
+    if ranges != gpui_base::input::highlight_prefix(query, item) {
+        return ranges;
+    }
+
+    let query = item.filter_text.as_deref().unwrap_or(query);
+    fuzzy_match_ranges(&item.label, query)
 }
 
 /// Byte ranges of `label` that fuzzy-match `query` (fzf-style), merged into
@@ -268,7 +330,12 @@ impl ListDelegate for ContextMenuDelegate {
         _: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let item = self.items.get(ix.row)?;
-        Some(CompletionMenuItem::new(ix.row, item.clone()).highlight_prefix(self.query.clone()))
+        Some(CompletionMenuItem::new(
+            ix.row,
+            item.clone(),
+            self.query.clone(),
+            self.highlight.clone(),
+        ))
     }
 
     fn set_selected_index(
@@ -322,6 +389,7 @@ impl CompletionMenu {
                 menu: view,
                 items: vec![],
                 selected_ix: 0,
+                highlight: Rc::new(gpui_base::input::highlight_prefix),
             };
 
             let list = cx.new(|cx| ListState::new(menu, window, cx));
@@ -478,7 +546,12 @@ impl CompletionMenu {
             for index in width_measurement_candidates(&this.delegate().items) {
                 let item = &this.delegate().items[index];
                 let width = editor_popover("completion-menu-measure", cx)
-                    .child(CompletionMenuItem::new(index, item.clone()))
+                    .child(CompletionMenuItem::new(
+                        index,
+                        item.clone(),
+                        this.delegate().query.clone(),
+                        this.delegate().highlight.clone(),
+                    ))
                     .into_any_element()
                     .layout_as_root(
                         gpui::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
@@ -497,6 +570,21 @@ impl CompletionMenu {
         });
 
         cx.notify();
+    }
+
+    /// Replace the label highlighter and repaint an open menu.
+    pub(crate) fn set_highlight(
+        &mut self,
+        highlight: Rc<CompletionHighlighter>,
+        cx: &mut Context<Self>,
+    ) {
+        self.list.update(cx, |list, cx| {
+            if Rc::ptr_eq(&list.delegate().highlight, &highlight) {
+                return;
+            }
+            list.delegate_mut().highlight = highlight;
+            cx.notify();
+        });
     }
 }
 
@@ -525,10 +613,11 @@ impl Render for CompletionMenu {
             self.editor.clone(),
             move |anchor, window, cx| {
                 // `anchor` is in window coordinates, from the current frame.
-                let max_width = configured_max.min(window.bounds().size.width - anchor.x);
+                let right = beyond_window_area(window)
+                    .map_or(window.bounds().size.width, |area| area.right());
+                let max_width = configured_max.min(right - anchor.x);
                 let vertical_layout =
-                    anchor.x + configured_max + POPOVER_GAP + configured_max + POPOVER_GAP
-                        > window.bounds().size.width;
+                    anchor.x + configured_max + POPOVER_GAP + configured_max + POPOVER_GAP > right;
 
                 let selected_documentation = list
                     .read(cx)
@@ -544,6 +633,10 @@ impl Render for CompletionMenu {
                     .when(vertical_layout, |this| this.flex_col())
                     .child(
                         editor_popover("completion-menu", cx)
+                            .popover_style(cx)
+                            .text_sm()
+                            // Each virtual row includes the menu's inter-item gap.
+                            .pb_0p5()
                             .test_support()
                             .w(content_width.min(max_width))
                             .max_w(max_width)
@@ -552,8 +645,8 @@ impl Render for CompletionMenu {
                     )
                     .when_some(selected_documentation, |this, documentation| {
                         let mut doc = match documentation {
-                            lsp_types::Documentation::String(s) => s.clone(),
-                            lsp_types::Documentation::MarkupContent(mc) => mc.value.clone(),
+                            lsp_types::Documentation::String(s) => s,
+                            lsp_types::Documentation::MarkupContent(mc) => mc.value,
                         };
                         if vertical_layout {
                             doc = doc.split("\n").next().unwrap_or_default().to_string();
@@ -562,6 +655,8 @@ impl Render for CompletionMenu {
                         this.child(
                             div().child(
                                 editor_popover("completion-menu", cx)
+                                    .popover_style(cx)
+                                    .text_sm()
                                     .w(configured_max)
                                     .px_2()
                                     .child(render_markdown("doc", doc, window, cx)),
@@ -579,6 +674,8 @@ impl Render for CompletionMenu {
                     .into_any_element()
             },
         ))
+        .with_priority(gpui_base::POPUP_PRIORITY)
+        .extend_beyond_window()
         .into_any_element()
     }
 }
@@ -586,6 +683,20 @@ impl Render for CompletionMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_ranges_are_ordered_and_do_not_overlap() {
+        assert_eq!(
+            retained_highlight_ranges("flag", [2..3, 0..1]),
+            vec![0..1, 2..3]
+        );
+        assert_eq!(retained_highlight_ranges("flag", [0..3, 2..4]), vec![0..4]);
+        assert_eq!(
+            retained_highlight_ranges("flag", [0..1, 1..2, 5..9, 2..3]),
+            vec![0..3]
+        );
+        assert_eq!(retained_highlight_ranges("你", [0..1, 0..3]), vec![0..3]);
+    }
 
     #[test]
     fn width_measurement_is_bounded_and_keeps_long_candidates_anywhere_in_the_list() {

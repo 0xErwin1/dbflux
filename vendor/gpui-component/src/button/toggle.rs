@@ -1,3 +1,4 @@
+use gpui_base::LogicalStyledExt as _;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
@@ -8,7 +9,11 @@ use gpui::{
 use gpui_base::{Toggle as BaseToggle, ToggleGroup as BaseToggleGroup};
 use smallvec::{SmallVec, smallvec};
 
-use crate::{ActiveTheme, Disableable, Icon, Sizable, Size, StyledExt, tooltip::ComponentTooltip};
+use crate::{
+    ActiveTheme, Disableable, Icon, Sizable, Size, StyledExt,
+    styled::{FocusLine, focus_style, is_focus_visible},
+    tooltip::ComponentTooltip,
+};
 
 #[derive(Default, Copy, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ToggleVariant {
@@ -43,6 +48,8 @@ pub struct Toggle {
     children: SmallVec<[AnyElement; 1]>,
     on_click: Option<Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
     tooltip: ComponentTooltip,
+    /// The text of the first [`label`](Self::label), used as the accessible name.
+    label: Option<SharedString>,
 }
 
 impl Toggle {
@@ -65,6 +72,7 @@ impl Toggle {
             children: smallvec![],
             on_click: None,
             tooltip: ComponentTooltip::default(),
+            label: None,
         }
     }
 
@@ -85,6 +93,9 @@ impl Toggle {
     /// Add a label to the toggle.
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         let label: SharedString = label.into();
+        if self.label.is_none() {
+            self.label = Some(label.clone());
+        }
         self.children.push(label.into_any_element());
         self
     }
@@ -155,27 +166,44 @@ impl Styled for Toggle {
 }
 
 impl RenderOnce for Toggle {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let checked = self.checked;
         let disabled = self.disabled;
+        let focus_handle = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let focus_visible = is_focus_visible(&focus_handle, window);
+        let tooltip_text = self.tooltip.text.as_ref().map(|(text, _)| text.clone());
+        // The visible label names the toggle, as it does a Button. An
+        // icon-only toggle falls back to its tooltip; with a label, the
+        // tooltip describes it instead.
+        let (accessibility_label, description) = match self.label.clone() {
+            Some(label) => (Some(label), tooltip_text),
+            None => (tooltip_text, None),
+        };
         let hoverable = !disabled && !checked;
         let rounding = cx.theme().radius;
         let pressed_background = cx.theme().tokens.accent;
         let pressed_foreground = cx.theme().accent_foreground;
         let instance_style = self.style.clone();
+        let (border_corners, border_edges) =
+            super::logical_corners_edges(self.border_corners, self.border_edges, cx);
 
         BaseToggle::new(self.id)
+            .track_focus(&focus_handle)
             .pressed(checked)
             .disabled(disabled)
-            .when_some(
-                self.tooltip.text.as_ref().map(|(text, _)| text.clone()),
-                |this, label| this.accessibility_label(label),
-            )
+            .when_some(accessibility_label, |this, label| {
+                this.accessibility_label(label)
+            })
+            .when_some(description, |this, description| {
+                this.aria_description(description)
+            })
             .when_some(self.on_click, |this, on_click| {
                 this.on_change(move |next, _, window, cx| on_click(&next, window, cx))
             })
-            .flex()
-            .flex_row()
+            .flex_row_dir(cx)
             .line_height(relative(1.25))
             .items_center()
             .justify_center()
@@ -185,31 +213,30 @@ impl RenderOnce for Toggle {
                 Size::Large => this.min_w_9().h_9().px_3().text_base(),
                 _ => this.min_w_8().h_8().px_2().text_sm(),
             })
-            .when(self.border_corners.top_left, |this| {
-                this.rounded_tl(rounding)
-            })
-            .when(self.border_corners.top_right, |this| {
-                this.rounded_tr(rounding)
-            })
-            .when(self.border_corners.bottom_left, |this| {
-                this.rounded_bl(rounding)
-            })
-            .when(self.border_corners.bottom_right, |this| {
+            .when(border_corners.top_left, |this| this.rounded_tl(rounding))
+            .when(border_corners.top_right, |this| this.rounded_tr(rounding))
+            .when(border_corners.bottom_left, |this| this.rounded_bl(rounding))
+            .when(border_corners.bottom_right, |this| {
                 this.rounded_br(rounding)
             })
             .when(self.variant == ToggleVariant::Outline, |this| {
-                this.when(self.border_edges.left, |this| this.border_l_1())
-                    .when(self.border_edges.right, |this| this.border_r_1())
-                    .when(self.border_edges.top, |this| this.border_t_1())
-                    .when(self.border_edges.bottom, |this| this.border_b_1())
+                this.when(border_edges.left, |this| this.border_l_1())
+                    .when(border_edges.right, |this| this.border_r_1())
+                    .when(border_edges.top, |this| this.border_t_1())
+                    .when(border_edges.bottom, |this| this.border_b_1())
                     .border_color(cx.theme().border)
                     .bg(cx.theme().tokens.background)
             })
-            .when(hoverable, |this| {
-                this.hover(|this| {
-                    this.bg(cx.theme().tokens.accent)
-                        .text_color(cx.theme().accent_foreground)
-                })
+            // Always register the hover style: GPUI only refreshes the cached
+            // hover state while one is present. If a checked toggle skipped it,
+            // the stale state would paint its label in the hover color once
+            // something else unchecks it while the pointer rests elsewhere.
+            .hover(|this| {
+                if !hoverable {
+                    return this;
+                }
+                this.bg(cx.theme().tokens.accent)
+                    .text_color(cx.theme().accent_foreground)
             })
             .styles(|styles| {
                 styles.pressed(|style| {
@@ -221,6 +248,11 @@ impl RenderOnce for Toggle {
             })
             .refine_style(&self.style)
             .children(self.children)
+            // Keyboard focus must be visible on its own: in a segmented group
+            // the focused item is otherwise indistinguishable from the rest.
+            .when(focus_visible, |this| {
+                focus_style(this, FocusLine::Edge, window, cx)
+            })
             .map(|this| self.tooltip.apply(this))
     }
 }
@@ -234,6 +266,7 @@ pub struct ToggleGroup {
     variant: ToggleVariant,
     disabled: bool,
     segmented: bool,
+    single: bool,
     items: Vec<Toggle>,
     on_click: Option<Rc<dyn Fn(&Vec<bool>, &mut Window, &mut App) + 'static>>,
 }
@@ -248,6 +281,7 @@ impl ToggleGroup {
             variant: ToggleVariant::default(),
             disabled: false,
             segmented: false,
+            single: false,
             items: Vec::new(),
             on_click: None,
         }
@@ -268,6 +302,7 @@ impl ToggleGroup {
     /// Set the callback to be called when the toggle group changes.
     ///
     /// The `&Vec<bool>` parameter represents the new check state of each [`Toggle`] in the group.
+    /// In a [`single`](Self::single) group at most one of them is `true`.
     pub fn on_click(
         mut self,
         on_click: impl Fn(&Vec<bool>, &mut Window, &mut App) + 'static,
@@ -278,10 +313,22 @@ impl ToggleGroup {
 
     /// Render the group as a connected segmented control.
     ///
-    /// This keeps the existing multi-toggle behavior, but removes the default
-    /// gap and joins adjacent item borders into a single segmented outline.
+    /// This only changes the look: it removes the default gap and joins
+    /// adjacent item borders into a single segmented outline. Pair it with
+    /// [`single`](Self::single) for an exclusive choice.
     pub fn segmented(mut self) -> Self {
         self.segmented = true;
+        self
+    }
+
+    /// Let at most one item be checked at a time.
+    ///
+    /// A click on an unchecked item checks it and clears the others. A click
+    /// on the checked item clears it, so the group can also hold no selection.
+    /// The caller keeps at most one item `checked`; the group does not
+    /// reconcile a state in which several are.
+    pub fn single(mut self) -> Self {
+        self.single = true;
         self
     }
 }
@@ -314,8 +361,9 @@ impl Styled for ToggleGroup {
 }
 
 impl RenderOnce for ToggleGroup {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let disabled = self.disabled;
+        let single = self.single;
         let items_len = self.items.len();
         let checks = self
             .items
@@ -328,6 +376,7 @@ impl RenderOnce for ToggleGroup {
             .axis(Axis::Horizontal)
             .child(
                 crate::h_flex()
+                    .flex_row_dir(cx)
                     .items_center()
                     .when(!self.segmented, |this| this.gap_2())
                     .refine_style(&self.style)
@@ -398,8 +447,14 @@ impl RenderOnce for ToggleGroup {
                         let Some(ix) = clicked_index.take() else {
                             return;
                         };
-                        let mut next = checks.clone();
-                        next[ix] = !next[ix];
+                        // A single group clears every other item; clicking its
+                        // checked item still flips that one off.
+                        let mut next = if single {
+                            vec![false; checks.len()]
+                        } else {
+                            checks.clone()
+                        };
+                        next[ix] = !checks[ix];
                         on_click(&next, window, cx);
                     })
                 },
@@ -410,10 +465,10 @@ impl RenderOnce for ToggleGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{IconName, h_flex};
+    use crate::{IconName, Theme, h_flex};
     use gpui::{
-        Context, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Render,
-        StatefulInteractiveElement, TestAppContext, VisualTestContext, point, px,
+        Context, Hsla, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Render,
+        StatefulInteractiveElement, TestAppContext, VisualTestContext, div, point, px,
     };
     use std::cell::{Cell, RefCell};
 
@@ -467,7 +522,8 @@ mod tests {
     }
 
     fn activate_key(cx: &mut VisualTestContext, key: &str) {
-        let keystroke = Keystroke::parse(key).unwrap();
+        let keystroke =
+            cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
         cx.simulate_event(KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,
@@ -581,6 +637,221 @@ mod tests {
         assert!(changes.borrow().is_empty());
     }
 
+    /// Three 60 px items with no gap, so the pointer reaches each of them at
+    /// a known x: the first is checked.
+    struct SelectionHarness {
+        single: bool,
+        changes: Rc<RefCell<Vec<Vec<bool>>>>,
+    }
+
+    impl Render for SelectionHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let changes = self.changes.clone();
+            ToggleGroup::new("selection")
+                .segmented()
+                .when(self.single, ToggleGroup::single)
+                .child(Toggle::new("one").label("One").w(px(60.)).checked(true))
+                .child(Toggle::new("two").label("Two").w(px(60.)))
+                .child(Toggle::new("three").label("Three").w(px(60.)))
+                .on_click(move |next, _, _| changes.borrow_mut().push(next.clone()))
+        }
+    }
+
+    fn selection_harness(
+        cx: &mut TestAppContext,
+        single: bool,
+    ) -> (&mut VisualTestContext, Rc<RefCell<Vec<Vec<bool>>>>) {
+        cx.update(crate::init);
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let changes = changes.clone();
+            move |_, _| SelectionHarness { single, changes }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (cx, changes)
+    }
+
+    #[gpui::test]
+    fn single_toggle_group_moves_the_check_to_the_clicked_item(cx: &mut TestAppContext) {
+        let (cx, changes) = selection_harness(cx, true);
+        cx.simulate_click(point(px(90.), px(16.)), Modifiers::default());
+        assert_eq!(changes.borrow().as_slice(), &[vec![false, true, false]]);
+    }
+
+    #[gpui::test]
+    fn single_toggle_group_clears_the_checked_item_when_it_is_clicked(cx: &mut TestAppContext) {
+        let (cx, changes) = selection_harness(cx, true);
+        cx.simulate_click(point(px(30.), px(16.)), Modifiers::default());
+        assert_eq!(changes.borrow().as_slice(), &[vec![false, false, false]]);
+    }
+
+    #[gpui::test]
+    fn multi_toggle_group_keeps_the_other_checked_items(cx: &mut TestAppContext) {
+        let (cx, changes) = selection_harness(cx, false);
+        cx.simulate_click(point(px(90.), px(16.)), Modifiers::default());
+        assert_eq!(changes.borrow().as_slice(), &[vec![true, true, false]]);
+    }
+
+    /// Records the text color the toggle hands down to its content.
+    #[derive(IntoElement)]
+    struct ContentColor(Rc<Cell<Option<Hsla>>>);
+
+    impl RenderOnce for ContentColor {
+        fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+            self.0.set(Some(window.text_style().color));
+            div().w(px(40.)).h(px(16.))
+        }
+    }
+
+    /// A single group of two 60 px items that owns its selection; the first
+    /// item reports the text color it passes to its content.
+    struct ContentColorHarness {
+        checked: Option<usize>,
+        color: Rc<Cell<Option<Hsla>>>,
+    }
+
+    impl Render for ContentColorHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ToggleGroup::new("selection")
+                .segmented()
+                .single()
+                .child(
+                    Toggle::new("one")
+                        .w(px(60.))
+                        .checked(self.checked == Some(0))
+                        .child(ContentColor(self.color.clone())),
+                )
+                .child(
+                    Toggle::new("two")
+                        .label("Two")
+                        .w(px(60.))
+                        .checked(self.checked == Some(1)),
+                )
+                .on_click(cx.listener(|this, next: &Vec<bool>, _, cx| {
+                    this.checked = next.iter().position(|checked| *checked);
+                    cx.notify();
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn an_item_unchecked_from_elsewhere_drops_its_hover_color(cx: &mut TestAppContext) {
+        let (foreground, accent_foreground) = cx.update(|cx| {
+            crate::init(cx);
+            let theme = Theme::global_mut(cx);
+            theme.foreground = gpui::black();
+            theme.accent_foreground = gpui::white();
+            (theme.foreground, theme.accent_foreground)
+        });
+        let color = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let color = color.clone();
+            move |_, _| ContentColorHarness {
+                checked: None,
+                color,
+            }
+        });
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        // The pointer starts at the window origin, over the first item; GPUI
+        // Fast notes that hover when it paints, so rest it below the group.
+        cx.simulate_mouse_move(point(px(30.), px(100.)), None, Modifiers::default());
+        draw(cx);
+        assert_eq!(color.get(), Some(foreground));
+
+        // Hover the first item and check it, then rest the pointer on the second.
+        cx.simulate_mouse_move(point(px(30.), px(16.)), None, Modifiers::default());
+        draw(cx);
+        assert_eq!(color.get(), Some(accent_foreground));
+        cx.simulate_click(point(px(30.), px(16.)), Modifiers::default());
+        draw(cx);
+        assert_eq!(color.get(), Some(accent_foreground));
+        cx.simulate_mouse_move(point(px(90.), px(16.)), None, Modifiers::default());
+        draw(cx);
+        assert_eq!(color.get(), Some(accent_foreground));
+
+        // Checking the second item unchecks the first while the pointer is
+        // elsewhere, so its content goes back to the plain foreground.
+        cx.simulate_click(point(px(90.), px(16.)), Modifiers::default());
+        draw(cx);
+        assert_eq!(color.get(), Some(foreground));
+    }
+
+    #[cfg(feature = "test-support")]
+    struct NamingHarness;
+
+    #[cfg(feature = "test-support")]
+    impl Render for NamingHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            ToggleGroup::new("names")
+                .segmented()
+                .child(Toggle::new("labelled").label("Bold"))
+                .child(
+                    Toggle::new("described")
+                        .label("Italic")
+                        .tooltip("Italic (Ctrl+I)"),
+                )
+                .child(
+                    Toggle::new("icon-only")
+                        .icon(IconName::Check)
+                        .tooltip("Underline"),
+                )
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn the_label_names_the_toggle_and_the_tooltip_falls_back(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, _| NamingHarness);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, _| {
+            let find = |id: &'static str| {
+                gpui_base::test_support::find(window, &[], &ElementId::from(id))
+                    .expect("the toggle is observed")
+            };
+            assert_eq!(find("labelled").label(), Some("Bold"));
+            let described = find("described");
+            assert_eq!(described.label(), Some("Italic"));
+            assert_eq!(described.description(), Some("Italic (Ctrl+I)"));
+            assert_eq!(find("icon-only").label(), Some("Underline"));
+        });
+    }
+
+    struct FocusHarness;
+
+    impl Render for FocusHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            ToggleGroup::new("focus")
+                .segmented()
+                .child(Toggle::new("one").label("One").w(px(60.)))
+                .child(Toggle::new("two").label("Two").w(px(60.)))
+        }
+    }
+
+    #[gpui::test]
+    fn keyboard_focus_in_a_group_draws_a_focus_line(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, _| FocusHarness);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("focus-ring").is_none());
+
+        // Pointer-style focus draws nothing, as with Button.
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("focus-ring").is_none());
+
+        // Keyboard focus draws the line on the focused item only.
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let ring = cx
+            .debug_bounds("focus-ring")
+            .expect("a keyboard-focused toggle must show focus");
+        // The ring surrounds the second item only (it may sit just outside it).
+        assert!(ring.origin.x > px(50.), "{ring:?}");
+        assert!(ring.size.width < px(80.), "{ring:?}");
+    }
+
     #[test]
     fn instance_style_remains_the_final_visual_override() {
         let toggle = Toggle::new("styled").checked(true).opacity(0.37);
@@ -615,6 +886,7 @@ mod tests {
             .outline()
             .large()
             .segmented()
+            .single()
             .disabled(false)
             .on_click(|_, _, _| {});
 
@@ -622,6 +894,7 @@ mod tests {
         assert_eq!(group.variant, ToggleVariant::Outline);
         assert_eq!(group.size, Size::Large);
         assert!(group.segmented);
+        assert!(group.single);
         assert!(!group.disabled);
         assert!(group.on_click.is_some());
     }
