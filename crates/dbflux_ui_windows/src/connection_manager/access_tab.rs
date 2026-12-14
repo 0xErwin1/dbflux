@@ -1,4 +1,6 @@
+use super::ssh_test::HostKeyAction;
 use crate::settings::layout;
+use crate::ssh_host_key_banner::{changed_host_key_banner, unknown_host_key_banner};
 use crate::ssh_host_picker::SshPickerStatus;
 use crate::ssh_shared::SshAuthSelection;
 use dbflux_components::controls::Checkbox;
@@ -619,6 +621,7 @@ impl ConnectionManagerWindow {
     }
 
     pub(super) fn render_ssh_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.drop_stale_ssh_host_key_banner(cx);
         let ssh_enabled = self.access.ssh_enabled;
         let ssh_auth_method = self.access.ssh_auth_method;
         let keyring_available = self.app_state.read(cx).secret_store_available();
@@ -943,7 +946,10 @@ impl ConnectionManagerWindow {
                 cx,
             );
 
+            let host_key_banner = self.render_ssh_host_key_banner(show_focus, focus, cx);
+
             let status_el: Option<AnyElement> = match ssh_test_status {
+                _ if host_key_banner.is_some() => None,
                 TestStatus::None => None,
                 TestStatus::Testing => {
                     Some(Text::caption(dbflux_i18n::t!("access.testing_ssh")).into_any_element())
@@ -1001,6 +1007,7 @@ impl ConnectionManagerWindow {
                             .when_some(save_tunnel_button, |d, btn| d.child(btn)),
                     )
                     .when_some(status_el, |d, el| d.child(el))
+                    .when_some(host_key_banner, |d, el| d.child(el))
                     .into_any_element(),
             )
         } else {
@@ -1048,6 +1055,53 @@ impl ConnectionManagerWindow {
         }
 
         sections
+    }
+
+    /// The approved host-key banner under Test SSH: Trust this host for an
+    /// unknown host, Open Settings (no trust action) for a changed key.
+    fn render_ssh_host_key_banner(
+        &self,
+        show_focus: bool,
+        focus: FormFocus,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let banner = self.visible_ssh_host_key_banner(cx)?.clone();
+
+        let element = match banner.action() {
+            HostKeyAction::Trust => {
+                let trust = Button::new(
+                    "trust-ssh-host-key",
+                    dbflux_i18n::t!("settings.ssh_tunnels.host_key.trust"),
+                )
+                .primary()
+                .icon(AppIcon::Check)
+                .focused(show_focus && focus == FormFocus::SshTrustHost)
+                .disabled(self.ssh_test_status == TestStatus::Testing)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.form_focus = FormFocus::SshTrustHost;
+                    this.trust_ssh_host_key(cx);
+                }));
+
+                unknown_host_key_banner(&banner.refusal, trust, cx)
+            }
+            HostKeyAction::OpenSettings => {
+                let open_settings = Button::new(
+                    "open-ssh-host-keys",
+                    dbflux_i18n::t!("settings.ssh_tunnels.host_key.open_settings"),
+                )
+                .secondary()
+                .icon(AppIcon::ExternalLink)
+                .focused(show_focus && focus == FormFocus::SshOpenHostKeys)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.form_focus = FormFocus::SshOpenHostKeys;
+                    this.open_ssh_host_keys_settings(cx);
+                }));
+
+                changed_host_key_banner(&banner.refusal, Some(open_settings.into_any_element()), cx)
+            }
+        };
+
+        Some(div().mt_2().child(element).into_any_element())
     }
 
     fn render_ssh_auth_selector(
