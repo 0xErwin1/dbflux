@@ -81,7 +81,7 @@ struct DaemonFixture {
     socket_path: PathBuf,
     runtime: Arc<RwLock<McpRuntime>>,
     server: DaemonServer,
-    _accept_loop: tokio::task::JoinHandle<()>,
+    accept_loop: tokio::task::JoinHandle<()>,
 }
 
 impl DaemonFixture {
@@ -115,12 +115,20 @@ impl DaemonFixture {
             socket_path,
             runtime,
             server: accepted_by,
-            _accept_loop: accept_loop,
+            accept_loop,
         }
     }
 
     fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Stops the daemon the way its owner does: the accept loop is dropped, then
+    /// `shutdown` writes what the refusal allowance still holds and drains the
+    /// audit queue, so what the audit log shows afterwards is what the stop wrote.
+    async fn stop_accepting(&self) {
+        self.accept_loop.abort();
+        self.server.shutdown(Duration::from_secs(10)).await;
     }
 
     fn scratch(&self) -> &ScratchDirectory {
@@ -203,6 +211,11 @@ fn client_info(name: &str) -> ClientInfo {
 /// its peer has spoken, so a silent connection is not yet counted against any cap
 /// or idle timeout. The byte is a space, the start of a frame that never ends.
 async fn is_closed_without_an_answer(socket_path: &Path) -> bool {
+    is_closed_within(socket_path, Duration::from_secs(5)).await
+}
+
+/// [`is_closed_without_an_answer`] with the deadline the closure must meet.
+async fn is_closed_within(socket_path: &Path, deadline: Duration) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::net::UnixStream::connect(socket_path)
@@ -212,7 +225,7 @@ async fn is_closed_without_an_answer(socket_path: &Path) -> bool {
         // The daemon had already closed the connection, which is the answer.
         return true;
     }
-    let read = tokio::time::timeout(Duration::from_secs(5), async {
+    let read = tokio::time::timeout(deadline, async {
         let mut buffer = [0u8; 64];
         stream.read(&mut buffer).await
     })
@@ -423,22 +436,28 @@ async fn per_peer_refusal_rows(fixture: &DaemonFixture) -> usize {
         .count()
 }
 
-/// Flushes the refusal allowance until the aggregated rows add up to `expected`
-/// suppressed refusals, or the deadline passes, and returns the total.
+/// The refusals the aggregated rows say were suppressed, from the audit log only.
+async fn suppressed_total(fixture: &DaemonFixture) -> usize {
+    fixture
+        .audit_events()
+        .await
+        .iter()
+        .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
+        .filter_map(|event| event.summary.as_deref())
+        .filter_map(|summary| summary.strip_prefix("Suppressed "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter_map(|count| count.parse::<usize>().ok())
+        .sum()
+}
+
+/// Flushes the refusal allowance explicitly until the aggregated rows add up to
+/// `expected` suppressed refusals, or the deadline passes, and returns the total.
+/// The shutdown path has its own test; this one is about the allowance.
 async fn wait_for_suppressed_total(fixture: &DaemonFixture, expected: usize) -> usize {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         fixture.server.flush_refusals(fixture.socket_path()).await;
-        let total: usize = fixture
-            .audit_events()
-            .await
-            .iter()
-            .filter(|event| event.error_code.as_deref() == Some("peer_not_authorized"))
-            .filter_map(|event| event.summary.as_deref())
-            .filter_map(|summary| summary.strip_prefix("Suppressed "))
-            .filter_map(|rest| rest.split_whitespace().next())
-            .filter_map(|count| count.parse::<usize>().ok())
-            .sum();
+        let total = suppressed_total(fixture).await;
         if total >= expected || tokio::time::Instant::now() >= deadline {
             return total;
         }
@@ -484,14 +503,15 @@ async fn stopping_the_accept_loop_reports_the_refusals_it_suppressed() {
     for _ in 0..8 {
         assert!(is_closed_without_an_answer(fixture.socket_path()).await);
     }
+    // Nothing flushes the allowance but the stop itself.
+    fixture.stop_accepting().await;
     assert_eq!(
-        wait_for_refusal_rows(&fixture, 5).await,
-        5,
-        "the allowance wrote five rows"
+        refusal_rows(&fixture).await,
+        5 + 1,
+        "the allowance wrote five rows and the stop wrote the aggregate"
     );
-
     assert_eq!(
-        wait_for_suppressed_total(&fixture, 3).await,
+        suppressed_total(&fixture).await,
         3,
         "the three refusals past the allowance reach the log"
     );
@@ -612,8 +632,11 @@ async fn an_idle_connection_is_closed_after_the_idle_timeout() {
         identities_for(uid, AGENT),
     )
     .await;
+    // Far below the five-second first-byte wait the daemon gives a peer that has
+    // not spoken, and well above the 200 ms timeout: only the idle timeout can
+    // close this connection inside it.
     assert!(
-        is_closed_without_an_answer(impatient.socket_path()).await,
+        is_closed_within(impatient.socket_path(), Duration::from_secs(2)).await,
         "a silent connection past the idle timeout must be closed"
     );
 }

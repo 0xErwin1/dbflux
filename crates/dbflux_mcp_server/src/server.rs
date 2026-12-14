@@ -2830,6 +2830,15 @@ mod tests {
         std::path::PathBuf::from(name)
     }
 
+    /// The pids the hook children of `trace` recorded so far.
+    fn recorded_hook_pids(trace: &std::path::Path) -> Vec<u32> {
+        std::fs::read_to_string(hook_pid_file(trace))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }
+
     fn process_is_running(pid: u32) -> bool {
         std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
@@ -2845,11 +2854,7 @@ mod tests {
     async fn wait_for_hook_processes_to_stop(trace: &std::path::Path) {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let pids: Vec<u32> = std::fs::read_to_string(hook_pid_file(trace))
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|line| line.trim().parse().ok())
-                .collect();
+            let pids = recorded_hook_pids(trace);
             // A child stopped before its test body ran never recorded a pid, and
             // is as stopped as one that did.
             if !pids.iter().any(|pid| process_is_running(*pid)) {
@@ -3683,6 +3688,14 @@ mod tests {
             "DBFLUX_MCP_HOOK_TEST_SLEEP_MS".to_string(),
             "1200".to_string(),
         );
+        // The child prints this after it recorded its pid, and the pipeline waits
+        // for it: the later hook can only fail once the child is observable, so
+        // the stop below is the stop of a process that is known to have started.
+        detached_hook.ready_signal = Some("HOOK_READY".to_string());
+        detached_hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_READY_SIGNAL".to_string(),
+            "HOOK_READY".to_string(),
+        );
         let mut hooks = ConnectionHooks::default();
         hooks.post_connect.push(detached_hook);
         hooks
@@ -3699,6 +3712,10 @@ mod tests {
             .expect("the later PostConnect hook must fail");
         assert!(error.contains("Post-connect hook #2 failed"));
         assert_eq!(driver.invocations().len(), 1);
+        assert!(
+            !recorded_hook_pids(&trace).is_empty(),
+            "the detached child had started before the later hook failed"
+        );
         wait_for_hook_processes_to_stop(&trace).await;
 
         let events = std::fs::read_to_string(trace).expect("hook events");
