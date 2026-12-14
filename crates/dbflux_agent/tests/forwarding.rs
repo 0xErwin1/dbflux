@@ -514,37 +514,31 @@ fn create_fifo(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Needs a root-owned unix socket on the host, which a test cannot create without
+/// being root. It is `#[ignore]`d so every run reports it as skipped; the decision
+/// itself is covered without a host fixture by
+/// `verify::tests::a_daemon_owned_by_root_is_refused_unless_development_allows_it`.
+/// Run it where D-Bus is present with `cargo nextest run --run-ignored only`; when
+/// the socket is missing it then fails instead of passing silently.
 #[test]
+#[ignore = "needs a root-owned socket at /run/dbus/system_bus_socket on the host"]
 fn a_socket_owned_by_root_is_refused_without_dev() {
-    let root_socket = std::path::Path::new("/run/dbus/system_bus_socket");
-    let Ok(metadata) = std::fs::symlink_metadata(root_socket) else {
-        eprintln!(
-            "skipped: {} does not exist on this host",
-            root_socket.display()
-        );
-        return;
-    };
-    if !{
-        use std::os::unix::fs::FileTypeExt;
-        metadata.file_type().is_socket()
-    } {
-        eprintln!(
-            "skipped: {} is not a unix socket on this host",
-            root_socket.display()
-        );
-        return;
-    }
-    let owner = {
-        use std::os::unix::fs::MetadataExt;
-        metadata.uid()
-    };
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    if owner != 0 {
-        eprintln!(
-            "skipped: the socket is owned by uid {owner}, not root, so it cannot show the root refusal"
-        );
-        return;
-    }
+    let root_socket = std::path::Path::new("/run/dbus/system_bus_socket");
+    let metadata = std::fs::symlink_metadata(root_socket)
+        .expect("this test needs the host's D-Bus system socket");
+    assert!(
+        metadata.file_type().is_socket(),
+        "{} must be a unix socket",
+        root_socket.display()
+    );
+    assert_eq!(
+        metadata.uid(),
+        0,
+        "{} must be owned by root to show the root refusal",
+        root_socket.display()
+    );
 
     let output = Command::new(agent_binary())
         .arg("--socket")
@@ -598,4 +592,74 @@ fn an_answer_written_before_the_client_is_done_reaches_stdout_within_a_second() 
     drop(stdin);
     let status = wait_for_exit(&mut child);
     assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn a_daemon_that_closes_before_any_reply_is_reported_and_exits_non_zero() {
+    let scratch = ScratchDir::new("closed-silent");
+    let socket = scratch.socket_path();
+    let listener = UnixListener::bind(&socket).expect("bind the stand-in agent socket");
+    let closer = std::thread::spawn(move || {
+        // Accepts and closes without a byte, as the daemon does with a client that
+        // stayed silent past its first-byte deadline.
+        listener.accept().map(|(stream, _address)| drop(stream))
+    });
+
+    let mut child = spawn_agent(&socket, &["--dev"]);
+    let status = wait_for_exit(&mut child);
+    closer
+        .join()
+        .expect("the stand-in thread")
+        .expect("the stand-in accepts");
+
+    assert_eq!(status.code(), Some(1), "no reply at all is a refusal");
+    let stderr = stderr_of(child);
+    assert!(
+        stderr.contains("closed the connection before replying"),
+        "the message says what happened: {stderr}"
+    );
+}
+
+/// The consumer of stdout hanging up is the local end of the session, not the
+/// daemon closing it: the daemon did reply, so the exit stays clean.
+#[test]
+fn a_closed_stdout_before_the_first_reply_is_a_clean_end_not_a_daemon_close() {
+    let scratch = ScratchDir::new("stdout-closed");
+    let socket = scratch.socket_path();
+    let listener = UnixListener::bind(&socket).expect("bind the stand-in agent socket");
+    let (connected, accepted) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let daemon = std::thread::spawn(move || {
+        let (mut stream, _address) = listener.accept().expect("accept the forwarder");
+        connected.send(()).expect("report the connection");
+        released.recv().expect("wait until stdout is closed");
+        stream
+            .write_all(b"the-daemon-did-reply\n")
+            .expect("the daemon writes its reply");
+        let mut buffer = [0u8; 64];
+        while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+    });
+
+    let mut child = spawn_agent(&socket, &["--dev"]);
+    let stdin = child.stdin.take().expect("the forwarder's stdin");
+    accepted
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the forwarder connects");
+    drop(child.stdout.take());
+    release.send(()).expect("let the daemon reply");
+
+    let status = wait_for_exit(&mut child);
+    drop(stdin);
+    daemon.join().expect("the stand-in daemon thread");
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "a reader that closed stdout ended the session locally"
+    );
+    let stderr = stderr_of(child);
+    assert!(
+        !stderr.contains("closed the connection before replying"),
+        "the daemon did reply, so it must not be blamed: {stderr}"
+    );
 }

@@ -1,8 +1,9 @@
 //! The daemon's agent socket: MCP served to peers the kernel identified (C2', C3, C11).
 //!
 //! Daemon mode is one long-lived process that owns its `dbflux.db` and serves
-//! agents over a filesystem socket. Two things therefore live here instead of in
-//! the stdio entry point:
+//! agents over a filesystem socket; an agent's SSH key runs `dbflux-agent` as its
+//! forced command, which forwards to that socket. Two things therefore live here
+//! instead of in the stdio entry point:
 //!
 //! - Identity. The client id of a connection is `UidIdentityMap`'s answer for the
 //!   peer uid the kernel reported, and nothing else. A client that names itself
@@ -16,28 +17,32 @@
 //! the daemon's single [`ServerState`], so the policy engine, the pending
 //! execution store and the audit trail are the daemon's own `dbflux.db` (C3).
 
+mod accept_policy;
+mod audit;
+mod audit_actions;
+mod audit_queue;
+mod connections;
+mod first_byte;
 mod frame;
 mod idle;
 mod limits;
+mod lines;
 mod refusals;
+mod request_rate;
 mod shutdown;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use dbflux_core::observability::EventOrigin;
-use dbflux_core::observability::EventSink;
-use dbflux_core::observability::actions;
-use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use rmcp::ServiceExt;
 
 use dbflux_ipc::daemon_socket::{
-    AcceptOutcome, DaemonListener, DaemonSocketError, PeerPolicy, PeerRefusal, UidIdentityMap,
+    AcceptOutcome, DaemonListener, DaemonSocketError, PeerPolicy, UidIdentityMap,
 };
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
@@ -48,221 +53,60 @@ use crate::state::ServerState;
 pub use idle::{IdleDeadline, IdleTimeout};
 pub use limits::ConnectionBudget;
 
-use refusals::{RefusalAudit, RefusalRecord, RefusalWindowClosed, SuppressedRefusals};
-
+use accept_policy::{AcceptFailureMonitor, AcceptStep, TransientAccept, accept_step};
+use audit_queue::{AUDIT_DRAIN_BOUND, AuditQueue, CloseOnDrop};
+use connections::ConnectionTasks;
+use first_byte::{FIRST_BYTE_WAIT, FirstByte, MAX_PENDING_PER_UID, Replay, await_first_bytes};
 use frame::FrameLimit;
+use refusals::{RefusalAudit, RefusalRecord};
+use request_rate::{
+    ConnectionBridge, DEFAULT_REQUEST_BURST, DEFAULT_REQUEST_REFILL_PER_SECOND, PeerScope,
+    RequestRates, forward_inbound, forward_outbound, refusal_channel,
+};
 
-/// How long the accept loop waits after the first transient accept failure before
-/// trying again. Short enough that a connection arriving in the meantime is not
-/// lost for long, long enough that a persistent `EMFILE` does not spin.
-pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
-
-/// The longest the accept loop waits between retries. A resource exhaustion that
-/// lasts must not turn into a tight loop.
-pub(crate) const ACCEPT_MAX_BACKOFF: Duration = Duration::from_secs(5);
-
-/// How many consecutive transient accept failures the loop tolerates before it
-/// writes one audit row: fifty retries at the base delay is about five seconds of a
-/// daemon that accepts nothing, which an operator must be able to see.
-pub(crate) const ACCEPT_ESCALATION_THRESHOLD: usize = 50;
-
-/// How long the daemon waits for one audit row to be written.
-///
-/// The storage layer's own busy timeout is five seconds, so a row that can be
-/// written resolves within this bound; a database wedged longer than that must
-/// not hold the accept loop, the signal select or the shutdown with it.
-pub(crate) const AUDIT_WRITE_BOUND: Duration = Duration::from_secs(6);
-
-/// The tasks serving accepted connections (C3, C11).
-///
-/// A daemon's connections live until their peer leaves, so nothing ends them when
-/// the daemon decides to stop: they are aborted here, before the client state they
-/// may still be using is torn down. A task that already ended is forgotten when the
-/// next one is remembered, so the registry stays the size of the live connections.
-#[derive(Default)]
-struct ConnectionTasks {
-    handles: StdMutex<Vec<JoinHandle<()>>>,
-}
-
-impl ConnectionTasks {
-    /// Keeps a connection's task, dropping the handles of connections that ended.
-    fn remember(&self, handle: JoinHandle<()>) {
-        let mut handles = match self.handles.lock() {
-            Ok(handles) => handles,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        handles.retain(|existing| !existing.is_finished());
-        handles.push(handle);
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        let handles = match self.handles.lock() {
-            Ok(handles) => handles,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        handles.len()
-    }
-
-    /// Aborts every connection, then waits for each one, bounded.
-    async fn stop_all(&self, timeout: Duration) -> Vec<String> {
-        let handles: Vec<JoinHandle<()>> = {
-            let mut handles = match self.handles.lock() {
-                Ok(handles) => handles,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            std::mem::take(&mut *handles)
-        };
-
-        for handle in &handles {
-            handle.abort();
-        }
-
-        let deadline = Instant::now() + timeout;
-        let mut errors = Vec::new();
-        for (index, handle) in handles.into_iter().enumerate() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(remaining, handle).await {
-                Ok(Ok(())) => {}
-                // Aborting is how a connection is stopped, so a task that ends as
-                // cancelled is the expected outcome.
-                Ok(Err(join_error)) if join_error.is_cancelled() => {}
-                Ok(Err(join_error)) => errors.push(format!(
-                    "connection {index} failed while it was being stopped: {join_error}"
-                )),
-                Err(_) => errors.push(format!(
-                    "connection {index} did not stop within {}ms",
-                    timeout.as_millis()
-                )),
-            }
-        }
-        errors
-    }
-}
-
-/// What one transient accept failure asks of the loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TransientAccept {
-    /// How long to wait before accepting again.
-    pub backoff: Duration,
-    /// Whether this failure is the one to report.
-    pub report: bool,
-}
-
-/// Counts consecutive transient accept failures, so the loop backs off further the
-/// longer it fails and reports the exhaustion once.
-#[derive(Debug, Default)]
-pub(crate) struct AcceptFailureMonitor {
-    consecutive: usize,
-    reported: bool,
-}
-
-impl AcceptFailureMonitor {
-    /// Records one transient failure: the backoff to wait and whether it is the one
-    /// this run must report.
-    pub(crate) fn after_transient(&mut self) -> TransientAccept {
-        self.consecutive = self.consecutive.saturating_add(1);
-        let report = self.consecutive == ACCEPT_ESCALATION_THRESHOLD && !self.reported;
-        if report {
-            self.reported = true;
-        }
-        TransientAccept {
-            backoff: backoff_after(self.consecutive),
-            report,
-        }
-    }
-
-    /// A peer arrived: the listener works, so the next failure starts over.
-    pub(crate) fn after_accept(&mut self) {
-        self.consecutive = 0;
-        self.reported = false;
-    }
-}
-
-/// The backoff after `consecutive` transient failures: the base delay, doubled per
-/// failure, capped.
-fn backoff_after(consecutive: usize) -> Duration {
-    let doublings = u32::try_from(consecutive.saturating_sub(1))
-        .unwrap_or(u32::MAX)
-        .min(6);
-    let millis = ACCEPT_BACKOFF
-        .as_millis()
-        .saturating_mul(1u128 << doublings)
-        .min(ACCEPT_MAX_BACKOFF.as_millis());
-    Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
-}
-
-/// What the escalation row says: how long the socket has failed and how far the
-/// loop backs off, which is what an operator needs to act on it.
-fn accept_escalation_summary(errno: Option<i32>) -> String {
-    format!(
-        "The agent socket has failed to accept for {ACCEPT_ESCALATION_THRESHOLD} consecutive \
-         attempts ({}); the daemon is still running and backing off to {ACCEPT_MAX_BACKOFF:?}",
-        errno_text(errno)
-    )
-}
-
-/// The errno of a failed accept, said the way an operator reads it: `errno 24`,
-/// not `Some(24)`.
-fn errno_text(errno: Option<i32>) -> String {
-    match errno {
-        Some(code) => format!("errno {code}"),
-        None => "no errno".to_string(),
-    }
-}
-
-/// The summary of the aggregated refusal row: the count and the window it covers.
-pub(crate) fn suppressed_refusal_summary(
-    peer_uid: u32,
-    socket_path: &Path,
-    closed: &RefusalWindowClosed,
-) -> String {
-    format!(
-        "Suppressed {} further agent connection refusals from uid {peer_uid} on {} between {} and \
-         {}",
-        closed.suppressed,
-        socket_path.display(),
-        window_timestamp(closed.opened_at),
-        window_timestamp(closed.closed_at)
-    )
-}
-
-fn window_timestamp(at: std::time::SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
-
-/// What the accept loop does after `accept` failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AcceptStep {
-    /// The failure is transient: back off and accept again. How long to wait is
-    /// the loop's own business: [`AcceptFailureMonitor`] grows the delay while the
-    /// listener keeps failing.
-    Retry,
-    /// The failure says the listener is unusable: stop with the error.
-    Stop,
-}
-
-/// Decides whether a failed accept is retried or ends the accept loop (C11).
-///
-/// The kernel reports a connection aborted between the handshake and the accept,
-/// an interrupted call, and exhausted descriptors, buffers or memory as transient
-/// `accept` failures: they say nothing about the listener itself, so ending the
-/// daemon over one would be a self-inflicted outage. Everything else — a closed
-/// listener, a descriptor that is not a socket, a permission the kernel denies —
-/// is permanent and stops the loop with the error.
-pub(crate) fn accept_step(error: &DaemonSocketError) -> AcceptStep {
-    if error.is_transient_accept() {
-        AcceptStep::Retry
-    } else {
-        AcceptStep::Stop
-    }
-}
+#[cfg(test)]
+use accept_policy::{
+    ACCEPT_BACKOFF, ACCEPT_ESCALATION_THRESHOLD, ACCEPT_MAX_BACKOFF, accept_escalation_summary,
+    backoff_after, errno_text,
+};
+#[cfg(test)]
+use audit::suppressed_refusal_summary;
 
 /// The caps and timeouts the daemon applies to agent connections (C11).
+///
+/// # The idle timeout is per connection, not per call
+///
+/// One deadline covers both directions of a connection and moves on every byte
+/// read or written. A tool call that takes longer than `idle_timeout` to answer
+/// leaves the connection silent, so the daemon ends that session when the
+/// timeout passes. The agent's database sessions are still there, but the call in
+/// flight is lost, and `dbflux-agent` (the forced command) does not reconnect once
+/// it has started forwarding: the MCP client starts a new agent connection. Set it above the slowest call an agent is expected to wait for.
+///
+/// # The request rate is per uid, across connections
+///
+/// Every frame a peer sends takes one token from its uid's bucket: a burst of 100
+/// frames (`DEFAULT_REQUEST_BURST`) that refills at 50 frames per second
+/// (`DEFAULT_REQUEST_REFILL_PER_SECOND`). The bucket outlives connections, so
+/// reconnecting does not refill it. A request over the rate is answered with a
+/// JSON-RPC error (`-32600`, `error.data.code` = `rate_limited`) and never reaches
+/// the MCP server; the connection stays open. Each refusal is audited as
+/// `request_rate_limited` under the refusal audit's per-uid row allowance.
+/// [`DaemonLimits::with_request_rate`] changes both numbers.
+///
+/// # The connection cap counts speaking peers
+///
+/// A per-uid slot is taken when the peer sends its first byte, within
+/// five seconds (`FIRST_BYTE_WAIT`); a peer that closes or stays silent never takes
+/// one. Until then the connection is pending, and a uid may have at most 8 of them
+/// (`MAX_PENDING_PER_UID`): a ninth is closed at accept, so silent connections
+/// cannot exhaust descriptors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonLimits {
     max_connections_per_uid: usize,
     idle_timeout: Duration,
+    request_burst: u32,
+    request_refill_per_second: u32,
 }
 
 impl DaemonLimits {
@@ -272,7 +116,24 @@ impl DaemonLimits {
         Self {
             max_connections_per_uid,
             idle_timeout,
+            request_burst: DEFAULT_REQUEST_BURST,
+            request_refill_per_second: DEFAULT_REQUEST_REFILL_PER_SECOND,
         }
+    }
+
+    /// Replaces the request-rate bucket every peer uid gets (see the struct docs).
+    pub fn with_request_rate(mut self, burst: u32, refill_per_second: u32) -> Self {
+        self.request_burst = burst;
+        self.request_refill_per_second = refill_per_second;
+        self
+    }
+
+    pub fn request_burst(&self) -> u32 {
+        self.request_burst
+    }
+
+    pub fn request_refill_per_second(&self) -> u32 {
+        self.request_refill_per_second
     }
 
     pub fn max_connections_per_uid(&self) -> usize {
@@ -333,11 +194,29 @@ pub struct DaemonServer {
     /// The tasks serving accepted connections, so a shutdown can stop them before
     /// it tears down what they are still using.
     connections: Arc<ConnectionTasks>,
+    /// Refusal, cap and escalation rows, written by one task so the accept loop
+    /// never waits on the database (F18).
+    audit_queue: Arc<AuditQueue>,
+    /// Per-uid request buckets, kept across connections.
+    request_rates: Arc<RequestRates>,
+    /// Connections accepted but not yet spoken, per uid.
+    pending: ConnectionBudget,
+    /// The log throttle of first-byte timeouts. Kept apart from `refusals` so a
+    /// timeout, which is only logged, never becomes a row of the refusal flush.
+    silent_peers: Arc<StdMutex<RefusalAudit>>,
+    /// The audit writer task, kept so [`Self::shutdown`] can wait for it.
+    audit_writer: Arc<StdMutex<Option<JoinHandle<()>>>>,
+    /// The socket the accept loop serves, for the final refusal flush.
+    audit_socket: Arc<StdMutex<Option<PathBuf>>>,
 }
 
 impl DaemonServer {
     pub fn new(state: ServerState, limits: DaemonLimits) -> Self {
         let budget = ConnectionBudget::new(limits.max_connections_per_uid());
+        let request_rates = Arc::new(RequestRates::new(
+            limits.request_burst(),
+            limits.request_refill_per_second(),
+        ));
         Self {
             state,
             limits,
@@ -346,6 +225,12 @@ impl DaemonServer {
             refusals: Arc::new(StdMutex::new(RefusalAudit::production())),
             accept_failures: Arc::new(StdMutex::new(AcceptFailureMonitor::default())),
             connections: Arc::new(ConnectionTasks::default()),
+            audit_queue: Arc::new(AuditQueue::default()),
+            request_rates,
+            pending: ConnectionBudget::new(MAX_PENDING_PER_UID),
+            silent_peers: Arc::new(StdMutex::new(RefusalAudit::production())),
+            audit_writer: Arc::new(StdMutex::new(None)),
+            audit_socket: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -366,25 +251,85 @@ impl DaemonServer {
 
     /// Serves one authorized peer over `stream`.
     ///
-    /// `client_id` is the id its kernel-attested uid was mapped to; the caller
-    /// has no other source for it. The connection ends when the peer closes it,
-    /// when it stays idle for [`DaemonLimits::idle_timeout`], or when the MCP
-    /// session fails.
-    pub async fn serve_peer(&self, stream: UnixStream, client_id: &str) -> Result<(), String> {
+    /// `uid` is the kernel-attested uid of the peer and `client_id` the id it was
+    /// mapped to; the caller has no other source for either. Its frames are
+    /// charged against the uid's request bucket. The connection ends when the peer
+    /// closes it, when it stays idle for [`DaemonLimits::idle_timeout`], or when the
+    /// MCP session fails.
+    pub async fn serve_peer(
+        &self,
+        stream: UnixStream,
+        uid: u32,
+        client_id: &str,
+    ) -> Result<(), String> {
+        let socket_path = stream
+            .local_addr()
+            .ok()
+            .and_then(|address| address.as_pathname().map(Path::to_path_buf))
+            .unwrap_or_default();
+        self.serve_peer_replaying(
+            stream,
+            client_id,
+            Vec::new(),
+            PeerScope { uid, socket_path },
+        )
+        .await
+    }
+
+    /// [`Self::serve_peer`] for a stream whose first `already_read` bytes were
+    /// taken off it to learn the peer was speaking; they are replayed ahead of
+    /// what the stream still carries. The peer's frames are charged against its
+    /// uid's request bucket.
+    async fn serve_peer_replaying(
+        &self,
+        stream: UnixStream,
+        client_id: &str,
+        already_read: Vec<u8>,
+        scope: PeerScope,
+    ) -> Result<(), String> {
         let state = self.state_for(client_id);
         let server = DbFluxServer::new(state);
 
         let (read, write) = tokio::io::split(stream);
-        let transport = agent_transport(read, write, self.limits.idle_timeout());
+        let (peer_read, peer_write) = agent_transport(
+            Replay::new(already_read, read),
+            write,
+            self.limits.idle_timeout(),
+        );
+
+        // The MCP server talks to an in-memory pipe; the two tasks between the pipe
+        // and the peer charge each inbound frame and merge refusals into the output.
+        let (server_side, bridge_side) = tokio::io::duplex(64 * 1024);
+        let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+        let (refusal_sender, refusal_receiver) = refusal_channel();
+        let mut bridge = ConnectionBridge::new(
+            tokio::spawn(forward_inbound(
+                peer_read,
+                bridge_write,
+                self.clone(),
+                scope,
+                refusal_sender,
+            )),
+            tokio::spawn(async move {
+                if let Err(error) =
+                    forward_outbound(bridge_read, peer_write, refusal_receiver).await
+                {
+                    log::info!("agent connection write ended: {error}");
+                }
+            }),
+        );
 
         let service = server
-            .serve(transport)
+            .serve(tokio::io::split(server_side))
             .await
             .map_err(|error| format!("cannot start the MCP session for '{client_id}': {error}"))?;
         service
             .waiting()
             .await
             .map_err(|error| format!("the MCP session for '{client_id}' failed: {error}"))?;
+        // The session ended cleanly: the writer may still owe the peer a refusal
+        // that was queued before the input closed.
+        bridge.drain_output().await;
 
         // What the agent opened stays in its own sessions, which outlive this
         // connection: a reconnecting agent returns to them, and nobody else's
@@ -452,12 +397,15 @@ impl DaemonServer {
         policy: &PeerPolicy,
         identities: &UidIdentityMap,
     ) -> Result<(), DaemonSocketError> {
+        self.start_audit_writer(listener.socket_path());
+        // Closes the queue however this future ends, including when the caller
+        // drops it on a signal; waiting for the writer is then `shutdown`'s job.
+        let _closer = CloseOnDrop(&self.audit_queue);
+
         let result = self
             .accept_until_failure(listener, policy, identities)
             .await;
-        // Whatever stopped the loop, the refusals it counted and never reported are
-        // written now: nobody else will tell an operator about them.
-        self.flush_refusals(listener.socket_path()).await;
+        self.shutdown(AUDIT_DRAIN_BOUND).await;
         result
     }
 
@@ -509,31 +457,31 @@ impl DaemonServer {
                         }
                     };
 
-                    let Some(slot) = self.budget.acquire(uid) else {
+                    let Some(pending_slot) = self.pending.acquire(uid) else {
                         log::warn!(
-                            "a peer is at the per-uid cap of {} connections; refusing",
-                            self.limits.max_connections_per_uid()
+                            "a uid has {MAX_PENDING_PER_UID} connections that have not spoken yet; \
+                             refusing another"
                         );
-                        self.record_capped(peer.uid(), listener.socket_path()).await;
+                        self.record_pending_capped(uid, listener.socket_path())
+                            .await;
                         // `peer` is dropped here: the stream is closed unwritten.
                         continue;
                     };
-
                     let connection = self.clone();
                     let socket_path = listener.socket_path().to_path_buf();
-                    // The loop must not wait for one long-lived agent, so the
-                    // connection runs in its own task. The slot it holds keeps the
-                    // uid at its cap until that task ends.
+                    // The loop must not wait for one long-lived agent, nor for a
+                    // peer that has not spoken yet, so each connection runs in its
+                    // own task. The slot is taken inside it, after the first byte.
                     let task = tokio::spawn(async move {
-                        let _slot = slot;
-                        if let Err(error) =
-                            connection.serve_peer(peer.into_stream(), &client_id).await
-                        {
-                            log::info!(
-                                "agent connection '{client_id}' on {} ended: {error}",
-                                socket_path.display()
-                            );
-                        }
+                        connection
+                            .serve_once_speaking(
+                                peer.into_stream(),
+                                uid,
+                                &client_id,
+                                &socket_path,
+                                pending_slot,
+                            )
+                            .await;
                     });
                     self.connections.remember(task);
                 }
@@ -541,72 +489,107 @@ impl DaemonServer {
         }
     }
 
-    /// Records a refused peer, which is exactly what a uid allowlist rejects.
-    async fn record_refusal(&self, refusal: &PeerRefusal) {
-        let peer_uid = refusal.peer_uid();
-        let socket_path = refusal.socket_path();
-        match self.refusal_record(peer_uid, "peer_not_authorized") {
-            RefusalRecord::Suppressed => {}
-            RefusalRecord::Row => {
-                self.record_peer_event(
-                    peer_uid,
-                    socket_path,
-                    "peer_not_authorized",
-                    format!(
-                        "Refused an agent connection from uid {peer_uid} on {}",
-                        socket_path.display()
-                    ),
-                    "daemon_peer_not_authorized",
-                )
-                .await;
+    /// Serves one authorized connection once its peer has spoken.
+    ///
+    /// The per-uid slot is taken only after the first bytes arrive, so a peer that
+    /// closes or stays silent for [`FIRST_BYTE_WAIT`] never held one (F12). The
+    /// slot is kept until the session ends.
+    async fn serve_once_speaking(
+        &self,
+        stream: UnixStream,
+        uid: u32,
+        client_id: &str,
+        socket_path: &Path,
+        pending_slot: limits::ConnectionSlot,
+    ) {
+        let first_bytes = match await_first_bytes(&stream, FIRST_BYTE_WAIT).await {
+            FirstByte::Received(bytes) => bytes,
+            FirstByte::Closed => return,
+            FirstByte::Silent => {
+                self.note_silent_peer(uid, socket_path);
+                return;
             }
-            RefusalRecord::RowAndSuppressed(closed) => {
-                self.record_suppressed(peer_uid, socket_path, &closed, "peer_not_authorized")
-                    .await;
-                self.record_peer_event(
-                    peer_uid,
-                    socket_path,
-                    "peer_not_authorized",
-                    format!(
-                        "Refused an agent connection from uid {peer_uid} on {}",
-                        socket_path.display()
-                    ),
-                    "daemon_peer_not_authorized",
-                )
-                .await;
+            FirstByte::Failed(kind) => {
+                log::info!(
+                    "an agent connection on {} failed before it spoke: {kind}",
+                    socket_path.display()
+                );
+                return;
             }
+        };
+
+        // The peer has spoken: it no longer counts as pending.
+        drop(pending_slot);
+
+        let Some(_slot) = self.budget.acquire(uid) else {
+            let connection_cap = self.limits.max_connections_per_uid();
+            log::warn!("a peer is at the per-user cap of {connection_cap} connections; refusing");
+            self.record_capped(uid, socket_path).await;
+            // `stream` is dropped here: closed with nothing written.
+            return;
+        };
+
+        if let Err(error) = self
+            .serve_peer_replaying(
+                stream,
+                client_id,
+                first_bytes,
+                PeerScope {
+                    uid,
+                    socket_path: socket_path.to_path_buf(),
+                },
+            )
+            .await
+        {
+            log::info!(
+                "agent connection '{client_id}' on {} ended: {error}",
+                socket_path.display()
+            );
         }
     }
 
-    /// Records a peer that was allowed but arrived above its per-uid cap (C11).
-    async fn record_capped(&self, peer_uid: u32, socket_path: &Path) {
-        match self.refusal_record(peer_uid, "per_uid_connection_cap") {
-            RefusalRecord::Suppressed => {}
-            RefusalRecord::Row => {
-                self.record_capped_row(peer_uid, socket_path).await;
-            }
-            RefusalRecord::RowAndSuppressed(closed) => {
-                self.record_suppressed(peer_uid, socket_path, &closed, "per_uid_connection_cap")
-                    .await;
-                self.record_capped_row(peer_uid, socket_path).await;
-            }
+    /// Logs a peer that stayed silent past the first-byte deadline, once per
+    /// refusal window like the refusal rows, so a loop of silent connects is one
+    /// line and an aggregate, not a line each.
+    fn note_silent_peer(&self, peer_user_number: u32, socket_path: &Path) {
+        if let Some(line) =
+            self.silent_peer_line(peer_user_number, socket_path, std::time::Instant::now())
+        {
+            log::warn!("{line}");
         }
     }
 
-    async fn record_capped_row(&self, peer_uid: u32, socket_path: &Path) {
-        self.record_peer_event(
-            peer_uid,
-            socket_path,
-            "per_uid_connection_cap",
-            format!(
-                "Refused an agent connection from uid {peer_uid} on {}: the per-uid cap of {} \
-                 connections is in use",
-                socket_path.display(),
-                self.limits.max_connections_per_uid()
+    fn silent_peer_line(
+        &self,
+        peer_user_number: u32,
+        socket_path: &Path,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        let decision = {
+            let mut silent_peers = match self.silent_peers.lock() {
+                Ok(silent_peers) => silent_peers,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            silent_peers.decide(peer_user_number, "first_byte_timeout", now)
+        };
+        let earlier = match decision {
+            RefusalRecord::Suppressed => return None,
+            RefusalRecord::Row => String::new(),
+            RefusalRecord::RowAndSuppressed(closed) => format!(
+                " ({} more such connections were closed since the last line)",
+                closed.suppressed
             ),
-            "daemon_connection_cap_reached",
-        )
-        .await;
+        };
+        let silent_seconds = FIRST_BYTE_WAIT.as_secs();
+        Some(format!(
+            "a connection from user number {peer_user_number} on {} sent nothing for \
+             {silent_seconds}s and was closed{earlier}",
+            socket_path.display(),
+        ))
+    }
+
+    pub(crate) fn request_rates(&self) -> &RequestRates {
+        &self.request_rates
     }
 
     /// Records one transient accept failure and returns what the loop should do.
@@ -626,192 +609,5 @@ impl DaemonServer {
             Err(poisoned) => poisoned.into_inner(),
         };
         failures.after_accept();
-    }
-
-    /// Writes the suppressed refusal counts the allowlist is still holding.
-    ///
-    /// Called when the accept loop stops; without it the refusals a window counted
-    /// after its allowance was spent would be lost.
-    pub async fn flush_refusals(&self, socket_path: &Path) {
-        let pending: Vec<SuppressedRefusals> = {
-            let mut refusals = match self.refusals.lock() {
-                Ok(refusals) => refusals,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            refusals.flush()
-        };
-        for suppressed in pending {
-            self.record_suppressed(
-                suppressed.uid,
-                socket_path,
-                &suppressed.closed,
-                suppressed.reason,
-            )
-            .await;
-        }
-    }
-
-    /// What the refusal allowance says about writing one more row for `uid`.
-    fn refusal_record(&self, peer_uid: u32, reason: &'static str) -> RefusalRecord {
-        let mut refusals = match self.refusals.lock() {
-            Ok(refusals) => refusals,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        refusals.decide(peer_uid, reason, std::time::Instant::now())
-    }
-
-    /// Records one row for the refusals an earlier window suppressed.
-    async fn record_suppressed(
-        &self,
-        peer_uid: u32,
-        socket_path: &Path,
-        closed: &RefusalWindowClosed,
-        reason: &'static str,
-    ) {
-        self.record_peer_event(
-            peer_uid,
-            socket_path,
-            reason,
-            suppressed_refusal_summary(peer_uid, socket_path, closed),
-            reason,
-        )
-        .await;
-    }
-
-    /// Writes one audit row off the async task, bounded.
-    ///
-    /// `record` reaches a blocking mutex and a SQLite `INSERT`, which under
-    /// contention waits out the storage layer's five-second busy timeout. Run
-    /// inline it would block the executor thread the accept loop and its signal
-    /// select share, and during teardown it would delay the second-signal
-    /// handler; on the blocking pool it only delays the row. `failure` names the
-    /// row in the warning a failed write logs.
-    async fn write_audit_row(&self, event: EventRecord, failure: &'static str) {
-        // The row only needs `record`, so this path depends on the sink the
-        // governance services emit through, not on the audit implementation.
-        let sink: Arc<dyn EventSink> = {
-            let runtime = self.state.runtime.read().await;
-            // `AuditService` is `Clone` over shared state, so this is a handle.
-            Arc::new(runtime.audit_service().clone())
-        };
-        let written = tokio::time::timeout(
-            AUDIT_WRITE_BOUND,
-            tokio::task::spawn_blocking(move || sink.record(event)),
-        )
-        .await;
-        match written {
-            Ok(Ok(Ok(_record))) => {}
-            Ok(Ok(Err(error))) => log::warn!("{failure}: {error}"),
-            Ok(Err(join_error)) => {
-                log::warn!("{failure}: the write did not finish cleanly ({join_error})")
-            }
-            Err(_) => log::warn!(
-                "{failure}: the write did not finish within {}ms",
-                AUDIT_WRITE_BOUND.as_millis()
-            ),
-        }
-    }
-
-    /// Records that a client could not be torn down cleanly when the daemon stopped.
-    ///
-    /// The daemon is exiting, but a panicking or wedged teardown is something the
-    /// operator must be able to see afterwards: it means a session or a hook may
-    /// have been left behind.
-    async fn record_teardown_failure(&self, message: &str) {
-        let event = EventRecord::new(
-            chrono::Utc::now().timestamp_millis(),
-            EventSeverity::Error,
-            EventCategory::System,
-            EventOutcome::Failure,
-        )
-        .with_action("system_client_teardown_failed")
-        .with_origin(EventOrigin::mcp())
-        .with_actor_id("system")
-        .with_object_ref("daemon", "client_teardown")
-        .with_summary(format!(
-            "A client was not torn down cleanly while the daemon stopped: {message}"
-        ))
-        .with_details_json(serde_json::json!({ "message": message }).to_string())
-        .with_error(
-            "client_teardown_failed",
-            "the client's sessions or hooks may be left behind",
-        );
-
-        self.write_audit_row(event, "unable to record the failed client teardown")
-            .await;
-    }
-
-    /// Records that the listener has been failing long enough that an operator must
-    /// see it: the daemon keeps accepting, but it is not accepting anything.
-    async fn record_accept_escalation(&self, error: &DaemonSocketError) {
-        let errno = match error {
-            DaemonSocketError::AcceptFailed { source, .. } => source.raw_os_error(),
-            _ => None,
-        };
-
-        let event = EventRecord::new(
-            chrono::Utc::now().timestamp_millis(),
-            EventSeverity::Error,
-            EventCategory::System,
-            EventOutcome::Failure,
-        )
-        // No `actions::` constant exists for this event and the catalog lives
-        // outside this crate's change, so the name is written here, as the audit
-        // tests do for their own actions.
-        .with_action("system_accept_escalated")
-        .with_origin(EventOrigin::mcp())
-        .with_actor_id("system")
-        .with_object_ref("agent_socket", "accept")
-        .with_summary(accept_escalation_summary(errno))
-        .with_details_json(
-            serde_json::json!({
-                "consecutive_failures": ACCEPT_ESCALATION_THRESHOLD,
-                "errno": errno,
-                "backoff_millis": u64::try_from(ACCEPT_MAX_BACKOFF.as_millis()).unwrap_or(u64::MAX),
-            })
-            .to_string(),
-        )
-        .with_error("accept_escalated", "the agent socket is not accepting");
-
-        self.write_audit_row(event, "unable to record the accept escalation")
-            .await;
-    }
-
-    /// Records one refusal in the daemon's audit trail.
-    ///
-    /// The actor is the kernel-attested uid, never a name the peer chose: a
-    /// refused peer has no client id, and inventing one would let a caller write
-    /// audit rows as someone else.
-    async fn record_peer_event(
-        &self,
-        peer_uid: u32,
-        socket_path: &Path,
-        error_code: &'static str,
-        summary: String,
-        details_reason: &'static str,
-    ) {
-        let event = EventRecord::new(
-            chrono::Utc::now().timestamp_millis(),
-            EventSeverity::Warn,
-            EventCategory::Mcp,
-            EventOutcome::Failure,
-        )
-        .with_typed_action(actions::MCP_AUTHORIZE)
-        .with_origin(EventOrigin::mcp())
-        .with_actor_id(format!("agent-uid-{peer_uid}"))
-        .with_object_ref("agent_socket", socket_path.display().to_string())
-        .with_summary(summary)
-        .with_details_json(
-            serde_json::json!({
-                "reason": details_reason,
-                "peer_uid": peer_uid,
-                "socket_path": socket_path.display().to_string(),
-            })
-            .to_string(),
-        )
-        .with_error(error_code, "the agent connection was refused");
-
-        self.write_audit_row(event, "unable to record the refused agent connection")
-            .await;
     }
 }

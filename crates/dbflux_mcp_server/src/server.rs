@@ -2554,9 +2554,10 @@ mod tests {
 
         fn record_connection(&self) {
             if let Some(gate) = &self.connect_gate {
-                // The entry signal is sent even if no one watches: what matters
-                // is that a watcher never misses the entry.
-                let _ = gate.entered.send(true);
+                // `send_replace` stores the value even when no one watches: what
+                // matters is that a watcher never misses the entry, and it cannot
+                // fail, so there is no result to discard.
+                gate.entered.send_replace(true);
                 let (lock, changed) = &*gate.release;
                 let mut released = lock.lock().expect("connect gate lock");
                 while !*released {
@@ -2822,12 +2823,69 @@ mod tests {
         profile
     }
 
+    /// Where the hook child of `trace` records its process id.
+    fn hook_pid_file(trace: &std::path::Path) -> std::path::PathBuf {
+        let mut name = trace.as_os_str().to_owned();
+        name.push(".pids");
+        std::path::PathBuf::from(name)
+    }
+
+    /// The pids the hook children of `trace` recorded so far.
+    fn recorded_hook_pids(trace: &std::path::Path) -> Vec<u32> {
+        std::fs::read_to_string(hook_pid_file(trace))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }
+
+    fn process_is_running(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// Waits until every hook child of `trace` that got as far as recording its
+    /// pid has ended, which is the event a stop produces. A fixed sleep proved the same thing only by hoping the
+    /// process would have completed inside it.
+    async fn wait_for_hook_processes_to_stop(trace: &std::path::Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let pids = recorded_hook_pids(trace);
+            // A child stopped before its test body ran never recorded a pid, and
+            // is as stopped as one that did.
+            if !pids.iter().any(|pid| process_is_running(*pid)) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a hook process was still running 20s after it was stopped: {pids:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[test]
     fn mcp_hook_child() {
         let Ok(trace_path) = std::env::var("DBFLUX_MCP_HOOK_TEST_TRACE") else {
             return;
         };
         let phase = std::env::var("DBFLUX_MCP_HOOK_TEST_PHASE").expect("hook phase");
+        {
+            // The pid goes to its own file so the phase trace the tests compare
+            // stays exactly the phases.
+            use std::io::Write;
+
+            let mut pids = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(hook_pid_file(std::path::Path::new(&trace_path)))
+                .expect("open hook pid file");
+            writeln!(pids, "{}", std::process::id()).expect("record hook pid");
+        }
         let mut trace = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -3384,7 +3442,7 @@ mod tests {
         DbFluxServer::disconnect_impl(state.clone(), &connection_id)
             .await
             .expect("disconnect should stop detached hook");
-        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        wait_for_hook_processes_to_stop(&trace).await;
 
         let events = std::fs::read_to_string(trace).expect("hook events");
         assert!(events.lines().any(|event| event == "pre_connect"));
@@ -3456,7 +3514,7 @@ mod tests {
             std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind the hook endpoint");
         let endpoint_port = endpoint.local_addr().expect("hook endpoint address").port();
         let profile =
-            profile_with_pre_connect_hook(detached_pre_connect_hook(&trace, 1_500), endpoint_port);
+            profile_with_pre_connect_hook(detached_pre_connect_hook(&trace, 3_000), endpoint_port);
         let connection_id = profile.id.to_string();
 
         let shared = test_state_with_driver("postgres", driver_handle, profile);
@@ -3478,7 +3536,7 @@ mod tests {
         DbFluxServer::disconnect_impl(agent_a.clone(), &connection_id)
             .await
             .expect("A's disconnect has nothing of its own to stop");
-        // The hook finishes 1.5 s after it starts; a loaded runner can take
+        // The hook finishes 3 s after it starts; a loaded runner can take
         // longer to get a core, so wait for the event instead of a fixed sleep.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while complete_events(&trace) == 0 && std::time::Instant::now() < deadline {
@@ -3513,7 +3571,7 @@ mod tests {
         DbFluxServer::disconnect_impl(agent_b.clone(), &connection_id)
             .await
             .expect("B's own disconnect stops its detached hook");
-        tokio::time::sleep(Duration::from_millis(1_800)).await;
+        wait_for_hook_processes_to_stop(&trace).await;
 
         assert_eq!(
             complete_events(&trace),
@@ -3630,6 +3688,14 @@ mod tests {
             "DBFLUX_MCP_HOOK_TEST_SLEEP_MS".to_string(),
             "1200".to_string(),
         );
+        // The child prints this after it recorded its pid, and the pipeline waits
+        // for it: the later hook can only fail once the child is observable, so
+        // the stop below is the stop of a process that is known to have started.
+        detached_hook.ready_signal = Some("HOOK_READY".to_string());
+        detached_hook.env.insert(
+            "DBFLUX_MCP_HOOK_TEST_READY_SIGNAL".to_string(),
+            "HOOK_READY".to_string(),
+        );
         let mut hooks = ConnectionHooks::default();
         hooks.post_connect.push(detached_hook);
         hooks
@@ -3646,7 +3712,11 @@ mod tests {
             .expect("the later PostConnect hook must fail");
         assert!(error.contains("Post-connect hook #2 failed"));
         assert_eq!(driver.invocations().len(), 1);
-        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        assert!(
+            !recorded_hook_pids(&trace).is_empty(),
+            "the detached child had started before the later hook failed"
+        );
+        wait_for_hook_processes_to_stop(&trace).await;
 
         let events = std::fs::read_to_string(trace).expect("hook events");
         assert!(!events.lines().any(|event| event == "complete"));
@@ -3707,7 +3777,7 @@ mod tests {
 
         endpoint.join().expect("endpoint listener thread");
         assert!(state.detached_processes.connection_ids().is_empty());
-        tokio::time::sleep(Duration::from_millis(1_700)).await;
+        wait_for_hook_processes_to_stop(&trace).await;
         let events = std::fs::read_to_string(trace).expect("hook events");
         assert!(events.lines().any(|event| event == "pre_connect"));
         assert!(events.lines().any(|event| event == "driver"));

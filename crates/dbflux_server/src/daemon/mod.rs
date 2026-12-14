@@ -53,6 +53,9 @@ const AGENT_SOCKET_NAME: &str = "agent";
 /// wedged client cannot keep a service unit from stopping.
 const CLIENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the teardown waits for the agent socket's queued audit rows.
+const AUDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The exit code of a daemon a second signal stopped before its teardown finished.
 ///
 /// Non-zero on purpose: the shutdown did not complete, so a unit or a script must
@@ -554,6 +557,11 @@ async fn teardown(
     for error in server.shutdown_clients(CLIENT_SHUTDOWN_TIMEOUT).await {
         eprintln!("dbflux-server: a client was not torn down cleanly: {error}");
     }
+
+    // The accept loop was dropped on the signal path, so the refusal and cap
+    // rows still queued for the audit writer are drained here, within one
+    // bound; rows lost to the bound are logged by the drain itself.
+    server.shutdown(AUDIT_DRAIN_TIMEOUT).await;
 
     // A development run bound these sockets itself, so it removes them; a
     // production socket belongs to the unit's socket activation.
