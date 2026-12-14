@@ -26,6 +26,7 @@ mod first_byte;
 mod frame;
 mod idle;
 mod limits;
+mod lines;
 mod refusals;
 mod request_rate;
 mod shutdown;
@@ -59,8 +60,8 @@ use first_byte::{FIRST_BYTE_WAIT, FirstByte, MAX_PENDING_PER_UID, Replay, await_
 use frame::FrameLimit;
 use refusals::{RefusalAudit, RefusalRecord};
 use request_rate::{
-    AbortOnDrop, DEFAULT_REQUEST_BURST, DEFAULT_REQUEST_REFILL_PER_SECOND, PeerScope,
-    REFUSAL_QUEUE, RequestRates, forward_inbound, forward_outbound,
+    ConnectionBridge, DEFAULT_REQUEST_BURST, DEFAULT_REQUEST_REFILL_PER_SECOND, PeerScope,
+    RequestRates, forward_inbound, forward_outbound, refusal_channel,
 };
 
 #[cfg(test)]
@@ -200,6 +201,9 @@ pub struct DaemonServer {
     request_rates: Arc<RequestRates>,
     /// Connections accepted but not yet spoken, per uid.
     pending: ConnectionBudget,
+    /// The log throttle of first-byte timeouts. Kept apart from `refusals` so a
+    /// timeout, which is only logged, never becomes a row of the refusal flush.
+    silent_peers: Arc<StdMutex<RefusalAudit>>,
     /// The audit writer task, kept so [`Self::shutdown`] can wait for it.
     audit_writer: Arc<StdMutex<Option<JoinHandle<()>>>>,
     /// The socket the accept loop serves, for the final refusal flush.
@@ -224,6 +228,7 @@ impl DaemonServer {
             audit_queue: Arc::new(AuditQueue::default()),
             request_rates,
             pending: ConnectionBudget::new(MAX_PENDING_PER_UID),
+            silent_peers: Arc::new(StdMutex::new(RefusalAudit::production())),
             audit_writer: Arc::new(StdMutex::new(None)),
             audit_socket: Arc::new(StdMutex::new(None)),
         }
@@ -296,8 +301,8 @@ impl DaemonServer {
         // and the peer charge each inbound frame and merge refusals into the output.
         let (server_side, bridge_side) = tokio::io::duplex(64 * 1024);
         let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
-        let (refusal_sender, refusal_receiver) = tokio::sync::mpsc::channel(REFUSAL_QUEUE);
-        let _bridge = AbortOnDrop(vec![
+        let (refusal_sender, refusal_receiver) = refusal_channel();
+        let mut bridge = ConnectionBridge::new(
             tokio::spawn(forward_inbound(
                 peer_read,
                 bridge_write,
@@ -312,7 +317,7 @@ impl DaemonServer {
                     log::info!("agent connection write ended: {error}");
                 }
             }),
-        ]);
+        );
 
         let service = server
             .serve(tokio::io::split(server_side))
@@ -322,6 +327,9 @@ impl DaemonServer {
             .waiting()
             .await
             .map_err(|error| format!("the MCP session for '{client_id}' failed: {error}"))?;
+        // The session ended cleanly: the writer may still owe the peer a refusal
+        // that was queued before the input closed.
+        bridge.drain_output().await;
 
         // What the agent opened stays in its own sessions, which outlive this
         // connection: a reconnecting agent returns to them, and nobody else's
@@ -544,16 +552,40 @@ impl DaemonServer {
     /// refusal window like the refusal rows, so a loop of silent connects is one
     /// line and an aggregate, not a line each.
     fn note_silent_peer(&self, peer_user_number: u32, socket_path: &Path) {
-        if !matches!(
-            self.refusal_record(peer_user_number, "first_byte_timeout"),
-            RefusalRecord::Suppressed
-        ) {
-            let silent_seconds = FIRST_BYTE_WAIT.as_secs();
-            log::warn!(
-                "a connection from user number {peer_user_number} on {} sent nothing for {silent_seconds}s and was closed",
-                socket_path.display(),
-            );
+        if let Some(line) =
+            self.silent_peer_line(peer_user_number, socket_path, std::time::Instant::now())
+        {
+            log::warn!("{line}");
         }
+    }
+
+    fn silent_peer_line(
+        &self,
+        peer_user_number: u32,
+        socket_path: &Path,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        let decision = {
+            let mut silent_peers = match self.silent_peers.lock() {
+                Ok(silent_peers) => silent_peers,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            silent_peers.decide(peer_user_number, "first_byte_timeout", now)
+        };
+        let earlier = match decision {
+            RefusalRecord::Suppressed => return None,
+            RefusalRecord::Row => String::new(),
+            RefusalRecord::RowAndSuppressed(closed) => format!(
+                " ({} more such connections were closed since the last line)",
+                closed.suppressed
+            ),
+        };
+        let silent_seconds = FIRST_BYTE_WAIT.as_secs();
+        Some(format!(
+            "a connection from user number {peer_user_number} on {} sent nothing for \
+             {silent_seconds}s and was closed{earlier}",
+            socket_path.display(),
+        ))
     }
 
     pub(crate) fn request_rates(&self) -> &RequestRates {

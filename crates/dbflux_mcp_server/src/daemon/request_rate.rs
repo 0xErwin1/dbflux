@@ -20,15 +20,16 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::DaemonServer;
+use super::lines::LineBuffer;
 
 /// Frames a uid may send at once before the rate applies.
 pub(crate) const DEFAULT_REQUEST_BURST: u32 = 100;
@@ -158,53 +159,166 @@ fn refusal_line(frame: &[u8], rates: &RequestRates) -> Option<Vec<u8>> {
     Some(line)
 }
 
-/// Ends the tasks of a connection when the connection ends, however it ends.
-pub(crate) struct AbortOnDrop(pub(crate) Vec<JoinHandle<()>>);
+/// How many bytes of refusal replies one connection may hold queued or being
+/// written. A reply carries the request's full id, which can be as large as a
+/// frame, so the count of queued replies alone does not bound the memory.
+pub(crate) const REFUSAL_BUFFER_BYTES: usize = 1024 * 1024;
 
-impl Drop for AbortOnDrop {
+/// How long a connection that ended cleanly may keep writing the replies it owes.
+const OUTPUT_DRAIN_BOUND: Duration = Duration::from_secs(5);
+
+/// A refusal reply waiting to be written, holding its share of the byte budget
+/// until it is dropped after the write.
+#[derive(Debug)]
+pub(crate) struct QueuedRefusal {
+    pub(crate) line: Vec<u8>,
+    _share: OwnedSemaphorePermit,
+}
+
+/// What became of a refusal handed to [`RefusalSender::send`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RefusalSent {
+    Sent,
+    /// The writer is gone: the connection is over.
+    Closed,
+    /// The reply is larger than the whole budget, so it can never be queued.
+    TooLarge,
+}
+
+/// The sending side of a connection's refusal replies, bounded by count and by
+/// bytes.
+#[derive(Debug, Clone)]
+pub(crate) struct RefusalSender {
+    sender: mpsc::Sender<QueuedRefusal>,
+    budget: Arc<Semaphore>,
+    capacity: usize,
+}
+
+impl RefusalSender {
+    /// Queues `line`, waiting while the replies already queued hold the budget.
+    pub(crate) async fn send(&self, line: Vec<u8>) -> RefusalSent {
+        if line.len() > self.capacity {
+            return RefusalSent::TooLarge;
+        }
+        let Ok(bytes) = u32::try_from(line.len()) else {
+            return RefusalSent::TooLarge;
+        };
+        let Ok(share) = self.budget.clone().acquire_many_owned(bytes).await else {
+            return RefusalSent::Closed;
+        };
+        match self
+            .sender
+            .send(QueuedRefusal {
+                line,
+                _share: share,
+            })
+            .await
+        {
+            Ok(()) => RefusalSent::Sent,
+            Err(_) => RefusalSent::Closed,
+        }
+    }
+}
+
+/// A connection's refusal channel with the byte budget `capacity`.
+pub(crate) fn refusal_channel_with(
+    capacity: usize,
+) -> (RefusalSender, mpsc::Receiver<QueuedRefusal>) {
+    let (sender, receiver) = mpsc::channel(REFUSAL_QUEUE);
+    let sender = RefusalSender {
+        sender,
+        budget: Arc::new(Semaphore::new(capacity)),
+        capacity,
+    };
+    (sender, receiver)
+}
+
+/// A connection's refusal channel with the production budget.
+pub(crate) fn refusal_channel() -> (RefusalSender, mpsc::Receiver<QueuedRefusal>) {
+    refusal_channel_with(REFUSAL_BUFFER_BYTES)
+}
+
+/// The two tasks that carry one connection's bytes. They end with the connection,
+/// however it ends, except that a connection that ended cleanly first gets
+/// [`Self::drain_output`] to finish the replies it owes.
+pub(crate) struct ConnectionBridge {
+    inbound: JoinHandle<()>,
+    outbound: Option<JoinHandle<()>>,
+}
+
+impl ConnectionBridge {
+    pub(crate) fn new(inbound: JoinHandle<()>, outbound: JoinHandle<()>) -> Self {
+        Self {
+            inbound,
+            outbound: Some(outbound),
+        }
+    }
+
+    /// Waits, bounded, for the writer to finish what it owes the peer. Without
+    /// it the guard's abort would cut a refusal the peer is waiting for.
+    pub(crate) async fn drain_output(&mut self) {
+        let Some(mut outbound) = self.outbound.take() else {
+            return;
+        };
+        if tokio::time::timeout(OUTPUT_DRAIN_BOUND, &mut outbound)
+            .await
+            .is_err()
+        {
+            log::info!("the connection's replies were not written within the drain bound");
+            outbound.abort();
+        }
+    }
+}
+
+impl Drop for ConnectionBridge {
     fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
+        self.inbound.abort();
+        if let Some(outbound) = &self.outbound {
+            outbound.abort();
         }
     }
 }
 
 /// Reads the peer, charges each frame, and forwards the ones within the rate to
 /// the MCP server. A refused request is answered through `refusals`.
+///
+/// A read that fails (a frame past the cap, the idle deadline) ends the input
+/// without charging the bytes it had gathered: they never became a request.
 pub(crate) async fn forward_inbound<R, W>(
     mut peer: R,
     mut server: W,
     daemon: DaemonServer,
     scope: PeerScope,
-    refusals: mpsc::Sender<Vec<u8>>,
+    refusals: RefusalSender,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut pending: Vec<u8> = Vec::new();
+    let mut lines = LineBuffer::default();
     let mut chunk = vec![0u8; 16 * 1024];
-    loop {
+    let read_cleanly = loop {
         let read = match peer.read(&mut chunk).await {
-            Ok(0) => break,
+            Ok(0) => break true,
             Ok(read) => read,
             Err(error) => {
                 log::info!("agent connection read ended: {error}");
-                break;
+                break false;
             }
         };
-        pending.extend_from_slice(chunk.get(..read).unwrap_or(&[]));
+        lines.push(chunk.get(..read).unwrap_or(&[]));
 
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let frame: Vec<u8> = pending.drain(..=end).collect();
-            if !charge_and_forward(&frame, &mut server, &daemon, &scope, &refusals).await {
+        while let Some(frame) = lines.next_line() {
+            if !charge_and_forward(frame, &mut server, &daemon, &scope, &refusals).await {
                 return;
             }
         }
-    }
-    // The bytes left at half-close are a frame too: rmcp parses the last line
-    // without a newline, so it is charged like any other.
-    if !pending.is_empty()
-        && !charge_and_forward(&pending, &mut server, &daemon, &scope, &refusals).await
+    };
+    // The bytes left at a clean half-close are a frame too: rmcp parses the last
+    // line without a newline, so it is charged like any other.
+    let last = lines.unterminated();
+    if read_cleanly
+        && !last.is_empty()
+        && !charge_and_forward(last, &mut server, &daemon, &scope, &refusals).await
     {
         return;
     }
@@ -214,31 +328,44 @@ pub(crate) async fn forward_inbound<R, W>(
 }
 
 /// Charges one frame against the uid's bucket and forwards it, or refuses it.
-/// `false` means the connection is gone and the caller stops.
+/// `false` means the connection is over and the caller stops.
 async fn charge_and_forward<W: AsyncWrite + Unpin>(
     frame: &[u8],
     server: &mut W,
     daemon: &DaemonServer,
     scope: &PeerScope,
-    refusals: &mpsc::Sender<Vec<u8>>,
+    refusals: &RefusalSender,
 ) -> bool {
     let rates = daemon.request_rates();
     if rates.try_take(scope.uid) {
         return server.write_all(frame).await.is_ok();
     }
     daemon.record_rate_refusal(scope).await;
-    match refusal_line(frame, rates) {
-        Some(line) => refusals.send(line).await.is_ok(),
-        None => true,
+    let Some(line) = refusal_line(frame, rates) else {
+        return true;
+    };
+    match refusals.send(line).await {
+        RefusalSent::Sent => true,
+        RefusalSent::Closed => false,
+        RefusalSent::TooLarge => {
+            log::warn!(
+                "a refused request's id is larger than the {REFUSAL_BUFFER_BYTES}-byte reply \
+                 budget; closing the connection"
+            );
+            false
+        }
     }
 }
 
 /// Writes the MCP server's output to the peer line by line, with the refusal
 /// lines between whole lines, never inside one.
+///
+/// When the server's output ends, the refusals already queued are still written:
+/// they were queued before the input was closed, and the peer is waiting for them.
 pub(crate) async fn forward_outbound<R, W>(
     mut server: R,
     mut peer: W,
-    mut refusals: mpsc::Receiver<Vec<u8>>,
+    mut refusals: mpsc::Receiver<QueuedRefusal>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -254,16 +381,20 @@ where
                 if read == 0 {
                     break;
                 }
-                pending.extend_from_slice(chunk.get(..read).unwrap_or(&[]));
-                if let Some(end) = pending.iter().rposition(|byte| *byte == b'\n') {
-                    let lines: Vec<u8> = pending.drain(..=end).collect();
+                let fresh = chunk.get(..read).unwrap_or(&[]);
+                // `pending` holds no newline, so only the fresh bytes can end a line.
+                let last_newline = fresh.iter().rposition(|byte| *byte == b'\n');
+                let before = pending.len();
+                pending.extend_from_slice(fresh);
+                if let Some(offset) = last_newline {
+                    let lines: Vec<u8> = pending.drain(..=before + offset).collect();
                     peer.write_all(&lines).await?;
                     peer.flush().await?;
                 }
             }
-            line = refusals.recv(), if refusals_open => match line {
-                Some(line) => {
-                    peer.write_all(&line).await?;
+            queued = refusals.recv(), if refusals_open => match queued {
+                Some(queued) => {
+                    peer.write_all(&queued.line).await?;
                     peer.flush().await?;
                 }
                 None => refusals_open = false,
@@ -273,5 +404,9 @@ where
     if !pending.is_empty() {
         peer.write_all(&pending).await?;
     }
+    while let Ok(queued) = refusals.try_recv() {
+        peer.write_all(&queued.line).await?;
+    }
+    peer.flush().await?;
     peer.shutdown().await
 }

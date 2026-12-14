@@ -443,41 +443,19 @@ async fn bound_agent_socket() -> (
     (listener, path)
 }
 
-/// Holds an audit database's write lock for a little over three seconds, the
-/// way a contended database would: an exclusive transaction that stays busy.
-/// The hold is calibrated on this machine, so it is the same seconds
-/// everywhere, and it is taken through the public test-support seam — no code
-/// outside `dbflux_storage` opens SQLite itself.
+/// Takes the audit database's write lock and holds it until the guard drops.
 ///
-/// The thread is detached on purpose: the lock only has to outlive the test's
-/// assertions, and it ends with the test process.
-fn hold_audit_write_lock(path: impl Into<std::path::PathBuf>) {
-    let path = path.into();
-    // One million recursive-CTE rows, timed, is this machine's rate.
-    let calibration = "WITH RECURSIVE rate(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM rate \
-                       WHERE x < 1000000) SELECT count(*) FROM rate";
-    let started = Instant::now();
-    dbflux_storage::test_support::execute_batch_at(&path, calibration)
-        .expect("calibrate the audit write lock hold");
-    let per_million_seconds = started.elapsed().as_secs_f64().max(1e-6);
-
-    // Enough rows to hold a little over three seconds at that rate — past the
-    // two seconds the responsiveness assertion allows, below the five-second
-    // busy timeout the storage layer gives the waiting write.
-    let rows = ((3.5 / per_million_seconds).ceil() as u64).saturating_mul(1_000_000);
-    std::thread::spawn(move || {
-        let hold = format!(
-            "BEGIN EXCLUSIVE; \
-             WITH RECURSIVE hold(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM hold WHERE x < {rows}) \
-             SELECT count(*) FROM hold;"
-        );
-        // The hold ends when the transaction does; a failure to take it makes
-        // the responsiveness assertion below fail for the wrong reason, so it
-        // is surfaced here instead.
-        if let Err(error) = dbflux_storage::test_support::execute_batch_at(&path, &hold) {
-            panic!("hold the audit database: {error}");
-        }
-    });
+/// `BEGIN EXCLUSIVE` has succeeded when this returns, so every audit write the
+/// test makes afterwards really waits on a wedged database; there is no window in
+/// which a late-starting holder lets the write through. A failure to take the lock
+/// fails the test here, at the cause. The storage-boundary policy keeps every
+/// other crate from opening SQLite itself, so the guard comes from the public
+/// test-support seam.
+fn hold_audit_write_lock(
+    path: &std::path::Path,
+) -> dbflux_storage::test_support::ExclusiveWriteLock {
+    dbflux_storage::test_support::ExclusiveWriteLock::hold(path)
+        .expect("take the audit database's write lock")
 }
 
 /// A refusal whose audit row cannot be written must not stop the daemon's
@@ -501,7 +479,7 @@ async fn a_blocked_audit_write_does_not_stop_the_daemons_runtime() {
 
     // Hold the audit database's write lock, so the refusal's INSERT waits
     // instead of completing.
-    hold_audit_write_lock(&audit_path);
+    let wedge = hold_audit_write_lock(&audit_path);
 
     let (listener, socket_path) = bound_agent_socket().await;
     let accepting = tokio::spawn({
@@ -530,8 +508,7 @@ async fn a_blocked_audit_write_does_not_stop_the_daemons_runtime() {
 
     accepting.abort();
     drop(client);
-    // The write lock ends with the detached hold thread — or with this
-    // process, whichever comes first.
+    drop(wedge);
 }
 
 /// One frame past the byte cap fails the read half, which is what closes an
@@ -698,8 +675,16 @@ async fn a_silent_connection_never_takes_the_uids_only_slot() {
 
 /// The refusal and cap audit rows are written off the accept loop: a database
 /// that is wedged delays the row, never a legitimate peer.
+///
+/// The event is the one the accept loop itself writes: a uid with
+/// `MAX_PENDING_PER_UID` connections that have not spoken has its next one
+/// closed and audited right there, not in a spawned peer task. A loop that
+/// awaited the blocked write would neither close that socket nor accept the
+/// legitimate peer that follows, before the lock is released.
 #[tokio::test]
 async fn a_wedged_audit_write_does_not_delay_accepting_a_legitimate_peer() {
+    use tokio::io::AsyncReadExt;
+
     let audit_path = dbflux_audit::temp_sqlite_path("daemon_wedged_accept.sqlite");
     let audit_service =
         dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
@@ -719,31 +704,35 @@ async fn a_wedged_audit_write_does_not_delay_accepting_a_legitimate_peer() {
         }
     });
 
-    let mut holder = tokio::net::UnixStream::connect(&socket_path)
-        .await
-        .expect("connect the peer that holds the only slot");
-    initialize_over(&mut holder, Duration::from_secs(10))
-        .await
-        .expect("the holder is served");
+    let mut silent = Vec::new();
+    for _ in 0..super::first_byte::MAX_PENDING_PER_UID {
+        silent.push(
+            tokio::net::UnixStream::connect(&socket_path)
+                .await
+                .expect("connect a peer that fills the pending cap"),
+        );
+    }
 
-    hold_audit_write_lock(&audit_path);
+    let wedge = hold_audit_write_lock(&audit_path);
 
-    // Over the cap: its audit row now waits on the wedged database. Everything from
-    // here to the legitimate peer's answer must stay clear of that wait.
+    // Over the pending cap: the accept loop closes it and hands its audit row
+    // over. Seeing EOF while the lock is held proves the loop did not wait.
     let started = Instant::now();
-    let mut capped = tokio::net::UnixStream::connect(&socket_path)
+    let mut excess = tokio::net::UnixStream::connect(&socket_path)
         .await
-        .expect("connect the capped peer");
+        .expect("connect the peer over the pending cap");
+    let mut byte = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut byte))
+        .await
+        .expect("the accept loop closed the excess peer without waiting for the audit write");
     assert!(
-        initialize_over(&mut capped, Duration::from_millis(500))
-            .await
-            .is_none(),
-        "the peer over the cap is closed unanswered"
+        matches!(closed, Ok(0) | Err(_)),
+        "the excess peer is closed unanswered: {closed:?}"
     );
 
-    // The slot frees when the holder leaves; the next peer must be served well
-    // inside the time the wedged row would take.
-    drop(holder);
+    // The pending slots free when those peers leave; the next peer must be
+    // served well inside the time the wedged row would take.
+    drop(silent);
     let served = loop {
         let mut next = tokio::net::UnixStream::connect(&socket_path)
             .await
@@ -767,6 +756,7 @@ async fn a_wedged_audit_write_does_not_delay_accepting_a_legitimate_peer() {
         "accepting waited {}ms on the wedged audit write",
         served.as_millis()
     );
+    drop(wedge);
 }
 
 fn queued_row(failure: &'static str) -> AuditJob {
@@ -1014,10 +1004,13 @@ async fn reconnecting_does_not_reset_the_request_bucket() {
     accepting.abort();
 }
 
+/// The last frame of a half-closed stream has no newline, but it is a request
+/// like any other: it is charged, and when the bucket is spent the client still
+/// reads the refusal before the daemon closes the socket.
 #[tokio::test]
-async fn an_unterminated_last_frame_is_charged() {
+async fn an_unterminated_last_frame_is_charged_and_its_refusal_is_delivered() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let (accepting, socket_path, _daemon) = rate_limited_daemon(3).await;
+    let (accepting, socket_path, daemon) = rate_limited_daemon(3).await;
     let mut stream = tokio::net::UnixStream::connect(&socket_path)
         .await
         .expect("connect");
@@ -1030,20 +1023,37 @@ async fn an_unterminated_last_frame_is_charged() {
     stream.write_all(script.as_bytes()).await.expect("write");
     stream.shutdown().await.expect("half-close");
     let mut reader = tokio::io::BufReader::new(&mut stream);
-    let mut lines = Vec::new();
+    let mut replies: Vec<serde_json::Value> = Vec::new();
     loop {
         let mut line = String::new();
         match tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await {
-            Ok(Ok(n)) if n > 0 => lines.push(line),
+            Ok(Ok(read)) if read > 0 => {
+                replies.push(serde_json::from_str(&line).expect("one JSON-RPC line"));
+            }
             _ => break,
         }
     }
     accepting.abort();
+    // The abort drops the accept loop, which closes the queue; `shutdown` is what
+    // the daemon's own stop runs, so the refusal row is on disk when it returns.
+    daemon.shutdown(Duration::from_secs(10)).await;
+
+    let refusal = replies
+        .iter()
+        .find(|reply| reply["id"] == 3)
+        .unwrap_or_else(|| panic!("request 3 was answered: {replies:?}"));
     assert!(
-        !lines
-            .iter()
-            .any(|l| l.contains("\"id\":3") && l.contains("\"result\"")),
-        "{lines:?}"
+        refusal.get("result").is_none(),
+        "request 3 never reached the MCP server: {refusal}"
+    );
+    assert_eq!(
+        refusal["error"]["data"]["code"], "rate_limited",
+        "{refusal}"
+    );
+    assert_eq!(
+        audit_rows_with(&daemon, super::request_rate::RATE_LIMITED).await,
+        1,
+        "the refusal of the unterminated frame was audited once"
     );
 }
 
@@ -1077,27 +1087,34 @@ async fn silent_connections_of_one_uid_are_bounded() {
         reads.spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut byte = [0u8; 1];
-            stream.read(&mut byte).await.map(|_| ()).ok();
+            // `true` only when the daemon closed this socket.
+            matches!(stream.read(&mut byte).await, Ok(0) | Err(_))
         });
     }
 
     // The refused connections observe EOF at once; the pending ones stay open for
-    // the five-second first-byte wait, so seeing every excess one closed well
-    // before that proves the cap and not the deadline.
+    // the five-second first-byte wait, so seeing exactly the excess closed well
+    // before that proves the cap and not the deadline: a cap that admitted one
+    // fewer would close one more, and one that admitted one more, one fewer.
     const _: () = assert!(super::first_byte::MAX_PENDING_PER_UID < CONNECTS);
     let excess = CONNECTS - super::first_byte::MAX_PENDING_PER_UID;
     let mut closed = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while closed < excess {
         match tokio::time::timeout_at(deadline, reads.join_next()).await {
-            Ok(Some(_)) => closed += 1,
+            Ok(Some(Ok(true))) => closed += 1,
             _ => break,
         }
     }
+    let one_more = tokio::time::timeout(Duration::from_millis(300), reads.join_next()).await;
     accepting.abort();
     assert_eq!(
         closed, excess,
         "connections past the pending cap are closed at accept"
+    );
+    assert!(
+        one_more.is_err(),
+        "no connection beyond the excess was closed: {one_more:?}"
     );
 }
 
@@ -1194,7 +1211,7 @@ async fn a_peer_event_row_is_handed_off_without_waiting_for_the_database() {
         DaemonLimits::new(2, Duration::from_secs(30)),
     );
     daemon.start_audit_writer(std::path::Path::new("/run/dbflux/agent.sock"));
-    hold_audit_write_lock(&audit_path);
+    let wedge = hold_audit_write_lock(&audit_path);
 
     // Whether or not the hold has begun, handing the row over must not wait on
     // the database: it returns as soon as the row is queued.
@@ -1204,5 +1221,280 @@ async fn a_peer_event_row_is_handed_off_without_waiting_for_the_database() {
         started.elapsed() < Duration::from_millis(500),
         "handing a row over took {}ms",
         started.elapsed().as_millis()
+    );
+    drop(wedge);
+}
+
+/// A reader that yields `prefix` and then fails the way the frame cap or the idle
+/// deadline fail a read.
+struct ReadsThenFails {
+    prefix: Option<Vec<u8>>,
+}
+
+impl tokio::io::AsyncRead for ReadsThenFails {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.prefix.take() {
+            Some(prefix) => {
+                buffer.put_slice(&prefix);
+                std::task::Poll::Ready(Ok(()))
+            }
+            None => std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a frame past the cap",
+            ))),
+        }
+    }
+}
+
+fn daemon_with_burst(burst: u32, file: &str) -> DaemonServer {
+    let audit_path = dbflux_audit::temp_sqlite_path(file);
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)).with_request_rate(burst, 0),
+    )
+}
+
+/// A frame the read error cut off was never completed, so it spends nothing: the
+/// next connection of the uid would otherwise inherit a bucket drained by bytes
+/// that were never a request.
+#[tokio::test]
+async fn a_partial_frame_cut_off_by_a_read_error_is_not_charged() {
+    let daemon = daemon_with_burst(1, "daemon_partial_frame.sqlite");
+    let scope = super::request_rate::PeerScope {
+        uid: 4242,
+        socket_path: "/run/dbflux/agent.sock".into(),
+    };
+    let (refusals, mut refused) = super::request_rate::refusal_channel();
+    let peer = ReadsThenFails {
+        prefix: Some(br#"{"jsonrpc":"2.0","id":1,"meth"#.to_vec()),
+    };
+
+    super::request_rate::forward_inbound(peer, tokio::io::sink(), daemon.clone(), scope, refusals)
+        .await;
+
+    assert!(
+        daemon.request_rates().try_take(4242),
+        "the uid's only token is still there"
+    );
+    assert!(refused.try_recv().is_err(), "nothing was refused either");
+}
+
+/// The shutdown bound is one deadline for the whole stop, flush included: several
+/// contended refusal summaries written inline must not stretch it.
+#[tokio::test]
+async fn shutdown_keeps_its_bound_while_the_refusal_flush_waits_on_the_database() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_shutdown_bound.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    // No writer and no queue: the accept loop is gone, so the flush writes inline.
+    *daemon.audit_socket.lock().expect("the audit socket lock") =
+        Some("/run/dbflux/agent.sock".into());
+    for uid in [11, 12, 13] {
+        for _ in 0..=REFUSAL_AUDIT_ROWS_PER_WINDOW + 1 {
+            daemon.refusal_record(uid, REASON);
+        }
+    }
+    let wedge = hold_audit_write_lock(&audit_path);
+
+    let started = Instant::now();
+    daemon.shutdown(Duration::from_millis(500)).await;
+    let took = started.elapsed();
+    drop(wedge);
+
+    assert!(
+        took < Duration::from_secs(3),
+        "shutdown(500ms) took {}ms: the flush ran outside the bound",
+        took.as_millis()
+    );
+}
+
+/// Rows the full queue dropped are reported once more at shutdown even when the
+/// queue is still full at that moment: the count is not left behind.
+#[tokio::test]
+async fn shutdown_persists_the_dropped_rows_aggregate_when_the_queue_is_full() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_final_aggregate.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    // The queue is open with nobody draining it, so it fills and three rows drop.
+    let receiver = daemon.audit_queue.open();
+    for _ in 0..AUDIT_QUEUE_CAPACITY + 3 {
+        probe_event(&daemon, "final_aggregate_probe").await;
+    }
+    // The writer starts only now, when the queue is already full: the aggregate
+    // cannot be enqueued before shutdown closes the queue.
+    let writer = tokio::spawn({
+        let daemon = daemon.clone();
+        async move { daemon.drain_audit_rows(receiver).await }
+    });
+    *daemon.audit_writer.lock().expect("the writer slot") = Some(writer);
+
+    daemon.shutdown(Duration::from_secs(20)).await;
+
+    assert_eq!(
+        audit_rows_with(&daemon, "audit_rows_dropped").await,
+        1,
+        "one aggregate row says three rows were dropped"
+    );
+}
+
+/// First-byte timeouts are log-only: they must not reach the audit allowance the
+/// shutdown flush writes rows from.
+#[tokio::test]
+async fn silent_peer_timeouts_are_logged_with_their_own_throttle_and_never_audited() {
+    let daemon = daemon_with_burst(1, "daemon_silent_throttle.sqlite");
+    let path = std::path::Path::new("/run/dbflux/agent.sock");
+    let start = Instant::now();
+
+    let logged: Vec<Option<String>> = (0..REFUSAL_AUDIT_ROWS_PER_WINDOW + 2)
+        .map(|_| daemon.silent_peer_line(7, path, start))
+        .collect();
+    assert_eq!(
+        logged.iter().filter(|line| line.is_some()).count(),
+        REFUSAL_AUDIT_ROWS_PER_WINDOW,
+        "one line per allowed timeout, then silence: {logged:?}"
+    );
+
+    let after_window = daemon
+        .silent_peer_line(7, path, start + REFUSAL_AUDIT_WINDOW)
+        .expect("the next window logs again");
+    assert!(
+        after_window.contains("2 more"),
+        "the suppressed count is logged when the window rolls over: {after_window}"
+    );
+
+    let audited = daemon
+        .refusals
+        .lock()
+        .expect("the refusal allowance")
+        .flush();
+    assert!(
+        audited.is_empty(),
+        "first-byte timeouts left nothing for the audit flush: {audited:?}"
+    );
+}
+
+/// A server whose output has already ended must not cost the peer a refusal that
+/// was queued before: the writer drains what it owes, whatever the select picks
+/// first. The race it guards is random, so the case runs many times.
+#[tokio::test]
+async fn the_writer_delivers_queued_refusals_when_the_server_output_ends() {
+    use tokio::io::AsyncReadExt;
+
+    for attempt in 0..64 {
+        let (sender, receiver) = super::request_rate::refusal_channel();
+        assert_eq!(
+            sender.send(b"{\"refused\":true}\n".to_vec()).await,
+            super::request_rate::RefusalSent::Sent
+        );
+        drop(sender);
+        let (peer_side, mut client) = tokio::io::duplex(4096);
+
+        super::request_rate::forward_outbound(tokio::io::empty(), peer_side, receiver)
+            .await
+            .expect("the writer finishes cleanly");
+
+        let mut delivered = String::new();
+        client
+            .read_to_string(&mut delivered)
+            .await
+            .expect("read what the peer received");
+        assert_eq!(
+            delivered, "{\"refused\":true}\n",
+            "attempt {attempt}: the refusal reached the peer"
+        );
+    }
+}
+
+/// A refusal's id can be as large as a frame, so the replies queued for a peer
+/// that does not read are bounded by bytes: what does not fit waits, and one
+/// reply larger than the whole budget is never queued.
+#[tokio::test]
+async fn queued_refusals_are_bounded_by_bytes_and_oversized_ones_are_not_queued() {
+    use super::request_rate::{RefusalSent, refusal_channel_with};
+
+    let (sender, mut receiver) = refusal_channel_with(1000);
+    assert_eq!(sender.send(vec![b'a'; 600]).await, RefusalSent::Sent);
+
+    // Polled once, first: a send that fits would complete here.
+    tokio::select! {
+        biased;
+        _ = sender.send(vec![b'b'; 600]) => {
+            panic!("a second 600-byte reply fits the 1000-byte budget while the first is queued")
+        }
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(sender.send(vec![b'c'; 1001]).await, RefusalSent::TooLarge);
+
+    drop(receiver.recv().await.expect("the first reply"));
+    assert_eq!(
+        sender.send(vec![b'd'; 600]).await,
+        RefusalSent::Sent,
+        "the share returns once the writer has dropped the written reply"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_request_with_an_id_larger_than_the_budget_closes_the_connection() {
+    let daemon = daemon_with_burst(0, "daemon_oversized_refusal.sqlite");
+    let scope = super::request_rate::PeerScope {
+        uid: 4343,
+        socket_path: "/run/dbflux/agent.sock".into(),
+    };
+    let (refusals, mut refused) = super::request_rate::refusal_channel_with(256);
+    let frame = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"method\":\"ping\"}}\n",
+        "x".repeat(1024)
+    );
+    let mut server = Vec::new();
+
+    super::request_rate::forward_inbound(frame.as_bytes(), &mut server, daemon, scope, refusals)
+        .await;
+
+    assert!(
+        refused.try_recv().is_err(),
+        "the oversized reply was not queued"
+    );
+    assert!(server.is_empty(), "the refused request was not forwarded");
+}
+
+/// Every byte is looked at once, however the chunks arrive: the work to find a
+/// frame's end is linear in the frame, not quadratic.
+#[test]
+fn the_line_buffer_examines_each_byte_once() {
+    let mut lines = super::lines::LineBuffer::default();
+    let chunk = vec![b'x'; 16 * 1024];
+    let chunks = 256;
+    for _ in 0..chunks {
+        lines.push(&chunk);
+        assert!(lines.next_line().is_none());
+    }
+    assert_eq!(lines.examined, chunk.len() * chunks);
+
+    lines.push(b"tail\nsecond\nthird");
+    assert_eq!(
+        lines.next_line().map(<[u8]>::len),
+        Some(chunk.len() * chunks + 5)
+    );
+    assert_eq!(lines.next_line(), Some(&b"second\n"[..]));
+    assert!(lines.next_line().is_none());
+    assert_eq!(lines.unterminated(), b"third");
+    assert_eq!(
+        lines.examined,
+        chunk.len() * chunks + b"tail\nsecond\nthird".len(),
+        "the second push only looked at its own bytes"
     );
 }

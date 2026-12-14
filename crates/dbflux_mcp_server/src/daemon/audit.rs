@@ -287,37 +287,19 @@ impl DaemonServer {
         if count == 0 {
             return;
         }
-        let event = EventRecord::new(
-            chrono::Utc::now().timestamp_millis(),
-            EventSeverity::Warn,
-            EventCategory::System,
-            EventOutcome::Failure,
-        )
-        .with_action(SYSTEM_AUDIT_ROWS_DROPPED)
-        .with_origin(EventOrigin::mcp())
-        .with_actor_id("system")
-        .with_object_ref("agent_socket", "audit_queue")
-        .with_summary(format!(
-            "{count} audit rows were dropped because the daemon's audit queue was full"
-        ))
-        .with_details_json(serde_json::json!({ "dropped_rows": count }).to_string())
-        .with_error(
-            "audit_rows_dropped",
-            "the audit database was not keeping up",
-        );
-        let job = AuditJob {
-            event,
-            failure: "unable to record the dropped audit rows",
-        };
-        if let Some(job) = self.audit_queue.enqueue_aggregate(job, count) {
+        if let Some(job) = self
+            .audit_queue
+            .enqueue_aggregate(dropped_rows_job(count), count)
+        {
             self.write_audit_row(job.event, job.failure).await;
         }
     }
 
     /// Stops the daemon's audit writing: writes what refusals the allowance still
-    /// holds and the dropped-row count, closes the queue and waits up to `bound`
-    /// for the writer to write everything queued. If the bound passes, the rows
-    /// still queued are lost and their number is logged.
+    /// holds, closes the queue, waits for the writer to write everything queued
+    /// and then writes the aggregate of any rows the full queue dropped. One
+    /// deadline of `bound` covers all of it. If the bound passes, the rows still
+    /// queued are lost and their number is logged.
     ///
     /// `accept_peers` calls it when the loop ends by itself. A caller that drops
     /// `accept_peers` instead (a signal handler racing it in a `select!`) must call
@@ -325,27 +307,49 @@ impl DaemonServer {
     /// [`Self::shutdown_clients`], or the queued rows are not written. Wiring it
     /// into `dbflux-server`'s signal path belongs to that crate's own change.
     pub async fn shutdown(&self, bound: Duration) {
+        let deadline = tokio::time::Instant::now() + bound;
         let socket_path = lock_ignoring_poison(&self.audit_socket).clone();
-        if let Some(socket_path) = socket_path {
-            self.flush_refusals(&socket_path).await;
+        if let Some(socket_path) = socket_path
+            && tokio::time::timeout_at(deadline, self.flush_refusals(&socket_path))
+                .await
+                .is_err()
+        {
+            log::warn!(
+                "the suppressed refusal counts were not all written within {}ms",
+                bound.as_millis()
+            );
         }
-        self.report_dropped_rows().await;
         self.audit_queue.close();
 
         let handle = lock_ignoring_poison(&self.audit_writer).take();
-        let Some(handle) = handle else {
-            return;
-        };
-        match tokio::time::timeout(bound, handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(join_error)) => {
-                log::warn!("the audit writer did not finish cleanly: {join_error}")
+        if let Some(handle) = handle {
+            match tokio::time::timeout_at(deadline, handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(join_error)) => {
+                    log::warn!("the audit writer did not finish cleanly: {join_error}")
+                }
+                Err(_) => log::warn!(
+                    "the audit writer did not drain within {}ms; {} queued audit rows are lost",
+                    bound.as_millis(),
+                    self.audit_queue.outstanding()
+                ),
             }
-            Err(_) => log::warn!(
-                "the audit writer did not drain within {}ms; {} queued audit rows are lost",
-                bound.as_millis(),
-                self.audit_queue.outstanding()
-            ),
+        }
+
+        // The queue was full whenever a count is left: nothing can be queued any
+        // more, so the aggregate is written directly, after the rows it follows.
+        let count = self.audit_queue.take_dropped();
+        if count > 0 {
+            let job = dropped_rows_job(count);
+            let written =
+                tokio::time::timeout_at(deadline, self.write_audit_row(job.event, job.failure))
+                    .await;
+            if written.is_err() {
+                log::warn!(
+                    "{count} dropped audit rows were not reported within {}ms",
+                    bound.as_millis()
+                );
+            }
         }
     }
 
@@ -488,6 +492,32 @@ impl DaemonServer {
 
         self.emit_audit_row(event, "unable to record the refused agent connection")
             .await;
+    }
+}
+
+/// The aggregate row for `count` audit rows a full queue dropped.
+fn dropped_rows_job(count: usize) -> AuditJob {
+    let event = EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Warn,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_action(SYSTEM_AUDIT_ROWS_DROPPED)
+    .with_origin(EventOrigin::mcp())
+    .with_actor_id("system")
+    .with_object_ref("agent_socket", "audit_queue")
+    .with_summary(format!(
+        "{count} audit rows were dropped because the daemon's audit queue was full"
+    ))
+    .with_details_json(serde_json::json!({ "dropped_rows": count }).to_string())
+    .with_error(
+        "audit_rows_dropped",
+        "the audit database was not keeping up",
+    );
+    AuditJob {
+        event,
+        failure: "unable to record the dropped audit rows",
     }
 }
 
