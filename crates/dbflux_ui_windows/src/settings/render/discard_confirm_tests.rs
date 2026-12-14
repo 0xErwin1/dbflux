@@ -709,7 +709,9 @@ fn revealing_the_host_keys_moves_to_the_ssh_tunnels_page_and_scrolls(cx: &mut Te
     let (settings, window) = open_settings(cx);
 
     window.update(|window, cx| {
-        settings.update(cx, |settings, cx| settings.reveal_ssh_host_keys(window, cx));
+        settings.update(cx, |settings, cx| {
+            settings.reveal_ssh_host_keys(None, window, cx)
+        });
     });
 
     assert_eq!(
@@ -732,6 +734,26 @@ fn revealing_the_host_keys_moves_to_the_ssh_tunnels_page_and_scrolls(cx: &mut Te
     );
 }
 
+/// Revealing the host keys with a `host:port` pre-sets the recorded keys'
+/// search to it and shows the arrival note; revealing without one leaves the
+/// filter empty.
+#[gpui::test]
+fn revealing_the_host_keys_pre_sets_the_filter_to_the_changed_host(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.reveal_ssh_host_keys(Some("bastion.example.com:22".to_string()), window, cx)
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        window.update(|_, cx| settings.read(cx).ssh_host_key_filter(cx)),
+        Some(("bastion.example.com:22".to_string(), true))
+    );
+}
+
 /// A page with unsaved changes asks before it is left, as any section switch
 /// does; the scroll to the host keys happens once the user confirms.
 #[gpui::test]
@@ -740,7 +762,9 @@ fn revealing_the_host_keys_waits_for_the_discard_confirmation(cx: &mut TestAppCo
     stage_unsaved_theme_change(&settings, window);
 
     window.update(|window, cx| {
-        settings.update(cx, |settings, cx| settings.reveal_ssh_host_keys(window, cx));
+        settings.update(cx, |settings, cx| {
+            settings.reveal_ssh_host_keys(None, window, cx)
+        });
     });
     window.run_until_parked();
 
@@ -776,7 +800,9 @@ fn cancelling_the_discard_prompt_drops_the_pending_host_key_reveal(cx: &mut Test
     stage_unsaved_theme_change(&settings, window);
 
     window.update(|window, cx| {
-        settings.update(cx, |settings, cx| settings.reveal_ssh_host_keys(window, cx));
+        settings.update(cx, |settings, cx| {
+            settings.reveal_ssh_host_keys(None, window, cx)
+        });
     });
     window.update(|_, cx| {
         settings.update(cx, |settings, cx| settings.cancel_section_transition(cx));

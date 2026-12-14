@@ -324,6 +324,11 @@ impl SshTunnelsSection {
                     match result {
                         Ok(_removed) => {
                             this.clear_changed_banner_naming(&host, port);
+                            // The arrival's filter was for this one key: with
+                            // it gone, the full list returns.
+                            if this.host_key_arrival_visible() {
+                                this.set_host_key_query(String::new(), false);
+                            }
                             this.refresh_host_keys(cx);
                         }
                         Err(error) => {
@@ -368,8 +373,7 @@ impl SshTunnelsSection {
     pub(in crate::settings) fn sync_host_key_cursor_target(&mut self) {
         self.ssh_host_key_target = match self.ssh_form_field {
             SshFormField::HostKeyRemove(index) => self
-                .ssh_host_keys
-                .get(index)
+                .visible_host_key(index)
                 .map(|key| (key.host.clone(), key.port)),
             _ => None,
         };
@@ -388,11 +392,10 @@ impl SshTunnelsSection {
             return;
         };
 
-        match self
-            .ssh_host_keys
-            .iter()
-            .position(|key| key.host == host && key.port == port)
-        {
+        match (0..self.visible_host_key_count()).find(|index| {
+            self.visible_host_key(*index)
+                .is_some_and(|key| key.host == host && key.port == port)
+        }) {
             Some(index) => self.ssh_form_field = SshFormField::HostKeyRemove(index),
             None => {
                 self.ssh_form_field = SshFormField::TestButton;
@@ -454,6 +457,7 @@ impl SshTunnelsSection {
         match result {
             Ok(keys) => {
                 self.ssh_host_keys = keys;
+                self.refilter_host_keys();
                 self.ssh_host_keys_error = None;
             }
             Err(error) => {

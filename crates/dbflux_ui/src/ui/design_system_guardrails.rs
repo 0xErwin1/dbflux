@@ -111,8 +111,10 @@ fn settings_files_reject_the_removed_layout_section_header_helper() {
         "settings/ssh_tunnels/mod.rs",
         "settings/ssh_tunnels/keys.rs",
         "settings/ssh_tunnels/host_keys.rs",
+        "settings/ssh_tunnels/host_key_filter/mod.rs",
         "settings/ssh_tunnels_section/mod.rs",
         "settings/ssh_tunnels_section/render.rs",
+        "settings/ssh_tunnels_section/host_keys_render.rs",
     ] {
         let source = read_windows_source(relative_path);
 

@@ -398,10 +398,14 @@ impl ConnectionManagerWindow {
     }
 
     /// The Open Settings action of the changed-key banner: opens Settings at
-    /// the SSH tunnels page, scrolled to the recorded host keys, where the old
-    /// key is removed.
+    /// the SSH tunnels page, scrolled to the recorded host keys filtered to
+    /// the host:port the banner names, where the old key is removed.
     pub(super) fn open_ssh_host_keys_settings(&mut self, cx: &mut Context<Self>) {
-        crate::settings::open_settings_at_ssh_host_keys(self.app_state.clone(), cx);
+        let host_port = self
+            .visible_ssh_host_key_banner(cx)
+            .map(|banner| banner.refusal.host_port());
+
+        crate::settings::open_settings_at_ssh_host_keys(self.app_state.clone(), host_port, cx);
     }
 }
 
