@@ -200,7 +200,13 @@ the parser the drivers use when they connect: a malformed pin, two different pin
 refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
 that does not enforce it (every driver but PostgreSQL, MySQL and MariaDB) is
 refused too, because it would be reported as verified while nothing checks it.
+This holds for the setting under every driver, not only the three that enforce it.
 Strict egress leaves the pin as it is.
+
+A pinned copy whose pin matches a bastion key different from the one the daemon
+has recorded for that bastion replaces the recorded key. The record is shared with
+the other, unpinned profiles of the same bastion, so they connect against the new
+key from then on; this is the key-rotation design, not a side effect.
 
 The daemon never trusts a host key on first use. A tunnel with a pin connects
 only to a bastion presenting that key. A tunnel copied without a pin is accepted,
@@ -256,8 +262,9 @@ was replaced and syncing its directory then failed — is kept, not undone: the 
 content is in place. The reply is still `profile_copied`, with an added `warning`
 field saying the copy may not survive a crash (the field is absent for a durable copy,
 so clients that predate it are unaffected), and the audit row is a warning with
-`"durable": false` in its details. Run the copy again once the directory is reachable
-if the daemon's host crashed before it was synced.
+`"durable": false` in its details. If the daemon's host crashed before the
+directory was synced, first check whether the profile exists, and copy it again only
+when it does not, so the profile is not duplicated.
 
 An approval or rejection cannot be taken back. When its audit row cannot be
 written the reply is `audit_unavailable` and says the decision was applied but not

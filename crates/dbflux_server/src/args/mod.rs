@@ -205,12 +205,14 @@ impl StoreInitArgs {
             reason: format!("{reason}; the accepted values are {flag_ranges}"),
         };
 
-        let Some(memory_kib) = self.kdf_memory_mib.checked_mul(1024) else {
+        let max_memory_mib = Argon2Params::MAX_MEMORY_KIB / 1024;
+        if self.kdf_memory_mib == 0 || self.kdf_memory_mib > max_memory_mib {
             return Err(refused(format!(
-                "memory cost {} MiB is too large",
+                "memory cost {} MiB is outside 1..={max_memory_mib}",
                 self.kdf_memory_mib
             )));
-        };
+        }
+        let memory_kib = self.kdf_memory_mib * 1024;
         let params = Argon2Params::new(memory_kib, self.kdf_iterations, self.kdf_parallelism);
         match params.validate() {
             Ok(()) => Ok(params),

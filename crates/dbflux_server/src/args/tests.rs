@@ -244,6 +244,7 @@ fn store_init_refuses_kdf_values_outside_the_documented_bounds() {
     for (flag, value) in [
         ("--kdf-memory-mib", "0"),
         ("--kdf-memory-mib", "1025"),
+        ("--kdf-memory-mib", "4194305"),
         ("--kdf-memory-mib", "4294967295"),
         ("--kdf-iterations", "0"),
         ("--kdf-iterations", "17"),
@@ -259,6 +260,12 @@ fn store_init_refuses_kdf_values_outside_the_documented_bounds() {
             message.contains("--kdf-"),
             "{flag} {value} must be refused naming the flags: {message}"
         );
+        if flag == "--kdf-memory-mib" {
+            assert!(
+                message.contains("MiB") && !message.contains("KiB"),
+                "the memory bound is reported in MiB: {message}"
+            );
+        }
     }
 }
 
