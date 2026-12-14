@@ -1318,6 +1318,99 @@ async fn shutdown_keeps_its_bound_while_the_refusal_flush_waits_on_the_database(
     );
 }
 
+/// Sets a flag when the future that owns it is dropped, which is what aborting
+/// or finishing a task does to its body.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A writer that cannot drain within the bound is stopped, not left running
+/// detached where nothing can await it again.
+#[tokio::test]
+async fn shutdown_aborts_an_audit_writer_that_misses_the_drain_deadline() {
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(
+            dbflux_audit::AuditService::new_sqlite(dbflux_audit::temp_sqlite_path(
+                "daemon_writer_abort.sqlite",
+            ))
+            .expect("test audit service"),
+        ),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = DropFlag(dropped.clone());
+    *daemon.audit_writer.lock().expect("the audit writer lock") = Some(tokio::spawn(async move {
+        let _flag = flag;
+        std::future::pending::<()>().await;
+    }));
+
+    daemon.shutdown(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+
+    assert!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "the writer that missed the deadline was still running after shutdown returned"
+    );
+}
+
+/// A drain cut short by the connection ending still leaves the writer owned by
+/// the guard, so dropping the guard stops it.
+#[tokio::test]
+async fn a_cancelled_output_drain_leaves_the_writer_owned_by_the_bridge() {
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = DropFlag(dropped.clone());
+    let inbound = tokio::spawn(std::future::pending::<()>());
+    let outbound = tokio::spawn(async move {
+        let _flag = flag;
+        std::future::pending::<()>().await;
+    });
+    let mut bridge = super::request_rate::ConnectionBridge::new(inbound, outbound);
+
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), bridge.drain_output()).await;
+    assert!(cancelled.is_err(), "the drain was still waiting");
+    drop(bridge);
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    assert!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "the writer outlived the bridge that was cancelled mid-drain"
+    );
+}
+
+/// Summaries the flush could not write inside the deadline are counted, not
+/// silently lost.
+#[tokio::test]
+async fn a_timed_out_refusal_flush_reports_how_many_counts_it_discarded() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_flush_discard.sqlite");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(
+            dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service"),
+        ),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    for uid in [11, 12, 13] {
+        for _ in 0..REFUSAL_AUDIT_ROWS_PER_WINDOW + 2 {
+            daemon.refusal_record(uid, REASON);
+        }
+    }
+    let wedge = hold_audit_write_lock(&audit_path);
+
+    let discarded = daemon
+        .flush_refusals_until(
+            std::path::Path::new("/run/dbflux/agent.sock"),
+            Some(tokio::time::Instant::now() + Duration::from_millis(200)),
+        )
+        .await;
+    drop(wedge);
+
+    assert_eq!(discarded, 6, "three uids, two suppressed counts each");
+}
+
 /// Rows the full queue dropped are reported once more at shutdown even when the
 /// queue is still full at that moment: the count is not left behind.
 #[tokio::test]

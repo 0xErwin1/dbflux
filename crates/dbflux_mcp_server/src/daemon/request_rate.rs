@@ -257,15 +257,21 @@ impl ConnectionBridge {
     /// Waits, bounded, for the writer to finish what it owes the peer. Without
     /// it the guard's abort would cut a refusal the peer is waiting for.
     pub(crate) async fn drain_output(&mut self) {
-        let Some(mut outbound) = self.outbound.take() else {
+        // The handle stays in the guard while it is awaited, so a cancelled
+        // drain still ends with the guard's drop aborting the writer.
+        let Some(outbound) = self.outbound.as_mut() else {
             return;
         };
-        if tokio::time::timeout(OUTPUT_DRAIN_BOUND, &mut outbound)
+        if tokio::time::timeout(OUTPUT_DRAIN_BOUND, outbound)
             .await
             .is_err()
         {
             log::info!("the connection's replies were not written within the drain bound");
-            outbound.abort();
+            if let Some(outbound) = self.outbound.take() {
+                outbound.abort();
+            }
+        } else {
+            self.outbound = None;
         }
     }
 }

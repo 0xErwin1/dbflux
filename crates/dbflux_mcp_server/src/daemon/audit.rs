@@ -200,6 +200,18 @@ impl DaemonServer {
     /// Called when the accept loop stops; without it the refusals a window counted
     /// after its allowance was spent would be lost.
     pub async fn flush_refusals(&self, socket_path: &Path) {
+        self.flush_refusals_until(socket_path, None).await;
+    }
+
+    /// Writes the held suppressed counts, giving up at `deadline` when one is
+    /// given. Returns how many suppressed refusals were discarded because the
+    /// deadline passed before their summary was written; the summary being
+    /// written when it passed counts as discarded.
+    pub(super) async fn flush_refusals_until(
+        &self,
+        socket_path: &Path,
+        deadline: Option<tokio::time::Instant>,
+    ) -> usize {
         let pending: Vec<SuppressedRefusals> = {
             let mut refusals = match self.refusals.lock() {
                 Ok(refusals) => refusals,
@@ -207,15 +219,29 @@ impl DaemonServer {
             };
             refusals.flush()
         };
+        let mut discarded = 0;
         for suppressed in pending {
-            self.record_suppressed(
+            if discarded > 0 {
+                discarded += suppressed.closed.suppressed;
+                continue;
+            }
+            let count = suppressed.closed.suppressed;
+            let write = self.record_suppressed(
                 suppressed.uid,
                 socket_path,
                 &suppressed.closed,
                 suppressed.reason,
-            )
-            .await;
+            );
+            match deadline {
+                Some(deadline) => {
+                    if tokio::time::timeout_at(deadline, write).await.is_err() {
+                        discarded += count;
+                    }
+                }
+                None => write.await,
+            }
         }
+        discarded
     }
 
     /// What the refusal allowance says about writing one more row for `uid`.
@@ -309,30 +335,35 @@ impl DaemonServer {
     pub async fn shutdown(&self, bound: Duration) {
         let deadline = tokio::time::Instant::now() + bound;
         let socket_path = lock_ignoring_poison(&self.audit_socket).clone();
-        if let Some(socket_path) = socket_path
-            && tokio::time::timeout_at(deadline, self.flush_refusals(&socket_path))
-                .await
-                .is_err()
-        {
-            log::warn!(
-                "the suppressed refusal counts were not all written within {}ms",
-                bound.as_millis()
-            );
+        if let Some(socket_path) = socket_path {
+            let discarded = self
+                .flush_refusals_until(&socket_path, Some(deadline))
+                .await;
+            if discarded > 0 {
+                log::warn!(
+                    "the suppressed refusal counts were not all written within {}ms; \
+                     {discarded} suppressed refusals are not in the audit log",
+                    bound.as_millis()
+                );
+            }
         }
         self.audit_queue.close();
 
         let handle = lock_ignoring_poison(&self.audit_writer).take();
-        if let Some(handle) = handle {
-            match tokio::time::timeout_at(deadline, handle).await {
+        if let Some(mut handle) = handle {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
                 Ok(Ok(())) => {}
                 Ok(Err(join_error)) => {
                     log::warn!("the audit writer did not finish cleanly: {join_error}")
                 }
-                Err(_) => log::warn!(
-                    "the audit writer did not drain within {}ms; {} queued audit rows are lost",
-                    bound.as_millis(),
-                    self.audit_queue.outstanding()
-                ),
+                Err(_) => {
+                    handle.abort();
+                    log::warn!(
+                        "the audit writer did not drain within {}ms; {} queued audit rows are lost",
+                        bound.as_millis(),
+                        self.audit_queue.outstanding()
+                    );
+                }
             }
         }
 

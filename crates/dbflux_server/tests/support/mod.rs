@@ -320,9 +320,19 @@ impl DaemonProcess {
     pub(crate) fn refuse_once(&self) {
         let mut stream = std::os::unix::net::UnixStream::connect(self.socket_path())
             .expect("connect to the agent socket");
-        stream
-            .write_all(b" ")
-            .expect("send the first byte that makes the daemon judge the cap");
+        // A peer refused at accept (the cap, an unauthorized uid) can already be
+        // closed by the time its first byte is written; that is the refusal.
+        match stream.write_all(b" ") {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => {
+                panic!("send the first byte that makes the daemon judge the cap: {error}")
+            }
+        }
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("a refused peer is closed instead of left hanging");
@@ -336,17 +346,47 @@ impl DaemonProcess {
         }
     }
 
-    /// A peer that connected and stays silent, holding one of its uid's
-    /// connection slots for as long as it is alive: the daemon cannot close
-    /// it before its idle timeout, so only a stop ends it.
+    /// A peer that holds one of its uid's connection slots and then stays
+    /// silent for as long as it is alive: the daemon cannot close it before its
+    /// idle timeout, so only a stop ends it.
+    ///
+    /// The slot is taken when the daemon reads the first byte, which happens
+    /// asynchronously. The helper therefore completes an MCP `initialize` and
+    /// returns only once the reply proves the slot is held.
     pub(crate) fn idle_connection(&self) -> std::os::unix::net::UnixStream {
+        const INITIALIZE_REQUEST: &str = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","#,
+            r#""capabilities":{},"clientInfo":{"name":"idle-connection","version":"0"}}}"#,
+            "\n"
+        );
+
         let mut stream = std::os::unix::net::UnixStream::connect(self.socket_path())
             .expect("an agent that connects and then stays silent");
-        // A peer takes its connection slot with its first byte; one space starts
-        // no frame, so the peer holds the slot without asking for anything.
         stream
-            .write_all(b" ")
-            .expect("send the first byte that takes the connection slot");
+            .write_all(INITIALIZE_REQUEST.as_bytes())
+            .expect("send the initialize that takes the connection slot");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("bound the wait for the initialize reply");
+
+        let mut reply = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(1) if byte[0] == b'\n' => break,
+                Ok(1) => reply.push(byte[0]),
+                Ok(_) => panic!("the daemon closed an idle peer's connection before answering"),
+                Err(error) => panic!("the daemon did not answer the initialize in time: {error}"),
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&reply).contains("\"result\""),
+            "the initialize was answered: {}",
+            String::from_utf8_lossy(&reply)
+        );
+        stream
+            .set_read_timeout(None)
+            .expect("an idle peer waits without a read timeout");
         stream
     }
 
