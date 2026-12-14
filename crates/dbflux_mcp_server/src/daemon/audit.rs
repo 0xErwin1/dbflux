@@ -341,8 +341,9 @@ impl DaemonServer {
                 .await;
             if discarded > 0 {
                 log::warn!(
-                    "the suppressed refusal counts were not all written within {}ms; \
-                     {discarded} suppressed refusals are not in the audit log",
+                    "the suppressed refusal counts were not all confirmed written within \
+                     {}ms; {discarded} suppressed refusals may be missing from the audit log \
+                     (a write still in flight can land after the deadline)",
                     bound.as_millis()
                 );
             }
