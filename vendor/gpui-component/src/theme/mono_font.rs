@@ -95,13 +95,20 @@ fn installed_default_mono_font_family(cx: &App) -> SharedString {
 /// and the probes only ask about the platform's monospace defaults, none
 /// of which is a fallback-stack family.
 ///
-/// Resolving panics where no font at all is installed (the web, before the
-/// application adds its own), so the caller guards for that first.
+/// Resolves with `TextSystem::try_resolve_font`, never `resolve_font`: that one
+/// panics when no installed family is in GPUI's fallback stack, which is where a
+/// platform that installs its system fonts after the first window starts, and
+/// where the web starts before the application adds its own. A family that does
+/// not resolve at all is not installed.
 pub(super) fn family_is_installed(cx: &App, family: &str) -> bool {
     let text_system = cx.text_system();
-    let installed = text_system.resolve_font(&font(family));
-    let missing = text_system.resolve_font(&font(MISSING_FONT_FAMILY));
-    installed != missing
+    let Some(installed) = text_system.try_resolve_font(&font(family)) else {
+        return false;
+    };
+    match text_system.try_resolve_font(&font(MISSING_FONT_FAMILY)) {
+        Some(missing) => installed != missing,
+        None => true,
+    }
 }
 
 /// A family nothing installs, so what it resolves to is the text system's
