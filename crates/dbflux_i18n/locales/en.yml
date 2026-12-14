@@ -6125,6 +6125,8 @@ settings:
       count: "· %{total}"
       count_filtered: "· %{shown} of %{total}"
       thousands_separator: ","
+      count_aria: "%{total} recorded host keys"
+      count_filtered_aria: "%{shown} of %{total} recorded host keys"
       clear_filter: "Clear filter"
       no_match: "No recorded host keys match “%{query}”"
       no_match_hint: "The search covers the host, the port and the SHA256 fingerprint."

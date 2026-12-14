@@ -4,6 +4,7 @@
 //! approved artboards `design/redesign-islands-ssh-host-key-*/06` and `07`.
 
 use super::*;
+use crate::settings::ssh_tunnels::host_key_filter::highlight_ranges;
 use dbflux_components::primitives::{Chamfer, ChamferRing, Kbd};
 use dbflux_components::tokens::{ChamferCut, ChromeColors, Fields};
 use gpui_component::scroll::ScrollableElement;
@@ -104,6 +105,8 @@ impl SshTunnelsSection {
         header.child(
             div()
                 .id("ssh-host-keys-count")
+                .role(Role::Label)
+                .aria_label(self.host_key_count_aria_text())
                 .child(Text::code(self.host_key_count_text())),
         )
     }
@@ -236,6 +239,7 @@ impl SshTunnelsSection {
             id,
             dbflux_i18n::t!("settings.ssh_tunnels.host_keys.clear_filter"),
         )
+        .secondary()
         .inline()
         .icon(AppIcon::X)
         .on_click(cx.listener(|this, _, _, cx| this.clear_host_key_filter(cx)))
@@ -343,6 +347,51 @@ impl SshTunnelsSection {
             )
     }
 
+    /// `text` with the substrings the query matches in the tint and bold, as
+    /// the command palette marks its matches. Each part keeps the role's
+    /// font, so the text reads the same unmarked.
+    fn marked_text(
+        &self,
+        row: usize,
+        part: &'static str,
+        role: fn(SharedString) -> Text,
+        text: &str,
+        cx: &App,
+    ) -> Div {
+        let tint = ChromeColors::tint(cx.theme());
+        let ranges = highlight_ranges(text, &self.host_key_query);
+        let mut line = div().flex().min_w_0().overflow_hidden().whitespace_nowrap();
+        let mut cursor = 0;
+
+        for (number, range) in ranges.into_iter().enumerate() {
+            if let Some(before) = text
+                .get(cursor..range.start)
+                .filter(|part| !part.is_empty())
+            {
+                line = line.child(role(SharedString::from(before.to_string())));
+            }
+            if let Some(matched) = text.get(range.clone()) {
+                line = line.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "ssh-host-key-mark-{row}-{part}-{number}"
+                        )))
+                        .child(
+                            role(SharedString::from(matched.to_string()))
+                                .color(tint)
+                                .font_weight(gpui::FontWeight::BOLD),
+                        ),
+                );
+            }
+            cursor = range.end;
+        }
+        if let Some(rest) = text.get(cursor..).filter(|part| !part.is_empty()) {
+            line = line.child(role(SharedString::from(rest.to_string())));
+        }
+
+        line
+    }
+
     /// One recorded host key: the host:port, its fingerprint, and Remove.
     pub(super) fn render_host_key_row(
         &self,
@@ -378,8 +427,14 @@ impl SshTunnelsSection {
                         .gap(Spacing::XXS)
                         .min_w_0()
                         .flex_1()
-                        .child(Text::code(host_port.clone()))
-                        .child(div().truncate().child(Text::key_hint(&key.fingerprint))),
+                        .child(self.marked_text(index, "host", Text::code, &host_port, cx))
+                        .child(self.marked_text(
+                            index,
+                            "fingerprint",
+                            Text::key_hint,
+                            &key.fingerprint,
+                            cx,
+                        )),
                 )
                 .child(
                     Button::new(

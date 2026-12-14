@@ -13,6 +13,25 @@ fn matches_lowercase(key: &RecordedHostKey, needle: &str) -> bool {
         || key.fingerprint.to_lowercase().contains(needle)
 }
 
+/// Byte ranges of `text` the case-insensitive `query` matches, in order and
+/// non-overlapping: what the list marks in a row.
+pub(in crate::settings) fn highlight_ranges(
+    text: &str,
+    query: &str,
+) -> Vec<std::ops::Range<usize>> {
+    let needle = query.to_lowercase();
+    let haystack = text.to_lowercase();
+    // Lowercasing that changes the byte length would shift every range.
+    if needle.is_empty() || haystack.len() != text.len() {
+        return Vec::new();
+    }
+
+    haystack
+        .match_indices(&needle)
+        .map(|(start, found)| start..start + found.len())
+        .collect()
+}
+
 /// Indices of the keys `query` keeps, in the order of `keys`; the match is
 /// case-insensitive.
 pub(super) fn matching_host_keys(keys: &[RecordedHostKey], query: &str) -> Vec<usize> {
@@ -48,16 +67,45 @@ pub(super) fn host_key_count_label(
     total: usize,
     filtered: bool,
 ) -> String {
-    let separator = translate("settings.ssh_tunnels.host_keys.thousands_separator");
-    let template = translate(if filtered {
-        "settings.ssh_tunnels.host_keys.count_filtered"
-    } else {
-        "settings.ssh_tunnels.host_keys.count"
-    });
+    format_count(
+        &translate,
+        if filtered { "count_filtered" } else { "count" },
+        shown,
+        total,
+    )
+}
 
-    template
+fn format_count(
+    translate: &impl Fn(&str) -> String,
+    key: &str,
+    shown: usize,
+    total: usize,
+) -> String {
+    let separator = translate("settings.ssh_tunnels.host_keys.thousands_separator");
+
+    translate(&format!("settings.ssh_tunnels.host_keys.{key}"))
         .replace("%{shown}", &group_digits(shown, &separator))
         .replace("%{total}", &group_digits(total, &separator))
+}
+
+/// The accessible name of the count: `1,304 recorded host keys`, or
+/// `3 of 1,304 recorded host keys` while a query filters.
+pub(super) fn host_key_count_aria(
+    translate: impl Fn(&str) -> String,
+    shown: usize,
+    total: usize,
+    filtered: bool,
+) -> String {
+    format_count(
+        &translate,
+        if filtered {
+            "count_filtered_aria"
+        } else {
+            "count_aria"
+        },
+        shown,
+        total,
+    )
 }
 
 impl SshTunnelsSection {
@@ -84,6 +132,16 @@ impl SshTunnelsSection {
     /// The header's count text for the current query.
     pub(in crate::settings) fn host_key_count_text(&self) -> String {
         host_key_count_label(
+            dbflux_i18n::translate,
+            self.visible_host_key_count(),
+            self.ssh_host_keys.len(),
+            !self.host_key_query.is_empty(),
+        )
+    }
+
+    /// The accessible name of the header count for the current query.
+    pub(in crate::settings) fn host_key_count_aria_text(&self) -> String {
+        host_key_count_aria(
             dbflux_i18n::translate,
             self.visible_host_key_count(),
             self.ssh_host_keys.len(),

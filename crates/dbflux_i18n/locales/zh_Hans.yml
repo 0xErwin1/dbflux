@@ -6125,6 +6125,8 @@ settings:
       count: "· %{total}"
       count_filtered: "· %{shown} / %{total}"
       thousands_separator: ","
+      count_aria: "%{total} 个已记录的主机密钥"
+      count_filtered_aria: "%{total} 个已记录的主机密钥中的 %{shown} 个"
       clear_filter: "清除筛选"
       no_match: "没有已记录的主机密钥匹配“%{query}”"
       no_match_hint: "搜索范围包括主机、端口和 SHA256 指纹。"

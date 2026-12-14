@@ -21,7 +21,7 @@ use super::ssh_tunnels_section::{
 };
 use crate::ssh_host_key_banner::HostKeyRefusal;
 
-mod host_key_filter;
+pub(in crate::settings) mod host_key_filter;
 mod host_keys;
 mod keys;
 #[cfg(test)]

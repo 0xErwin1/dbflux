@@ -1,5 +1,7 @@
 use super::super::tests::{HostKeyStoreFixture, focus_form, with_ssh_section_harness};
-use super::{group_digits, host_key_count_label, matching_host_keys};
+use super::{
+    group_digits, highlight_ranges, host_key_count_aria, host_key_count_label, matching_host_keys,
+};
 use crate::settings::form_section::FormSection;
 use crate::settings::ssh_tunnels_section::{SshFocus, SshFormField, SshTunnelsSection};
 use dbflux_ssh::RecordedHostKey;
@@ -1007,4 +1009,126 @@ fn the_search_ring_follows_the_focus_of_its_input(cx: &mut TestAppContext) {
             "a field focused any way, a click included, shows its ring"
         );
     });
+}
+
+#[test]
+fn highlight_ranges_are_the_case_insensitive_match_positions() {
+    assert_eq!(
+        highlight_ranges("db-0001.Example.com:22", "EXAMPLE"),
+        vec![8..15]
+    );
+    assert_eq!(
+        highlight_ranges("bastion.example.com:22", "bastion.example.com:22"),
+        vec![0..22],
+        "host:port as typed"
+    );
+    assert_eq!(
+        highlight_ranges("SHA256:aXa/Xa+xA", "xa"),
+        vec![8..10, 11..13, 14..16],
+        "every occurrence, none overlapping"
+    );
+    assert_eq!(highlight_ranges("aaaa", "aa"), vec![0..2, 2..4]);
+    assert!(highlight_ranges("alpha", "").is_empty());
+    assert!(highlight_ranges("alpha", "zeta").is_empty());
+}
+
+#[test]
+fn the_count_has_an_accessible_name_per_locale_form() {
+    let en = |key: &str| dbflux_i18n::translate_in("en", key);
+    assert_eq!(
+        host_key_count_aria(en, 1304, 1304, false),
+        "1,304 recorded host keys"
+    );
+    assert_eq!(
+        host_key_count_aria(en, 3, 1304, true),
+        "3 of 1,304 recorded host keys"
+    );
+    for locale in ["es", "ko", "pt_BR", "zh_Hans"] {
+        let name = host_key_count_aria(|key| dbflux_i18n::translate_in(locale, key), 3, 1304, true);
+        assert!(
+            !name.is_empty() && !name.contains("recorded host keys"),
+            "{locale}: {name}"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_count_is_found_by_its_accessible_name(cx: &mut TestAppContext) {
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        let capture = FrameCapture::observe(window);
+        load_keys(section, window, three_keys());
+        let frame = capture.frame(window);
+        assert_eq!(
+            dbflux_components::accessibility::accessible_name(&frame, "ssh-host-keys-count"),
+            Some("3 recorded host keys".to_string())
+        );
+
+        with_section(section, window, |s| {
+            s.set_host_key_query("2222".into(), false)
+        });
+        render(window);
+        let frame = capture.frame(window);
+        assert_eq!(
+            dbflux_components::accessibility::accessible_name(&frame, "ssh-host-keys-count"),
+            Some("1 of 3 recorded host keys".to_string())
+        );
+    });
+}
+
+#[gpui::test]
+fn matched_text_is_marked_in_host_port_and_fingerprint(cx: &mut TestAppContext) {
+    with_ssh_section_harness(cx, |_app_state, section, window| {
+        let capture = FrameCapture::observe(window);
+        load_keys(section, window, three_keys());
+        with_section(section, window, |s| {
+            s.set_host_key_query("OMEGA".into(), false)
+        });
+        render(window);
+        let marks = marked_texts(&capture, window);
+        assert_eq!(
+            marks,
+            vec!["omega".to_string()],
+            "host match only: {marks:?}"
+        );
+
+        with_section(section, window, |s| {
+            s.set_host_key_query("sha256:zz".into(), false)
+        });
+        render(window);
+        let marks = marked_texts(&capture, window);
+        assert_eq!(
+            marks,
+            vec!["SHA256:zz".to_string()],
+            "the fingerprint: {marks:?}"
+        );
+
+        with_section(section, window, |s| {
+            s.set_host_key_query("omega.internal:2222".into(), false)
+        });
+        render(window);
+        let marks = marked_texts(&capture, window);
+        assert_eq!(
+            marks,
+            vec!["omega.internal:2222".to_string()],
+            "host:port as typed"
+        );
+
+        with_section(section, window, |s| {
+            s.set_host_key_query(String::new(), false)
+        });
+        render(window);
+        assert!(
+            marked_texts(&capture, window).is_empty(),
+            "no query, no marks"
+        );
+    });
+}
+
+fn marked_texts(capture: &FrameCapture, window: &mut VisualTestContext) -> Vec<String> {
+    capture
+        .frame(window)
+        .nodes()
+        .filter(|(_, node)| node.id().starts_with("ssh-host-key-mark-"))
+        .map(|(_, node)| node.content_text().to_owned())
+        .collect()
 }

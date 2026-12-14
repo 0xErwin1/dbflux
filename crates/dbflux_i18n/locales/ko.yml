@@ -6124,6 +6124,8 @@ settings:
       count: "· %{total}"
       count_filtered: "· %{total}개 중 %{shown}개"
       thousands_separator: ","
+      count_aria: "기록된 호스트 키 %{total}개"
+      count_filtered_aria: "기록된 호스트 키 %{total}개 중 %{shown}개"
       clear_filter: "필터 지우기"
       no_match: "“%{query}”와(과) 일치하는 기록된 호스트 키가 없습니다"
       no_match_hint: "검색은 호스트, 포트, SHA256 지문을 대상으로 합니다."

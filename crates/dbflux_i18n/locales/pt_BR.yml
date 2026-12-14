@@ -6118,6 +6118,8 @@ settings:
       count: "· %{total}"
       count_filtered: "· %{shown} de %{total}"
       thousands_separator: "."
+      count_aria: "%{total} chaves de host registradas"
+      count_filtered_aria: "%{shown} de %{total} chaves de host registradas"
       clear_filter: "Limpar filtro"
       no_match: "Nenhuma chave de host registrada corresponde a “%{query}”"
       no_match_hint: "A busca cobre o host, a porta e a impressão digital SHA256."
