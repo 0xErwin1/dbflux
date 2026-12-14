@@ -183,10 +183,21 @@ pub(crate) fn copy_event(
     new_profile_id: &str,
     name: &str,
     entries: usize,
+    not_durable: Option<&str>,
 ) -> EventRecord {
+    let severity = if not_durable.is_some() {
+        EventSeverity::Warn
+    } else {
+        EventSeverity::Info
+    };
+    let durability_note = if not_durable.is_some() {
+        "; the store's directory could not be synced, so the copy is not durable"
+    } else {
+        ""
+    };
     EventRecord::new(
         chrono::Utc::now().timestamp_millis(),
-        EventSeverity::Info,
+        severity,
         EventCategory::Config,
         EventOutcome::Success,
     )
@@ -196,13 +207,15 @@ pub(crate) fn copy_event(
     .with_object_ref("connection_profile", new_profile_id)
     .with_summary(format!(
         "Operator uid {uid} copied profile '{name}' ({source_profile_id}) from the desktop \
-         as {new_profile_id}, with {entries} secret(s) written into the encrypted store"
+         as {new_profile_id}, with {entries} secret(s) written into the encrypted store\
+         {durability_note}"
     ))
     .with_details_json(
         serde_json::json!({
             "source_profile_id": source_profile_id,
             "new_profile_id": new_profile_id,
             "secrets_written": entries,
+            "durable": not_durable.is_none(),
         })
         .to_string(),
     )

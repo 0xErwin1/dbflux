@@ -246,6 +246,14 @@ names the copied profile's id and what remained, because that copy can come back
 at the next start. The whole copy, its audit row and its rollback run to their end
 even if the connection that asked for it goes away meanwhile.
 
+A copy whose store write was applied but could not be made durable — the store file
+was replaced and syncing its directory then failed — is kept, not undone: the new
+content is in place. The reply is still `profile_copied`, with an added `warning`
+field saying the copy may not survive a crash (the field is absent for a durable copy,
+so clients that predate it are unaffected), and the audit row is a warning with
+`"durable": false` in its details. Run the copy again once the directory is reachable
+if the daemon's host crashed before it was synced.
+
 An approval or rejection cannot be taken back. When its audit row cannot be
 written the reply is `audit_unavailable` and says the decision was applied but not
 audited; the decision stays applied. When the decision does not finish within the
