@@ -2,6 +2,7 @@ use crate::PostgresDriver;
 use dbflux_core::{ConnectionProfile, DbConfig, DbDriver, DbError};
 
 use super::test_identity::{TEST_CA_PEM, TEST_CLIENT_KEY_PEM};
+use crate::test_peer::HeldPeer;
 
 /// A temp directory removed on drop, so a failing assertion still cleans up.
 struct Scratch(std::path::PathBuf);
@@ -39,12 +40,8 @@ impl Drop for Scratch {
     }
 }
 
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-    listener.local_addr().expect("bound address").port()
-}
-
 fn form_profile(
+    port: u16,
     ssl_mode: &str,
     root: Option<String>,
     cert: Option<String>,
@@ -56,7 +53,7 @@ fn form_profile(
             use_uri: false,
             uri: None,
             host: "127.0.0.1".to_string(),
-            port: closed_port(),
+            port,
             user: "testuser".to_string(),
             database: "testdb".to_string(),
             ssl_mode: Some(ssl_mode.to_string()),
@@ -99,10 +96,17 @@ fn connect_error(profile: &ConnectionProfile) -> String {
 
 #[test]
 fn form_missing_root_certificate_is_reported_by_path() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_root");
     let root = scratch.missing("ca.pem");
 
-    let message = connect_error(&form_profile("verify-full", Some(root.clone()), None, None));
+    let message = connect_error(&form_profile(
+        peer.port(),
+        "verify-full",
+        Some(root.clone()),
+        None,
+        None,
+    ));
 
     assert!(
         message.contains("TLS root certificate") && message.contains(&root),
@@ -112,11 +116,13 @@ fn form_missing_root_certificate_is_reported_by_path() {
 
 #[test]
 fn form_missing_client_key_is_reported_by_path() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_key");
     let cert = scratch.write("client.pem", TEST_CA_PEM);
     let key = scratch.missing("client.key");
 
     let message = connect_error(&form_profile(
+        peer.port(),
         "require",
         None,
         Some(cert),
@@ -131,10 +137,17 @@ fn form_missing_client_key_is_reported_by_path() {
 
 #[test]
 fn form_invalid_root_certificate_is_reported_by_path() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_garbage");
     let root = scratch.write("ca.pem", "not a certificate");
 
-    let message = connect_error(&form_profile("verify-ca", Some(root.clone()), None, None));
+    let message = connect_error(&form_profile(
+        peer.port(),
+        "verify-ca",
+        Some(root.clone()),
+        None,
+        None,
+    ));
 
     assert!(
         message.contains("Invalid TLS root certificate") && message.contains(&root),
@@ -144,6 +157,7 @@ fn form_invalid_root_certificate_is_reported_by_path() {
 
 #[test]
 fn form_root_certificate_bundle_adds_every_pem_block() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_bundle");
     let root = scratch.write("ca.pem", &format!("{TEST_CA_PEM}{TEST_CA_PEM}"));
 
@@ -154,22 +168,35 @@ fn form_root_certificate_bundle_adds_every_pem_block() {
         "both PEM blocks must be added to the trust store"
     );
 
-    let message = connect_error(&form_profile("verify-full", Some(root), None, None));
+    let message = connect_error(&form_profile(
+        peer.port(),
+        "verify-full",
+        Some(root),
+        None,
+        None,
+    ));
     assert!(
-        message.contains("Connection refused"),
+        peer.dials() >= 1,
         "a CA bundle should build the connector and fail only on the socket: {message}"
     );
 }
 
 #[test]
 fn form_root_certificate_bundle_with_a_malformed_block_is_rejected() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_bundle_bad");
     let root = scratch.write(
         "ca.pem",
         &format!("{TEST_CA_PEM}-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n"),
     );
 
-    let message = connect_error(&form_profile("verify-full", Some(root.clone()), None, None));
+    let message = connect_error(&form_profile(
+        peer.port(),
+        "verify-full",
+        Some(root.clone()),
+        None,
+        None,
+    ));
 
     assert!(
         message.contains("Invalid TLS root certificate") && message.contains(&root),
@@ -179,10 +206,17 @@ fn form_root_certificate_bundle_with_a_malformed_block_is_rejected() {
 
 #[test]
 fn form_empty_root_certificate_file_is_rejected() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_bundle_empty");
     let root = scratch.write("ca.pem", "");
 
-    let message = connect_error(&form_profile("verify-ca", Some(root.clone()), None, None));
+    let message = connect_error(&form_profile(
+        peer.port(),
+        "verify-ca",
+        Some(root.clone()),
+        None,
+        None,
+    ));
 
     assert!(
         message.contains("Invalid TLS root certificate") && message.contains(&root),
@@ -192,12 +226,14 @@ fn form_empty_root_certificate_file_is_rejected() {
 
 #[test]
 fn form_valid_certificates_reach_the_network() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_valid");
     let root = scratch.write("ca.pem", TEST_CA_PEM);
     let cert = scratch.write("client.pem", TEST_CA_PEM);
     let key = scratch.write("client.key", TEST_CLIENT_KEY_PEM);
 
     let message = connect_error(&form_profile(
+        peer.port(),
         "verify-full",
         Some(root),
         Some(cert),
@@ -205,64 +241,78 @@ fn form_valid_certificates_reach_the_network() {
     ));
 
     assert!(
-        message.contains("Connection refused"),
+        peer.dials() >= 1,
         "valid certificates should build the connector and fail only on the socket: {message}"
     );
 }
 
 #[test]
 fn form_modes_without_chain_validation_ignore_a_stale_root_certificate() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_stale_root");
     let root = scratch.missing("ca.pem");
 
     for mode in ["require", "prefer"] {
-        let message = connect_error(&form_profile(mode, Some(root.clone()), None, None));
+        let message = connect_error(&form_profile(
+            peer.port(),
+            mode,
+            Some(root.clone()),
+            None,
+            None,
+        ));
         assert!(
-            !message.contains(&root) && message.contains("Connection refused"),
+            !message.contains(&root),
             "{mode} must not load the root certificate: {message}"
         );
     }
-}
-
-#[test]
-fn prefer_with_missing_client_key_fails_before_any_connection_attempt() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let port = listener.local_addr().expect("addr").port();
-    let scratch = Scratch::new("prefer_missing");
-    let cert = scratch.write("client.pem", TEST_CA_PEM);
-    let key = scratch.missing("client.key");
-
-    let mut profile = form_profile("prefer", None, Some(cert), Some(key.clone()));
-    if let DbConfig::Postgres { port: target, .. } = &mut profile.config {
-        *target = port;
-    }
-
-    let message = connect_error(&profile);
-    assert!(message.contains(&key), "{message}");
     assert!(
-        listener.accept().is_err(),
-        "no TCP connection must be attempted"
+        peer.dials() >= 2,
+        "both modes must proceed to the socket without loading the root certificate"
     );
 }
 
 #[test]
+fn prefer_with_missing_client_key_fails_before_any_connection_attempt() {
+    let peer = HeldPeer::start();
+    let scratch = Scratch::new("prefer_missing");
+    let cert = scratch.write("client.pem", TEST_CA_PEM);
+    let key = scratch.missing("client.key");
+
+    let profile = form_profile(peer.port(), "prefer", None, Some(cert), Some(key.clone()));
+
+    let message = connect_error(&profile);
+    assert!(message.contains(&key), "{message}");
+    assert_eq!(peer.dials(), 0, "no TCP connection must be attempted");
+}
+
+#[test]
 fn form_disable_ignores_certificate_paths() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("form_disable");
     let root = scratch.missing("ca.pem");
 
-    let message = connect_error(&form_profile("disable", Some(root), None, None));
+    let message = connect_error(&form_profile(
+        peer.port(),
+        "disable",
+        Some(root),
+        None,
+        None,
+    ));
 
-    assert!(message.contains("Connection refused"), "{message}");
+    assert!(
+        peer.dials() >= 1,
+        "the connection must reach the socket: {message}"
+    );
 }
 
 #[test]
 fn uri_sslrootcert_is_accepted_and_configures_the_connector() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("uri_root");
     let root = scratch.missing("ca.pem");
     let uri = format!(
         "postgresql://user@127.0.0.1:{}/db?sslmode=verify-full&sslrootcert={root}",
-        closed_port()
+        peer.port()
     );
 
     let message = connect_error(&uri_profile(uri));
@@ -279,28 +329,33 @@ fn uri_sslrootcert_is_accepted_and_configures_the_connector() {
 
 #[test]
 fn uri_valid_certificates_reach_the_network() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("uri_valid");
     let root = scratch.write("ca.pem", TEST_CA_PEM);
     let cert = scratch.write("client.pem", TEST_CA_PEM);
     let key = scratch.write("client.key", TEST_CLIENT_KEY_PEM);
     let uri = format!(
         "postgresql://user@127.0.0.1:{}/db?sslmode=verify-full&sslrootcert={root}&sslcert={cert}&sslkey={key}",
-        closed_port()
+        peer.port()
     );
 
     let message = connect_error(&uri_profile(uri));
 
     assert!(!message.contains("unknown option"), "{message}");
-    assert!(message.contains("Connection refused"), "{message}");
+    assert!(
+        peer.dials() >= 1,
+        "the connection must reach the socket: {message}"
+    );
 }
 
 #[test]
 fn uri_sslcert_without_sslkey_is_rejected() {
+    let peer = HeldPeer::start();
     let scratch = Scratch::new("uri_pair");
     let cert = scratch.write("client.pem", TEST_CA_PEM);
     let uri = format!(
         "postgresql://user@127.0.0.1:{}/db?sslmode=require&sslcert={cert}",
-        closed_port()
+        peer.port()
     );
 
     let message = connect_error(&uri_profile(uri));

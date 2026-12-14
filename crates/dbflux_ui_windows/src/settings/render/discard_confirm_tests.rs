@@ -688,3 +688,134 @@ fn deleting_a_tunnel_through_the_screen_makes_one_write_and_does_not_prompt(
     assert_eq!(logged_writes(&app_state, window), 1);
     assert_eq!(unread_errors(&app_state, window), 0);
 }
+
+fn pending_host_key_reveal(
+    window: &mut VisualTestContext,
+    settings: &Entity<SettingsCoordinator>,
+) -> Option<u8> {
+    window.update(|_, cx| match &settings.read(cx).active_section_entity {
+        ActiveSettingsSection::SshTunnels(section) => {
+            Some(section.read(cx).pending_reveal_host_keys)
+        }
+        _ => None,
+    })
+}
+
+/// The Connection Manager's Open Settings action moves an open Settings
+/// window from another page to the SSH tunnels page and starts the scroll to
+/// its recorded host keys.
+#[gpui::test]
+fn revealing_the_host_keys_moves_to_the_ssh_tunnels_page_and_scrolls(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| settings.reveal_ssh_host_keys(window, cx));
+    });
+
+    assert_eq!(
+        active_section(window, &settings),
+        SettingsSectionId::SshTunnels
+    );
+    assert!(
+        pending_host_key_reveal(window, &settings).is_some_and(|frames| frames > 0),
+        "the page scrolls to the recorded host keys"
+    );
+
+    for _ in 0..4 {
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+    }
+    assert_eq!(
+        pending_host_key_reveal(window, &settings),
+        Some(0),
+        "the scroll runs over the next frames and stops"
+    );
+}
+
+/// A page with unsaved changes asks before it is left, as any section switch
+/// does; the scroll to the host keys happens once the user confirms.
+#[gpui::test]
+fn revealing_the_host_keys_waits_for_the_discard_confirmation(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx);
+    stage_unsaved_theme_change(&settings, window);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| settings.reveal_ssh_host_keys(window, cx));
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        active_section(window, &settings),
+        SettingsSectionId::Appearance,
+        "unsaved changes are not discarded without a confirmation"
+    );
+    assert!(window.update(|_, cx| settings.read(cx).section_confirm.read(cx).is_visible()));
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.confirm_section_transition(window, cx);
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        active_section(window, &settings),
+        SettingsSectionId::SshTunnels
+    );
+    assert!(
+        pending_host_key_reveal(window, &settings).is_some_and(|frames| frames > 0),
+        "confirming starts the scroll on the SSH tunnels page"
+    );
+}
+
+/// Cancelling the discard prompt drops the reveal that was waiting behind it:
+/// a later ordinary switch to the SSH tunnels page must not scroll.
+#[gpui::test]
+fn cancelling_the_discard_prompt_drops_the_pending_host_key_reveal(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx);
+    stage_unsaved_theme_change(&settings, window);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| settings.reveal_ssh_host_keys(window, cx));
+    });
+    window.update(|_, cx| {
+        settings.update(cx, |settings, cx| settings.cancel_section_transition(cx));
+    });
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.request_section_transition(SettingsSectionId::SshTunnels, window, cx);
+            settings.confirm_section_transition(window, cx);
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        active_section(window, &settings),
+        SettingsSectionId::SshTunnels
+    );
+    assert_eq!(
+        pending_host_key_reveal(window, &settings),
+        Some(0),
+        "the cancelled reveal must not fire on a later ordinary switch"
+    );
+}
+
+/// PRESERVE: a plain section switch does not scroll anything.
+#[gpui::test]
+fn an_ordinary_switch_to_the_ssh_tunnels_page_does_not_reveal(cx: &mut TestAppContext) {
+    let (settings, window) = open_settings(cx);
+
+    window.update(|window, cx| {
+        settings.update(cx, |settings, cx| {
+            settings.request_section_transition(SettingsSectionId::SshTunnels, window, cx);
+        });
+    });
+    window.run_until_parked();
+
+    assert_eq!(
+        pending_host_key_reveal(window, &settings),
+        Some(0),
+        "no reveal was asked for"
+    );
+}

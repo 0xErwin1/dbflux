@@ -10,6 +10,7 @@ mod navigation;
 mod render;
 mod render_driver_select;
 mod render_tabs;
+mod ssh_test;
 
 pub use export_modal::{ExportBundleModal, ExportBundleModalEvent, ExportTarget};
 
@@ -177,6 +178,12 @@ enum FormFocus {
     SshPassword,
     TestSsh,
     SaveAsTunnel,
+    /// The Trust this host action of the unknown-host banner under Test SSH:
+    /// a ring stop only while that banner shows.
+    SshTrustHost,
+    /// The Open Settings action of the changed-key banner under Test SSH: a
+    /// ring stop only while that banner shows.
+    SshOpenHostKeys,
     // Proxy tab fields
     ProxySelector,
     ProxyClear,
@@ -289,7 +296,7 @@ pub(super) enum SslCertSlot {
     ClientKey,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum TestStatus {
     None,
     Testing,
@@ -640,6 +647,11 @@ pub struct ConnectionManagerWindow {
     test_result: Option<dbflux_core::TestConnectionResult>,
     ssh_test_status: TestStatus,
     ssh_test_error: Option<String>,
+    /// The host-key refusal the Access tab's SSH test banner shows.
+    ssh_host_key_banner: Option<ssh_test::SshHostKeyBanner>,
+    /// Generation of the SSH test or trust that owns `ssh_test_status`; a
+    /// completion from an older one must not touch the shared status.
+    ssh_operation: u64,
 
     // Keyboard navigation state
     focus_handle: FocusHandle,
@@ -1169,6 +1181,8 @@ impl ConnectionManagerWindow {
             test_result: None,
             ssh_test_status: TestStatus::None,
             ssh_test_error: None,
+            ssh_host_key_banner: None,
+            ssh_operation: 0,
             focus_handle,
             driver_focus: DriverFocus::First,
             form_focus: FormFocus::Name,
@@ -4498,6 +4512,7 @@ impl ConnectionManagerWindow {
         self.form.form_save_ssh_secret = tunnel.save_secret && secret.is_some();
         self.ssh_test_status = TestStatus::None;
         self.ssh_test_error = None;
+        self.ssh_host_key_banner = None;
         cx.notify();
     }
 
@@ -4540,6 +4555,7 @@ impl ConnectionManagerWindow {
         self.form.form_save_ssh_secret = true;
         self.ssh_test_status = TestStatus::None;
         self.ssh_test_error = None;
+        self.ssh_host_key_banner = None;
         cx.notify();
     }
 
@@ -4575,83 +4591,6 @@ impl ConnectionManagerWindow {
 
         self.access.selected_ssh_tunnel_id = Some(tunnel.id);
         cx.notify();
-    }
-
-    fn effective_ssh_test_target(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<(dbflux_core::SshTunnelConfig, Option<String>)> {
-        if let Some(tunnel_id) = self.access.selected_ssh_tunnel_id {
-            let tunnel = self
-                .app_state
-                .read(cx)
-                .ssh_tunnels()
-                .iter()
-                .find(|candidate| candidate.id == tunnel_id)
-                .cloned()?;
-
-            let secret = self
-                .app_state
-                .read(cx)
-                .get_ssh_tunnel_secret(&tunnel)
-                .map(|secret| secret.expose_secret().to_string());
-
-            return Some((tunnel.config, secret));
-        }
-
-        let ssh_config = self.build_ssh_config(cx)?;
-        let ssh_secret = self.get_ssh_secret(cx);
-
-        Some((ssh_config, ssh_secret))
-    }
-
-    pub(super) fn test_ssh_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.access.ssh_enabled {
-            return;
-        }
-
-        self.ssh_test_status = TestStatus::Testing;
-        self.ssh_test_error = None;
-        cx.notify();
-
-        let Some((ssh_config, ssh_secret)) = self.effective_ssh_test_target(cx) else {
-            self.ssh_test_status = TestStatus::Failed;
-            self.ssh_test_error = Some(dbflux_i18n::t!(
-                "connection_manager.auth.ssh_config_incomplete"
-            ));
-            cx.notify();
-            return;
-        };
-
-        let this = cx.entity().clone();
-
-        let task = cx.background_executor().spawn(async move {
-            match dbflux_ssh::establish_session(&ssh_config, ssh_secret.as_deref()) {
-                Ok(_session) => Ok(()),
-                Err(e) => Err(format!("{:?}", e)),
-            }
-        });
-
-        cx.spawn(async move |_this, cx| {
-            let result = task.await;
-
-            cx.update(|cx| {
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(()) => {
-                            this.ssh_test_status = TestStatus::Success;
-                            this.ssh_test_error = None;
-                        }
-                        Err(e) => {
-                            this.ssh_test_status = TestStatus::Failed;
-                            this.ssh_test_error = Some(e);
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     pub(super) fn browse_ssh_key(&mut self, _window: &mut Window, cx: &mut Context<Self>) {

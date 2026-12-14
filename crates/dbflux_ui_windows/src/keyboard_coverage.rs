@@ -481,6 +481,14 @@ pub(crate) const CONNECTION_MANAGER: SurfaceRegistry = SurfaceRegistry {
         ),
         ("save-ssh-password", KeyboardPath::Command(Command::Execute)),
         ("test-ssh", KeyboardPath::Command(Command::Execute)),
+        (
+            "trust-ssh-host-key",
+            KeyboardPath::Command(Command::Execute),
+        ),
+        (
+            "open-ssh-host-keys",
+            KeyboardPath::Command(Command::Execute),
+        ),
         ("clear-proxy", KeyboardPath::Command(Command::Execute)),
         (
             "proxy-edit-in-settings",

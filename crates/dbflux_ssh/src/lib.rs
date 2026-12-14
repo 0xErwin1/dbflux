@@ -26,7 +26,9 @@ use uuid::Uuid;
 pub mod host_key;
 pub mod ssh_config;
 
-pub use host_key::{EnrolledHostKey, RecordedHostKey, SshHostKeyError};
+pub use host_key::{
+    EnrolledHostKey, InvalidHostKeyPin, RecordedHostKey, SshHostKeyError, parse_host_key_pin,
+};
 pub use ssh_config::{
     ResolvedHost, SshConfigError, SshConfigFile, SshConfigHost, UnsupportedDirective,
 };
@@ -255,11 +257,33 @@ pub struct OpenedSshTunnel {
 
 /// Drivers connect to `127.0.0.1:tunnel.local_port()` with their own parameters
 /// and keep the tunnel alive for as long as the connection uses it.
+///
+/// The bastion's host key is checked against the recorded keys only: a known
+/// host must present its recorded key and an unknown host refuses. See
+/// [`open_tunnel_with_host_key_pin`] for a caller that carries a pinned key.
 pub fn open_tunnel(
     config: &SshTunnelConfig,
     secret: Option<&str>,
     db_host: &str,
     db_port: u16,
+) -> Result<OpenedSshTunnel, DbError> {
+    open_tunnel_with_host_key_pin(config, secret, db_host, db_port, None)
+}
+
+/// Like [`open_tunnel`], but when `pinned_fingerprint` is supplied the bastion
+/// must present exactly that key ([`establish_session_pinned`]): an unknown
+/// host with a matching pin connects and the key is recorded as an explicit
+/// decision, and any other key refuses. With `None` it behaves exactly like
+/// [`open_tunnel`].
+///
+/// The fingerprint is validated by the caller ([`parse_host_key_pin`]); a
+/// value that cannot match any key refuses every connection.
+pub fn open_tunnel_with_host_key_pin(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+    db_host: &str,
+    db_port: u16,
+    pinned_fingerprint: Option<&str>,
 ) -> Result<OpenedSshTunnel, DbError> {
     // Resolve before logging, so a tunnel that references a host from the user's SSH
     // config reports the target it actually dials.
@@ -275,7 +299,13 @@ pub fn open_tunnel(
     );
 
     let phase_start = std::time::Instant::now();
-    let session = establish_session(&config, secret)?;
+    let session = establish_session_for_pin(
+        &config,
+        secret,
+        pinned_fingerprint,
+        establish_session,
+        establish_session_pinned,
+    )?;
     log::info!(
         "[CONNECT] SSH session phase completed in {:.2}ms",
         phase_start.elapsed().as_secs_f64() * 1000.0
@@ -296,6 +326,22 @@ pub fn open_tunnel(
         tunnel,
         ssh_host: config.host,
     })
+}
+
+/// Picks the session establisher the pin selects: the pinned one when a
+/// fingerprint is supplied, the recorded-keys-only one otherwise. The
+/// establishers are parameters so the choice is testable without a server.
+fn establish_session_for_pin<T>(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+    pinned_fingerprint: Option<&str>,
+    unpinned: impl FnOnce(&SshTunnelConfig, Option<&str>) -> T,
+    pinned: impl FnOnce(&SshTunnelConfig, Option<&str>, &str) -> T,
+) -> T {
+    match pinned_fingerprint {
+        Some(fingerprint) => pinned(config, secret, fingerprint),
+        None => unpinned(config, secret),
+    }
 }
 
 struct SshConnector {
@@ -1220,223 +1266,4 @@ mod resolve_for_dial_tests {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_tunnel_reports_an_unreachable_ssh_server() {
-        let closed_port = TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|listener| listener.local_addr())
-            .map(|address| address.port())
-            .expect("bind an ephemeral port");
-        let config = SshTunnelConfig {
-            host: "127.0.0.1".to_string(),
-            port: closed_port,
-            user: "tester".to_string(),
-            auth_method: SshAuthMethod::Password,
-            ssh_config_host: None,
-        };
-
-        let Err(error) = open_tunnel(&config, None, "db.internal", 5432) else {
-            panic!("a closed SSH port must fail the tunnel setup");
-        };
-
-        assert!(
-            error.to_string().contains(&format!(
-                "Failed to connect to SSH server 127.0.0.1:{closed_port}"
-            )),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn insert_and_get_roundtrip() {
-        let mut vault = SessionPassphraseVault::new();
-        let id = Uuid::new_v4();
-        vault.insert(id, "hunter2".to_string());
-        assert_eq!(vault.get(&id), Some("hunter2"));
-    }
-
-    #[test]
-    fn get_missing_key_returns_none() {
-        let vault = SessionPassphraseVault::new();
-        let id = Uuid::new_v4();
-        assert_eq!(vault.get(&id), None);
-    }
-
-    #[test]
-    fn clear_removes_all_entries() {
-        let mut vault = SessionPassphraseVault::new();
-        let id1 = Uuid::new_v4();
-        let id2 = Uuid::new_v4();
-        vault.insert(id1, "pass1".to_string());
-        vault.insert(id2, "pass2".to_string());
-        vault.clear();
-        assert_eq!(vault.get(&id1), None);
-        assert_eq!(vault.get(&id2), None);
-    }
-
-    #[test]
-    fn remove_removes_single_entry() {
-        let mut vault = SessionPassphraseVault::new();
-        let id1 = Uuid::new_v4();
-        let id2 = Uuid::new_v4();
-        vault.insert(id1, "pass1".to_string());
-        vault.insert(id2, "pass2".to_string());
-        vault.remove(&id1);
-        assert_eq!(vault.get(&id1), None);
-        assert_eq!(vault.get(&id2), Some("pass2"));
-    }
-
-    #[test]
-    fn debug_impl_does_not_expose_passphrase_values() {
-        let mut vault = SessionPassphraseVault::new();
-        vault.insert(Uuid::new_v4(), "super_secret_passphrase".to_string());
-        let debug_str = format!("{:?}", vault);
-        assert!(
-            !debug_str.contains("super_secret_passphrase"),
-            "Debug output must not expose passphrase: {debug_str}",
-        );
-        assert!(debug_str.contains("SessionPassphraseVault"));
-    }
-
-    // -----------------------------------------------------------------------
-    // T5b: the trust seam (fetch then enroll exactly the shown fingerprint)
-    // -----------------------------------------------------------------------
-
-    fn seam_config() -> SshTunnelConfig {
-        SshTunnelConfig {
-            host: "bastion.internal".to_string(),
-            port: 22,
-            user: "tester".to_string(),
-            auth_method: SshAuthMethod::Password,
-            ssh_config_host: None,
-        }
-    }
-
-    const SHOWN: &str = "SHA256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const CHANGED: &str = "SHA256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    /// The seam enrolls exactly the fingerprint it showed: the enrollment
-    /// receives the shown fingerprint as its expected key, never the
-    /// fetched one, so the store can only record what the user confirmed.
-    #[test]
-    fn trust_enrolls_exactly_the_fingerprint_it_showed() {
-        let mut enrolled_with: Option<Option<String>> = None;
-
-        let result = trust_presented_host_key_with(
-            &seam_config(),
-            SHOWN,
-            // The fetch sees the same key the user was shown.
-            |_config| Ok(SHOWN.to_string()),
-            |config, expected| {
-                assert_eq!(config.host, "bastion.internal");
-                enrolled_with = Some(expected.map(str::to_string));
-                Ok(EnrolledHostKey {
-                    host: config.host.to_string(),
-                    port: config.port,
-                    fingerprint: expected
-                        .expect("the shown fingerprint is passed")
-                        .to_string(),
-                })
-            },
-        )
-        .expect("a matching fetch enrolls");
-
-        assert_eq!(result.fingerprint, SHOWN);
-        assert_eq!(
-            enrolled_with,
-            Some(Some(SHOWN.to_string())),
-            "the enrollment must pin exactly the shown fingerprint"
-        );
-    }
-
-    /// A fingerprint that changed between the show and the click refuses
-    /// before any enrollment runs, so the host stays untrusted.
-    #[test]
-    fn trust_refuses_when_the_key_changed_since_it_was_shown() {
-        let result = trust_presented_host_key_with(
-            &seam_config(),
-            SHOWN,
-            // The server now presents a different key than the one shown.
-            |_config| Ok(CHANGED.to_string()),
-            |_config, _expected| panic!("a changed key must never reach the enrollment"),
-        );
-
-        let message = result
-            .expect_err("a key that changed since the show must refuse")
-            .to_string();
-        assert!(
-            message.contains("does not match"),
-            "the refusal must say the fingerprint does not match: {message}"
-        );
-        assert!(
-            message.contains("bastion.internal:22"),
-            "the refusal must name the host: {message}"
-        );
-        assert!(
-            message.contains(SHOWN) && message.contains(CHANGED),
-            "the refusal must name both fingerprints: {message}"
-        );
-    }
-
-    /// The seam normalizes what it compares, so a shown fingerprint with a
-    /// lowercase prefix or padding still matches its canonical form.
-    #[test]
-    fn trust_normalizes_the_shown_fingerprint_before_comparing() {
-        let result = trust_presented_host_key_with(
-            &seam_config(),
-            " sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-            |_config| Ok(SHOWN.to_string()),
-            |_config, expected| {
-                Ok(EnrolledHostKey {
-                    host: "bastion.internal".to_string(),
-                    port: 22,
-                    fingerprint: expected.unwrap().to_string(),
-                })
-            },
-        );
-
-        assert_eq!(
-            result
-                .expect("a normalized shown fingerprint matches")
-                .fingerprint,
-            SHOWN
-        );
-    }
-
-    /// Any other failure of the test connection is reported as `Failed`
-    /// with its message, never misread as a host-key state. The failure is
-    /// produced by a controlled peer: the listener stays bound for the
-    /// whole dial, accepts the connection and closes it immediately, so
-    /// the handshake fails deterministically — nothing can reclaim the
-    /// port the way a dropped listener's port can be.
-    #[test]
-    fn test_tunnel_connection_reports_other_failures_as_failed() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind an ephemeral port");
-        let port = listener.local_addr().expect("bound address").port();
-        let peer = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("the test dials the peer");
-            drop(stream);
-        });
-
-        let config = SshTunnelConfig {
-            host: "127.0.0.1".to_string(),
-            port,
-            user: "tester".to_string(),
-            auth_method: SshAuthMethod::Password,
-            ssh_config_host: None,
-        };
-
-        let outcome = test_tunnel_connection(&config, None);
-        peer.join().expect("the peer served its connection");
-
-        let SshTestOutcome::Failed(message) = outcome else {
-            panic!("a handshake failure must be Failed, not a host-key state");
-        };
-        assert!(
-            message.contains("SSH handshake failed"),
-            "the failure carries the handshake's message: {message}"
-        );
-    }
-}
+mod tests;
