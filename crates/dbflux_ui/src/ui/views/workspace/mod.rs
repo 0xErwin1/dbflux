@@ -2037,11 +2037,14 @@ impl Workspace {
                                     .unwrap_or(30)
                             });
 
-                        // Get audit_service for purge and emit from foreground update.
-                        let purge_result = cx.update(|cx| {
-                            let audit_service = app_state.read(cx).audit_service().clone();
-                            audit_service.purge_old_events(retention_days, 500)
-                        });
+                        // The purge deletes in batches until nothing is left,
+                        // which takes long on a large audit log, so it and the
+                        // events recording its outcome run off the UI thread.
+                        let audit_service =
+                            cx.update(|cx| app_state.read(cx).audit_service().clone());
+                        cx.background_executor()
+                            .spawn(async move {
+                                let purge_result = audit_service.purge_old_events(retention_days, 500);
 
                         match purge_result {
                             Ok(stats) => {
@@ -2065,12 +2068,9 @@ impl Workspace {
                                     stats.deleted_count
                                 ))
                                 .with_duration_ms(stats.duration_ms as i64);
-                                cx.update(|cx| {
-                                    let audit_service = app_state.read(cx).audit_service().clone();
-                                    if let Err(rec_err) = audit_service.record(event) {
-                                        log::warn!("Failed to record purge success audit event: {}", rec_err);
-                                    }
-                                });
+                                if let Err(rec_err) = audit_service.record(event) {
+                                    log::warn!("Failed to record purge success audit event: {}", rec_err);
+                                }
                             }
                             Err(e) => {
                                 log::warn!("Periodic audit purge failed: {}", e);
@@ -2087,15 +2087,13 @@ impl Workspace {
                                     "Periodic audit purge failed: {}",
                                     e
                                 ));
-                                // Emit through a foreground update so we have proper context.
-                                cx.update(|cx| {
-                                    let audit_service = app_state.read(cx).audit_service().clone();
-                                    if let Err(rec_err) = audit_service.record(event) {
-                                        log::warn!("Failed to record purge failure audit event: {}", rec_err);
-                                    }
-                                });
+                                if let Err(rec_err) = audit_service.record(event) {
+                                    log::warn!("Failed to record purge failure audit event: {}", rec_err);
+                                }
                             }
                         }
+                            })
+                            .await;
                     }
                 });
                 workspace._background_purge_task = Some(task);
