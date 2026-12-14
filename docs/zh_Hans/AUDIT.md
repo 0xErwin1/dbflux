@@ -466,7 +466,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-扩展导出（`AuditService::export_extended`，JSON 和 CSV）为每一行包含 `chain_seq`、`prev_hash` 和 `row_hash`，因此 `chain_seq` 最大的导出行带有链头（不是时间戳最新的行：行可以带任意 `created_at_epoch_ms`）。优先使用 `AuditService::chain_head()`。基础导出不包含。导出会把为空的遗留 `tool_id` 或 `decision` 显示为其映射值；这样的行只能在数据库中重新计算哈希。
+扩展导出（`AuditService::export_extended`，JSON 和 CSV）为每一行包含 `chain_seq`、`prev_hash` 和 `row_hash`，因此 `chain_seq` 最大的导出行只有在导出完整时才是链头：没有过滤、没有数量限制、没有分页，因为其中任何一项都可能漏掉最新的行（也不是时间戳最新的行：行可以带任意 `created_at_epoch_ms`）。可靠的来源是 `AuditService::chain_head()`，它不取决于导出的方式。基础导出不包含。导出会把为空的遗留 `tool_id` 或 `decision` 显示为其映射值；这样的行只能在数据库中重新计算哈希。
 
 验证也无法证明清理只删除了应删除的行：锚点取的是最后被删除行的已存储哈希。
 

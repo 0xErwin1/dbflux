@@ -485,7 +485,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-확장 내보내기(`AuditService::export_extended`, JSON 및 CSV)에는 모든 행의 `chain_seq`, `prev_hash`, `row_hash`가 포함되므로 `chain_seq`가 가장 큰 내보낸 행이 헤드를 담습니다(타임스탬프가 가장 최신인 행이 아닙니다. 행의 `created_at_epoch_ms`는 어떤 값이든 될 수 있습니다). `AuditService::chain_head()`를 우선 사용하세요. 기본 내보내기에는 없습니다. 내보내기는 비어 있는 레거시 `tool_id`나 `decision`을 투영한 값으로 보여 주므로, 그런 행은 데이터베이스에서만 다시 해시할 수 있습니다.
+확장 내보내기(`AuditService::export_extended`, JSON 및 CSV)에는 모든 행의 `chain_seq`, `prev_hash`, `row_hash`가 포함되므로 `chain_seq`가 가장 큰 내보낸 행은 내보내기가 완전할 때만(필터, 제한, 페이지 나누기가 없을 때) 헤드입니다. 이 중 하나라도 있으면 가장 최근 행이 빠질 수 있습니다(타임스탬프가 가장 최신인 행이 기준이 아닙니다. 행의 `created_at_epoch_ms`는 어떤 값이든 될 수 있습니다). 믿을 수 있는 출처는 `AuditService::chain_head()`이며, 내보내기 방식에 의존하지 않습니다. 기본 내보내기에는 없습니다. 내보내기는 비어 있는 레거시 `tool_id`나 `decision`을 투영한 값으로 보여 주므로, 그런 행은 데이터베이스에서만 다시 해시할 수 있습니다.
 
 검증은 제거가 삭제해야 할 행만 삭제했는지도 증명할 수 없습니다. 앵커는 마지막으로 삭제한 행의 저장된 해시를 그대로 가져옵니다.
 

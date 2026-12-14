@@ -539,7 +539,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-La exportación extendida (`AuditService::export_extended`, JSON y CSV) incluye `chain_seq`, `prev_hash` y `row_hash` de cada fila, así que la fila exportada con el mayor `chain_seq` lleva la cabeza (no la de marca de tiempo más reciente: una fila puede llevar cualquier `created_at_epoch_ms`). Prefiere `AuditService::chain_head()`. La exportación básica no. Una exportación muestra un `tool_id` o `decision` heredado vacío como su proyección; esa fila solo se puede volver a hashear desde la base de datos.
+La exportación extendida (`AuditService::export_extended`, JSON y CSV) incluye `chain_seq`, `prev_hash` y `row_hash` de cada fila, así que la fila exportada con el mayor `chain_seq` es la cabeza solo si la exportación está completa: sin filtro, sin límite y sin paginación, porque cualquiera de ellos puede dejar fuera las filas más recientes (tampoco la de marca de tiempo más reciente: una fila puede llevar cualquier `created_at_epoch_ms`). `AuditService::chain_head()` es la fuente fiable y no depende de cómo se hizo la exportación. La exportación básica no. Una exportación muestra un `tool_id` o `decision` heredado vacío como su proyección; esa fila solo se puede volver a hashear desde la base de datos.
 
 La verificación tampoco puede demostrar que una purga borró solo las filas debidas: el ancla toma el hash almacenado de la última fila borrada.
 

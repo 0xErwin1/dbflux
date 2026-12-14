@@ -152,3 +152,29 @@ fn concurrent_opens_of_a_pre_chain_database_all_succeed() {
         }
     }
 }
+
+#[test]
+fn open_succeeds_on_a_complete_schema_while_another_connection_holds_the_write_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.db");
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        aud_schema::create_aud_audit_events(&conn, false).unwrap();
+    }
+
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let started = std::time::Instant::now();
+    let opened = crate::repositories::audit::AuditRepository::open_at(&path);
+
+    assert!(opened.is_ok(), "{:?}", opened.err());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "opening a complete schema must not wait for the write lock"
+    );
+
+    writer.execute_batch("ROLLBACK").unwrap();
+}

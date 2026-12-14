@@ -508,7 +508,7 @@ SELECT chain_seq, row_hash FROM aud_audit_events ORDER BY chain_seq DESC LIMIT 1
 SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1;
 ```
 
-The extended export (`AuditService::export_extended`, JSON and CSV) includes `chain_seq`, `prev_hash` and `row_hash` for every row, so the exported row with the greatest `chain_seq` carries the head (not the newest timestamp: rows can carry any `created_at_epoch_ms`). Prefer `AuditService::chain_head()`. The basic export does not. An export shows an empty legacy `tool_id` or `decision` as its projection; such a row can only be re-hashed from the database.
+The extended export (`AuditService::export_extended`, JSON and CSV) includes `chain_seq`, `prev_hash` and `row_hash` for every row, so the exported row with the greatest `chain_seq` is the head only when the export is complete: no filter, no limit and no pagination, because any of them can leave out the newest rows (the newest timestamp does not identify it either: rows can carry any `created_at_epoch_ms`). `AuditService::chain_head()` is the reliable source and does not depend on how an export was taken. The basic export does not. An export shows an empty legacy `tool_id` or `decision` as its projection; such a row can only be re-hashed from the database.
 
 Verification also cannot prove that a purge deleted only rows it should have: the anchor takes the stored hash of the last deleted row.
 
