@@ -5,7 +5,7 @@
 //! both, so a program DBFlux starts for the user would be pinned to that driver too — a game
 //! launched from DBFlux with PRIME offload would silently run on the boot GPU.
 //!
-//! The rule and the variable names mirror `gpui-pre-linux`'s `child_environment`, which owns them.
+//! The rule and the variable names mirror `gpui_platform_linux`'s `child_environment`, which owns them.
 //! It is repeated here because the crates that run user programs (hooks, Lua scripts, SSM
 //! sessions, the AWS CLI) must not depend on GPUI. `dbflux_ui_base::child_environment` applies
 //! the owning rule directly, in the crates that do depend on GPUI.

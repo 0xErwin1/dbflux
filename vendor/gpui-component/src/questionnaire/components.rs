@@ -14,6 +14,7 @@ use crate::{
     icon::IconNamed as _,
     input::Input,
     kbd::Kbd,
+    styled::is_focus_visible,
 };
 
 use gpui_base::questionnaire::{
@@ -778,7 +779,7 @@ fn style_choice_card<T>(
     selected: bool,
     disabled: bool,
     invalid: bool,
-    focused: bool,
+    focus_visible: bool,
     instance_style: &StyleRefinement,
     window: &Window,
     cx: &App,
@@ -813,7 +814,7 @@ where
         .when(!disabled, |this| {
             this.hover(|style| style.bg(tokens.colors.muted.opacity(0.5)))
         })
-        .when(focused, |this| this.focus_ring_style(window, cx))
+        .when(focus_visible, |this| this.focus_ring_style(window, cx))
         .when(disabled, |this| this.opacity(0.5))
         .refine_style(instance_style)
         .child(indicator)
@@ -854,15 +855,16 @@ impl RenderOnce for QuestionnaireChoice {
         let colors = cx.theme().semantic_tokens().colors;
         let radius = cx.theme().semantic_tokens().radius;
         let indicator_background = cx.theme().input_background();
-        let mono_font = cx.theme().semantic_tokens().typography.mono.clone();
+        let mono_font = cx.theme().semantic_tokens().typography.mono;
         let size = resolve_size(self.size, &self.state, cx);
         let metrics = QuestionnaireMetrics::new(size, cx);
         let indicator_offset = center_on_answer_line(metrics.indicator_size, size, cx);
         let shortcut_offset = center_on_answer_line(metrics.shortcut_size, size, cx);
-        let focused = focus_handle
+        let focus_visible = focus_handle
             .as_ref()
-            .is_some_and(|focus_handle| focus_handle.is_focused(window));
+            .is_some_and(|focus_handle| is_focus_visible(focus_handle, window));
         let has_children = !self.children.is_empty();
+        let check_path = crate::resolve_icon_path(IconName::Check.path(), cx);
 
         let default_indicator = || {
             div()
@@ -890,7 +892,7 @@ impl RenderOnce for QuestionnaireChoice {
                     this.child(
                         svg()
                             .size(metrics.indicator_check_size)
-                            .path(IconName::Check.path())
+                            .path(check_path.clone())
                             .text_color(colors.primary_foreground),
                     )
                 })
@@ -940,11 +942,12 @@ impl RenderOnce for QuestionnaireChoice {
             })
             .children(self.children);
 
+        let os = cx.platform_info().os;
         let default_shortcut = || {
             let Some(shortcut) = shortcut.clone() else {
                 return gpui::Empty.into_any_element();
             };
-            let Ok(keystroke) = gpui::Keystroke::parse(&shortcut.to_lowercase()) else {
+            let Ok(keystroke) = gpui::Keystroke::parse_with_os(&shortcut.to_lowercase(), os) else {
                 return gpui::Empty.into_any_element();
             };
             Kbd::new(keystroke)
@@ -995,7 +998,7 @@ impl RenderOnce for QuestionnaireChoice {
                 selected,
                 disabled,
                 invalid,
-                focused,
+                focus_visible,
                 &instance_style,
                 window,
                 cx,
@@ -1010,7 +1013,7 @@ impl RenderOnce for QuestionnaireChoice {
                 selected,
                 disabled,
                 invalid,
-                focused,
+                focus_visible,
                 &instance_style,
                 window,
                 cx,
@@ -1569,7 +1572,8 @@ mod tests {
     }
 
     fn simulate_key(cx: &mut VisualTestContext, key: &str, is_held: bool, simulate_ime: bool) {
-        let mut keystroke = Keystroke::parse(key).unwrap();
+        let os = cx.update(|_, cx| cx.platform_info().os);
+        let mut keystroke = Keystroke::parse_with_os(key, os).unwrap();
         if simulate_ime {
             keystroke = keystroke.with_simulated_ime();
         }
@@ -1578,6 +1582,27 @@ mod tests {
             is_held,
             prefer_character_input: false,
         });
+    }
+
+    #[gpui::test]
+    fn single_choice_group_reports_the_radio_total(cx: &mut TestAppContext) {
+        let (cx, _) = input_visual_harness(cx, false);
+        cx.simulate_accessibility_activation();
+        let json = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().unwrap()
+        });
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        let group = nodes
+            .values()
+            .find(|node| node["aria"]["role"] == "RadioGroup")
+            .unwrap();
+        assert_eq!(group["aria"]["size_of_set"], 2);
+        assert_eq!(
+            nodes[group["children"][0].as_str().unwrap()]["aria"]["role"],
+            "RadioButton"
+        );
     }
 
     #[gpui::test]
@@ -2089,7 +2114,8 @@ mod tests {
     }
 
     fn press(cx: &mut VisualTestContext, key: &str) {
-        let keystroke = Keystroke::parse(key).unwrap();
+        let os = cx.update(|_, cx| cx.platform_info().os);
+        let keystroke = Keystroke::parse_with_os(key, os).unwrap();
         cx.simulate_event(KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,

@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 gpui.workspace = true
 gpui-component.workspace = true
-gpui-pre-platform.workspace = true
+gpui_platform.workspace = true
 dbflux_app.workspace = true
 dbflux_cli.workspace = true
 dbflux_ui = { workspace = true }
@@ -43,7 +43,7 @@ libc = "0.2"
 # initialises. The crate already reaches this process through `gpui`; declaring it makes the
 # call reachable from `main`.
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_linux = { package = "gpui-pre-linux", version = "=0.3.9" }
+gpui_linux = { package = "gpui_platform_linux", version = "=0.3.0" }
 
 # The build script embeds the icon and VERSIONINFO into dbflux.exe. gpui already
 # builds with embed-resource on Windows, so this widens an existing dependency
@@ -104,11 +104,7 @@ serde_json.workspace = true
 # driven through dbflux_app/dbflux_mcp_server.
 # dbflux_ssh is an optional dep forwarded only to enable the vendored-openssl
 # feature on the ssh crate; no source-level use of dbflux_ssh is needed.
-# gpui-pre-platform publishes the package `gpui-pre-platform` but names its
-# library `gpui_platform`, so main.rs opens the platform through
-# `gpui_platform::application()` and no source path can ever contain the
-# package name.
-ignored = ["tokio", "dbflux_ssh", "gpui-pre-platform"]
+ignored = ["tokio", "dbflux_ssh"]
 
 [lints]
 workspace = true

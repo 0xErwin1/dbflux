@@ -370,10 +370,7 @@ fn logical_type_name(logical_type: &LogicalType) -> Option<String> {
         LogicalType::Unknown => "UNKNOWN".to_string(),
         LogicalType::Time(time) => temporal_type_name("TIME", time),
         LogicalType::Timestamp(timestamp) => temporal_type_name("TIMESTAMP", timestamp),
-        other => match unsupported_logical_type(other) {
-            Some(name) => format!("{name} (unsupported)"),
-            None => return None,
-        },
+        other => format!("{} (unsupported)", unsupported_logical_type(other)?),
     };
 
     Some(name)

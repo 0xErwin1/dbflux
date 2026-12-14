@@ -1,12 +1,14 @@
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, Window, point, px,
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels, Window, point, px,
 };
 use serde::{Deserialize, Serialize};
 
 /// The entrance presentation shared by Dialog and AlertDialog.
 ///
-/// Closing remains immediate. Reduced motion displays the final state for every option.
+/// Closing animates the surface and backdrop back out. Reduced motion displays
+/// the final state for every option, and [`DialogEntrance::None`] opens and
+/// closes in a single frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum DialogEntrance {
@@ -41,14 +43,6 @@ impl EntranceSurface {
             top_limit,
             progress: 0.,
         }
-    }
-}
-
-impl IntoElement for EntranceSurface {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -106,6 +100,7 @@ impl Element for EntranceSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::IntoElement as _;
     use gpui::{
         Anchor, Context, InteractiveElement as _, ParentElement as _, Render,
         StatefulInteractiveElement as _, Styled as _, TestAppContext, div, size,
@@ -118,7 +113,7 @@ mod tests {
     }
 
     impl Render for SurfaceProbe {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
             let mut surface = EntranceSurface::new(
                 div()
                     .id("surface")

@@ -2,6 +2,7 @@ use gpui::{
     AnyElement, App, Axis, DefiniteLength, IntoElement, ParentElement, RenderOnce, SharedString,
     Styled, Window, div, prelude::FluentBuilder as _, px, relative,
 };
+use gpui_base::LogicalStyledExt as _;
 
 use crate::{ActiveTheme as _, AxisExt, Sizable, Size, h_flex, text::Text, v_flex};
 
@@ -214,8 +215,19 @@ impl DescriptionList {
     fn group_item_rows(items: Vec<DescriptionItem>, columns: usize) -> Vec<Vec<DescriptionItem>> {
         let mut rows = vec![];
         let mut current_span = 0;
-        for item in items.into_iter() {
-            let span = item._span().unwrap_or(columns);
+        for mut item in items.into_iter() {
+            // An item cannot span more than the whole row: a wider span would
+            // open an empty row in front of it and then overflow its own.
+            let span = item._span().unwrap_or(columns).min(columns);
+            // Keep the clamped span on the item itself: rendering reads the
+            // item's span back, so clamping only the local copy would leave
+            // the rendered cell wider than its row.
+            if let DescriptionItem::Item {
+                span: item_span, ..
+            } = &mut item
+            {
+                *item_span = span;
+            }
             if rows.is_empty() {
                 rows.push(vec![]);
             }
@@ -290,6 +302,7 @@ impl RenderOnce for DescriptionList {
             .children(rows.into_iter().enumerate().map(|(ix, items)| {
                 let is_last = ix == rows_len - 1;
                 h_flex()
+                    .flex_row_dir(cx)
                     .when(self.bordered && !is_last, |this| {
                         this.border_b_1().border_color(cx.theme().border)
                     })
@@ -302,7 +315,7 @@ impl RenderOnce for DescriptionList {
                                     let el = if self.layout.is_vertical() {
                                         v_flex()
                                     } else {
-                                        div().flex().flex_row().h_full()
+                                        div().flex_row_dir(cx).h_full()
                                     };
 
                                     el.flex_1()
@@ -321,9 +334,9 @@ impl RenderOnce for DescriptionList {
                                                 .py(padding_y)
                                                 .when(self.bordered, |this| {
                                                     this.when(self.layout.is_horizontal(), |this| {
-                                                        this.border_r_1()
+                                                        this.border_e(px(1.), cx)
                                                             .when(!is_first_col, |this| {
-                                                                this.border_l_1()
+                                                                this.border_s(px(1.), cx)
                                                             })
                                                     })
                                                     .when(self.layout.is_vertical(), |this| {
@@ -380,5 +393,20 @@ mod tests {
         assert_eq!(rows[1].len(), 3);
         assert_eq!(rows[2].len(), 1);
         assert_eq!(rows[3].len(), 1);
+    }
+
+    #[test]
+    fn test_group_item_rows_clamps_a_span_wider_than_the_columns() {
+        // A span wider than the column count must not open an empty row in
+        // front of the item: it fills its row instead.
+        let items = vec![
+            DescriptionItem::new("wide").span(4),
+            DescriptionItem::new("next"),
+        ];
+        let rows = super::DescriptionList::group_item_rows(items, 3);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.is_empty()));
+        assert_eq!(rows[0][0]._span(), Some(3));
+        assert_eq!(rows[1][0]._span(), Some(1));
     }
 }

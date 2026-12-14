@@ -455,14 +455,6 @@ pub struct ReadOnlyAccessibility {
     child: AnyElement,
 }
 
-impl IntoElement for ReadOnlyAccessibility {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ReadOnlyAccessibility {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -524,7 +516,11 @@ mod tests {
         prelude::FluentBuilder as _, px,
     };
 
-    use super::{EditorState, GpuiEditor, GpuiInput, Input, InputState, ReadOnlyEditor};
+    use gpui_component::input::{Textarea, TextareaState};
+
+    use super::{
+        EditorState, GpuiEditor, GpuiInput, Input, InputContentType, InputState, ReadOnlyEditor,
+    };
     use crate::tokens::Heights;
 
     /// Keeps the latest rendered accessibility frame of the window it observes.
@@ -1400,5 +1396,221 @@ mod tests {
         assert_eq!(danger, cx.update(|cx| cx.theme().danger));
         assert_eq!(border, cx.update(|cx| cx.theme().border));
         assert_ne!(danger, border);
+    }
+
+    const SECRET: &str = "hunter2-s3cret";
+
+    /// Builds the element under test on every render of a [`LeakProbe`].
+    type BuildField = Box<dyn Fn() -> gpui::AnyElement>;
+
+    struct LeakProbe {
+        build: BuildField,
+    }
+
+    impl Render for LeakProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child((self.build)())
+        }
+    }
+
+    /// What one rendered frame tells an assistive technology about a field.
+    struct Disclosure {
+        /// Roles of the nodes that carry text input semantics.
+        text_inputs: Vec<Role>,
+        /// Synthetic `TextRun` nodes, which carry the text itself.
+        text_runs: usize,
+        /// Nodes whose complete debug output contains [`SECRET`].
+        leaking_nodes: usize,
+    }
+
+    /// Render a field holding [`SECRET`] with a frame observer attached and read
+    /// the whole AccessKit update of the frame, synthetic nodes included.
+    fn disclosure(
+        build: impl FnOnce(&mut Window, &mut gpui::App) -> BuildField + 'static,
+        cx: &mut TestAppContext,
+    ) -> Disclosure {
+        cx.update(gpui_component::init);
+
+        let capture = Arc::new(FrameCapture::default());
+        let capture_for_window = capture.clone();
+        let (_view, visual) = cx.add_window_view(move |window, cx| {
+            window.observe_frames(&capture_for_window);
+            window.refresh();
+            LeakProbe {
+                build: build(window, cx),
+            }
+        });
+        visual.run_until_parked();
+
+        let guard = capture.0.lock().expect("frame capture lock");
+        let frame = guard.as_ref().expect("the window rendered a frame");
+        let nodes = &frame.tree().nodes;
+
+        Disclosure {
+            text_inputs: nodes
+                .iter()
+                .map(|(_, node)| node.role())
+                .filter(|role| {
+                    matches!(
+                        role,
+                        Role::TextInput | Role::PasswordInput | Role::MultilineTextInput
+                    )
+                })
+                .collect(),
+            text_runs: nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::TextRun)
+                .count(),
+            leaking_nodes: nodes
+                .iter()
+                .filter(|(_, node)| format!("{node:?}").contains(SECRET))
+                .count(),
+        }
+    }
+
+    fn input_field(
+        configure: impl FnOnce(InputState) -> InputState + 'static,
+        decorate: impl Fn(GpuiInput) -> GpuiInput + 'static,
+    ) -> impl FnOnce(&mut Window, &mut gpui::App) -> BuildField {
+        move |window, cx| {
+            let state = cx.new(|cx| configure(InputState::new(window, cx).default_value(SECRET)));
+            Box::new(move || decorate(GpuiInput::new(&state)).into_any_element())
+        }
+    }
+
+    fn textarea_field(redacted: bool) -> impl FnOnce(&mut Window, &mut gpui::App) -> BuildField {
+        move |window, cx| {
+            let state = cx.new(|cx| TextareaState::new(window, cx).default_value(SECRET));
+            Box::new(move || {
+                Textarea::new(&state)
+                    .redacted(redacted)
+                    .h(px(96.0))
+                    .into_any_element()
+            })
+        }
+    }
+
+    fn editor_field(redacted: bool) -> impl FnOnce(&mut Window, &mut gpui::App) -> BuildField {
+        move |window, cx| {
+            let state = cx.new(|cx| EditorState::new(window, cx).default_value(SECRET));
+            Box::new(move || {
+                GpuiEditor::new(&state)
+                    .redacted(redacted)
+                    .h(px(96.0))
+                    .into_any_element()
+            })
+        }
+    }
+
+    /// The field is one text input of `role`, and neither its nodes nor its
+    /// runs carry the value.
+    #[track_caller]
+    fn assert_value_stays_private(disclosure: &Disclosure, role: Role) {
+        assert_eq!(
+            disclosure.text_inputs,
+            vec![role],
+            "exactly one node carries the text input semantics"
+        );
+        assert_eq!(disclosure.text_runs, 0, "no TextRun node is emitted");
+        assert_eq!(
+            disclosure.leaking_nodes, 0,
+            "no node of the AccessKit update contains the value"
+        );
+    }
+
+    #[gpui::test]
+    fn a_redacted_input_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(input_field(|state| state, |input| input.redacted(true)), cx);
+
+        assert_value_stays_private(&seen, Role::TextInput);
+    }
+
+    #[gpui::test]
+    fn a_masked_input_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(input_field(|state| state.masked(true), |input| input), cx);
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    #[gpui::test]
+    fn a_password_input_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(
+            input_field(
+                |state| state.masked(true),
+                |input| input.content_type(InputContentType::Password),
+            ),
+            cx,
+        );
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    /// The input decides what it exposes with
+    /// `exposes_accessibility_value(content_type) && !redacted`, which is false
+    /// for a password content type whether or not the show-password toggle has
+    /// unmasked it. `Input::secret` documents the same: the value never reaches
+    /// the tree "even while a show-password toggle draws it in plain text".
+    #[gpui::test]
+    fn a_revealed_password_input_still_keeps_its_value_private(cx: &mut TestAppContext) {
+        let seen = disclosure(
+            input_field(
+                |state| state.masked(false),
+                |input| input.content_type(InputContentType::Password),
+            ),
+            cx,
+        );
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    #[gpui::test]
+    fn a_secret_bolt_input_keeps_its_value_private_while_revealed(cx: &mut TestAppContext) {
+        let seen = disclosure(
+            |window, cx| {
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(SECRET)
+                        .masked(false)
+                });
+                Box::new(move || Input::new(&state).secret(true).into_any_element())
+            },
+            cx,
+        );
+
+        assert_value_stays_private(&seen, Role::PasswordInput);
+    }
+
+    #[gpui::test]
+    fn a_redacted_textarea_keeps_its_value_out_of_the_accessibility_update(
+        cx: &mut TestAppContext,
+    ) {
+        let seen = disclosure(textarea_field(true), cx);
+
+        assert_value_stays_private(&seen, Role::MultilineTextInput);
+    }
+
+    #[gpui::test]
+    fn a_redacted_editor_keeps_its_value_out_of_the_accessibility_update(cx: &mut TestAppContext) {
+        let seen = disclosure(editor_field(true), cx);
+
+        assert_value_stays_private(&seen, Role::MultilineTextInput);
+    }
+
+    #[gpui::test]
+    fn a_plain_input_exposes_its_value_and_its_runs(cx: &mut TestAppContext) {
+        let seen = disclosure(input_field(|state| state, |input| input), cx);
+
+        assert_eq!(seen.text_inputs, vec![Role::TextInput]);
+        assert!(seen.text_runs > 0, "the text is exposed as runs");
+        assert!(seen.leaking_nodes > 0, "the value is visible to the probe");
+    }
+
+    #[gpui::test]
+    fn a_plain_textarea_exposes_its_value_and_its_runs(cx: &mut TestAppContext) {
+        let seen = disclosure(textarea_field(false), cx);
+
+        assert_eq!(seen.text_inputs, vec![Role::MultilineTextInput]);
+        assert!(seen.text_runs > 0, "the text is exposed as runs");
+        assert!(seen.leaking_nodes > 0, "the value is visible to the probe");
     }
 }

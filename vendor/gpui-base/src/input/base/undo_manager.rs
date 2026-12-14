@@ -1,3 +1,6 @@
+use std::time::Duration;
+use web_time::Instant;
+
 use super::auto_close::AutoClosedPairs;
 use crate::input::change::Change;
 
@@ -68,6 +71,7 @@ pub(crate) struct Replay {
 pub(crate) struct UndoManager {
     undo_transactions: Vec<UndoTransaction>,
     redo_transactions: Vec<UndoTransaction>,
+    enabled: bool,
     ignoring: bool,
     transaction_depth: usize,
     pending: Option<PendingTransaction>,
@@ -78,6 +82,8 @@ pub(crate) struct UndoManager {
     /// the group join it even across a coalescing boundary.
     group_has_entry: bool,
     coalescing_boundary: bool,
+    last_changed_at: Option<Instant>,
+    group_interval: Option<Duration>,
 }
 
 impl UndoManager {
@@ -85,6 +91,7 @@ impl UndoManager {
         Self {
             undo_transactions: Vec::new(),
             redo_transactions: Vec::new(),
+            enabled: true,
             ignoring: false,
             transaction_depth: 0,
             pending: None,
@@ -93,6 +100,8 @@ impl UndoManager {
             group_selections_before: None,
             group_has_entry: false,
             coalescing_boundary: false,
+            last_changed_at: None,
+            group_interval: None,
         }
     }
 
@@ -163,6 +172,10 @@ impl UndoManager {
         true
     }
 
+    pub(super) fn set_group_interval(&mut self, interval: Duration) {
+        self.group_interval = Some(interval);
+    }
+
     /// The intent requested for the next recorded change, taken by the edit
     /// that records it.
     pub(super) fn take_pending_intent(&mut self) -> Option<EditIntent> {
@@ -175,7 +188,7 @@ impl UndoManager {
     }
 
     pub(super) fn record_transaction(&mut self, change: Change, intent: EditIntent) -> bool {
-        if self.ignoring {
+        if self.is_ignoring() {
             return false;
         }
         if change.token_delta.is_none()
@@ -276,6 +289,10 @@ impl UndoManager {
         if in_active_group {
             self.group_has_entry = true;
         }
+        let group_interval_elapsed = self.group_interval.is_some_and(|interval| {
+            self.last_changed_at
+                .is_some_and(|last_changed_at| last_changed_at.elapsed() > interval)
+        });
         let can_coalesce = self.undo_transactions.last().is_some_and(|previous| {
             previous.group_id == group_id
                 && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
@@ -283,12 +300,14 @@ impl UndoManager {
                     joins_group_entry || !self.coalescing_boundary
                 } else {
                     !self.coalescing_boundary
+                        && !group_interval_elapsed
                         && intent != EditIntent::Atomic
                         && previous.intent == intent
                         && previous.last_batch_len == changes.len()
                         && is_adjacent_batch(intent, previous.trailing_batch(), &changes)
                 }
         });
+        self.last_changed_at = Some(Instant::now());
 
         if can_coalesce {
             let previous = self
@@ -346,7 +365,7 @@ impl UndoManager {
         before: Vec<CursorSelection>,
         after: Vec<CursorSelection>,
     ) {
-        if self.ignoring {
+        if self.is_ignoring() {
             return;
         }
         self.record_selections_before(before);
@@ -358,7 +377,7 @@ impl UndoManager {
         before: AutoClosedPairs,
         after: AutoClosedPairs,
     ) {
-        if self.ignoring {
+        if self.is_ignoring() {
             return;
         }
         if let Some(pending) = self.pending.as_mut() {
@@ -370,7 +389,7 @@ impl UndoManager {
     }
 
     pub(super) fn record_auto_closed_pairs_after(&mut self, after: AutoClosedPairs) {
-        if self.ignoring {
+        if self.is_ignoring() {
             return;
         }
         if let Some(pending) = self.pending.as_mut() {
@@ -420,7 +439,15 @@ impl UndoManager {
     }
 
     pub(super) fn is_ignoring(&self) -> bool {
-        self.ignoring
+        self.ignoring || !self.enabled
+    }
+
+    /// Disabling history discards both stacks and any open transaction.
+    pub(super) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.clear();
+        }
     }
 
     pub(super) fn set_ignoring(&mut self, ignoring: bool) {
@@ -440,6 +467,7 @@ impl UndoManager {
         self.group_selections_before = None;
         self.group_has_entry = false;
         self.coalescing_boundary = false;
+        self.last_changed_at = None;
     }
 
     pub(super) fn undo(&mut self) -> Option<Replay> {
@@ -455,6 +483,7 @@ impl UndoManager {
         };
         self.redo_transactions.push(transaction);
         self.coalescing_boundary = true;
+        self.last_changed_at = None;
         Some(replay)
     }
 
@@ -471,6 +500,7 @@ impl UndoManager {
         };
         self.undo_transactions.push(transaction);
         self.coalescing_boundary = true;
+        self.last_changed_at = None;
         Some(replay)
     }
 
@@ -647,6 +677,30 @@ mod tests {
 
         // The run is kept as one insertion, so undo replays a single change.
         assert_eq!(manager.undo().unwrap().changes, [typing_change(0, "ab")]);
+        assert!(manager.undo().is_none());
+    }
+
+    #[test]
+    fn group_interval_coalesces_typing_within_the_interval() {
+        let mut manager = UndoManager::new();
+        manager.set_group_interval(Duration::from_secs(60));
+        manager.record_transaction(typing_change(0, "a"), EditIntent::Typing);
+        manager.record_transaction(typing_change(1, "b"), EditIntent::Typing);
+
+        assert_eq!(manager.undo().unwrap().changes, [typing_change(0, "ab")]);
+        assert!(manager.undo().is_none());
+    }
+
+    #[test]
+    fn typing_after_the_group_interval_starts_a_new_transaction() {
+        let mut manager = UndoManager::new();
+        manager.set_group_interval(Duration::from_secs(1));
+        manager.record_transaction(typing_change(0, "a"), EditIntent::Typing);
+        manager.last_changed_at = Some(Instant::now() - Duration::from_secs(2));
+        manager.record_transaction(typing_change(1, "b"), EditIntent::Typing);
+
+        assert_eq!(manager.undo().unwrap().changes, [typing_change(1, "b")]);
+        assert_eq!(manager.undo().unwrap().changes, [typing_change(0, "a")]);
         assert!(manager.undo().is_none());
     }
 

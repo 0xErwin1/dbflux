@@ -1,14 +1,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, StyleRefinement, Styled, Window, div,
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, RenderOnce, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _,
 };
 
 use crate::{
     Selectable as _, StyledExt,
     list::ListItem,
-    menu::{ContextMenuExt as _, PopupMenu},
+    menu::{ContextMenuExt as _, KeyboardTrigger, PopupMenu, ShowContextMenu, open_from_keyboard},
     scroll::ScrollableElement,
 };
 
@@ -36,7 +36,7 @@ enum RowSource {
     Row(Rc<RenderRow>),
 }
 type ContextMenuBuilder =
-    dyn Fn(usize, &TreeEntry, PopupMenu, &mut Window, &mut Context<TreeState>) -> PopupMenu;
+    dyn Fn(usize, &TreeEntry, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu;
 
 /// A styled tree view that preserves the legacy `gpui-component` API while
 /// delegating tree behavior and interaction state to `gpui-base`.
@@ -47,6 +47,7 @@ pub struct Tree {
     style: StyleRefinement,
     render_item: RowSource,
     context_menu_builder: Option<Rc<ContextMenuBuilder>>,
+    scroll_bounce: Option<bool>,
 }
 
 impl Tree {
@@ -60,6 +61,7 @@ impl Tree {
             style: StyleRefinement::default(),
             render_item: RowSource::Item(Rc::new(render_item)),
             context_menu_builder: None,
+            scroll_bounce: None,
         }
     }
 
@@ -81,16 +83,28 @@ impl Tree {
             style: StyleRefinement::default(),
             render_item: RowSource::Row(Rc::new(render_row)),
             context_menu_builder: None,
+            scroll_bounce: None,
         }
     }
 
-    /// Add a context menu to the tree.
+    /// Add a context menu to the tree's rows, built for the row right-clicked.
+    ///
+    /// The builder gets the menu's own context, as
+    /// [`ContextMenuExt::context_menu`](crate::menu::ContextMenuExt::context_menu)'s
+    /// does, so the menu can hold submenus ([`PopupMenu::submenu`]).
     pub fn context_menu<F>(mut self, f: F) -> Self
     where
-        F: Fn(usize, &TreeEntry, PopupMenu, &mut Window, &mut Context<TreeState>) -> PopupMenu
+        F: Fn(usize, &TreeEntry, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu
             + 'static,
     {
         self.context_menu_builder = Some(Rc::new(f));
+        self
+    }
+
+    /// Bounce at the vertical boundaries. On by default on iOS, Android and
+    /// macOS, off elsewhere; reduced motion disables displacement.
+    pub fn scroll_bounce(mut self, enabled: bool) -> Self {
+        self.scroll_bounce = Some(enabled);
         self
     }
 }
@@ -107,10 +121,24 @@ impl RenderOnce for Tree {
         let render_item = self.render_item;
         let context_menu_builder = self.context_menu_builder;
         let scroll_handle = self.state.read(cx).scroll_handle().clone();
+        // The selected row's menu, for Shift+F10 while the tree has focus:
+        // the rows are drawn inside the focused tree, not around it, so the
+        // tree opens it for them.
+        let selected_menu: Rc<std::cell::RefCell<Option<KeyboardTrigger>>> = Rc::default();
+        let row_menu = selected_menu.clone();
 
         div()
             .id(self.id)
             .size_full()
+            .on_action(move |_: &ShowContextMenu, window, cx| {
+                let opened = selected_menu
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|trigger| open_from_keyboard(trigger, window, cx));
+                if !opened {
+                    cx.propagate();
+                }
+            })
             .child(
                 gpui_base::Tree::new(&self.state)
                     .item(move |ix, entry, entry_state, window, cx| {
@@ -130,29 +158,33 @@ impl RenderOnce for Tree {
                             .selected(entry_state.is_selected())
                             .secondary_selected(entry_state.is_right_clicked());
 
-                        div()
-                            .child(item)
-                            .context_menu(move |menu, window, cx| {
-                                let Some(build) = context_menu_builder.as_ref() else {
-                                    return menu;
-                                };
-                                context_menu_state.update(cx, |state, cx| {
-                                    let Some(entry) = state
-                                        .entry(ix)
-                                        .filter(|entry| entry.item().id == id)
-                                        .filter(|entry| !entry.is_disabled())
-                                        .cloned()
-                                    else {
-                                        return menu;
-                                    };
-                                    build(ix, &entry, menu, window, cx)
-                                })
-                            })
-                            .into_any_element()
+                        let row = div().child(item).context_menu(move |menu, window, cx| {
+                            let Some(build) = context_menu_builder.as_ref() else {
+                                return menu;
+                            };
+                            let Some(entry) = context_menu_state
+                                .read(cx)
+                                .entry(ix)
+                                .filter(|entry| entry.item().id == id)
+                                .filter(|entry| !entry.is_disabled())
+                                .cloned()
+                            else {
+                                return menu;
+                            };
+                            build(ix, &entry, menu, window, cx)
+                        });
+                        if entry_state.is_selected() {
+                            *row_menu.borrow_mut() = Some(row.keyboard_trigger());
+                        }
+                        row.into_any_element()
                     })
                     .list_style(StyleRefinement::default().flex_grow_1().size_full())
                     .relative()
-                    .size_full(),
+                    .size_full()
+                    .map(|tree| {
+                        gpui_base::ScrollBounce::new("tree-scroll-bounce", &scroll_handle, tree)
+                            .when_some(self.scroll_bounce, |bounce, on| bounce.enabled(on))
+                    }),
             )
             .refine_style(&self.style)
             .vertical_scrollbar(&scroll_handle)
@@ -162,6 +194,110 @@ impl RenderOnce for Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::PopupMenuItem;
+    use gpui::{AppContext as _, MouseButton, Render, TestAppContext, point, px};
+    use std::cell::RefCell;
+
+    /// A tree whose rows' menu holds a submenu, noting each row whose
+    /// submenu item ran.
+    struct TreeRoot {
+        tree: Entity<TreeState>,
+        ran: Rc<RefCell<Vec<gpui::SharedString>>>,
+    }
+
+    impl Render for TreeRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ran = self.ran.clone();
+            div().size_full().child(
+                tree(&self.tree, |ix, entry, _, _, _| {
+                    ListItem::new(ix)
+                        .h(px(24.))
+                        .child(entry.item().label.clone())
+                })
+                .context_menu(move |_, entry, menu, window, cx| {
+                    let (ran, id) = (ran.clone(), entry.item().id.clone());
+                    menu.submenu("Copy", window, cx, move |menu, _, _| {
+                        let (ran, id) = (ran.clone(), id.clone());
+                        menu.item(
+                            PopupMenuItem::new("Name")
+                                .on_click(move |_, _, _| ran.borrow_mut().push(id.clone())),
+                        )
+                    })
+                }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_rows_menu_holds_a_submenu(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::init(cx));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let ran = ran.clone();
+            move |_, cx| {
+                let items = vec![TreeItem::new("a", "a"), TreeItem::new("b", "b")];
+                let tree = cx.new(|cx| TreeState::new(cx).items(items));
+                TreeRoot { tree, ran }
+            }
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        // Right-click the second row, then go into its submenu and run it.
+        let press = point(px(10.), px(36.));
+        cx.simulate_mouse_down(press, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(press, MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("down right");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert_eq!(ran.borrow().as_slice(), ["b"]);
+    }
+
+    #[gpui::test]
+    fn shift_f10_opens_the_selected_rows_menu(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::init(cx));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let ran = ran.clone();
+            move |window, cx| {
+                let items = vec![TreeItem::new("a", "a"), TreeItem::new("b", "b")];
+                let tree = cx.new(|cx| TreeState::new(cx).items(items));
+                tree.update(cx, |tree, cx| {
+                    tree.set_selected_index(Some(1), cx);
+                    tree.focus(window, cx);
+                });
+                TreeRoot { tree, ran }
+            }
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        cx.simulate_keystrokes("shift-f10");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("down right");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert_eq!(ran.borrow().as_slice(), ["b"]);
+    }
 
     #[test]
     fn legacy_tree_types_are_base_types() {

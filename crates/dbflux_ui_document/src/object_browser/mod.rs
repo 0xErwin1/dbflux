@@ -2477,7 +2477,7 @@ mod tests {
 
     /// Presses and releases `key`: a focused button clicks on the release.
     fn press_key(window: &mut gpui::VisualTestContext, key: &str) {
-        let keystroke = gpui::Keystroke::parse(key).expect("valid keystroke");
+        let keystroke = bolt::key_hints::parse_keystroke(key).expect("valid keystroke");
 
         window.simulate_event(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),

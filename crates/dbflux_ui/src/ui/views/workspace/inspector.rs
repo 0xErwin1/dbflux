@@ -308,7 +308,7 @@ impl Render for WorkspaceInspector {
             .flex_shrink_0()
             .flex()
             .track_focus(&self.focus_handle)
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 Island::new()
                     .h_full()

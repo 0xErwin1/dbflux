@@ -2541,7 +2541,7 @@ fn every_control_of_the_details_pane_is_reachable_above_the_action_bar(cx: &mut 
             assert!(steps < 40, "{id} never became reachable: {bounds:?}");
             steps += 1;
 
-            opened.window.simulate_event(gpui::ScrollWheelEvent {
+            opened.window.simulate_event(gpui::ScrollEvent {
                 position: viewport.center(),
                 delta: gpui::ScrollDelta::Pixels(gpui::point(
                     gpui::px(0.0),

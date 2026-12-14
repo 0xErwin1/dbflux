@@ -296,7 +296,7 @@ pub(crate) mod test_support {
     use crate::app::AppStateEntity;
     use dbflux_storage::bootstrap::StorageRuntime;
     use gpui::{
-        AppContext as _, Entity, Modifiers, Point, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+        AppContext as _, Entity, Modifiers, Point, ScrollDelta, ScrollEvent, ScrollHandle,
         TestAppContext, VisualTestContext, point, px,
     };
 
@@ -325,7 +325,7 @@ pub(crate) mod test_support {
         assert!(max > px(0.0), "the list does not overflow: {bounds:?}");
         assert_eq!(handle.offset().y, px(0.0));
 
-        window.simulate_event(ScrollWheelEvent {
+        window.simulate_event(ScrollEvent {
             position: bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
             modifiers: Modifiers::default(),

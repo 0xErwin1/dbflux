@@ -12,7 +12,7 @@
 //! `add_fonts`, and Windows lists families under their localized names, so an
 //! English name for a CJK font would look missing when it is not.
 
-use gpui::{App, SharedString};
+use gpui::{App, SharedString, font};
 use gpui_base::TypographyTokens;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -65,19 +65,74 @@ fn is_probe_choice(family: &SharedString) -> bool {
 /// The installed stand-in for the platform default.
 fn installed_default_mono_font_family(cx: &App) -> SharedString {
     let default = default_mono_font_family();
-    let family = first_installed(&default, MONO_FONT_ALTERNATES, &installed_font_names(cx));
+    let family = if no_fonts_installed(cx) {
+        SYSTEM_UI_FONT.into()
+    } else {
+        first_installed(&default, MONO_FONT_ALTERNATES, |family| {
+            family_is_installed(cx, family)
+        })
+    };
     if family != default {
         tracing::warn!("Monospace font {default:?} is not installed, using {family:?} instead.");
     }
     family
 }
 
+/// Whether `family` is installed, answered by resolving it — one lookup —
+/// rather than by enumerating every font on the machine, which costs a
+/// third of a second or more on a desktop with many system fonts and is
+/// paid on the start-up path.
+///
+/// The answer compares resolutions rather than resolved names: `family`
+/// is installed exactly when it and a family that cannot exist resolve to
+/// different fonts, because a family that is not installed resolves to
+/// the same fallback font the missing one does. Comparing names instead
+/// would ask the stub text system of the headless tests for the family of
+/// whatever font registered first, which is whichever family some earlier
+/// code happened to resolve. The comparison is wrong for exactly one
+/// family — the first of GPUI's fallback stack that resolves (Helvetica on
+/// macOS, for instance), which is the missing family's resolution too —
+/// and the probes only ask about the platform's monospace defaults, none
+/// of which is a fallback-stack family.
+///
+/// Resolves with `TextSystem::try_resolve_font`, never `resolve_font`: that one
+/// panics when no installed family is in GPUI's fallback stack, which is where a
+/// platform that installs its system fonts after the first window starts, and
+/// where the web starts before the application adds its own. A family that does
+/// not resolve at all is not installed.
+pub(super) fn family_is_installed(cx: &App, family: &str) -> bool {
+    let text_system = cx.text_system();
+    let Some(installed) = text_system.try_resolve_font(&font(family)) else {
+        return false;
+    };
+    match text_system.try_resolve_font(&font(MISSING_FONT_FAMILY)) {
+        Some(missing) => installed != missing,
+        None => true,
+    }
+}
+
+/// A family nothing installs, so what it resolves to is the text system's
+/// fallback for a missing family.
+const MISSING_FONT_FAMILY: &str = "gpui-kit-font-that-is-not-installed";
+
+/// Whether the text system has no fonts at all: the web, before the
+/// application adds its own, where resolving would panic and there is
+/// nothing to pick anyway. Enumerating the families is cheap there (they
+/// are the application's own embedded fonts); on the desktop it would be
+/// the full system scan the probes exist to avoid, so it is never asked.
+pub(super) fn no_fonts_installed(cx: &App) -> bool {
+    cfg!(target_family = "wasm") && installed_font_names(cx).is_empty()
+}
+
 /// The families installed on the machine, listed once per process.
 ///
-/// Enumerating fonts costs around a hundred milliseconds on macOS, and the
-/// answer only changes while the process runs when the platform installs its
-/// system fonts after the first window, which
-/// [`forget_installed_font_names`] handles.
+/// Enumerating fonts costs around a hundred milliseconds on macOS, so the
+/// desktop probes resolve single families instead
+/// ([`family_is_installed`]); this list is only read where the web
+/// start-up needs to know whether any font exists at all. The answer only
+/// changes while the process runs when the platform installs its system
+/// fonts after the first window, which [`forget_installed_font_names`]
+/// handles.
 pub(super) fn installed_font_names(cx: &App) -> Arc<[String]> {
     if let Some(names) = names().clone() {
         return names;
@@ -103,10 +158,14 @@ fn names() -> MutexGuard<'static, Option<Arc<[String]>>> {
 
 /// `default` when it is installed, else the first installed alternate, else
 /// `.SystemUIFont`.
-fn first_installed(default: &str, alternates: &[&str], installed: &[String]) -> SharedString {
+fn first_installed(
+    default: &str,
+    alternates: &[&str],
+    is_installed: impl Fn(&str) -> bool,
+) -> SharedString {
     std::iter::once(default)
         .chain(alternates.iter().copied())
-        .find(|candidate| installed.iter().any(|name| name == candidate))
+        .find(|candidate| is_installed(candidate))
         .unwrap_or(SYSTEM_UI_FONT)
         .to_string()
         .into()
@@ -115,34 +174,104 @@ fn first_installed(default: &str, alternates: &[&str], installed: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
 
-    fn names(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| name.to_string()).collect()
+    fn among<'a>(names: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+        move |family| names.contains(&family)
+    }
+
+    /// The stub text system of the headless tests resolves every family to
+    /// the same font, so nothing is distinguished from a missing one and
+    /// the answer is false whatever registered first. Comparing resolved
+    /// names here instead would make this true whenever the asked family
+    /// was the first to register — the order dependence this probe's
+    /// resolution comparison exists to avoid.
+    #[gpui::test]
+    fn nothing_is_installed_on_a_stub_text_system(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert!(!family_is_installed(cx, "Menlo"));
+            assert!(!family_is_installed(cx, "Monaco"));
+            assert!(!family_is_installed(cx, MISSING_FONT_FAMILY));
+        });
+    }
+
+    /// Against the platform's real text system: every family the probes ask
+    /// about answers by resolution exactly what enumerating the machine's
+    /// fonts answered — the equivalence the probes were changed on — and a
+    /// family that cannot exist falls back like the missing family does.
+    ///
+    /// The real system is borrowed without opening a window, as the
+    /// wrap-width and shaping tests borrow theirs. Linux and Windows expose
+    /// it through `current_platform` (Windows needs `false`; its headless
+    /// platform carries no-op fonts), while macOS platform creation requires
+    /// the main thread — the constraint `shaping_test_context` in gpui-base
+    /// documents — so there the text system is constructed directly, the
+    /// same `AppleTextSystem` `MacPlatform::new` builds.
+    ///
+    /// Not compiled under `gpui-fast`: component aliases only `gpui` to the
+    /// fast engine there, whose `TestAppContext` takes the fast platform's
+    /// text system and the pre platform's is another trait. The probe logic
+    /// under test is engine-independent; the stub test above covers that
+    /// build.
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux", target_os = "windows"),
+        not(feature = "gpui-fast")
+    ))]
+    #[test]
+    fn real_families_answer_through_their_resolutions() {
+        #[cfg(target_os = "macos")]
+        let text_system = std::sync::Arc::new(gpui_apple::AppleTextSystem::new());
+        #[cfg(not(target_os = "macos"))]
+        let text_system = {
+            #[cfg(target_os = "windows")]
+            let headless = false;
+            #[cfg(not(target_os = "windows"))]
+            let headless = true;
+            gpui_platform::current_platform(headless).text_system()
+        };
+        let cx =
+            TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, text_system);
+        cx.update(|cx| {
+            let enumerated = cx.text_system().all_font_names();
+            let default = default_mono_font_family();
+            for candidate in
+                std::iter::once(default.as_ref()).chain(MONO_FONT_ALTERNATES.iter().copied())
+            {
+                assert_eq!(
+                    family_is_installed(cx, candidate),
+                    enumerated.iter().any(|name| name.as_str() == candidate),
+                    "{candidate:?} must answer by resolution as it did by enumeration"
+                );
+            }
+            assert!(!family_is_installed(cx, MISSING_FONT_FAMILY));
+            assert!(!family_is_installed(cx, "not-a-real-family"));
+        });
     }
 
     #[test]
     fn keeps_the_default_when_it_is_installed() {
-        let installed = names(&["Monaco", "Menlo", ".SystemUIFont"]);
         assert_eq!(
-            first_installed("Menlo", &["Monaco"], &installed),
+            first_installed("Menlo", &["Monaco"], among(&["Monaco", "Menlo"])),
             SharedString::from("Menlo")
         );
     }
 
     #[test]
     fn falls_through_the_alternates_in_order() {
-        let installed = names(&["Courier New", "Monaco", ".SystemUIFont"]);
         assert_eq!(
-            first_installed("Menlo", &["Monaco", "Courier New"], &installed),
+            first_installed(
+                "Menlo",
+                &["Monaco", "Courier New"],
+                among(&["Courier New", "Monaco"])
+            ),
             SharedString::from("Monaco")
         );
     }
 
     #[test]
     fn falls_back_to_the_system_font_when_nothing_is_installed() {
-        let installed = names(&["Helvetica", ".SystemUIFont"]);
         assert_eq!(
-            first_installed("Menlo", &["Monaco"], &installed),
+            first_installed("Menlo", &["Monaco"], among(&["Helvetica"])),
             SharedString::from(".SystemUIFont")
         );
     }

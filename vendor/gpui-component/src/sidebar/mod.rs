@@ -11,6 +11,7 @@ use gpui::{
     RenderOnce, SharedString, StyleRefinement, Styled, Window, div, list, prelude::FluentBuilder,
     px,
 };
+use gpui_base::LogicalStyledExt as _;
 use std::{rc::Rc, time::Duration};
 
 use crate::animation::{EffectTransition, ease_in_out_cubic};
@@ -25,7 +26,13 @@ pub use header::*;
 pub use menu::*;
 
 const DEFAULT_WIDTH: Pixels = px(255.);
-const COLLAPSED_WIDTH: Pixels = px(48.);
+/// The width of a [`Sidebar`] that is collapsed to its icons
+/// ([`SidebarCollapsible::Icon`]).
+///
+/// The sidebar sets this width over the one its caller gave it, so a layout
+/// that needs the width before the sidebar is laid out, such as a window's
+/// minimum size, reads it here.
+pub const COLLAPSED_WIDTH: Pixels = px(48.);
 const SIDEBAR_TRANSITION_DURATION: Duration = Duration::from_millis(200);
 
 /// The way a [`Sidebar`] behaves when it is collapsed.
@@ -34,6 +41,17 @@ const SIDEBAR_TRANSITION_DURATION: Duration = Duration::from_millis(200);
 /// - [`SidebarCollapsible::Icon`] collapses the sidebar to icon width.
 /// - [`SidebarCollapsible::Offcanvas`] slides the sidebar out and releases its layout width.
 /// - [`SidebarCollapsible::None`] keeps the sidebar expanded and ignores collapsed state.
+/// The physical edge a sidebar on `side` sits against.
+///
+/// [`Side::Left`] (the default) is the start edge, so in RTL it is the right.
+fn physical_side(side: Side, cx: &App) -> Side {
+    match (side, gpui_base::LayoutDirection::global(cx)) {
+        (Side::Left, gpui_base::LayoutDirection::Rtl) => Side::Right,
+        (Side::Right, gpui_base::LayoutDirection::Rtl) => Side::Left,
+        (side, _) => side,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SidebarCollapsible {
     /// Collapse the sidebar to icon width.
@@ -351,18 +369,19 @@ impl SidebarToggleButton {
 }
 
 impl RenderOnce for SidebarToggleButton {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let collapsed = self.collapsed;
         let on_click = self.on_click.clone();
+        let side = physical_side(self.side, cx);
 
         let icon = if collapsed {
-            if self.side.is_left() {
+            if side.is_left() {
                 IconName::PanelLeftOpen
             } else {
                 IconName::PanelRightOpen
             }
         } else {
-            if self.side.is_left() {
+            if side.is_left() {
                 IconName::PanelLeftClose
             } else {
                 IconName::PanelRightClose
@@ -370,6 +389,7 @@ impl RenderOnce for SidebarToggleButton {
         };
 
         self.btn
+            .aria_expanded(!collapsed)
             .when_some(on_click, |this, on_click| {
                 this.on_click(move |ev, window, cx| {
                     on_click(ev, window, cx);
@@ -403,12 +423,21 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
         if list_state.item_count() != content_len {
             list_state.reset(content_len);
         }
+        let keyboard = window
+            .use_keyed_state(
+                SharedString::from(format!("{}-keyboard", id)),
+                cx,
+                |_, _| Rc::new(SidebarKeyboard::default()),
+            )
+            .read(cx)
+            .clone();
+        keyboard.begin_frame(content_len);
 
         // Determine effective expanded width from user's custom style or default.
         // Non-pixel widths still render correctly, but cannot use pixel width transitions.
         let expanded_width = sidebar_expanded_width(&self.style);
-        let layout =
-            SidebarLayout::new(self.collapsible, self.collapsed, expanded_width, self.side);
+        let side = physical_side(self.side, cx);
+        let layout = SidebarLayout::new(self.collapsible, self.collapsed, expanded_width, side);
 
         // Sidebar content renders at its target width immediately. A wrapper
         // div animates clip-width for smooth transitions without re-laying out
@@ -422,7 +451,7 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
             .bg(cx.theme().tokens.sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .border_color(cx.theme().sidebar_border)
-            .map(|this| match self.side {
+            .map(|this| match side {
                 Side::Left => this.border_r_1(),
                 Side::Right => this.border_l_1(),
             })
@@ -436,6 +465,7 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
             .when_some(self.header.take(), |this, header| {
                 this.child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .id("header")
                         .pt_3()
                         .px_3()
@@ -452,7 +482,9 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
                         .px_3()
                         .gap_y_3()
                         .when(layout.icon_collapsed, |this| this.p_2())
-                        .child(
+                        .child(gpui_base::ScrollBounce::new(
+                            "bounce",
+                            &list_state,
                             list(list_state.clone(), {
                                 move |ix, window, cx| {
                                     let group = self.content.get(ix).cloned();
@@ -462,12 +494,17 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
                                     div()
                                         .id(ix)
                                         .when_some(group, |this, group| {
-                                            this.child(
-                                                group
-                                                    .collapsed(layout.icon_collapsed)
-                                                    .render(ix, window, cx)
-                                                    .into_any_element(),
-                                            )
+                                            this.child(keyboard.draw_item(
+                                                ix,
+                                                window,
+                                                cx,
+                                                |window, cx| {
+                                                    group
+                                                        .collapsed(layout.icon_collapsed)
+                                                        .render(ix, window, cx)
+                                                        .into_any_element()
+                                                },
+                                            ))
                                         })
                                         .when(is_first, |this| this.pt_3())
                                         .when(is_last, |this| this.pb_3())
@@ -475,13 +512,14 @@ impl<E: SidebarItem> RenderOnce for Sidebar<E> {
                                 }
                             })
                             .size_full(),
-                        )
+                        ))
                         .vertical_scrollbar(&list_state),
                 ),
             )
             .when_some(self.footer.take(), |this, footer| {
                 this.child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .id("footer")
                         .pb_3()
                         .px_3()
@@ -774,5 +812,38 @@ mod tests {
         assert!(!state.render_child);
         assert_eq!(state.from_width, px(0.));
         assert_eq!(state.target_width, px(0.));
+    }
+
+    /// The toggle is icon-only, so its state has to reach assistive
+    /// technology through the accessibility node, not the icon.
+    #[gpui::test]
+    fn the_toggle_button_exposes_whether_the_sidebar_is_expanded(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render};
+        use gpui_base::test_support::find;
+
+        struct ToggleHarness {
+            collapsed: bool,
+        }
+
+        impl Render for ToggleHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                SidebarToggleButton::new().collapsed(self.collapsed)
+            }
+        }
+
+        cx.update(crate::init);
+        for collapsed in [false, true] {
+            let (_, cx) = cx.add_window_view(|_, _| ToggleHarness { collapsed });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+
+            let toggle = cx
+                .update(|window, _| find(window, &[], &"collapse".into()))
+                .expect("the toggle button is drawn");
+            assert_eq!(
+                toggle.expanded(),
+                Some(!collapsed),
+                "the toggle reports whether the sidebar is expanded (collapsed: {collapsed})"
+            );
+        }
     }
 }

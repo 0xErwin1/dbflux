@@ -1988,7 +1988,7 @@ fn the_viewer_scrolls_its_own_lines(cx: &mut TestAppContext) {
     let viewer = bounds(&mut opened, "secret-value-viewer");
     let before = bounds(&mut opened, "secret-value-viewer-line-0").origin.y;
 
-    opened.window.simulate_event(gpui::ScrollWheelEvent {
+    opened.window.simulate_event(gpui::ScrollEvent {
         position: viewer.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-120.0))),
         ..Default::default()

@@ -27,7 +27,7 @@ mod tests;
 
 pub use model::{
     KeyHintEntry, KeyHintModel, KeyHintOrder, KeyHintScope, KeyHintSettings, KeyHintStyle,
-    build_hint, keystroke_caps, matches_leader,
+    build_hint, host_operating_system, keystroke_caps, matches_leader, parse_keystroke,
 };
 
 use std::sync::Arc;

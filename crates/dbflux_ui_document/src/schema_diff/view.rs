@@ -2834,20 +2834,22 @@ mod tests {
             creation_metadata: Vec::new(),
         })
         .expect("snapshot");
+        let app_state_for_window = app_state.clone();
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         SchemaDiffDocument::new(
                             profile_id,
                             Some("db".into()),
-                            app_state.clone(),
+                            app_state_for_window,
                             window,
                             cx,
                         )
                     })
                 })
-            })
+            }))
             .expect("window");
         let (entered, received) = mpsc::channel();
         let (completed, completion) = mpsc::channel();

@@ -21,7 +21,7 @@ use dbflux_components::tokens::{ChromeColors, Radii, SchemaMetrics, Spacing, Syn
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Div, ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Point, Role, ScrollWheelEvent, SharedString, Window, div, px, relative,
+    MouseUpEvent, Point, Role, ScrollEvent, SharedString, Window, div, px, relative,
 };
 use gpui_component::ActiveTheme;
 use gpui_component::theme::Theme;
@@ -107,7 +107,7 @@ impl PlanView {
                     this.camera.pan_anchor = None;
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let mouse =
                     canvas::viewport_local_position(event.position, this.camera.viewport_origin);
                 let delta = event.delta.pixel_delta(px(1.0)).y;

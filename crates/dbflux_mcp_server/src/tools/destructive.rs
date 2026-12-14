@@ -610,10 +610,10 @@ mod tests {
                 responses
             })
             .await;
-        for responses in responses.chunks_exact(2) {
+        for [first, second] in responses.as_chunks::<2>().0 {
             assert_eq!(
-                serde_json::to_value(&responses[0]).expect("serialize"),
-                serde_json::to_value(&responses[1]).expect("serialize")
+                serde_json::to_value(first).expect("serialize"),
+                serde_json::to_value(second).expect("serialize")
             );
         }
         assert_eq!(finishes, [false, true, false, true, false, true]);

@@ -9,13 +9,13 @@ const SETTLE_MARGIN: Duration = Duration::from_millis(60);
 
 /// Lets an entrance of `duration` run out and draws the window again.
 ///
-/// gpui animations measure their progress with the wall clock
-/// (`Instant::now()` when the element mounts, `elapsed()` on each draw), not
-/// with the executor clock, so `advance_clock` does not move them. The test
-/// has to wait in real time, and because a test window has no frame loop to
-/// deliver the animation's frame requests, it asks for the final draw itself.
+/// gpui animations measure their progress with the executor clock
+/// (`background_executor().now()` when the element mounts and on each draw),
+/// so the test moves that clock instead of waiting in real time. A test window
+/// has no frame loop to deliver the animation's frame requests, so the test
+/// asks for the final draw itself.
 pub(crate) fn finish_entrance(window: &mut VisualTestContext, duration: Duration) {
-    std::thread::sleep(duration + SETTLE_MARGIN);
+    window.executor().advance_clock(duration + SETTLE_MARGIN);
     window.update(|window, _| window.refresh());
     window.run_until_parked();
 }

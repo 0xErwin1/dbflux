@@ -1,3 +1,4 @@
+use gpui_base::{LogicalStyledExt as _, TestTextExt as _};
 use std::rc::Rc;
 
 use gpui::{
@@ -6,7 +7,9 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::{ActiveTheme as _, AxisExt, Size, StyledExt, h_flex, v_flex};
+use crate::{
+    ActiveTheme as _, AxisExt, Icon, IconName, Sizable as _, Size, StyledExt, h_flex, v_flex,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct FieldProps {
@@ -85,6 +88,7 @@ pub struct Field {
     label: Option<FieldBuilder>,
     label_indent: bool,
     description: Option<FieldBuilder>,
+    error: Option<SharedString>,
     /// Used to render the actual form field, e.g.: Input, Switch...
     children: Vec<AnyElement>,
     visible: bool,
@@ -104,6 +108,7 @@ impl Field {
             style: StyleRefinement::default(),
             label: None,
             description: None,
+            error: None,
             children: Vec::new(),
             visible: true,
             required: false,
@@ -158,6 +163,17 @@ impl Field {
         self.description = Some(FieldBuilder::Element(Rc::new(move |window, cx| {
             description(window, cx).into_any_element()
         })));
+        self
+    }
+
+    /// Shows a validation error for the field, such as "Enter a valid address".
+    ///
+    /// The error takes the place of the description while it is set, and is
+    /// drawn in the danger color with an icon, so it does not rely on color
+    /// alone. Pass it only while the value is invalid, for example with
+    /// `.when_some(error, |field, error| field.error(error))`.
+    pub fn error(mut self, error: impl Into<SharedString>) -> Self {
+        self.error = Some(error.into());
         self
     }
 
@@ -247,14 +263,16 @@ impl RenderOnce for Field {
         } else {
             self.props.label_width
         };
-        let has_label = self.label_indent;
+        // `label_indent` only reserves the label column for a field without a
+        // label; a field that has one always shows it.
+        let has_label = self.label.is_some() || self.label_indent;
 
         #[inline]
-        fn wrap_div(layout: Axis) -> Div {
+        fn wrap_div(layout: Axis, cx: &App) -> Div {
             if layout.is_vertical() {
                 v_flex()
             } else {
-                h_flex()
+                h_flex().flex_row_dir(cx)
             }
         }
 
@@ -284,7 +302,7 @@ impl RenderOnce for Field {
             .when(!self.visible, |this| this.hidden())
             .child(
                 // This warp for aligning the Label + Input
-                wrap_div(layout)
+                wrap_div(layout, cx)
                     .id(self.id)
                     .gap(inner_gap)
                     .when_some(self.align_items, |this, align| {
@@ -310,6 +328,7 @@ impl RenderOnce for Field {
                                 .when_some(self.label, |this, builder| {
                                     this.child(
                                         h_flex()
+                                            .flex_row_dir(cx)
                                             .gap_1()
                                             .child(
                                                 div()
@@ -325,11 +344,11 @@ impl RenderOnce for Field {
                                 }),
                         )
                     })
-                    .child(div().w_full().flex_1().children(self.children)),
+                    .child(div().w_full().flex_1().min_w_0().children(self.children)),
             )
             .child(
                 // Other
-                wrap_div(layout)
+                wrap_div(layout, cx)
                     .gap(inner_gap)
                     .when(has_label && layout.is_horizontal(), |this| {
                         this.child(
@@ -337,13 +356,26 @@ impl RenderOnce for Field {
                             wrap_label(label_width),
                         )
                     })
-                    .when_some(self.description, |this, builder| {
-                        this.child(
-                            div()
+                    .map(|this| match self.error {
+                        Some(error) => this.child(
+                            h_flex()
+                                .flex_row_dir(cx)
+                                .min_w_0()
+                                .gap_1()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(builder.render(window, cx)),
-                        )
+                                .text_color(cx.theme().danger)
+                                .child(Icon::new(IconName::CircleX).xsmall())
+                                .child(div().min_w_0().child(error.clone()).test_text(error)),
+                        ),
+                        None => this.when_some(self.description, |this, builder| {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(builder.render(window, cx)),
+                            )
+                        }),
                     }),
             )
     }

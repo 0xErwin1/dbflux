@@ -209,13 +209,11 @@ mod tests {
     #[test]
     fn the_fill_is_the_text_colour_at_the_tag_alpha_in_both_themes() {
         for dark in [true, false] {
-            let theme = gpui_component::Theme {
-                mode: if dark {
-                    gpui_component::ThemeMode::Dark
-                } else {
-                    gpui_component::ThemeMode::Light
-                },
-                ..Default::default()
+            let mut theme = gpui_component::Theme::default();
+            theme.mode = if dark {
+                gpui_component::ThemeMode::Dark
+            } else {
+                gpui_component::ThemeMode::Light
             };
 
             for tone in [

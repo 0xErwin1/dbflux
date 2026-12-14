@@ -627,7 +627,7 @@ mod overflow {
     use gpui::prelude::FluentBuilder;
     use gpui::{
         AnyElement, Bounds, Context, InteractiveElement, IntoElement, Modifiers, MouseButton,
-        ParentElement, Pixels, Point, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+        ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
         StatefulInteractiveElement, Styled, TestAppContext, TouchPhase, UniformListScrollHandle,
         VisualTestContext, Window, div, point, px, uniform_list,
     };
@@ -874,7 +874,13 @@ mod overflow {
                     .child(content)
                     // Room below the grid, so the page has something to
                     // scroll through.
-                    .when(self.scrolling_page, |root| root.child(div().h(px(2000.0)))),
+                    .when(self.scrolling_page, |root| {
+                        // An empty box has a zero minimum size, so Taffy 0.16
+                        // shrinks it into the page's height as CSS does; the
+                        // page needs it to keep its height to have anything
+                        // to scroll through.
+                        root.child(div().h(px(2000.0)).flex_none())
+                    }),
                 &self.drag,
                 move |resize, _window, _cx| resizes.borrow_mut().push(resize),
             )
@@ -916,11 +922,12 @@ mod overflow {
 
     /// A wheel event at `position`, in content pixels.
     fn wheel_at(window: &mut VisualTestContext, position: Point<Pixels>, delta: Point<Pixels>) {
-        window.simulate_event(ScrollWheelEvent {
+        window.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Pixels(delta),
             modifiers: Modifiers::none(),
             touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         window.run_until_parked();
     }

@@ -1908,7 +1908,7 @@ mod tests {
             table.right()
         );
 
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position: table.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(-2000.0), gpui::px(0.0))),
             ..Default::default()
@@ -1966,7 +1966,7 @@ mod tests {
             .debug_bounds("column-profile-table")
             .expect("the table renders");
 
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position: table.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(-5000.0), gpui::px(0.0))),
             ..Default::default()
@@ -2036,7 +2036,7 @@ mod tests {
             .debug_bounds("column-profile-name-0")
             .expect("the first row renders");
 
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position: table.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-200.0))),
             ..Default::default()

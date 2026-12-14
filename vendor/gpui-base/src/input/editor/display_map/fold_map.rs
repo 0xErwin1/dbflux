@@ -4,7 +4,7 @@
 /// - Filtering out wrap rows that belong to folded regions
 /// - Maintaining bidirectional mapping: wrap_row ↔ display_row
 /// - Handling fold state changes and rebuilding the projection
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use super::folding::FoldRange;
 use super::wrap_map::WrapMap;
@@ -51,6 +51,9 @@ pub(super) struct FoldMap {
     /// Used for lazy evaluation to avoid expensive rebuilds on every text change
     needs_rebuild: bool,
 
+    /// Bumped whenever the folded ranges change.
+    version: usize,
+
     /// Cached wrap_row_count from last rebuild
     /// Used to detect if WrapMap changed and rebuild is needed
     cached_wrap_row_count: usize,
@@ -66,6 +69,7 @@ impl FoldMap {
             folded: Vec::new(),
             needs_rebuild: true,
             cached_wrap_row_count: 0,
+            version: 0,
         }
     }
 
@@ -167,32 +171,91 @@ impl FoldMap {
         self.candidates = candidates;
 
         // Remove any folded ranges that are no longer in candidates
+        let folded = self.folded.len();
         self.folded.retain(|fold| {
             self.candidates
                 .iter()
                 .any(|c| c.start_line == fold.start_line)
         });
+        if self.folded.len() != folded {
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     /// Merge new candidates extracted from an edited region into existing candidates.
     ///
     /// Replaces candidates within [edit_start_line, edit_end_line] with `new_candidates`,
-    /// keeping candidates outside the edit range intact.
+    /// keeping candidates outside the edit range intact. A new candidate replaces an
+    /// old one with the same start line, so a range that grew past the edit keeps
+    /// its new end.
     pub(super) fn merge_candidates_for_edit(
         &mut self,
         edit_start_line: usize,
         edit_end_line: usize,
-        new_candidates: Vec<FoldRange>,
+        mut new_candidates: Vec<FoldRange>,
     ) {
         // Remove old candidates within the edit range (already done by adjust_folds_for_edit)
         // But do it again in case adjust wasn't called or range differs
-        self.candidates
-            .retain(|c| c.start_line < edit_start_line || c.start_line > edit_end_line);
+        new_candidates.extend(
+            self.candidates
+                .drain(..)
+                .filter(|c| c.start_line < edit_start_line || c.start_line > edit_end_line),
+        );
+        // The sort is stable, so the new candidate leads its start line and survives dedup.
+        new_candidates.sort_by_key(|r| r.start_line);
+        new_candidates.dedup_by_key(|r| r.start_line);
+        self.candidates = new_candidates;
+    }
 
-        // Add new candidates
-        self.candidates.extend(new_candidates);
-        self.candidates.sort_by_key(|r| r.start_line);
-        self.candidates.dedup_by_key(|r| r.start_line);
+    /// Merge new candidates extracted from several disjoint, sorted edited line ranges
+    /// into existing candidates in a single pass.
+    pub(super) fn merge_candidates_for_edits(
+        &mut self,
+        edited_line_ranges: &[RangeInclusive<usize>],
+        mut new_candidates: Vec<FoldRange>,
+    ) {
+        if edited_line_ranges.is_empty() {
+            return;
+        }
+        let mut edit_ix = 0;
+        new_candidates.extend(self.candidates.drain(..).filter(|c| {
+            while edit_ix < edited_line_ranges.len()
+                && *edited_line_ranges[edit_ix].end() < c.start_line
+            {
+                edit_ix += 1;
+            }
+            if let Some(range) = edited_line_ranges.get(edit_ix)
+                && *range.start() <= c.start_line
+                && c.start_line <= *range.end()
+            {
+                return false;
+            }
+            true
+        }));
+        // The sort is stable, so a new candidate leads its start line and survives dedup.
+        new_candidates.sort_by_key(|r| r.start_line);
+        new_candidates.dedup_by_key(|r| r.start_line);
+        self.candidates = new_candidates;
+    }
+
+    /// Consume matching requests while preserving any folds the user has already made.
+    pub(super) fn apply_initial_folds(&mut self, pending: &mut Vec<usize>) {
+        let previous_len = self.folded.len();
+        pending.retain(|line| {
+            let Ok(index) = self.candidates.binary_search_by_key(line, |c| c.start_line) else {
+                return true;
+            };
+            self.folded.push(self.candidates[index]);
+            false
+        });
+        if self.folded.len() != previous_len {
+            self.folded.sort_by_key(|fold| fold.start_line);
+            self.folded.dedup_by_key(|fold| fold.start_line);
+            if self.folded.len() != previous_len {
+                self.needs_rebuild = true;
+                self.version = self.version.wrapping_add(1);
+            }
+        }
     }
 
     /// Set a fold at the given start_line (must be in candidates)
@@ -205,12 +268,17 @@ impl FoldMap {
                     self.folded.push(*candidate);
                     self.folded.sort_by_key(|r| r.start_line);
                     self.needs_rebuild = true;
+                    self.version = self.version.wrapping_add(1);
                 }
             }
         } else {
             // Remove from folded
+            let folded = self.folded.len();
             self.folded.retain(|f| f.start_line != start_line);
             self.needs_rebuild = true;
+            if self.folded.len() != folded {
+                self.version = self.version.wrapping_add(1);
+            }
         }
     }
 
@@ -236,6 +304,12 @@ impl FoldMap {
         &self.candidates
     }
 
+    /// A number that changes whenever the folded ranges change.
+    #[inline]
+    pub(super) fn version(&self) -> usize {
+        self.version
+    }
+
     /// Get all currently folded ranges
     #[inline]
     pub(super) fn folded_ranges(&self) -> &[FoldRange] {
@@ -245,7 +319,10 @@ impl FoldMap {
     /// Clear all folds
     #[inline]
     pub(super) fn clear_folds(&mut self) {
-        self.folded.clear();
+        if !self.folded.is_empty() {
+            self.folded.clear();
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     /// Adjust folds and candidates after a text edit.
@@ -262,6 +339,7 @@ impl FoldMap {
     ) {
         // Adjust folded ranges
         if !self.folded.is_empty() {
+            self.version = self.version.wrapping_add(1);
             self.folded.retain(|fold| {
                 !(fold.start_line <= edit_end_line && fold.end_line >= edit_start_line)
             });
@@ -289,6 +367,50 @@ impl FoldMap {
                     }
                 }
             }
+        }
+
+        self.needs_rebuild = true;
+    }
+
+    /// Adjust folds and candidates across a strictly increasing, disjoint list of
+    /// `(edit_start_line, edit_end_line, line_delta)` edits in a single `O(C + K)` pass.
+    pub(super) fn adjust_folds_for_edits(&mut self, line_edits: &[(usize, usize, isize)]) {
+        if line_edits.is_empty() {
+            return;
+        }
+        if line_edits.len() == 1 {
+            let (start, end, delta) = line_edits[0];
+            self.adjust_folds_for_edit(start, end, delta);
+            return;
+        }
+
+        let adjust_sorted = |items: &mut Vec<FoldRange>| {
+            let mut edit_ix = 0;
+            let mut acc_delta: isize = 0;
+            items.retain_mut(|item| {
+                while edit_ix < line_edits.len() && line_edits[edit_ix].1 < item.start_line {
+                    acc_delta += line_edits[edit_ix].2;
+                    edit_ix += 1;
+                }
+                if let Some(&(edit_start, _, _)) = line_edits.get(edit_ix)
+                    && edit_start <= item.end_line
+                {
+                    return false;
+                }
+                if acc_delta != 0 {
+                    item.start_line = (item.start_line as isize + acc_delta).max(0) as usize;
+                    item.end_line = (item.end_line as isize + acc_delta).max(0) as usize;
+                }
+                true
+            });
+        };
+
+        if !self.folded.is_empty() {
+            self.version = self.version.wrapping_add(1);
+            adjust_sorted(&mut self.folded);
+        }
+        if !self.candidates.is_empty() {
+            adjust_sorted(&mut self.candidates);
         }
 
         self.needs_rebuild = true;
@@ -442,5 +564,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn merged_candidate_replaces_the_old_one_on_its_start_line() {
+        let mut fold_map = FoldMap::new();
+        fold_map.set_candidates(vec![
+            FoldRange::new(0, 9),
+            FoldRange::new(1, 3),
+            FoldRange::new(6, 8),
+        ]);
+        // An edit on line 4 extended the range starting on line 1; the one on
+        // line 0 encloses it and is extracted again unchanged.
+        fold_map.merge_candidates_for_edit(4, 4, vec![FoldRange::new(0, 9), FoldRange::new(1, 4)]);
+        assert_eq!(
+            fold_map.fold_candidates(),
+            &[
+                FoldRange::new(0, 9),
+                FoldRange::new(1, 4),
+                FoldRange::new(6, 8),
+            ]
+        );
     }
 }

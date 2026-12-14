@@ -6,7 +6,10 @@ use gpui::{
     StyleRefinement, Styled, Window, canvas, deferred, div, point, px,
 };
 
-use crate::{Positioner, ResolvedPosition, StyledExt as _};
+use crate::{
+    LayoutDirection, Positioner, ResolvedPosition, StyledExt as _,
+    beyond_window::ExtendBeyondWindow as _,
+};
 
 /// Distance kept between a popup and the window edge.
 const WINDOW_MARGIN: Pixels = px(8.);
@@ -32,6 +35,7 @@ pub struct Popup {
     style: StyleRefinement,
     anchor: Anchor,
     offset: Pixels,
+    boundary: Option<Bounds<Pixels>>,
     on_position: Option<Box<dyn Fn(ResolvedPosition, Bounds<Pixels>)>>,
     trigger: AnyElement,
     content: Option<AnyElement>,
@@ -46,6 +50,7 @@ impl Popup {
             style: StyleRefinement::default(),
             anchor: Anchor::TopLeft,
             offset: px(0.),
+            boundary: None,
             on_position: None,
             trigger: trigger.into_any_element(),
             content: None,
@@ -60,6 +65,13 @@ impl Popup {
     /// Gap from the trigger along the anchor's outward direction, zero by default.
     pub fn offset(mut self, offset: Pixels) -> Self {
         self.offset = offset;
+        self
+    }
+
+    /// Keep the popup inside `boundary`, in window coordinates, rather than
+    /// the whole window. See [`Positioner::boundary`].
+    pub fn boundary(mut self, boundary: Bounds<Pixels>) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 
@@ -99,6 +111,26 @@ impl Popup {
     }
 }
 
+/// The physical anchor for `anchor` in `direction`.
+///
+/// Anchors are written for left-to-right layout; in RTL the horizontal side
+/// is mirrored, so a `TopLeft` popover that hangs from the trigger's start
+/// edge hangs from its right edge instead.
+pub fn logical_anchor(anchor: Anchor, direction: LayoutDirection) -> Anchor {
+    if !direction.is_rtl() {
+        return anchor;
+    }
+    match anchor {
+        Anchor::TopLeft => Anchor::TopRight,
+        Anchor::TopRight => Anchor::TopLeft,
+        Anchor::BottomLeft => Anchor::BottomRight,
+        Anchor::BottomRight => Anchor::BottomLeft,
+        Anchor::LeftCenter => Anchor::RightCenter,
+        Anchor::RightCenter => Anchor::LeftCenter,
+        Anchor::TopCenter | Anchor::BottomCenter => anchor,
+    }
+}
+
 /// Match the popup's anchor to the opposite edge of the measured trigger.
 fn anchor_position(anchor: Anchor, trigger: Bounds<Pixels>, offset: Pixels) -> Point<Pixels> {
     match anchor {
@@ -131,7 +163,7 @@ impl RenderOnce for Popup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state =
             window.use_keyed_state((self.id, "anchor"), cx, |_, _| PopupAnchorState::default());
-        let anchor = self.anchor;
+        let anchor = logical_anchor(self.anchor, LayoutDirection::global(cx));
         let trigger_bounds = Rc::new(Cell::new(state.read(cx).bounds));
         let offset = self.offset;
         let position = Rc::new(Cell::new(anchor_position(
@@ -140,6 +172,9 @@ impl RenderOnce for Popup {
             offset,
         )));
 
+        // A closed popup places nothing: it notes its trigger's bounds, for when
+        // it opens, without asking for another frame.
+        let has_content = self.content.is_some();
         let root = self
             .base
             .child(self.trigger)
@@ -158,7 +193,7 @@ impl RenderOnce for Popup {
                                 state.captured = true;
                                 first
                             });
-                            if first {
+                            if first && has_content {
                                 window.request_animation_frame();
                             }
                         }
@@ -181,6 +216,10 @@ impl RenderOnce for Popup {
 
         let positioner =
             Positioner::corner(anchor, position.get()).tracked_corner_position(position);
+        let positioner = match self.boundary {
+            Some(boundary) => positioner.boundary(boundary),
+            None => positioner,
+        };
         let positioner = if let Some(callback) = self.on_position {
             positioner.on_position(move |position| callback(position, trigger_bounds.get()))
         } else {
@@ -195,7 +234,8 @@ impl RenderOnce for Popup {
                     .occlude()
                     .child(content),
             )
-            .with_priority(POPUP_PRIORITY),
+            .with_priority(POPUP_PRIORITY)
+            .extend_beyond_window(cx),
         )
     }
 }
@@ -218,6 +258,19 @@ mod tests {
         assert_eq!(
             Popup::resolved_corner(Anchor::BottomRight, bounds),
             Point::new(px(300.), px(50.))
+        );
+    }
+
+    #[test]
+    fn rtl_mirrors_the_horizontal_side_of_the_anchor() {
+        let rtl = LayoutDirection::Rtl;
+        assert_eq!(logical_anchor(Anchor::TopLeft, rtl), Anchor::TopRight);
+        assert_eq!(logical_anchor(Anchor::BottomRight, rtl), Anchor::BottomLeft);
+        assert_eq!(logical_anchor(Anchor::LeftCenter, rtl), Anchor::RightCenter);
+        assert_eq!(logical_anchor(Anchor::TopCenter, rtl), Anchor::TopCenter);
+        assert_eq!(
+            logical_anchor(Anchor::TopLeft, LayoutDirection::Ltr),
+            Anchor::TopLeft
         );
     }
 
@@ -305,6 +358,156 @@ mod tests {
             gpui::Modifiers::default(),
         );
         assert!(background_hovered.get());
+    }
+
+    /// A popup that may open later.
+    struct ClosedHarness {
+        open: bool,
+    }
+
+    impl Render for ClosedHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let popup = Popup::new(
+                "popup",
+                div()
+                    .debug_selector(|| "popup-trigger".into())
+                    .size(px(100.)),
+            );
+            if self.open {
+                popup.content(
+                    div()
+                        .debug_selector(|| "popup-content".into())
+                        .size(px(20.)),
+                )
+            } else {
+                popup
+            }
+        }
+    }
+
+    /// A closed popup notes its trigger's bounds without asking for another
+    /// frame: a list of rows holding closed popups is not drawn again for
+    /// each row that shows. Opened, it places its content at once.
+    #[gpui::test]
+    fn a_closed_popup_asks_for_no_frame_and_opens_at_once(cx: &mut gpui::TestAppContext) {
+        let (view, window) = cx.add_window_view(|_, _| ClosedHarness { open: false });
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.simulate_next_frame(cx), 0, "no frame was asked for");
+        });
+
+        view.update(window, |harness, cx| {
+            harness.open = true;
+            cx.notify();
+        });
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            window.debug_bounds("popup-content").unwrap().size,
+            gpui::Size::new(px(20.), px(20.))
+        );
+    }
+
+    /// Where the platform can show it beyond the window, a popup that does
+    /// not fit below its trigger in the window opens there anyway.
+    #[cfg(feature = "gpui-fast")]
+    #[gpui::test]
+    fn a_popup_extends_past_its_window_where_the_platform_can_show_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        /// A trigger at the top of a 150px-high window, opening an 80px popup.
+        struct EdgeHarness;
+
+        impl Render for EdgeHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Popup::new("popup", div().size(px(100.)))
+                    .size(px(100.))
+                    .content(
+                        div()
+                            .debug_selector(|| "popup-content".into())
+                            .w(px(20.))
+                            .h(px(80.)),
+                    )
+            }
+        }
+
+        let (view, window) = cx.add_window_view(|_, _| EdgeHarness);
+        window.simulate_resize(gpui::size(px(300.), px(150.)));
+        let top = |window: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                view.update(window, |_, cx| cx.notify());
+                window.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            window.debug_bounds("popup-content").unwrap().top()
+        };
+
+        assert_eq!(top(window), px(150.) - WINDOW_MARGIN - px(80.));
+
+        window.update(|window, _| {
+            window.simulate_popup_room(Some(Bounds::new(
+                Point::new(px(-200.), px(-200.)),
+                gpui::size(px(1000.), px(1000.)),
+            )))
+        });
+        assert_eq!(top(window), px(100.));
+    }
+
+    /// An application that keeps its popups in their windows gets them there
+    /// even where the platform could show them beyond, and can turn it back on
+    /// while one is open.
+    #[cfg(feature = "gpui-fast")]
+    #[gpui::test]
+    fn a_popup_stays_in_its_window_when_the_application_turns_extending_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        /// A trigger at the top of a 150px-high window, opening an 80px popup.
+        struct EdgeHarness;
+
+        impl Render for EdgeHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Popup::new("popup", div().size(px(100.)))
+                    .size(px(100.))
+                    .content(
+                        div()
+                            .debug_selector(|| "popup-content".into())
+                            .w(px(20.))
+                            .h(px(80.)),
+                    )
+            }
+        }
+
+        cx.update(|cx| crate::set_popups_beyond_window(false, cx));
+        let (view, window) = cx.add_window_view(|_, _| EdgeHarness);
+        window.simulate_resize(gpui::size(px(300.), px(150.)));
+        window.update(|window, _| {
+            window.simulate_popup_room(Some(Bounds::new(
+                Point::new(px(-200.), px(-200.)),
+                gpui::size(px(1000.), px(1000.)),
+            )))
+        });
+        let top = |window: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                view.update(window, |_, cx| cx.notify());
+                window.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            window.debug_bounds("popup-content").unwrap().top()
+        };
+
+        assert_eq!(top(window), px(150.) - WINDOW_MARGIN - px(80.));
+
+        window.update(|_, cx| crate::set_popups_beyond_window(true, cx));
+        assert_eq!(top(window), px(100.));
+
+        window.update(|_, cx| crate::set_popups_beyond_window(false, cx));
+        assert_eq!(top(window), px(150.) - WINDOW_MARGIN - px(80.));
+    }
+
+    #[gpui::test]
+    fn popups_extend_beyond_their_window_unless_turned_off(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            assert!(crate::popups_beyond_window(cx));
+            crate::set_popups_beyond_window(false, cx);
+            assert!(!crate::popups_beyond_window(cx));
+        });
     }
 
     #[gpui::test]
