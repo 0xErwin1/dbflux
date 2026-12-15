@@ -137,13 +137,15 @@ pub fn export_extended_chained(
     match format {
         AuditExportFormat::Json => serde_json::to_string_pretty(&normalized),
         AuditExportFormat::Csv => {
-            let mut output = format!("{EXTENDED_CSV_COLUMNS},chain_seq,prev_hash,row_hash\n");
+            let mut output = format!(
+                "{EXTENDED_CSV_COLUMNS},chain_seq,prev_hash,row_hash,chain_metadata_malformed\n"
+            );
 
             for chained in &normalized {
                 let optional = |value: Option<&str>| csv_quote(value.unwrap_or_default());
 
                 output.push_str(&format!(
-                    "{},{},{},{}\n",
+                    "{},{},{},{},{}\n",
                     extended_csv_row(&chained.event),
                     chained
                         .chain_seq
@@ -151,6 +153,7 @@ pub fn export_extended_chained(
                         .unwrap_or_default(),
                     optional(chained.prev_hash.as_deref()),
                     optional(chained.row_hash.as_deref()),
+                    chained.chain_metadata_malformed,
                 ));
             }
 

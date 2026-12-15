@@ -310,7 +310,9 @@ impl AuditService {
         filter: &AuditQueryFilter,
         format: AuditExportFormat,
     ) -> Result<String, AuditError> {
-        let events = self.store.query_chained(filter)?;
+        let mut events = self.store.query_chained(filter)?;
+        events.reverse();
+
         export::export_extended_chained(&events, format).map_err(AuditError::from)
     }
 

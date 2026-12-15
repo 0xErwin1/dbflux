@@ -105,6 +105,12 @@ pub struct ChainedAuditEventDto {
     pub chain_seq: Option<i64>,
     pub prev_hash: Option<String>,
     pub row_hash: Option<String>,
+    /// A chain column holds a value of another storage class than the chain
+    /// writes (a BLOB where a hash is text, text where the sequence number is
+    /// an integer). The affected fields are `None`; `verify_chain` reports the
+    /// row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chain_metadata_malformed: bool,
 }
 
 /// Input struct for appending an audit event with extended fields.
@@ -507,30 +513,47 @@ impl AuditRepository {
     }
 
     /// Queries audit events with the given filter.
+    ///
+    /// Reads no chain column, so a row whose chain metadata is damaged is
+    /// still returned; `verify_chain` is what reports it.
     pub fn query(&self, filter: &AuditQueryFilter) -> Result<Vec<AuditEventDto>, RepositoryError> {
-        Ok(self
-            .query_chained(filter)?
-            .into_iter()
-            .map(|chained| chained.event)
-            .collect())
+        self.select_events(filter, "", |row| read_event(row))
     }
 
     /// Queries audit events together with their hash-chain columns.
+    ///
+    /// A chain column that holds another storage class than the chain writes
+    /// comes back as `None` with `chain_metadata_malformed` set; the row is
+    /// not dropped and the read does not fail.
     pub fn query_chained(
         &self,
         filter: &AuditQueryFilter,
     ) -> Result<Vec<ChainedAuditEventDto>, RepositoryError> {
-        let conn = self.locked_connection()?;
+        self.select_events(filter, ", chain_seq, prev_hash, row_hash", |row| {
+            let event = read_event(row)?;
+            let (chain_seq, chain_seq_valid) = lenient_integer(row, 27)?;
+            let (prev_hash, prev_hash_valid) = lenient_text(row, 28)?;
+            let (row_hash, row_hash_valid) = lenient_text(row, 29)?;
 
-        let mut sql = String::from(
-            "SELECT id, actor_id, tool_id, decision, reason,
-                    profile_id, classification, duration_ms, created_at, created_at_epoch_ms,
-                    level, category, action, outcome, actor_type, source_id, summary,
-                    connection_id, database_name, driver_id, object_type, object_id,
-                    details_json, error_code, error_message, session_id, correlation_id,
-                    chain_seq, prev_hash, row_hash
-             FROM aud_audit_events",
-        );
+            Ok(ChainedAuditEventDto {
+                event,
+                chain_seq,
+                prev_hash,
+                row_hash,
+                chain_metadata_malformed: !(chain_seq_valid && prev_hash_valid && row_hash_valid),
+            })
+        })
+    }
+
+    fn select_events<T>(
+        &self,
+        filter: &AuditQueryFilter,
+        extra_columns: &str,
+        read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, RepositoryError> {
+        let connection = self.locked_connection()?;
+
+        let mut sql = format!("SELECT {EVENT_COLUMNS}{extra_columns} FROM aud_audit_events");
 
         let (where_clause, values) = Self::build_where_clause(filter);
         sql.push_str(&where_clause);
@@ -548,46 +571,13 @@ impl AuditRepository {
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
-        let mut stmt = conn.prepare(&sql)?;
+        let mut statement = connection.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v.as_ref()).collect();
-        let mut rows = stmt.query(params_refs.as_slice())?;
+        let mut rows = statement.query(params_refs.as_slice())?;
 
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
-            events.push(ChainedAuditEventDto {
-                event: AuditEventDto {
-                    id: row.get(0)?,
-                    actor_id: row.get(1)?,
-                    tool_id: row.get(2)?,
-                    decision: row.get(3)?,
-                    reason: row.get(4)?,
-                    profile_id: row.get(5)?,
-                    classification: row.get(6)?,
-                    duration_ms: row.get(7)?,
-                    created_at: row.get(8)?,
-                    created_at_epoch_ms: row.get(9)?,
-                    level: row.get(10)?,
-                    category: row.get(11)?,
-                    action: row.get(12)?,
-                    outcome: row.get(13)?,
-                    actor_type: row.get(14)?,
-                    source_id: row.get(15)?,
-                    summary: row.get(16)?,
-                    connection_id: row.get(17)?,
-                    database_name: row.get(18)?,
-                    driver_id: row.get(19)?,
-                    object_type: row.get(20)?,
-                    object_id: row.get(21)?,
-                    details_json: row.get(22)?,
-                    error_code: row.get(23)?,
-                    error_message: row.get(24)?,
-                    session_id: row.get(25)?,
-                    correlation_id: row.get(26)?,
-                },
-                chain_seq: row.get(27)?,
-                prev_hash: row.get(28)?,
-                row_hash: row.get(29)?,
-            });
+            events.push(read(row)?);
         }
 
         Ok(events)
@@ -802,6 +792,71 @@ pub fn refuse_reserved_action(action: Option<&str>) -> Result<(), RepositoryErro
         }
         _ => Ok(()),
     }
+}
+
+const EVENT_COLUMNS: &str = "id, actor_id, tool_id, decision, reason,
+    profile_id, classification, duration_ms, created_at, created_at_epoch_ms,
+    level, category, action, outcome, actor_type, source_id, summary,
+    connection_id, database_name, driver_id, object_type, object_id,
+    details_json, error_code, error_message, session_id, correlation_id";
+
+fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEventDto> {
+    Ok(AuditEventDto {
+        id: row.get(0)?,
+        actor_id: row.get(1)?,
+        tool_id: row.get(2)?,
+        decision: row.get(3)?,
+        reason: row.get(4)?,
+        profile_id: row.get(5)?,
+        classification: row.get(6)?,
+        duration_ms: row.get(7)?,
+        created_at: row.get(8)?,
+        created_at_epoch_ms: row.get(9)?,
+        level: row.get(10)?,
+        category: row.get(11)?,
+        action: row.get(12)?,
+        outcome: row.get(13)?,
+        actor_type: row.get(14)?,
+        source_id: row.get(15)?,
+        summary: row.get(16)?,
+        connection_id: row.get(17)?,
+        database_name: row.get(18)?,
+        driver_id: row.get(19)?,
+        object_type: row.get(20)?,
+        object_id: row.get(21)?,
+        details_json: row.get(22)?,
+        error_code: row.get(23)?,
+        error_message: row.get(24)?,
+        session_id: row.get(25)?,
+        correlation_id: row.get(26)?,
+    })
+}
+
+/// An integer column, or `None` and `false` when it holds another storage
+/// class. SQL NULL is a valid absent value.
+fn lenient_integer(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<(Option<i64>, bool)> {
+    use rusqlite::types::ValueRef;
+
+    Ok(match row.get_ref(index)? {
+        ValueRef::Null => (None, true),
+        ValueRef::Integer(value) => (Some(value), true),
+        _ => (None, false),
+    })
+}
+
+/// A text column, or `None` and `false` when it holds another storage class
+/// or text that is not UTF-8.
+fn lenient_text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<(Option<String>, bool)> {
+    use rusqlite::types::ValueRef;
+
+    Ok(match row.get_ref(index)? {
+        ValueRef::Null => (None, true),
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => (Some(text.to_owned()), true),
+            Err(_) => (None, false),
+        },
+        _ => (None, false),
+    })
 }
 
 /// Inserts the event and chains it after the head in one immediate

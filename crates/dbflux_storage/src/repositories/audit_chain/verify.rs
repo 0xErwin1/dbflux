@@ -1,10 +1,10 @@
 //! Verification of the audit hash chain.
 
-use rusqlite::{Connection, Row, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{ChainHead, HASHED_COLUMNS, has_rows, hash_row, hashed_select_list, read_anchor};
+use super::{ChainHead, HASHED_COLUMNS, has_rows, hash_row, hashed_select_list};
 use crate::error::RepositoryError;
 use rusqlite::types::ValueRef;
 
@@ -170,7 +170,14 @@ fn stored_hash_text(row: &Row<'_>, index: usize) -> Result<Option<String>, Chain
 
 fn check_row(conn: &Connection, walk: &mut Walk, row: &Row<'_>) -> Result<(), ChainVerifyError> {
     let id: i64 = row.get(0)?;
-    let seq: i64 = row.get(SEQ_COLUMN)?;
+    let ValueRef::Integer(seq) = row.get_ref(SEQ_COLUMN)? else {
+        return Err(broken(
+            walk.expected_seq,
+            Some(id),
+            ChainBreakKind::Edited,
+            format!("row {id} does not store its sequence number as an integer"),
+        ));
+    };
     let stored_prev = stored_hash_text(row, PREV_COLUMN)?;
     let stored_hash = stored_hash_text(row, HASH_COLUMN)?;
 
@@ -394,7 +401,8 @@ fn unchained_position(
     anchor: &ChainHead,
 ) -> Result<i64, ChainVerifyError> {
     let preceding: Option<i64> = conn.query_row(
-        "SELECT MAX(chain_seq) FROM aud_audit_events WHERE chain_seq IS NOT NULL AND id < ?1",
+        "SELECT MAX(chain_seq) FROM aud_audit_events
+         WHERE typeof(chain_seq) = 'integer' AND id < ?1",
         [id],
         |row| row.get(0),
     )?;
@@ -515,11 +523,46 @@ fn first_break_by_seq(first: ChainVerifyError, second: ChainVerifyError) -> Chai
     }
 }
 
+/// The stored anchor, or the genesis anchor when none was recorded. An anchor
+/// whose columns hold another storage class than the chain writes is a break,
+/// not a storage failure.
+fn read_stored_anchor(conn: &Connection) -> Result<ChainHead, ChainVerifyError> {
+    let stored = conn
+        .query_row(
+            "SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1",
+            [],
+            |row| {
+                Ok(match (row.get_ref(0)?, row.get_ref(1)?) {
+                    (ValueRef::Integer(seq), ValueRef::Text(hash)) => {
+                        std::str::from_utf8(hash).ok().map(|hash| ChainHead {
+                            seq,
+                            hash: hash.to_owned(),
+                        })
+                    }
+                    _ => None,
+                })
+            },
+        )
+        .optional()?;
+
+    match stored {
+        None => Ok(ChainHead::genesis()),
+        Some(Some(anchor)) => Ok(anchor),
+        Some(None) => Err(broken(
+            0,
+            None,
+            ChainBreakKind::AnchorInvalid,
+            "the recorded anchor does not store an integer sequence number and a text hash"
+                .to_string(),
+        )),
+    }
+}
+
 fn verify_in_transaction(
     conn: &Connection,
     expected_head: Option<&ChainHead>,
 ) -> Result<ChainVerification, ChainVerifyError> {
-    let anchor = read_anchor(conn)?;
+    let anchor = read_stored_anchor(conn)?;
 
     if hex::decode(&anchor.hash).map_or(true, |bytes| bytes.len() != 32) {
         return Err(broken(
@@ -560,6 +603,10 @@ fn verify_in_transaction(
             ));
         }
 
+        if let Some(expected) = expected_head {
+            check_expected_head(expected, &anchor, &anchor, None)?;
+        }
+
         let unchained_rows: i64 =
             conn.query_row("SELECT COUNT(*) FROM aud_audit_events", [], |row| {
                 row.get(0)
@@ -571,7 +618,7 @@ fn verify_in_transaction(
             first_seq: None,
             last_seq: None,
             verified_rows: 0,
-            head_confirmed: false,
+            head_confirmed: expected_head.is_some(),
             anchor_event_seq: None,
             unchained_rows: u64::try_from(unchained_rows).unwrap_or_default(),
         });

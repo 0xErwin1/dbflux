@@ -679,6 +679,103 @@ fn set_anchor_sql(seq: i64, hash: &str) -> String {
 }
 
 #[test]
+fn a_chain_sequence_stored_as_text_is_reported_as_an_edit_at_that_row() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 3);
+
+    execute_batch_at(
+        &fixture.path,
+        "UPDATE aud_audit_events SET chain_seq = 'three' WHERE chain_seq = 3",
+    )
+    .expect("tamper");
+
+    let found = expect_break(fixture.repo.verify_chain(None));
+    assert_eq!(
+        (found.seq, found.row_id, found.kind),
+        (3, Some(3), ChainBreakKind::Edited)
+    );
+}
+
+#[test]
+fn an_anchor_stored_with_the_wrong_type_is_reported_as_an_invalid_anchor() {
+    for anchor_sql in [
+        "INSERT INTO aud_audit_chain_anchor VALUES (1, 0, x'00', 0)",
+        "INSERT INTO aud_audit_chain_anchor VALUES (1, 'zero', '0000000000000000000000000000000000000000000000000000000000000000', 0)",
+    ] {
+        let fixture = fixture();
+        append_rows(&fixture.repo, 2);
+        execute_batch_at(&fixture.path, anchor_sql).expect("tamper");
+
+        let found = expect_break(fixture.repo.verify_chain(None));
+        assert_eq!(found.kind, ChainBreakKind::AnchorInvalid, "{anchor_sql}");
+    }
+}
+
+#[test]
+fn plain_queries_do_not_read_the_chain_columns() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 3);
+
+    execute_batch_at(
+        &fixture.path,
+        "UPDATE aud_audit_events SET prev_hash = x'01', row_hash = x'02', chain_seq = 'x'
+         WHERE id = 2",
+    )
+    .expect("tamper");
+
+    let events = fixture
+        .repo
+        .query(&AuditQueryFilter::default())
+        .expect("a plain query returns the rows");
+    assert_eq!(events.len(), 3);
+}
+
+#[test]
+fn the_chained_query_marks_malformed_chain_metadata_instead_of_failing() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 2);
+
+    execute_batch_at(
+        &fixture.path,
+        "UPDATE aud_audit_events SET row_hash = x'02' WHERE id = 2",
+    )
+    .expect("tamper");
+
+    let rows = fixture
+        .repo
+        .query_chained(&AuditQueryFilter::default())
+        .expect("the rows are returned");
+    let damaged = rows.iter().find(|row| row.event.id == 2).expect("row 2");
+    assert_eq!(damaged.row_hash, None);
+    assert!(damaged.chain_metadata_malformed);
+    assert!(
+        rows.iter()
+            .filter(|row| row.event.id != 2)
+            .all(|row| !row.chain_metadata_malformed)
+    );
+}
+
+#[test]
+fn the_genesis_head_of_an_empty_log_is_confirmed() {
+    let fixture = fixture();
+    let genesis = fixture.repo.chain_head().expect("head");
+    assert_eq!(genesis, ChainHead::genesis());
+
+    let verified = fixture
+        .repo
+        .verify_chain(Some(&genesis))
+        .expect("the saved genesis head matches");
+    assert!(verified.head_confirmed);
+
+    let forged = ChainHead {
+        seq: 0,
+        hash: "1".repeat(64),
+    };
+    let found = expect_break(fixture.repo.verify_chain(Some(&forged)));
+    assert_eq!(found.kind, ChainBreakKind::HeadMismatch);
+}
+
+#[test]
 fn an_anchor_moved_by_a_raw_write_is_reported_even_against_the_head() {
     let fixture = fixture();
     append_rows(&fixture.repo, 5);

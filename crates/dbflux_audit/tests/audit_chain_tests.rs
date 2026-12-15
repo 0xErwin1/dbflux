@@ -146,7 +146,7 @@ fn purge_by_retention_keeps_the_chain_verifiable() {
 }
 
 #[test]
-fn extended_export_includes_the_chain_fields() {
+fn extended_export_includes_the_chain_fields_oldest_first() {
     let (service, _path) = service_with_rows("chain-service-export.sqlite", 2);
     let head = service.chain_head().expect("head");
 
@@ -154,24 +154,80 @@ fn extended_export_includes_the_chain_fields() {
         .export_extended(&AuditQueryFilter::default(), AuditExportFormat::Json)
         .expect("json export");
     let exported: Vec<serde_json::Value> = serde_json::from_str(&json).expect("parse");
-    let newest = exported.first().expect("newest first");
+    assert_eq!(
+        exported[0]["chain_seq"], 1,
+        "the export keeps its oldest-first order"
+    );
+    let newest = &exported[1];
     assert_eq!(newest["chain_seq"], 2);
     assert_eq!(newest["row_hash"], head.hash.as_str());
-    assert_eq!(exported[1]["row_hash"], newest["prev_hash"]);
+    assert_eq!(exported[0]["row_hash"], newest["prev_hash"]);
     assert!(newest["summary"].is_string(), "event fields stay flat");
+    assert!(
+        newest.get("chain_metadata_malformed").is_none(),
+        "an intact row carries no marker"
+    );
 
     let csv = service
         .export_extended(&AuditQueryFilter::default(), AuditExportFormat::Csv)
         .expect("csv export");
     let mut lines = csv.lines();
-    assert!(
-        lines
-            .next()
-            .is_some_and(|header| header.ends_with(",chain_seq,prev_hash,row_hash"))
+    assert!(lines.next().is_some_and(|header| {
+        header.ends_with(",chain_seq,prev_hash,row_hash,chain_metadata_malformed")
+    }));
+    lines.next().expect("the first row");
+    let second_row = lines.next().expect("the second row");
+    let previous = exported[0]["row_hash"].as_str().unwrap_or_default();
+    assert!(second_row.ends_with(&format!(",2,\"{previous}\",\"{}\",false", head.hash)));
+}
+
+#[test]
+fn queries_and_exports_survive_a_chain_hash_stored_as_a_blob() {
+    let (service, path) = service_with_rows("chain-service-blob-hash.sqlite", 3);
+
+    execute_batch_at(
+        &path,
+        "UPDATE aud_audit_events SET row_hash = x'00ff', prev_hash = x'01' WHERE chain_seq = 2",
+    )
+    .expect("tamper");
+
+    let filter = AuditQueryFilter::default();
+    assert_eq!(service.query(&filter).expect("plain query").len(), 3);
+    assert_eq!(
+        service
+            .query_extended(&filter)
+            .expect("extended query")
+            .len(),
+        3
     );
-    let first_row = lines.next().expect("a row");
-    let previous = exported[1]["row_hash"].as_str().unwrap_or_default();
-    assert!(first_row.ends_with(&format!(",2,\"{previous}\",\"{}\"", head.hash)));
+
+    let json = service
+        .export_extended(&filter, AuditExportFormat::Json)
+        .expect("the evidence export keeps every row");
+    let exported: Vec<serde_json::Value> = serde_json::from_str(&json).expect("parse");
+    assert_eq!(exported.len(), 3);
+    assert_eq!(exported[1]["chain_seq"], 2);
+    assert!(
+        exported[1]["row_hash"].is_null(),
+        "a blob is not shown as a digest"
+    );
+    assert_eq!(exported[1]["chain_metadata_malformed"], true);
+    assert!(exported[0].get("chain_metadata_malformed").is_none());
+
+    let csv = service
+        .export_extended(&filter, AuditExportFormat::Csv)
+        .expect("csv export");
+    assert!(
+        csv.lines()
+            .nth(2)
+            .is_some_and(|row| row.ends_with(",2,\"\",\"\",true"))
+    );
+
+    assert_eq!(
+        broken(service.verify_chain(None)),
+        (2, ChainBreakKind::Edited),
+        "verification, not the read path, reports the damaged row"
+    );
 }
 
 #[test]
