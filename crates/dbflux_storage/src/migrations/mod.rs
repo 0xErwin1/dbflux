@@ -232,7 +232,7 @@ impl MigrationRegistry {
             return finish_audit_backfill(conn);
         }
 
-        let mut remaining_migrations = {
+        let remaining_migrations = {
             let outer_tx = begin_immediate(conn).map_err(|source| MigrationError::Sqlite {
                 path: conn_path(conn),
                 source,

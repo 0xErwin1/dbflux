@@ -196,23 +196,6 @@ pub(crate) fn hash_row(
     Ok(hex::encode(digest_row(&previous_hash, chain_seq, row)?))
 }
 
-pub(crate) fn read_anchor(connection: &Connection) -> Result<ChainHead, RepositoryError> {
-    let anchor = connection
-        .query_row(
-            "SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1",
-            [],
-            |row| {
-                Ok(ChainHead {
-                    seq: row.get(0)?,
-                    hash: row.get(1)?,
-                })
-            },
-        )
-        .optional()?;
-
-    Ok(anchor.unwrap_or_else(ChainHead::genesis))
-}
-
 fn write_anchor(connection: &Connection, anchor: &ChainHead) -> Result<(), RepositoryError> {
     connection.execute(
         "INSERT INTO aud_audit_chain_anchor (id, anchor_seq, anchor_hash, updated_at_epoch_ms)
