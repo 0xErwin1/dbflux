@@ -411,7 +411,7 @@ impl gpui::Render for DataTable {
 
                 if state.edit_buffer_mut().undo() {
                     // Validate selection after undo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -438,7 +438,7 @@ impl gpui::Render for DataTable {
 
                 if state.edit_buffer_mut().redo() {
                     // Validate selection after redo - indices may have shifted
-                    let visual_count = state.edit_buffer().compute_visual_order().len();
+                    let visual_count = state.edit_buffer().visual_row_count();
                     if let Some(active) = state.selection().active
                         && active.row >= visual_count
                     {
@@ -755,10 +755,20 @@ impl DataTable {
         let annotated = state.has_header_annotations();
         let header_height = state.header_height(cx);
 
+        // Only the columns the body draws get a header cell; one spacer
+        // stands in for those left of them, and the row's minimum width keeps
+        // the rest of the scroll extent.
+        let drawn_columns = state
+            .visible_column_range()
+            .unwrap_or(0..model.columns.len());
+        let leading_width: f32 = column_widths.iter().take(drawn_columns.start).sum();
+
         let header_cells: Vec<_> = model
             .columns
             .iter()
             .enumerate()
+            .skip(drawn_columns.start)
+            .take(drawn_columns.len())
             .map(|(col_ix, col_spec)| {
                 let width = column_widths.get(col_ix).copied().unwrap_or(120.0);
                 let sort_direction = sort
@@ -931,6 +941,7 @@ impl DataTable {
                     .min_w(px(total_width))
                     .ml(-h_offset)
                     .child(div().flex_shrink_0().w(ROW_NUMBER_WIDTH))
+                    .child(div().flex_shrink_0().w(px(leading_width)))
                     .children(header_cells),
             )
     }
@@ -1266,6 +1277,7 @@ impl DataTable {
                     braces_icon: AppIcon::Braces.into(),
                     chevron_icon: AppIcon::ChevronRight.into(),
                     reference_icon: AppIcon::Crosshair.into(),
+                    visible_columns: state.visible_column_range(),
                 };
                 // The inline editor the editing cell draws: a dropdown when
                 // the cell enumerates values, the text input otherwise.
