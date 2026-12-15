@@ -86,6 +86,7 @@ impl SettingsCoordinator {
             active_section_view,
             pending_section_confirm: None,
             pending_reveal_ssh_host_keys: false,
+            pending_ssh_host_key_filter: None,
             pending_section_confirm_resolution: None,
             section_confirm,
             pending_focus_return: false,
@@ -389,8 +390,14 @@ impl SettingsCoordinator {
     /// Opens the SSH tunnels page scrolled to its recorded host keys. A page
     /// with unsaved changes asks before it is left, as any section switch
     /// does; the scroll then happens once the SSH tunnels page is shown.
-    pub(super) fn reveal_ssh_host_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reveal_ssh_host_keys(
+        &mut self,
+        filter: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_reveal_ssh_host_keys = true;
+        self.pending_ssh_host_key_filter = filter;
         self.request_section_transition(SettingsSectionId::SshTunnels, window, cx);
         self.reveal_pending_ssh_host_keys(cx);
     }
@@ -404,7 +411,8 @@ impl SettingsCoordinator {
 
         if let ActiveSettingsSection::SshTunnels(section) = &self.active_section_entity {
             self.pending_reveal_ssh_host_keys = false;
-            section.update(cx, |section, cx| section.reveal_host_keys(cx));
+            let filter = self.pending_ssh_host_key_filter.take();
+            section.update(cx, |section, cx| section.reveal_host_keys(filter, cx));
         }
     }
 
@@ -449,6 +457,7 @@ impl SettingsCoordinator {
     pub(super) fn cancel_section_transition(&mut self, cx: &mut Context<Self>) {
         self.pending_section_confirm = None;
         self.pending_reveal_ssh_host_keys = false;
+        self.pending_ssh_host_key_filter = None;
         self.sidebar_tree
             .select_by_id(Self::tree_id_for_section(self.active_section));
         cx.notify();

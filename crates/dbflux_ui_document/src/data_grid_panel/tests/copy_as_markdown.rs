@@ -193,3 +193,29 @@ fn right_clicking_outside_the_selection_selects_the_clicked_cell(cx: &mut TestAp
     );
     assert!(window.update(|_, cx| panel.read(cx).context_menu.is_some()));
 }
+
+/// A pointer click on a menu row reaches the panel. The row's handler runs
+/// while the window is being updated, so the panel must take that window
+/// from the handler instead of looking its window up again.
+#[gpui::test]
+fn clicking_the_copy_row_copies_the_range_and_closes_the_menu(cx: &mut TestAppContext) {
+    let (panel, table_state, window) = result_grid(cx);
+    select_two_rows(window, &table_state);
+    right_click_cell(window, &table_state, CellCoord::new(1, 0));
+
+    let copy_row = window
+        .debug_bounds("context-menu-0-1")
+        .expect("the menu draws its Copy row");
+    window.simulate_click(copy_row.center(), gpui::Modifiers::default());
+    window.run_until_parked();
+
+    assert_eq!(
+        clipboard_text(window),
+        "1\trow 1\n2\trow 2",
+        "the click runs the Copy row"
+    );
+    assert!(
+        window.update(|_, cx| panel.read(cx).context_menu.is_none()),
+        "the click closes the menu"
+    );
+}

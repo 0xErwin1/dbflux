@@ -57,7 +57,7 @@ impl Drop for SshConfigFixture {
 
 /// A settings SSH section with its app state, in a real window. The
 /// body receives the app state, the section and the window.
-fn with_ssh_section_harness<T>(
+pub(super) fn with_ssh_section_harness<T>(
     cx: &mut TestAppContext,
     body: impl FnOnce(&Entity<AppStateEntity>, &Entity<SshTunnelsSection>, &mut VisualTestContext) -> T,
 ) -> T {
@@ -705,10 +705,10 @@ fn an_over_long_fingerprint_wraps_instead_of_clipping(cx: &mut gpui::TestAppCont
 
 /// A scratch known-hosts file the section reads its recorded keys from, so
 /// no test touches the user's data directory (S7).
-struct HostKeyStoreFixture(PathBuf);
+pub(super) struct HostKeyStoreFixture(PathBuf);
 
 impl HostKeyStoreFixture {
-    fn new(entries: &str) -> Self {
+    pub(super) fn new(entries: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "dbflux-ssh-host-keys-ui-{}-{}",
             std::process::id(),
@@ -720,11 +720,11 @@ impl HostKeyStoreFixture {
         Self(dir)
     }
 
-    fn store(&self) -> PathBuf {
+    pub(super) fn store(&self) -> PathBuf {
         self.0.join("ssh_known_hosts")
     }
 
-    fn content(&self) -> String {
+    pub(super) fn content(&self) -> String {
         std::fs::read_to_string(self.store()).unwrap_or_default()
     }
 }
@@ -891,7 +891,7 @@ fn press_remove_key(window: &mut VisualTestContext, section: &Entity<SshTunnelsS
 }
 
 /// Gives the form the keyboard focus state the handlers expect.
-fn focus_form(section: &Entity<SshTunnelsSection>, window: &mut VisualTestContext) {
+pub(super) fn focus_form(section: &Entity<SshTunnelsSection>, window: &mut VisualTestContext) {
     window.update(|_, cx| {
         section.update(cx, |section, _| {
             section.ssh_focus = SshFocus::Form;
@@ -1225,7 +1225,7 @@ fn a_reload_after_a_consumed_reveal_does_not_scroll(cx: &mut gpui::TestAppContex
         window.run_until_parked();
 
         window.update(|_, cx| {
-            section.update(cx, |section, cx| section.reveal_host_keys(cx));
+            section.update(cx, |section, cx| section.reveal_host_keys(None, cx));
         });
         assert!(
             window.update(|_, cx| section.read(cx).pending_reveal_host_keys) > 0,
@@ -1516,7 +1516,7 @@ fn a_reveal_reloads_the_recorded_keys(cx: &mut gpui::TestAppContext) {
         .expect("record a key after the first load");
 
         window.update(|_, cx| {
-            section.update(cx, |section, cx| section.reveal_host_keys(cx));
+            section.update(cx, |section, cx| section.reveal_host_keys(None, cx));
         });
         window.run_until_parked();
 
@@ -1558,7 +1558,7 @@ fn a_reveal_during_the_first_load_supersedes_it(cx: &mut gpui::TestAppContext) {
         );
 
         window.update(|_, cx| {
-            section.update(cx, |section, cx| section.reveal_host_keys(cx));
+            section.update(cx, |section, cx| section.reveal_host_keys(None, cx));
         });
 
         assert_eq!(
@@ -1790,7 +1790,7 @@ fn revealing_the_host_keys_brings_the_group_header_into_view(cx: &mut gpui::Test
                             .to_string(),
                     })
                     .collect();
-                section.reveal_host_keys(cx);
+                section.reveal_host_keys(None, cx);
             })
         });
         let capture = FrameCapture::observe(window);

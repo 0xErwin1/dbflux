@@ -37,6 +37,20 @@
       "tradeoff": "A hard stop with both fingerprints and no trust action, as in Settings; an Open Settings button opens SSH tunnels at Recorded host keys, where the old key is removed, so recovering a rebuilt host takes one extra window.",
       "width": 1040,
       "height": 1300
+    },
+    {
+      "file": "06-isl-ssh-host-keys-at-scale.html",
+      "title": "SSH tunnels: recorded host keys at scale",
+      "tradeoff": "A search field and a count make thousands of keys findable, and the list gets its own fixed-height scroll area (about ten rows) so the page stops growing; the cost is a second scroll region inside the pane, and rows beyond the window are only reachable by search or scrolling.",
+      "width": 1320,
+      "height": 1120
+    },
+    {
+      "file": "07-isl-ssh-host-keys-states.html",
+      "title": "Recorded host keys: no match, and arriving from Open Settings",
+      "tradeoff": "No match keeps the query and offers Clear filter; arriving from the changed-key warning pre-fills host:port so one row shows, at the price of a hidden-by-default list the user must clear to see the rest.",
+      "width": 1320,
+      "height": 440
     }
   ]
 }

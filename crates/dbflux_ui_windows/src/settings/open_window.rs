@@ -23,8 +23,13 @@ const WINDOW_MIN_HEIGHT: f32 = 600.0;
 
 /// Opens the Settings window at the SSH tunnels page scrolled to its recorded
 /// host keys — or, when a Settings window is already open, moves it there —
-/// the recovery path after a host's key changed.
-pub fn open_settings_at_ssh_host_keys(app_state: Entity<AppStateEntity>, cx: &mut App) {
+/// the recovery path after a host's key changed. `host_port` is the changed
+/// key's `host:port`: the recorded keys are filtered to it.
+pub fn open_settings_at_ssh_host_keys(
+    app_state: Entity<AppStateEntity>,
+    host_port: Option<String>,
+    cx: &mut App,
+) {
     if let Some(handle) = app_state.read(cx).settings_window {
         let revealed = handle.update(cx, |root, window, cx| {
             window.activate_window();
@@ -32,7 +37,7 @@ pub fn open_settings_at_ssh_host_keys(app_state: Entity<AppStateEntity>, cx: &mu
             match root.view().clone().downcast::<SettingsCoordinator>() {
                 Ok(coordinator) => {
                     coordinator.update(cx, |coordinator, cx| {
-                        coordinator.reveal_ssh_host_keys(window, cx);
+                        coordinator.reveal_ssh_host_keys(host_port.clone(), window, cx);
                     });
                     true
                 }
@@ -52,6 +57,7 @@ pub fn open_settings_at_ssh_host_keys(app_state: Entity<AppStateEntity>, cx: &mu
         |settings, cx| {
             settings.update(cx, |coordinator, cx| {
                 coordinator.pending_reveal_ssh_host_keys = true;
+                coordinator.pending_ssh_host_key_filter = host_port;
                 coordinator.reveal_pending_ssh_host_keys(cx);
             });
         },

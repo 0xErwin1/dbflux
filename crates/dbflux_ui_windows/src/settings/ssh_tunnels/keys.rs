@@ -15,11 +15,22 @@ impl SshTunnelsSection {
             return;
         }
 
+        if self.handle_host_key_search_key(event, cx) {
+            return;
+        }
+
         if self.handle_editing_keys(event, window, cx) {
             return;
         }
 
+        // The search field takes its own text; only the keys above are the
+        // form's while it is focused.
+        if self.ssh_editing_field && self.ssh_form_field == SshFormField::HostKeySearch {
+            return;
+        }
+
         let chord = key_chord_from_gpui(&event.keystroke);
+        let was_in_host_keys = self.ring_in_host_keys();
 
         match self.ssh_focus {
             SshFocus::ProfileList => {
@@ -31,6 +42,13 @@ impl SshTunnelsSection {
         // The cursor may have landed on (or left) a Remove row; keep the
         // removal target bound to the key under the cursor.
         self.sync_host_key_cursor_target();
+        self.scroll_host_key_cursor_into_view();
+
+        // The group is the last block of a long form: bring it into view
+        // when the ring first reaches it.
+        if !was_in_host_keys && self.ring_in_host_keys() {
+            self.scroll_host_keys_header_to_top();
+        }
     }
 
     pub(in crate::settings) fn sync_from_app_state(
@@ -145,13 +163,7 @@ impl SshTunnelsSection {
     }
 
     pub(in crate::settings) fn validate_ssh_form_field(&mut self) {
-        let mut nav = SshFormNav::new(
-            self.ssh_auth_method,
-            self.editing_tunnel_id,
-            self.ssh_test_status == SshTestStatus::UnknownHostKey,
-            self.ssh_host_keys.len(),
-            self.ssh_form_field,
-        );
+        let mut nav = self.form_nav();
         nav.validate_field();
         self.ssh_form_field = nav.field();
     }
@@ -222,8 +234,20 @@ impl SshTunnelsSection {
         cx: &mut Context<Self>,
     ) {
         match (key, modifiers) {
+            // Escape empties a filter before it leaves the form.
+            ("escape", modifiers)
+                if modifiers == Modifiers::none()
+                    && self.ring_in_host_keys()
+                    && !self.host_key_query.is_empty() =>
+            {
+                self.clear_host_key_filter(cx);
+            }
             ("escape", modifiers) if modifiers == Modifiers::none() => {
                 self.exit_form(window, cx);
+                cx.notify();
+            }
+            ("pageup", modifiers) | ("pagedown", modifiers) if modifiers == Modifiers::none() => {
+                self.move_host_key_page(key == "pagedown");
                 cx.notify();
             }
             ("j", modifiers) | ("down", modifiers) if modifiers == Modifiers::none() => {
