@@ -2787,46 +2787,29 @@ pub fn fetch_dependents(
         });
     }
 
-    // Foreign key children via pragma_foreign_key_list on all tables
-    let all_tables: Vec<String> = {
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents list_tables: {}", e).into())
-            })?;
+    // Foreign key children: one query joining every table to its
+    // `pragma_foreign_key_list`, rather than one prepared query per table.
+    let mut fk_stmt = conn
+        .prepare(
+            "SELECT m.name FROM sqlite_master m
+             WHERE m.type = 'table'
+               AND EXISTS (
+                   SELECT 1 FROM pragma_foreign_key_list(m.name) fk
+                   WHERE fk.\"table\" = ?1
+               )",
+        )
+        .map_err(|e| DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into()))?;
 
-        stmt.query_map([], |row| row.get(0))
-            .map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents list_tables: {}", e).into())
-            })?
-            .collect::<Result<_, _>>()
-            .map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents list_tables: {}", e).into())
-            })?
-    };
+    let children: Vec<String> = fk_stmt
+        .query_map([table], |row| row.get(0))
+        .map_err(|e| DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into()))?;
 
-    for child_table in all_tables {
-        let has_fk = {
-            let query = format!(
-                "SELECT 1 FROM pragma_foreign_key_list('{}') WHERE \"table\" = ?1 LIMIT 1",
-                child_table.replace('\'', "''")
-            );
-            let mut fk_stmt = conn.prepare(&query).map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into())
-            })?;
-
-            fk_stmt.exists([table]).map_err(|e| {
-                DbError::QueryFailed(format!("fetch_dependents fk_check: {}", e).into())
-            })?
-        };
-
-        if has_fk {
-            deps.push(RelationRef {
-                kind: RelationKind::ForeignKeyChild,
-                qualified_name: child_table,
-            });
-        }
-    }
+    deps.extend(children.into_iter().map(|child_table| RelationRef {
+        kind: RelationKind::ForeignKeyChild,
+        qualified_name: child_table,
+    }));
 
     Ok(deps)
 }
@@ -4509,3 +4492,38 @@ mod read_only_tests {
 
 #[cfg(test)]
 mod constraint_codegen_tests;
+
+#[cfg(test)]
+mod dependents_tests {
+    use super::fetch_dependents;
+    use dbflux_core::RelationKind;
+    use rusqlite::Connection as RusqliteConnection;
+
+    #[test]
+    fn foreign_key_children_come_from_one_query_over_every_table() {
+        let conn = RusqliteConnection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id INTEGER, parent_id INTEGER REFERENCES parent(id));
+             CREATE TABLE other (id INTEGER, ref INTEGER REFERENCES child(id));
+             CREATE TABLE 'it''s' (parent_id INTEGER REFERENCES parent(id));
+             CREATE VIEW parent_view AS SELECT * FROM parent;",
+        )
+        .expect("create schema");
+
+        let dependents = fetch_dependents(&conn, "parent").expect("fetch dependents");
+        let children: Vec<&str> = dependents
+            .iter()
+            .filter(|dependent| dependent.kind == RelationKind::ForeignKeyChild)
+            .map(|dependent| dependent.qualified_name.as_str())
+            .collect();
+
+        assert_eq!(children, ["child", "it's"]);
+        assert!(
+            dependents
+                .iter()
+                .any(|dependent| dependent.kind == RelationKind::View
+                    && dependent.qualified_name == "parent_view")
+        );
+    }
+}
