@@ -322,9 +322,11 @@ impl AuditService {
     /// Copy it somewhere the database's writer cannot reach — a ticket, an
     /// object store, a signed log — and pass it to
     /// [`AuditService::verify_chain`] later: it is the only way to detect
-    /// that the newest rows were deleted. In `export_extended`, the row with
-    /// the greatest `chain_seq` carries the same values; the newest timestamp
-    /// does not identify the head, so prefer this method.
+    /// that the newest rows were deleted. In a complete `export_extended` (no
+    /// filter, limit or pagination) the row with the greatest `chain_seq`
+    /// carries the same values; a partial export can leave out the newest
+    /// rows, and the newest timestamp does not identify the head, so prefer
+    /// this method.
     pub fn chain_head(&self) -> Result<ChainHead, AuditError> {
         self.store.chain_head()
     }
@@ -336,8 +338,10 @@ impl AuditService {
     /// missing, reordered or inserted row. Without `expected_head` a truncated
     /// tail is indistinguishable from a log that never had those rows.
     /// Hash-chaining does not stop someone who can write the database from
-    /// recomputing the whole chain; an `expected_head` kept outside the
-    /// database does.
+    /// recomputing the whole chain. An `expected_head` kept outside the
+    /// database detects changes to the rows up to that head, as long as the
+    /// head can still be compared (it was not purged); it says nothing about
+    /// rows appended after it was recorded.
     ///
     /// The `dbflux-server` command that runs this verification is a
     /// follow-up; until then call it from code or a test.

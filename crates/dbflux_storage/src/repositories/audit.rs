@@ -654,7 +654,9 @@ impl AuditRepository {
     /// Verifies the whole hash chain in one read transaction.
     ///
     /// `expected_head` is a head recorded earlier outside the database; only
-    /// against it can a truncated tail be detected.
+    /// against it can a truncated tail be detected. It is compared at its own
+    /// sequence number, so it covers the rows up to it and nothing appended
+    /// afterwards.
     ///
     /// A database file is verified on a connection of its own (WAL snapshot),
     /// so appends through this repository do not wait for a long check.
