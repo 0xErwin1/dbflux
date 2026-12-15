@@ -689,19 +689,28 @@ impl ExecutionRows {
     /// shows, and settles the ones that ended or stopped reporting.
     ///
     /// This runs on the UI thread, so a task and the registry entry it follows
-    /// are never mutated at the same time by two threads.
-    fn follow(&self, cx: &mut App) {
+    /// are never mutated at the same time by two threads. Returns whether
+    /// anything changed.
+    fn follow(&self, cx: &mut App) -> bool {
         self.owner.update(cx, |state, cx| {
-            if self
+            let changed = self
                 .executions
                 .sync(state.tasks_mut(), Instant::now())
-                .changed()
-            {
+                .changed();
+            if changed {
                 cx.emit(AppStateChanged);
             }
-        });
+            changed
+        })
     }
 }
+
+/// Poll interval while the socket is busy.
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Poll interval once it has been quiet for `ACTIVE_POLLS` polls (about a
+/// second).
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const ACTIVE_POLLS: u32 = 100;
 
 async fn process_commands(
     cmd_rx: Receiver<IpcCommand>,
@@ -714,14 +723,22 @@ async fn process_commands(
 ) {
     #[cfg(feature = "telemetry")]
     let mut ledger = CounterLedger::new();
+    // Polls quickly while commands or execution updates arrive and slows
+    // down once the socket has been quiet for a while, so an idle app does
+    // not wake the UI thread a hundred times a second.
+    let mut quiet_polls: u32 = 0;
     loop {
-        cx.update(|cx| {
+        let followed_change = cx.update(|cx| {
             #[cfg(feature = "telemetry")]
             process_counter_commands(&counter_rx, &app_state, &mut ledger, Instant::now(), cx);
-            rows.follow(cx);
+            rows.follow(cx)
         });
+        if followed_change {
+            quiet_polls = 0;
+        }
         match cmd_rx.try_recv() {
             Ok(cmd) => {
+                quiet_polls = 0;
                 cx.update(|cx| match cmd {
                     IpcCommand::OpenScript { path } => {
                         workspace.update(cx, |ws, cx| {
@@ -738,9 +755,13 @@ async fn process_commands(
                 });
             }
             Err(mpsc::TryRecvError::Empty) => {
-                cx.background_executor()
-                    .timer(Duration::from_millis(10))
-                    .await;
+                quiet_polls = quiet_polls.saturating_add(1);
+                let interval = if quiet_polls < ACTIVE_POLLS {
+                    ACTIVE_POLL_INTERVAL
+                } else {
+                    IDLE_POLL_INTERVAL
+                };
+                cx.background_executor().timer(interval).await;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 break;

@@ -450,7 +450,7 @@ impl Render for StatusBar {
             last_finished.as_ref(),
             finished_profile_name.as_deref(),
         );
-        let counts = Self::task_counts(&app_state.tasks().recent_tasks(usize::MAX));
+        let counts = Self::task_counts(&all_tasks);
         let unread = app_state.unread_error_count;
         let approvals = self.pending_approvals_count(cx);
 
