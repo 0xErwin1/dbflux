@@ -331,3 +331,148 @@ closed for silence, which is only logged.
   number of rows lost is logged. `accept_peers` calls it when it ends by
   itself, and `dbflux-server daemon` calls it in its teardown after a signal,
   once the connections and client sessions have stopped.
+
+## Deployment
+
+The daemon runs only under systemd, started by its two sockets, as the
+unprivileged `dbflux` user. Nothing an agent or the desktop can reach ever starts
+it, creates its sockets or replaces its binary. The files for this live in
+`packaging/systemd/` (units), `packaging/headless/` (examples) and
+`scripts/setup-headless-server.sh` (setup).
+
+### What the setup creates
+
+| Item | Value |
+|---|---|
+| Daemon user | `dbflux`, no login shell, state in `/var/lib/dbflux` (mode 0700): `dbflux.db` and `store.db` |
+| Agent group | `dbflux-agents`; each agent is its own user `dbflux-agent-<name>`, a member of it |
+| Operator | user `dbflux-operator` in group `dbflux-operator`; its uid is `operator_uid` in the configuration |
+| Socket directory | `/run/dbflux`, mode 0711, root:root, created by systemd |
+| Agent socket | `/run/dbflux/agent.sock`, mode 0660, owner `dbflux`, group `dbflux-agents` |
+| Operator socket | `/run/dbflux/operator.sock`, mode 0660, owner `dbflux`, group `dbflux-operator` |
+| Binaries | `/usr/lib/dbflux/dbflux-server` and `dbflux-agent`, root-owned |
+| Digest file | `/etc/dbflux/dbflux.sha256`, root-owned: the digests of both binaries |
+| Configuration | `/etc/dbflux/daemon.toml`, root:dbflux, mode 0640 |
+
+The daemon checks the owner, group and mode of both inherited sockets and refuses
+to start when they differ (see [Startup refusals](#startup-refusals)).
+`scripts/test_headless_packaging.py` fails when a unit and the daemon's constants
+disagree.
+
+### Install
+
+Download `dbflux-server` and `dbflux-agent` from a release, and verify the
+release's GPG signature on the `.sha256` files (see [Release](RELEASE.md)). Then,
+as root:
+
+```bash
+scripts/setup-headless-server.sh \
+  --server-binary ./dbflux-server --server-sha256 <hex from the signed .sha256> \
+  --agent-binary  ./dbflux-agent  --agent-sha256  <hex from the signed .sha256> \
+  --operator-key ./operator.pub --operator-from 203.0.113.7 \
+  --agent claude=./claude.pub --agent-from 198.51.100.0/24
+```
+
+The script refuses to run as a non-root user. It checks each binary against the
+digest you give before it installs anything, and the digest comes from the signed
+release, not from the file you are installing, so a tampered download stops there.
+Running it again is safe: it never overwrites `daemon.toml` or a store, replaces a
+key file only when the key changed, and creates users, groups and directories only
+when they are missing. To add an agent, run it again with one more `--agent`; to
+update, run it again with the new binaries and digests, then
+`systemctl restart dbflux-server.service`. It does not remove an agent: delete the
+user and its `[[agents]]` entry by hand.
+
+A key needs a source: `--operator-key` without `--operator-from` and `--agent`
+without `--agent-from` are refused, because a key with no `from=` works from
+anywhere. The script creates the operator and each agent as a system user with a
+root-owned home, so the account cannot rewrite its own forced command, and an
+unlocked account with no usable password (`*`), because sshd rejects a locked one
+even for a key. The script asks for the store passphrase on a terminal. Without
+one (`--skip-store-init`, or no terminal), it prints the exact command to run.
+
+Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
+`daemon.toml`; the daemon refuses a configuration with no agent. The same id must
+also be a trusted client in the daemon's governance settings. Once the sockets
+are enabled the first connection starts the daemon, which starts with the store
+locked: unlock it from the desktop (see [Unlocking the store](#unlocking-the-store)).
+
+### The units
+
+`dbflux-server-agent.socket` and `dbflux-server-operator.socket` are two units
+because a socket unit gives every `ListenStream=` the same user, group and mode,
+and the two sockets have different groups. Both name `dbflux-server.service` and
+the descriptor names `agent` and `operator` the daemon tells them apart by.
+`dbflux-server.service` runs the daemon as `dbflux` with:
+
+- `ExecStartPre=` checking `/etc/dbflux/dbflux.sha256`: the unit does not start
+  when a binary no longer hashes to the value in the root-owned file;
+- `LimitCORE=0`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`,
+  `ProtectSystem=strict` with `StateDirectory=` as the only writable place,
+  `PrivateTmp=`, `ProtectHome=`, `PrivateDevices=`, `MemoryDenyWriteExecute=yes`,
+  a system-call allowlist and the kernel-protection set;
+- `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`: unix for the sockets, inet
+  for the databases it reaches.
+
+Two things are absent on purpose. The unit has no `PrivateUsers=`, which would
+remap the uids `SO_PEERCRED` reports and break the uid-to-client-id mapping, and
+no `InaccessiblePaths=`: the embedded engines run in a separate worker, never in
+this unit. Every directive carries a comment naming the security-design row it
+enforces. `systemd-analyze security --offline=true` rates the unit 1.4 (OK).
+
+On NixOS and with the Nix package, `nix build .#dbflux-server` also installs the
+units under `lib/systemd/system` and the examples under `share/dbflux`. The units
+there point into the store, and the digest file is generated from the binary in
+the same output, so the check holds for the store's immutable, root-owned copy.
+The agent forwarder is the separate `dbflux-agent` package.
+
+### Unlock with a physical TPM (optional)
+
+A VPS skips this: every VPS, one with a vTPM included, starts locked and is
+unlocked from the desktop. On a machine whose TPM you control physically, seal the
+passphrase and install the drop-in:
+
+```bash
+systemd-creds encrypt --with-key=tpm2 --name=dbflux-store.passphrase \
+    - /etc/dbflux/dbflux-store.passphrase.cred
+install -D -m 0644 packaging/systemd/physical-tpm.conf.example \
+    /etc/systemd/system/dbflux-server.service.d/physical-tpm.conf
+```
+
+then add `auto_unlock = "physical-tpm"` to `daemon.toml` and restart the unit. The
+drop-in uses `LoadCredentialEncrypted=` only; the default unit carries no
+credential, and a credential without the declaration stops the daemon.
+
+### SSH keys
+
+Both templates are in `packaging/headless/`. Every key is `restrict` with no pty
+and no forwarding, is limited to a source with `from=`, and runs one forced command
+by absolute path. An agent's key runs `dbflux-agent`, which carries no client id:
+the daemon derives it from the agent user's uid.
+
+The operator's key runs the same forwarder against the operator socket:
+
+```text
+restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="203.0.113.7",command="/usr/lib/dbflux/dbflux-agent --socket /run/dbflux/operator.sock" ssh-ed25519 AAAA...
+```
+
+The desktop's machine link has no code in this version, so this is the command it
+will be given: the forwarder checks, before it writes a byte, that the socket sits
+in a root-owned directory and that the peer's kernel uid is the socket's owner,
+which is the daemon. When the link ships with its own bridge command, this line is
+the one to change, and nothing else in the deployment.
+
+Set `PasswordAuthentication no` for these users in `sshd_config`, or in a `Match
+User dbflux-agent-*,dbflux-operator` block. A hardware-backed key (`sk-ssh-ed25519`)
+suits the operator, because the link keeps one connection open for the session.
+
+### Checks
+
+```bash
+systemctl status dbflux-server-agent.socket dbflux-server-operator.socket
+stat -c '%a %U:%G %n' /run/dbflux /run/dbflux/*.sock
+systemd-analyze security dbflux-server.service
+```
+
+The `stat` line should read `711 root:root /run/dbflux`, `660 dbflux:dbflux-agents`
+for the agent socket and `660 dbflux:dbflux-operator` for the operator socket.
