@@ -263,8 +263,10 @@ content is in place. The reply is still `profile_copied`, with an added `warning
 field saying the copy may not survive a crash (the field is absent for a durable copy,
 so clients that predate it are unaffected), and the audit row is a warning with
 `"durable": false` in its details. If the daemon's host crashed before the
-directory was synced, first check whether the profile exists, and copy it again only
-when it does not, so the profile is not duplicated.
+directory was synced, first check whether the profile exists. When it does not, copy it
+again, so the profile is not duplicated. When it does, check that each secret it needs
+is in the store, because the profile row can survive a store replacement that was lost,
+and restore any missing entry under the existing profile id with `store set`.
 
 An approval or rejection cannot be taken back. When its audit row cannot be
 written the reply is `audit_unavailable` and says the decision was applied but not

@@ -2025,7 +2025,6 @@ fn a_copy_whose_store_directory_cannot_sync_is_kept_audited_and_answered_with_a_
     assert!(warning.contains("may not survive a crash"), "{warning}");
     assert!(!raw.contains(PLANTED_SECRET), "{raw}");
 
-    // The copy stands: registered, saved, and its secret is in the store.
     let (answer, raw) = client.request(json!({"op": "list_profiles"}));
     assert!(
         answer["profiles"]
@@ -2048,7 +2047,6 @@ fn a_copy_whose_store_directory_cannot_sync_is_kept_audited_and_answered_with_a_
         PLANTED_SECRET
     );
 
-    // And it is audited once, as a success that says it may not be durable.
     let rows = wait_for_audit(&daemon, 1, |event| {
         event.action.as_deref() == Some("operator_copy_profile")
             && event.object_id.as_deref() == Some(new_id.as_str())

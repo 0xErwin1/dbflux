@@ -11,15 +11,12 @@ use super::tasks::run_to_completion;
 use super::{ChannelError, OperatorServer, audit};
 use crate::store::{SecretStoreHandle, StoreError, StoreStatus};
 
-/// A copy that stands: the new profile's id and, when it may not survive a
-/// crash, the warning the reply carries.
 #[derive(Debug)]
 pub(super) struct CopiedProfile {
     pub(super) profile_id: String,
     pub(super) warning: Option<String>,
 }
 
-/// What publishing the store batch and the profile row left behind.
 #[derive(Debug)]
 enum Publication {
     Durable,

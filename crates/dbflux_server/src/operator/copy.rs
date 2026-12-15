@@ -243,6 +243,22 @@ fn validate_tunnel(
         );
     }
 
+    // A pin-enforcing driver that names no single host to dial connects through
+    // its URI, which never reaches the tunnel branch, so a pin there would be
+    // reported as verified while nothing checks it.
+    if tunnel.is_some()
+        && host_key_pin_setting_of(&profile.driver_id()).is_some()
+        && profile.config.single_dial_host().is_none()
+        && (bastion_host_key.is_some() || setting_pin(profile).is_some())
+    {
+        return Err(
+            "the profile connects through its URI, which bypasses the SSH tunnel, so the \
+             pinned bastion host key would never be checked; copy the profile in host and \
+             port mode, or without the pin"
+                .to_string(),
+        );
+    }
+
     // An alias is refused with or without a pin: the daemon resolves SSH
     // config against its own machine, where the desktop's alias means
     // nothing.

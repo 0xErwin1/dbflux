@@ -292,6 +292,36 @@ fn a_pin_for_a_profile_without_a_tunnel_is_refused() {
 }
 
 #[test]
+fn a_pin_for_a_uri_profile_that_bypasses_its_tunnel_is_refused() {
+    for (setting, bastion_key) in [(Some(VALID_PIN), None), (None, Some(VALID_PIN))] {
+        let mut profile = tunnelled_profile();
+        if let DbConfig::Postgres { use_uri, uri, .. } = &mut profile.config {
+            *use_uri = true;
+            *uri = Some("postgresql://app@db.example.com/app?sslmode=verify-full".to_string());
+        }
+        if let Some(pin) = setting {
+            profile = with_pin_setting(profile, pin);
+        }
+
+        let reason = normalize_copied_profile(profile, vec![], bastion_key)
+            .expect_err("a pin the URI connect path would never check is refused");
+
+        assert!(reason.contains("URI"), "{reason}");
+    }
+}
+
+#[test]
+fn a_uri_profile_with_a_tunnel_but_no_pin_is_still_copied() {
+    let mut profile = tunnelled_profile();
+    if let DbConfig::Postgres { use_uri, uri, .. } = &mut profile.config {
+        *use_uri = true;
+        *uri = Some("postgresql://app@db.example.com/app".to_string());
+    }
+
+    normalize_copied_profile(profile, vec![], None).expect("no pin, nothing to bypass");
+}
+
+#[test]
 fn a_bastion_key_without_a_tunnel_is_refused() {
     let profile = postgres_profile();
 
