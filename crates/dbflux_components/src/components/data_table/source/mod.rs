@@ -31,7 +31,31 @@ pub struct GridRowSource<'a> {
     /// derives the `old → new` transition and the group wash from whether
     /// a presentation is present, so the adapter does too.
     document: Option<&'a DocumentPresentation>,
-    visual_order: Vec<VisualRowSource>,
+    visual_order: VisualOrder,
+}
+
+/// The grid's visual row order. Without pending inserts it is the base order,
+/// which needs no per-row vector: the grid builds a row source on every
+/// frame, and a 100k-row result would otherwise fill one each time.
+enum VisualOrder {
+    Identity(usize),
+    Mapped(Vec<VisualRowSource>),
+}
+
+impl VisualOrder {
+    fn len(&self) -> usize {
+        match self {
+            Self::Identity(row_count) => *row_count,
+            Self::Mapped(order) => order.len(),
+        }
+    }
+
+    fn get(&self, row: usize) -> Option<VisualRowSource> {
+        match self {
+            Self::Identity(row_count) => (row < *row_count).then_some(VisualRowSource::Base(row)),
+            Self::Mapped(order) => order.get(row).copied(),
+        }
+    }
 }
 
 impl<'a> GridRowSource<'a> {
@@ -52,11 +76,12 @@ impl<'a> GridRowSource<'a> {
         // row count the buffer was rebased onto. A buffer that addresses a
         // different model would map visual rows onto unrelated rows, so such
         // a pair reads the base rows only.
-        let visual_order = if edits.base_row_count() == model.row_count() {
-            edits.compute_visual_order()
-        } else {
-            (0..model.row_count()).map(VisualRowSource::Base).collect()
-        };
+        let visual_order =
+            if edits.base_row_count() == model.row_count() && !edits.pending_inserts().is_empty() {
+                VisualOrder::Mapped(edits.compute_visual_order())
+            } else {
+                VisualOrder::Identity(model.row_count())
+            };
 
         Self {
             model,
@@ -228,9 +253,9 @@ impl RowSource for GridRowSource<'_> {
         match self.visual_order.get(row)? {
             VisualRowSource::Base(base_row) => {
                 let null_cell = CellValue::null();
-                let base = self.model.cell(*base_row, column).unwrap_or(&null_cell);
-                let display = self.edits.get_cell(*base_row, column, base);
-                let is_dirty = self.edits.is_cell_dirty(*base_row, column);
+                let base = self.model.cell(base_row, column).unwrap_or(&null_cell);
+                let display = self.edits.get_cell(base_row, column, base);
+                let is_dirty = self.edits.is_cell_dirty(base_row, column);
                 // Only a document grid shows the staged edit against the
                 // value it replaced; a relational grid marks the cell dirty
                 // instead (`shows_transition = is_document && is_cell_dirty`).
@@ -239,7 +264,7 @@ impl RowSource for GridRowSource<'_> {
                 Some(cell_view(
                     display,
                     replaced,
-                    self.edits.row_state(*base_row),
+                    self.edits.row_state(base_row),
                     is_dirty,
                     align,
                 ))
@@ -248,7 +273,7 @@ impl RowSource for GridRowSource<'_> {
                 let null_cell = CellValue::null();
                 let cell = self
                     .edits
-                    .get_pending_insert_by_idx(*insert_idx)
+                    .get_pending_insert_by_idx(insert_idx)
                     .and_then(|data| data.get(column))
                     .unwrap_or(&null_cell);
 
@@ -267,7 +292,7 @@ impl RowSource for GridRowSource<'_> {
 
     fn row_state(&self, row: usize) -> RowVisualState {
         match self.visual_order.get(row) {
-            Some(VisualRowSource::Base(base_row)) => visual_state(self.edits.row_state(*base_row)),
+            Some(VisualRowSource::Base(base_row)) => visual_state(self.edits.row_state(base_row)),
             Some(VisualRowSource::Insert(_)) => RowVisualState::PendingInsert,
             None => RowVisualState::Clean,
         }

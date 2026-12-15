@@ -9,7 +9,21 @@ use secrecy::SecretString;
 use super::copy::{NormalizedCopy, normalize_copied_profile};
 use super::tasks::run_to_completion;
 use super::{ChannelError, OperatorServer, audit};
-use crate::store::{SecretStoreHandle, StoreStatus};
+use crate::store::{SecretStoreHandle, StoreError, StoreStatus};
+
+#[derive(Debug)]
+pub(super) struct CopiedProfile {
+    pub(super) profile_id: String,
+    pub(super) warning: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) enum Publication {
+    Durable,
+    /// Everything is in place, but the store's directory sync failed, so the
+    /// new content may not survive a crash. Carries the store's explanation.
+    NotDurable(String),
+}
 
 impl OperatorServer {
     pub(super) async fn copy_profile(
@@ -18,7 +32,7 @@ impl OperatorServer {
         profile_json: serde_json::Value,
         secrets: Vec<OperatorSecret>,
         bastion_host_key: Option<String>,
-    ) -> Result<String, ChannelError> {
+    ) -> Result<CopiedProfile, ChannelError> {
         let profile: dbflux_core::ConnectionProfile = serde_json::from_value(profile_json)
             .map_err(|error| {
                 ChannelError::new(
@@ -90,13 +104,30 @@ impl OperatorServer {
         uid: u32,
         source_id: &str,
         normalized: NormalizedCopy,
-    ) -> Result<String, ChannelError> {
-        self.publish_copy(&normalized).await?;
+    ) -> Result<CopiedProfile, ChannelError> {
+        let publication = self.publish_copy(uid, source_id, &normalized).await?;
+        let warning = match publication {
+            Publication::Durable => None,
+            Publication::NotDurable(explanation) => {
+                log::warn!(
+                    "the copy {} is in place but not durable: {explanation}",
+                    normalized.profile.id
+                );
+                Some(format!("the copy was applied and is kept: {explanation}"))
+            }
+        };
 
         let name = normalized.profile.name.clone();
         let new_id = normalized.profile.id;
         let entry_count = normalized.store_entries.len();
-        let event = audit::copy_event(uid, source_id, &new_id.to_string(), &name, entry_count);
+        let event = audit::copy_event(
+            uid,
+            source_id,
+            &new_id.to_string(),
+            &name,
+            entry_count,
+            warning.as_deref(),
+        );
         if let Err(failure) = audit::write_required(&self.state, event, "the operator copy").await {
             let cleanup = self.undo_copy(&normalized.profile).await;
             return Err(ChannelError::new(
@@ -110,7 +141,10 @@ impl OperatorServer {
             .await
             .add(normalized.profile);
 
-        Ok(new_id.to_string())
+        Ok(CopiedProfile {
+            profile_id: new_id.to_string(),
+            warning,
+        })
     }
 
     /// Audits a refused copy and builds the refusal that answers it.
@@ -152,7 +186,12 @@ impl OperatorServer {
     /// blocking call — so the rollback lives inside it: a failure between the
     /// batch and the profile save removes the batch before the task returns.
     /// The values move into `SecretString`s, which zeroize on drop.
-    async fn publish_copy(&self, normalized: &NormalizedCopy) -> Result<(), ChannelError> {
+    async fn publish_copy(
+        &self,
+        uid: u32,
+        source_id: &str,
+        normalized: &NormalizedCopy,
+    ) -> Result<Publication, ChannelError> {
         let entries: Vec<(String, SecretString)> = normalized
             .store_entries
             .iter()
@@ -161,12 +200,39 @@ impl OperatorServer {
         let store = self.store.clone();
         let profile = normalized.profile.clone();
         let db_path = self.state.profile_store_path.clone();
-        tokio::task::spawn_blocking(move || {
+        let published = tokio::task::spawn_blocking(move || {
             publish_blocking(&store, &profile, &entries, db_path.as_deref())
         })
         .await
-        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
-        .map_err(|message| ChannelError::new(error_code::INTERNAL, message))
+        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
+        match published {
+            Ok(publication) => Ok(publication),
+            Err(failure) => {
+                let profile_id = normalized.profile.id.to_string();
+                if !failure.cleanup.is_empty() {
+                    log::warn!(
+                        "the failed copy {profile_id} could not be fully undone: {}",
+                        failure.cleanup.join("; ")
+                    );
+                    audit::write(
+                        &self.state,
+                        audit::copy_rollback_failed_event(
+                            uid,
+                            source_id,
+                            &profile_id,
+                            &failure.message,
+                            &failure.cleanup,
+                        ),
+                        "unable to record the failed rollback of a copy",
+                    )
+                    .await;
+                }
+                Err(ChannelError::new(
+                    error_code::INTERNAL,
+                    failure.reply(&profile_id),
+                ))
+            }
+        }
     }
 
     /// Takes a published copy back: its store entries and its profile row.
@@ -226,34 +292,93 @@ pub(super) fn copy_failure_message(
 }
 
 /// The store batch and the profile save, as one unit: the batch is removed
-/// again when the save fails, however it fails.
+/// again when the save fails, however it fails. A batch the store replaced but
+/// could not sync ([`StoreError::NotDurable`]) is applied, not failed: the
+/// save goes on and the outcome says it may not survive a crash.
 fn publish_blocking(
     store: &SecretStoreHandle,
     profile: &dbflux_core::ConnectionProfile,
     entries: &[(String, SecretString)],
     db_path: Option<&std::path::Path>,
-) -> Result<(), String> {
+) -> Result<Publication, PublishFailure> {
+    publish_with(store, profile, entries, || {
+        let db_path =
+            db_path.ok_or_else(|| "no profile store path on this daemon state".to_string())?;
+        dbflux_app::config_loader::save_profile_at(db_path, profile)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Why a copy was not published: the reason, and what the rollback could not
+/// remove (empty when nothing is left behind).
+#[derive(Debug)]
+pub(super) struct PublishFailure {
+    pub(super) message: String,
+    pub(super) cleanup: Vec<String>,
+}
+
+impl PublishFailure {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            cleanup: Vec::new(),
+        }
+    }
+
+    /// The reply for the operator: a rollback that left secret entries behind
+    /// names the profile id they remain under.
+    pub(super) fn reply(&self, profile_id: &str) -> String {
+        if self.cleanup.is_empty() {
+            return self.message.clone();
+        }
+        format!(
+            "{}; the copy failed and its secret entries may remain under profile id \
+             {profile_id} ({}); remove them from the secret store",
+            self.message,
+            self.cleanup.join("; ")
+        )
+    }
+}
+
+/// [`publish_blocking`] with the profile save as a closure. The rollback after
+/// a failed save is explicit, so its own failure is reported, not only logged.
+pub(super) fn publish_with(
+    store: &SecretStoreHandle,
+    profile: &dbflux_core::ConnectionProfile,
+    entries: &[(String, SecretString)],
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<Publication, PublishFailure> {
     // One publication for the whole batch, under one lock and one reload: a
     // batch that fails partway writes nothing.
     let batch: Vec<(&str, &SecretString)> = entries
         .iter()
         .map(|(name, value)| (name.as_str(), value))
         .collect();
-    store
-        .set_batch(&profile.id.to_string(), &batch)
-        .map_err(|error| error.to_string())?;
+    let publication = match store.set_batch(&profile.id.to_string(), &batch) {
+        Ok(()) => Publication::Durable,
+        Err(error @ StoreError::NotDurable { .. }) => Publication::NotDurable(error.to_string()),
+        Err(error) => return Err(PublishFailure::plain(error.to_string())),
+    };
     let published = PublishedBatch::new(store, profile.id.to_string());
-    let db_path =
-        db_path.ok_or_else(|| "no profile store path on this daemon state".to_string())?;
-    dbflux_app::config_loader::save_profile_at(db_path, profile)
-        .map_err(|error| error.to_string())?;
-    published.keep();
-    Ok(())
+    match save() {
+        Ok(()) => {
+            published.keep();
+            Ok(publication)
+        }
+        Err(message) => {
+            let cleanup = match published.rollback() {
+                Ok(()) => Vec::new(),
+                Err(error) => vec![format!("the store entries: {error}")],
+            };
+            Err(PublishFailure { message, cleanup })
+        }
+    }
 }
 
 /// A store batch published for a profile whose save has not succeeded yet.
 /// Dropped without [`PublishedBatch::keep`] — an error return or a panic —
-/// it removes the entries: a copy is always a fresh id, so removing that id's
+/// it removes the entries (the safety net for a panic; the save-failure path
+/// calls [`PublishedBatch::rollback`] to see the outcome): a copy is always a fresh id, so removing that id's
 /// entries is the exact rollback.
 pub(super) struct PublishedBatch<'a> {
     store: &'a SecretStoreHandle,
@@ -268,6 +393,13 @@ impl<'a> PublishedBatch<'a> {
             profile_id,
             kept: false,
         }
+    }
+
+    /// Removes the entries and reports whether that worked; the drop that
+    /// follows has nothing left to do.
+    pub(super) fn rollback(mut self) -> Result<(), StoreError> {
+        self.kept = true;
+        self.store.remove_profile(&self.profile_id)
     }
 
     /// The profile was saved: the entries stay.

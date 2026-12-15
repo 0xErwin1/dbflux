@@ -323,10 +323,10 @@ impl DataTableState {
     fn is_nested_cell(&self, coord: CellCoord) -> bool {
         use super::model::VisualRowSource;
 
-        match self.edit_buffer.compute_visual_order().get(coord.row) {
+        match self.edit_buffer.visual_row_source(coord.row) {
             Some(VisualRowSource::Base(base_idx)) => self
                 .model
-                .cell(*base_idx, coord.col)
+                .cell(base_idx, coord.col)
                 .is_some_and(|cell| cell.is_nested()),
             _ => false,
         }
@@ -603,7 +603,7 @@ impl DataTableState {
 
     pub fn row_count(&self) -> usize {
         // Include pending inserts in the row count
-        self.model.row_count() + self.edit_buffer.pending_insert_rows().len()
+        self.model.row_count() + self.edit_buffer.pending_inserts().len()
     }
 
     /// Get the base row count (excluding pending inserts).
@@ -645,6 +645,39 @@ impl DataTableState {
     }
 
     // --- Viewport ---
+
+    /// The columns the body viewport shows at the current horizontal offset,
+    /// with one column of margin each side and the edited cell's column
+    /// included. `None` before the viewport is measured, which builds all.
+    pub fn visible_column_range(&self) -> Option<std::ops::Range<usize>> {
+        let viewport_width = f32::from(self.viewport_size.width);
+        if viewport_width <= 0.0 {
+            return None;
+        }
+
+        let column_count = self.column_widths.len();
+        let left = f32::from(self.horizontal_offset);
+        let right = left + viewport_width;
+        // `column_offsets[i]` is the left edge of column `i`, and the last
+        // entry is the right edge of the last column.
+        let first = self
+            .column_offsets
+            .partition_point(|&offset| offset <= left)
+            .saturating_sub(2);
+        let end = (self
+            .column_offsets
+            .partition_point(|&offset| offset < right)
+            + 1)
+        .min(column_count);
+        let mut range = first.min(end)..end;
+
+        if let Some(editing) = self.editing_cell() {
+            range.start = range.start.min(editing.col);
+            range.end = range.end.max((editing.col + 1).min(column_count));
+        }
+
+        Some(range)
+    }
 
     pub fn viewport_size(&self) -> Size<Pixels> {
         self.viewport_size
@@ -1374,10 +1407,9 @@ impl DataTableState {
             .unwrap_or(ColumnKind::Unknown);
 
         // Translate visual row to source (base or pending insert)
-        let visual_order = self.edit_buffer.compute_visual_order();
         let null_cell = super::model::CellValue::null();
 
-        let row_source = visual_order.get(coord.row).copied();
+        let row_source = self.edit_buffer.visual_row_source(coord.row);
 
         // Check if editing is allowed for this row and column.
         let can_edit = match row_source {
@@ -1678,12 +1710,7 @@ impl DataTableState {
     ) {
         use super::model::VisualRowSource;
 
-        match self
-            .edit_buffer
-            .compute_visual_order()
-            .get(visual_row)
-            .copied()
-        {
+        match self.edit_buffer.visual_row_source(visual_row) {
             Some(VisualRowSource::Base(base_idx)) => {
                 self.stage_base_cell_value(base_idx, col, cell_value);
             }
@@ -1706,12 +1733,7 @@ impl DataTableState {
     pub fn stage_pasted_text(&mut self, visual_row: usize, col: usize, text: &str) {
         use super::model::{CellValue, VisualRowSource};
 
-        match self
-            .edit_buffer
-            .compute_visual_order()
-            .get(visual_row)
-            .copied()
-        {
+        match self.edit_buffer.visual_row_source(visual_row) {
             Some(VisualRowSource::Base(base_idx)) => {
                 let is_copied_form = self
                     .model
@@ -1904,7 +1926,7 @@ impl DataTableState {
     pub fn request_save_row_at(&mut self, row: usize, cx: &mut Context<Self>) -> bool {
         use super::model::VisualRowSource;
 
-        match self.edit_buffer.compute_visual_order().get(row).copied() {
+        match self.edit_buffer.visual_row_source(row) {
             Some(VisualRowSource::Base(base_idx)) => {
                 let row_state = self.edit_buffer.row_state(base_idx);
                 if row_state.is_pending_delete() {
@@ -3545,7 +3567,7 @@ mod tests {
 
         cx.update(|cx| {
             state.update(cx, |s, cx| {
-                s.horizontal_offset = px(120.0);
+                s.horizontal_offset = gpui::px(120.0);
                 s.set_model(model_of(&["id", "name"], 3), ModelSwap::ResetCursor, cx);
             });
         });
@@ -3760,6 +3782,35 @@ mod tests {
                     s.start_editing(CellCoord::new(2, 1), window, cx),
                     "the inserted row must be editable"
                 );
+            });
+        });
+    }
+
+    /// The body builds cells only for the columns in view, with a margin
+    /// column each side, and builds all of them before it is measured.
+    #[gpui::test]
+    fn the_visible_column_range_follows_the_horizontal_offset(cx: &mut gpui::TestAppContext) {
+        let titles: Vec<String> = (0..20).map(|ix| format!("c{ix}")).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let state = state_of(cx, model_of(&titles, 2));
+
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                assert_eq!(s.visible_column_range(), None);
+
+                for col in 0..20 {
+                    s.set_column_width(col, 100.0, cx);
+                }
+                s.viewport_size = gpui::Size::new(gpui::px(250.0), gpui::px(400.0));
+
+                s.horizontal_offset = gpui::px(0.0);
+                assert_eq!(s.visible_column_range(), Some(0..4));
+
+                s.horizontal_offset = gpui::px(1000.0);
+                assert_eq!(s.visible_column_range(), Some(9..14));
+
+                s.horizontal_offset = gpui::px(1900.0);
+                assert_eq!(s.visible_column_range(), Some(18..20));
             });
         });
     }

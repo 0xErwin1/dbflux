@@ -311,8 +311,8 @@ impl DataGridPanel {
             .map(|table_state| {
                 let buffer = table_state.read(cx).edit_buffer();
                 buffer.dirty_row_count()
-                    + buffer.pending_insert_rows().len()
-                    + buffer.pending_delete_rows().len()
+                    + buffer.pending_inserts().len()
+                    + buffer.pending_delete_count()
             })
             .unwrap_or(0)
     }

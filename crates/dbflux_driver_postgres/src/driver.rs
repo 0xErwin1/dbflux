@@ -3630,91 +3630,96 @@ fn get_schemas(client: &mut Client) -> Result<Vec<DbSchemaInfo>, DbError> {
         phase_start.elapsed().as_secs_f64() * 1000.0
     );
 
-    let mut schemas = Vec::new();
+    // Two queries for the whole catalog instead of two per schema: each
+    // round trip counts over a tunnel, and a database with hundreds of
+    // schemas made connecting slow.
+    let phase_start = Instant::now();
+    let mut tables_by_schema = get_tables_by_schema(client)?;
+    let mut views_by_schema = get_views_by_schema(client)?;
 
-    for row in schema_rows {
-        let schema_name: String = row.get(0);
-        let schema_start = Instant::now();
-
-        let tables = get_tables_for_schema(client, &schema_name)?;
-        let views = get_views_for_schema(client, &schema_name)?;
-
-        log::debug!(
-            "[SCHEMA] Schema '{}': {} tables, {} views in {:.2}ms",
-            schema_name,
-            tables.len(),
-            views.len(),
-            schema_start.elapsed().as_secs_f64() * 1000.0
-        );
-
-        schemas.push(DbSchemaInfo {
-            name: schema_name,
-            tables,
-            views,
-            custom_types: None,
-        });
-    }
-
-    Ok(schemas)
-}
-
-fn get_tables_for_schema(client: &mut Client, schema: &str) -> Result<Vec<TableInfo>, DbError> {
-    let rows = client
-        .query(
-            r#"
-            SELECT table_name
-            FROM information_schema.tables
-            WHERE table_type = 'BASE TABLE'
-              AND table_schema = $1
-            ORDER BY table_name
-            "#,
-            &[&schema],
-        )
-        .map_err(|e| format_pg_query_error(&e))?;
-
-    let tables = rows
+    let schemas: Vec<DbSchemaInfo> = schema_rows
         .iter()
         .map(|row| {
-            let name: String = row.get(0);
-            TableInfo {
-                name,
-                schema: Some(schema.to_string()),
-                columns: None,
-                indexes: None,
-                foreign_keys: None,
-                constraints: None,
-                sample_fields: None,
-                presentation: dbflux_core::CollectionPresentation::DataGrid,
-                child_items: None,
-                storage_hints: None,
-                pseudo_columns: Box::default(),
+            let schema_name: String = row.get(0);
+            DbSchemaInfo {
+                tables: tables_by_schema.remove(&schema_name).unwrap_or_default(),
+                views: views_by_schema.remove(&schema_name).unwrap_or_default(),
+                name: schema_name,
+                custom_types: None,
             }
         })
         .collect();
 
-    Ok(tables)
+    log::debug!(
+        "[SCHEMA] Listed tables and views of {} schemas in {:.2}ms",
+        schemas.len(),
+        phase_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    Ok(schemas)
 }
 
-fn get_views_for_schema(client: &mut Client, schema: &str) -> Result<Vec<ViewInfo>, DbError> {
+/// The base tables of every user schema, grouped by schema and sorted by name.
+fn get_tables_by_schema(client: &mut Client) -> Result<HashMap<String, Vec<TableInfo>>, DbError> {
     let rows = client
         .query(
             r#"
-            SELECT table_name
-            FROM information_schema.views
-            WHERE table_schema = $1
-            ORDER BY table_name
+            SELECT table_schema, table_name
+            FROM information_schema.tables
+            WHERE table_type = 'BASE TABLE'
+              AND table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+            ORDER BY table_schema, table_name
             "#,
-            &[&schema],
+            &[],
         )
         .map_err(|e| format_pg_query_error(&e))?;
 
-    Ok(rows
-        .iter()
-        .map(|row| ViewInfo {
-            name: row.get(0),
-            schema: Some(schema.to_string()),
-        })
-        .collect())
+    let mut tables: HashMap<String, Vec<TableInfo>> = HashMap::new();
+    for row in &rows {
+        let schema: String = row.get(0);
+        let name: String = row.get(1);
+        tables.entry(schema.clone()).or_default().push(TableInfo {
+            name,
+            schema: Some(schema),
+            columns: None,
+            indexes: None,
+            foreign_keys: None,
+            constraints: None,
+            sample_fields: None,
+            presentation: dbflux_core::CollectionPresentation::DataGrid,
+            child_items: None,
+            storage_hints: None,
+            pseudo_columns: Box::default(),
+        });
+    }
+
+    Ok(tables)
+}
+
+/// The views of every user schema, grouped by schema and sorted by name.
+fn get_views_by_schema(client: &mut Client) -> Result<HashMap<String, Vec<ViewInfo>>, DbError> {
+    let rows = client
+        .query(
+            r#"
+            SELECT table_schema, table_name
+            FROM information_schema.views
+            WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+            ORDER BY table_schema, table_name
+            "#,
+            &[],
+        )
+        .map_err(|e| format_pg_query_error(&e))?;
+
+    let mut views: HashMap<String, Vec<ViewInfo>> = HashMap::new();
+    for row in &rows {
+        let schema: String = row.get(0);
+        views.entry(schema.clone()).or_default().push(ViewInfo {
+            name: row.get(1),
+            schema: Some(schema),
+        });
+    }
+
+    Ok(views)
 }
 
 #[allow(dead_code)]

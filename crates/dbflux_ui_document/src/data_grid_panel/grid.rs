@@ -14,9 +14,7 @@ impl DataGridPanel {
 
         let ts = table_state.read(cx);
         let buffer = ts.edit_buffer();
-        let visual_order = buffer.compute_visual_order();
-
-        let base_row = match visual_order.get(visual_row).copied() {
+        let base_row = match buffer.visual_row_source(visual_row) {
             Some(VisualRowSource::Base(idx)) => self.result.rows.get(idx),
             _ => None,
         };
@@ -638,9 +636,9 @@ impl DataGridPanel {
         let state = table_state.read(cx);
         let buffer = state.edit_buffer();
 
-        let inserts = buffer.pending_insert_rows().len();
+        let inserts = buffer.pending_inserts().len();
         let updates = buffer.dirty_row_count();
-        let deletes = buffer.pending_delete_rows().len();
+        let deletes = buffer.pending_delete_count();
 
         (inserts, updates, deletes)
     }

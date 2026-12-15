@@ -66,7 +66,12 @@ dbflux-server store set db-password --profile <PROFILE-ID> --store /var/lib/dbfl
 ```
 
 `store init` creates an empty store and refuses to touch a path that is already
-occupied. `store set` adds or replaces one entry bound to a profile; a profile
+occupied. Its passphrase key is Argon2id; the cost defaults to 64 MiB, 3 passes and
+1 lane and can be raised with `--kdf-memory-mib` (1 to 1024), `--kdf-iterations`
+(1 to 16) and `--kdf-parallelism` (1 to 8). The cost is written into the file's
+header, so a store opens with the cost it was created with, and an unlock takes as
+much memory as the header says. A value outside those ranges is refused with exit
+code 2, naming the flags, before any prompt and with no file created. `store set` adds or replaces one entry bound to a profile; a profile
 refers to it with the store locator `<profile-id>/<entry-name>`. Each write
 publishes the next generation of the file atomically and syncs the directory
 that holds it. When that sync fails after the file was replaced, the command
@@ -182,6 +187,32 @@ loopback exception below.
   itself uses whatever the profile asks for. A Redshift profile with
   `ssl_mode=disable` is served and connects without TLS.
 
+### Copying a profile with an SSH tunnel
+
+A copy carries an inline SSH tunnel (host, port and user), never a reference to a
+tunnel profile or an alias into the desktop's SSH config. The bastion's host key
+travels as the connection setting `ssh_host_key_pin`, a `SHA256:<base64>`
+fingerprint as `ssh-keygen -lf` prints it. The copy frame's existing
+`bastion_host_key` field, sent beside the profile, is accepted too and is stored
+as the same setting; the frame did not change. The copy validates the pin with
+the parser the drivers use when they connect: a malformed pin, two different pins
+(one in the setting, one beside the profile), or a pin on a profile with no tunnel
+refuses the copy with `forbidden_reference`, naming the key. A pin for a driver
+that does not enforce it (every driver but PostgreSQL, MySQL and MariaDB) is
+refused too, because it would be reported as verified while nothing checks it.
+This holds for the setting under every driver, not only the three that enforce it.
+Strict egress leaves the pin as it is.
+
+A pinned copy whose pin matches a bastion key different from the one the daemon
+has recorded for that bastion replaces the recorded key. The record is shared with
+the other, unpinned profiles of the same bastion, so they connect against the new
+key from then on; this is the key-rotation design, not a side effect.
+
+The daemon never trusts a host key on first use. A tunnel with a pin connects
+only to a bastion presenting that key. A tunnel copied without a pin is accepted,
+but its connections are refused for an unknown host, so it connects only when the
+daemon's own known-hosts file already holds the bastion's key.
+
 ### Operator statements
 
 A statement through the operator channel follows the profile's read-only flag, its
@@ -223,8 +254,22 @@ was. A copy publishes its store entries and profile row first, then writes its a
 row within the bound, and is undone (entries and row removed, nothing registered)
 when the row cannot be written. A rollback that itself fails says so in the reply,
 names the copied profile's id and what remained, because that copy can come back
-at the next start. The whole copy, its audit row and its rollback run to their end
+at the next start. The same holds when the profile save itself fails and the removal of the
+store entries then fails: the reply says the copy failed and that its secret entries may
+remain under the profile id (remove them from the secret store; `dbflux-server store` has no remove command yet), and an error audit row
+records the failed rollback. The whole copy, its audit row and its rollback run to their end
 even if the connection that asked for it goes away meanwhile.
+
+A copy whose store write was applied but could not be made durable — the store file
+was replaced and syncing its directory then failed — is kept, not undone: the new
+content is in place. The reply is still `profile_copied`, with an added `warning`
+field saying the copy may not survive a crash (the field is absent for a durable copy,
+so clients that predate it are unaffected), and the audit row is a warning with
+`"durable": false` in its details. If the daemon's host crashed before the
+directory was synced, first check whether the profile exists. When it does not, copy it
+again, so the profile is not duplicated. When it does, check that each secret it needs
+is in the store, because the profile row can survive a store replacement that was lost,
+and restore any missing entry under the existing profile id with `store set`.
 
 An approval or rejection cannot be taken back. When its audit row cannot be
 written the reply is `audit_unavailable` and says the decision was applied but not

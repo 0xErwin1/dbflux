@@ -1989,6 +1989,82 @@ fn a_copy_refused_for_a_locked_or_missing_store_is_audited_like_any_other_refusa
 }
 
 #[test]
+fn a_copy_whose_store_directory_cannot_sync_is_kept_audited_and_answered_with_a_warning() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());
+    let store_path = scratch.path().join("store.db");
+
+    // Searchable and writable but not readable: the store's rename works and
+    // opening the directory to sync it does not. Root opens it anyway.
+    std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o300))
+        .expect("restrict the store's directory");
+    if std::fs::File::open(scratch.path()).is_ok() {
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore the store's directory");
+        return;
+    }
+
+    let (answer, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_postgres(Some("verify-full")))
+            .expect("serialize the profile"),
+        "secrets": [{"field": "password", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+    }));
+    std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("restore the store's directory");
+
+    assert_eq!(answer["type"], "profile_copied", "{raw}");
+    let new_id = answer["profile_id"]
+        .as_str()
+        .expect("the new id")
+        .to_string();
+    let warning = answer["warning"]
+        .as_str()
+        .expect("the reply carries a warning");
+    assert!(warning.contains("may not survive a crash"), "{warning}");
+    assert!(!raw.contains(PLANTED_SECRET), "{raw}");
+
+    let (answer, raw) = client.request(json!({"op": "list_profiles"}));
+    assert!(
+        answer["profiles"]
+            .as_array()
+            .expect("the profiles")
+            .iter()
+            .any(|profile| profile["id"] == json!(new_id)),
+        "the daemon serves the copy: {raw}"
+    );
+    let store = dbflux_server::store::Store::unlock(
+        &store_path,
+        &dbflux_server::store::Passphrase::new(PASSPHRASE.to_vec()),
+    )
+    .expect("unlock the store as the operator does");
+    assert_eq!(
+        store
+            .get(&new_id, "password")
+            .expect("the secret stayed in the store")
+            .expose_secret(),
+        PLANTED_SECRET
+    );
+
+    let rows = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_copy_profile")
+            && event.object_id.as_deref() == Some(new_id.as_str())
+    });
+    assert_eq!(rows.len(), 1, "one audit row for the copy");
+    let details = rows[0].details_json.as_deref().expect("the row's details");
+    assert!(details.contains("\"durable\":false"), "{details}");
+    assert!(
+        rows[0]
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("not durable")),
+        "{:?}",
+        rows[0].summary
+    );
+}
+
+#[test]
 fn a_copy_whose_audit_row_cannot_be_written_fails_and_is_rolled_back() {
     let scratch = tempfile::tempdir().expect("the store's directory");
     let (daemon, mut client) = start_with_unlocked_store(|_| {}, scratch.path());

@@ -1332,11 +1332,20 @@ impl EditBuffer {
     }
 
     /// Map a visual row index to its source.
-    /// This is a convenience wrapper that computes the full order and indexes into it.
-    /// For performance with large tables, callers should cache compute_visual_order().
-    #[allow(dead_code)]
+    ///
+    /// Without pending inserts the visual order is the base order, so this
+    /// answers without building the order. Callers that map many rows while
+    /// inserts are pending should build `compute_visual_order()` once.
     pub fn visual_row_source(&self, visual_idx: usize) -> Option<VisualRowSource> {
+        if self.pending_inserts.is_empty() {
+            return (visual_idx < self.base_row_count).then_some(VisualRowSource::Base(visual_idx));
+        }
         self.compute_visual_order().get(visual_idx).copied()
+    }
+
+    /// Number of visual rows: base rows plus pending inserts.
+    pub fn visual_row_count(&self) -> usize {
+        self.base_row_count + self.pending_inserts.len()
     }
 
     /// Mark an existing row for deletion.
@@ -1388,6 +1397,14 @@ impl EditBuffer {
             .collect()
     }
 
+    /// Number of rows marked for deletion, without collecting them.
+    pub fn pending_delete_count(&self) -> usize {
+        self.row_states
+            .values()
+            .filter(|state| state.is_pending_delete())
+            .count()
+    }
+
     /// Get all pending insert rows with their data.
     pub fn pending_insert_rows(&self) -> Vec<(usize, &Vec<CellValue>)> {
         self.pending_inserts
@@ -1398,7 +1415,6 @@ impl EditBuffer {
     }
 
     /// Get a reference to all pending inserts (with position info).
-    #[allow(dead_code)]
     pub fn pending_inserts(&self) -> &[PendingInsert] {
         &self.pending_inserts
     }

@@ -194,6 +194,82 @@ fn store_init_parses_with_its_default_path() {
 }
 
 #[cfg(unix)]
+fn init_arguments(extra: &[&str]) -> Result<super::StoreInitArgs, clap::Error> {
+    let mut arguments = vec!["store", "init"];
+    arguments.extend_from_slice(extra);
+    let parsed = parse(&arguments)?;
+    let ServerCommand::Store(store) = parsed.command else {
+        panic!("the store is its own command");
+    };
+    let super::StoreCommand::Init(init) = store.command else {
+        panic!("init is a store subcommand");
+    };
+    Ok(init)
+}
+
+#[cfg(unix)]
+#[test]
+fn store_init_without_kdf_flags_keeps_the_default_cost() {
+    let arguments = init_arguments(&[]).expect("init needs no arguments");
+
+    assert_eq!(
+        arguments.argon2_params().expect("the defaults are valid"),
+        crate::store::Argon2Params::DEFAULT,
+        "64 MiB, 3 passes, 1 lane"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_init_kdf_flags_set_the_cost_in_mib_passes_and_lanes() {
+    let arguments = init_arguments(&[
+        "--kdf-memory-mib",
+        "128",
+        "--kdf-iterations",
+        "4",
+        "--kdf-parallelism",
+        "2",
+    ])
+    .expect("the flags parse");
+
+    assert_eq!(
+        arguments.argon2_params().expect("these costs are valid"),
+        crate::store::Argon2Params::new(128 * 1024, 4, 2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn store_init_refuses_kdf_values_outside_the_documented_bounds() {
+    for (flag, value) in [
+        ("--kdf-memory-mib", "0"),
+        ("--kdf-memory-mib", "1025"),
+        ("--kdf-memory-mib", "4194305"),
+        ("--kdf-memory-mib", "4294967295"),
+        ("--kdf-iterations", "0"),
+        ("--kdf-iterations", "17"),
+        ("--kdf-parallelism", "0"),
+        ("--kdf-parallelism", "9"),
+    ] {
+        let arguments = init_arguments(&[flag, value]).expect("the flag parses");
+        let error = arguments
+            .argon2_params()
+            .expect_err("a value outside the bounds is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("--kdf-"),
+            "{flag} {value} must be refused naming the flags: {message}"
+        );
+        if flag == "--kdf-memory-mib" {
+            assert!(
+                message.contains("MiB") && !message.contains("KiB"),
+                "the memory bound is reported in MiB: {message}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn store_init_accepts_an_explicit_path() {
     let parsed = parse(&["store", "init", "--store", "/srv/dbflux/store.db"])

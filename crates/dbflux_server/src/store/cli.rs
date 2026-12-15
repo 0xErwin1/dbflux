@@ -12,7 +12,7 @@ use secrecy::SecretString;
 
 use super::file::Store;
 use super::tty;
-use super::{Argon2Params, Passphrase, StoreError};
+use super::{Passphrase, StoreError};
 use crate::args::{StoreCommand, StoreInitArgs, StoreSetArgs};
 
 pub fn run(command: StoreCommand) -> i32 {
@@ -32,6 +32,10 @@ pub fn run(command: StoreCommand) -> i32 {
 /// Creates an empty store, asking for the passphrase twice on a terminal.
 fn init(arguments: &StoreInitArgs) -> Result<(), StoreError> {
     mark_process_non_dumpable()?;
+
+    // The cost is refused before any prompt or file: a store created with a
+    // cost outside the bounds could never be opened again.
+    let params = arguments.argon2_params()?;
 
     if !tty::stdin_is_terminal() {
         return Err(StoreError::NotATerminal);
@@ -54,7 +58,7 @@ fn init(arguments: &StoreInitArgs) -> Result<(), StoreError> {
     Store::init(
         &arguments.store,
         &Passphrase::new(passphrase.to_vec()),
-        &Argon2Params::DEFAULT,
+        &params,
     )
 }
 

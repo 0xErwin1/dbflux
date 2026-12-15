@@ -617,13 +617,18 @@ impl AppState {
     pub fn get_redis_cached_keys(&self, profile_id: Uuid, keyspace: &str) -> Option<Arc<[String]>> {
         self.facade
             .connections
-            .connections
+            .connections()
             .get(&profile_id)
             .and_then(|conn| conn.redis_key_cache.get_keys(keyspace))
     }
 
     pub fn set_redis_cached_keys(&mut self, profile_id: Uuid, keyspace: String, keys: Vec<String>) {
-        if let Some(conn) = self.facade.connections.connections.get_mut(&profile_id) {
+        if let Some(conn) = self
+            .facade
+            .connections
+            .connections_mut()
+            .get_mut(&profile_id)
+        {
             conn.redis_key_cache.set_keys(keyspace, keys);
         }
     }
@@ -632,7 +637,7 @@ impl AppState {
     pub fn redis_keys_stale(&self, profile_id: Uuid, keyspace: &str) -> bool {
         self.facade
             .connections
-            .connections
+            .connections()
             .get(&profile_id)
             .map(|conn| conn.redis_key_cache.is_stale(keyspace))
             .unwrap_or(true)
@@ -2692,7 +2697,7 @@ impl AppState {
     }
 
     pub fn connections(&self) -> &HashMap<Uuid, ConnectedProfile> {
-        &self.facade.connections.connections
+        self.facade.connections.connections()
     }
 
     pub fn remove_database_connection(&mut self, profile_id: Uuid, database: &str) -> bool {
@@ -2862,7 +2867,12 @@ impl AppState {
     }
 
     pub fn connections_mut(&mut self) -> &mut HashMap<Uuid, ConnectedProfile> {
-        &mut self.facade.connections.connections
+        self.facade.connections.connections_mut()
+    }
+
+    /// See [`dbflux_core::ConnectionManager::catalog_generation`].
+    pub fn catalog_generation(&self) -> u64 {
+        self.facade.connections.catalog_generation()
     }
 
     pub fn active_connection_id(&self) -> Option<Uuid> {

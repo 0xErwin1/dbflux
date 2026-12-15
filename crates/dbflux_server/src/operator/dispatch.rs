@@ -275,10 +275,13 @@ impl OperatorServer {
                 secrets,
                 bastion_host_key,
             } => {
-                let profile_id = self
+                let copied = self
                     .copy_profile(uid, profile, secrets, bastion_host_key)
                     .await?;
-                Ok(OperatorReply::ProfileCopied { profile_id })
+                Ok(OperatorReply::ProfileCopied {
+                    profile_id: copied.profile_id,
+                    warning: copied.warning,
+                })
             }
             OperatorOp::ListPendingApprovals => Ok(OperatorReply::PendingApprovals {
                 pending: self.list_pending_approvals().await?,

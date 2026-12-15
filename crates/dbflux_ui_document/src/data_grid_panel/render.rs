@@ -559,8 +559,8 @@ impl DataGridPanel {
                 let buffer = state.edit_buffer();
 
                 let edit_count = buffer.dirty_row_count();
-                let insert_count = buffer.pending_insert_rows().len();
-                let delete_count = buffer.pending_delete_rows().len();
+                let insert_count = buffer.pending_inserts().len();
+                let delete_count = buffer.pending_delete_count();
                 let total_count = edit_count + insert_count + delete_count;
 
                 (

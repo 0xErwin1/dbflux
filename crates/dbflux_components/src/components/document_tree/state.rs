@@ -260,6 +260,12 @@ impl DocumentTreeState {
         &self.visible_nodes
     }
 
+    /// The visible nodes as last built. Call `visible_node_count` or
+    /// `visible_nodes` first so a pending rebuild has run.
+    pub fn built_visible_nodes(&self) -> &[TreeNode] {
+        &self.visible_nodes
+    }
+
     pub fn visible_node_count(&mut self) -> usize {
         if self.needs_rebuild {
             self.rebuild_visible_nodes();
@@ -313,6 +319,11 @@ impl DocumentTreeState {
         };
         cx.emit(DocumentTreeEvent::ViewModeToggled);
         cx.notify();
+    }
+
+    /// The raw JSON as last built by `raw_json`; empty before that.
+    pub fn built_raw_json(&self) -> &str {
+        self.raw_json_cache.as_deref().unwrap_or("")
     }
 
     pub fn raw_json(&mut self) -> &str {
@@ -958,11 +969,13 @@ impl DocumentTreeState {
     fn rebuild_visible_nodes(&mut self) {
         self.visible_nodes.clear();
 
-        // Clone documents to avoid borrow conflict
-        let documents = self.documents.clone();
+        // Taken out and put back rather than cloned: cloning copied every
+        // document's whole value on each rebuild.
+        let documents = std::mem::take(&mut self.documents);
         for doc in &documents {
             self.add_node_recursive(doc);
         }
+        self.documents = documents;
 
         self.needs_rebuild = false;
     }

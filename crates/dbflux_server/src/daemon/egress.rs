@@ -45,6 +45,25 @@ fn strict_setting_of(driver_id: &str) -> Option<&'static str> {
     }
 }
 
+/// The connection setting that carries the pinned SSH host key for a driver
+/// whose connect path enforces it, or `None` for one that does not: its tunnel
+/// falls back to the daemon's recorded keys, so a pin would be reported as
+/// verified while nothing checks it.
+pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
+    match driver_id {
+        #[cfg(feature = "postgres")]
+        "postgres" => Some(dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "mysql")]
+        "mysql" | "mariadb" => Some(dbflux_driver_mysql::driver::SSH_HOST_KEY_PIN_SETTING),
+        _ => None,
+    }
+}
+
+/// The connection setting every driver reads a pinned bastion host key from,
+/// whether or not its connect path enforces it. A pin under this key on a
+/// driver that does not enforce it must be seen, so it can be refused.
+pub(crate) const HOST_KEY_PIN_SETTING: &str = "ssh_host_key_pin";
+
 /// The setting that explicitly requests the bastion-loopback exception. The
 /// drivers share one key; the first driver this build has names it.
 fn loopback_exception_setting() -> Option<&'static str> {

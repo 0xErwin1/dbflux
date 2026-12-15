@@ -204,6 +204,72 @@ fn store_init_refuses_a_stdin_that_is_not_a_terminal() {
 }
 
 #[test]
+fn store_init_refuses_a_kdf_value_outside_the_bounds_and_creates_nothing() {
+    for (flag, value, named) in [
+        ("--kdf-memory-mib", "2048", "memory cost"),
+        ("--kdf-memory-mib", "0", "memory cost"),
+        ("--kdf-iterations", "99", "time cost"),
+        ("--kdf-parallelism", "64", "parallelism"),
+    ] {
+        let directory = tempfile::tempdir().expect("create the scratch directory");
+        let store = directory.path().join("store.db");
+
+        let (status, stderr) = run_without_terminal(&[
+            "store",
+            "init",
+            "--store",
+            &store.to_string_lossy(),
+            flag,
+            value,
+        ]);
+
+        assert_eq!(status.code(), Some(2), "{flag} {value}: {stderr}");
+        assert!(
+            stderr.starts_with("dbflux-server: ") && stderr.contains(named),
+            "{flag} {value} must say which cost is out of bounds: {stderr}"
+        );
+        assert!(
+            stderr.contains(flag),
+            "{flag} {value} must name the flag: {stderr}"
+        );
+        assert!(
+            !stderr.contains("terminal"),
+            "the cost is checked before any prompt: {stderr}"
+        );
+        assert!(
+            !store.exists(),
+            "{flag} {value}: a refused init must leave no store file behind"
+        );
+    }
+}
+
+#[test]
+fn store_init_with_valid_kdf_values_goes_on_to_the_terminal_check() {
+    let directory = tempfile::tempdir().expect("create the scratch directory");
+    let store = directory.path().join("store.db");
+
+    let (status, stderr) = run_without_terminal(&[
+        "store",
+        "init",
+        "--store",
+        &store.to_string_lossy(),
+        "--kdf-memory-mib",
+        "1",
+        "--kdf-iterations",
+        "1",
+        "--kdf-parallelism",
+        "1",
+    ]);
+
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("terminal"),
+        "valid values reach the prompt, which needs a terminal: {stderr}"
+    );
+    assert!(!store.exists());
+}
+
+#[test]
 fn store_set_refuses_a_stdin_that_is_not_a_terminal() {
     let directory = tempfile::tempdir().expect("create the scratch directory");
     let store = store_file_with_entry(directory.path(), "p-1", "v");
