@@ -1238,3 +1238,107 @@ fn a_hash_column_of_the_wrong_storage_class_is_a_chain_break() {
         assert_eq!(found.kind, ChainBreakKind::Edited, "{column}");
     }
 }
+
+const SEQUENCE_LIMIT_SQL: &str = "UPDATE aud_audit_events SET chain_seq = 9223372036854775807 \
+     WHERE chain_seq = (SELECT MAX(chain_seq) FROM aud_audit_events)";
+
+#[test]
+fn an_append_after_a_head_at_the_integer_limit_is_refused_and_stores_nothing() {
+    let fixture = fixture();
+    append_rows(&fixture.repository, 1);
+    execute_batch_at(&fixture.path, SEQUENCE_LIMIT_SQL).expect("tamper");
+
+    let error = fixture
+        .repository
+        .append_extended(event(9_000, "after the limit"))
+        .expect_err("the sequence cannot advance past the limit");
+    assert!(
+        matches!(error, crate::error::RepositoryError::Validation(_)),
+        "{error:?}"
+    );
+
+    let rows = query_column_at(&fixture.path, "SELECT COUNT(*) FROM aud_audit_events", &[])
+        .expect("count rows");
+    assert_eq!(rows, [SqlValue::Integer(1)], "the refused event left no row");
+}
+
+#[test]
+fn a_clear_with_a_head_at_the_integer_limit_is_refused_and_deletes_nothing() {
+    let fixture = fixture();
+    append_rows(&fixture.repository, 1);
+    execute_batch_at(&fixture.path, SEQUENCE_LIMIT_SQL).expect("tamper");
+
+    let error = fixture
+        .repository
+        .clear()
+        .expect_err("the clear event cannot be chained");
+    assert!(
+        matches!(error, crate::error::RepositoryError::Validation(_)),
+        "{error:?}"
+    );
+
+    let rows = query_column_at(&fixture.path, "SELECT COUNT(*) FROM aud_audit_events", &[])
+        .expect("count rows");
+    assert_eq!(rows, [SqlValue::Integer(1)], "the clear rolled back");
+}
+
+#[test]
+fn a_purge_refuses_a_boundary_followed_by_a_missing_sequence() {
+    let fixture = fixture();
+    append_rows(&fixture.repository, 3);
+    execute_batch_at(
+        &fixture.path,
+        "DELETE FROM aud_audit_events WHERE chain_seq = 2",
+    )
+    .expect("tamper");
+
+    let error = fixture
+        .repository
+        .delete_older_than(1_500, 10)
+        .expect_err("the purge refuses a boundary whose successor is missing");
+    assert!(
+        matches!(error, crate::error::RepositoryError::Validation(_)),
+        "{error:?}"
+    );
+
+    let rows = query_column_at(&fixture.path, "SELECT COUNT(*) FROM aud_audit_events", &[])
+        .expect("count rows");
+    assert_eq!(
+        rows,
+        [SqlValue::Integer(2)],
+        "the boundary row was not deleted and no event was appended"
+    );
+}
+
+#[test]
+fn a_clear_leaves_no_backfill_marker_behind() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("legacy.db");
+
+    {
+        let connection = rusqlite::Connection::open(&path).expect("open");
+        connection
+            .execute_batch(
+                "CREATE TABLE aud_audit_events (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     actor_id TEXT NOT NULL, tool_id TEXT NOT NULL, decision TEXT NOT NULL,
+                     reason TEXT, profile_id TEXT, classification TEXT, duration_ms INTEGER,
+                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     created_at_epoch_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+                     VALUES ('old-1', 't', 'allow', 1), ('old-2', 't', 'allow', 2);",
+            )
+            .expect("legacy schema");
+    }
+
+    let repository = AuditRepository::open_at(&path).expect("open reconciles the schema");
+    repository.clear().expect("clear");
+
+    let markers = query_column_at(&path, "SELECT COUNT(*) FROM aud_audit_chain_backfill", &[])
+        .expect("count markers");
+    assert_eq!(markers, [SqlValue::Integer(0)]);
+    repository
+        .verify_chain(None)
+        .expect("nothing waits to be chained after a clear");
+}

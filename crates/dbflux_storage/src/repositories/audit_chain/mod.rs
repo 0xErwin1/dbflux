@@ -236,32 +236,47 @@ fn has_rows(connection: &Connection, condition: &str) -> Result<bool, Repository
 }
 
 /// The current head: the last chained row, or the anchor when none is left.
+///
+/// One statement, so the chained row and the fallback anchor come from the
+/// same snapshot: a purge or backfill committed by another connection between
+/// two reads could otherwise pair a stale anchor with the current rows.
 pub(crate) fn read_head(connection: &Connection) -> Result<ChainHead, RepositoryError> {
-    let last = connection
-        .query_row(
-            "SELECT chain_seq, row_hash FROM aud_audit_events
-             WHERE chain_seq IS NOT NULL ORDER BY chain_seq DESC LIMIT 1",
-            [],
-            |row| {
-                Ok(ChainHead {
-                    seq: row.get(0)?,
-                    hash: row.get(1)?,
-                })
-            },
-        )
-        .optional()?;
+    let (sequence, hash): (Option<i64>, Option<String>) = connection.query_row(
+        "SELECT COALESCE(last.chain_seq, anchor.anchor_seq),
+                COALESCE(last.row_hash, anchor.anchor_hash)
+         FROM (SELECT 1)
+         LEFT JOIN (
+             SELECT chain_seq, row_hash FROM aud_audit_events
+             WHERE chain_seq IS NOT NULL ORDER BY chain_seq DESC LIMIT 1
+         ) AS last
+         LEFT JOIN aud_audit_chain_anchor AS anchor ON anchor.id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
 
-    match last {
-        Some(head) => Ok(head),
-        None => read_anchor(connection),
+    match (sequence, hash) {
+        (Some(seq), Some(hash)) => Ok(ChainHead { seq, hash }),
+        _ => Ok(ChainHead::genesis()),
     }
+}
+
+/// The sequence number after `sequence`, or a validation error when the
+/// stored sequence leaves no room for one. A damaged log can hold a sequence
+/// at the limit; the chain must stop there instead of wrapping.
+fn next_sequence(sequence: i64) -> Result<i64, RepositoryError> {
+    sequence.checked_add(1).ok_or_else(|| {
+        RepositoryError::Validation(format!(
+            "the audit chain cannot advance past seq {sequence}: the sequence number is at its \
+             limit; run verify_chain and see Downgrades in docs/AUDIT.md"
+        ))
+    })
 }
 
 /// Chains the row `id` after the current head. Call inside the transaction
 /// that inserted the row.
 pub(crate) fn seal_row(connection: &Connection, id: i64) -> Result<(), RepositoryError> {
     let head = read_head(connection)?;
-    let sequence = head.seq + 1;
+    let sequence = next_sequence(head.seq)?;
 
     let select = format!(
         "SELECT {} FROM aud_audit_events WHERE id = ?1",
@@ -389,7 +404,7 @@ fn backfill_batch(connection: &Connection) -> Result<bool, RepositoryError> {
         let mut rows = statement.query([cursor_id, through_id])?;
 
         while let Some(row) = rows.next()? {
-            sequence += 1;
+            sequence = next_sequence(sequence)?;
 
             let digest = digest_row(&previous_hash, sequence, row)?;
             sealed.push((
@@ -528,16 +543,26 @@ fn validated_boundary(
         return Err(invalid("it no longer matches its hash"));
     }
 
-    let next_previous: Option<Option<String>> = connection
+    // The first row after the boundary, not the row at `sequence + 1`: a
+    // missing sequence number must stop the purge too, not read as the end of
+    // the chain.
+    let next: Option<(i64, Option<String>)> = connection
         .query_row(
-            "SELECT prev_hash FROM aud_audit_events WHERE chain_seq = ?1",
-            [sequence + 1],
-            |row| row.get(0),
+            "SELECT chain_seq, prev_hash FROM aud_audit_events
+             WHERE chain_seq > ?1 ORDER BY chain_seq ASC LIMIT 1",
+            [sequence],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
 
-    if next_previous.is_some_and(|previous| previous.as_deref() != Some(stored_hash.as_str())) {
-        return Err(invalid("the next row does not continue from it"));
+    if let Some((next_sequence_found, previous)) = next {
+        if sequence.checked_add(1) != Some(next_sequence_found) {
+            return Err(invalid("the next row is not the one after it"));
+        }
+
+        if previous.as_deref() != Some(stored_hash.as_str()) {
+            return Err(invalid("the next row does not continue from it"));
+        }
     }
 
     Ok(ChainHead {
