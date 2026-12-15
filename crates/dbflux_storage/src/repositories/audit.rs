@@ -521,7 +521,7 @@ impl AuditRepository {
     /// Reads no chain column, so a row whose chain metadata is damaged is
     /// still returned; `verify_chain` is what reports it.
     pub fn query(&self, filter: &AuditQueryFilter) -> Result<Vec<AuditEventDto>, RepositoryError> {
-        self.select_events(filter, "", |row| read_event(row))
+        self.select_events(filter, "", read_event)
     }
 
     /// Queries audit events together with their hash-chain columns.
