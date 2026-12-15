@@ -71,7 +71,11 @@ fn render(window: &mut VisualTestContext) {
     }
 }
 
-fn press(window: &mut VisualTestContext, section: &Entity<SshTunnelsSection>, keystroke: &str) {
+fn press(
+    window: &mut VisualTestContext,
+    section: &Entity<SshTunnelsSection>,
+    keystroke: &'static str,
+) {
     window.update(|window, cx| {
         section.update(cx, |section, cx| {
             section.handle_key_event(
