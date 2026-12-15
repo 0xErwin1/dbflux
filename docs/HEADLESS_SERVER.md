@@ -331,3 +331,105 @@ closed for silence, which is only logged.
   number of rows lost is logged. `accept_peers` calls it when it ends by
   itself, and `dbflux-server daemon` calls it in its teardown after a signal,
   once the connections and client sessions have stopped.
+
+## Linking a machine from the desktop
+
+The desktop reaches a daemon's operator socket over SSH. The `dbflux_machine_link`
+crate is the core of that link: the machine records, the pinned host key, the `ssh`
+bridge and one supervised connection per machine. It has no window code; the views
+that show machines in the sidebar come later, from approved designs.
+
+### Machine records
+
+A linked machine is stored in `dbflux.db` (`cfg_linked_machines`) with a display
+name, the SSH destination (user, host and port), an optional identity file, the path
+of the operator socket on the server (`/run/dbflux/operator.sock` by default) and
+the fingerprint the user confirmed. A record holds no key and no secret. Every field
+that reaches the `ssh` command line is validated when it is saved and again when it
+is read: a host or user that `ssh` could read as an option, and a socket path with
+anything but letters, digits, `/`, `.`, `-` and `_`, are refused.
+
+### Enrolling the host key
+
+A machine cannot connect until its host key is pinned, and nothing pins a key
+except the enrollment flow:
+
+1. The desktop fetches the server's `ssh-ed25519` host key with `ssh-keyscan`,
+   which sends no credentials, and shows its fingerprint. Nothing is written.
+2. Compare that fingerprint with the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+   prints on the server, read from the hoster's console or another channel you
+   already trust. Do not read it over an SSH session to that server: it is not
+   pinned yet, so it proves nothing.
+3. Confirm by giving the fingerprint back. Only then is the pin written. A
+   fingerprint that differs from the one shown, one that is not a `SHA256:`
+   fingerprint, and a machine edited after the key was fetched write nothing.
+
+There is no trust on first use: connecting never records a key, and a refusal never
+edits the pin. Only `ssh-ed25519` host keys are accepted.
+
+### Where the pin lives
+
+The pin is an OpenSSH `known_hosts` file with exactly one line, in a private
+directory of the desktop's data directory: mode `0600` in a `0700` directory, owned
+by the user, a regular file and never a symlink. `ssh` reads it through
+`UserKnownHostsFile`. A second copy lives in the desktop's OS keyring: the SHA-256 of
+the file. Before every connection attempt the desktop checks the file's type, mode
+and owner, that its digest equals the keyring copy, and that its key has the
+fingerprint recorded for the machine. A missing keyring entry, an unavailable
+keyring, a digest that differs and a file that does not match the record all refuse
+the connection and show the machine as *pin mismatch*. An attacker who can rewrite
+both the file and the keyring entry is not stopped; this protects against a process
+that can write only the file. On Windows the mode and owner check does not apply.
+
+A server key that changes is a hard stop: the link does not retry. To accept a new
+key, unlink the machine and enroll it again after comparing the new fingerprint.
+Enrollment never replaces an existing pin.
+
+### The ssh command
+
+The bridge runs `ssh -F /dev/null -T` and sets every option explicitly, so nothing
+in the user's SSH configuration or environment changes it:
+
+```
+BatchMode=yes  StrictHostKeyChecking=yes  UserKnownHostsFile=<the pin file>
+GlobalKnownHostsFile=/dev/null  KnownHostsCommand=none  HostKeyAlgorithms=ssh-ed25519
+UpdateHostKeys=no  CheckHostIP=no  VerifyHostKeyDNS=no  HashKnownHosts=no
+ControlMaster=no  ControlPath=none  ProxyCommand=none  ProxyJump=none
+ForwardAgent=no  ForwardX11=no  ClearAllForwardings=yes  PermitLocalCommand=no
+PasswordAuthentication=no  KbdInteractiveAuthentication=no  RequestTTY=no
+ServerAliveInterval=15  ServerAliveCountMax=3  ConnectTimeout=10  LogLevel=ERROR
+HostName, Port and User from the machine record
+```
+
+`ssh` runs with a cleared environment: only `PATH`, `HOME`, `USER`, `LOGNAME`,
+`SSH_AUTH_SOCK` and `XDG_RUNTIME_DIR` pass, so an agent (and a FIDO2 key in it)
+works and an `SSH_ASKPASS` or `LD_PRELOAD` does not. There are no jump hosts:
+OpenSSH applies command-line options to the destination only, never to a jump host,
+so a hop could not be held to the pin. The remote command is
+`dbflux-operator --socket <socket path>`. Give the operator's SSH key on the server
+`restrict,command="…"` so the server decides what runs, whatever the client sends.
+The server-side forwarder that command names is not part of this change.
+
+### One connection, with backoff
+
+Each machine has one long-lived connection. It carries the operator protocol over
+the `ssh` process's stdio: a `hello` naming protocol version 2, then every request
+with the session nonce the server issued and the next number of a sequence that
+starts at 1. A server that speaks another version is refused, not negotiated with;
+frames are capped at 16 MiB and a reply nobody asked for ends the connection. The
+connection never re-authenticates on idle: the desktop sends a cheap read
+(`list_pending_approvals`) every 5 minutes, well inside the daemon's 15-minute idle
+timeout, and drops a connection that does not answer it within 30 seconds.
+
+The state the UI subscribes to is one of:
+
+| State | Meaning |
+|---|---|
+| connecting | Dialing; the attempt number counts tries since the last healthy connection. |
+| connected | Handshake done; the server version and capabilities are known. |
+| unreachable | Not reachable, with the reason (`ssh` failed with its output, the handshake failed, a connection was lost) and when the next attempt starts. |
+| pin mismatch | The pin cannot be trusted or `ssh` refused the server's key. No retry. |
+
+The retry delay doubles from 1 s to 60 s. A connection that lasted 30 s starts the
+schedule over. Text from the server or from `ssh` shown in a state is reduced to
+printable ASCII and truncated.
