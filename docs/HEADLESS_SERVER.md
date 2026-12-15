@@ -254,7 +254,10 @@ was. A copy publishes its store entries and profile row first, then writes its a
 row within the bound, and is undone (entries and row removed, nothing registered)
 when the row cannot be written. A rollback that itself fails says so in the reply,
 names the copied profile's id and what remained, because that copy can come back
-at the next start. The whole copy, its audit row and its rollback run to their end
+at the next start. The same holds when the profile save itself fails and the removal of the
+store entries then fails: the reply says the copy failed and that its secret entries may
+remain under the profile id (remove them from the secret store; `dbflux-server store` has no remove command yet), and an error audit row
+records the failed rollback. The whole copy, its audit row and its rollback run to their end
 even if the connection that asked for it goes away meanwhile.
 
 A copy whose store write was applied but could not be made durable — the store file

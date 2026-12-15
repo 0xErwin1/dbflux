@@ -3,7 +3,10 @@
 
 use secrecy::SecretString;
 
-use crate::operator::profile_copy::{PublishedBatch, copy_failure_message};
+use crate::operator::audit::copy_rollback_failed_event;
+use crate::operator::profile_copy::{
+    Publication, PublishedBatch, copy_failure_message, publish_with,
+};
 use crate::store::{Argon2Params, Passphrase, SecretStoreHandle, Store, StoreError};
 
 const PASSPHRASE: &[u8] = b"a passphrase for the copy tests";
@@ -88,4 +91,91 @@ fn a_copy_whose_cleanup_failed_names_the_residual_profile_and_what_stayed() {
         message.contains("could not be fully undone"),
         "the operator learns the copy may remain: {message}"
     );
+}
+
+fn profile() -> dbflux_core::ConnectionProfile {
+    dbflux_core::ConnectionProfile::new("copied", dbflux_core::DbConfig::default_sqlite())
+}
+
+fn entries() -> Vec<(String, SecretString)> {
+    vec![("password".to_string(), SecretString::from("a-value"))]
+}
+
+#[test]
+fn a_failed_save_whose_rollback_succeeds_reports_only_the_save_error() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let handle = unlocked_store(scratch.path());
+    let profile = profile();
+    let id = profile.id.to_string();
+
+    let failure = publish_with(&handle, &profile, &entries(), || {
+        Err("disk full".to_string())
+    })
+    .expect_err("the save fails");
+
+    assert_eq!(failure.message, "disk full");
+    assert!(failure.cleanup.is_empty(), "{:?}", failure.cleanup);
+    assert!(matches!(
+        handle.get(&id, "password"),
+        Err(StoreError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn a_failed_save_whose_rollback_also_fails_names_the_profile_and_the_residue() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let handle = unlocked_store(scratch.path());
+    let profile = profile();
+    let id = profile.id.to_string();
+    let store_path = handle.path().to_path_buf();
+
+    // The store disappears between the batch and the save, so the removal
+    // that follows the failed save cannot run either.
+    let failure = publish_with(&handle, &profile, &entries(), || {
+        std::fs::remove_file(&store_path).expect("remove the store file");
+        Err("disk full".to_string())
+    })
+    .expect_err("the save fails");
+
+    assert_eq!(failure.message, "disk full");
+    assert_eq!(failure.cleanup.len(), 1, "{:?}", failure.cleanup);
+    let reply = failure.reply(&id);
+    assert!(reply.contains("disk full"), "{reply}");
+    assert!(reply.contains(&id), "{reply}");
+    assert!(reply.contains("secret entries may remain"), "{reply}");
+}
+
+#[test]
+fn a_saved_copy_is_published_and_kept() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let handle = unlocked_store(scratch.path());
+    let profile = profile();
+    let id = profile.id.to_string();
+
+    let outcome = publish_with(&handle, &profile, &entries(), || Ok(())).expect("published");
+
+    assert!(matches!(outcome, Publication::Durable));
+    assert!(handle.get(&id, "password").is_ok());
+}
+
+#[test]
+fn a_failed_rollback_is_recorded_as_a_failure_row_naming_the_profile() {
+    use dbflux_core::observability::types::EventOutcome;
+
+    let event = copy_rollback_failed_event(
+        1000,
+        "src",
+        "new-id",
+        "disk full",
+        &["the store entries: gone".to_string()],
+    );
+
+    assert_eq!(event.outcome, EventOutcome::Failure);
+    assert!(event.summary.contains("new-id"), "{}", event.summary);
+    assert!(
+        event.summary.contains("the store entries: gone"),
+        "{}",
+        event.summary
+    );
+    assert_eq!(event.object_id.as_deref(), Some("new-id"));
 }
