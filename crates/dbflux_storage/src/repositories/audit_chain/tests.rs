@@ -557,6 +557,68 @@ fn concurrent_appenders_produce_one_linear_chain() {
     );
 }
 
+/// Holds the write lock on its own connection for `hold`, past the five
+/// seconds a connection waits on a locked database, then releases it. Returns
+/// once the lock is taken.
+fn hold_write_lock(
+    path: &std::path::Path,
+    hold: std::time::Duration,
+) -> std::thread::JoinHandle<()> {
+    let (locked_sender, locked_receiver) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+
+    let holder = std::thread::spawn(move || {
+        let connection = rusqlite::Connection::open(&path).expect("holder connection");
+        connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("take the write lock");
+        locked_sender.send(()).expect("announce the lock");
+
+        std::thread::sleep(hold);
+
+        connection
+            .execute_batch("COMMIT")
+            .expect("release the lock");
+    });
+
+    locked_receiver.recv().expect("lock taken");
+
+    holder
+}
+
+const LONGER_THAN_THE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7);
+
+#[test]
+fn an_append_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 1);
+    let holder = hold_write_lock(&fixture.path, LONGER_THAN_THE_BUSY_TIMEOUT);
+
+    fixture
+        .repo
+        .append_extended(event(2_000, "waited for the lock"))
+        .expect("the append waits for the lock instead of giving up");
+    holder.join().expect("holder finished");
+
+    let verified = fixture.repo.verify_chain(None).expect("one chain");
+    assert_eq!(verified.verified_rows, 2);
+}
+
+#[test]
+fn a_purge_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 2);
+    let holder = hold_write_lock(&fixture.path, LONGER_THAN_THE_BUSY_TIMEOUT);
+
+    let deleted = fixture
+        .repo
+        .delete_older_than(i64::MAX, 10)
+        .expect("the purge waits for the lock instead of giving up");
+    holder.join().expect("holder finished");
+
+    assert_eq!(deleted, 2);
+}
+
 fn anchor_hash_of(path: &std::path::Path, seq: i64) -> String {
     match query_column_at(
         path,

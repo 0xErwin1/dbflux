@@ -3,8 +3,8 @@
 //! Uses the `aud_audit_events` table from the unified schema.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -428,6 +428,12 @@ impl AuditRepository {
         Self { conn }
     }
 
+    fn locked_connection(&self) -> Result<MutexGuard<'_, Connection>, RepositoryError> {
+        self.conn.lock().map_err(|error| RepositoryError::Sqlite {
+            source: rusqlite::Error::InvalidParameterName(error.to_string()),
+        })
+    }
+
     /// Opens a repository over its own connection to the database at `path`
     /// and creates the `aud_audit_events` table when it does not exist yet.
     ///
@@ -465,11 +471,9 @@ impl AuditRepository {
     ) -> Result<AuditEventDto, RepositoryError> {
         refuse_reserved_action(event.action)?;
 
-        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let mut connection = self.locked_connection()?;
 
-        let id = append_chained(&mut conn, &event)?;
+        let id = retry_while_locked(|| append_chained(&mut connection, &event))?;
 
         Ok(AuditEventDto {
             id,
@@ -516,9 +520,7 @@ impl AuditRepository {
         &self,
         filter: &AuditQueryFilter,
     ) -> Result<Vec<ChainedAuditEventDto>, RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let conn = self.locked_connection()?;
 
         let mut sql = String::from(
             "SELECT id, actor_id, tool_id, decision, reason,
@@ -592,9 +594,7 @@ impl AuditRepository {
     }
 
     pub fn count_filtered(&self, filter: &AuditQueryFilter) -> Result<i64, RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let conn = self.locked_connection()?;
 
         let (where_clause, values) = Self::build_where_clause(filter);
         let sql = format!("SELECT COUNT(*) FROM aud_audit_events{}", where_clause);
@@ -615,13 +615,15 @@ impl AuditRepository {
     ///
     /// The chain anchor moves to the head, so appends continue the chain.
     pub fn clear(&self) -> Result<(), RepositoryError> {
-        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        audit_chain::clear_chain(&tx)?;
-        tx.commit()?;
-        Ok(())
+        let mut connection = self.locked_connection()?;
+
+        retry_while_locked(|| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            audit_chain::clear_chain(&transaction)?;
+            transaction.commit()?;
+            Ok(())
+        })
     }
 
     /// Deletes the oldest audit events older than the given cutoff timestamp.
@@ -639,23 +641,22 @@ impl AuditRepository {
     ///
     /// The number of events deleted.
     pub fn delete_older_than(&self, cutoff_ms: i64, limit: usize) -> Result<i64, RepositoryError> {
-        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let mut connection = self.locked_connection()?;
 
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = audit_chain::purge_prefix(&tx, cutoff_ms, limit)?;
-        tx.commit()?;
+        retry_while_locked(|| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = audit_chain::purge_prefix(&transaction, cutoff_ms, limit)?;
+            transaction.commit()?;
 
-        Ok(deleted)
+            Ok(deleted)
+        })
     }
 
     /// The head of the hash chain: the last row's sequence number and hash,
     /// or the anchor when no row is left.
     pub fn chain_head(&self) -> Result<ChainHead, RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let conn = self.locked_connection()?;
 
         audit_chain::read_head(&conn)
     }
@@ -671,9 +672,7 @@ impl AuditRepository {
         &self,
         expected_head: Option<&ChainHead>,
     ) -> Result<ChainVerification, ChainVerifyError> {
-        let mut conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let mut conn = self.locked_connection()?;
 
         let path = conn
             .path()
@@ -699,9 +698,7 @@ impl AuditRepository {
 
     /// Counts the events whose timestamp is before `cutoff_ms`.
     pub fn count_older_than(&self, cutoff_ms: i64) -> Result<i64, RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let conn = self.locked_connection()?;
 
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM aud_audit_events WHERE created_at_epoch_ms < ?1",
@@ -715,9 +712,7 @@ impl AuditRepository {
     /// This method lives on the audit repository because both tables share the
     /// same `dbflux.db` connection pool, so no additional connection is needed.
     pub fn update_log_capture_min_level(&self, level: &str) -> Result<(), RepositoryError> {
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let conn = self.locked_connection()?;
 
         conn.execute(
             "UPDATE cfg_audit_settings SET log_capture_min_level = ?1, updated_at = datetime('now') WHERE id = 1",
@@ -812,19 +807,44 @@ pub fn refuse_reserved_action(action: Option<&str>) -> Result<(), RepositoryErro
 /// Inserts the event and chains it after the head in one immediate
 /// transaction, so concurrent writers serialize instead of forking the chain.
 fn append_chained(
-    conn: &mut Connection,
+    connection: &mut Connection,
     event: &AppendAuditEventExtended<'_>,
 ) -> Result<i64, RepositoryError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    audit_chain::prepare_append(&tx)?;
+    audit_chain::prepare_append(&transaction)?;
 
-    let id = insert_event(&tx, event)?;
+    let id = insert_event(&transaction, event)?;
 
-    audit_chain::seal_row(&tx, id)?;
-    tx.commit()?;
+    audit_chain::seal_row(&transaction, id)?;
+    transaction.commit()?;
 
     Ok(id)
+}
+
+/// How long an audit write keeps retrying a locked database. A connection's
+/// own busy timeout gives up after five seconds, which a burst of writers or a
+/// long write in another process can outlast; an audit row that is dropped
+/// then is lost for good, so the write retries until this deadline.
+const WRITE_LOCK_DEADLINE: Duration = Duration::from_secs(60);
+
+const WRITE_LOCK_RETRY_PAUSE: Duration = Duration::from_millis(25);
+
+/// Runs `attempt` again while the database is locked by another connection.
+/// An attempt that fails leaves no transaction behind, so it is safe to rerun.
+fn retry_while_locked<T>(
+    mut attempt: impl FnMut() -> Result<T, RepositoryError>,
+) -> Result<T, RepositoryError> {
+    let started = Instant::now();
+
+    loop {
+        match attempt() {
+            Err(error) if error.is_lock_contention() && started.elapsed() < WRITE_LOCK_DEADLINE => {
+                std::thread::sleep(WRITE_LOCK_RETRY_PAUSE);
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 /// Inserts the event without chain columns and returns its id. Callers seal
@@ -934,9 +954,7 @@ impl AuditRepository {
             )));
         }
 
-        let conn = self.conn.lock().map_err(|e| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(e.to_string()),
-        })?;
+        let conn = self.locked_connection()?;
 
         // group_col is a fixed identifier from the enum — not user input.
         let group_col = params.group_by.column();

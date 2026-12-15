@@ -50,6 +50,21 @@ pub enum RepositoryError {
     Serialization { source: serde_json::Error },
 }
 
+impl RepositoryError {
+    /// Whether another connection held the database lock for longer than this
+    /// connection's busy timeout.
+    pub(crate) fn is_lock_contention(&self) -> bool {
+        matches!(
+            self,
+            RepositoryError::Sqlite { source }
+                if matches!(
+                    source.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                )
+        )
+    }
+}
+
 impl From<rusqlite::Error> for RepositoryError {
     fn from(source: rusqlite::Error) -> Self {
         RepositoryError::Sqlite { source }
