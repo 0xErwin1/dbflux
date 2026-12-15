@@ -1654,6 +1654,9 @@ impl CodeDocument {
         self.editor
             .input_state
             .update(cx, |state, cx| state.set_value(&selected.sql, window, cx));
+        // `set_value` emits no `Change`, so the statement gutter is refreshed
+        // here rather than by the edit handler.
+        self.refresh_statements(cx);
 
         if let Some(name) = selected.name {
             self.title = name;
