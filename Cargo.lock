@@ -3834,6 +3834,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbflux_machine_link"
+version = "0.13.0-dev.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "dbflux_core",
+ "dbflux_ipc",
+ "dbflux_ssh",
+ "dbflux_storage",
+ "hex",
+ "log",
+ "secrecy",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "dbflux_mcp"
 version = "0.13.0-dev.0"
 dependencies = [

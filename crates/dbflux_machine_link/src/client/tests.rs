@@ -1,0 +1,196 @@
+use std::time::Duration;
+
+use dbflux_ipc::daemon_socket::{ALL_CAPABILITIES, OperatorOp, OperatorReply};
+
+use super::*;
+use crate::fake_server::{Script, spawn};
+
+async fn connect(
+    script: Script,
+) -> (
+    Result<(OperatorClient, ServerHello), ClientError>,
+    Arc<crate::fake_server::ServerLog>,
+) {
+    let (stream, log) = spawn(script);
+    let (reader, writer) = tokio::io::split(stream);
+    let result = OperatorClient::connect(reader, writer, &ClientConfig::default()).await;
+    (result, log)
+}
+
+fn connected(
+    result: Result<(OperatorClient, ServerHello), ClientError>,
+) -> (OperatorClient, ServerHello) {
+    match result {
+        Ok(pair) => pair,
+        Err(error) => panic!("the handshake should succeed: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn the_hello_names_the_version_and_carries_no_sequence_or_nonce() {
+    let (result, log) = connect(Script::Normal).await;
+    let (_client, hello) = connected(result);
+
+    assert_eq!(hello.server_version, "9.9.9-test");
+    assert_eq!(hello.capabilities, ALL_CAPABILITIES.to_vec());
+    let requests = log.requests();
+    let first = requests.first().expect("the hello was sent");
+    assert_eq!(first.sequence, None);
+    assert_eq!(first.session_nonce, None);
+    match &first.op {
+        OperatorOp::Hello {
+            protocol_version,
+            client_name,
+            capabilities,
+        } => {
+            assert_eq!(*protocol_version, OPERATOR_PROTOCOL_VERSION);
+            assert!(client_name.starts_with("dbflux-desktop/"));
+            assert_eq!(capabilities, &ALL_CAPABILITIES.to_vec());
+        }
+        other => panic!("the first frame is not a hello: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn requests_carry_the_session_nonce_and_a_monotonic_sequence() {
+    let (result, log) = connect(Script::Normal).await;
+    let (client, _) = connected(result);
+
+    for _ in 0..3 {
+        let reply = client
+            .request(OperatorOp::ListProfiles)
+            .await
+            .expect("reply");
+        assert!(matches!(reply, OperatorReply::Profiles { .. }));
+    }
+
+    let requests = log.requests();
+    let sequences: Vec<Option<u64>> = requests.iter().skip(1).map(|r| r.sequence).collect();
+    assert_eq!(sequences, [Some(1), Some(2), Some(3)]);
+    assert!(
+        requests
+            .iter()
+            .skip(1)
+            .all(|request| request.session_nonce.as_deref() == Some("fake-nonce-1"))
+    );
+    assert_eq!(
+        log.violations(),
+        Vec::new(),
+        "the daemon's handshake accepted every frame"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_requests_get_their_own_replies_even_out_of_order() {
+    let (result, log) = connect(Script::ReverseTwo).await;
+    let (client, _) = connected(result);
+
+    let (profiles, approvals) = tokio::join!(
+        client.request(OperatorOp::ListProfiles),
+        client.request(OperatorOp::ListPendingApprovals),
+    );
+
+    assert!(
+        matches!(profiles, Ok(OperatorReply::Profiles { .. })),
+        "{profiles:?}"
+    );
+    assert!(
+        matches!(approvals, Ok(OperatorReply::PendingApprovals { .. })),
+        "{approvals:?}"
+    );
+    assert_eq!(log.violations(), Vec::new());
+}
+
+#[tokio::test]
+async fn another_protocol_version_is_refused_not_negotiated() {
+    for version in [1, 3] {
+        let (result, _log) = connect(Script::WrongVersion(version)).await;
+
+        let error = result.err().expect("refused");
+
+        assert_eq!(error, ClientError::VersionMismatch { server: version });
+    }
+}
+
+#[tokio::test]
+async fn an_error_reply_to_the_hello_is_a_refusal() {
+    let (result, _log) = connect(Script::RefuseHello).await;
+
+    let error = result.err().expect("refused");
+
+    assert_eq!(
+        error,
+        ClientError::Refused {
+            code: "version_mismatch".to_string(),
+            message: "no".to_string()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_nonce_that_is_not_a_printable_token_is_refused() {
+    let (result, _log) = connect(Script::BadNonce).await;
+
+    let error = result.err().expect("refused");
+
+    assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_the_hello_times_out() {
+    let (stream, _log) = spawn(Script::Silent);
+    let (reader, writer) = tokio::io::split(stream);
+    let config = ClientConfig {
+        hello_timeout: Duration::from_secs(5),
+        ..ClientConfig::default()
+    };
+
+    let error = OperatorClient::connect(reader, writer, &config)
+        .await
+        .err()
+        .expect("times out");
+
+    assert_eq!(error, ClientError::HelloTimeout);
+}
+
+#[tokio::test]
+async fn a_server_that_hangs_up_ends_the_connection_and_fails_requests() {
+    let (result, _log) = connect(Script::DropAfterHello).await;
+    let (client, _) = connected(result);
+
+    let reason = client.closed().await;
+
+    assert_eq!(reason, "the server closed the connection");
+    assert!(client.is_closed());
+    let error = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect_err("closed");
+    assert_eq!(error, ClientError::Closed(reason));
+}
+
+#[tokio::test]
+async fn a_frame_that_is_not_json_closes_the_connection() {
+    let (result, _log) = connect(Script::GarbageAfterHello).await;
+    let (client, _) = connected(result);
+
+    let reason = client.closed().await;
+
+    assert_eq!(reason, "the server sent a frame that is not a valid reply");
+}
+
+#[tokio::test]
+async fn a_reply_nobody_asked_for_closes_the_connection() {
+    let (result, _log) = connect(Script::UnknownReply).await;
+    let (client, _) = connected(result);
+
+    let reason = client.closed().await;
+
+    assert_eq!(reason, "the server sent a reply nobody asked for");
+}
+
+#[test]
+fn text_from_the_server_is_reduced_to_printable_ascii() {
+    assert_eq!(printable("ok\u{1b}[31m\nred\u{202e}", 64), "ok?[31m?red?");
+    assert_eq!(printable(&"x".repeat(500), 10), "xxxxxxxxxx");
+}

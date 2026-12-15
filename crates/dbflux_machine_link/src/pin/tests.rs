@@ -1,0 +1,279 @@
+#![cfg(unix)]
+
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+use super::*;
+use crate::host_key::blob_for_tests;
+use crate::test_support::{FakeKeyring, sample_machine};
+
+fn key(byte: u8) -> HostKey {
+    HostKey::from_base64(&blob_for_tests([byte; 32])).expect("valid key")
+}
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    store: PinStore,
+    keyring: Arc<FakeKeyring>,
+    machine: MachineRecord,
+}
+
+/// A machine whose pin for `key(1)` was written by the store.
+fn pinned() -> Fixture {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let keyring = FakeKeyring::new();
+    let store = PinStore::new(directory.path().join("pins"), keyring.clone());
+    let machine = sample_machine();
+    store.write(&machine, &key(1)).expect("write the pin");
+    let machine = machine.with_pin(key(1).fingerprint());
+    Fixture {
+        _directory: directory,
+        store,
+        keyring,
+        machine,
+    }
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
+}
+
+#[test]
+fn a_written_pin_is_private_and_verifies() {
+    let fixture = pinned();
+
+    let path = fixture.store.verify(&fixture.machine).expect("verifies");
+
+    assert_eq!(mode_of(&path), 0o600);
+    assert_eq!(mode_of(path.parent().expect("directory")), 0o700);
+    let contents = fs::read_to_string(&path).expect("read");
+    assert_eq!(
+        contents,
+        format!("vps.example.com ssh-ed25519 {}\n", key(1).to_base64())
+    );
+}
+
+#[test]
+fn the_keyring_holds_the_digest_of_the_file() {
+    let fixture = pinned();
+    let path = fixture.store.pin_path(fixture.machine.id());
+
+    let stored = fixture
+        .keyring
+        .entry("machine-link-pin:machine-1")
+        .expect("integrity copy");
+
+    assert_eq!(stored, digest_of(&fs::read(path).expect("read")));
+}
+
+#[test]
+fn a_file_changed_behind_the_keyring_refuses_to_connect() {
+    let fixture = pinned();
+    let path = fixture.store.pin_path(fixture.machine.id());
+    let attacker_line = format!("vps.example.com ssh-ed25519 {}\n", key(9).to_base64());
+    fs::write(&path, attacker_line).expect("tamper");
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert_eq!(problem, PinProblem::KeyringMismatch);
+}
+
+#[test]
+fn a_keyring_copy_changed_behind_the_file_refuses_to_connect() {
+    let fixture = pinned();
+    fixture
+        .keyring
+        .overwrite("machine-link-pin:machine-1", "0000");
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert_eq!(problem, PinProblem::KeyringMismatch);
+}
+
+#[test]
+fn a_missing_keyring_copy_refuses_to_connect() {
+    let fixture = pinned();
+    fixture.keyring.remove("machine-link-pin:machine-1");
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert_eq!(problem, PinProblem::KeyringEntryMissing);
+}
+
+#[test]
+fn an_unavailable_keyring_refuses_to_connect() {
+    let fixture = pinned();
+    fixture.keyring.set_unavailable(true);
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert_eq!(problem, PinProblem::KeyringUnavailable);
+}
+
+#[test]
+fn a_pin_file_that_others_can_read_is_refused() {
+    let fixture = pinned();
+    let path = fixture.store.pin_path(fixture.machine.id());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert!(
+        matches!(problem, PinProblem::FileInsecure(_)),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn a_pin_directory_that_others_can_enter_is_refused() {
+    let fixture = pinned();
+    let directory = fixture
+        .store
+        .pin_path(fixture.machine.id())
+        .parent()
+        .expect("directory")
+        .to_path_buf();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert!(
+        matches!(problem, PinProblem::FileInsecure(_)),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn a_symlinked_pin_file_is_refused() {
+    let fixture = pinned();
+    let path = fixture.store.pin_path(fixture.machine.id());
+    let real = path.with_extension("real");
+    fs::rename(&path, &real).expect("move");
+    symlink(&real, &path).expect("symlink");
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert!(
+        matches!(problem, PinProblem::FileInsecure(_)),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn a_machine_without_a_pin_file_is_not_enrolled() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = PinStore::new(directory.path().join("pins"), FakeKeyring::new());
+
+    let problem = store.verify(&sample_machine()).expect_err("refused");
+
+    assert_eq!(problem, PinProblem::NotEnrolled);
+}
+
+#[test]
+fn a_pin_for_another_key_than_the_recorded_fingerprint_is_refused() {
+    let fixture = pinned();
+    let machine = fixture.machine.clone().with_pin(key(2).fingerprint());
+
+    let problem = fixture.store.verify(&machine).expect_err("refused");
+
+    assert_eq!(problem, PinProblem::RecordDisagrees);
+}
+
+#[test]
+fn a_pin_file_with_two_keys_is_malformed() {
+    let fixture = pinned();
+    let path = fixture.store.pin_path(fixture.machine.id());
+    let two = format!(
+        "vps.example.com ssh-ed25519 {}\nvps.example.com ssh-ed25519 {}\n",
+        key(1).to_base64(),
+        key(2).to_base64()
+    );
+    fs::write(&path, &two).expect("write");
+    fixture
+        .keyring
+        .overwrite("machine-link-pin:machine-1", &digest_of(two.as_bytes()));
+
+    let problem = fixture.store.verify(&fixture.machine).expect_err("refused");
+
+    assert!(
+        matches!(problem, PinProblem::FileMalformed(_)),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn writing_without_a_keyring_leaves_no_file() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let keyring = FakeKeyring::new();
+    keyring.set_unavailable(true);
+    let store = PinStore::new(directory.path().join("pins"), keyring);
+    let machine = sample_machine();
+
+    let error = store.write(&machine, &key(1)).expect_err("refused");
+
+    assert_eq!(error, PinWriteError::KeyringUnavailable);
+    assert!(!store.pin_path(machine.id()).exists());
+}
+
+#[test]
+fn a_keyring_that_refuses_the_copy_leaves_no_file() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let keyring = FakeKeyring::new();
+    keyring.set_refuse_writes(true);
+    let store = PinStore::new(directory.path().join("pins"), keyring.clone());
+    let machine = sample_machine();
+
+    let error = store.write(&machine, &key(1)).expect_err("refused");
+
+    assert!(matches!(error, PinWriteError::Keyring(_)), "{error:?}");
+    assert!(!store.pin_path(machine.id()).exists());
+    assert_eq!(keyring.len(), 0);
+}
+
+#[test]
+fn an_existing_pin_is_never_replaced() {
+    let fixture = pinned();
+    let path = fixture.store.pin_path(fixture.machine.id());
+    let before = fs::read(&path).expect("read");
+
+    let error = fixture
+        .store
+        .write(&fixture.machine, &key(2))
+        .expect_err("refused");
+
+    assert_eq!(error, PinWriteError::Exists);
+    assert_eq!(fs::read(&path).expect("read"), before);
+}
+
+#[test]
+fn removing_a_pin_drops_the_file_and_the_keyring_copy() {
+    let fixture = pinned();
+
+    fixture.store.remove("machine-1").expect("remove");
+
+    assert!(!fixture.store.pin_path("machine-1").exists());
+    assert_eq!(fixture.keyring.entry("machine-link-pin:machine-1"), None);
+    fixture
+        .store
+        .remove("machine-1")
+        .expect("removing twice is fine");
+}
+
+#[test]
+fn a_non_default_port_pins_under_the_bracketed_pattern() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = PinStore::new(directory.path().join("pins"), FakeKeyring::new());
+    let mut fields = crate::test_support::sample_fields();
+    fields.port = 2222;
+    let machine = MachineRecord::restore(
+        "machine-2".to_string(),
+        fields,
+        None,
+        crate::record::EnrollmentState::Unenrolled,
+    )
+    .expect("valid");
+
+    store.write(&machine, &key(3)).expect("write");
+
+    let contents = fs::read_to_string(store.pin_path("machine-2")).expect("read");
+    assert!(contents.starts_with("[vps.example.com]:2222 ssh-ed25519 "));
+}

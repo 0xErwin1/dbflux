@@ -1,0 +1,36 @@
+[package]
+name = "dbflux_machine_link"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description = "The desktop side of a linked machine: SSH bridge, pin store, enrollment and one supervised operator connection"
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+dbflux_core.workspace = true
+dbflux_ipc.workspace = true
+dbflux_ssh.workspace = true
+dbflux_storage.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+hex.workspace = true
+log.workspace = true
+secrecy = { workspace = true }
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+uuid.workspace = true
+zeroize = "1.8"
+
+[dev-dependencies]
+dbflux_storage = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

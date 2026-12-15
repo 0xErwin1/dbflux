@@ -1,0 +1,413 @@
+//! The desktop end of the operator protocol, over any byte stream.
+//!
+//! The wire types are the daemon's own: [`OperatorRequest`], [`OperatorReply`]
+//! and the rest come from `dbflux_ipc::daemon_socket`, so the two ends cannot
+//! drift. This module adds only what a client owns:
+//!
+//! - **Handshake.** One `hello` naming [`OPERATOR_PROTOCOL_VERSION`]; the
+//!   reply must be a hello for the same version. A different version is
+//!   refused, never negotiated down (M11).
+//! - **Replay protection.** After the hello, every request carries the
+//!   session nonce the hello reply issued and the next number of a monotonic
+//!   sequence from 1 (C11). Both are assigned under the same lock that writes
+//!   the frame, so the order on the wire is the order of the numbers.
+//! - **Untrusted peer.** The server may be compromised (M11): frames are
+//!   capped at [`MAX_FRAME_BYTES`], parsed strictly, and a reply that does not
+//!   answer a pending request closes the connection.
+//! - **Many requests at once.** Replies are matched by id, so a slow statement
+//!   does not hold up a fast read.
+
+mod frame;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use dbflux_ipc::daemon_socket::{
+    ALL_CAPABILITIES, MAX_FRAME_BYTES, OPERATOR_PROTOCOL_VERSION, OperatorCapability, OperatorOp,
+    OperatorReply, OperatorRequest, OperatorResponse,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
+use self::frame::{FrameError, FrameReader};
+
+/// The id of the hello request; the reply must echo it.
+const HELLO_ID: u64 = 1;
+const MAX_SERVER_VERSION_CHARS: usize = 64;
+const MAX_NONCE_CHARS: usize = 128;
+
+/// Why a request or the handshake failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientError {
+    Io(String),
+    /// The server broke the protocol: bad JSON, a reply nobody asked for, a
+    /// frame over the cap, a hello that is not a hello.
+    Protocol(String),
+    /// The server speaks another protocol version.
+    VersionMismatch {
+        server: u32,
+    },
+    /// The server answered the hello with an error.
+    Refused {
+        code: String,
+        message: String,
+    },
+    /// The server did not answer the hello in time.
+    HelloTimeout,
+    /// The connection is closed, and why.
+    Closed(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(reason) => write!(formatter, "operator connection I/O error: {reason}"),
+            Self::Protocol(reason) => write!(formatter, "operator protocol violation: {reason}"),
+            Self::VersionMismatch { server } => write!(
+                formatter,
+                "the server speaks operator protocol version {server}, this desktop speaks {OPERATOR_PROTOCOL_VERSION}; update the older side"
+            ),
+            Self::Refused { code, message } => {
+                write!(
+                    formatter,
+                    "the server refused the hello ({code}): {message}"
+                )
+            }
+            Self::HelloTimeout => write!(formatter, "the server did not answer the hello in time"),
+            Self::Closed(reason) => {
+                write!(formatter, "the operator connection is closed: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// What the daemon said about itself in the handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerHello {
+    pub server_version: String,
+    pub capabilities: Vec<OperatorCapability>,
+}
+
+/// How the client introduces itself.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub client_name: String,
+    pub hello_timeout: Duration,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            client_name: format!("dbflux-desktop/{}", env!("CARGO_PKG_VERSION")),
+            hello_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+type Pending = HashMap<u64, oneshot::Sender<OperatorReply>>;
+
+struct Writer {
+    sink: Box<dyn AsyncWrite + Send + Unpin>,
+    next_id: u64,
+    next_sequence: u64,
+}
+
+struct Shared {
+    writer: tokio::sync::Mutex<Writer>,
+    pending: Mutex<Pending>,
+    closed: watch::Sender<Option<String>>,
+    nonce: String,
+}
+
+impl Shared {
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records why the connection ended (the first reason wins) and fails
+    /// every request still waiting.
+    fn close(&self, reason: String) {
+        self.closed.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+        self.pending().clear();
+    }
+
+    fn closed_reason(&self) -> Option<String> {
+        self.closed.borrow().clone()
+    }
+}
+
+/// One handshaken operator connection.
+pub struct OperatorClient {
+    shared: Arc<Shared>,
+    reader_task: JoinHandle<()>,
+}
+
+impl Drop for OperatorClient {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+impl OperatorClient {
+    /// Performs the handshake over `reader` and `writer` and starts reading
+    /// replies.
+    pub async fn connect<R, W>(
+        reader: R,
+        writer: W,
+        config: &ClientConfig,
+    ) -> Result<(Self, ServerHello), ClientError>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let mut sink: Box<dyn AsyncWrite + Send + Unpin> = Box::new(writer);
+        let mut frames = FrameReader::new(reader, MAX_FRAME_BYTES);
+
+        send_hello(&mut sink, config).await?;
+        let reply = tokio::time::timeout(config.hello_timeout, frames.next_frame())
+            .await
+            .map_err(|_| ClientError::HelloTimeout)?;
+        let hello_frame = match reply {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                return Err(ClientError::Io(
+                    "the server closed the connection before answering the hello".to_string(),
+                ));
+            }
+            Err(error) => return Err(frame_error(error)),
+        };
+        let (nonce, hello) = parse_hello_reply(&hello_frame)?;
+
+        let (closed, _) = watch::channel(None);
+        let shared = Arc::new(Shared {
+            writer: tokio::sync::Mutex::new(Writer {
+                sink,
+                next_id: HELLO_ID + 1,
+                next_sequence: 1,
+            }),
+            pending: Mutex::new(HashMap::new()),
+            closed,
+            nonce,
+        });
+        let reader_task = tokio::spawn(read_replies(frames, shared.clone()));
+        Ok((
+            Self {
+                shared,
+                reader_task,
+            },
+            hello,
+        ))
+    }
+
+    /// Sends one request and waits for its reply. An error reply from the
+    /// server is a reply like any other: the caller reads its code.
+    pub async fn request(&self, op: OperatorOp) -> Result<OperatorReply, ClientError> {
+        if let Some(reason) = self.shared.closed_reason() {
+            return Err(ClientError::Closed(reason));
+        }
+
+        let (sender, receiver) = oneshot::channel();
+        let id = self.send(op, sender).await?;
+        match receiver.await {
+            Ok(reply) => Ok(reply),
+            Err(_) => {
+                self.shared.pending().remove(&id);
+                Err(ClientError::Closed(
+                    self.shared
+                        .closed_reason()
+                        .unwrap_or_else(|| "the connection ended".to_string()),
+                ))
+            }
+        }
+    }
+
+    async fn send(
+        &self,
+        op: OperatorOp,
+        sender: oneshot::Sender<OperatorReply>,
+    ) -> Result<u64, ClientError> {
+        let mut writer = self.shared.writer.lock().await;
+        let id = writer.next_id;
+        let sequence = writer.next_sequence;
+        writer.next_id = writer.next_id.saturating_add(1);
+        writer.next_sequence = writer.next_sequence.saturating_add(1);
+
+        let request = OperatorRequest {
+            id,
+            sequence: Some(sequence),
+            session_nonce: Some(self.shared.nonce.clone()),
+            op,
+        };
+        let frame = encode_frame(&request)?;
+
+        self.shared.pending().insert(id, sender);
+        let written = async {
+            writer.sink.write_all(&frame).await?;
+            writer.sink.flush().await
+        }
+        .await;
+        if let Err(error) = written {
+            self.shared.pending().remove(&id);
+            let reason = format!("writing a request failed: {error}");
+            self.shared.close(reason.clone());
+            return Err(ClientError::Io(reason));
+        }
+        Ok(id)
+    }
+
+    /// Resolves with the reason once the connection has ended.
+    pub async fn closed(&self) -> String {
+        let mut receiver = self.shared.closed.subscribe();
+        match receiver.wait_for(Option::is_some).await {
+            Ok(reason) => reason.clone().unwrap_or_default(),
+            Err(_) => "the connection ended".to_string(),
+        }
+    }
+
+    /// Whether the connection has ended.
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed_reason().is_some()
+    }
+}
+
+fn encode_frame(request: &OperatorRequest) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    // Requests can carry the store passphrase or copied secrets, so the bytes
+    // are zeroized once written.
+    let mut bytes = Zeroizing::new(
+        serde_json::to_vec(request).map_err(|error| ClientError::Protocol(error.to_string()))?,
+    );
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+async fn send_hello(
+    sink: &mut Box<dyn AsyncWrite + Send + Unpin>,
+    config: &ClientConfig,
+) -> Result<(), ClientError> {
+    let hello = OperatorRequest {
+        id: HELLO_ID,
+        sequence: None,
+        session_nonce: None,
+        op: OperatorOp::Hello {
+            protocol_version: OPERATOR_PROTOCOL_VERSION,
+            client_name: config.client_name.clone(),
+            capabilities: ALL_CAPABILITIES.to_vec(),
+        },
+    };
+    let frame = encode_frame(&hello)?;
+    sink.write_all(&frame)
+        .await
+        .map_err(|error| ClientError::Io(error.to_string()))?;
+    sink.flush()
+        .await
+        .map_err(|error| ClientError::Io(error.to_string()))
+}
+
+fn frame_error(error: FrameError) -> ClientError {
+    match error {
+        FrameError::TooLong => ClientError::Protocol("a frame exceeded the byte cap".to_string()),
+        FrameError::Truncated => ClientError::Io("the stream ended inside a frame".to_string()),
+        FrameError::Io(error) => ClientError::Io(error.to_string()),
+    }
+}
+
+fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError> {
+    let response: OperatorResponse = serde_json::from_slice(frame)
+        .map_err(|_| ClientError::Protocol("the hello reply is not valid".to_string()))?;
+    if response.id != HELLO_ID {
+        return Err(ClientError::Protocol(
+            "the hello reply answers another request".to_string(),
+        ));
+    }
+    match response.reply {
+        OperatorReply::Hello {
+            protocol_version,
+            server_version,
+            session_nonce,
+            capabilities,
+        } => {
+            if protocol_version != OPERATOR_PROTOCOL_VERSION {
+                return Err(ClientError::VersionMismatch {
+                    server: protocol_version,
+                });
+            }
+            if session_nonce.is_empty()
+                || session_nonce.chars().count() > MAX_NONCE_CHARS
+                || !session_nonce.chars().all(|c| c.is_ascii_graphic())
+            {
+                return Err(ClientError::Protocol(
+                    "the session nonce is not a short printable token".to_string(),
+                ));
+            }
+            Ok((
+                session_nonce,
+                ServerHello {
+                    server_version: printable(&server_version, MAX_SERVER_VERSION_CHARS),
+                    capabilities,
+                },
+            ))
+        }
+        OperatorReply::Error { code, message } => Err(ClientError::Refused {
+            code: printable(&code, 64),
+            message: printable(&message, 200),
+        }),
+        _ => Err(ClientError::Protocol(
+            "the first reply is not a hello".to_string(),
+        )),
+    }
+}
+
+/// Text from the server, safe to put in a state the UI shows: printable ASCII
+/// only, so a server cannot smuggle terminal escapes or bidi controls.
+pub(crate) fn printable(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(max_chars)
+        .collect()
+}
+
+async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: Arc<Shared>) {
+    let reason = loop {
+        let frame = match frames.next_frame().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break "the server closed the connection".to_string(),
+            Err(error) => break frame_error(error).to_string(),
+        };
+        let response: OperatorResponse = match serde_json::from_slice(&frame) {
+            Ok(response) => response,
+            Err(_) => break "the server sent a frame that is not a valid reply".to_string(),
+        };
+        let waiting = shared.pending().remove(&response.id);
+        match waiting {
+            Some(sender) => {
+                if sender.send(response.reply).is_err() {
+                    log::debug!("a reply arrived for a request nobody waits for any more");
+                }
+            }
+            None => break "the server sent a reply nobody asked for".to_string(),
+        }
+    };
+    shared.close(reason);
+}
+
+#[cfg(test)]
+mod tests;

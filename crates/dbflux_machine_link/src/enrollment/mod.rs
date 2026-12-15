@@ -1,0 +1,314 @@
+//! Fingerprint enrollment: the only way a pin comes to exist (C10, C11).
+//!
+//! First contact has no trust anchor yet, so the flow never connects with
+//! credentials and never decides anything itself:
+//!
+//! 1. [`MachineLinks::begin_enrollment`](crate::MachineLinks::begin_enrollment)
+//!    asks the server for its `ssh-ed25519` host key with `ssh-keyscan`, which
+//!    sends no credentials, and returns a [`PendingEnrollment`] that holds the
+//!    key and shows its fingerprint. Nothing is written.
+//! 2. The user compares that fingerprint out of band with the one the server's
+//!    operator reads on the hoster console or another channel they trust (C11),
+//!    never over an SSH session that is not pinned yet.
+//! 3. Only [`PendingEnrollment::confirm`], given the fingerprint the user
+//!    accepted, writes the pin. A fingerprint that differs from the one shown,
+//!    a dropped `PendingEnrollment`, a failed scan and a machine edited in
+//!    between all leave the disk, the keyring and the database as they were.
+//!
+//! There is no trust-on-first-use anywhere: no code path pins what it merely
+//! saw.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dbflux_ssh::parse_host_key_pin;
+use tokio::io::AsyncReadExt as _;
+use tokio::process::Command;
+
+use crate::host_key::{HOST_KEY_ALGORITHM, HostKey};
+use crate::pin::{PinStore, PinWriteError};
+use crate::record::{EnrollmentState, MachineRecord, MachineStore, StoreError};
+
+const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
+/// A scan prints one short line per key; anything near this is not one.
+const MAX_SCAN_OUTPUT: u64 = 64 * 1024;
+
+/// Why a host key could not be fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanError {
+    /// `ssh-keyscan` could not be started.
+    Spawn(String),
+    /// The server did not answer in time.
+    TimedOut,
+    /// The server offered no `ssh-ed25519` key.
+    NoEd25519Key,
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn(reason) => write!(formatter, "could not run ssh-keyscan: {reason}"),
+            Self::TimedOut => write!(formatter, "the server did not present a host key in time"),
+            Self::NoEd25519Key => write!(
+                formatter,
+                "the server presented no ssh-ed25519 host key, the only type the link accepts"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+/// Fetches the host key a server presents. The key is unauthenticated: it is
+/// shown to the user, never trusted.
+#[async_trait]
+pub trait HostKeyScanner: Send + Sync {
+    async fn scan(&self, host: &str, port: u16) -> Result<HostKey, ScanError>;
+}
+
+/// The production scanner: `ssh-keyscan -t ed25519`.
+pub struct KeyscanProcess {
+    program: PathBuf,
+}
+
+impl KeyscanProcess {
+    pub fn new() -> Self {
+        Self {
+            program: PathBuf::from("ssh-keyscan"),
+        }
+    }
+}
+
+impl Default for KeyscanProcess {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl HostKeyScanner for KeyscanProcess {
+    async fn scan(&self, host: &str, port: u16) -> Result<HostKey, ScanError> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(["-T", "10", "-t", "ed25519", "-p"])
+            .arg(port.to_string())
+            .arg("--")
+            .arg(host)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|error| ScanError::Spawn(error.to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ScanError::Spawn("no stdout".to_string()))?;
+
+        let mut output = Vec::new();
+        let read = tokio::time::timeout(
+            SCAN_TIMEOUT,
+            stdout.take(MAX_SCAN_OUTPUT).read_to_end(&mut output),
+        )
+        .await;
+        match read {
+            Err(_) => return Err(ScanError::TimedOut),
+            Ok(Err(error)) => return Err(ScanError::Spawn(error.to_string())),
+            Ok(Ok(_)) => {}
+        }
+        if let Err(error) = child.wait().await {
+            log::debug!("ssh-keyscan did not report an exit status: {error}");
+        }
+
+        parse_keyscan_output(&String::from_utf8_lossy(&output))
+    }
+}
+
+/// Finds the `ssh-ed25519` key in `ssh-keyscan` output: lines of
+/// `host algorithm key`, with `#` comment lines the tool prints.
+pub(crate) fn parse_keyscan_output(output: &str) -> Result<HostKey, ScanError> {
+    for line in output.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(_host), Some(algorithm), Some(encoded)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if algorithm != HOST_KEY_ALGORITHM {
+            continue;
+        }
+        if let Ok(key) = HostKey::from_base64(encoded) {
+            return Ok(key);
+        }
+    }
+    Err(ScanError::NoEd25519Key)
+}
+
+/// Why an enrollment did not complete. Every variant leaves the pin, the
+/// keyring and the database untouched, except [`Self::Store`] and
+/// [`Self::Pin`] after a partial write, which are rolled back first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnrollmentError {
+    UnknownMachine,
+    /// The machine already has a pin; rotating a key is unlink and enroll.
+    AlreadyEnrolled,
+    Scan(ScanError),
+    /// The fingerprint the user confirmed is not the one that was presented.
+    NotConfirmed(&'static str),
+    /// The machine changed between the scan and the confirmation, so the
+    /// fingerprint shown may belong to another destination.
+    Stale,
+    Pin(PinWriteError),
+    Store(StoreError),
+}
+
+impl fmt::Display for EnrollmentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownMachine => write!(formatter, "the machine does not exist"),
+            Self::AlreadyEnrolled => write!(
+                formatter,
+                "the machine already has a pinned host key; unlink it and enroll again to rotate it"
+            ),
+            Self::Scan(error) => write!(formatter, "{error}"),
+            Self::NotConfirmed(reason) => {
+                write!(formatter, "the fingerprint was not confirmed: {reason}")
+            }
+            Self::Stale => write!(
+                formatter,
+                "the machine was edited after its fingerprint was fetched; start the enrollment again"
+            ),
+            Self::Pin(error) => write!(formatter, "{error}"),
+            Self::Store(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for EnrollmentError {}
+
+/// A host key fetched from a machine and waiting for the user's decision.
+///
+/// Dropping it writes nothing.
+pub struct PendingEnrollment {
+    machine: MachineRecord,
+    key: HostKey,
+    fingerprint: String,
+    store: Arc<dyn MachineStore>,
+    pins: Arc<PinStore>,
+}
+
+impl PendingEnrollment {
+    pub(crate) async fn begin(
+        machine: MachineRecord,
+        scanner: &dyn HostKeyScanner,
+        store: Arc<dyn MachineStore>,
+        pins: Arc<PinStore>,
+    ) -> Result<Self, EnrollmentError> {
+        if machine.enrollment() == EnrollmentState::Pinned {
+            return Err(EnrollmentError::AlreadyEnrolled);
+        }
+        let key = scanner
+            .scan(machine.host(), machine.port())
+            .await
+            .map_err(EnrollmentError::Scan)?;
+        let fingerprint = key.fingerprint();
+        Ok(Self {
+            machine,
+            key,
+            fingerprint,
+            store,
+            pins,
+        })
+    }
+
+    /// The machine being enrolled.
+    pub fn machine(&self) -> &MachineRecord {
+        &self.machine
+    }
+
+    /// The `SHA256:` fingerprint the user must compare out of band.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Writes the pin, but only for the fingerprint the user confirmed.
+    ///
+    /// `confirmed` is what the user accepted, as typed or pasted from the
+    /// out-of-band source: it must equal the presented fingerprint, so a
+    /// confirmation that does not match, or is not a fingerprint at all,
+    /// writes nothing.
+    pub async fn confirm(self, confirmed: &str) -> Result<MachineRecord, EnrollmentError> {
+        let confirmed = parse_host_key_pin("confirmed fingerprint", confirmed)
+            .map_err(|_| EnrollmentError::NotConfirmed("it is not a SHA256 fingerprint"))?;
+        if confirmed != self.fingerprint {
+            return Err(EnrollmentError::NotConfirmed(
+                "it differs from the fingerprint the server presented",
+            ));
+        }
+
+        // The pin file and the keyring are blocking calls, the latter bounded
+        // by a multi-second timeout.
+        tokio::task::spawn_blocking(move || self.commit())
+            .await
+            .map_err(|error| EnrollmentError::Store(StoreError(error.to_string())))?
+    }
+
+    fn commit(self) -> Result<MachineRecord, EnrollmentError> {
+        let current = self
+            .store
+            .get(self.machine.id())
+            .map_err(EnrollmentError::Store)?
+            .ok_or(EnrollmentError::UnknownMachine)?;
+        if current.enrollment() == EnrollmentState::Pinned {
+            return Err(EnrollmentError::AlreadyEnrolled);
+        }
+        if current != self.machine {
+            return Err(EnrollmentError::Stale);
+        }
+
+        self.pins
+            .write(&self.machine, &self.key)
+            .map_err(|error| match error {
+                PinWriteError::Exists => EnrollmentError::AlreadyEnrolled,
+                other => EnrollmentError::Pin(other),
+            })?;
+
+        match self.store.record_pin(self.machine.id(), &self.fingerprint) {
+            Ok(true) => Ok(self.machine.with_pin(self.fingerprint)),
+            Ok(false) => {
+                self.undo_pin();
+                Err(EnrollmentError::UnknownMachine)
+            }
+            Err(error) => {
+                self.undo_pin();
+                Err(EnrollmentError::Store(error))
+            }
+        }
+    }
+
+    fn undo_pin(&self) {
+        if let Err(error) = self.pins.remove(self.machine.id()) {
+            log::error!(
+                "could not undo the pin of machine {} after its record failed to save: {error}",
+                self.machine.id()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

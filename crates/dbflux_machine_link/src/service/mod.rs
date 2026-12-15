@@ -1,0 +1,158 @@
+//! The one object the UI holds: machines, enrollment and live links.
+//!
+//! It wires the store, the pin store, the scanner and the connector together
+//! and exposes the operations a "link a machine" flow needs, so a view never
+//! touches a pin file, a keyring or `ssh` itself. Store and pin operations
+//! block (SQLite, the keyring, the file system): call them from a background
+//! task, never from the UI thread.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dbflux_core::SecretStore;
+
+use crate::backoff::{Clock, TokioClock};
+use crate::connector::{Connector, SshConnector};
+use crate::enrollment::{EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment};
+use crate::pin::{PinStore, PinWriteError};
+use crate::record::{
+    EnrollmentState, InvalidRecord, MachineRecord, MachineStore, NewMachine, StoreError,
+};
+use crate::store::SqliteMachineStore;
+use crate::supervisor::{LinkConfig, LinkDeps, MachineLink};
+
+/// Why a machine operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinksError {
+    Invalid(InvalidRecord),
+    Store(StoreError),
+    UnknownMachine,
+    /// The machine has no confirmed pin, so it cannot connect.
+    NotEnrolled,
+    Enrollment(EnrollmentError),
+    Pin(PinWriteError),
+}
+
+impl fmt::Display for LinksError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(formatter, "{error}"),
+            Self::Store(error) => write!(formatter, "{error}"),
+            Self::UnknownMachine => write!(formatter, "the machine does not exist"),
+            Self::NotEnrolled => write!(
+                formatter,
+                "the machine's host key is not pinned yet; enroll it first"
+            ),
+            Self::Enrollment(error) => write!(formatter, "{error}"),
+            Self::Pin(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for LinksError {}
+
+pub struct MachineLinks {
+    store: Arc<dyn MachineStore>,
+    pins: Arc<PinStore>,
+    scanner: Arc<dyn HostKeyScanner>,
+    connector: Arc<dyn Connector>,
+    clock: Arc<dyn Clock>,
+    config: LinkConfig,
+}
+
+impl MachineLinks {
+    pub fn new(
+        store: Arc<dyn MachineStore>,
+        pins: Arc<PinStore>,
+        scanner: Arc<dyn HostKeyScanner>,
+        connector: Arc<dyn Connector>,
+        clock: Arc<dyn Clock>,
+        config: LinkConfig,
+    ) -> Self {
+        Self {
+            store,
+            pins,
+            scanner,
+            connector,
+            clock,
+            config,
+        }
+    }
+
+    /// The real wiring: records in `database`, pins in `pin_directory` with
+    /// their integrity copy in `keyring`, the system `ssh`.
+    pub fn production(
+        database: PathBuf,
+        pin_directory: PathBuf,
+        keyring: Arc<dyn SecretStore>,
+    ) -> Self {
+        Self::new(
+            Arc::new(SqliteMachineStore::new(database)),
+            Arc::new(PinStore::new(pin_directory, keyring)),
+            Arc::new(KeyscanProcess::new()),
+            Arc::new(SshConnector::new()),
+            Arc::new(TokioClock),
+            LinkConfig::default(),
+        )
+    }
+
+    pub fn list(&self) -> Result<Vec<MachineRecord>, LinksError> {
+        self.store.list().map_err(LinksError::Store)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<MachineRecord>, LinksError> {
+        self.store.get(id).map_err(LinksError::Store)
+    }
+
+    /// Adds a machine. It starts unenrolled and cannot connect until its
+    /// fingerprint is confirmed.
+    pub fn add_machine(&self, machine: NewMachine) -> Result<MachineRecord, LinksError> {
+        let record = MachineRecord::new(machine).map_err(LinksError::Invalid)?;
+        self.store.upsert(&record).map_err(LinksError::Store)?;
+        Ok(record)
+    }
+
+    /// Fetches the machine's host key and returns it for the user to compare.
+    /// Nothing is written until [`PendingEnrollment::confirm`].
+    pub async fn begin_enrollment(&self, id: &str) -> Result<PendingEnrollment, LinksError> {
+        let machine = self.get(id)?.ok_or(LinksError::UnknownMachine)?;
+        PendingEnrollment::begin(
+            machine,
+            self.scanner.as_ref(),
+            self.store.clone(),
+            self.pins.clone(),
+        )
+        .await
+        .map_err(LinksError::Enrollment)
+    }
+
+    /// Starts the supervised connection to an enrolled machine. Must run
+    /// inside a Tokio runtime.
+    pub fn connect(&self, id: &str) -> Result<MachineLink, LinksError> {
+        let machine = self.get(id)?.ok_or(LinksError::UnknownMachine)?;
+        if machine.enrollment() != EnrollmentState::Pinned {
+            return Err(LinksError::NotEnrolled);
+        }
+        Ok(MachineLink::spawn(
+            machine,
+            LinkDeps {
+                pins: self.pins.clone(),
+                connector: self.connector.clone(),
+                clock: self.clock.clone(),
+            },
+            self.config.clone(),
+        ))
+    }
+
+    /// Forgets a machine: its pin, the keyring copy and its record. Linking it
+    /// again starts a new enrollment, which is how a changed server key is
+    /// accepted after the user compares the new fingerprint.
+    pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
+        self.pins.remove(id).map_err(LinksError::Pin)?;
+        self.store.delete(id).map_err(LinksError::Store)
+    }
+}
+
+#[cfg(test)]
+mod tests;

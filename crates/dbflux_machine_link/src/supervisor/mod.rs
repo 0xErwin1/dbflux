@@ -1,0 +1,159 @@
+//! One long-lived connection per machine, supervised (C11).
+//!
+//! [`MachineLink::spawn`] starts a task that keeps one operator connection
+//! open for as long as the link lives, and publishes what it is doing as a
+//! [`LinkState`] the UI subscribes to. The loop is:
+//!
+//! 1. Verify the pin ([`PinStore::verify`]). A pin that cannot be trusted
+//!    stops the link in [`LinkState::PinMismatch`] before `ssh` is started.
+//! 2. Open a transport and run the handshake. If `ssh` ends instead, its
+//!    stderr decides: a refused host key stops the link in
+//!    [`LinkState::PinMismatch`] (M2, no automatic retry); anything else is
+//!    [`LinkState::Unreachable`] with the reason.
+//! 3. Stay connected. The link sends a cheap read now and then, so
+//!    the daemon's idle deadline does not close a quiet connection and the
+//!    desktop never has to authenticate again (a FIDO2 key would ask for a
+//!    touch each time). A connection that stops answering is dropped.
+//! 4. When the connection ends, wait out the backoff and start again.
+
+mod runner;
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::backoff::{BackoffPolicy, Clock};
+use crate::client::{ClientConfig, ClientError, OperatorClient};
+use crate::connector::Connector;
+use crate::pin::PinStore;
+use crate::record::MachineRecord;
+use crate::state::LinkState;
+
+/// How a link behaves.
+#[derive(Debug, Clone)]
+pub struct LinkConfig {
+    pub backoff: BackoffPolicy,
+    pub client: ClientConfig,
+    /// How long a connected link stays silent before it probes the server.
+    /// `None` turns the probe off. Keep it well under the daemon's idle
+    /// timeout, 15 minutes unless the operator changed it.
+    pub keepalive_interval: Option<Duration>,
+    /// How long the server has to answer a probe.
+    pub keepalive_timeout: Duration,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self {
+            backoff: BackoffPolicy::default(),
+            client: ClientConfig::default(),
+            keepalive_interval: Some(Duration::from_secs(5 * 60)),
+            keepalive_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// What a link is built from.
+#[derive(Clone)]
+pub struct LinkDeps {
+    pub pins: Arc<PinStore>,
+    pub connector: Arc<dyn Connector>,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// Why a request through a link failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkError {
+    /// The link is not connected right now; its state says why.
+    NotConnected,
+    Client(ClientError),
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => write!(formatter, "the machine is not connected"),
+            Self::Client(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+type ClientSlot = Arc<Mutex<Option<Arc<OperatorClient>>>>;
+
+/// The handle to one machine's supervised connection.
+pub struct MachineLink {
+    state: watch::Receiver<LinkState>,
+    client: ClientSlot,
+    shutdown: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl MachineLink {
+    /// Starts supervising `machine`. The first state is `Connecting`.
+    pub fn spawn(machine: MachineRecord, deps: LinkDeps, config: LinkConfig) -> Self {
+        let (state_sender, state) = watch::channel(LinkState::Connecting { attempt: 1 });
+        let (shutdown, shutdown_receiver) = watch::channel(false);
+        let client: ClientSlot = Arc::new(Mutex::new(None));
+
+        let task = tokio::spawn(runner::run(runner::Runner {
+            machine,
+            deps,
+            config,
+            state: state_sender,
+            client: client.clone(),
+            shutdown: shutdown_receiver,
+        }));
+
+        Self {
+            state,
+            client,
+            shutdown,
+            task: Some(task),
+        }
+    }
+
+    /// The current state.
+    pub fn state(&self) -> LinkState {
+        self.state.borrow().clone()
+    }
+
+    /// A receiver that wakes on every state change, for the UI.
+    pub fn subscribe(&self) -> watch::Receiver<LinkState> {
+        self.state.clone()
+    }
+
+    /// Sends one request on the current connection.
+    pub async fn request(&self, op: OperatorOp) -> Result<OperatorReply, LinkError> {
+        let client = self
+            .client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(LinkError::NotConnected)?;
+        client.request(op).await.map_err(LinkError::Client)
+    }
+
+    /// Stops the link and waits for it to finish.
+    pub async fn shutdown(mut self) {
+        self.shutdown.send_replace(true);
+        if let Some(task) = self.task.take()
+            && let Err(error) = task.await
+        {
+            log::debug!("a machine link task ended abnormally: {error}");
+        }
+    }
+}
+
+impl Drop for MachineLink {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+    }
+}
+
+#[cfg(test)]
+mod tests;

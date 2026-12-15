@@ -1,0 +1,203 @@
+//! The supervisor's loop.
+
+use std::sync::{Arc, PoisonError};
+
+use dbflux_ipc::daemon_socket::OperatorOp;
+use tokio::sync::watch;
+
+use super::{ClientSlot, LinkConfig, LinkDeps};
+use crate::backoff::Backoff;
+use crate::client::{ClientError, OperatorClient};
+use crate::connector::{ExitReport, Failure, Transport, TransportProcess, classify_exit};
+use crate::pin::PinProblem;
+use crate::record::MachineRecord;
+use crate::state::{LinkState, UnreachableReason};
+
+pub(super) struct Runner {
+    pub(super) machine: MachineRecord,
+    pub(super) deps: LinkDeps,
+    pub(super) config: LinkConfig,
+    pub(super) state: watch::Sender<LinkState>,
+    pub(super) client: ClientSlot,
+    pub(super) shutdown: watch::Receiver<bool>,
+}
+
+/// How one attempt ended.
+enum Outcome {
+    /// Wait out the backoff and try again.
+    Retry(UnreachableReason),
+    /// The link must not retry; its final state is already published.
+    Halt,
+    Shutdown,
+}
+
+/// How a connected session ended.
+enum SessionEnd {
+    Closed(String),
+    Shutdown,
+}
+
+pub(super) async fn run(mut runner: Runner) {
+    let mut backoff = Backoff::new(runner.config.backoff);
+
+    loop {
+        runner.publish(LinkState::Connecting {
+            attempt: backoff.failures().saturating_add(1),
+        });
+
+        match runner.attempt(&mut backoff).await {
+            Outcome::Shutdown => break,
+            Outcome::Halt => return,
+            Outcome::Retry(reason) => {
+                let delay = backoff.next_delay();
+                runner.publish(LinkState::Unreachable {
+                    reason,
+                    attempt: backoff.failures(),
+                    retry_in: delay,
+                });
+                if runner.sleep_or_shutdown(delay).await {
+                    break;
+                }
+            }
+        }
+    }
+    runner.publish(LinkState::Stopped);
+}
+
+impl Runner {
+    fn publish(&self, state: LinkState) {
+        self.state.send_replace(state);
+    }
+
+    fn set_client(&self, client: Option<Arc<OperatorClient>>) {
+        *self.client.lock().unwrap_or_else(PoisonError::into_inner) = client;
+    }
+
+    /// Sleeps for `delay`; returns whether the link was shut down meanwhile.
+    async fn sleep_or_shutdown(&mut self, delay: std::time::Duration) -> bool {
+        tokio::select! {
+            () = self.deps.clock.sleep(delay) => false,
+            _ = self.shutdown.wait_for(|stop| *stop) => true,
+        }
+    }
+
+    async fn attempt(&mut self, backoff: &mut Backoff) -> Outcome {
+        let pin_file = match self.verify_pin().await {
+            Ok(path) => path,
+            Err(problem) => {
+                self.publish(LinkState::PinMismatch(problem));
+                return Outcome::Halt;
+            }
+        };
+
+        let transport = match self.deps.connector.open(&self.machine, &pin_file).await {
+            Ok(transport) => transport,
+            Err(reason) => return Outcome::Retry(UnreachableReason::Spawn(reason)),
+        };
+        let Transport {
+            reader,
+            writer,
+            process,
+        } = transport;
+
+        let connecting = OperatorClient::connect(reader, writer, &self.config.client);
+        let connected = tokio::select! {
+            result = connecting => result,
+            _ = self.shutdown.wait_for(|stop| *stop) => return Outcome::Shutdown,
+        };
+        let (client, hello) = match connected {
+            Ok(pair) => pair,
+            Err(error) => return self.handshake_failed(error, process).await,
+        };
+
+        let client = Arc::new(client);
+        self.set_client(Some(client.clone()));
+        self.publish(LinkState::Connected {
+            server_version: hello.server_version,
+            capabilities: hello.capabilities,
+        });
+
+        let since = self.deps.clock.now();
+        let end = self.serve(&client).await;
+        self.set_client(None);
+        drop(client);
+
+        if self.deps.clock.now().saturating_duration_since(since) >= backoff.policy().healthy_after
+        {
+            backoff.reset();
+        }
+        match end {
+            SessionEnd::Shutdown => Outcome::Shutdown,
+            SessionEnd::Closed(reason) => {
+                drop(process);
+                Outcome::Retry(UnreachableReason::ConnectionLost(reason))
+            }
+        }
+    }
+
+    async fn verify_pin(&self) -> Result<std::path::PathBuf, PinProblem> {
+        let pins = self.deps.pins.clone();
+        let machine = self.machine.clone();
+        // The keyring call can block for seconds.
+        tokio::task::spawn_blocking(move || pins.verify(&machine))
+            .await
+            .map_err(|error| PinProblem::FileUnreadable(error.to_string()))?
+    }
+
+    /// A handshake that did not complete. When the stream ended, `ssh` is the
+    /// one that knows why; otherwise the server answered something wrong.
+    async fn handshake_failed(
+        &self,
+        error: ClientError,
+        process: Box<dyn TransportProcess>,
+    ) -> Outcome {
+        if !matches!(error, ClientError::Io(_)) {
+            drop(process);
+            return Outcome::Retry(UnreachableReason::Handshake(error.to_string()));
+        }
+
+        let report: Option<ExitReport> = process.finish().await;
+        match report.as_ref().map(classify_exit) {
+            Some(Failure::Pin(problem)) => {
+                self.publish(LinkState::PinMismatch(problem));
+                Outcome::Halt
+            }
+            Some(Failure::Unreachable(reason)) => Outcome::Retry(reason),
+            None => Outcome::Retry(UnreachableReason::Handshake(error.to_string())),
+        }
+    }
+
+    /// Holds a connected session until it ends, probing it while it is quiet.
+    async fn serve(&mut self, client: &OperatorClient) -> SessionEnd {
+        loop {
+            let quiet = async {
+                match self.config.keepalive_interval {
+                    Some(interval) => self.deps.clock.sleep(interval).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                reason = client.closed() => return SessionEnd::Closed(reason),
+                _ = self.shutdown.wait_for(|stop| *stop) => return SessionEnd::Shutdown,
+                () = quiet => {}
+            }
+
+            let timeout = self.config.keepalive_timeout;
+            let probe =
+                tokio::time::timeout(timeout, client.request(OperatorOp::ListPendingApprovals));
+            tokio::select! {
+                result = probe => match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => return SessionEnd::Closed(error.to_string()),
+                    Err(_) => {
+                        return SessionEnd::Closed(
+                            "the server stopped answering".to_string(),
+                        );
+                    }
+                },
+                reason = client.closed() => return SessionEnd::Closed(reason),
+                _ = self.shutdown.wait_for(|stop| *stop) => return SessionEnd::Shutdown,
+            }
+        }
+    }
+}

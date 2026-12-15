@@ -1,0 +1,144 @@
+use async_trait::async_trait;
+
+use super::*;
+use crate::enrollment::ScanError;
+use crate::host_key::{HostKey, blob_for_tests};
+use crate::test_support::{FakeKeyring, MemoryStore, sample_fields};
+
+struct FixedScanner(HostKey);
+
+#[async_trait]
+impl HostKeyScanner for FixedScanner {
+    async fn scan(&self, _host: &str, _port: u16) -> Result<HostKey, ScanError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct NeverConnects;
+
+#[async_trait]
+impl Connector for NeverConnects {
+    async fn open(
+        &self,
+        _machine: &MachineRecord,
+        _pin_file: &std::path::Path,
+    ) -> Result<crate::connector::Transport, String> {
+        Err("not in this test".to_string())
+    }
+}
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    keyring: Arc<FakeKeyring>,
+    links: MachineLinks,
+}
+
+fn fixture() -> Fixture {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let keyring = FakeKeyring::new();
+    let key = HostKey::from_base64(&blob_for_tests([4; 32])).expect("key");
+    let links = MachineLinks::new(
+        MemoryStore::new(),
+        Arc::new(PinStore::new(
+            directory.path().join("pins"),
+            keyring.clone(),
+        )),
+        Arc::new(FixedScanner(key)),
+        Arc::new(NeverConnects),
+        Arc::new(TokioClock),
+        LinkConfig::default(),
+    );
+    Fixture {
+        _directory: directory,
+        keyring,
+        links,
+    }
+}
+
+#[test]
+fn an_added_machine_is_listed_unenrolled() {
+    let fixture = fixture();
+
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+
+    assert_eq!(machine.enrollment(), EnrollmentState::Unenrolled);
+    assert_eq!(fixture.links.list().expect("list"), vec![machine]);
+}
+
+#[test]
+fn an_invalid_machine_is_not_stored() {
+    let fixture = fixture();
+    let mut fields = sample_fields();
+    fields.host = "-oProxyCommand=evil".to_string();
+
+    let error = fixture.links.add_machine(fields).expect_err("invalid");
+
+    assert!(matches!(error, LinksError::Invalid(_)), "{error:?}");
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+}
+
+#[tokio::test]
+async fn an_unenrolled_machine_cannot_connect() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+
+    let error = fixture.links.connect(machine.id()).err().expect("refused");
+
+    assert_eq!(error, LinksError::NotEnrolled);
+}
+
+#[tokio::test]
+async fn an_unknown_machine_cannot_be_enrolled_or_connected() {
+    let fixture = fixture();
+
+    assert_eq!(
+        fixture.links.begin_enrollment("ghost").await.err(),
+        Some(LinksError::UnknownMachine)
+    );
+    assert_eq!(
+        fixture.links.connect("ghost").err(),
+        Some(LinksError::UnknownMachine)
+    );
+}
+
+#[tokio::test]
+async fn enrolling_then_unlinking_leaves_no_pin_behind() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    let enrolled = pending.confirm(&shown).await.expect("confirm");
+    assert_eq!(enrolled.enrollment(), EnrollmentState::Pinned);
+    assert_eq!(fixture.keyring.len(), 1);
+
+    assert!(fixture.links.unlink(machine.id()).expect("unlink"));
+
+    assert_eq!(fixture.keyring.len(), 0);
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+}
+
+#[tokio::test]
+async fn an_enrolled_machine_connects_and_reports_why_it_cannot() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+
+    let link = fixture.links.connect(machine.id()).expect("connect");
+    let mut state = link.subscribe();
+    state
+        .wait_for(|state| matches!(state, crate::LinkState::Unreachable { .. }))
+        .await
+        .expect("the link reports unreachable");
+
+    link.shutdown().await;
+}
