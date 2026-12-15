@@ -121,17 +121,20 @@ fn concurrent_opens_of_a_pre_chain_database_all_succeed() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(format!("audit-{round}.db"));
         {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-            aud_schema::create_aud_audit_events(&conn, false).unwrap();
-            conn.execute_batch(
-                "DROP INDEX idx_aud_audit_events_chain_seq;
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .pragma_update(None, "journal_mode", "WAL")
+                .unwrap();
+            aud_schema::create_aud_audit_events(&connection, false).unwrap();
+            connection
+                .execute_batch(
+                    "DROP INDEX idx_aud_audit_events_chain_seq;
                  ALTER TABLE aud_audit_events DROP COLUMN chain_seq;
                  ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
                  ALTER TABLE aud_audit_events DROP COLUMN row_hash;
                  DROP TABLE aud_audit_chain_anchor;",
-            )
-            .unwrap();
+                )
+                .unwrap();
         }
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(OPENERS));
@@ -159,9 +162,11 @@ fn open_succeeds_on_a_complete_schema_while_another_connection_holds_the_write_l
     let path = directory.path().join("audit.db");
 
     {
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-        aud_schema::create_aud_audit_events(&conn, false).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        aud_schema::create_aud_audit_events(&connection, false).unwrap();
     }
 
     let writer = Connection::open(&path).unwrap();
@@ -177,4 +182,56 @@ fn open_succeeds_on_a_complete_schema_while_another_connection_holds_the_write_l
     );
 
     writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn concurrent_migration_runs_on_a_pre_chain_database_all_succeed() {
+    const MIGRATORS: usize = 8;
+
+    for round in 0..5 {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(format!("dbflux-{round}.db"));
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .pragma_update(None, "journal_mode", "WAL")
+                .unwrap();
+            crate::migrations::MigrationRegistry::new()
+                .run_all(&connection)
+                .unwrap();
+            connection
+                .execute_batch(
+                    "DROP INDEX idx_aud_audit_events_chain_seq;
+                     ALTER TABLE aud_audit_events DROP COLUMN chain_seq;
+                     ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
+                     ALTER TABLE aud_audit_events DROP COLUMN row_hash;
+                     DROP TABLE aud_audit_chain_anchor;
+                     DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';",
+                )
+                .unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(MIGRATORS));
+        let handles: Vec<_> = (0..MIGRATORS)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let connection = Connection::open(&path).map_err(|error| error.to_string())?;
+                    connection
+                        .busy_timeout(std::time::Duration::from_secs(10))
+                        .map_err(|error| error.to_string())?;
+                    barrier.wait();
+                    crate::migrations::MigrationRegistry::new()
+                        .run_all(&connection)
+                        .map_err(|error| error.to_string())
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let migrated = handle.join().expect("migrator thread");
+            assert!(migrated.is_ok(), "round {round}: {migrated:?}");
+        }
+    }
 }

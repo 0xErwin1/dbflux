@@ -228,12 +228,10 @@ impl MigrationRegistry {
     /// - A migration's `run()` method returns an error
     pub(crate) fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
         let mut remaining_migrations = {
-            let outer_tx =
-                conn.unchecked_transaction()
-                    .map_err(|source| MigrationError::Sqlite {
-                        path: conn_path(conn),
-                        source,
-                    })?;
+            let outer_tx = begin_immediate(conn).map_err(|source| MigrationError::Sqlite {
+                path: conn_path(conn),
+                source,
+            })?;
 
             self.ensure_sys_migrations(&outer_tx)?;
 
@@ -302,12 +300,10 @@ impl MigrationRegistry {
 
             info!("MigrationRegistry: applying migration '{}'", name);
 
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|source| MigrationError::Sqlite {
-                    path: conn_path(conn),
-                    source,
-                })?;
+            let tx = begin_immediate(conn).map_err(|source| MigrationError::Sqlite {
+                path: conn_path(conn),
+                source,
+            })?;
 
             migration.run(&tx)?;
 
@@ -382,6 +378,15 @@ impl MigrationRegistry {
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         Ok(names)
     }
+}
+
+/// Takes the write lock before the runner reads anything. A deferred
+/// transaction that read `sys_migrations` and then writes fails with
+/// `database is locked` when another process committed in between, because
+/// SQLite cannot upgrade a stale WAL snapshot; migrations that inspect the
+/// schema before altering it (057) need the lock held across both steps.
+fn begin_immediate(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
 }
 
 impl Default for MigrationRegistry {

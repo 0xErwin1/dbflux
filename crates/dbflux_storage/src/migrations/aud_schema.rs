@@ -65,15 +65,15 @@ const CHAIN_INDEX: &str = "idx_aud_audit_events_chain_seq";
 /// idempotent `ADD COLUMN` loop for the 17 extended columns so that databases
 /// created by an older version of the standalone store are brought up to date.
 pub(crate) fn create_aud_audit_events(
-    conn: &Connection,
+    connection: &Connection,
     with_profile_fk: bool,
 ) -> rusqlite::Result<()> {
-    serialized(conn, schema_complete, |conn| {
-        create_and_reconcile(conn, with_profile_fk)
+    serialized(connection, schema_complete, |connection| {
+        create_and_reconcile(connection, with_profile_fk)
     })
 }
 
-/// Runs `reconcile` inside one `BEGIN IMMEDIATE` transaction when `conn` has
+/// Runs `reconcile` inside one `BEGIN IMMEDIATE` transaction when `connection` has
 /// none open, so two processes that open the same old database take turns:
 /// the second one inspects the schema only after the first committed its
 /// `ADD COLUMN`s and finds nothing left to add. Inside a migration the
@@ -83,30 +83,30 @@ pub(crate) fn create_aud_audit_events(
 /// database never waits on another writer, and again inside the transaction
 /// because another opener may have finished the work in between.
 fn serialized(
-    conn: &Connection,
+    connection: &Connection,
     is_complete: fn(&Connection) -> rusqlite::Result<bool>,
     reconcile: impl FnOnce(&Connection) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    if !conn.is_autocommit() {
-        return reconcile(conn);
+    if !connection.is_autocommit() {
+        return reconcile(connection);
     }
 
-    if is_complete(conn)? {
+    if is_complete(connection)? {
         return Ok(());
     }
 
-    conn.execute_batch("BEGIN IMMEDIATE")?;
+    connection.execute_batch("BEGIN IMMEDIATE")?;
 
-    let outcome = match is_complete(conn) {
+    let outcome = match is_complete(connection) {
         Ok(true) => Ok(()),
-        Ok(false) => reconcile(conn),
+        Ok(false) => reconcile(connection),
         Err(error) => Err(error),
     };
 
     match outcome {
-        Ok(()) => conn.execute_batch("COMMIT"),
+        Ok(()) => connection.execute_batch("COMMIT"),
         Err(error) => {
-            if let Err(rollback_error) = conn.execute_batch("ROLLBACK") {
+            if let Err(rollback_error) = connection.execute_batch("ROLLBACK") {
                 log::warn!("rolling back the audit schema reconciliation failed: {rollback_error}");
             }
 
@@ -115,21 +115,22 @@ fn serialized(
     }
 }
 
-fn schema_object_names(conn: &Connection, kind: &str) -> rusqlite::Result<HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = ?1")?;
-    stmt.query_map([kind], |row| row.get::<_, String>(0))?
+fn schema_object_names(connection: &Connection, kind: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut statement = connection.prepare("SELECT name FROM sqlite_master WHERE type = ?1")?;
+    statement
+        .query_map([kind], |row| row.get::<_, String>(0))?
         .collect()
 }
 
-fn existing_columns(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
-    let mut stmt = conn.prepare("PRAGMA table_info(aud_audit_events)")?;
-    stmt.query_map([], |row| row.get::<_, String>(1))?.collect()
+fn existing_columns(connection: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut statement = connection.prepare("PRAGMA table_info(aud_audit_events)")?;
+    statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect()
 }
 
-/// Read-only: true when the table, every column, every index and the chain
-/// anchor table already exist, so reconciling would change nothing.
-fn schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
-    let columns = existing_columns(conn)?;
+fn schema_complete(connection: &Connection) -> rusqlite::Result<bool> {
+    let columns = existing_columns(connection)?;
     let columns_present = EXTENDED_COLUMNS
         .iter()
         .all(|column| columns.contains(*column));
@@ -137,15 +138,14 @@ fn schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
 
-    let indexes = schema_object_names(conn, "index")?;
+    let indexes = schema_object_names(connection, "index")?;
     let indexes_present = BASE_INDEXES.iter().all(|index| indexes.contains(*index));
 
-    Ok(indexes_present && chain_schema_complete(conn)?)
+    Ok(indexes_present && chain_schema_complete(connection)?)
 }
 
-/// Read-only counterpart of [`add_chain_schema`].
-fn chain_schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
-    let columns = existing_columns(conn)?;
+fn chain_schema_complete(connection: &Connection) -> rusqlite::Result<bool> {
+    let columns = existing_columns(connection)?;
     let columns_present = CHAIN_COLUMNS
         .iter()
         .all(|(column, _)| columns.contains(*column));
@@ -153,11 +153,13 @@ fn chain_schema_complete(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
 
-    Ok(schema_object_names(conn, "index")?.contains(CHAIN_INDEX)
-        && schema_object_names(conn, "table")?.contains("aud_audit_chain_anchor"))
+    Ok(
+        schema_object_names(connection, "index")?.contains(CHAIN_INDEX)
+            && schema_object_names(connection, "table")?.contains("aud_audit_chain_anchor"),
+    )
 }
 
-fn create_and_reconcile(conn: &Connection, with_profile_fk: bool) -> rusqlite::Result<()> {
+fn create_and_reconcile(connection: &Connection, with_profile_fk: bool) -> rusqlite::Result<()> {
     let fk_clause = if with_profile_fk {
         ",\n    FOREIGN KEY (profile_id) REFERENCES cfg_connection_profiles(id) ON DELETE SET NULL"
     } else {
@@ -196,9 +198,9 @@ fn create_and_reconcile(conn: &Connection, with_profile_fk: bool) -> rusqlite::R
 )"
     );
 
-    conn.execute_batch(&create_sql)?;
+    connection.execute_batch(&create_sql)?;
 
-    conn.execute_batch(
+    connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_aud_audit_events_actor
              ON aud_audit_events(actor_id, created_at DESC);
          CREATE INDEX IF NOT EXISTS idx_aud_audit_events_tool
@@ -213,45 +215,41 @@ fn create_and_reconcile(conn: &Connection, with_profile_fk: bool) -> rusqlite::R
              ON aud_audit_events(created_at_epoch_ms DESC);",
     )?;
 
-    add_extended_columns_if_missing(conn)?;
-    ensure_chain_schema(conn)?;
+    add_extended_columns_if_missing(connection)?;
+    ensure_chain_schema(connection)?;
 
     Ok(())
 }
 
-/// The three hash-chain columns added to `aud_audit_events` by migration 057.
 const CHAIN_COLUMNS: &[(&str, &str)] = &[
     ("chain_seq", "INTEGER"),
     ("prev_hash", "TEXT"),
     ("row_hash", "TEXT"),
 ];
 
-/// Adds the hash-chain columns, the unique index over `chain_seq` and the
-/// `aud_audit_chain_anchor` table. Idempotent.
-///
 /// Called by [`create_aud_audit_events`] so the standalone audit store and
 /// the full migration path end up with the same schema, and by migration 057
 /// for databases that already hold rows.
-pub(crate) fn ensure_chain_schema(conn: &Connection) -> rusqlite::Result<()> {
-    serialized(conn, chain_schema_complete, add_chain_schema)
+pub(crate) fn ensure_chain_schema(connection: &Connection) -> rusqlite::Result<()> {
+    serialized(connection, chain_schema_complete, add_chain_schema)
 }
 
-fn add_chain_schema(conn: &Connection) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(aud_audit_events)")?;
-    let existing: std::collections::HashSet<String> = stmt
+fn add_chain_schema(connection: &Connection) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(aud_audit_events)")?;
+    let existing: std::collections::HashSet<String> = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
+    drop(statement);
 
     for (column, column_type) in CHAIN_COLUMNS {
         if !existing.contains(*column) {
-            conn.execute_batch(&format!(
+            connection.execute_batch(&format!(
                 "ALTER TABLE aud_audit_events ADD COLUMN {column} {column_type}"
             ))?;
         }
     }
 
-    conn.execute_batch(
+    connection.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_aud_audit_events_chain_seq
              ON aud_audit_events(chain_seq) WHERE chain_seq IS NOT NULL;
          CREATE TABLE IF NOT EXISTS aud_audit_chain_anchor (
@@ -270,15 +268,15 @@ fn add_chain_schema(conn: &Connection) -> rusqlite::Result<()> {
 /// standalone store (which had only the 10 base columns) without requiring a
 /// full DROP/CREATE cycle. The INTEGER `duration_ms` base column is not
 /// included here as it is part of the original schema, not the extended set.
-fn add_extended_columns_if_missing(conn: &Connection) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(aud_audit_events)")?;
-    let existing: std::collections::HashSet<String> = stmt
+fn add_extended_columns_if_missing(connection: &Connection) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(aud_audit_events)")?;
+    let existing: std::collections::HashSet<String> = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<_>>()?;
 
     for col in EXTENDED_COLUMNS {
         if !existing.contains(*col) {
-            conn.execute_batch(&format!(
+            connection.execute_batch(&format!(
                 "ALTER TABLE aud_audit_events ADD COLUMN {} TEXT",
                 col
             ))?;
