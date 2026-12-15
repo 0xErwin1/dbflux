@@ -2,6 +2,7 @@ use rusqlite::Connection;
 
 use crate::migrations::MigrationRegistry;
 use crate::repositories::audit::{AppendAuditEventExtended, AuditRepository};
+use crate::repositories::audit_chain;
 use crate::repositories::audit_chain::{ChainBreakKind, ChainVerifyError};
 
 fn columns(connection: &Connection, table: &str) -> std::collections::HashSet<String> {
@@ -354,9 +355,25 @@ fn a_writer_keeps_appending_while_the_backfill_runs() {
     let directory = tempfile::tempdir().unwrap();
     let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
 
+    connection
+        .execute_batch(
+            "CREATE TRIGGER abort_second_batch BEFORE UPDATE ON aud_audit_events
+             WHEN NEW.created_at_epoch_ms = 7000 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(registry.run_all(&connection).is_err(), "the backfill stops");
+    connection
+        .execute_batch("DROP TRIGGER abort_second_batch;")
+        .unwrap();
+    assert!(
+        audit_chain::backfill_pending(&connection).unwrap(),
+        "the marker is present while the writer starts"
+    );
+
     let writer_path = path.clone();
     let migrating = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let writer_flag = std::sync::Arc::clone(&migrating);
+    let (first_append, first_append_done) = std::sync::mpsc::channel();
 
     let writer = std::thread::spawn(move || {
         let repository = AuditRepository::open_at(&writer_path).expect("writer connection");
@@ -367,12 +384,33 @@ fn a_writer_keeps_appending_while_the_backfill_runs() {
                 .append_extended(plain_event(1_000_000 + appended as i64))
                 .expect("an append during the backfill is stored");
             appended += 1;
+
+            if appended == 1 {
+                first_append.send(()).expect("main thread waits");
+            }
         }
 
         appended
     });
 
-    registry.run_all(&connection).expect("migrate");
+    first_append_done.recv().expect("the first append returned");
+    assert!(
+        !audit_chain::backfill_pending(&connection).unwrap(),
+        "the append returned only after the remaining legacy rows were chained"
+    );
+    let chained: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM aud_audit_events WHERE chain_seq IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        chained > LEGACY_ROWS,
+        "every legacy row and the event are chained"
+    );
+
+    registry.run_all(&connection).expect("resume");
     migrating.store(false, std::sync::atomic::Ordering::SeqCst);
     let appended = writer.join().expect("writer finished");
     drop(connection);

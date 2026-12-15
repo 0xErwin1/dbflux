@@ -300,15 +300,44 @@ impl MigrationRegistry {
             pending
         };
 
-        for migration in remaining_migrations.drain(..) {
+        self.apply_remaining(conn, remaining_migrations)?;
+
+        finish_audit_backfill(conn)
+    }
+
+    /// Applies `remaining` one migration per write transaction. The list was
+    /// read before this connection held the lock, so each migration is looked
+    /// up again under its own lock: another process may have recorded it in
+    /// between, and running it twice fails on the unique name.
+    fn apply_remaining(
+        &self,
+        connection: &Connection,
+        remaining: Vec<&dyn Migration>,
+    ) -> Result<(), MigrationError> {
+        for migration in remaining {
             let name = migration.name();
 
-            info!("MigrationRegistry: applying migration '{}'", name);
-
-            let tx = begin_immediate(conn).map_err(|source| MigrationError::Sqlite {
-                path: conn_path(conn),
+            let tx = begin_immediate(connection).map_err(|source| MigrationError::Sqlite {
+                path: conn_path(connection),
                 source,
             })?;
+
+            let applied =
+                self.get_applied_migrations(&tx)
+                    .map_err(|source| MigrationError::Sqlite {
+                        path: conn_path(connection),
+                        source,
+                    })?;
+
+            if applied.contains(name) {
+                info!(
+                    "MigrationRegistry: '{}' was applied by another process",
+                    name
+                );
+                continue;
+            }
+
+            info!("MigrationRegistry: applying migration '{}'", name);
 
             migration.run(&tx)?;
 
@@ -317,32 +346,32 @@ impl MigrationRegistry {
                 rusqlite::params![name],
             )
             .map_err(|source| MigrationError::Sqlite {
-                path: conn_path(conn),
+                path: conn_path(connection),
                 source,
             })?;
 
             tx.commit().map_err(|source| MigrationError::Sqlite {
-                path: conn_path(conn),
+                path: conn_path(connection),
                 source,
             })?;
 
             info!("MigrationRegistry: '{}' applied successfully", name);
         }
 
-        finish_audit_backfill(conn)
+        Ok(())
     }
 
     /// Whether every registered migration is recorded, read without the write
     /// lock: opening a current database must not wait on, or fail because of,
     /// a writer that holds the lock. A migration that is pending is checked
     /// again once `run_all` holds the lock.
-    fn nothing_pending(&self, conn: &Connection) -> Result<bool, MigrationError> {
+    fn nothing_pending(&self, connection: &Connection) -> Result<bool, MigrationError> {
         let sqlite_error = |source| MigrationError::Sqlite {
-            path: conn_path(conn),
+            path: conn_path(connection),
             source,
         };
 
-        let table_exists: bool = conn
+        let table_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master
                  WHERE type = 'table' AND name = 'sys_migrations')",
@@ -355,7 +384,9 @@ impl MigrationRegistry {
             return Ok(false);
         }
 
-        let applied = self.get_applied_migrations(conn).map_err(sqlite_error)?;
+        let applied = self
+            .get_applied_migrations(connection)
+            .map_err(sqlite_error)?;
 
         Ok(self
             .migrations
@@ -427,19 +458,19 @@ fn begin_immediate(connection: &Connection) -> rusqlite::Result<rusqlite::Transa
 
 /// Chains the audit rows that predate the hash chain, a batch per write
 /// transaction, when migration 057 or an earlier run left that unfinished.
-fn finish_audit_backfill(conn: &Connection) -> Result<(), MigrationError> {
+fn finish_audit_backfill(connection: &Connection) -> Result<(), MigrationError> {
     let failed = |details: String| MigrationError::Failed {
         name: "057_aud_audit_hash_chain".to_string(),
         details,
     };
 
-    if !audit_chain::backfill_in_progress(conn).map_err(|error| failed(error.to_string()))? {
+    if !audit_chain::backfill_in_progress(connection).map_err(|error| failed(error.to_string()))? {
         return Ok(());
     }
 
     info!("MigrationRegistry: chaining the audit rows that predate the hash chain");
 
-    audit_chain::finish_backfill(conn, None).map_err(|error| failed(error.to_string()))
+    audit_chain::finish_backfill(connection, None).map_err(|error| failed(error.to_string()))
 }
 
 impl Default for MigrationRegistry {
@@ -574,6 +605,7 @@ mod tests {
     mod aud_schema_tests;
     mod audit_hash_chain_migration_057;
     mod audit_settings_migration_014;
+    mod concurrent_pending_migrations;
     mod editor_row_limit_migration;
     mod general_settings_fonts_migration;
     mod general_settings_inspector_width_migration;
