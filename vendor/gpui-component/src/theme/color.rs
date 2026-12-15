@@ -218,9 +218,9 @@ impl Colorize for Hsla {
 
         Hsla {
             h: lerp_hue(self.h * 360., other.h * 360., factor) / 360.,
-            s: self.s * factor + other.s * inv,
-            l: self.l * factor + other.l * inv,
-            a: self.a * factor + other.a * inv,
+            s: self.s * inv + other.s * factor,
+            l: self.l * inv + other.l * factor,
+            a: self.a * inv + other.a * factor,
         }
     }
 
@@ -288,25 +288,27 @@ impl Colorize for Hsla {
         if rgb.a < 1. {
             return format!(
                 "#{:02X}{:02X}{:02X}{:02X}",
-                ((rgb.r * 255.) as u32),
-                ((rgb.g * 255.) as u32),
-                ((rgb.b * 255.) as u32),
-                ((self.a * 255.) as u32)
+                (rgb.r.clamp(0., 1.) * 255.).round() as u8,
+                (rgb.g.clamp(0., 1.) * 255.).round() as u8,
+                (rgb.b.clamp(0., 1.) * 255.).round() as u8,
+                (self.a.clamp(0., 1.) * 255.).round() as u8
             );
         }
 
         format!(
             "#{:02X}{:02X}{:02X}",
-            ((rgb.r * 255.) as u32),
-            ((rgb.g * 255.) as u32),
-            ((rgb.b * 255.) as u32)
+            (rgb.r.clamp(0., 1.) * 255.).round() as u8,
+            (rgb.g.clamp(0., 1.) * 255.).round() as u8,
+            (rgb.b.clamp(0., 1.) * 255.).round() as u8
         )
     }
 
     fn parse_hex(hex: &str) -> Result<Self> {
         let hex = hex.trim_start_matches('#');
         let len = hex.len();
-        if len != 6 && len != 8 {
+        // Check the digits before slicing: a non-ASCII character would make
+        // the byte slices below panic, and `from_str_radix` accepts a sign.
+        if (len != 6 && len != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(anyhow::anyhow!("invalid hex color"));
         }
 
@@ -572,7 +574,7 @@ fn from_hsl_channel<'de, D>(deserializer: D) -> Result<Hsla, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let s: String = Deserialize::deserialize(deserializer).unwrap();
+    let s: String = Deserialize::deserialize(deserializer)?;
 
     let mut parts = s.split_whitespace();
     if parts.clone().count() != 3 {
@@ -581,19 +583,23 @@ where
         ));
     }
 
-    fn parse_number(s: &str) -> f32 {
+    fn parse_number(s: &str) -> Option<f32> {
         s.trim_end_matches('%')
-            .parse()
-            .expect("failed to parse number")
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())
     }
 
-    let (h, s, l) = (
+    match (
         parse_number(parts.next().unwrap()),
         parse_number(parts.next().unwrap()),
         parse_number(parts.next().unwrap()),
-    );
-
-    Ok(hsl(h, s, l))
+    ) {
+        (Some(h), Some(s), Some(l)) => Ok(hsl(h, s, l)),
+        _ => Err(D::Error::custom(
+            "expected numeric hslChannel values, e.g: '210 40% 98%'",
+        )),
+    }
 }
 
 macro_rules! color_method {
@@ -966,6 +972,27 @@ mod tests {
     }
 
     #[test]
+    fn test_to_hex_round_trip_without_truncation_drift() {
+        for hex in [
+            "#000000",
+            "#FFFFFF",
+            "#FEFEFE",
+            "#010101",
+            "#1A2B3C",
+            "#7F7F7F",
+            "#8040C080",
+            "#FF8040CC",
+            "#12345678",
+            "#F8FAFC",
+            "#FEF2F2",
+            "#0413FCAA",
+        ] {
+            let parsed = Hsla::parse_hex(hex).unwrap();
+            assert_eq!(parsed.to_hex(), hex, "round-trip drift for {hex}");
+        }
+    }
+
+    #[test]
     fn test_from_hex_string() {
         let color: Hsla = Hsla::parse_hex("#F8FAFC").unwrap();
         assert_eq!(color, rgb(0xf8fafc).into());
@@ -975,6 +1002,15 @@ mod tests {
 
         let color: Hsla = Hsla::parse_hex("#0413FCAA").unwrap();
         assert_eq!(color, rgba(0x0413fcaa).into());
+    }
+
+    #[test]
+    fn test_parse_hex_rejects_non_hex_digits() {
+        assert!(Hsla::parse_hex("#+f+f+f").is_err());
+        assert!(Hsla::parse_hex("#ff00+f").is_err());
+        // Six bytes, but the second character is two bytes wide.
+        assert!(Hsla::parse_hex("#a\u{e9}aaa").is_err());
+        assert!(Hsla::parse_hex("#a\u{e9}aaaaa").is_err());
     }
 
     #[test]
@@ -1006,7 +1042,25 @@ mod tests {
 
         assert_eq!(red.mix(blue, 0.5).to_hex(), "#FF00FF");
         assert_eq!(green.mix(red, 0.5).to_hex(), "#FFFF00");
-        assert_eq!(blue.mix(yellow, 0.2).to_hex(), "#0098FF");
+        assert_eq!(blue.mix(yellow, 0.2).to_hex(), "#0099FF");
+    }
+
+    #[test]
+    fn test_mix_uses_the_same_weight_for_every_channel() {
+        let green = Hsla::parse_hex("#00FF00").unwrap();
+        let gray = Hsla::parse_hex("#808080").unwrap();
+
+        // The factor is the weight of `other` for the hue and the other
+        // channels alike, so 0 is `self` and 1 is `other` for all of them.
+        // Weighting only some channels the other way returns a color that is
+        // neither endpoint: green mixed with gray used to give gray at 0 and
+        // red at 1.
+        assert_eq!(green.mix(gray, 0.0).to_hex(), green.to_hex());
+        assert_eq!(green.mix(gray, 1.0).to_hex(), gray.to_hex());
+
+        let transparent_gray = Hsla { a: 0.0, ..gray };
+        assert_eq!(green.mix(transparent_gray, 0.0).a, green.a);
+        assert_eq!(green.mix(transparent_gray, 1.0).a, transparent_gray.a);
     }
 
     #[test]
@@ -1067,8 +1121,8 @@ mod tests {
         assert_eq!(format!("{:?}", ColorName::Yellow), "Yellow");
 
         let color = ColorName::Green;
-        assert_eq!(color.scale(500).to_hex(), "#21C55E");
-        assert_eq!(color.scale(1500).to_hex(), "#21C55E");
+        assert_eq!(color.scale(500).to_hex(), "#22C55E");
+        assert_eq!(color.scale(1500).to_hex(), "#22C55E");
 
         for name in ColorName::all().iter() {
             let name1: ColorName = name.to_string().as_str().try_into().unwrap();
@@ -1133,5 +1187,25 @@ mod tests {
                 gpui::linear_color_stop(crate::blue_600(), 0.75)
             )
         );
+    }
+
+    #[test]
+    fn test_hsl_channel_deserialization_rejects_malformed_values() {
+        // A malformed channel used to panic inside the deserializer, or to
+        // produce a NaN color. Deserializing must report an error instead.
+        for value in [
+            r#"{"hsla": "not-a-number 40% 98%"}"#,
+            r#"{"hsla": "210 40%"}"#,
+            r#"{"hsla": "NaN 40% 98%"}"#,
+            r#"{"hsla": 210}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ShadcnColor>(value).is_err(),
+                "{value} should not deserialize"
+            );
+        }
+
+        let color: ShadcnColor = serde_json::from_str(r#"{"hsla": "210 40% 98%"}"#).unwrap();
+        assert_eq!(color.hsla, hsl(210., 40., 98.));
     }
 }

@@ -381,7 +381,7 @@ mod single_line_editor_geometry_tests {
         });
         window.update(|_, _| {});
 
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position: row.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-40.0))),
             ..Default::default()

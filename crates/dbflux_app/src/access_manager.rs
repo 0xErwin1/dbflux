@@ -148,6 +148,7 @@ impl AppAccessManager {
         Ok(AccessHandle::tunnel(local_port, Box::new(tunnel)))
     }
 
+    #[allow(clippy::result_large_err)]
     async fn open_managed(
         &self,
         provider: &str,

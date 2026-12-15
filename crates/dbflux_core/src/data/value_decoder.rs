@@ -87,7 +87,7 @@ const LZ4_FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4d, 0x18];
 const SNAPPY_FRAME_MAGIC: [u8; 10] = [0xff, 0x06, 0x00, 0x00, b's', b'N', b'a', b'P', b'p', b'Y'];
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 const JPEG_MAGIC: [u8; 3] = [0xff, 0xd8, 0xff];
-const BMP_MAGIC: [u8; 2] = [b'B', b'M'];
+const BMP_MAGIC: [u8; 2] = *b"BM";
 const GIF87A_MAGIC: [u8; 6] = *b"GIF87a";
 const GIF89A_MAGIC: [u8; 6] = *b"GIF89a";
 

@@ -6,9 +6,9 @@ use std::{
 
 use gpui::{
     AnyElement, App, ClickEvent, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, ParentElement, Pixels, RenderOnce, Role, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, Window, anchored, deferred, div, point, prelude::FluentBuilder as _,
-    px,
+    MouseButton, ParentElement, Pixels, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, Window, anchored, deferred, div,
+    point, prelude::FluentBuilder as _, px,
 };
 use smallvec::SmallVec;
 
@@ -31,6 +31,7 @@ pub enum DialogChangeReason {
     Imperative,
 }
 
+/// Shared imperative handle for reading and changing a [`Dialog`]'s open state.
 #[derive(Clone)]
 pub struct DialogHandle {
     open: Rc<Cell<bool>>,
@@ -47,9 +48,13 @@ impl DialogHandle {
     pub fn is_open(&self) -> bool {
         self.open.get()
     }
+    /// Open the dialog. If its state changes, the registered
+    /// [`Dialog::on_open_change`] callback runs synchronously.
     pub fn open(&self, window: &mut Window, cx: &mut App) {
         self.set_open(true, DialogChangeReason::Imperative, window, cx);
     }
+    /// Close the dialog. If its state changes, the registered
+    /// [`Dialog::on_open_change`] callback runs synchronously.
     pub fn close(&self, window: &mut Window, cx: &mut App) {
         self.set_open(false, DialogChangeReason::Imperative, window, cx);
     }
@@ -125,6 +130,8 @@ pub struct Dialog {
     style: StyleRefinement,
     focus: FocusHandle,
     role: Role,
+    accessibility_label: Option<SharedString>,
+    accessibility_description: Option<SharedString>,
     layer: usize,
     keyboard: bool,
     overlay_closable: bool,
@@ -426,6 +433,8 @@ impl Dialog {
             style: StyleRefinement::default(),
             focus: cx.focus_handle(),
             role: Role::Dialog,
+            accessibility_label: None,
+            accessibility_description: None,
             layer: 0,
             keyboard: true,
             overlay_closable: true,
@@ -454,6 +463,27 @@ impl Dialog {
         self.handle = Some(handle);
         self
     }
+    /// Register a callback for the dialog's open and close actions.
+    ///
+    /// [`DialogHandle::open`] and [`DialogHandle::close`] call this
+    /// synchronously when the state changes. Updating the same entity from
+    /// both the caller and the callback can panic. Use [`Window::defer`] when
+    /// the callback needs to update the entity already being updated:
+    ///
+    /// ```ignore
+    /// let view = cx.entity().downgrade();
+    /// Dialog::new(cx)
+    ///     .handle(self.dialog.clone())
+    ///     .on_open_change(move |open, _reason, window, cx| {
+    ///         let view = view.clone();
+    ///         window.defer(cx, move |_, cx| {
+    ///             let _ = view.update(cx, |this, cx| {
+    ///                 this.dialog_open = open;
+    ///                 cx.notify();
+    ///             });
+    ///         });
+    ///     })
+    /// ```
     pub fn on_open_change(
         mut self,
         handler: impl Fn(bool, DialogChangeReason, &mut Window, &mut App) + 'static,
@@ -488,6 +518,17 @@ impl Dialog {
     }
     pub(crate) fn role(mut self, role: Role) -> Self {
         self.role = role;
+        self
+    }
+    /// Names the dialog for accessibility clients (its title, typically).
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
+        self
+    }
+    /// Describes the dialog for accessibility clients, read after its name.
+    #[doc(hidden)]
+    pub fn accessibility_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.accessibility_description = Some(description.into());
         self
     }
     #[doc(hidden)]
@@ -561,6 +602,19 @@ impl RenderOnce for Dialog {
                     .items_center()
                     .justify_center()
                     .role(self.role)
+                    .when_some(self.accessibility_label.clone(), |this, label| {
+                        this.aria_label(label)
+                    })
+                    .when_some(self.accessibility_description.clone(), |this, text| {
+                        this.aria_description(text)
+                    })
+                    // GPUI has no `aria_modal` setter. Modal tells assistive
+                    // technology that content outside the dialog is inert; only
+                    // the topmost dialog is, so a stacked alert also leaves the
+                    // dialog below it out of reach.
+                    .when(self.topmost, |this| {
+                        this.a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+                    })
                     .track_focus(&self.focus)
                     .focus_trap(format!("dialog-{}", self.layer), &self.focus)
                     .when(self.keyboard, |this| this.key_context(CONTEXT))
@@ -650,6 +704,31 @@ mod tests {
     use super::*;
     use gpui::{Context, Render, point};
     use std::{cell::RefCell, rc::Rc};
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn a_dialog_takes_an_accessible_name(cx: &mut gpui::TestAppContext) {
+        struct Named;
+        impl Render for Named {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().child(
+                    Dialog::new(cx)
+                        .accessibility_label("Discard draft?")
+                        .popup(div().size(px(10.))),
+                )
+            }
+        }
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, _| Named);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let dialog = cx.update(|window, _| {
+            crate::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.role() == Some(Role::Dialog))
+                .expect("a dialog node")
+        });
+        assert_eq!(dialog.label(), Some("Discard draft?"));
+    }
 
     #[gpui::test]
     fn close_trigger_supplies_accessible_button(cx: &mut gpui::TestAppContext) {

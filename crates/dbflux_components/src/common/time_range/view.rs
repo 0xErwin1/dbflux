@@ -18,6 +18,7 @@ use gpui_component::calendar::Date;
 use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 
 use super::state::{TimeRange, TimestampDisplayMode, validate_custom_range_parts};
+use crate::common::date::to_naive_date;
 
 /// Emitted when the effective time window changes.
 #[derive(Clone, Debug)]
@@ -268,7 +269,9 @@ impl TimeRangePanel {
         dbflux_core::chrono::NaiveDate,
     )> {
         match self.custom_date_range_picker.read(cx).date() {
-            Date::Range(Some(start), Some(end)) => Some((start, end)),
+            Date::Range(Some(start), Some(end)) => {
+                Some((to_naive_date(start)?, to_naive_date(end)?))
+            }
             _ => None,
         }
     }

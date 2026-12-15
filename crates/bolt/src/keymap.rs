@@ -67,7 +67,7 @@ pub type AttachKeyCommands = fn(Stateful<Div>, KeyCommandHandler) -> Stateful<Di
 /// propagates the keys the handler does not own.
 ///
 /// The hook is monomorphised on the product's action type on purpose:
-/// gpui-pre's `on_boxed_action` invokes the listener with the prototype
+/// gpui's `on_boxed_action` invokes the listener with the prototype
 /// clone, never the dispatched action, so a `Box<dyn Any>` handler would
 /// receive the wrong value.
 pub fn attach_key_commands<A>(element: Stateful<Div>, handler: KeyCommandHandler) -> Stateful<Div>

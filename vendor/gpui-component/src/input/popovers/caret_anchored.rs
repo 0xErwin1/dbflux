@@ -8,10 +8,13 @@
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Point, Size, Style, WeakEntity, Window, px,
+    InspectorElementId, LayoutId, Pixels, Point, Size, Style, WeakEntity, Window, px,
 };
 
+use crate::beyond_window::beyond_window_area;
 use crate::input::{EditorState, PrepaintCaretGeometry};
+
+const CARET_GAP: Pixels = px(4.);
 
 /// Computes the caret-anchored popup origin from fresh prepaint geometry.
 ///
@@ -20,11 +23,31 @@ use crate::input::{EditorState, PrepaintCaretGeometry};
 /// coordinates, matching where the caret itself is painted.
 pub(crate) fn caret_popup_anchor(geometry: PrepaintCaretGeometry) -> Point<Pixels> {
     Point::new(
-        geometry.cursor_bounds().origin.x - px(4.),
-        geometry.cursor_bounds().origin.y
-            + geometry.scroll_offset().y
-            + geometry.line_height()
-            + px(4.),
+        geometry.cursor_bounds().origin.x - CARET_GAP,
+        caret_top(geometry) + geometry.line_height() + CARET_GAP,
+    )
+}
+
+fn caret_top(geometry: PrepaintCaretGeometry) -> Pixels {
+    geometry.cursor_bounds().origin.y + geometry.scroll_offset().y
+}
+
+/// Moves a popup that does not fit below the caret in `room` above it, when
+/// there is more room there.
+fn fit_popup_origin(
+    anchor: Point<Pixels>,
+    popup_height: Pixels,
+    geometry: PrepaintCaretGeometry,
+    room: Bounds<Pixels>,
+) -> Point<Pixels> {
+    let space_below = room.bottom() - anchor.y;
+    let space_above = caret_top(geometry) - CARET_GAP - room.top();
+    if popup_height <= space_below || space_above <= space_below {
+        return anchor;
+    }
+    Point::new(
+        anchor.x,
+        (caret_top(geometry) - CARET_GAP - popup_height).max(room.top()),
     )
 }
 
@@ -94,16 +117,19 @@ impl Element for CaretAnchoredPopup {
         };
         let anchor = caret_popup_anchor(geometry);
         let mut content = (self.build)(anchor, window, cx);
-        let viewport = window.viewport_size();
-        content.layout_as_root(
+        // Shown beyond the window, the popup fits the area around it instead.
+        let room = beyond_window_area(window)
+            .unwrap_or_else(|| Bounds::new(Point::default(), window.viewport_size()));
+        let size = content.layout_as_root(
             Size {
-                width: AvailableSpace::Definite(viewport.width),
-                height: AvailableSpace::Definite(viewport.height),
+                width: AvailableSpace::Definite(room.size.width),
+                height: AvailableSpace::Definite(room.size.height),
             },
             window,
             cx,
         );
-        content.prepaint_at(anchor, window, cx);
+        let origin = fit_popup_origin(anchor, size.height, geometry, room);
+        content.prepaint_at(origin, window, cx);
         self.content = Some(content);
     }
 
@@ -120,13 +146,5 @@ impl Element for CaretAnchoredPopup {
         if let Some(content) = self.content.as_mut() {
             content.paint(window, cx);
         }
-    }
-}
-
-impl IntoElement for CaretAnchoredPopup {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }

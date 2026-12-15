@@ -27,13 +27,15 @@ use gpui::{Div, Entity, Stateful, Window};
 use ropey::Rope;
 
 use super::decorations::DecorationCollections;
+use super::line_decorations::LineDecorationProviders;
 use super::lsp::{
-    CompletionCommitHandler, CompletionSelectionReader, ContextMenuContent, HoverDefinition,
+    CompletionCommitHandler, CompletionSelectionReader, ContextMenuContent, HoverDefinition, Inlay,
     InlineCompletion, KeyInterceptor,
 };
+use super::spacers::SpacerProvider;
 use crate::input::{
-    HighlightStyleResolver, InputEdit, InputHighlighter, RangeDecoration, SyntaxContext,
-    TextDecoration,
+    GutterDecoration, HighlightStyleResolver, InputEdit, InputHighlighter, LineDecoration,
+    OverviewRulerDecoration, RangeDecoration, SyntaxContext, TextDecoration,
 };
 use crate::input::{HoverPopoverState, Lsp};
 use gpui::Task;
@@ -49,13 +51,34 @@ pub struct TextareaMode;
 /// Source code, with language features: the mode of [`crate::input::EditorState`].
 pub struct EditorMode;
 
-mod sealed {
-    pub trait Sealed {}
+pub(crate) mod sealed {
+    use super::{Inlay, InputBaseState, InputModeKind, Window};
+
+    /// Also holds the hooks the shared element calls that are not public API,
+    /// since code outside the crate cannot name this trait.
+    pub trait Sealed {
+        /// Inlay hints to draw between the characters, sorted by offset.
+        fn inlay_hints(_state: &InputBaseState<Self>) -> &[Inlay]
+        where
+            Self: InputModeKind,
+        {
+            &[]
+        }
+
+        /// Gives soft wrap the width of each inlay hint before layout.
+        fn sync_inlay_hint_widths(
+            _state: &mut InputBaseState<Self>,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<InputBaseState<Self>>,
+        ) where
+            Self: InputModeKind,
+        {
+        }
+    }
 }
 
 impl sealed::Sealed for InputMode {}
 impl sealed::Sealed for TextareaMode {}
-impl sealed::Sealed for EditorMode {}
 
 /// The modes whose layout spans more than one line: [`TextareaMode`] and
 /// [`EditorMode`].
@@ -75,7 +98,7 @@ impl MultiLineMode for EditorMode {}
 /// renderer is generic over the mode, so it cannot name `EditorExtras` and
 /// reach its fields directly, and these are the accessors it goes through
 /// instead. Every one of them has an empty answer, which is what a plain input
-/// and a textarea give.
+/// gives; a textarea answers only [`Self::decoration_layers`].
 ///
 /// [`InputModeKind`] is *behavior*: points where the engine hands control back
 /// during an edit. Adding a field an editor renders belongs here and leaves
@@ -86,9 +109,62 @@ pub trait InputExtras: Default + 'static {
         Vec::new()
     }
 
+    /// Changes whenever [`Self::decoration_layers`] are set again. Edits that only move
+    /// their ranges leave it as it is.
+    fn decorations_revision(&self) -> u64 {
+        0
+    }
+
     /// Geometric decorations intersecting visible, non-folded buffer spans.
     fn range_decorations(&self, _ranges: &[std::ops::Range<usize>]) -> Vec<&RangeDecoration> {
         Vec::new()
+    }
+
+    /// Return the gutter decoration strip width, or `None` when no gutter
+    /// collection exists.
+    fn gutter_decorations_width(&self) -> Option<gpui::Pixels> {
+        None
+    }
+
+    /// Return the gutter decorations that touch a UTF-8 byte range, in paint
+    /// order. An empty decoration touches the range when it lies inside it.
+    fn gutter_decorations(&self, _range: std::ops::Range<usize>) -> Vec<&GutterDecoration> {
+        Vec::new()
+    }
+
+    /// Return all overview ruler decorations in paint order.
+    fn overview_ruler_decorations(&self) -> Vec<&OverviewRulerDecoration> {
+        Vec::new()
+    }
+
+    /// A number that changes whenever an overview ruler collection is created,
+    /// replaced, extended, cleared or released.
+    fn overview_ruler_revision(&self) -> u64 {
+        0
+    }
+
+    /// Line decorations for the visible buffer rows, in collection order.
+    fn line_decorations(
+        &self,
+        _rows: std::ops::Range<usize>,
+        _cx: &gpui::App,
+    ) -> Vec<LineDecoration> {
+        Vec::new()
+    }
+
+    /// Whether any line decoration collection has a provider.
+    fn has_line_decorations(&self) -> bool {
+        false
+    }
+
+    /// Whether any line decoration collection's provider has gutter icons.
+    fn has_gutter_icons(&self) -> bool {
+        false
+    }
+
+    /// The provider of the spacers, if one is set.
+    fn spacer_provider(&self) -> Option<Rc<dyn SpacerProvider>> {
+        None
     }
 
     /// Semantic-token styles for a visible range, when an LSP supplies them.
@@ -223,6 +299,14 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
     ) {
     }
 
+    /// Slides decoration ranges along with a sorted, disjoint batch of
+    /// `(pre_edit_range, inserted_len)` edits.
+    fn adjust_annotations_batch(
+        _state: &mut InputBaseState<Self>,
+        _edits: &[(std::ops::Range<usize>, usize)],
+    ) {
+    }
+
     /// Refreshes language-server state after the text changed.
     fn refresh_language_features(
         _state: &mut InputBaseState<Self>,
@@ -344,6 +428,7 @@ impl InputModeKind for InputMode {
     type Extras = FieldExtras;
 
     fn reset_annotations(state: &mut InputBaseState<Self>) {
+        state.extras.layer.decorations.clear();
         state.extras.decorations.clear();
     }
 
@@ -352,28 +437,119 @@ impl InputModeKind for InputMode {
         range: &std::ops::Range<usize>,
         new_len: usize,
     ) {
+        state.extras.layer.adjust_for_edit(range, new_len);
         state.extras.decorations.adjust_for_edit(range, new_len);
+    }
+
+    fn adjust_annotations_batch(
+        state: &mut InputBaseState<Self>,
+        edits: &[(std::ops::Range<usize>, usize)],
+    ) {
+        state.extras.layer.adjust_for_edits(edits);
+        state.extras.decorations.adjust_for_edits(edits);
     }
 }
 
-/// What a single-line field adds on top of the shared engine: the text
-/// decorations a host installs with
+/// What a single-line field adds on top of the shared engine: the one layer
+/// of text decorations a textarea has, set with
+/// [`InputBaseState::set_decorations`], and the independent collections a host
+/// installs with
 /// [`InputBaseState::<InputMode>::create_decorations_collection`].
 #[derive(Default)]
 pub struct FieldExtras {
+    pub(crate) layer: TextareaExtras,
     pub(crate) decorations: DecorationCollections,
 }
 
 impl InputExtras for FieldExtras {
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
-        self.decorations.iter().collect()
+        let mut layers = self.layer.decoration_layers();
+        layers.extend(self.decorations.iter());
+        layers
+    }
+
+    fn decorations_revision(&self) -> u64 {
+        self.layer
+            .decorations_revision()
+            .wrapping_add(self.decorations.revision())
     }
 }
+
+/// Extras that carry the one layer of text decorations set with
+/// [`InputBaseState::set_decorations`].
+pub trait TextDecorationLayer: InputExtras {
+    #[doc(hidden)]
+    fn layer(&self) -> &TextareaExtras;
+    #[doc(hidden)]
+    fn layer_mut(&mut self) -> &mut TextareaExtras;
+}
+
+impl TextDecorationLayer for TextareaExtras {
+    fn layer(&self) -> &TextareaExtras {
+        self
+    }
+
+    fn layer_mut(&mut self) -> &mut TextareaExtras {
+        self
+    }
+}
+
+impl TextDecorationLayer for FieldExtras {
+    fn layer(&self) -> &TextareaExtras {
+        &self.layer
+    }
+
+    fn layer_mut(&mut self) -> &mut TextareaExtras {
+        &mut self.layer
+    }
+}
+
 impl InputModeKind for TextareaMode {
     const MULTI_LINE: bool = true;
 
-    /// Ordinary multi-line text needs nothing beyond the shared engine.
-    type Extras = ();
+    /// Ordinary multi-line text, with decorations its owner sets.
+    type Extras = TextareaExtras;
+
+    fn reset_annotations(state: &mut InputBaseState<Self>) {
+        state.extras.decorations.clear();
+    }
+
+    fn adjust_annotations(
+        state: &mut InputBaseState<Self>,
+        range: &std::ops::Range<usize>,
+        new_len: usize,
+    ) {
+        state.extras.adjust_for_edit(range, new_len);
+    }
+
+    fn adjust_annotations_batch(
+        state: &mut InputBaseState<Self>,
+        edits: &[(std::ops::Range<usize>, usize)],
+    ) {
+        state.extras.adjust_for_edits(edits);
+    }
+}
+
+/// What a textarea adds: one layer of text decorations, such as inline marks. Their ranges follow edits like an
+/// editor's decoration collections.
+#[derive(Default)]
+pub struct TextareaExtras {
+    pub(crate) decorations: Vec<TextDecoration>,
+    pub(crate) revision: u64,
+}
+
+impl InputExtras for TextareaExtras {
+    fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
+        if self.decorations.is_empty() {
+            Vec::new()
+        } else {
+            vec![&self.decorations[..]]
+        }
+    }
+
+    fn decorations_revision(&self) -> u64 {
+        self.revision
+    }
 }
 // `EditorMode`'s implementation lives with the editor code, next to the
 // language features it dispatches to.
@@ -383,6 +559,11 @@ pub struct EditorExtras {
     pub(crate) lsp: Lsp,
     pub(crate) decorations: DecorationCollections,
     pub(crate) range_decorations: DecorationCollections<RangeDecoration>,
+    pub(crate) gutter_decorations: DecorationCollections<GutterDecoration>,
+    pub(crate) gutter_decorations_width: gpui::Pixels,
+    pub(crate) overview_ruler_decorations: DecorationCollections<OverviewRulerDecoration>,
+    pub(crate) line_decorations: LineDecorationProviders,
+    pub(crate) spacer_provider: Option<Rc<dyn SpacerProvider>>,
     pub(crate) inline_completion: InlineCompletion,
     pub(crate) context_menu_content: ContextMenuContent,
     pub(crate) hover_popover: Option<HoverPopoverState>,
@@ -399,6 +580,11 @@ impl Default for EditorExtras {
             lsp: Lsp::default(),
             decorations: DecorationCollections::default(),
             range_decorations: DecorationCollections::default(),
+            gutter_decorations: DecorationCollections::default(),
+            gutter_decorations_width: gpui::px(3.),
+            overview_ruler_decorations: DecorationCollections::default(),
+            line_decorations: LineDecorationProviders::default(),
+            spacer_provider: None,
             inline_completion: InlineCompletion::default(),
             context_menu_content: ContextMenuContent::default(),
             hover_popover: None,

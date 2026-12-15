@@ -1,11 +1,10 @@
 use crate::input::InputState;
 use std::rc::Rc;
 
-use gpui::Focusable;
 use gpui::{
     AnyElement, App, Entity, EventEmitter, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement, RenderOnce, Role, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    Window, actions, div, prelude::FluentBuilder as _,
+    MouseButton, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Window, actions, div, prelude::FluentBuilder as _,
 };
 
 use crate::{Button, InputBase, StyledExt as _};
@@ -88,6 +87,31 @@ impl InputState {
         }
         cx.emit(NumberInputEvent::Step(action));
     }
+
+    /// Whether the value already sits at or past the bound in `action`'s
+    /// direction, so a step that way cannot move it.
+    fn is_number_step_at_bound(&self, action: StepAction) -> bool {
+        let bound = match action {
+            StepAction::Increment => self.number_max,
+            StepAction::Decrement => self.number_min,
+        };
+        bound.is_some_and(|bound| is_at_bound(&self.unmask_value(), action, bound))
+    }
+}
+
+/// Whether `value` sits at or past `bound` in `action`'s direction.
+///
+/// An empty or unparsable value has nothing to decrement, so it is at the
+/// `min`; incrementing it starts the value inside the range (see
+/// [`step_value`]).
+fn is_at_bound(value: &str, action: StepAction, bound: f64) -> bool {
+    let Ok(value) = value.trim().parse::<f64>() else {
+        return action == StepAction::Decrement;
+    };
+    match action {
+        StepAction::Increment => value >= bound,
+        StepAction::Decrement => value <= bound,
+    }
 }
 
 type StepHandler = Rc<dyn Fn(StepAction, &mut Window, &mut App)>;
@@ -103,8 +127,10 @@ pub struct NumberInput {
     on_step: Option<StepHandler>,
     decrement_button: Option<ButtonDecorator>,
     increment_button: Option<ButtonDecorator>,
+    stepper: bool,
     input: Option<AnyElement>,
     controls_right: bool,
+    accessibility_label: Option<SharedString>,
 }
 
 /// The built-in text region of a [`NumberInput`].
@@ -164,8 +190,10 @@ impl NumberInput {
             on_step: None,
             decrement_button: None,
             increment_button: None,
+            stepper: true,
             input: None,
             controls_right: false,
+            accessibility_label: None,
         }
     }
 
@@ -194,6 +222,15 @@ impl NumberInput {
         self
     }
 
+    /// Set whether the increment and decrement buttons are rendered.
+    ///
+    /// The buttons are rendered by default. Up and Down keys continue to step
+    /// the value when they are omitted.
+    pub fn stepper(mut self, stepper: bool) -> Self {
+        self.stepper = stepper;
+        self
+    }
+
     /// Decorate the built-in text region with an editor, adornments, and styles.
     pub fn input(mut self, input: impl IntoElement) -> Self {
         self.input = Some(input.into_any_element());
@@ -203,6 +240,15 @@ impl NumberInput {
     /// Stack both step buttons on the right side of the text region.
     pub fn controls_right(mut self) -> Self {
         self.controls_right = true;
+        self
+    }
+
+    /// Sets the name exposed to accessibility clients.
+    ///
+    /// A number input has no visible text of its own to be named by, so set
+    /// this unless the input is named some other way.
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
         self
     }
 }
@@ -233,42 +279,73 @@ impl RenderOnce for NumberInput {
             })
         });
         self.state.update(cx, |state, _| state.ensure_number_mask());
-        let value = self.state.read(cx).value().parse::<f64>().ok();
-        let decrement_button = self.decrement_button.map_or_else(
-            || Button::new("decrement"),
-            |decorate| decorate(Button::new("decrement")),
-        );
-        let increment_button = self.increment_button.map_or_else(
-            || Button::new("increment"),
-            |decorate| decorate(Button::new("increment")),
-        );
+        // A step computed from the value has no single size to report, and a
+        // step that cannot move the value is not reported either.
+        let (value, min, max, step) = {
+            let state = self.state.read(cx);
+            let step = match &state.number_step {
+                Some(NumberStep::Fixed(step)) if step.is_finite() && *step > 0. => Some(*step),
+                _ => None,
+            };
+            (
+                state.value().parse::<f64>().ok(),
+                state.number_min,
+                state.number_max,
+                step,
+            )
+        };
+        // A step button that cannot move the value is disabled, so it does not
+        // look pressable at the `min`/`max` bound.
+        let (decrement_disabled, increment_disabled) = {
+            let state = self.state.read(cx);
+            (
+                disabled || state.is_number_step_at_bound(StepAction::Decrement),
+                disabled || state.is_number_step_at_bound(StepAction::Increment),
+            )
+        };
+        let decrement_button = self.stepper.then(|| {
+            self.decrement_button.map_or_else(
+                || Button::new("decrement"),
+                |decorate| decorate(Button::new("decrement")),
+            )
+        });
+        let increment_button = self.stepper.then(|| {
+            self.increment_button.map_or_else(
+                || Button::new("increment"),
+                |decorate| decorate(Button::new("increment")),
+            )
+        });
         let text = NumberInputText::new().children(self.input);
 
-        // Stepping is driven from the focused editor, so the buttons never take
-        // focus themselves; otherwise every press would pull the focus ring off
-        // the frame and hand it straight back.
-        let decrement_button = decrement_button
-            .when(controls_right, |this| this.flex_1().min_h_0())
-            .when(!controls_right, |this| this.flex_none())
-            .focusable(false)
-            .disabled(disabled)
-            .on_click({
-                let on_step = on_step.clone();
-                move |_, window, cx| {
-                    on_step(StepAction::Decrement, window, cx);
-                }
-            });
-        let increment_button = increment_button
-            .when(controls_right, |this| this.flex_1().min_h_0())
-            .when(!controls_right, |this| this.flex_none())
-            .focusable(false)
-            .disabled(disabled)
-            .on_click({
-                let on_step = on_step.clone();
-                move |_, window, cx| {
-                    on_step(StepAction::Increment, window, cx);
-                }
-            });
+        let decrement_button = decrement_button.map(|button| {
+            // Stepping is driven from the focused editor, so the buttons never
+            // take focus themselves; otherwise every press would pull the focus
+            // ring off the frame and hand it straight back.
+            button
+                .when(controls_right, |this| this.flex_1().min_h_0())
+                .when(!controls_right, |this| this.flex_none())
+                .focusable(false)
+                .disabled(decrement_disabled)
+                .on_click({
+                    let on_step = on_step.clone();
+                    move |_, window, cx| {
+                        on_step(StepAction::Decrement, window, cx);
+                    }
+                })
+        });
+        let increment_button = increment_button.map(|button| {
+            button
+                .when(controls_right, |this| this.flex_1().min_h_0())
+                .when(!controls_right, |this| this.flex_none())
+                .focusable(false)
+                .disabled(increment_disabled)
+                .on_click({
+                    let on_step = on_step.clone();
+                    move |_, window, cx| {
+                        on_step(StepAction::Increment, window, cx);
+                    }
+                })
+        });
 
         let content = if controls_right {
             div()
@@ -276,13 +353,16 @@ impl RenderOnce for NumberInput {
                 .items_center()
                 .size_full()
                 .child(text.children(self.children))
-                .child(
-                    div()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(increment_button)
-                        .child(decrement_button),
+                .when_some(
+                    self.stepper.then(|| {
+                        div()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .when_some(increment_button, |this, button| this.child(button))
+                            .when_some(decrement_button, |this, button| this.child(button))
+                    }),
+                    |this, buttons| this.child(buttons),
                 )
                 .into_any_element()
         } else {
@@ -290,19 +370,37 @@ impl RenderOnce for NumberInput {
                 .flex()
                 .items_center()
                 .size_full()
-                .child(decrement_button)
+                .when_some(decrement_button, |this, button| this.child(button))
                 .child(text.children(self.children))
-                .child(increment_button)
+                .when_some(increment_button, |this, button| this.child(button))
                 .into_any_element()
         };
 
         InputBase::new(("number-input", self.state.entity_id()))
-            .track_focus(&self.state.focus_handle(cx))
+            // The editor rendered below owns the state's focus handle. Tracking it
+            // here as well would make two painted elements claim accessibility
+            // focus in one frame (#3873); the key context above still receives
+            // the editor's Up and Down, so clicks on the frame hand focus over.
+            .on_mouse_down(MouseButton::Left, {
+                let state = self.state.clone();
+                move |_, window, cx| {
+                    if !window.default_prevented() {
+                        state.update(cx, |state, cx| state.focus(window, cx));
+                        window.prevent_default();
+                    }
+                }
+            })
             .flex()
             .items_center()
             .disabled(disabled)
             .role(Role::SpinButton)
+            .when_some(self.accessibility_label, |this, label| {
+                this.aria_label(label)
+            })
             .when_some(value, |this, value| this.aria_numeric_value(value))
+            .when_some(min, |this, min| this.aria_min_numeric_value(min))
+            .when_some(max, |this, max| this.aria_max_numeric_value(max))
+            .when_some(step, |this, step| this.aria_numeric_value_step(step))
             .key_context(CONTEXT)
             .on_action({
                 let on_step = on_step.clone();
@@ -328,6 +426,10 @@ impl RenderOnce for NumberInput {
 }
 
 /// Step a numeric string while preserving decimal precision and range direction.
+///
+/// Returns `None` when the step cannot move the value: at or past the bound in
+/// the pressed direction, or decrementing an empty or unparsable value while a
+/// `min` is set.
 pub fn step_value(
     value: &str,
     action: StepAction,
@@ -340,6 +442,9 @@ pub fn step_value(
     }
 
     let current = value.trim().parse::<f64>().ok();
+    if current.is_none() && action == StepAction::Decrement && min.is_some() {
+        return None;
+    }
     let mut new_value = match action {
         StepAction::Increment => current.unwrap_or(0.) + step,
         StepAction::Decrement => current.unwrap_or(0.) - step,
@@ -376,9 +481,10 @@ mod tests {
     use super::*;
 
     use crate::theme::Theme;
+    use gpui::Focusable as _;
     use gpui::{
-        AppContext as _, Context, Entity, Modifiers, MouseButton, Render, TestAppContext,
-        VisualTestContext, point, px,
+        AppContext as _, Context, Element as _, Entity, Modifiers, MouseButton, Render,
+        TestAppContext, VisualTestContext, accesskit, point, px,
     };
 
     struct StepperHarness {
@@ -403,16 +509,20 @@ mod tests {
     fn pressing_a_step_button_never_takes_focus_off_the_editor(cx: &mut TestAppContext) {
         cx.update(crate::init);
 
-        let mut created: Option<Entity<InputState>> = None;
+        let created_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.set_global(Theme::default());
-                let state = cx.new(|cx| InputState::new(window, cx).step(1.));
-                created = Some(state.clone());
-                cx.new(|_| StepperHarness { state })
+            cx.open_window(Default::default(), {
+                let created_slot = created_slot.clone();
+                move |window, cx| {
+                    cx.set_global(Theme::default());
+                    let state = cx.new(|cx| InputState::new(window, cx).step(1.));
+                    *created_slot.borrow_mut() = Some(state.clone());
+                    cx.new(|_| StepperHarness { state })
+                }
             })
-            .unwrap()
         });
+        let window = cx.foreground_executor().block_test(window).unwrap();
+        let created = created_slot.take();
         let state = created.unwrap();
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
 
@@ -463,6 +573,50 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn projects_the_value_range_and_step_to_accessibility(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            cx.set_global(Theme::default());
+            let render_node = |state: &Entity<InputState>, window: &mut Window, cx: &mut App| {
+                let mut node = accesskit::Node::new(Role::SpinButton);
+                NumberInput::new(state)
+                    .render(window, cx)
+                    .into_element()
+                    .write_a11y_info(&mut node);
+                node
+            };
+
+            let state = cx.new(|cx| InputState::new(window, cx).min(0.).max(10.).step(2.));
+            state.update(cx, |state, cx| state.set_value("4", window, cx));
+            let node = render_node(&state, window, cx);
+            assert_eq!(node.numeric_value(), Some(4.));
+            assert_eq!(node.min_numeric_value(), Some(0.));
+            assert_eq!(node.max_numeric_value(), Some(10.));
+            assert_eq!(node.numeric_value_step(), Some(2.));
+
+            // No bounds are reported where none are set, and no step where it
+            // depends on the value.
+            let state = cx.new(|cx| InputState::new(window, cx).step_by(|_, _, _| 1.));
+            let node = render_node(&state, window, cx);
+            assert_eq!(node.min_numeric_value(), None);
+            assert_eq!(node.max_numeric_value(), None);
+            assert_eq!(node.numeric_value_step(), None);
+
+            // A step that cannot move the value is not reported, and a step
+            // set after construction is.
+            let state = cx.new(|cx| InputState::new(window, cx).step(0.));
+            let node = render_node(&state, window, cx);
+            assert_eq!(node.numeric_value_step(), None);
+            state.update(cx, |state, cx| {
+                state.set_step(NumberStep::Fixed(0.5), window, cx)
+            });
+            let node = render_node(&state, window, cx);
+            assert_eq!(node.numeric_value_step(), Some(0.5));
+        });
+    }
+
     #[test]
     fn stepping_preserves_precision_and_directional_bounds() {
         assert_eq!(
@@ -485,5 +639,27 @@ mod tests {
             step_value("5", StepAction::Decrement, 10., Some(0.), None).as_deref(),
             Some("0")
         );
+    }
+
+    #[test]
+    fn step_is_at_bound_when_it_cannot_move_the_value() {
+        // At or past the bound on the pressed side.
+        assert!(is_at_bound("10", StepAction::Increment, 10.));
+        assert!(is_at_bound("10.0", StepAction::Increment, 10.));
+        assert!(is_at_bound("1000", StepAction::Increment, 10.));
+        assert!(is_at_bound("0", StepAction::Decrement, 0.));
+        assert!(is_at_bound("-5", StepAction::Decrement, 0.));
+
+        // Inside the range, or out of range on the other side.
+        assert!(!is_at_bound("9.5", StepAction::Increment, 10.));
+        assert!(!is_at_bound("0.1", StepAction::Decrement, 0.));
+        assert!(!is_at_bound("1000", StepAction::Decrement, 10.));
+
+        // Incrementing an empty or intermediate value moves into the range,
+        // but with a `min` there is nothing to decrement.
+        assert!(!is_at_bound("", StepAction::Increment, 0.));
+        assert!(!is_at_bound("-", StepAction::Increment, 0.));
+        assert!(is_at_bound("", StepAction::Decrement, 0.));
+        assert!(is_at_bound("-", StepAction::Decrement, -10.));
     }
 }

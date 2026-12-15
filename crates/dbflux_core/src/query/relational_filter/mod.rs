@@ -10,10 +10,6 @@ mod integration_sqlite;
     reason = "Preserve the public error payload alias despite its private module path"
 )]
 pub use parser::ParseError;
-#[expect(
-    unreachable_pub,
-    reason = "Preserve the public lowering return-type alias and the root error re-export"
-)]
 pub use resolver::{RelationalLowering, ResolveError};
 
 use crate::query::visual_query::SourceTable;

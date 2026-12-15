@@ -3,13 +3,14 @@ use gpui::{
 };
 
 use std::{
+    collections::HashMap,
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
 
 use crate::text::{
     SelectionFormat,
-    node::{BlockNode, NodeContext, SourceRangeSelection},
+    node::{BlockNode, NodeContext, SelectionStyles, SourceRangeSelection, Span},
 };
 
 /// The parsed document AST.
@@ -17,6 +18,13 @@ use crate::text::{
 pub(crate) struct ParsedDocument {
     pub(crate) source: SharedString,
     pub(crate) blocks: Arc<Vec<BlockNode>>,
+    /// Where the target of each footnote link was written in the source, by
+    /// the fragment the link names (`fn-1`, `fnref-1`, `fnref-1-2`).
+    ///
+    /// `None` when the source defines no footnote. A Markdown source that
+    /// defines one is numbered and paired as a whole, so text appended to it
+    /// is parsed together with the rest rather than from the last block.
+    pub(crate) footnotes: Option<Arc<HashMap<SharedString, Span>>>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -52,8 +60,11 @@ pub(crate) enum PrevBlock {
 /// that shows anything, and the visible block before it. Link definitions
 /// and other blocks that render nothing are skipped, so a document opening
 /// with `[ref]: url` still starts flush.
-pub(crate) fn flow_position(blocks: &[BlockNode], ix: usize) -> (bool, PrevBlock) {
-    let prev = blocks[..ix].iter().rev().find(|block| {
+pub(crate) fn flow_position<B: std::borrow::Borrow<BlockNode>>(
+    blocks: &[B],
+    ix: usize,
+) -> (bool, PrevBlock) {
+    let prev = blocks[..ix].iter().rev().map(B::borrow).find(|block| {
         !matches!(
             block,
             BlockNode::Definition { .. } | BlockNode::Break { .. } | BlockNode::Unknown
@@ -75,6 +86,20 @@ impl NodeRenderOptions {
 }
 
 impl ParsedDocument {
+    /// Whether text appended to this document has to be parsed together
+    /// with all of it rather than from its last block: its footnotes are
+    /// paired with their references and numbered across the whole source.
+    pub(crate) fn parses_whole(&self) -> bool {
+        self.footnotes.is_some()
+    }
+
+    /// The source a footnote link's target was drawn from, for a link to
+    /// `#fragment`.
+    pub(crate) fn footnote_target(&self, url: &str) -> Option<Range<usize>> {
+        let span = self.footnotes.as_ref()?.get(url.strip_prefix('#')?)?;
+        Some(span.start..span.end)
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = String::new();
         for block in self.blocks.iter() {
@@ -90,16 +115,13 @@ impl ParsedDocument {
     /// top-level blocks are joined with a blank line so the result re-renders
     /// with the same block structure.
     ///
-    /// A block only learns its selection when it is painted, so in a scrollable
-    /// (virtualized) view every block the user scrolled past reports nothing.
-    /// The selection is one continuous range, so blocks it spans that came up
-    /// empty are inside it and are emitted whole rather than dropped. `blocks`
-    /// bounds that span; it comes from the selection endpoints, which hold on to
-    /// their block index even after it scrolls out of view (the painted blocks
-    /// alone cannot bound the span, because the press that starts a drag leaves
-    /// an empty selection that never reaches paint). Without it, fall back to
-    /// the painted blocks. (Source mode is only used by non-scrollable views,
-    /// where `blocks` is `None` and every block paints.)
+    /// Paint and synchronous Copy project the current gesture onto retained
+    /// native layouts. In a scrollable (virtualized) view some covered blocks
+    /// have never been laid out and report nothing. The selection is continuous,
+    /// so its interior blocks are emitted whole rather than dropped. `blocks`
+    /// bounds that span; it comes from the selection endpoints, which hold on
+    /// to their block index even after scrolling out of view. Without it, fall
+    /// back to the blocks with projected selections.
     ///
     /// A standalone image (a paragraph that is only an image) has no selectable
     /// text run, so it never carries a selection of its own. It is therefore
@@ -129,6 +151,20 @@ impl ParsedDocument {
         let (first, last) = match blocks {
             Some(blocks) => (*blocks.start().min(&last_ix), *blocks.end().min(&last_ix)),
             None => (painted_first, painted_last),
+        };
+
+        // A selection within one style copies as the text it renders; one
+        // that is only partly painted cannot tell, and keeps its source.
+        let format = match format {
+            SelectionFormat::SourceAcrossStyles
+                if first == last
+                    && painted[first]
+                    && self.blocks[first].selection_styles() != SelectionStyles::Mixed =>
+            {
+                SelectionFormat::Plain
+            }
+            SelectionFormat::SourceAcrossStyles => SelectionFormat::Source,
+            format => format,
         };
 
         if format == SelectionFormat::Plain {

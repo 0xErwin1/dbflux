@@ -254,7 +254,7 @@ fn with_count(mut keys: Vec<gpui::Keystroke>, count: Option<usize>) -> Vec<gpui:
     let prefix: Vec<gpui::Keystroke> = count
         .to_string()
         .chars()
-        .filter_map(|digit| gpui::Keystroke::parse(&digit.to_string()).ok())
+        .filter_map(|digit| crate::key_hints::parse_keystroke(&digit.to_string()).ok())
         .collect();
     keys.splice(0..0, prefix);
     keys
@@ -395,6 +395,9 @@ impl VimBinding {
         cx: &mut Context<H>,
     ) -> Self {
         let input_id = input.entity_id();
+        // Normal mode locks the input read-only, yet `u` and `Ctrl+R` still edit
+        // it: the lock must not clear the undo history.
+        input.update(cx, |state, _| state.set_history_kept_when_readonly(true));
         let focus_handle = input.read(cx).focus_handle(cx);
         let focus_out = cx.on_focus_out(&focus_handle, window, move |host, _, _, cx| {
             Self::blur(host, input_id, cx);

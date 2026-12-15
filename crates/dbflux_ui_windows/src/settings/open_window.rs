@@ -60,8 +60,9 @@ pub fn open_settings_at_ssh_host_keys(app_state: Entity<AppStateEntity>, cx: &mu
 
 /// Opens the Settings window or focuses it if one is already open.
 ///
-/// When a window already exists, focuses it and returns without invoking
-/// `setup`. The `section` parameter is only honored when opening a new
+/// When a window already exists, or is still being opened by an earlier call,
+/// focuses it (or does nothing, while it has no handle yet) and returns without
+/// invoking `setup`. The `section` parameter is only honored when opening a new
 /// window — existing windows keep whichever section the user was on.
 ///
 /// `setup` runs inside the new window's `Context<Root>` and is the right
@@ -89,6 +90,15 @@ pub fn open_or_focus_settings<S>(
         }
     }
 
+    // `open_window` returns a task, so the handle is stored one turn after the
+    // call. A second call in that gap would find neither a handle nor a window.
+    if app_state.read(cx).settings_window_opening {
+        return;
+    }
+    app_state.update(cx, |state, _| {
+        state.settings_window_opening = true;
+    });
+
     let bounds = platform::fitted_window_bounds(WINDOW_WIDTH, WINDOW_HEIGHT, cx);
 
     let mut options = WindowOptions {
@@ -105,7 +115,7 @@ pub fn open_or_focus_settings<S>(
 
     let app_state_for_new = app_state.clone();
 
-    let open_result = cx.open_window(options, move |window, cx| {
+    let open_task = cx.open_window(options, move |window, cx| {
         dbflux_ui_base::ui_automation::install(window, cx);
 
         let settings = cx.new(|cx| match section {
@@ -120,20 +130,35 @@ pub fn open_or_focus_settings<S>(
         cx.new(|cx| Root::new(settings, window, cx))
     });
 
-    let Ok(handle) = open_result else {
-        return;
-    };
+    cx.spawn(async move |cx| {
+        let handle = match open_task.await {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::warn!("Failed to open settings window: {:?}", error);
+                cx.update(|cx| {
+                    app_state.update(cx, |state, _| {
+                        state.settings_window_opening = false;
+                    });
+                });
+                return;
+            }
+        };
 
-    app_state.update(cx, |state, _| {
-        state.settings_window = Some(handle);
-    });
+        cx.update(|cx| {
+            app_state.update(cx, |state, _| {
+                state.settings_window = Some(handle);
+                state.settings_window_opening = false;
+            });
 
-    if let Err(e) = handle.update(cx, |_root, window, cx| {
-        window.activate_window();
-        cx.notify();
-    }) {
-        log::warn!("Failed to activate settings window: {:?}", e);
-    }
+            if let Err(e) = handle.update(cx, |_root, window, cx| {
+                window.activate_window();
+                cx.notify();
+            }) {
+                log::warn!("Failed to activate settings window: {:?}", e);
+            }
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -148,5 +173,96 @@ mod window_title_i18n_tests {
                 "connection_manager.tab.settings resolved empty for locale {locale}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod open_window_tests {
+    use super::{AppStateEntity, Entity, Root, SettingsCoordinator, open_or_focus_settings};
+    use dbflux_storage::bootstrap::StorageRuntime;
+    use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+    use gpui::{AppContext as _, TestAppContext};
+
+    fn app_state(cx: &mut TestAppContext) -> Entity<AppStateEntity> {
+        cx.update(gpui_component::init);
+        cx.update(dbflux_components::theme::init);
+        cx.update(dbflux_ui_base::keymap::init_keymap);
+        cx.update(|cx| {
+            let host = cx.new(|_| ToastHost::new());
+            cx.set_global(ToastGlobal { host });
+            cx.new(|_| {
+                let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+                AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+            })
+        })
+    }
+
+    fn settings_windows(cx: &mut TestAppContext) -> usize {
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<Root>())
+                .filter(|handle| {
+                    handle
+                        .read_with(cx, |root, _| {
+                            root.view()
+                                .clone()
+                                .downcast::<SettingsCoordinator>()
+                                .is_ok()
+                        })
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+    }
+
+    #[gpui::test]
+    fn two_opens_in_a_row_open_one_settings_window(cx: &mut TestAppContext) {
+        let app_state = app_state(cx);
+
+        cx.update(|cx| {
+            open_or_focus_settings(app_state.clone(), None, cx, |_, _| {});
+            open_or_focus_settings(app_state.clone(), None, cx, |_, _| {});
+        });
+        cx.run_until_parked();
+
+        assert_eq!(settings_windows(cx), 1, "the second open found the first");
+        let recorded = cx.update(|cx| app_state.read(cx).settings_window);
+        assert!(recorded.is_some(), "the opened window is recorded");
+    }
+
+    #[gpui::test]
+    fn an_open_after_the_window_settled_focuses_it(cx: &mut TestAppContext) {
+        let app_state = app_state(cx);
+
+        cx.update(|cx| open_or_focus_settings(app_state.clone(), None, cx, |_, _| {}));
+        cx.run_until_parked();
+        cx.update(|cx| open_or_focus_settings(app_state.clone(), None, cx, |_, _| {}));
+        cx.run_until_parked();
+
+        assert_eq!(settings_windows(cx), 1);
+    }
+
+    #[gpui::test]
+    fn an_open_after_the_window_closed_opens_a_new_one(cx: &mut TestAppContext) {
+        let app_state = app_state(cx);
+
+        cx.update(|cx| open_or_focus_settings(app_state.clone(), None, cx, |_, _| {}));
+        cx.run_until_parked();
+        let handle = cx
+            .update(|cx| app_state.read(cx).settings_window)
+            .expect("the opened window is recorded");
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .expect("close the settings window");
+        });
+        cx.run_until_parked();
+        assert_eq!(settings_windows(cx), 0);
+
+        cx.update(|cx| open_or_focus_settings(app_state.clone(), None, cx, |_, _| {}));
+        cx.run_until_parked();
+
+        assert_eq!(settings_windows(cx), 1, "a closed window is opened again");
     }
 }

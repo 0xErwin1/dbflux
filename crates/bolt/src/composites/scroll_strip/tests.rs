@@ -1,6 +1,6 @@
 use gpui::{
     Bounds, Context, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Pixels,
-    Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, Styled as _, TestAppContext, TouchPhase,
+    Render, ScrollDelta, ScrollEvent, ScrollHandle, Styled as _, TestAppContext, TouchPhase,
     VisualTestContext, Window, div, point, px,
 };
 
@@ -61,11 +61,12 @@ fn bounds(window: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixe
 
 fn wheel(window: &mut VisualTestContext, host: &gpui::Entity<Host>, dy: Pixels) {
     let position = window.update(|_, cx| host.read(cx).handle.bounds().center());
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position,
         delta: ScrollDelta::Pixels(point(px(0.0), dy)),
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
     });
     window.run_until_parked();
 }
@@ -223,11 +224,12 @@ fn segment_offset(host: &gpui::Entity<SegmentHost>, window: &mut VisualTestConte
 
 fn segment_wheel(host: &gpui::Entity<SegmentHost>, window: &mut VisualTestContext, dx: Pixels) {
     let position = window.update(|_, cx| host.read(cx).handle.bounds().center());
-    window.simulate_event(ScrollWheelEvent {
+    window.simulate_event(ScrollEvent {
         position,
         delta: ScrollDelta::Pixels(point(dx, px(0.0))),
         modifiers: Modifiers::none(),
         touch_phase: TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
     });
     window.run_until_parked();
 }
