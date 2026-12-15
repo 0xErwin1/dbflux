@@ -46,7 +46,7 @@ use dbflux_core::{
 };
 use dbflux_ui_base::platform;
 use dbflux_ui_base::sso_wizard::SsoWizard;
-use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error, report_error_async};
 use dbflux_ui_base::{AppStateEntity, AuthProfileCreated};
 use gpui::*;
 use gpui_component::Root;
@@ -3989,7 +3989,7 @@ impl ConnectionManagerWindow {
         };
         platform::apply_window_options(&mut options, 600.0, 500.0);
 
-        if let Err(error) = cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             dbflux_ui_base::ui_automation::install(window, cx);
 
             let wizard = cx.new(|cx| {
@@ -3998,16 +3998,21 @@ impl ConnectionManagerWindow {
                 wizard
             });
             cx.new(|cx| Root::new(wizard, window, cx))
-        }) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::User,
-                    dbflux_i18n::t!("connection_manager.aws_sso_open_failed"),
-                )
-                .with_cause(format!("{error}")),
-                cx,
-            );
-        }
+        });
+
+        cx.spawn(async move |_this, cx| {
+            if let Err(error) = open_task.await {
+                report_error_async(
+                    UserFacingError::new(
+                        ErrorKind::User,
+                        dbflux_i18n::t!("connection_manager.aws_sso_open_failed"),
+                    )
+                    .with_cause(format!("{error}")),
+                    cx,
+                );
+            }
+        })
+        .detach();
     }
 
     fn handle_app_state_changed(&mut self, cx: &mut Context<Self>) {

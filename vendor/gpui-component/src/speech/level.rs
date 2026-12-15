@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, time::Duration};
 
-use instant::Instant;
+use web_time::Instant;
 
 /// How much audio one level covers, and so how often the waveform takes a
 /// step: about the pace of a syllable, so the bars follow speech without
@@ -151,6 +151,11 @@ impl LevelMeter {
 
     pub(super) fn levels(&self) -> impl ExactSizeIterator<Item = f32> + '_ {
         self.levels.iter().copied()
+    }
+
+    /// Levels recorded since the reset, including those dropped from history.
+    pub(super) fn recorded(&self) -> u64 {
+        self.recorded
     }
 }
 

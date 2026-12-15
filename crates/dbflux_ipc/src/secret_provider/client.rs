@@ -219,6 +219,7 @@ impl RpcSecretProvider {
         self.selected_version
     }
 
+    #[allow(clippy::result_large_err)]
     pub async fn get_secret_with_credentials(
         &self,
         locator: &str,

@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, FocusHandle, Global, GlobalElementId,
-    InteractiveElement, Interactivity, IntoElement, LayoutId, ParentElement, Pixels,
-    StatefulInteractiveElement, StyleRefinement, Styled, WeakFocusHandle, Window,
+    InteractiveElement, Interactivity, LayoutId, ParentElement, Pixels, StatefulInteractiveElement,
+    StyleRefinement, Styled, WeakFocusHandle, Window,
 };
 use std::collections::HashMap;
 
@@ -23,6 +23,11 @@ pub trait FocusTrapElement: InteractiveElement + Sized {
     /// 2. When Tab/Shift-Tab is pressed, Root intercepts the event
     /// 3. If focus would leave the container, it cycles back to the beginning/end
     ///
+    /// The container uses the `id` passed to `focus_trap` as its [`ElementId`],
+    /// replacing any earlier `.id(...)` on the container. This id is part of
+    /// the global path used for element state and test lookups. Pass the id
+    /// you want to use for those lookups directly to `focus_trap`.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -30,7 +35,8 @@ pub trait FocusTrapElement: InteractiveElement + Sized {
     ///     .child(Button::new("btn1").label("Button 1"))
     ///     .child(Button::new("btn2").label("Button 2"))
     ///     .child(Button::new("btn3").label("Button 3"))
-    ///     .focus_trap("trap1", &self.container_focus_handle)
+    ///     // "settings-dialog" is both the trap id and the container's ElementId
+    ///     .focus_trap("settings-dialog", &self.container_focus_handle)
     /// // Pressing Tab will cycle: btn1 -> btn2 -> btn3 -> btn1
     /// // Focus will not escape to elements outside this container
     /// ```
@@ -82,16 +88,25 @@ impl FocusTrapManager {
 
     /// Find which focus trap contains the currently focused element
     fn find_active_trap(window: &Window, cx: &App) -> Option<FocusHandle> {
-        for (_id, container_handle) in Self::global(cx).traps.iter() {
+        let mut active: Option<FocusHandle> = None;
+        for container_handle in Self::global(cx).traps.values() {
             let Some(container) = container_handle.upgrade() else {
                 continue;
             };
 
-            if container.contains_focused(window, cx) {
-                return Some(container.clone());
+            if container.contains_focused(window, cx)
+                && active
+                    .as_ref()
+                    .is_none_or(|current| current.contains(&container, window))
+            {
+                // A child scope must confine navigation even if its ancestor
+                // was registered first (or visited first by the HashMap).
+                // Use the rendered focus tree so closing and reopening a
+                // retained scope cannot leave registration order in control.
+                active = Some(container);
             }
         }
-        None
+        active
     }
 
     /// Cleanup any traps with dropped handles
@@ -126,15 +141,6 @@ impl<E: InteractiveElement + ParentElement + Styled + Element> FocusTrapContaine
     }
 }
 
-impl<E: InteractiveElement + ParentElement + Styled + Element> IntoElement
-    for FocusTrapContainer<E>
-{
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
 impl<E: InteractiveElement + ParentElement + Styled + Element> ParentElement
     for FocusTrapContainer<E>
 {
@@ -173,7 +179,7 @@ impl<E: InteractiveElement + ParentElement + Styled + Element + 'static> Element
         None
     }
 
-    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+    fn a11y_role(&self) -> Option<gpui::Role> {
         self.base.a11y_role()
     }
 
@@ -249,4 +255,38 @@ impl<E: InteractiveElement + ParentElement + Styled + Element + 'static> Element
 #[doc(hidden)]
 pub fn active_focus_trap(window: &Window, cx: &App) -> Option<FocusHandle> {
     FocusTrapManager::find_active_trap(window, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TestSupportExt as _;
+    use gpui::{Role, TestAppContext, accesskit, div};
+
+    #[gpui::test]
+    fn trap_exports_inner_semantics_through_the_outer_native_hooks(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for (role, name) in [
+                (Role::Dialog, "Edit server"),
+                (Role::AlertDialog, "Delete server?"),
+            ] {
+                let trap = div()
+                    .id("inner-host")
+                    .test_support()
+                    .role(role)
+                    .aria_label(name)
+                    .aria_description("Server settings")
+                    .focus_trap("outer-trap", &cx.focus_handle());
+                // GPUI calls hooks on the outer Element. An observed inner
+                // div alone can claim these semantics while the real element
+                // silently drops them. Check the exact native boundary.
+                assert_eq!(Element::id(&trap), Some("outer-trap".into()));
+                assert_eq!(trap.a11y_role(), Some(role));
+                let mut node = accesskit::Node::new(role);
+                trap.write_a11y_info(&mut node);
+                assert_eq!(node.label(), Some(name));
+                assert_eq!(node.description(), Some("Server settings"));
+            }
+        });
+    }
 }

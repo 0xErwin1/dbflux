@@ -1,0 +1,315 @@
+diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
+index 2599b6a..2e2ba73 100644
+--- a/crates/gpui/src/app.rs
++++ b/crates/gpui/src/app.rs
+@@ -1,6 +1,7 @@
+ use gpui_scheduler::Instant;
+ use std::{
+     any::{TypeId, type_name},
++    borrow::Cow,
+     cell::{Cell, Ref, RefCell, RefMut},
+     cmp::Reverse,
+     collections::VecDeque,
+@@ -16,7 +17,7 @@ use std::{
+ 
+ use anyhow::{Context as _, Result, anyhow};
+ use derive_more::{Deref, DerefMut};
+-use futures::{Future, FutureExt, channel::oneshot, future::LocalBoxFuture};
++use futures::{Future, FutureExt, StreamExt as _, channel::oneshot, future::LocalBoxFuture};
+ use itertools::Itertools;
+ use parking_lot::RwLock;
+ use slotmap::SlotMap;
+@@ -994,6 +995,7 @@ pub struct App {
+     pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
+     pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
+     pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
++    pub(crate) fonts_changed_observers: SingleSubscriberSet<Handler>,
+     pub(crate) text_scale_factor_observers: SingleSubscriberSet<Handler>,
+     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
+     pub(crate) thermal_state_observers: SingleSubscriberSet<Handler>,
+@@ -1151,6 +1153,7 @@ impl App {
+                 keystroke_observers: SingleSubscriberSet::new(),
+                 keystroke_interceptors: SingleSubscriberSet::new(),
+                 keyboard_layout_observers: SingleSubscriberSet::new(),
++                fonts_changed_observers: SingleSubscriberSet::new(),
+                 text_scale_factor_observers: SingleSubscriberSet::new(),
+                 missing_glyph_callback: Rc::default(),
+                 thermal_state_observers: SingleSubscriberSet::new(),
+@@ -1323,6 +1326,8 @@ impl App {
+             }
+         }));
+ 
++        app.borrow_mut().start_system_font_loader();
++
+         app
+     }
+ 
+@@ -2816,6 +2821,59 @@ impl App {
+         })
+     }
+ 
++    /// Invokes a handler after the platform installs system fonts it loaded after the first
++    /// window.
++    ///
++    /// Adding fonts invalidates the cached font ids and line layouts, and every window is
++    /// refreshed, so a handler only has to re-derive what it computed from the installed
++    /// families.
++    pub fn on_fonts_changed<F>(&self, mut callback: F) -> Subscription
++    where
++        F: 'static + FnMut(&mut App),
++    {
++        self.fonts_changed_observers.insert(Box::new(move |cx| {
++            callback(cx);
++            true
++        }))
++    }
++
++    /// Adds the system fonts a platform loads in the background, then lays out and draws again.
++    ///
++    /// See [`Platform::take_system_font_receiver`]. A platform that loads them before it hands
++    /// out its text system has no receiver and this does nothing.
++    fn start_system_font_loader(&mut self) {
++        let Some(mut receiver) = self.platform.take_system_font_receiver() else {
++            return;
++        };
++        self.spawn(async move |cx| {
++            while let Some(fonts) = receiver.next().await {
++                cx.update(|cx| cx.install_system_fonts(fonts));
++            }
++        })
++        .detach();
++    }
++
++    /// Installs fonts that arrived after the text system was created.
++    fn install_system_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) {
++        let installed = fonts.len();
++        if let Err(error) = self.text_system.add_fonts(fonts) {
++            log::error!("failed to install the system fonts: {error}");
++            return;
++        }
++        // The one line that tells a cold-start log the background load finished: the batch the
++        // platform handed over, and the size of the set the text system now shapes with. Without
++        // it a successful install is indistinguishable from one that never happened.
++        log::info!(
++            "installed {installed} system font files; {} families are available",
++            self.text_system.all_font_names().len()
++        );
++        self.refresh_windows();
++        let cx = &mut *self;
++        cx.fonts_changed_observers
++            .clone()
++            .retain(move |callback| (callback)(cx));
++    }
++
+     /// Check whether a global of the given type has been assigned.
+     pub fn has_global<G: Global>(&self) -> bool {
+         self.globals_by_type.contains_key(&TypeId::of::<G>())
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index e47fede..5dfc4ab 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -49,7 +49,7 @@ use crate::{
+ use anyhow::bail;
+ use anyhow::{Context as _, Result};
+ use async_task::Runnable;
+-use futures::channel::oneshot;
++use futures::channel::{mpsc, oneshot};
+ use gpui_scheduler::Instant;
+ pub use gpui_scheduler::RunnableMeta;
+ use gpui_util::collections::FxHashMap;
+@@ -398,6 +398,20 @@ pub trait Platform: 'static {
+     fn background_executor(&self) -> BackgroundExecutor;
+     fn foreground_executor(&self) -> ForegroundExecutor;
+     fn text_system(&self) -> Arc<dyn PlatformTextSystem>;
++    /// Takes the receiver for system fonts the platform loads after it hands out its text
++    /// system, or `None` when it loads them before.
++    ///
++    /// A platform whose system fonts cost more to load than the first window may take starts
++    /// its text system without them and sends the bytes here once they are ready. [`App`]
++    /// adds them to the text system and redraws, so text that fell back to a missing glyph
++    /// is laid out again with the faces that arrive. The bytes are borrowed from mappings of
++    /// the font files and must stay valid for the life of the process. Only the first call
++    /// returns a receiver.
++    fn take_system_font_receiver(
++        &self,
++    ) -> Option<mpsc::UnboundedReceiver<Vec<Cow<'static, [u8]>>>> {
++        None
++    }
+ 
+     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
+     fn quit(&self);
+diff --git a/crates/gpui/src/text_system.rs b/crates/gpui/src/text_system.rs
+index 3c51e2a..dbe9be1 100644
+--- a/crates/gpui/src/text_system.rs
++++ b/crates/gpui/src/text_system.rs
+@@ -237,6 +237,9 @@ pub struct TextSystem {
+     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
+     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
++    /// Families reported as unresolved at the current font generation, so a layout that
++    /// runs on every frame reports each one once instead of on every shaped run.
++    unresolved_fonts_reported: Mutex<FxHashSet<SharedString>>,
+     fallback_font_stack: SmallVec<[Font; 2]>,
+     font_generation: Arc<AtomicUsize>,
+     missing_glyph_reporter: Arc<MissingGlyphReporter>,
+@@ -261,6 +264,7 @@ impl TextSystem {
+             raster_bounds: RwLock::default(),
+             font_ids_by_font: RwLock::default(),
+             wrapper_pool: Mutex::default(),
++            unresolved_fonts_reported: Mutex::default(),
+             fallback_font_stack: smallvec![
+                 // TODO: Remove this when Linux have implemented setting fallbacks.
+                 font(".ZedMono"),
+@@ -301,9 +305,15 @@ impl TextSystem {
+     ///
+     /// Cached font resolution and line layouts are invalidated after installation.
+     /// Layouts already in progress may complete against the previous font set.
++    ///
++    /// A family that was missing before resolves to itself afterwards: the cached ids,
++    /// including the remembered failures, are dropped here and the bumped font generation
++    /// discards every line layout, so the next line wrapper for that family is built from the
++    /// family itself instead of from the face that stood in for it.
+     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+         self.platform_text_system.add_fonts(fonts)?;
+         self.font_ids_by_font.write().clear();
++        self.unresolved_fonts_reported.lock().clear();
+         self.missing_glyph_reporter.reset();
+         self.font_generation.fetch_add(1, Ordering::Release);
+         Ok(())
+@@ -346,11 +356,18 @@ impl TextSystem {
+     }
+ 
+     /// Resolves the specified font, falling back to the default font stack if
+-    /// the font fails to load.
++    /// the font fails to load, and to any installed family if that fails too.
++    ///
++    /// A platform may install its fonts after the first window, so a family it has not
++    /// installed yet resolves to a face that is installed, reported once at debug level per
++    /// family, instead of aborting the process. Nothing about that answer outlives
++    /// [`Self::add_fonts`], which clears the cached ids and bumps the font generation, so the
++    /// next resolution after the fonts arrive is the family the caller asked for.
+     ///
+     /// # Panics
+     ///
+-    /// Panics if the font and none of the fallbacks can be resolved.
++    /// Panics if the font, none of the fallbacks and no installed family can be resolved.
++    /// That leaves nothing to draw text with.
+     pub fn resolve_font(&self, font: &Font) -> FontId {
+         if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
+             self.font_ids_by_font.read().get(font)
+@@ -360,6 +377,85 @@ impl TextSystem {
+         self.resolve_font_uncached(font)
+     }
+ 
++    /// Resolves the first installed family, in the platform's own sorted name order.
++    ///
++    /// This is the answer for a font stack the installed families do not cover, which is
++    /// the state of a platform that installs its system fonts after the first window. The
++    /// order makes the choice deterministic: the same installed set always answers with the
++    /// same family, whatever the caller asked for. The requested weight and style are tried
++    /// first and the font's own defaults after, so a family that only ships regular faces
++    /// still resolves.
++    fn first_installed_font(&self, requested: &Font) -> Option<FontId> {
++        let names = self.all_font_names();
++        let in_requested_style = names.iter().find_map(|family| {
++            self.installed_font_id(&Font {
++                family: SharedString::from(family.clone()),
++                weight: requested.weight,
++                style: requested.style,
++                ..Font::default()
++            })
++        });
++
++        in_requested_style.or_else(|| {
++            names
++                .iter()
++                .find_map(|family| self.installed_font_id(&font(family.clone())))
++        })
++    }
++
++    /// The id of `candidate` when the platform has exactly that font installed, remembering
++    /// the answer, failures included, until the next [`Self::add_fonts`].
++    fn installed_font_id(&self, candidate: &Font) -> Option<FontId> {
++        match self.font_ids_by_font.read().get(candidate) {
++            Some(CachedFont::Direct(font_id)) => return Some(*font_id),
++            Some(CachedFont::Fallback(_) | CachedFont::Missing(_)) => return None,
++            None => {}
++        }
++
++        let cached = match self.platform_text_system.font_id(candidate) {
++            Ok(font_id) => CachedFont::Direct(font_id),
++            Err(error) => CachedFont::Missing(Arc::new(error)),
++        };
++        let font_id = match &cached {
++            CachedFont::Direct(font_id) => Some(*font_id),
++            _ => None,
++        };
++        self.font_ids_by_font
++            .write()
++            .entry(candidate.clone())
++            .or_insert(cached);
++        font_id
++    }
++
++    /// Reports a font stack the installed families do not cover, once per family and font
++    /// generation.
++    fn report_unresolved_font(&self, font: &Font) {
++        if self
++            .unresolved_fonts_reported
++            .lock()
++            .insert(font.family.clone())
++        {
++            log::debug!(
++                "font '{}' and its fallbacks are not installed; drawing with an installed family until they arrive",
++                font.family
++            );
++        }
++    }
++
++    /// Resolves the specified font like [`Self::resolve_font`] for a stack the installed
++    /// families do cover, and reports `None` for one they do not.
++    ///
++    /// A platform may install fonts after the first window, so a caller that probes a font
++    /// before drawing it can ask again once they arrive rather than treat the empty answer as
++    /// fatal. Unlike [`Self::resolve_font`], this never falls back to an arbitrary installed
++    /// family: the caller is asking whether the stack it named can be honoured, and the
++    /// answer has to stay no until those fonts arrive.
++    pub fn try_resolve_font(&self, font: &Font) -> Option<FontId> {
++        std::iter::once(font)
++            .chain(&self.fallback_font_stack)
++            .find_map(|candidate| self.installed_font_id(candidate))
++    }
++
+     /// Prewarm any system font caches needed to shape text.
+     ///
+     /// This may be expensive, so callers should generally invoke it on a
+@@ -517,6 +613,11 @@ impl TextSystem {
+     }
+ 
+     /// Returns a handle to a line wrapper, for the given font and font size.
++    ///
++    /// The pool is keyed by the id [`Self::resolve_font`] answers with, not by the requested
++    /// font, so the wrapper a family gets after [`Self::add_fonts`] is a different entry: the
++    /// cached ids are gone, the resolution yields the family that was asked for, and its
++    /// wrapper carries its own font id and measured character widths.
+     pub fn line_wrapper(self: &Arc<Self>, font: Font, font_size: Pixels) -> LineWrapperHandle {
+         let lock = &mut self.wrapper_pool.lock();
+         let font_id = self.resolve_font(&font);
+@@ -626,8 +727,16 @@ impl TextSystem {
+             log::warn!("failed to load font {font:?}: {error:#}");
+         }
+         font_id.unwrap_or_else(|| {
++            if let Some(font_id) = self.first_installed_font(font) {
++                self.font_ids_by_font
++                    .write()
++                    .insert(font.clone(), CachedFont::Fallback(font_id));
++                self.report_unresolved_font(font);
++                return font_id;
++            }
++
+             panic!(
+-                "failed to resolve font '{}' or any of the fallbacks: {}",
++                "failed to resolve font '{}' or any of the fallbacks: {}, and no font is installed",
+                 font.family,
+                 self.fallback_font_stack
+                     .iter()

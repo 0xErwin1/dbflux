@@ -5,9 +5,51 @@ use crate::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, StyledExt, h
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Background, ClickEvent, Edges, ElementId, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels, Point, Rems, RenderOnce,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point, px, relative,
+    rems,
 };
+use gpui_base::LogicalStyledExt as _;
+
+/// Room between two [`TabVariant::Folder`] tabs, holding their separator.
+pub(super) const FOLDER_TAB_GAP: Rems = Rems(0.25);
+
+/// Geometry of [`TabVariant::Folder`].
+#[derive(Clone, Copy)]
+pub(super) struct FolderTabMetrics {
+    /// Bar space above the tabs. The content sits this much above the tab's
+    /// center so that it centers on the whole bar.
+    pub(super) top_padding: Rems,
+    /// Radius of the top corners and of the curves joining the selected tab
+    /// to the content below.
+    pub(super) radius: Pixels,
+    pub(super) padding_x: Rems,
+    pub(super) separator_height: Rems,
+}
+
+impl FolderTabMetrics {
+    pub(super) fn new(size: Size, cx: &App) -> Self {
+        let (top_padding, padding_x, separator_height, radius) = match size {
+            Size::XSmall => (rems(0.125), rems(0.5), rems(0.75), cx.theme().radius),
+            Size::Small => (rems(0.25), rems(0.5), rems(0.75), cx.theme().radius),
+            Size::Large => (rems(0.5), rems(1.), rems(1.), cx.theme().radius_lg),
+            _ => (rems(0.25), rems(0.75), rems(1.), cx.theme().radius_lg),
+        };
+        Self {
+            top_padding,
+            // Past a third of the height a curve reaches under its neighbor's
+            // hover fill.
+            radius: radius.min(
+                TabVariant::Folder
+                    .height(size)
+                    .to_pixels(cx.theme().font_size)
+                    / 3.,
+            ),
+            padding_x,
+            separator_height,
+        }
+    }
+}
 
 /// Tab variants.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq, Hash)]
@@ -18,67 +60,72 @@ pub enum TabVariant {
     Pill,
     Segmented,
     Underline,
+    /// Tabs shaped like a folder's index tabs, as in a web browser: the
+    /// selected tab rises from the bar with rounded top corners and curves out
+    /// into the content below it.
+    Folder,
 }
 
 impl TabVariant {
-    fn height(&self, size: Size) -> Pixels {
+    fn height(&self, size: Size) -> Rems {
         match size {
             Size::XSmall => match self {
-                TabVariant::Underline => px(26.),
-                _ => px(20.),
+                TabVariant::Underline => rems(1.625),
+                _ => rems(1.25),
             },
             Size::Small => match self {
-                TabVariant::Underline => px(30.),
-                _ => px(24.),
+                TabVariant::Underline => rems(1.875),
+                _ => rems(1.5),
             },
             Size::Large => match self {
-                TabVariant::Underline => px(44.),
-                _ => px(36.),
+                TabVariant::Underline => rems(2.75),
+                _ => rems(2.25),
             },
             _ => match self {
-                TabVariant::Underline => px(36.),
-                _ => px(32.),
+                TabVariant::Underline => rems(2.25),
+                _ => rems(2.),
             },
         }
     }
 
-    pub(super) fn inner_height(&self, size: Size) -> Pixels {
+    pub(super) fn inner_height(&self, size: Size) -> Rems {
         match size {
             Size::XSmall => match self {
-                TabVariant::Tab | TabVariant::Outline | TabVariant::Pill => px(18.),
-                TabVariant::Segmented => px(16.),
-                TabVariant::Underline => px(20.),
+                TabVariant::Tab | TabVariant::Outline | TabVariant::Pill => rems(1.125),
+                TabVariant::Segmented | TabVariant::Folder => rems(1.),
+                TabVariant::Underline => rems(1.25),
             },
             Size::Small => match self {
-                TabVariant::Tab | TabVariant::Outline | TabVariant::Pill => px(22.),
-                TabVariant::Segmented => px(18.),
-                TabVariant::Underline => px(22.),
+                TabVariant::Tab | TabVariant::Outline | TabVariant::Pill => rems(1.375),
+                TabVariant::Segmented | TabVariant::Folder => rems(1.125),
+                TabVariant::Underline => rems(1.375),
             },
             Size::Large => match self {
-                TabVariant::Tab | TabVariant::Outline | TabVariant::Pill => px(36.),
-                TabVariant::Segmented => px(28.),
-                TabVariant::Underline => px(32.),
+                TabVariant::Tab | TabVariant::Outline | TabVariant::Pill => rems(2.25),
+                TabVariant::Segmented | TabVariant::Folder => rems(1.75),
+                TabVariant::Underline => rems(2.),
             },
             _ => match self {
-                TabVariant::Tab => px(30.),
-                TabVariant::Outline | TabVariant::Pill => px(26.),
-                TabVariant::Segmented => px(24.),
-                TabVariant::Underline => px(26.),
+                TabVariant::Tab => rems(1.875),
+                TabVariant::Outline | TabVariant::Pill => rems(1.625),
+                TabVariant::Segmented | TabVariant::Folder => rems(1.5),
+                TabVariant::Underline => rems(1.625),
             },
         }
     }
 
-    /// Default px(12) to match a dock tab bar's px_3
-    fn inner_paddings(&self, size: Size) -> Edges<Pixels> {
+    /// Default 0.75rem to match a dock tab bar's px_3
+    fn inner_paddings(&self, size: Size) -> Edges<Rems> {
         let mut padding_x = match size {
-            Size::XSmall => px(8.),
-            Size::Small => px(10.),
-            Size::Large => px(16.),
-            _ => px(12.),
+            Size::XSmall => rems(0.5),
+            Size::Small => rems(0.625),
+            Size::Large => rems(1.),
+            _ => rems(0.75),
         };
 
-        if matches!(self, TabVariant::Underline) {
-            padding_x = px(0.);
+        // A folder tab pads its content itself, see `FolderTabMetrics`.
+        if matches!(self, TabVariant::Underline | TabVariant::Folder) {
+            padding_x = Rems::ZERO;
         }
 
         Edges {
@@ -88,39 +135,39 @@ impl TabVariant {
         }
     }
 
-    fn inner_margins(&self, size: Size) -> Edges<Pixels> {
+    fn inner_margins(&self, size: Size) -> Edges<Rems> {
         match size {
             Size::XSmall => match self {
                 TabVariant::Underline => Edges {
-                    top: px(1.),
-                    bottom: px(2.),
+                    top: rems(0.0625),
+                    bottom: rems(0.125),
                     ..Default::default()
                 },
-                _ => Edges::all(px(0.)),
+                _ => Edges::all(Rems::ZERO),
             },
             Size::Small => match self {
                 TabVariant::Underline => Edges {
-                    top: px(2.),
-                    bottom: px(3.),
+                    top: rems(0.125),
+                    bottom: rems(0.1875),
                     ..Default::default()
                 },
-                _ => Edges::all(px(0.)),
+                _ => Edges::all(Rems::ZERO),
             },
             Size::Large => match self {
                 TabVariant::Underline => Edges {
-                    top: px(5.),
-                    bottom: px(6.),
+                    top: rems(0.3125),
+                    bottom: rems(0.375),
                     ..Default::default()
                 },
-                _ => Edges::all(px(0.)),
+                _ => Edges::all(Rems::ZERO),
             },
             _ => match self {
                 TabVariant::Underline => Edges {
-                    top: px(3.),
-                    bottom: px(4.),
+                    top: rems(0.1875),
+                    bottom: rems(0.25),
                     ..Default::default()
                 },
-                _ => Edges::all(px(0.)),
+                _ => Edges::all(Rems::ZERO),
             },
         }
     }
@@ -164,6 +211,11 @@ impl TabVariant {
                     ..Default::default()
                 },
                 border_color: cx.theme().transparent,
+                ..Default::default()
+            },
+            TabVariant::Folder => TabStyle {
+                fg: cx.theme().tab_foreground,
+                bg: cx.theme().transparent.into(),
                 ..Default::default()
             },
         }
@@ -215,6 +267,12 @@ impl TabVariant {
                 border_color: cx.theme().transparent,
                 ..Default::default()
             },
+            // The hover fill is an inset rounded layer, see `Tab::render`.
+            TabVariant::Folder => TabStyle {
+                fg: cx.theme().tab_active_foreground,
+                bg: cx.theme().transparent.into(),
+                ..Default::default()
+            },
         }
     }
 
@@ -258,6 +316,12 @@ impl TabVariant {
                     ..Default::default()
                 },
                 border_color: cx.theme().primary,
+                ..Default::default()
+            },
+            // The shape is painted by `folder_tab_shape`.
+            TabVariant::Folder => TabStyle {
+                fg: cx.theme().tab_active_foreground,
+                bg: cx.theme().transparent.into(),
                 ..Default::default()
             },
         }
@@ -328,6 +392,11 @@ impl TabVariant {
                 },
                 ..Default::default()
             },
+            TabVariant::Folder => TabStyle {
+                fg: cx.theme().muted_foreground,
+                bg: cx.theme().transparent.into(),
+                ..Default::default()
+            },
         }
     }
 
@@ -367,6 +436,81 @@ impl TabVariant {
             _ => px(0.),
         }
     }
+
+    /// How far a tab's painting reaches past its bounds on either side.
+    pub(super) fn overhang(&self, size: Size, cx: &App) -> Pixels {
+        match self {
+            TabVariant::Folder => FolderTabMetrics::new(size, cx).radius,
+            _ => px(0.),
+        }
+    }
+}
+
+/// The selected [`TabVariant::Folder`] tab: rounded on top and curving out at
+/// the bottom into the content below, traced after Chrome's tab path.
+fn folder_tab_shape(metrics: FolderTabMetrics, bg: Background) -> impl IntoElement {
+    let curve = metrics.radius;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (top, bottom) = (bounds.top(), bounds.bottom());
+            let (left, right) = (bounds.left(), bounds.right());
+            let (tab_left, tab_right) = (left + curve, right - curve);
+            // Like Chrome, keep at least a third of the top flat on narrow tabs.
+            let radius = ((bounds.size.width - curve * 2.) / 3.).clamp(px(0.), curve);
+
+            let mut path = PathBuilder::fill();
+            path.move_to(point(left, bottom));
+            quarter_circle_to(
+                &mut path,
+                point(left, bottom),
+                point(tab_left, bottom),
+                point(tab_left, bottom - curve),
+            );
+            path.line_to(point(tab_left, top + radius));
+            quarter_circle_to(
+                &mut path,
+                point(tab_left, top + radius),
+                point(tab_left, top),
+                point(tab_left + radius, top),
+            );
+            path.line_to(point(tab_right - radius, top));
+            quarter_circle_to(
+                &mut path,
+                point(tab_right - radius, top),
+                point(tab_right, top),
+                point(tab_right, top + radius),
+            );
+            path.line_to(point(tab_right, bottom - curve));
+            quarter_circle_to(
+                &mut path,
+                point(tab_right, bottom - curve),
+                point(tab_right, bottom),
+                point(right, bottom),
+            );
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, bg);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .left(-curve)
+    .right(-curve)
+}
+
+/// Adds a quarter circle from `from` to `to`, whose tangents meet at `corner`.
+fn quarter_circle_to(
+    path: &mut PathBuilder,
+    from: Point<Pixels>,
+    corner: Point<Pixels>,
+    to: Point<Pixels>,
+) {
+    // Control point distance that makes a cubic Bézier a quarter circle.
+    const K: f32 = 0.552_284_8;
+    path.cubic_bezier_to(to, from + (corner - from) * K, to + (corner - to) * K);
 }
 
 #[allow(dead_code)]
@@ -414,6 +558,11 @@ pub struct Tab {
     /// tab switch. Used to key the selected tab's text color fade so it
     /// restarts in sync with the indicator slide.
     pub(super) indicator_epoch: u64,
+    /// Whether a [`TabVariant::Folder`] tab draws the divider after it.
+    pub(super) separator: bool,
+    /// Whether the [`super::TabBar`] reports the pointer over this tab. Kept
+    /// there rather than in a hover group, which would replace the caller's.
+    pub(super) hovered: bool,
     pub(super) max_width: Option<Pixels>,
     pub(super) on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
@@ -463,6 +612,8 @@ impl Default for Tab {
             indicator_active: false,
             indicator_ready: true,
             indicator_epoch: 0,
+            separator: false,
+            hovered: false,
             prefix: None,
             suffix: None,
             variant: TabVariant::default(),
@@ -531,6 +682,12 @@ impl Tab {
         self
     }
 
+    /// Use Folder variant.
+    pub fn folder(mut self) -> Self {
+        self.variant = TabVariant::Folder;
+        self
+    }
+
     /// Set the left side of the tab
     pub fn prefix(mut self, prefix: impl IntoElement) -> Self {
         self.prefix = Some(prefix.into_any_element());
@@ -562,6 +719,11 @@ impl Tab {
     pub(crate) fn ix(mut self, ix: usize) -> Self {
         self.ix = ix;
         self.base = self.base.id(ix);
+        self
+    }
+
+    pub(super) fn set_position(mut self, position: usize, size: usize) -> Self {
+        self.base = self.base.set_position(position, size);
         self
     }
 
@@ -627,11 +789,21 @@ impl RenderOnce for Tab {
         }
         let tab_bar_prefix = self.tab_bar_prefix.unwrap_or_default();
         if !tab_bar_prefix {
+            // The first tab meets the bar's start edge, so it drops that border.
             if self.ix == 0 && self.variant == TabVariant::Tab {
-                normal_style.borders.left = px(0.);
-                selected_style.borders.left = px(0.);
-                disabled_style.borders.left = px(0.);
-                hover_style.borders.left = px(0.);
+                let rtl = gpui_base::LayoutDirection::global(cx).is_rtl();
+                for style in [
+                    &mut normal_style,
+                    &mut selected_style,
+                    &mut disabled_style,
+                    &mut hover_style,
+                ] {
+                    if rtl {
+                        style.borders.right = px(0.);
+                    } else {
+                        style.borders.left = px(0.);
+                    }
+                }
             }
         }
         let tab_style = if self.disabled {
@@ -648,6 +820,9 @@ impl RenderOnce for Tab {
         let inner_height = self.variant.inner_height(self.size);
         let height = self.variant.height(self.size);
         let aria_label = self.a11y_label();
+        let folder = self.variant == TabVariant::Folder;
+        let metrics = FolderTabMetrics::new(self.size, cx);
+        let has_prefix = self.prefix.is_some();
 
         let segmented_indicator_active =
             self.variant == TabVariant::Segmented && self.indicator_active;
@@ -717,8 +892,11 @@ impl RenderOnce for Tab {
                 None => this.flex_shrink_0(),
             })
             .map(|this| match self.icon {
+                // `flex_1()` above zeroes the basis, so `w` alone collapses the
+                // box to the icon; `min_w` holds the width it asks for.
                 Some(icon) => this
                     .w(inner_height * 1.25)
+                    .min_w(inner_height * 1.25)
                     .child(icon.map(|this| match self.size {
                         Size::XSmall => this.size_2p5(),
                         Size::Small => this.size_3p5(),
@@ -740,7 +918,9 @@ impl RenderOnce for Tab {
                         (Some(label), None) => this.child(label),
                         (None, _) => this,
                     })
-                    .children(self.children),
+                    .children(self.children)
+                    // With the prefix's gap, 8px between icon and title, as in a Button.
+                    .when(folder && has_prefix, |this| this.ps(px(4.), cx)),
             })
             .bg(inner_bg)
             .rounded(inner_radius)
@@ -759,6 +939,7 @@ impl RenderOnce for Tab {
             inner_content.into_any_element()
         };
 
+        let ring = cx.theme().ring;
         self.base
             .id(self.ix)
             .selected(self.selected)
@@ -787,8 +968,21 @@ impl RenderOnce for Tab {
                             .border_color(disabled_style.border_color)
                     })
             })
+            // Keyboard focus (the tab list roves it with the arrow keys) gets
+            // the theme ring. An inset shadow draws it inside the tab, so the
+            // bar neither shifts nor clips it as focus moves.
+            .focus_visible(|style| {
+                style.shadow(vec![gpui::BoxShadow {
+                    color: ring,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: true,
+                }])
+            })
             .relative()
-            .flex()
+            // Prefix, label and suffix read from the start edge.
+            .flex_row_dir(cx)
             // Wrapping would move the overflow onto a clipped second line instead
             // of letting the label shrink, so a capped tab lays out on one line.
             .map(|this| match max_width {
@@ -799,13 +993,17 @@ impl RenderOnce for Tab {
             .items_center()
             .flex_shrink_0()
             .h(height)
-            .overflow_hidden()
+            // A folder tab's curves reach past its bounds.
+            .when(!folder, |this| this.overflow_hidden())
             .map(|this| match self.size {
                 Size::XSmall => this.text_xs(),
                 Size::Large => this.text_base(),
                 _ => this.text_sm(),
             })
             .rounded(radius)
+            .when(folder, |this| {
+                this.px(metrics.padding_x).pb(metrics.top_padding)
+            })
             .when(!self.selected && !self.disabled, |this| {
                 this.text_color(normal_style.fg)
                     .bg(normal_style.bg)
@@ -830,6 +1028,40 @@ impl RenderOnce for Tab {
                     .border_b(hover_style.borders.bottom)
                     .border_color(hover_style.border_color)
                     .rounded(radius)
+            })
+            .when(folder && self.selected, |this| {
+                this.child(folder_tab_shape(
+                    metrics,
+                    cx.theme().tokens.tab_active.into(),
+                ))
+            })
+            .when(
+                folder && self.hovered && !self.selected && !self.disabled,
+                |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .bottom(metrics.top_padding)
+                            .rounded(metrics.radius)
+                            .bg(cx.theme().tokens.secondary),
+                    )
+                },
+            )
+            // In the gap after the tab (on its end edge), on a whole pixel, level
+            // with the content.
+            .when(folder && self.separator, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_e(-(FOLDER_TAB_GAP / 2.), cx)
+                        .top((height - metrics.top_padding - metrics.separator_height) / 2.)
+                        .w(px(1.))
+                        .h(metrics.separator_height)
+                        .bg(cx.theme().border),
+                )
             })
             .when(has_inline_inner_bg, |this| {
                 this.child(
@@ -880,12 +1112,13 @@ mod tests {
     use crate::tab::TabBar;
     use gpui::{Context, Render, TestAppContext, VisualTestContext};
 
-    const VARIANTS: [TabVariant; 5] = [
+    const VARIANTS: [TabVariant; 6] = [
         TabVariant::Tab,
         TabVariant::Outline,
         TabVariant::Pill,
         TabVariant::Segmented,
         TabVariant::Underline,
+        TabVariant::Folder,
     ];
 
     const LONG_LABEL: &str = "Account Settings & Preferences";
@@ -1020,6 +1253,26 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn a_right_to_left_tab_puts_its_prefix_on_the_right(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            gpui_base::LayoutDirection::Rtl.set_global(cx);
+        });
+        let cx = show(cx, TabVariant::Tab, None, |tab| {
+            tab.prefix(div().size(px(16.)).debug_selector(|| "prefix".to_string()))
+                .label("Label")
+                .suffix(div().size(px(16.)).debug_selector(|| "suffix".to_string()))
+        });
+
+        let prefix = cx.debug_bounds("prefix").expect("prefix not rendered");
+        let suffix = cx.debug_bounds("suffix").expect("suffix not rendered");
+        assert!(
+            suffix.right() < prefix.left(),
+            "the suffix ends the row on the left: {suffix:?} {prefix:?}"
+        );
+    }
+
     /// Icon-only tabs are sized to a square by construction, so the cap has to
     /// leave them alone however narrow it is.
     #[gpui::test]
@@ -1043,5 +1296,24 @@ mod tests {
             uncapped,
             "an icon-only tab must ignore max_width"
         );
+    }
+
+    /// An icon-only tab keeps the room its content box asks for, so the icon has
+    /// space on both sides instead of the tabs packing icon against icon.
+    #[gpui::test]
+    fn icon_only_tabs_keep_their_width(cx: &mut TestAppContext) {
+        let build: fn(Tab) -> Tab = |tab| tab.icon(Icon::new(IconName::BookOpen));
+        for variant in VARIANTS {
+            let width = show(cx, variant, None, build)
+                .debug_bounds("tab")
+                .expect("tab not rendered")
+                .size
+                .width;
+            let content = variant.inner_height(Size::default()).to_pixels(px(16.)) * 1.25;
+            assert!(
+                width >= content,
+                "{variant:?}: icon-only tab is {width:?}, narrower than its {content:?} content"
+            );
+        }
     }
 }

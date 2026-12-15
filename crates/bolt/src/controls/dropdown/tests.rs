@@ -827,7 +827,7 @@ mod menu_scroll {
     use crate::tokens::Fields;
     use gpui::{
         AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Pixels,
-        Render, ScrollDelta, ScrollWheelEvent, Styled as _, TestAppContext, TouchPhase,
+        Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext, TouchPhase,
         VisualTestContext, Window, div, point, px,
     };
 
@@ -889,11 +889,12 @@ mod menu_scroll {
                 .expect("the rows column is laid out")
                 .center();
             let rows = point(px(0.0), -(WHEEL_ROWS * self.row_height));
-            self.window.simulate_event(ScrollWheelEvent {
+            self.window.simulate_event(ScrollEvent {
                 position,
                 delta: ScrollDelta::Pixels(rows),
                 modifiers: Modifiers::none(),
                 touch_phase: TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
             });
             self.window.run_until_parked();
         }

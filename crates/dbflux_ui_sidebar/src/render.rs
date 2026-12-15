@@ -619,10 +619,15 @@ mod tests {
     const TREE_ROWS: usize = 500;
 
     /// Indexes of the tree rows the frame draws (`entries.<index>` nodes).
+    ///
+    /// A node's `id()` is its own element ID only while that ID is unique in the
+    /// frame, so a row's `id()` is the bare index here and `entries.<index>` only
+    /// when another element repeats it. The element path always ends in
+    /// `entries.<index>` for the row itself.
     fn drawn_row_indexes(frame: &gpui::AccessibilityFrame) -> Vec<usize> {
         let mut indexes: Vec<usize> = frame
             .nodes()
-            .filter_map(|(_, node)| node.id().strip_prefix("entries.")?.parse().ok())
+            .filter_map(|(_, node)| node.path().rsplit_once(".entries.")?.1.parse().ok())
             .collect();
         indexes.sort_unstable();
         indexes.dedup();

@@ -74,14 +74,14 @@ exclude = [
     # its own (Nix importCargoLock and fetchCargoVendor locate git crates that
     # way, and fail on a package that "believes it is in a workspace").
     "vendor/gpui-component",
-    "vendor/gpui-pre",
-    "vendor/gpui-pre-linux",
+    "vendor/gpui",
+    "vendor/gpui-platform-linux",
 ]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.94.1"
+rust-version = "1.100.0"
 version = "0.13.0-dev.0"
 authors = ["Ignacio Perez <ignacio@feuer.me>"]
 description = "A fast, keyboard-first database client"
@@ -149,18 +149,18 @@ mysql = "28"
 
 petgraph = "0.7"
 
-gpui = { package = "gpui-pre", version = "=0.3.9" }
+gpui = { version = "=0.3.0" }
 # The same crate under the name gpui-mcp's `gpui-pre` backend expects; keep both in step.
-gpui_pre = { package = "gpui-pre", version = "=0.3.9" }
-gpui-component = { version = "=0.7.3", features = ["tree-sitter"] }
-gpui-pre-platform = { version = "=0.3.9", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_pre = { package = "gpui", version = "=0.3.0" }
+gpui-component = { version = "=1.0.0", features = ["tree-sitter"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui-mcp = { path = "vendor/gpui-mcp/crates/gpui-mcp" }
 # Grammars for the code-editor highlighter (gpui-component's highlighter::LanguageRegistry).
 # gpui-component's own `tree-sitter-languages` feature pulls in ~30 grammars; DBFlux only
 # ever asks the editor for the modes `QueryLanguage::editor_mode()` can return (sql,
 # javascript, cypher, lua, python, bash, plaintext) plus json, so those are registered
 # individually at startup instead (see dbflux_components::highlighting).
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 tree-sitter-sequel = "0.3.8"
 tree-sitter-javascript = "0.23.1"
 tree-sitter-cypher = "0.2.6"
@@ -222,6 +222,8 @@ encoding_rs = "0.8"
 chardetng = "1"
 semver = "1"
 chrono = { version = "0.4", features = ["serde"] }
+# The calendar date type of the gpui-component date picker.
+jiff = "1"
 urlencoding = "2"
 url = "2"
 base64 = "0.22"
@@ -279,18 +281,17 @@ indexing_slicing = "warn"
 # The schema visualizer pans and zooms by handing one transform to a subtree
 # (`crates/dbflux_ui_document/src/schema_viz/mod.rs`), which needs the
 # `ElementTransform` API that upstream gpui does not carry yet, and UI automation
-# needs the frame-observer hooks. The vendored crate is the published gpui-pre 0.3.9
-# source with `vendor/gpui-pre/element-transform.patch` and
-# `vendor/gpui-pre/frame-observer.patch` applied; see `vendor/gpui-pre/VENDOR.md`
-# for the provenance and `vendor/gpui-pre/refresh.sh` for the update procedure.
-# `gpui-base` and `gpui-component` are the published 0.7.3 crates with local
-# editor patches, and `gpui-pre-linux` is the published 0.3.9 crate with a
-# Wayland keymap fix; see their `VENDOR.md` files.
+# needs the frame-observer hooks. The vendored crate is the published gpui 0.3.0
+# (zed-industries/gpui) source with the patches listed in `vendor/gpui/VENDOR.md`
+# applied; see that file for the provenance and `vendor/gpui/refresh.sh` for the
+# update procedure. `gpui-base` and `gpui-component` are the published 1.0.0
+# crates with local editor patches, and `gpui_platform_linux` is the published
+# 0.3.0 crate with local Wayland and X11 patches; see their `VENDOR.md` files.
 [patch.crates-io]
-gpui-pre = { path = "vendor/gpui-pre" }
+gpui = { path = "vendor/gpui" }
 gpui-base = { path = "vendor/gpui-base" }
 gpui-component = { path = "vendor/gpui-component" }
-gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+gpui_platform_linux = { path = "vendor/gpui-platform-linux" }
 
 # Development build profile tuned for memory and link speed.
 # Full debug info (debug = 2) is the main driver of peak RAM and disk usage

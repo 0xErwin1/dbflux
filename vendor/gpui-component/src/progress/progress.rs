@@ -5,9 +5,10 @@ use gpui::{
     prelude::FluentBuilder, px, relative,
 };
 use gpui_base::{
-    Progress as BaseProgress, ProgressIndicator, ProgressTrack, Transition, transition,
+    LayoutDirection, LogicalStyledExt as _, Progress as BaseProgress, ProgressIndicator,
+    ProgressTrack, Transition, transition,
 };
-use instant::Duration;
+use std::time::Duration;
 
 /// A linear horizontal progress bar element.
 #[derive(IntoElement)]
@@ -52,9 +53,14 @@ impl Progress {
 
     /// Set the percentage value of the progress bar.
     ///
-    /// The value should be between 0.0 and 100.0.
+    /// The value should be between 0.0 and 100.0. Values outside the range are
+    /// clamped, and `NaN` is treated as `0.0`.
     pub fn value(mut self, value: f32) -> Self {
-        self.value = value.clamp(0., 100.);
+        self.value = if value.is_nan() {
+            0.
+        } else {
+            value.clamp(0., 100.)
+        };
         self
     }
 
@@ -88,6 +94,7 @@ impl RenderOnce for Progress {
         let loading = self.loading;
         let accessibility_label = self.accessibility_label;
         let reduce_motion = cx.reduce_motion();
+        let rtl = LayoutDirection::global(cx).is_rtl();
 
         let radius = self.style.corner_radii.clone();
         let mut inner_style = StyleRefinement::default();
@@ -140,7 +147,8 @@ impl RenderOnce for Progress {
                 ProgressIndicator::new()
                     .absolute()
                     .top_0()
-                    .left_0()
+                    // Progress fills from the start edge: the right in RTL.
+                    .inset_s(px(0.), cx)
                     .h_full()
                     .bg(bg)
                     .rounded(radius)
@@ -154,7 +162,11 @@ impl RenderOnce for Progress {
                                     let start =
                                         relative(ease_in_out(((delta - 0.5) / 0.5).clamp(0., 1.)));
                                     let end = relative(ease_in_out(1.0 - delta));
-                                    this.when(delta > 0.5, |this| this.left(start)).right(end)
+                                    if rtl {
+                                        this.when(delta > 0.5, |this| this.right(start)).left(end)
+                                    } else {
+                                        this.when(delta > 0.5, |this| this.left(start)).right(end)
+                                    }
                                 },
                             )
                             .into_any_element()
@@ -174,6 +186,83 @@ impl RenderOnce for Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_values_clamp_to_the_range() {
+        assert_eq!(Progress::new("progress").value(f32::NAN).value, 0.);
+        assert_eq!(Progress::new("progress").value(f32::INFINITY).value, 100.);
+        assert_eq!(Progress::new("progress").value(f32::NEG_INFINITY).value, 0.);
+    }
+
+    /// One `NaN` used to poison the transition state: the indicator stayed
+    /// empty even after a later valid value.
+    #[gpui::test]
+    fn a_nan_value_does_not_poison_the_indicator(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, div, px};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct Harness {
+            value: Rc<Cell<f32>>,
+        }
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(100.))
+                    .h(px(8.))
+                    .child(Progress::new("progress").value(self.value.get()))
+            }
+        }
+
+        cx.update(crate::init);
+        let value = Rc::new(Cell::new(100.));
+        let (view, mut cx) = cx.add_window_view({
+            let value = value.clone();
+            move |_, _| Harness { value }
+        });
+
+        let indicator_width = |cx: &mut gpui::VisualTestContext| {
+            // GPUI Fast reuses views nobody notified, so the harness is told
+            // to render again before each draw. The first draw retargets the
+            // transition, the second samples it once the clock has moved past
+            // the transition duration. A running transition asks for the next
+            // animation frame, which notifies the view; tests have no frame
+            // loop to deliver it, so that notify is made here by hand.
+            let draw = |cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| {
+                    view.update(cx, |_, cx| cx.notify());
+                    window.draw(cx).clear(cx);
+                });
+            };
+            draw(cx);
+            cx.executor().advance_clock(Duration::from_secs(1));
+            draw(cx);
+            cx.update(|window, _| {
+                let scale = window.scale_factor();
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| {
+                        quad.background
+                            .as_solid()
+                            .is_some_and(|color| color.a > 0.9)
+                    })
+                    .map(|quad| quad.bounds.size.width.as_f32() / scale)
+                    .fold(0., f32::max)
+            })
+        };
+
+        assert_eq!(indicator_width(&mut cx), 100.);
+        value.set(f32::NAN);
+        assert_eq!(indicator_width(&mut cx), 0., "NaN clamps to 0%");
+        value.set(50.);
+        assert_eq!(
+            indicator_width(&mut cx),
+            50.,
+            "the indicator must recover after a non-finite value"
+        );
+    }
 
     #[test]
     fn stores_an_explicit_accessibility_label() {

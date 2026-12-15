@@ -1445,7 +1445,7 @@ pub(crate) mod object_tree_adapter_tests {
             self.primary_schema_calls.fetch_add(1, Ordering::SeqCst);
             if self
                 .primary_schema_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()
@@ -1490,7 +1490,7 @@ pub(crate) mod object_tree_adapter_tests {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             if self
                 .list_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()
@@ -1569,7 +1569,7 @@ pub(crate) mod object_tree_adapter_tests {
             self.details_calls.fetch_add(1, Ordering::SeqCst);
             if self
                 .details_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()

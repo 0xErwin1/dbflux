@@ -334,6 +334,28 @@ mod tests {
         assert_eq!(text_system.try_resolve_font(&font("Inter")), None);
     }
 
+    /// The app starts the theme (`gpui_component::init`) before it registers its own faces,
+    /// and on Linux before the system fonts arrive, so no family is installed yet. The theme's
+    /// monospace probe must name a stand-in instead of aborting the process.
+    #[test]
+    fn theme_init_survives_a_text_system_with_no_installed_font() {
+        let (_text_system, platform) = deferred_font_system();
+        let cx = gpui::TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            platform,
+        );
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+
+            assert_eq!(
+                gpui_component::Theme::global(cx).mono_font_family.as_ref(),
+                ".SystemUIFont"
+            );
+        });
+    }
+
     /// With no font installed at all there is nothing to draw text with, so the failure
     /// stays fatal and says what is wrong.
     #[test]

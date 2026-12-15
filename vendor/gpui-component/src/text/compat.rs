@@ -1,5 +1,5 @@
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Element, ElementId, Entity, GlobalElementId,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Element, ElementId, Entity, GlobalElementId,
     HighlightStyle, InspectorElementId, IntoElement, LayoutId, Pixels, Refineable as _, RenderOnce,
     SharedString, StyleRefinement, Styled, Window,
 };
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, SelectionFormat,
-    TableData, TextViewMotion, TextViewState, TextViewStyle,
+    TableData, TaskToggleEvent, TextViewMotion, TextViewState, TextViewStyle,
 };
 use gpui_base::{Easing, text::CodeBlock};
 
@@ -38,8 +38,10 @@ const STREAM_FADE_STAGGER: Duration = Duration::from_millis(10);
 /// working unchanged.
 #[derive(Clone)]
 pub struct TextView {
-    id: ElementId,
     inner: gpui_base::TextView,
+    // Capture the renderer only when a rich view is constructed. A plain `Text`
+    // render can then link without the rich view's element implementation.
+    erase_element: fn(TextView) -> AnyElement,
     text_style: Option<TextViewStyle>,
     motion: Option<TextViewMotion>,
     /// `None` leaves the state's own policy alone; `Some(false)` turns a
@@ -56,35 +58,37 @@ impl Styled for TextView {
 impl TextView {
     /// Creates a text view rendering an existing [`TextViewState`].
     pub fn new(state: &Entity<TextViewState>) -> Self {
-        Self {
-            id: ElementId::Name(state.entity_id().to_string().into()),
-            inner: gpui_base::TextView::new(state),
-            text_style: None,
-            motion: None,
-            stream_fade: None,
-        }
+        Self::from_inner(gpui_base::TextView::new(state))
     }
     /// Creates a text view that parses `text` as Markdown.
     pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        let id = id.into();
+        Self::from_inner(gpui_base::TextView::markdown(id, text))
+    }
+    /// Creates a text view that parses `text` as HTML.
+    pub fn html(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Self::from_inner(gpui_base::TextView::html(id, text))
+    }
+
+    fn from_inner(inner: gpui_base::TextView) -> Self {
         Self {
-            id: id.clone(),
-            inner: gpui_base::TextView::markdown(id, text),
+            inner,
+            erase_element: Self::into_any_element,
             text_style: None,
             motion: None,
             stream_fade: None,
         }
     }
-    /// Creates a text view that parses `text` as HTML.
-    pub fn html(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        let id = id.into();
-        Self {
-            id: id.clone(),
-            inner: gpui_base::TextView::html(id, text),
-            text_style: None,
-            motion: None,
-            stream_fade: None,
-        }
+    /// Overrides the source of every document image, including embedded data URLs.
+    ///
+    /// Used for both rendering and intrinsic-size measurement. The returned source
+    /// is authoritative: pending or failed loads never fall back to the document URL.
+    /// Without this override, images use Base's default URI and data URL handling.
+    pub fn image_source<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync + 'static,
+    {
+        self.inner = self.inner.image_source(resolver);
+        self
     }
     /// Sets the style, folded onto the one derived from the active theme.
     pub fn style(mut self, style: TextViewStyle) -> Self {
@@ -94,6 +98,26 @@ impl TextView {
     /// Sets whether the text can be selected with the mouse.
     pub fn selectable(mut self, value: bool) -> Self {
         self.inner = self.inner.selectable(value);
+        self
+    }
+    /// Refines inline code typography, background, border, radius, and padding
+    /// over the resolved theme or explicit style. Other layout properties are
+    /// ignored. Unspecified properties are inherited.
+    pub fn inline_code_style(mut self, style: StyleRefinement) -> Self {
+        self.inner = self.inner.inline_code_style(style);
+        self
+    }
+    /// Refines bullet and number list markers over the resolved theme or
+    /// explicit style. The text color also outlines unchecked task-list
+    /// checkboxes. Unspecified properties are inherited.
+    pub fn list_style(mut self, style: StyleRefinement) -> Self {
+        self.inner = self.inner.list_style(style);
+        self
+    }
+    /// Refines the blockquote container, including its left border, over the
+    /// resolved theme or explicit style. Unspecified properties are inherited.
+    pub fn blockquote_style(mut self, style: StyleRefinement) -> Self {
+        self.inner = self.inner.blockquote_style(style);
         self
     }
     /// Sets whether a copied selection carries Markdown source or plain text.
@@ -108,10 +132,10 @@ impl TextView {
     }
     /// Fades streamed text in the way Claude reveals a reply: the words a `set_text` or
     /// `push_str` adds start transparent and light up one after another, each reaching full
-    /// color over 280 ms. A chunk far larger than one keystroke burst -- a backfill, a replay --
-    /// fades as a whole instead, since nobody typed it. Text that replaces rather than extends
-    /// the current content shows at once, and reduced motion disables the fade. Use
-    /// [`Self::motion`] for other timing.
+    /// color over 280 ms. A long update compresses the stagger so the last word still starts
+    /// within the 280 ms fade. Text that replaces rather than extends the current content
+    /// shows at once, and reduced motion disables the fade. Use [`Self::motion`] for other
+    /// timing.
     pub fn stream_fade(mut self, value: bool) -> Self {
         self.stream_fade = Some(value);
         self
@@ -151,6 +175,36 @@ impl TextView {
         F: Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
     {
         self.inner = self.inner.on_link_click(f);
+        self
+    }
+    /// Replaces each link before it is drawn; `None` draws it as plain text.
+    /// See [`gpui_base::text::TextView::link`].
+    pub fn link<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&gpui_base::text::Link, &App) -> Option<gpui_base::text::Link>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.inner = self.inner.link(f);
+        self
+    }
+    /// Shows an application-supplied tooltip beside the pointer over a link.
+    /// The tooltip is cached until a different destination is shown.
+    pub fn link_tooltip<F>(mut self, builder: F) -> Self
+    where
+        F: Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync + 'static,
+    {
+        self.inner = self.inner.link_tooltip(builder);
+        self
+    }
+    /// Makes Markdown task list checkboxes clickable, reporting the clicked
+    /// item's new checked state and where it and its marker are in the source.
+    pub fn on_task_toggle<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync + 'static,
+    {
+        self.inner = self.inner.on_task_toggle(f);
         self
     }
     /// Scrolls a container that ignores scroll requests to the line of
@@ -206,14 +260,6 @@ impl TextView {
     }
 }
 
-impl IntoElement for TextView {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// Layout state retained for source compatibility with the original component TextView.
 pub struct TextViewLayoutState {
     element: AnyElement,
@@ -227,7 +273,7 @@ impl Element for TextView {
     type PrepaintState = TextViewPrepaintState;
 
     fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
+        self.inner.id()
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -247,7 +293,7 @@ impl Element for TextView {
             // caller ever replaced the theme -- a pointer comparison against
             // the shared default -- rather than comparing two whole themes
             // field by field.
-            #[cfg(feature = "tree-sitter")]
+            #[cfg(any(feature = "tree-sitter", feature = "syntect"))]
             if !std::sync::Arc::ptr_eq(
                 &style.highlight_theme,
                 &crate::highlighter::HighlightTheme::default_light(),
@@ -455,7 +501,7 @@ impl RenderOnce for Text {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         match self {
             Self::String(value) => value.into_any_element(),
-            Self::TextView(view) => view.into_any_element(),
+            Self::TextView(view) => (view.erase_element)(*view),
         }
     }
 }

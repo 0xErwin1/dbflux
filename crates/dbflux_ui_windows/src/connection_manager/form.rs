@@ -1687,16 +1687,9 @@ mod tests {
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
-        use std::sync::Arc;
-        use std::task::{Context, Poll, Wake, Waker};
+        use std::task::{Context, Poll, Waker};
 
-        struct NoopWaker;
-        impl Wake for NoopWaker {
-            fn wake(self: Arc<Self>) {}
-        }
-
-        let waker = Waker::from(Arc::new(NoopWaker));
-        let mut context = Context::from_waker(&waker);
+        let mut context = Context::from_waker(Waker::noop());
         let mut future = std::pin::pin!(future);
 
         match future.as_mut().poll(&mut context) {
@@ -2628,11 +2621,12 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -2661,13 +2655,14 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -2764,12 +2759,15 @@ mod tests {
         profile: ConnectionProfile,
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
-        cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                cx.new(|cx| ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx))
-            })
-        })
-        .expect("connection manager edit window opens")
+        cx.foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
+                    cx.new(|cx| {
+                        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+                    })
+                })
+            }))
+            .expect("connection manager edit window opens")
     }
 
     #[::core::prelude::v1::test]
@@ -4025,11 +4023,12 @@ mod tests {
             SecretStoreFixture::new(PasswordSaveOutcome::Success),
         );
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
 
         window
@@ -4094,11 +4093,12 @@ mod tests {
         let app_state = test_app_state(cx, SecretStoreFixture::new(PasswordSaveOutcome::Success));
 
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         cx.run_until_parked();
 
@@ -4179,11 +4179,12 @@ mod tests {
         let app_state = test_app_state(cx, SecretStoreFixture::new(PasswordSaveOutcome::Success));
         app_state.update(cx, |state, _| seed(state));
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
 
         window
@@ -4610,13 +4611,14 @@ mod tests {
             .update(&mut cx, |manager, _, _| manager.app_state.clone())
             .expect("window is open");
         let edit_window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
 
         let rebuilt = edit_window
@@ -4803,13 +4805,14 @@ mod tests {
             .update(&mut cx, |manager, _, _| manager.app_state.clone())
             .expect("window is open");
         let edit_window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
 
         let (value, labels) = edit_window
@@ -4926,13 +4929,14 @@ mod tests {
             .update(&mut cx, |manager, _, _| manager.app_state.clone())
             .expect("window is open");
         let edit_window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
         let restored = edit_window
             .update(&mut cx, |manager, _, cx| {
@@ -5325,11 +5329,12 @@ mod tests {
 
         let capture = Arc::new(FrameCapture::default());
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -5547,13 +5552,14 @@ mod tests {
 
         let capture = Arc::new(FrameCapture::default());
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
         window
             .update(&mut cx, |manager, window, _cx| {
@@ -5719,11 +5725,12 @@ mod sqlserver_ssl_tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -5835,13 +5842,14 @@ mod sqlserver_ssl_tests {
         let _toast_host = init_test_runtime(cx);
         let app_state = test_app_state(cx);
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
 
         let selected_mode = window
@@ -5957,11 +5965,12 @@ mod ssh_config_host_tests {
         cx: &mut TestAppContext,
     ) -> WindowHandle<ConnectionManagerWindow> {
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| ConnectionManagerWindow::new(app_state, window, cx))
                 })
-            })
+            }))
             .expect("connection manager window opens");
         window
             .update(cx, |manager, window, cx| {
@@ -6355,13 +6364,14 @@ mod ssh_config_host_tests {
         let _toast_host = init_test_runtime(cx);
         let app_state = test_app_state(cx);
         let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
+            .foreground_executor()
+            .block_test(cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), move |window, cx| {
                     cx.new(|cx| {
                         ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
                     })
                 })
-            })
+            }))
             .expect("connection manager edit window opens");
 
         let (alias, host, user, port, rebuilt) = window

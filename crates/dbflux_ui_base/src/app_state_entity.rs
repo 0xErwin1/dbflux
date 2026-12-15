@@ -131,7 +131,7 @@ pub fn key_hint_settings_from_general(
         },
         // The hint must name the leader the keymap actually binds, which falls
         // back to the default when the stored setting is not one key.
-        leader: gpui::Keystroke::parse(&crate::keymap::gpui_keystroke(
+        leader: bolt::key_hints::parse_keystroke(&crate::keymap::gpui_keystroke(
             &crate::keymap::vim_leader_from_setting(&settings.vim_leader),
         ))
         .ok(),
@@ -363,6 +363,10 @@ pub struct AppStateEntity {
     /// Used to focus/reuse an existing settings window rather than opening multiple.
     pub settings_window: Option<WindowHandle<Root>>,
 
+    /// Whether a settings window is being opened and its handle is not stored
+    /// yet, so a second open in that gap does not open another window.
+    pub settings_window_opening: bool,
+
     /// Saved-chart manager — loaded from SQLite on startup; mutated via `upsert`/`remove`.
     pub saved_charts: SavedChartManager,
 
@@ -458,6 +462,7 @@ impl AppStateEntity {
             auth_write_completions: AuthWriteCompletions::default(),
             profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
+            settings_window_opening: false,
             saved_charts,
             dashboards,
             saved_queries,
@@ -506,6 +511,7 @@ impl AppStateEntity {
             auth_write_completions: AuthWriteCompletions::default(),
             profile_write_completions: ProfileWriteCompletions::default(),
             settings_window: None,
+            settings_window_opening: false,
             saved_charts,
             dashboards,
             saved_queries,
@@ -1295,7 +1301,7 @@ mod accent_setting_tests {
 
             assert_eq!(
                 key_hint_settings_from_general(&settings).leader,
-                gpui::Keystroke::parse(leader).ok(),
+                bolt::key_hints::parse_keystroke(leader).ok(),
                 "`{leader}` must parse into the leader keystroke"
             );
         }

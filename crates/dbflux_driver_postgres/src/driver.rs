@@ -4228,13 +4228,9 @@ fn value_to_pg_literal_typed(value: &Value, col_type: Option<&str>) -> String {
 fn pg_array_element_type(type_name: &str) -> Option<&'static str> {
     let normalized = type_name.trim().to_ascii_lowercase();
 
-    let elem = if let Some(stripped) = normalized.strip_prefix('_') {
-        stripped
-    } else if let Some(stripped) = normalized.strip_suffix("[]") {
-        stripped.trim()
-    } else {
-        return None;
-    };
+    let elem = normalized
+        .strip_prefix('_')
+        .or_else(|| normalized.strip_suffix("[]").map(str::trim))?;
 
     // Map driver-reported element names to a canonical PostgreSQL type name
     // suitable for use in an `::T[]` cast. Unknown element types fall back

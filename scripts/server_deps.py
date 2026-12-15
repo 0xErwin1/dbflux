@@ -28,7 +28,7 @@ DEFAULT_CRATE = "dbflux_server"
 
 # Matched against the start of a package name.
 FORBIDDEN_PREFIXES = (
-    # GPUI and its platform shells (gpui, gpui-component, gpui-pre-*).
+    # GPUI and its platform shells (gpui, gpui_platform_*, gpui-component).
     "gpui",
     # The UI crates (dbflux_ui, dbflux_ui_base, dbflux_ui_document,
     # dbflux_ui_windows, dbflux_ui_sidebar) and the domain UI leaf that draws

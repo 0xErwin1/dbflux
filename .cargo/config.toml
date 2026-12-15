@@ -31,7 +31,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 # Keep the font stack out of the ELF's DT_NEEDED.
 #
-# `gpui-pre-wgpu` depends on `zed-font-kit` with its default features, which
+# `gpui_renderer_wgpu` depends on `zed-font-kit` with its default features, which
 # selects the *linked* fontconfig and freetype loaders. Building that way makes
 # `fontconfig.pc` a requirement of every Linux build and turns `libfontconfig`
 # into a hard runtime dependency: without it the dynamic loader refuses to

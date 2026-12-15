@@ -232,7 +232,7 @@ fn a_new_install_stages_basic_and_the_keys_step_through_three_levels(cx: &mut Te
 
     let press = |window: &mut VisualTestContext, key: &str| {
         let event = gpui::KeyDownEvent {
-            keystroke: gpui::Keystroke::parse(key).expect("keystroke"),
+            keystroke: dbflux_components::key_hints::parse_keystroke(key).expect("keystroke"),
             is_held: false,
             prefer_character_input: false,
         };

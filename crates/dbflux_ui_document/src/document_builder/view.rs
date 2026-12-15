@@ -99,7 +99,7 @@ pub(super) fn render_panel(
         .track_focus(&focus_handle)
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
             let keystroke = &event.keystroke;
-            if keystroke.key == "enter" && keystroke.modifiers.secondary() {
+            if keystroke.key == "enter" && keystroke.modifiers.secondary(cx) {
                 this.request_run(cx);
                 cx.stop_propagation();
             }
@@ -2515,14 +2515,20 @@ fn render_picker_if_open(
             ),
         )
         .child(
+            // The scrollbar wrapper hands the maximum height to its own box
+            // and measures the scrolled content for the element it wraps, so
+            // the list's selector sits on the box that clips it.
             div()
                 .id("doc-builder-picker-list")
                 .debug_selector(|| "doc-builder-picker-list".to_string())
-                .max_h(PICKER_LIST_HEIGHT)
-                .flex()
-                .flex_col()
-                .overflow_y_scrollbar()
-                .children(rows),
+                .child(
+                    div()
+                        .max_h(PICKER_LIST_HEIGHT)
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scrollbar()
+                        .children(rows),
+                ),
         )
         .child(
             div()

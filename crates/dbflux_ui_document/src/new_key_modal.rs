@@ -759,7 +759,6 @@ impl Render for NewKeyModal {
 
         let needs_rows = self.needs_rows();
         let needs_two_cols = self.needs_two_columns();
-        let row_count = self.value_rows.len();
         let focus = self.form_focus;
 
         let mut body = div().flex().flex_col().gap(Spacing::LG).p(Spacing::LG);
@@ -845,15 +844,7 @@ impl Render for NewKeyModal {
         if needs_rows {
             let mut rows_container = div().flex().flex_col().gap(Spacing::SM);
 
-            // row_count is value_rows.len() captured above, so index is a
-            // valid row index.
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "row_count = self.value_rows.len() is captured above and index ranges over 0..row_count"
-            )]
-            for index in 0..row_count {
-                let row = &self.value_rows[index];
-
+            for (index, row) in self.value_rows.iter().enumerate() {
                 let mut row_div = div().flex().items_center().gap(Spacing::SM);
 
                 row_div = row_div.child(

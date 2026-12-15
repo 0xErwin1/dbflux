@@ -5,6 +5,7 @@ use gpui::{
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_base::TestSupportExt as _;
+use gpui_base::{A11yDisabledExt as _, LogicalStyledExt as _};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
@@ -196,6 +197,7 @@ impl RenderOnce for ListItem {
         outline_style.corner_radii = self.style.corner_radii.clone();
 
         self.base
+            .flex_row_dir(cx)
             .test_support()
             .relative()
             .gap_x_1()
@@ -237,6 +239,7 @@ impl RenderOnce for ListItem {
             })
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .w_full()
                     .items_center()
                     .justify_between()
@@ -255,13 +258,12 @@ impl RenderOnce for ListItem {
             )
             .when_some(self.suffix, |this, suffix| this.child(suffix(window, cx)))
             .when(is_selectable && self.selected, |this| {
-                let bg = if cx.theme().list.active_highlight {
-                    cx.theme().list_active
+                if cx.theme().list.active_highlight {
+                    this.bg(cx.theme().list_active)
                 } else {
-                    cx.theme().accent
-                };
-
-                this.bg(bg)
+                    this.bg(cx.theme().accent)
+                        .text_color(cx.theme().accent_foreground)
+                }
             })
             .when(is_selectable && self.secondary_selected, |this| {
                 this.child(
@@ -273,13 +275,14 @@ impl RenderOnce for ListItem {
                         .refine_style(&outline_style),
                 )
             })
+            .a11y_disabled(self.disabled)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, Context, Render};
+    use gpui::{AppContext as _, Context, Element as _, Render};
 
     struct DragPreview;
 
@@ -298,5 +301,48 @@ mod tests {
             .on_hover(|_, _, _| {});
 
         assert_eq!(item.interactivity().element_id, Some("item".into()));
+    }
+
+    struct AccessibilityProbe {
+        nodes: std::rc::Rc<std::cell::RefCell<Vec<(bool, gpui::accesskit::Node)>>>,
+    }
+
+    impl Render for AccessibilityProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let nodes = self.nodes.clone();
+            gpui::canvas(
+                move |_, window, cx| {
+                    let mut nodes = nodes.borrow_mut();
+                    nodes.clear();
+                    for disabled in [false, true] {
+                        let element = ListItem::new("item")
+                            .disabled(disabled)
+                            .render(window, cx)
+                            .into_element();
+                        let mut node = gpui::accesskit::Node::new(gpui::Role::Unknown);
+                        element.write_a11y_info(&mut node);
+                        nodes.push((disabled, node));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_disabled_list_item_marks_its_node_disabled(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::init(cx));
+        let nodes = std::rc::Rc::default();
+        let (_, cx) = cx.add_window_view({
+            let nodes = std::rc::Rc::clone(&nodes);
+            move |_, _| AccessibilityProbe { nodes }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let nodes = nodes.borrow();
+        assert_eq!(nodes.len(), 2);
+        for (disabled, node) in nodes.iter() {
+            assert_eq!(node.is_disabled(), *disabled, "disabled {disabled}");
+        }
     }
 }

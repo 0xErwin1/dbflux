@@ -3,7 +3,7 @@
 //! `gpui_linux::select_vulkan_driver` pins this process to the firmware-booted GPU's Vulkan
 //! driver before `main` runs, so a program DBFlux opens for the user — a system handler, a file
 //! manager — would inherit that pin and run on the boot GPU. The rule that decides which
-//! variables a child must not inherit belongs to `gpui-pre-linux`, which owns the selection; this
+//! variables a child must not inherit belongs to `gpui_platform_linux`, which owns the selection; this
 //! module only applies it where a GPUI crate spawns a child, without repeating the platform split
 //! at every call site.
 

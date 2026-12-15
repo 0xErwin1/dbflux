@@ -1,17 +1,31 @@
 use gpui::{
     App, Keystroke, Modifiers, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PlatformInput, ScrollDelta, ScrollWheelEvent, TouchPhase, Window, point, px,
+    MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point,
+    px,
 };
 use gpui_mcp_protocol::{
     BridgeError, ErrorCode, InputCommand, MAX_KEY_SEQUENCE, MAX_TEXT_BYTES, MouseButton, Point,
     PointerCommand, PointerScrollDelta,
 };
 
+/// Parses a keystroke the way the DBFlux build's host spells it. `Keystroke::parse` takes
+/// only `'static` text, while commands carry owned strings.
+fn parse_keystroke(source: &str) -> Result<Keystroke, gpui::InvalidKeystrokeError> {
+    let os = if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else {
+        gpui::OperatingSystem::Linux
+    };
+    Keystroke::parse_with_os(source, os)
+}
+
 pub(crate) fn validate(command: &InputCommand) -> Result<(), BridgeError> {
     match command {
         InputCommand::Key { keystroke } => {
             validate_text(keystroke)?;
-            Keystroke::parse(keystroke).map_err(|_| invalid("invalid GPUI keystroke syntax"))?;
+            parse_keystroke(keystroke).map_err(|_| invalid("invalid GPUI keystroke syntax"))?;
         }
         InputCommand::KeySequence { keystrokes } => {
             if keystrokes.is_empty() || keystrokes.len() > MAX_KEY_SEQUENCE {
@@ -19,8 +33,7 @@ pub(crate) fn validate(command: &InputCommand) -> Result<(), BridgeError> {
             }
             for keystroke in keystrokes {
                 validate_text(keystroke)?;
-                Keystroke::parse(keystroke)
-                    .map_err(|_| invalid("invalid GPUI keystroke syntax"))?;
+                parse_keystroke(keystroke).map_err(|_| invalid("invalid GPUI keystroke syntax"))?;
             }
         }
         InputCommand::TypeText { text } | InputCommand::ReplaceText { text } => {
@@ -92,7 +105,7 @@ pub(crate) fn dispatch_pointer(
         PointerCommand::ScrollWheel {
             point: position,
             delta,
-        } => PlatformInput::ScrollWheel(ScrollWheelEvent {
+        } => PlatformInput::Scroll(ScrollEvent {
             position: native_point(*position),
             delta: match delta {
                 PointerScrollDelta::Pixels { delta_x, delta_y } => {
@@ -104,6 +117,7 @@ pub(crate) fn dispatch_pointer(
             },
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         }),
     };
     window.dispatch_event(event, cx);
@@ -128,13 +142,13 @@ pub(crate) fn dispatch_keyboard(
     validate(&command)?;
     match command {
         InputCommand::Key { keystroke } => {
-            let parsed = Keystroke::parse(&keystroke)
+            let parsed = parse_keystroke(&keystroke)
                 .map_err(|_| invalid("invalid GPUI keystroke syntax"))?;
             window.dispatch_keystroke(parsed, cx);
         }
         InputCommand::KeySequence { keystrokes } => {
             for keystroke in keystrokes {
-                let parsed = Keystroke::parse(&keystroke)
+                let parsed = parse_keystroke(&keystroke)
                     .map_err(|_| invalid("invalid GPUI keystroke syntax"))?;
                 window.dispatch_keystroke(parsed, cx);
             }

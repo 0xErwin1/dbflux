@@ -37,7 +37,7 @@ mod menu_tree_visual {
     use bolt::tokens::MenuMetrics;
     use gpui::{
         AccessibilityFrame, App, Bounds, Context, Entity, FrameObserver, IntoElement, Modifiers,
-        ParentElement as _, Pixels, Point, Render, Role, ScrollDelta, ScrollWheelEvent,
+        ParentElement as _, Pixels, Point, Render, Role, ScrollDelta, ScrollEvent, ScrollSource,
         Styled as _, TestAppContext, Toggled, TouchPhase, VisualTestContext, Window, div, point,
         px, size,
     };
@@ -429,11 +429,12 @@ mod menu_tree_visual {
 
     /// Sends `lines` scroll-wheel lines at `over`, as a wheel over the cascade.
     fn scroll_wheel(window: &mut VisualTestContext, over: Point<Pixels>, lines: f32) {
-        window.simulate_event(ScrollWheelEvent {
+        window.simulate_event(ScrollEvent {
             position: over,
             delta: ScrollDelta::Lines(point(0.0, lines)),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         });
         window.run_until_parked();
     }
