@@ -5,6 +5,7 @@
 mod append;
 mod purge;
 mod query;
+mod retry;
 #[cfg(test)]
 mod tests;
 
@@ -23,9 +24,10 @@ use crate::repositories::audit_chain::{
 };
 use crate::repositories::traits::Repository;
 
+pub(crate) use append::insert_event;
 pub use append::refuse_reserved_action;
-pub(crate) use append::{insert_event, retry_while_locked};
 pub use query::{AuditAggregateParams, AuditGroupColumn};
+pub(crate) use retry::{DEFAULT_WRITE_DEADLINE, UNBOUNDED_WRITE_WAIT, retry_while_locked};
 
 /// Extended DTO for audit events stored in the unified database.
 ///
@@ -207,12 +209,33 @@ pub struct AppendAuditEvent<'a> {
 #[derive(Clone)]
 pub struct AuditRepository {
     connection: Arc<Mutex<Connection>>,
+    write_deadline: Duration,
 }
 
 impl AuditRepository {
     /// Creates a new repository with the given connection.
     pub(crate) fn new(connection: Arc<Mutex<Connection>>) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            write_deadline: DEFAULT_WRITE_DEADLINE,
+        }
+    }
+
+    /// Sets how long one append, purge or clear keeps retrying a database
+    /// another connection holds locked before it gives up with an error.
+    ///
+    /// A write is committed within this time of the call or not at all, so a
+    /// caller that bounds the write by a longer time of its own and reports
+    /// the action undone when the bound passes never finds the row committed
+    /// afterwards. The default is [`DEFAULT_WRITE_DEADLINE`]; a caller that
+    /// must outlast a long write in another process raises it.
+    pub fn with_write_deadline(mut self, deadline: Duration) -> Self {
+        self.write_deadline = deadline;
+        self
+    }
+
+    fn write_deadline_from_now(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.write_deadline
     }
 
     fn locked_connection(&self) -> Result<MutexGuard<'_, Connection>, RepositoryError> {

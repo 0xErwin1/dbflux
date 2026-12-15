@@ -25,10 +25,15 @@ use super::request_rate::{PeerScope, RATE_LIMITED};
 
 /// How long the daemon waits for one audit row to be written.
 ///
-/// The storage layer's own busy timeout is five seconds, so a row that can be
-/// written resolves within this bound; a database wedged longer than that must
-/// not hold the accept loop, the signal select or the shutdown with it.
+/// A database wedged longer than this must not hold the accept loop, the
+/// signal select or the shutdown with it.
 pub(crate) const AUDIT_WRITE_BOUND: Duration = Duration::from_secs(6);
+
+/// How long the storage layer retries a locked database for one audit row. It
+/// is shorter than [`AUDIT_WRITE_BOUND`], so a row is either committed before
+/// the bound or abandoned before it: the blocking task cannot commit a row
+/// after the daemon reported the write as not done.
+pub(crate) const AUDIT_WRITE_DEADLINE: Duration = Duration::from_secs(4);
 
 /// The summary of the aggregated refusal row: the count and the window it covers.
 pub(crate) fn suppressed_refusal_summary(
@@ -388,7 +393,7 @@ impl DaemonServer {
     /// Writes one audit row off the async task, bounded.
     ///
     /// `record` reaches a blocking mutex and a SQLite `INSERT`, which under
-    /// contention waits out the storage layer's five-second busy timeout. Run
+    /// contention waits for the lock up to [`AUDIT_WRITE_DEADLINE`]. Run
     /// inline it would block the executor thread the accept loop and its signal
     /// select share, and during teardown it would delay the second-signal
     /// handler; on the blocking pool it only delays the row. `failure` names the
@@ -399,7 +404,11 @@ impl DaemonServer {
         let sink: Arc<dyn EventSink> = {
             let runtime = self.state.runtime.read().await;
             // `AuditService` is `Clone` over shared state, so this is a handle.
-            Arc::new(runtime.audit_service().clone())
+            Arc::new(
+                runtime
+                    .audit_service()
+                    .with_write_deadline(AUDIT_WRITE_DEADLINE),
+            )
         };
         let written = tokio::time::timeout(
             AUDIT_WRITE_BOUND,

@@ -2,6 +2,7 @@ use rusqlite::Connection;
 
 use crate::migrations::MigrationRegistry;
 use crate::repositories::audit::{AppendAuditEventExtended, AuditRepository};
+use crate::repositories::audit_chain::{ChainBreakKind, ChainVerifyError};
 
 fn columns(connection: &Connection, table: &str) -> std::collections::HashSet<String> {
     let mut statement = connection
@@ -497,4 +498,228 @@ fn backfill_of_a_million_rows_reports_total_time_and_longest_lock_hold() {
     let longest = probe.join().unwrap();
 
     println!("backfill of 1,000,000 rows: total {total:?}, longest lock wait {longest:?}");
+}
+
+fn count(connection: &Connection, sql: &str) -> i64 {
+    connection.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// Stops the backfill after its first batch, as a crash between two batches would.
+fn interrupt_after_the_first_batch(connection: &Connection) {
+    connection
+        .execute_batch(
+            "CREATE TRIGGER stop_second_batch BEFORE UPDATE ON aud_audit_events
+             WHEN NEW.created_at_epoch_ms = 7000 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn purge_while_backfill_pending_then_append() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+    interrupt_after_the_first_batch(&connection);
+    assert!(registry.run_all(&connection).is_err(), "the backfill stops");
+    connection
+        .execute_batch("DROP TRIGGER stop_second_batch;")
+        .unwrap();
+
+    let repository = AuditRepository::open_at(&path).unwrap();
+    let deleted = repository
+        .delete_older_than(3_000, 500)
+        .expect("the purge finishes the backfill first");
+    assert_eq!(deleted, 500);
+
+    repository.append_extended(plain_event(9_000_000)).unwrap();
+
+    let verified = repository
+        .verify_chain(None)
+        .expect("an untampered log verifies after a purge and an append");
+    assert_eq!(verified.verified_rows, LEGACY_ROWS as u64 - 500 + 2);
+    assert_eq!(verified.unchained_rows, 0);
+}
+
+#[test]
+fn clear_while_backfill_pending_then_append() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+    interrupt_after_the_first_batch(&connection);
+    assert!(registry.run_all(&connection).is_err(), "the backfill stops");
+    connection
+        .execute_batch("DROP TRIGGER stop_second_batch;")
+        .unwrap();
+
+    let repository = AuditRepository::open_at(&path).unwrap();
+    repository
+        .clear()
+        .expect("the clear finishes the backfill first");
+    repository.append_extended(plain_event(9_000_000)).unwrap();
+
+    let verified = repository
+        .verify_chain(None)
+        .expect("an untampered log verifies after a clear and an append");
+    assert_eq!(verified.anchor.seq, LEGACY_ROWS);
+    assert_eq!(verified.unchained_rows, 0);
+}
+
+#[test]
+fn verify_right_after_the_schema_step() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+    interrupt_before_any_batch(&connection);
+    assert!(registry.run_all(&connection).is_err(), "the backfill stops");
+    assert_eq!(
+        count(
+            &connection,
+            "SELECT COUNT(*) FROM aud_audit_events WHERE chain_seq IS NOT NULL"
+        ),
+        0,
+        "the schema step ran and no row is chained yet"
+    );
+
+    let result = AuditRepository::open_at(&path).unwrap().verify_chain(None);
+    assert!(
+        matches!(result, Err(ChainVerifyError::BackfillInProgress)),
+        "{result:?}"
+    );
+}
+
+/// Aborts the first batch, so the schema step is committed and no row is chained.
+fn interrupt_before_any_batch(connection: &Connection) {
+    connection
+        .execute_batch(
+            "CREATE TRIGGER stop_first_batch BEFORE UPDATE ON aud_audit_events
+             WHEN NEW.created_at_epoch_ms = 1 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn older_build_row_during_pending_backfill_is_not_chained() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+    interrupt_after_the_first_batch(&connection);
+    assert!(registry.run_all(&connection).is_err(), "the backfill stops");
+
+    assert!(matches!(
+        AuditRepository::open_at(&path).unwrap().verify_chain(None),
+        Err(ChainVerifyError::BackfillInProgress)
+    ));
+
+    connection
+        .execute(
+            "INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+             VALUES ('older-build', 't', 'allow', 99999999)",
+            [],
+        )
+        .unwrap();
+    let older_id = connection.last_insert_rowid();
+    connection
+        .execute_batch("DROP TRIGGER stop_second_batch;")
+        .unwrap();
+
+    registry.run_all(&connection).expect("resume");
+
+    let sequence: Option<i64> = connection
+        .query_row(
+            "SELECT chain_seq FROM aud_audit_events WHERE id = ?1",
+            [older_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sequence, None, "the backfill chains only the recorded rows");
+
+    match AuditRepository::open_at(&path).unwrap().verify_chain(None) {
+        Err(ChainVerifyError::Broken(found)) => {
+            assert_eq!(found.kind, ChainBreakKind::Inserted);
+            assert_eq!(found.row_id, Some(older_id));
+        }
+        other => panic!("the older build's row must be reported as inserted, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "child of kill_mid_backfill_resumes"]
+fn child_runs_backfill() {
+    let path = std::env::var("AUDIT_BACKFILL_DATABASE").unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    MigrationRegistry::new().run_all(&connection).unwrap();
+}
+
+#[test]
+fn kill_mid_backfill_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--ignored",
+        "--exact",
+        "migrations::tests::audit_hash_chain_migration_057::child_runs_backfill",
+    ]);
+    std::process::Command::env(&mut command, "AUDIT_BACKFILL_DATABASE", &path);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().unwrap();
+
+    let watcher = Connection::open(&path).unwrap();
+    watcher
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let has_column = count(
+            &watcher,
+            "SELECT COUNT(*) FROM pragma_table_info('aud_audit_events') WHERE name = 'chain_seq'",
+        );
+        if has_column == 1
+            && count(
+                &watcher,
+                "SELECT COUNT(*) FROM aud_audit_events WHERE chain_seq IS NOT NULL",
+            ) >= 5_000
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "the child never chained a batch"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let chained = count(
+        &watcher,
+        "SELECT COUNT(*) FROM aud_audit_events WHERE chain_seq IS NOT NULL",
+    );
+    assert_eq!(chained % 5_000, 0, "only whole batches are committed");
+    assert_eq!(
+        count(&watcher, "SELECT cursor_id FROM aud_audit_chain_backfill"),
+        count(
+            &watcher,
+            "SELECT MAX(id) FROM aud_audit_events WHERE chain_seq IS NOT NULL"
+        )
+    );
+
+    registry.run_all(&connection).expect("resume");
+    drop(connection);
+
+    assert_eq!(
+        count(
+            &watcher,
+            "SELECT COUNT(*) FROM aud_audit_events WHERE chain_seq IS NULL OR chain_seq != id"
+        ),
+        0,
+        "no row is skipped or chained twice"
+    );
+    let verified = AuditRepository::open_at(&path)
+        .unwrap()
+        .verify_chain(None)
+        .expect("the killed and resumed backfill verifies");
+    assert_eq!(verified.verified_rows, LEGACY_ROWS as u64);
 }

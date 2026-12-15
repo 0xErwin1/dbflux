@@ -33,7 +33,9 @@ use dbflux_core::observability::AuditAction;
 use dbflux_core::observability::actions;
 
 use crate::error::RepositoryError;
-use crate::repositories::audit::{AppendAuditEventExtended, insert_event, retry_while_locked};
+use crate::repositories::audit::{
+    AppendAuditEventExtended, UNBOUNDED_WRITE_WAIT, insert_event, retry_while_locked,
+};
 
 pub(crate) use verify::verify_chain_rows;
 pub use verify::{ChainBreak, ChainBreakKind, ChainVerification, ChainVerifyError};
@@ -324,16 +326,35 @@ pub(crate) fn backfill_in_progress(connection: &Connection) -> Result<bool, Repo
 /// stops halfway, or another process that finds the backfill pending, goes on
 /// from there. The head is read again under the lock of every batch, which is
 /// what keeps the chain continuous when several processes take turns.
-pub(crate) fn finish_backfill(connection: &Connection) -> Result<(), RepositoryError> {
+///
+/// With `deadline`, the whole backfill must finish by then, or it stops with a
+/// lock error after the batch that was running, and the next call resumes;
+/// without one, only each batch waits for the write lock, up to a minute.
+pub(crate) fn finish_backfill(
+    connection: &Connection,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), RepositoryError> {
     if !backfill_pending(connection)? {
         return Ok(());
     }
 
-    while retry_while_locked(|| backfill_batch(connection))? {
+    loop {
+        let batch_deadline =
+            deadline.unwrap_or_else(|| std::time::Instant::now() + UNBOUNDED_WRITE_WAIT);
+
+        let more = retry_while_locked(
+            connection,
+            batch_deadline,
+            "a batch of the audit chain backfill",
+            || backfill_batch(connection),
+        )?;
+
+        if !more {
+            return Ok(());
+        }
+
         std::thread::sleep(BACKFILL_PAUSE);
     }
-
-    Ok(())
 }
 
 /// Chains one batch. Returns whether more rows wait.

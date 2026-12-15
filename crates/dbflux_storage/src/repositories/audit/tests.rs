@@ -616,3 +616,236 @@ fn aggregate_ordering_ascending() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+mod write_deadline {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use rusqlite::Connection;
+
+    use super::super::{AppendAuditEventExtended, AuditRepository, DEFAULT_WRITE_DEADLINE};
+
+    fn minimal_event(created_at_epoch_ms: i64) -> AppendAuditEventExtended<'static> {
+        AppendAuditEventExtended {
+            actor_id: "writer",
+            tool_id: "t",
+            decision: "allow",
+            reason: None,
+            profile_id: None,
+            classification: None,
+            duration_ms: None,
+            created_at_epoch_ms,
+            level: None,
+            category: None,
+            action: None,
+            outcome: None,
+            actor_type: None,
+            source_id: None,
+            summary: None,
+            connection_id: None,
+            database_name: None,
+            driver_id: None,
+            object_type: None,
+            object_id: None,
+            details_json: None,
+            error_code: None,
+            error_message: None,
+            session_id: None,
+            correlation_id: None,
+        }
+    }
+
+    const DEADLINE: Duration = Duration::from_millis(800);
+    const CALLERS_BOUND: Duration = Duration::from_millis(2_000);
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        path: std::path::PathBuf,
+        repository: AuditRepository,
+    }
+
+    fn fixture() -> Fixture {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.db");
+        let repository = AuditRepository::open_at(&path)
+            .unwrap()
+            .with_write_deadline(DEADLINE);
+
+        Fixture {
+            _directory: directory,
+            path,
+            repository,
+        }
+    }
+
+    fn hold_write_lock(path: &std::path::Path) -> Connection {
+        let holder = Connection::open(path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        holder
+    }
+
+    /// Runs `write` as a caller that gives up after `CALLERS_BOUND`, the way the
+    /// daemon bounds a write on the blocking pool, and returns whether it
+    /// finished with an error inside that bound.
+    fn fails_within_the_callers_bound<T: Send + 'static>(
+        write: impl FnOnce() -> Result<T, crate::error::RepositoryError> + Send + 'static,
+    ) -> Duration {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = Instant::now();
+
+        std::thread::spawn(move || {
+            sender.send(write().map(|_| ())).unwrap();
+        });
+
+        let outcome = receiver
+            .recv_timeout(CALLERS_BOUND)
+            .expect("the write gave up before its caller's bound");
+        assert!(outcome.is_err(), "the write cannot commit while locked");
+
+        started.elapsed()
+    }
+
+    #[test]
+    fn the_default_deadline_is_no_longer_than_the_daemons_write_bound() {
+        assert!(DEFAULT_WRITE_DEADLINE <= Duration::from_secs(6));
+    }
+
+    #[test]
+    fn an_append_gives_up_before_its_callers_bound_and_never_commits_late() {
+        let fixture = fixture();
+        let holder = hold_write_lock(&fixture.path);
+
+        let repository = fixture.repository.clone();
+        let elapsed =
+            fails_within_the_callers_bound(move || repository.append_extended(minimal_event(1)));
+
+        assert!(
+            elapsed >= DEADLINE - Duration::from_millis(100),
+            "{elapsed:?}"
+        );
+
+        holder.execute_batch("COMMIT").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(fixture.repository.count().unwrap(), 0, "no late commit");
+    }
+
+    #[test]
+    fn a_purge_gives_up_before_its_callers_bound_and_deletes_nothing_late() {
+        let fixture = fixture();
+        fixture
+            .repository
+            .append_extended(minimal_event(1))
+            .unwrap();
+        let holder = hold_write_lock(&fixture.path);
+
+        let repository = fixture.repository.clone();
+        fails_within_the_callers_bound(move || repository.delete_older_than(i64::MAX, 10));
+
+        holder.execute_batch("COMMIT").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(fixture.repository.count().unwrap(), 1, "no late purge");
+    }
+
+    #[test]
+    fn a_clear_gives_up_before_its_callers_bound_and_deletes_nothing_late() {
+        let fixture = fixture();
+        fixture
+            .repository
+            .append_extended(minimal_event(1))
+            .unwrap();
+        let holder = hold_write_lock(&fixture.path);
+
+        let repository = fixture.repository.clone();
+        fails_within_the_callers_bound(move || repository.clear());
+
+        holder.execute_batch("COMMIT").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(fixture.repository.count().unwrap(), 1, "no late clear");
+    }
+
+    #[test]
+    fn a_write_that_waited_leaves_the_connection_busy_timeout_as_it_was() {
+        let fixture = fixture();
+        let holder = hold_write_lock(&fixture.path);
+
+        assert!(
+            fixture
+                .repository
+                .append_extended(minimal_event(1))
+                .is_err()
+        );
+        holder.execute_batch("COMMIT").unwrap();
+
+        let timeout: i64 = fixture
+            .repository
+            .locked_connection()
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
+    }
+
+    static LOGGED: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
+
+    struct CapturingLogger;
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            LOGGED
+                .lock()
+                .unwrap()
+                .push((std::thread::current().id(), record.args().to_string()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn a_waiting_write_logs_once_when_it_starts_waiting_and_once_when_it_gives_up() {
+        let _ = log::set_logger(&CapturingLogger);
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let fixture = fixture();
+        let holder = hold_write_lock(&fixture.path);
+
+        assert!(
+            fixture
+                .repository
+                .append_extended(minimal_event(1))
+                .is_err()
+        );
+        holder.execute_batch("COMMIT").unwrap();
+
+        let current = std::thread::current().id();
+        let messages: Vec<String> = LOGGED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(thread, _)| *thread == current)
+            .map(|(_, message)| message.clone())
+            .collect();
+
+        let waiting: Vec<_> = messages
+            .iter()
+            .filter(|message| message.starts_with("audit write waiting for the database lock"))
+            .collect();
+        let gave_up: Vec<_> = messages
+            .iter()
+            .filter(|message| {
+                message.starts_with("audit write gave up waiting for the database lock")
+            })
+            .collect();
+
+        assert_eq!(waiting.len(), 1, "{messages:?}");
+        assert!(waiting[0].contains("an audit row append"), "{waiting:?}");
+        assert_eq!(gave_up.len(), 1, "{messages:?}");
+        assert!(gave_up[0].contains("an audit row append"), "{gave_up:?}");
+    }
+}

@@ -7,6 +7,7 @@ pub mod store;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use dbflux_core::observability::{
     EventActorType, EventRecord, EventSink as CoreEventSink, EventSinkError, EventSourceId,
@@ -204,6 +205,16 @@ impl AuditService {
 
     pub fn new_sqlite(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         Ok(Self::new(SqliteAuditStore::new(path)?))
+    }
+
+    /// A handle to the same service whose writes give up on a locked database
+    /// after `deadline`, so a caller that bounds a write by a longer time of
+    /// its own never finds the row committed after it gave up.
+    pub fn with_write_deadline(&self, deadline: Duration) -> Self {
+        Self {
+            store: self.store.with_write_deadline(deadline),
+            ..self.clone()
+        }
     }
 
     /// Sets whether sensitive values should be redacted.

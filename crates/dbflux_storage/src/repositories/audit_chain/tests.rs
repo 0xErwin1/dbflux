@@ -562,10 +562,13 @@ fn the_first_append_chains_rows_that_predate_the_chain() {
 
     let repository = AuditRepository::open_at(&path).expect("open reconciles the schema");
 
-    let before = repository
-        .verify_chain(None)
-        .expect("unstarted chain verifies");
-    assert_eq!((before.verified_rows, before.unchained_rows), (0, 2));
+    assert!(
+        matches!(
+            repository.verify_chain(None),
+            Err(ChainVerifyError::BackfillInProgress)
+        ),
+        "rows that wait to be chained are reported as a backfill in progress"
+    );
 
     repository
         .append_extended(event(3_000, "new"))
@@ -598,7 +601,9 @@ fn concurrent_appenders_produce_one_linear_chain() {
             let barrier = Arc::clone(&barrier);
 
             std::thread::spawn(move || {
-                let repository = AuditRepository::open_at(&path).expect("own connection");
+                let repository = AuditRepository::open_at(&path)
+                    .expect("own connection")
+                    .with_write_deadline(PATIENT_DEADLINE);
                 barrier.wait();
 
                 for index in 0..PER_WRITER {
@@ -669,14 +674,20 @@ fn hold_write_lock(
 
 const LONGER_THAN_THE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7);
 
+/// A caller that outlasts a long write in another process raises the deadline.
+const PATIENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn an_append_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
     let fixture = fixture();
-    append_rows(&fixture.repository, 1);
+    let repository = fixture
+        .repository
+        .clone()
+        .with_write_deadline(PATIENT_DEADLINE);
+    append_rows(&repository, 1);
     let holder = hold_write_lock(&fixture.path, LONGER_THAN_THE_BUSY_TIMEOUT);
 
-    fixture
-        .repository
+    repository
         .append_extended(event(2_000, "waited for the lock"))
         .expect("the append waits for the lock instead of giving up");
     holder.join().expect("holder finished");
@@ -688,11 +699,14 @@ fn an_append_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
 #[test]
 fn a_purge_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
     let fixture = fixture();
-    append_rows(&fixture.repository, 2);
+    let repository = fixture
+        .repository
+        .clone()
+        .with_write_deadline(PATIENT_DEADLINE);
+    append_rows(&repository, 2);
     let holder = hold_write_lock(&fixture.path, LONGER_THAN_THE_BUSY_TIMEOUT);
 
-    let deleted = fixture
-        .repository
+    let deleted = repository
         .delete_older_than(i64::MAX, 10)
         .expect("the purge waits for the lock instead of giving up");
     holder.join().expect("holder finished");

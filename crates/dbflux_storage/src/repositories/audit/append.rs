@@ -1,10 +1,10 @@
 //! Appending audit events: the chained insert, its lock retry and the panic path.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
-use super::{AppendAuditEventExtended, AuditEventDto, AuditRepository};
+use super::{AppendAuditEventExtended, AuditEventDto, AuditRepository, retry_while_locked};
 use crate::error::RepositoryError;
 use crate::repositories::audit_chain;
 
@@ -16,9 +16,12 @@ impl AuditRepository {
     ) -> Result<AuditEventDto, RepositoryError> {
         refuse_reserved_action(event.action)?;
 
-        let mut connection = self.locked_connection()?;
+        let deadline = self.write_deadline_from_now();
+        let connection = self.locked_connection()?;
 
-        let id = retry_while_locked(|| append_chained(&mut connection, &event))?;
+        let id = retry_while_locked(&connection, deadline, "an audit row append", || {
+            append_chained(&connection, &event, deadline)
+        })?;
 
         Ok(AuditEventDto {
             id,
@@ -78,9 +81,10 @@ impl AuditRepository {
 
         // Arc<Mutex<T>>::try_lock returns Result<MutexGuard<'_, T>, TryLockError<MutexGuard<'_, T>>>
         match self.connection.try_lock() {
-            Ok(mut connection) => {
+            Ok(connection) => {
                 // Lock acquired — write the event inline
-                let id = append_chained(&mut connection, &event)?;
+                let deadline = self.write_deadline_from_now();
+                let id = append_chained(&connection, &event, deadline)?;
                 Ok(Some(id))
             }
             Err(TryLockError::WouldBlock) => {
@@ -122,12 +126,13 @@ pub fn refuse_reserved_action(action: Option<&str>) -> Result<(), RepositoryErro
 /// Inserts the event and chains it after the head in one immediate
 /// transaction, so concurrent writers serialize instead of forking the chain.
 fn append_chained(
-    connection: &mut Connection,
+    connection: &Connection,
     event: &AppendAuditEventExtended<'_>,
+    deadline: Instant,
 ) -> Result<i64, RepositoryError> {
-    audit_chain::finish_backfill(connection)?;
+    audit_chain::finish_backfill(connection, Some(deadline))?;
 
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
 
     let id = insert_event(&transaction, event)?;
 
@@ -135,31 +140,6 @@ fn append_chained(
     transaction.commit()?;
 
     Ok(id)
-}
-
-/// How long an audit write keeps retrying a locked database. A connection's
-/// own busy timeout gives up after five seconds, which a burst of writers or a
-/// long write in another process can outlast; an audit row that is dropped
-/// then is lost for good, so the write retries until this deadline.
-const WRITE_LOCK_DEADLINE: Duration = Duration::from_secs(60);
-
-const WRITE_LOCK_RETRY_PAUSE: Duration = Duration::from_millis(25);
-
-/// Runs `attempt` again while the database is locked by another connection.
-/// An attempt that fails leaves no transaction behind, so it is safe to rerun.
-pub(crate) fn retry_while_locked<T>(
-    mut attempt: impl FnMut() -> Result<T, RepositoryError>,
-) -> Result<T, RepositoryError> {
-    let started = Instant::now();
-
-    loop {
-        match attempt() {
-            Err(error) if error.is_lock_contention() && started.elapsed() < WRITE_LOCK_DEADLINE => {
-                std::thread::sleep(WRITE_LOCK_RETRY_PAUSE);
-            }
-            outcome => return outcome,
-        }
-    }
 }
 
 /// Inserts the event without chain columns and returns its id. Callers seal

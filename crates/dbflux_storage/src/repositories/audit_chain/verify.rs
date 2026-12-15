@@ -582,11 +582,11 @@ fn verify_in_transaction(
         ));
     }
 
-    let chained = has_rows(conn, "chain_seq IS NOT NULL")?;
-
-    if chained && super::backfill_in_progress(conn)? {
+    if super::backfill_in_progress(conn)? {
         return Err(ChainVerifyError::BackfillInProgress);
     }
+
+    let chained = has_rows(conn, "chain_seq IS NOT NULL")?;
 
     let anchored = anchor.seq != 0 || anchor.hash != super::GENESIS_HASH;
 

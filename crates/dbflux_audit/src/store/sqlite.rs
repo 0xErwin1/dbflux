@@ -104,6 +104,15 @@ impl SqliteAuditStore {
         Ok(Self { repo, path })
     }
 
+    /// A handle to the same database whose writes retry a locked database for
+    /// `deadline` at most; see `AuditRepository::with_write_deadline`.
+    pub fn with_write_deadline(&self, deadline: std::time::Duration) -> Self {
+        Self {
+            repo: self.repo.clone().with_write_deadline(deadline),
+            path: self.path.clone(),
+        }
+    }
+
     /// Returns the database path.
     pub fn path(&self) -> &Path {
         &self.path

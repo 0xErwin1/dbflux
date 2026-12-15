@@ -439,7 +439,7 @@ fn finish_audit_backfill(conn: &Connection) -> Result<(), MigrationError> {
 
     info!("MigrationRegistry: chaining the audit rows that predate the hash chain");
 
-    audit_chain::finish_backfill(conn).map_err(|error| failed(error.to_string()))
+    audit_chain::finish_backfill(conn, None).map_err(|error| failed(error.to_string()))
 }
 
 impl Default for MigrationRegistry {
