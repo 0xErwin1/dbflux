@@ -308,7 +308,7 @@ mod menu_tree_visual {
                     &self.nodes,
                     &self.nav,
                     layout,
-                    move |event, cx: &mut App| {
+                    move |event, _window: &mut gpui::Window, cx: &mut App| {
                         if let Some(host) = tree_entity.upgrade() {
                             host.update(cx, |host, cx| host.on_menu_event(event, cx));
                         }

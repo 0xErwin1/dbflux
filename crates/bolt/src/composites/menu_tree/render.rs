@@ -7,7 +7,9 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, ElementId, Pixels, Point, SharedString, Size, div, px, size};
+use gpui::{
+    AnyElement, App, Bounds, ElementId, Pixels, Point, SharedString, Size, Window, div, px, size,
+};
 
 use crate::composites::menu_item::{
     menu_frame, menu_row_with_ring, render_menu_header, render_separator,
@@ -60,10 +62,10 @@ pub fn render_menu_tree(
     nodes: &[MenuNode],
     nav: &MenuNav,
     layout: MenuTreeLayout,
-    on_event: impl Fn(MenuTreeEvent, &mut App) + 'static,
+    on_event: impl Fn(MenuTreeEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    let on_event: Rc<dyn Fn(MenuTreeEvent, &mut App)> = Rc::new(on_event);
+    let on_event: Rc<dyn Fn(MenuTreeEvent, &mut Window, &mut App)> = Rc::new(on_event);
     let depth = nav.cursor().depth();
 
     if depth == 0 {
@@ -210,7 +212,7 @@ struct RowContext<'a> {
     node: &'a MenuNode,
     selected: bool,
     focus_ring: bool,
-    on_event: &'a Rc<dyn Fn(MenuTreeEvent, &mut App)>,
+    on_event: &'a Rc<dyn Fn(MenuTreeEvent, &mut Window, &mut App)>,
     cx: &'a App,
 }
 
@@ -258,7 +260,7 @@ fn render_row(context: RowContext<'_>) -> AnyElement {
 
     menu_row_with_ring(row_id, &node.item, selected, focus_ring, cx)
         .when(node.is_selectable(), |row| {
-            row.on_click(move |_, _, cx| {
+            row.on_click(move |_, window, cx| {
                 let event = if opens_flyout {
                     MenuTreeEvent::Opened {
                         level: level_index,
@@ -271,14 +273,15 @@ fn render_row(context: RowContext<'_>) -> AnyElement {
                     }
                 };
 
-                on_click(event, cx);
+                on_click(event, window, cx);
             })
-            .on_mouse_move(move |_, _, cx| {
+            .on_mouse_move(move |_, window, cx| {
                 on_hover(
                     MenuTreeEvent::Hovered {
                         level: level_index,
                         index,
                     },
+                    window,
                     cx,
                 );
             })
