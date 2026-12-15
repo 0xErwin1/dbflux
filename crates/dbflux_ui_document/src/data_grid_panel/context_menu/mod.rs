@@ -1546,29 +1546,16 @@ impl DataGridPanel {
             keyboard_focus: false,
         };
 
-        // The tree hands its events back with `&mut App` only, while the
-        // rows' handlers need the `Window` they hand focus back to, so the
-        // menu re-enters its own window — the one that most recently
-        // rendered the panel — through it.
         let panel = cx.entity();
         let cascade = render_menu_tree(
             "context-menu",
             &nodes,
             &menu.nav,
             layout,
-            move |event, cx| {
-                if cx
-                    .with_window(panel.entity_id(), |window, cx| {
-                        panel.update(cx, |panel, cx| {
-                            panel.handle_menu_tree_event(event, window, cx)
-                        });
-                    })
-                    .is_none()
-                {
-                    log::error!(
-                        "the window the data-grid context menu opened in is gone; dropping its menu event"
-                    );
-                }
+            move |event, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.handle_menu_tree_event(event, window, cx)
+                });
             },
             cx,
         );

@@ -574,7 +574,7 @@ impl Render for MenuTreeDemo {
             &self.nodes,
             &self.nav,
             layout,
-            move |event, cx| {
+            move |event, _window, cx| {
                 if let Some(demo) = events.upgrade() {
                     demo.update(cx, |demo, cx| demo.on_menu_event(event, cx));
                 }

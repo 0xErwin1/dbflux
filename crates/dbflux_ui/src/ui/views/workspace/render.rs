@@ -933,7 +933,7 @@ impl Render for Workspace {
                         &nodes,
                         &menu.nav,
                         layout,
-                        move |event, cx| {
+                        move |event, _window, cx| {
                             sidebar_entity.update(cx, |s, cx| match event {
                                 MenuTreeEvent::Activated { path, .. } => {
                                     s.context_menu_activated(&path, cx);
