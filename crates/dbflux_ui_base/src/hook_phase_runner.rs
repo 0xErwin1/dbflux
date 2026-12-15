@@ -778,31 +778,38 @@ where
         let hook_start_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
         let hook_command_for_audit = hook.display_command();
         let phase_label = phase.label();
-        cx.update(|cx| {
-            if let Err(error) = app_state.read(cx).audit_service().record(
-                dbflux_core::observability::EventRecord::new(
-                    hook_start_ms,
-                    dbflux_core::observability::EventSeverity::Info,
-                    dbflux_core::observability::EventCategory::Hook,
-                    dbflux_core::observability::EventOutcome::Success,
-                )
-                .with_typed_action(HOOK_EXECUTE)
-                .with_summary(format!(
-                    "Hook '{}' ({}) started",
-                    hook_command_for_audit, phase_label
-                ))
-                .with_origin(dbflux_core::observability::EventOrigin::hook())
-                .with_actor_id("hook")
-                .with_object_ref("hook", &hook_command_for_audit)
-                .with_connection_context(
-                    profile_id.to_string(),
-                    context.database.as_deref().unwrap_or(""),
-                    context.db_kind.clone(),
-                ),
-            ) {
-                log::warn!("Failed to record hook lifecycle audit event: {}", error);
-            }
-        });
+        let audit_service = cx.update(|cx| app_state.read(cx).audit_service().clone());
+        let hook_started_event = dbflux_core::observability::EventRecord::new(
+            hook_start_ms,
+            dbflux_core::observability::EventSeverity::Info,
+            dbflux_core::observability::EventCategory::Hook,
+            dbflux_core::observability::EventOutcome::Success,
+        )
+        .with_typed_action(HOOK_EXECUTE)
+        .with_summary(format!(
+            "Hook '{}' ({}) started",
+            hook_command_for_audit, phase_label
+        ))
+        .with_origin(dbflux_core::observability::EventOrigin::hook())
+        .with_actor_id("hook")
+        .with_object_ref("hook", &hook_command_for_audit)
+        .with_connection_context(
+            profile_id.to_string(),
+            context.database.as_deref().unwrap_or(""),
+            context.db_kind.clone(),
+        );
+        // The write waits on the database lock, so it runs off the UI thread;
+        // awaiting it keeps the started row ahead of the hook it describes.
+        if let Err(error) = cx
+            .background_executor()
+            .spawn({
+                let audit_service = audit_service.clone();
+                async move { audit_service.record(hook_started_event) }
+            })
+            .await
+        {
+            log::warn!("Failed to record hook lifecycle audit event: {}", error);
+        }
 
         let hook_result = cx
             .background_executor()
@@ -968,37 +975,41 @@ where
             format!("Hook '{}' ({}) completed", command_display, phase.label())
         };
 
-        cx.update(|cx| {
-            let audit_service = app_state.read(cx).audit_service().clone();
-            let mut event = dbflux_core::observability::EventRecord::new(
-                hook_end_ms,
-                hook_complete_severity,
-                dbflux_core::observability::EventCategory::Hook,
-                hook_complete_outcome,
-            );
-            event.action = hook_complete_action.as_str().to_string();
-            event = event.with_origin(dbflux_core::observability::EventOrigin::hook());
-            event.connection_id = Some(profile_id.to_string());
-            event.database_name = context.database.clone();
-            event.driver_id = Some(context.db_kind.clone());
-            event.object_type = Some("hook".to_string());
-            event.object_id = Some(command_display.clone());
-            event.summary = hook_complete_summary.clone();
-            event.duration_ms = Some(duration_ms);
-            event.details_json = Some(
-                serde_json::json!({
-                    "hook_name": command_display,
-                    "phase": phase.label(),
-                })
-                .to_string(),
-            );
-            if let Some(message) = &failure_message {
-                event.error_message = Some(message.clone());
-            }
-            if let Err(error) = audit_service.record(event) {
-                log::warn!("Failed to record hook lifecycle audit event: {}", error);
-            }
-        });
+        let audit_service = cx.update(|cx| app_state.read(cx).audit_service().clone());
+        let mut event = dbflux_core::observability::EventRecord::new(
+            hook_end_ms,
+            hook_complete_severity,
+            dbflux_core::observability::EventCategory::Hook,
+            hook_complete_outcome,
+        );
+        event.action = hook_complete_action.as_str().to_string();
+        event = event.with_origin(dbflux_core::observability::EventOrigin::hook());
+        event.connection_id = Some(profile_id.to_string());
+        event.database_name = context.database.clone();
+        event.driver_id = Some(context.db_kind.clone());
+        event.object_type = Some("hook".to_string());
+        event.object_id = Some(command_display.clone());
+        event.summary = hook_complete_summary.clone();
+        event.duration_ms = Some(duration_ms);
+        event.details_json = Some(
+            serde_json::json!({
+                "hook_name": command_display,
+                "phase": phase.label(),
+            })
+            .to_string(),
+        );
+        if let Some(message) = &failure_message {
+            event.error_message = Some(message.clone());
+        }
+        // Awaited off the UI thread so the completion row precedes whatever the
+        // phase does next.
+        if let Err(error) = cx
+            .background_executor()
+            .spawn(async move { audit_service.record(event) })
+            .await
+        {
+            log::warn!("Failed to record hook lifecycle audit event: {}", error);
+        }
 
         if cancelled {
             return HookPhaseState::Cancelled;
