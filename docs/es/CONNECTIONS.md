@@ -179,6 +179,32 @@ siguen verificando contra el almacén propio de DBFlux en su directorio de
 datos, no contra tu `~/.ssh/known_hosts`, así que un host al que llevas años
 llegando desde una terminal igual te pide confirmar su clave la primera vez.
 
+### Claves de host registradas
+
+Un túnel solo se conecta a un host cuya clave DBFlux haya fijado. **Settings →
+Túneles SSH → Claves de host registradas** lista todas las claves en las que
+este equipo confía, ordenadas por host y luego por puerto, con el total en la
+cabecera (`· 1.284`).
+
+- **Búsqueda** — el campo sobre la lista conserva las claves cuyo `host:puerto`
+  o huella SHA256 contiene lo que escribes, sin distinguir mayúsculas; escribir
+  `bastion.example.com:22` coincide con ese host y puerto tal cual. Mientras una
+  consulta filtra, la cabecera dice `· 3 de 1.284`. **Esc** o **Quitar filtro**
+  la vacía.
+- **Listas largas** — la lista tiene su propia área de desplazamiento que crece
+  con la ventana y dibuja solo las filas visibles, así que miles de claves van
+  tan rápido como unas pocas.
+- **Teclado** — **↑ ↓** mueven, **PgUp PgDn** saltan una página, **Enter**
+  elimina la clave bajo el cursor y **↓** en el campo de búsqueda entra en la
+  lista.
+- **Desde una advertencia de clave cambiada** — **Open Settings** en el aviso de
+  clave cambiada del Connection Manager abre esta lista ya filtrada por ese host
+  y puerto. Al eliminar su clave se quita el filtro, ves de nuevo la lista
+  completa y puedes probar el túnel para comparar la nueva huella.
+
+Eliminar una clave hace que la próxima conexión a ese host lo rechace hasta que
+vuelvas a confiar en él.
+
 ### Dónde viven los secretos SSH
 
 Las passphrases y contraseñas se guardan en el **keyring del sistema

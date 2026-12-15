@@ -95,6 +95,7 @@ crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_args_section: c
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_env_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_env_section: cursor sync
 crates/dbflux_ui_windows/src/settings/rpc_services.rs:render_svc_input_field: cursor sync
+crates/dbflux_ui_windows/src/settings/ssh_tunnels_section/host_keys_render.rs:render_host_key_search: cursor sync
 crates/dbflux_ui_windows/src/settings/ssh_tunnels_section/render.rs:render_ssh_input: cursor sync
 crates/dbflux_ui_windows/src/settings/updates_section.rs:render_checkbox: cursor sync
 crates/dbflux_ui_document/src/add_member_modal.rs:render: cursor sync

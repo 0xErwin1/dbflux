@@ -58,7 +58,10 @@ pub(super) enum SshFormField {
     /// The Trust this host action of the unknown-host-key banner: a ring
     /// stop only while that banner shows.
     TrustButton,
-    /// The Remove button of the recorded-host-keys row `index`.
+    /// The search field above the recorded host keys.
+    HostKeySearch,
+    /// The Remove button of the recorded-host-keys row `index` of the
+    /// filtered list, not of the full store.
     HostKeyRemove(usize),
 }
 
@@ -122,6 +125,30 @@ pub(super) struct SshTunnelsSection {
     /// to the key's identity, not its row, so a refresh that re-orders the
     /// rows cannot redirect a pending removal to another key.
     pub(super) ssh_host_key_target: Option<(String, u16)>,
+    /// Search field of the recorded-host-keys group.
+    pub(super) input_host_key_search: Entity<InputState>,
+    /// What the search field holds, kept here so the filter never waits for
+    /// the input entity: the input follows it on the next render.
+    pub(super) host_key_query: String,
+    /// Indices into `ssh_host_keys` of the keys the query keeps, in store
+    /// order. Only meaningful while the query is not empty.
+    pub(super) host_key_matches: Vec<usize>,
+    /// The query was pre-set by the Connection Manager's Open Settings; the
+    /// arrival note shows until the user edits or clears it.
+    pub(super) host_key_arrival: bool,
+    /// Bumped whenever the query changes, so a removal that finishes later
+    /// can tell whether the filter it saw at the start still holds.
+    pub(super) host_key_filter_revision: u64,
+    /// The input must be set to `host_key_query` in the next render, which
+    /// has the `Window` that `set_value` needs.
+    pub(super) host_key_input_stale: bool,
+    /// The search input held the keyboard focus when the page last rendered,
+    /// so its ring shows however the focus got there (a click included).
+    pub(super) host_key_search_focused: bool,
+    /// Scroll state of the virtualized recorded-host-keys list.
+    pub(super) host_key_list_scroll: UniformListScrollHandle,
+    /// Rows one PgUp or PgDn jumps: the rows the list showed last frame.
+    pub(super) host_key_page_rows: std::rc::Rc<std::cell::Cell<usize>>,
     /// Load or removal failure of the recorded-host-keys group.
     pub(super) ssh_host_keys_error: Option<String>,
     /// Request number of the newest recorded-host-keys refresh; a
@@ -233,14 +260,7 @@ impl FormSection for SshTunnelsSection {
     }
 
     fn form_rows(&self) -> Vec<Vec<Self::FormField>> {
-        let nav = SshFormNav::new(
-            self.ssh_auth_method,
-            self.editing_tunnel_id,
-            self.ssh_test_status == SshTestStatus::UnknownHostKey,
-            self.ssh_host_keys.len(),
-            self.ssh_form_field,
-        );
-        nav.form_rows()
+        self.form_nav().form_rows()
     }
 
     fn is_input_field(field: Self::FormField) -> bool {
@@ -283,6 +303,10 @@ impl FormSection for SshTunnelsSection {
             }
             SshFormField::Password => {
                 self.input_ssh_password
+                    .update(cx, |s, cx| s.focus(window, cx));
+            }
+            SshFormField::HostKeySearch => {
+                self.input_host_key_search
                     .update(cx, |s, cx| s.focus(window, cx));
             }
             _ => {
@@ -341,6 +365,7 @@ impl FormSection for SshTunnelsSection {
     }
 }
 
+mod host_keys_render;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -423,7 +448,18 @@ impl SshFormInputs {
 impl SshTunnelsSection {
     /// Scrolls the detail pane to the recorded host keys group, the last
     /// block of the form.
-    pub(in crate::settings) fn reveal_host_keys(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// `filter` is the `host:port` the Connection Manager's changed-key
+    /// warning names: the search field is pre-set to it and the arrival note
+    /// shows.
+    pub(in crate::settings) fn reveal_host_keys(
+        &mut self,
+        filter: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(filter) = filter {
+            self.set_host_key_query(filter, true);
+        }
         self.pending_reveal_host_keys = REVEAL_FRAMES;
         self.reveal_host_keys_after_load = true;
         // The page may predate a key the Connection Manager has recorded
@@ -440,6 +476,22 @@ impl SshTunnelsSection {
     ) -> Self {
         let inputs = SshFormInputs::new(window, cx);
         let mut subscriptions = inputs.subscriptions(cx);
+
+        let input_host_key_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(dbflux_i18n::t!(
+                "settings.ssh_tunnels.host_keys.search_placeholder"
+            ))
+        });
+        subscriptions.push(create_blur_subscription(cx, &input_host_key_search));
+        subscriptions.push(cx.subscribe(
+            &input_host_key_search,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let typed = input.read(cx).value().to_string();
+                    this.host_key_query_typed(typed, cx);
+                }
+            },
+        ));
 
         subscriptions.push(
             cx.subscribe(&app_state, |this, _, _: &AppStateChanged, cx| {
@@ -463,7 +515,13 @@ impl SshTunnelsSection {
             },
         ));
 
-        let mut section = Self::with_parts(app_state, inputs, ssh_host_picker, subscriptions);
+        let mut section = Self::with_parts(
+            app_state,
+            inputs,
+            input_host_key_search,
+            ssh_host_picker,
+            subscriptions,
+        );
 
         // The recorded host keys load off the foreground thread; the loader
         // itself stays empty under cfg(test) until a fixture is injected
@@ -476,6 +534,7 @@ impl SshTunnelsSection {
     fn with_parts(
         app_state: Entity<AppStateEntity>,
         inputs: SshFormInputs,
+        input_host_key_search: Entity<InputState>,
         ssh_host_picker: Entity<SshHostPicker>,
         subscriptions: Vec<Subscription>,
     ) -> Self {
@@ -504,6 +563,15 @@ impl SshTunnelsSection {
             ssh_host_keys_group_bounds: Default::default(),
             ssh_host_keys: Vec::new(),
             ssh_host_key_target: None,
+            input_host_key_search,
+            host_key_query: String::new(),
+            host_key_matches: Vec::new(),
+            host_key_arrival: false,
+            host_key_filter_revision: 0,
+            host_key_input_stale: false,
+            host_key_search_focused: false,
+            host_key_list_scroll: UniformListScrollHandle::new(),
+            host_key_page_rows: Default::default(),
             ssh_host_keys_error: None,
             ssh_host_keys_request: 0,
             ssh_form_revision: 0,
@@ -595,6 +663,18 @@ impl Render for SshTunnelsSection {
         }
 
         self.drop_stale_host_key_refusal(cx);
+
+        self.host_key_search_focused = self
+            .input_host_key_search
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+
+        if std::mem::take(&mut self.host_key_input_stale) {
+            let query = self.host_key_query.clone();
+            self.input_host_key_search
+                .update(cx, |state, cx| state.set_value(query, window, cx));
+        }
 
         if self.pending_reveal_host_keys > 0 {
             self.pending_reveal_host_keys -= 1;

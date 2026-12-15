@@ -1051,6 +1051,39 @@ fn the_ssh_host_key_states_are_covered(cx: &mut TestAppContext) {
             "{expected} in {covered:?}"
         );
     }
+
+    // An arrival from the Connection Manager adds the field's clear button
+    // and the note's Clear filter; a query nothing matches adds the empty
+    // state's.
+    for (query, arrival, expected) in [
+        (
+            "example",
+            true,
+            ["ssh-host-keys-clear-filter", "ssh-host-keys-arrival-clear"],
+        ),
+        (
+            "gateway-7",
+            false,
+            ["ssh-host-keys-clear-filter", "ssh-host-keys-no-match-clear"],
+        ),
+    ] {
+        window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.set_host_key_query(query.to_string(), arrival);
+                cx.notify();
+            })
+        });
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+
+        let covered = Coverage::new(SETTINGS).assert_covered(&capture.frame(window));
+        for expected in expected {
+            assert!(
+                covered.iter().any(|id| id == expected),
+                "{expected} with the query {query:?} in {covered:?}"
+            );
+        }
+    }
 }
 
 /// The Environments page with a custom environment adds its name field, tone
