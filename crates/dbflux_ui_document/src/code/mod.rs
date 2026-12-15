@@ -396,11 +396,6 @@ pub(super) enum LanguageBinding {
     Pinned,
 }
 
-/// Text editor entity, file-backing metadata, language mode, and diagnostic debounce.
-///
-/// Groups the `InputState` entity and its subscription together with the fields
-/// that track editor-lifecycle concerns: content dirtiness, file path, language,
-/// and the incremental diagnostic refresh debounce.
 /// The inputs of a statement split other than the buffer text.
 #[derive(PartialEq)]
 pub(super) struct StatementsContext {
@@ -408,6 +403,12 @@ pub(super) struct StatementsContext {
     pub(super) options: dbflux_core::SqlSplitOptions,
     pub(super) gutter_shown: bool,
 }
+
+/// Text editor entity, file-backing metadata, language mode, and diagnostic debounce.
+///
+/// Groups the `InputState` entity and its subscription together with the fields
+/// that track editor-lifecycle concerns: content dirtiness, file path, language,
+/// and the incremental diagnostic refresh debounce.
 pub(super) struct EditorState {
     pub(super) input_state: Entity<GpuiEditorState>,
     pub(super) _input_subscriptions: Vec<Subscription>,
