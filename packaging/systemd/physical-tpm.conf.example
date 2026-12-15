@@ -1,0 +1,21 @@
+# OPTIONAL. Install as /etc/systemd/system/dbflux-server.service.d/physical-tpm.conf
+# only on a machine whose TPM you control physically (bare metal) (C9').
+#
+# Every VPS, a vTPM included, must leave this out: the hoster's snapshots
+# hold a vTPM's state, so the store starts locked and the operator unlocks it
+# with a passphrase over the operator channel instead (C9').
+#
+# Seal the store passphrase to the TPM once, on the machine itself:
+#
+#   systemd-creds encrypt --with-key=tpm2 --name=dbflux-store.passphrase \
+#       - /etc/dbflux/dbflux-store.passphrase.cred
+#
+# and declare it in /etc/dbflux/daemon.toml:  auto_unlock = "physical-tpm"
+# Without that declaration the daemon refuses to start when it sees the
+# credential, rather than ignoring it.
+
+[Service]
+# C9', C11: LoadCredentialEncrypted= decrypts the sealed file into the unit's
+# private credentials directory only. Never LoadCredential= or SetCredential=,
+# which would put the passphrase in the clear on disk or in the unit.
+LoadCredentialEncrypted=dbflux-store.passphrase:/etc/dbflux/dbflux-store.passphrase.cred
