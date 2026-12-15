@@ -1,14 +1,14 @@
-/// Tests for migration 057: hash chain over `aud_audit_events`.
 use rusqlite::Connection;
 
 use crate::migrations::MigrationRegistry;
 use crate::repositories::audit::{AppendAuditEventExtended, AuditRepository};
 
-fn columns(conn: &Connection, table: &str) -> std::collections::HashSet<String> {
-    let mut stmt = conn
+fn columns(connection: &Connection, table: &str) -> std::collections::HashSet<String> {
+    let mut statement = connection
         .prepare(&format!("PRAGMA table_info({table})"))
         .unwrap();
-    stmt.query_map([], |row| row.get::<_, String>(1))
+    statement
+        .query_map([], |row| row.get::<_, String>(1))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap()
@@ -16,14 +16,14 @@ fn columns(conn: &Connection, table: &str) -> std::collections::HashSet<String> 
 
 #[test]
 fn fresh_database_has_the_chain_columns_and_the_anchor_table() {
-    let conn = Connection::open_in_memory().unwrap();
-    MigrationRegistry::new().run_all(&conn).unwrap();
+    let connection = Connection::open_in_memory().unwrap();
+    MigrationRegistry::new().run_all(&connection).unwrap();
 
-    let audit_columns = columns(&conn, "aud_audit_events");
+    let audit_columns = columns(&connection, "aud_audit_events");
     for column in ["chain_seq", "prev_hash", "row_hash"] {
         assert!(audit_columns.contains(column), "missing {column}");
     }
-    assert!(!columns(&conn, "aud_audit_chain_anchor").is_empty());
+    assert!(!columns(&connection, "aud_audit_chain_anchor").is_empty());
 }
 
 #[test]
@@ -31,11 +31,12 @@ fn existing_rows_are_chained_from_genesis_in_id_order() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("dbflux.db");
 
-    let conn = Connection::open(&path).unwrap();
+    let connection = Connection::open(&path).unwrap();
     let registry = MigrationRegistry::new();
-    registry.run_all(&conn).unwrap();
-    conn.execute_batch(
-        "DROP INDEX idx_aud_audit_events_chain_seq;
+    registry.run_all(&connection).unwrap();
+    connection
+        .execute_batch(
+            "DROP INDEX idx_aud_audit_events_chain_seq;
          ALTER TABLE aud_audit_events DROP COLUMN chain_seq;
          ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
          ALTER TABLE aud_audit_events DROP COLUMN row_hash;
@@ -44,49 +45,50 @@ fn existing_rows_are_chained_from_genesis_in_id_order() {
          DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';
          INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
              VALUES ('a', 't', 'allow', 10), ('b', 't', 'allow', 20), ('c', 't', 'allow', 30);",
-    )
-    .expect("restore the pre-057 schema with existing rows");
+        )
+        .expect("restore the pre-057 schema with existing rows");
 
-    registry.run_all(&conn).expect("upgrade");
-    drop(conn);
+    registry.run_all(&connection).expect("upgrade");
+    drop(connection);
 
-    let repo = AuditRepository::open_at(&path).unwrap();
-    let verified = repo.verify_chain(None).expect("migrated rows verify");
+    let repository = AuditRepository::open_at(&path).unwrap();
+    let verified = repository.verify_chain(None).expect("migrated rows verify");
     assert_eq!(verified.anchor.seq, 0);
     assert_eq!((verified.first_seq, verified.last_seq), (Some(1), Some(3)));
     assert_eq!(verified.verified_rows, 3);
     assert_eq!(verified.unchained_rows, 0);
 
-    repo.append_extended(AppendAuditEventExtended {
-        actor_id: "d",
-        tool_id: "t",
-        decision: "allow",
-        reason: None,
-        profile_id: None,
-        classification: None,
-        duration_ms: None,
-        created_at_epoch_ms: 40,
-        level: None,
-        category: None,
-        action: None,
-        outcome: None,
-        actor_type: None,
-        source_id: None,
-        summary: None,
-        connection_id: None,
-        database_name: None,
-        driver_id: None,
-        object_type: None,
-        object_id: None,
-        details_json: None,
-        error_code: None,
-        error_message: None,
-        session_id: None,
-        correlation_id: None,
-    })
-    .expect("append after migration");
+    repository
+        .append_extended(AppendAuditEventExtended {
+            actor_id: "d",
+            tool_id: "t",
+            decision: "allow",
+            reason: None,
+            profile_id: None,
+            classification: None,
+            duration_ms: None,
+            created_at_epoch_ms: 40,
+            level: None,
+            category: None,
+            action: None,
+            outcome: None,
+            actor_type: None,
+            source_id: None,
+            summary: None,
+            connection_id: None,
+            database_name: None,
+            driver_id: None,
+            object_type: None,
+            object_id: None,
+            details_json: None,
+            error_code: None,
+            error_message: None,
+            session_id: None,
+            correlation_id: None,
+        })
+        .expect("append after migration");
 
-    assert_eq!(repo.verify_chain(None).unwrap().last_seq, Some(4));
+    assert_eq!(repository.verify_chain(None).unwrap().last_seq, Some(4));
 }
 
 #[test]
@@ -163,11 +165,11 @@ fn the_migrated_table_columns_match_the_hashed_columns() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("dbflux.db");
 
-    let conn = Connection::open(&path).unwrap();
-    MigrationRegistry::new().run_all(&conn).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    MigrationRegistry::new().run_all(&connection).unwrap();
 
     assert_eq!(
-        crate::repositories::audit_chain::tests_support_table_columns(&conn),
+        crate::repositories::audit_chain::tests_support_table_columns(&connection),
         crate::repositories::audit_chain::HASHED_COLUMNS
     );
 }
@@ -177,58 +179,64 @@ fn deleting_a_connection_profile_does_not_break_the_chain() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("dbflux.db");
 
-    let conn = Connection::open(&path).unwrap();
-    MigrationRegistry::new().run_all(&conn).unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    conn.execute(
-        "INSERT INTO cfg_connection_profiles (id, name) VALUES ('profile-1', 'p')",
-        [],
-    )
-    .unwrap();
+    let connection = Connection::open(&path).unwrap();
+    MigrationRegistry::new().run_all(&connection).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO cfg_connection_profiles (id, name) VALUES ('profile-1', 'p')",
+            [],
+        )
+        .unwrap();
 
-    let repo = AuditRepository::open_at(&path).unwrap();
-    repo.append_extended(AppendAuditEventExtended {
-        actor_id: "a",
-        tool_id: "t",
-        decision: "allow",
-        reason: None,
-        profile_id: Some("profile-1"),
-        classification: None,
-        duration_ms: None,
-        created_at_epoch_ms: 10,
-        level: None,
-        category: None,
-        action: None,
-        outcome: None,
-        actor_type: None,
-        source_id: None,
-        summary: None,
-        connection_id: None,
-        database_name: None,
-        driver_id: None,
-        object_type: None,
-        object_id: None,
-        details_json: None,
-        error_code: None,
-        error_message: None,
-        session_id: None,
-        correlation_id: None,
-    })
-    .unwrap();
+    let repository = AuditRepository::open_at(&path).unwrap();
+    repository
+        .append_extended(AppendAuditEventExtended {
+            actor_id: "a",
+            tool_id: "t",
+            decision: "allow",
+            reason: None,
+            profile_id: Some("profile-1"),
+            classification: None,
+            duration_ms: None,
+            created_at_epoch_ms: 10,
+            level: None,
+            category: None,
+            action: None,
+            outcome: None,
+            actor_type: None,
+            source_id: None,
+            summary: None,
+            connection_id: None,
+            database_name: None,
+            driver_id: None,
+            object_type: None,
+            object_id: None,
+            details_json: None,
+            error_code: None,
+            error_message: None,
+            session_id: None,
+            correlation_id: None,
+        })
+        .unwrap();
 
-    conn.execute(
-        "DELETE FROM cfg_connection_profiles WHERE id = 'profile-1'",
-        [],
-    )
-    .unwrap();
-    let profile_id: Option<String> = conn
+    connection
+        .execute(
+            "DELETE FROM cfg_connection_profiles WHERE id = 'profile-1'",
+            [],
+        )
+        .unwrap();
+    let profile_id: Option<String> = connection
         .query_row("SELECT profile_id FROM aud_audit_events", [], |row| {
             row.get(0)
         })
         .unwrap();
     assert_eq!(profile_id, None, "the foreign key still nulls the column");
 
-    repo.verify_chain(None)
+    repository
+        .verify_chain(None)
         .expect("a legitimate profile deletion is not tampering");
 }
 

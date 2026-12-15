@@ -196,7 +196,7 @@ pub struct AppendAuditEvent<'a> {
 /// Repository for audit events.
 #[derive(Clone)]
 pub struct AuditRepository {
-    conn: Arc<Mutex<Connection>>,
+    connection: Arc<Mutex<Connection>>,
 }
 
 impl AuditRepository {
@@ -430,14 +430,16 @@ impl AuditRepository {
     }
 
     /// Creates a new repository with the given connection.
-    pub(crate) fn new(conn: Arc<Mutex<Connection>>) -> Self {
-        Self { conn }
+    pub(crate) fn new(connection: Arc<Mutex<Connection>>) -> Self {
+        Self { connection }
     }
 
     fn locked_connection(&self) -> Result<MutexGuard<'_, Connection>, RepositoryError> {
-        self.conn.lock().map_err(|error| RepositoryError::Sqlite {
-            source: rusqlite::Error::InvalidParameterName(error.to_string()),
-        })
+        self.connection
+            .lock()
+            .map_err(|error| RepositoryError::Sqlite {
+                source: rusqlite::Error::InvalidParameterName(error.to_string()),
+            })
     }
 
     /// Opens a repository over its own connection to the database at `path`
@@ -452,22 +454,24 @@ impl AuditRepository {
             source,
         };
 
-        let conn = Connection::open(path).map_err(sqlite_error)?;
+        let connection = Connection::open(path).map_err(sqlite_error)?;
 
-        conn.busy_timeout(Duration::from_secs(5))
+        connection
+            .busy_timeout(Duration::from_secs(5))
             .map_err(sqlite_error)?;
 
         // WAL must be set before any other operation so this connection is
         // compatible with the ones StorageRuntime opens on the same file.
-        conn.pragma_update(None, "journal_mode", "WAL")
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
             .map_err(sqlite_error)?;
 
-        aud_schema::create_aud_audit_events(&conn, false).map_err(sqlite_error)?;
+        aud_schema::create_aud_audit_events(&connection, false).map_err(sqlite_error)?;
 
         paths::secure_file_permissions(path)?;
         paths::secure_db_sidecars(path)?;
 
-        Ok(Self::new(Arc::new(Mutex::new(conn))))
+        Ok(Self::new(Arc::new(Mutex::new(connection))))
     }
 
     /// Appends a new audit event with extended fields and returns the created record.
@@ -584,12 +588,12 @@ impl AuditRepository {
     }
 
     pub fn count_filtered(&self, filter: &AuditQueryFilter) -> Result<i64, RepositoryError> {
-        let conn = self.locked_connection()?;
+        let connection = self.locked_connection()?;
 
         let (where_clause, values) = Self::build_where_clause(filter);
         let sql = format!("SELECT COUNT(*) FROM aud_audit_events{}", where_clause);
 
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = connection.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v.as_ref()).collect();
         let count = stmt.query_row(params_refs.as_slice(), |row| row.get(0))?;
 
@@ -646,9 +650,9 @@ impl AuditRepository {
     /// The head of the hash chain: the last row's sequence number and hash,
     /// or the anchor when no row is left.
     pub fn chain_head(&self) -> Result<ChainHead, RepositoryError> {
-        let conn = self.locked_connection()?;
+        let connection = self.locked_connection()?;
 
-        audit_chain::read_head(&conn)
+        audit_chain::read_head(&connection)
     }
 
     /// Verifies the whole hash chain in one read transaction.
@@ -664,17 +668,17 @@ impl AuditRepository {
         &self,
         expected_head: Option<&ChainHead>,
     ) -> Result<ChainVerification, ChainVerifyError> {
-        let mut conn = self.locked_connection()?;
+        let mut connection = self.locked_connection()?;
 
-        let path = conn
+        let path = connection
             .path()
             .filter(|path| !path.is_empty())
             .map(std::path::PathBuf::from);
 
         let Some(path) = path else {
-            return verify_chain_rows(&mut conn, expected_head);
+            return verify_chain_rows(&mut connection, expected_head);
         };
-        drop(conn);
+        drop(connection);
 
         let mut reader = Connection::open_with_flags(
             &path,
@@ -690,9 +694,9 @@ impl AuditRepository {
 
     /// Counts the events whose timestamp is before `cutoff_ms`.
     pub fn count_older_than(&self, cutoff_ms: i64) -> Result<i64, RepositoryError> {
-        let conn = self.locked_connection()?;
+        let connection = self.locked_connection()?;
 
-        Ok(conn.query_row(
+        Ok(connection.query_row(
             "SELECT COUNT(*) FROM aud_audit_events WHERE created_at_epoch_ms < ?1",
             [cutoff_ms],
             |row| row.get(0),
@@ -704,9 +708,9 @@ impl AuditRepository {
     /// This method lives on the audit repository because both tables share the
     /// same `dbflux.db` connection pool, so no additional connection is needed.
     pub fn update_log_capture_min_level(&self, level: &str) -> Result<(), RepositoryError> {
-        let conn = self.locked_connection()?;
+        let connection = self.locked_connection()?;
 
-        conn.execute(
+        connection.execute(
             "UPDATE cfg_audit_settings SET log_capture_min_level = ?1, updated_at = datetime('now') WHERE id = 1",
             rusqlite::params![level],
         )
@@ -754,10 +758,10 @@ impl AuditRepository {
         refuse_reserved_action(event.action)?;
 
         // Arc<Mutex<T>>::try_lock returns Result<MutexGuard<'_, T>, TryLockError<MutexGuard<'_, T>>>
-        match self.conn.try_lock() {
-            Ok(mut conn) => {
+        match self.connection.try_lock() {
+            Ok(mut connection) => {
                 // Lock acquired — write the event inline
-                let id = append_chained(&mut conn, &event)?;
+                let id = append_chained(&mut connection, &event)?;
                 Ok(Some(id))
             }
             Err(TryLockError::WouldBlock) => {
@@ -907,10 +911,10 @@ pub(crate) fn retry_while_locked<T>(
 /// Inserts the event without chain columns and returns its id. Callers seal
 /// the row in the same transaction.
 pub(crate) fn insert_event(
-    conn: &Connection,
+    connection: &Connection,
     event: &AppendAuditEventExtended<'_>,
 ) -> Result<i64, RepositoryError> {
-    conn.execute(
+    connection.execute(
         r#"
         INSERT INTO aud_audit_events (
             actor_id, tool_id, decision, reason,
@@ -954,7 +958,7 @@ pub(crate) fn insert_event(
         ],
     )?;
 
-    Ok(conn.last_insert_rowid())
+    Ok(connection.last_insert_rowid())
 }
 
 /// Column to group by in aggregate queries.
@@ -1011,7 +1015,7 @@ impl AuditRepository {
             )));
         }
 
-        let conn = self.locked_connection()?;
+        let connection = self.locked_connection()?;
 
         // group_col is a fixed identifier from the enum — not user input.
         let group_col = params.group_by.column();
@@ -1035,7 +1039,7 @@ impl AuditRepository {
         all_values.push(Box::new(params.bucket_ms));
         all_values.extend(where_values);
 
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = connection.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             all_values.iter().map(|v| v.as_ref()).collect();
         let mut rows = stmt.query(params_refs.as_slice())?;

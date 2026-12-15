@@ -40,24 +40,25 @@ fn event(timestamp_ms: i64, summary: &str) -> AppendAuditEventExtended<'_> {
 struct Fixture {
     _directory: tempfile::TempDir,
     path: PathBuf,
-    repo: AuditRepository,
+    repository: AuditRepository,
 }
 
 fn fixture() -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("audit.db");
-    let repo = AuditRepository::open_at(&path).expect("open audit repository");
+    let repository = AuditRepository::open_at(&path).expect("open audit repository");
 
     Fixture {
         _directory: directory,
         path,
-        repo,
+        repository,
     }
 }
 
-fn append_rows(repo: &AuditRepository, count: i64) {
+fn append_rows(repository: &AuditRepository, count: i64) {
     for index in 1..=count {
-        repo.append_extended(event(index * 1_000, &format!("event {index}")))
+        repository
+            .append_extended(event(index * 1_000, &format!("event {index}")))
             .expect("append");
     }
 }
@@ -72,10 +73,10 @@ fn expect_break(result: Result<super::ChainVerification, ChainVerifyError>) -> s
 #[test]
 fn appended_rows_form_one_chain_from_genesis() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     let rows = fixture
-        .repo
+        .repository
         .query_chained(&AuditQueryFilter::default())
         .expect("query");
     let mut rows = rows;
@@ -87,7 +88,10 @@ fn appended_rows_form_one_chain_from_genesis() {
     assert_eq!(rows[1].prev_hash, rows[0].row_hash);
     assert_eq!(rows[2].prev_hash, rows[1].row_hash);
 
-    let verified = fixture.repo.verify_chain(None).expect("chain verifies");
+    let verified = fixture
+        .repository
+        .verify_chain(None)
+        .expect("chain verifies");
     assert_eq!(verified.anchor, ChainHead::genesis());
     assert_eq!(verified.first_seq, Some(1));
     assert_eq!(verified.last_seq, Some(3));
@@ -101,7 +105,10 @@ fn appended_rows_form_one_chain_from_genesis() {
 fn an_empty_log_verifies_with_the_genesis_head() {
     let fixture = fixture();
 
-    let verified = fixture.repo.verify_chain(None).expect("empty log verifies");
+    let verified = fixture
+        .repository
+        .verify_chain(None)
+        .expect("empty log verifies");
 
     assert_eq!(verified.verified_rows, 0);
     assert_eq!(verified.first_seq, None);
@@ -112,7 +119,7 @@ fn an_empty_log_verifies_with_the_genesis_head() {
 fn row_hash_follows_the_documented_encoding() {
     let fixture = fixture();
     fixture
-        .repo
+        .repository
         .append_extended(event(5_000, "documented"))
         .expect("append");
 
@@ -182,7 +189,7 @@ fn row_hash_follows_the_documented_encoding() {
 #[test]
 fn an_edited_field_is_reported_at_its_sequence() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 4);
+    append_rows(&fixture.repository, 4);
 
     execute_batch_at(
         &fixture.path,
@@ -190,7 +197,7 @@ fn an_edited_field_is_reported_at_its_sequence() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(found.seq, 3);
     assert_eq!(found.kind, ChainBreakKind::Edited);
 }
@@ -198,7 +205,7 @@ fn an_edited_field_is_reported_at_its_sequence() {
 #[test]
 fn a_changed_storage_class_is_an_edit() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
     execute_batch_at(
         &fixture.path,
@@ -206,14 +213,14 @@ fn a_changed_storage_class_is_an_edit() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!((found.seq, found.kind), (2, ChainBreakKind::Edited));
 }
 
 #[test]
 fn a_deleted_middle_row_is_reported_as_missing() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 4);
+    append_rows(&fixture.repository, 4);
 
     execute_batch_at(
         &fixture.path,
@@ -221,14 +228,14 @@ fn a_deleted_middle_row_is_reported_as_missing() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!((found.seq, found.kind), (2, ChainBreakKind::Missing));
 }
 
 #[test]
 fn deleting_the_oldest_rows_without_moving_the_anchor_is_reported() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     execute_batch_at(
         &fixture.path,
@@ -236,14 +243,14 @@ fn deleting_the_oldest_rows_without_moving_the_anchor_is_reported() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!((found.seq, found.kind), (1, ChainBreakKind::Missing));
 }
 
 #[test]
 fn swapped_rows_are_reported_as_reordered() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 4);
+    append_rows(&fixture.repository, 4);
 
     execute_batch_at(
         &fixture.path,
@@ -253,14 +260,14 @@ fn swapped_rows_are_reported_as_reordered() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!((found.seq, found.kind), (2, ChainBreakKind::Reordered));
 }
 
 #[test]
 fn a_row_inserted_without_chain_columns_is_reported() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     execute_batch_at(
         &fixture.path,
@@ -269,7 +276,7 @@ fn a_row_inserted_without_chain_columns_is_reported() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!((found.seq, found.kind), (4, ChainBreakKind::Inserted));
     assert!(found.row_id.is_some());
 }
@@ -277,7 +284,7 @@ fn a_row_inserted_without_chain_columns_is_reported() {
 #[test]
 fn a_row_inserted_with_forged_chain_columns_is_reported() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
     let forged = "ab".repeat(32);
     execute_batch_at(
@@ -290,14 +297,14 @@ fn a_row_inserted_with_forged_chain_columns_is_reported() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(found.seq, 3);
 }
 
 #[test]
 fn a_repeated_sequence_number_cannot_be_stored() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
     let duplicate = execute_batch_at(
         &fixture.path,
@@ -312,8 +319,8 @@ fn a_repeated_sequence_number_cannot_be_stored() {
 #[test]
 fn a_truncated_tail_is_only_detected_against_a_known_head() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 4);
-    let head_before = fixture.repo.chain_head().expect("head");
+    append_rows(&fixture.repository, 4);
+    let head_before = fixture.repository.chain_head().expect("head");
 
     execute_batch_at(
         &fixture.path,
@@ -322,24 +329,24 @@ fn a_truncated_tail_is_only_detected_against_a_known_head() {
     .expect("tamper");
 
     let without_head = fixture
-        .repo
+        .repository
         .verify_chain(None)
         .expect("a shorter chain still verifies on its own");
     assert_eq!(without_head.last_seq, Some(2));
 
-    let found = expect_break(fixture.repo.verify_chain(Some(&head_before)));
+    let found = expect_break(fixture.repository.verify_chain(Some(&head_before)));
     assert_eq!((found.seq, found.kind), (3, ChainBreakKind::Truncated));
 }
 
 #[test]
 fn a_matching_known_head_confirms_the_chain_after_more_appends() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
-    let known = fixture.repo.chain_head().expect("head");
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
+    let known = fixture.repository.chain_head().expect("head");
+    append_rows(&fixture.repository, 2);
 
     let verified = fixture
-        .repo
+        .repository
         .verify_chain(Some(&known))
         .expect("known head is part of the chain");
 
@@ -350,14 +357,14 @@ fn a_matching_known_head_confirms_the_chain_after_more_appends() {
         seq: known.seq,
         hash: "cd".repeat(32),
     };
-    let found = expect_break(fixture.repo.verify_chain(Some(&wrong)));
+    let found = expect_break(fixture.repository.verify_chain(Some(&wrong)));
     assert_eq!((found.seq, found.kind), (2, ChainBreakKind::HeadMismatch));
 }
 
 #[test]
 fn purge_moves_the_anchor_and_verification_starts_at_the_boundary() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 5);
+    append_rows(&fixture.repository, 5);
     let boundary_hash = query_column_at(
         &fixture.path,
         "SELECT row_hash FROM aud_audit_events WHERE chain_seq = 2",
@@ -365,11 +372,14 @@ fn purge_moves_the_anchor_and_verification_starts_at_the_boundary() {
     )
     .expect("hash");
 
-    let deleted = fixture.repo.delete_older_than(2_500, 100).expect("purge");
+    let deleted = fixture
+        .repository
+        .delete_older_than(2_500, 100)
+        .expect("purge");
     assert_eq!(deleted, 2);
 
     let verified = fixture
-        .repo
+        .repository
         .verify_chain(None)
         .expect("purged log verifies");
     assert_eq!(verified.anchor.seq, 2);
@@ -383,10 +393,13 @@ fn purge_moves_the_anchor_and_verification_starts_at_the_boundary() {
     assert_eq!(verified.anchor_event_seq, Some(6));
 
     fixture
-        .repo
+        .repository
         .append_extended(event(9_000, "after purge"))
         .expect("append after purge");
-    let verified = fixture.repo.verify_chain(None).expect("still verifies");
+    let verified = fixture
+        .repository
+        .verify_chain(None)
+        .expect("still verifies");
     assert_eq!(verified.last_seq, Some(7));
 }
 
@@ -394,35 +407,56 @@ fn purge_moves_the_anchor_and_verification_starts_at_the_boundary() {
 fn purge_deletes_only_a_prefix_of_the_chain() {
     let fixture = fixture();
     fixture
-        .repo
+        .repository
         .append_extended(event(1_000, "old"))
         .expect("append");
     fixture
-        .repo
+        .repository
         .append_extended(event(9_000, "new"))
         .expect("append");
     fixture
-        .repo
+        .repository
         .append_extended(event(1_500, "old but late"))
         .expect("append");
 
-    let deleted = fixture.repo.delete_older_than(5_000, 100).expect("purge");
+    let deleted = fixture
+        .repository
+        .delete_older_than(5_000, 100)
+        .expect("purge");
 
     assert_eq!(deleted, 1);
-    let verified = fixture.repo.verify_chain(None).expect("verifies");
+    let verified = fixture.repository.verify_chain(None).expect("verifies");
     assert_eq!((verified.anchor.seq, verified.first_seq), (1, Some(2)));
 }
 
 #[test]
 fn purge_respects_its_batch_limit() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 5);
+    append_rows(&fixture.repository, 5);
 
-    assert_eq!(fixture.repo.delete_older_than(10_000, 2).expect("purge"), 2);
-    assert_eq!(fixture.repo.delete_older_than(10_000, 2).expect("purge"), 2);
-    assert_eq!(fixture.repo.delete_older_than(10_000, 2).expect("purge"), 1);
+    assert_eq!(
+        fixture
+            .repository
+            .delete_older_than(10_000, 2)
+            .expect("purge"),
+        2
+    );
+    assert_eq!(
+        fixture
+            .repository
+            .delete_older_than(10_000, 2)
+            .expect("purge"),
+        2
+    );
+    assert_eq!(
+        fixture
+            .repository
+            .delete_older_than(10_000, 2)
+            .expect("purge"),
+        1
+    );
 
-    let verified = fixture.repo.verify_chain(None).expect("verifies");
+    let verified = fixture.repository.verify_chain(None).expect("verifies");
     assert_eq!(
         (verified.anchor.seq, verified.verified_rows),
         (5, 3),
@@ -433,18 +467,21 @@ fn purge_respects_its_batch_limit() {
 #[test]
 fn a_known_head_older_than_the_anchor_cannot_be_confirmed() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
-    let known = fixture.repo.chain_head().expect("head");
-    fixture.repo.delete_older_than(10_000, 100).expect("purge");
+    append_rows(&fixture.repository, 3);
+    let known = fixture.repository.chain_head().expect("head");
+    fixture
+        .repository
+        .delete_older_than(10_000, 100)
+        .expect("purge");
 
-    let found = expect_break(fixture.repo.verify_chain(Some(&ChainHead {
+    let found = expect_break(fixture.repository.verify_chain(Some(&ChainHead {
         seq: 1,
         hash: known.hash.clone(),
     })));
     assert_eq!(found.kind, ChainBreakKind::HeadPurged);
 
     let verified = fixture
-        .repo
+        .repository
         .verify_chain(Some(&known))
         .expect("the anchor is the known head");
     assert!(verified.head_confirmed);
@@ -453,15 +490,15 @@ fn a_known_head_older_than_the_anchor_cannot_be_confirmed() {
 #[test]
 fn clear_keeps_the_chain_going() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
-    fixture.repo.clear().expect("clear");
+    fixture.repository.clear().expect("clear");
     fixture
-        .repo
+        .repository
         .append_extended(event(3_000, "after clear"))
         .expect("append");
 
-    let verified = fixture.repo.verify_chain(None).expect("verifies");
+    let verified = fixture.repository.verify_chain(None).expect("verifies");
     assert_eq!((verified.anchor.seq, verified.first_seq), (2, Some(3)));
 }
 
@@ -487,14 +524,14 @@ fn verification_reports_a_backfill_in_progress_instead_of_a_break() {
             .expect("legacy schema");
     }
 
-    let repo = AuditRepository::open_at(&path).expect("open reconciles the schema");
+    let repository = AuditRepository::open_at(&path).expect("open reconciles the schema");
 
     let connection = rusqlite::Connection::open(&path).expect("second connection");
     super::seal_row(&connection, 1).expect("the first legacy row is chained");
 
     assert!(
         matches!(
-            repo.verify_chain(None),
+            repository.verify_chain(None),
             Err(ChainVerifyError::BackfillInProgress)
         ),
         "half-chained legacy rows are not a break"
@@ -523,14 +560,18 @@ fn the_first_append_chains_rows_that_predate_the_chain() {
             .expect("legacy schema");
     }
 
-    let repo = AuditRepository::open_at(&path).expect("open reconciles the schema");
+    let repository = AuditRepository::open_at(&path).expect("open reconciles the schema");
 
-    let before = repo.verify_chain(None).expect("unstarted chain verifies");
+    let before = repository
+        .verify_chain(None)
+        .expect("unstarted chain verifies");
     assert_eq!((before.verified_rows, before.unchained_rows), (0, 2));
 
-    repo.append_extended(event(3_000, "new")).expect("append");
+    repository
+        .append_extended(event(3_000, "new"))
+        .expect("append");
 
-    let after = repo.verify_chain(None).expect("verifies");
+    let after = repository.verify_chain(None).expect("verifies");
     assert_eq!(
         (
             after.anchor.seq,
@@ -557,11 +598,12 @@ fn concurrent_appenders_produce_one_linear_chain() {
             let barrier = Arc::clone(&barrier);
 
             std::thread::spawn(move || {
-                let repo = AuditRepository::open_at(&path).expect("own connection");
+                let repository = AuditRepository::open_at(&path).expect("own connection");
                 barrier.wait();
 
                 for index in 0..PER_WRITER {
-                    repo.append_extended(event(1_000, &format!("writer {writer} event {index}")))
+                    repository
+                        .append_extended(event(1_000, &format!("writer {writer} event {index}")))
                         .expect("append");
                 }
             })
@@ -573,7 +615,10 @@ fn concurrent_appenders_produce_one_linear_chain() {
     }
 
     let total = (WRITERS * PER_WRITER) as i64;
-    let verified = fixture.repo.verify_chain(None).expect("one linear chain");
+    let verified = fixture
+        .repository
+        .verify_chain(None)
+        .expect("one linear chain");
     assert_eq!(verified.verified_rows, total as u64);
     assert_eq!(
         (verified.first_seq, verified.last_seq),
@@ -627,27 +672,27 @@ const LONGER_THAN_THE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::f
 #[test]
 fn an_append_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 1);
+    append_rows(&fixture.repository, 1);
     let holder = hold_write_lock(&fixture.path, LONGER_THAN_THE_BUSY_TIMEOUT);
 
     fixture
-        .repo
+        .repository
         .append_extended(event(2_000, "waited for the lock"))
         .expect("the append waits for the lock instead of giving up");
     holder.join().expect("holder finished");
 
-    let verified = fixture.repo.verify_chain(None).expect("one chain");
+    let verified = fixture.repository.verify_chain(None).expect("one chain");
     assert_eq!(verified.verified_rows, 2);
 }
 
 #[test]
 fn a_purge_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
     let holder = hold_write_lock(&fixture.path, LONGER_THAN_THE_BUSY_TIMEOUT);
 
     let deleted = fixture
-        .repo
+        .repository
         .delete_older_than(i64::MAX, 10)
         .expect("the purge waits for the lock instead of giving up");
     holder.join().expect("holder finished");
@@ -655,10 +700,10 @@ fn a_purge_waits_for_a_write_lock_held_longer_than_the_busy_timeout() {
     assert_eq!(deleted, 2);
 }
 
-fn anchor_hash_of(path: &std::path::Path, seq: i64) -> String {
+fn anchor_hash_of(path: &std::path::Path, sequence: i64) -> String {
     match query_column_at(
         path,
-        &format!("SELECT row_hash FROM aud_audit_events WHERE chain_seq = {seq}"),
+        &format!("SELECT row_hash FROM aud_audit_events WHERE chain_seq = {sequence}"),
         &[],
     )
     .expect("read hash")
@@ -669,10 +714,10 @@ fn anchor_hash_of(path: &std::path::Path, seq: i64) -> String {
     }
 }
 
-fn set_anchor_sql(seq: i64, hash: &str) -> String {
+fn set_anchor_sql(sequence: i64, hash: &str) -> String {
     format!(
         "INSERT INTO aud_audit_chain_anchor (id, anchor_seq, anchor_hash, updated_at_epoch_ms)
-         VALUES (1, {seq}, '{hash}', 0)
+         VALUES (1, {sequence}, '{hash}', 0)
          ON CONFLICT(id) DO UPDATE SET anchor_seq = excluded.anchor_seq,
                                        anchor_hash = excluded.anchor_hash"
     )
@@ -681,7 +726,7 @@ fn set_anchor_sql(seq: i64, hash: &str) -> String {
 #[test]
 fn a_chain_sequence_stored_as_text_is_reported_as_an_edit_at_that_row() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     execute_batch_at(
         &fixture.path,
@@ -689,7 +734,7 @@ fn a_chain_sequence_stored_as_text_is_reported_as_an_edit_at_that_row() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(
         (found.seq, found.row_id, found.kind),
         (3, Some(3), ChainBreakKind::Edited)
@@ -703,10 +748,10 @@ fn an_anchor_stored_with_the_wrong_type_is_reported_as_an_invalid_anchor() {
         "INSERT INTO aud_audit_chain_anchor VALUES (1, 'zero', '0000000000000000000000000000000000000000000000000000000000000000', 0)",
     ] {
         let fixture = fixture();
-        append_rows(&fixture.repo, 2);
+        append_rows(&fixture.repository, 2);
         execute_batch_at(&fixture.path, anchor_sql).expect("tamper");
 
-        let found = expect_break(fixture.repo.verify_chain(None));
+        let found = expect_break(fixture.repository.verify_chain(None));
         assert_eq!(found.kind, ChainBreakKind::AnchorInvalid, "{anchor_sql}");
     }
 }
@@ -714,7 +759,7 @@ fn an_anchor_stored_with_the_wrong_type_is_reported_as_an_invalid_anchor() {
 #[test]
 fn plain_queries_do_not_read_the_chain_columns() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     execute_batch_at(
         &fixture.path,
@@ -724,7 +769,7 @@ fn plain_queries_do_not_read_the_chain_columns() {
     .expect("tamper");
 
     let events = fixture
-        .repo
+        .repository
         .query(&AuditQueryFilter::default())
         .expect("a plain query returns the rows");
     assert_eq!(events.len(), 3);
@@ -733,7 +778,7 @@ fn plain_queries_do_not_read_the_chain_columns() {
 #[test]
 fn the_chained_query_marks_malformed_chain_metadata_instead_of_failing() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
     execute_batch_at(
         &fixture.path,
@@ -742,7 +787,7 @@ fn the_chained_query_marks_malformed_chain_metadata_instead_of_failing() {
     .expect("tamper");
 
     let rows = fixture
-        .repo
+        .repository
         .query_chained(&AuditQueryFilter::default())
         .expect("the rows are returned");
     let damaged = rows.iter().find(|row| row.event.id == 2).expect("row 2");
@@ -758,11 +803,11 @@ fn the_chained_query_marks_malformed_chain_metadata_instead_of_failing() {
 #[test]
 fn the_genesis_head_of_an_empty_log_is_confirmed() {
     let fixture = fixture();
-    let genesis = fixture.repo.chain_head().expect("head");
+    let genesis = fixture.repository.chain_head().expect("head");
     assert_eq!(genesis, ChainHead::genesis());
 
     let verified = fixture
-        .repo
+        .repository
         .verify_chain(Some(&genesis))
         .expect("the saved genesis head matches");
     assert!(verified.head_confirmed);
@@ -771,7 +816,7 @@ fn the_genesis_head_of_an_empty_log_is_confirmed() {
         seq: 0,
         hash: "1".repeat(64),
     };
-    let found = expect_break(fixture.repo.verify_chain(Some(&forged)));
+    let found = expect_break(fixture.repository.verify_chain(Some(&forged)));
     assert_eq!(found.kind, ChainBreakKind::HeadMismatch);
 }
 
@@ -779,7 +824,7 @@ fn assert_purge_rejected_and_nothing_changed(fixture: &Fixture, tamper_sql: &str
     execute_batch_at(&fixture.path, tamper_sql).expect("tamper");
 
     let error = fixture
-        .repo
+        .repository
         .delete_older_than(1_500, 10)
         .expect_err("the purge refuses the damaged boundary");
     assert!(
@@ -807,7 +852,7 @@ fn assert_purge_rejected_and_nothing_changed(fixture: &Fixture, tamper_sql: &str
 #[test]
 fn a_purge_refuses_a_boundary_row_with_a_malformed_hash() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     assert_purge_rejected_and_nothing_changed(
         &fixture,
@@ -818,7 +863,7 @@ fn a_purge_refuses_a_boundary_row_with_a_malformed_hash() {
 #[test]
 fn a_purge_refuses_a_boundary_row_that_no_longer_matches_its_hash() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     assert_purge_rejected_and_nothing_changed(
         &fixture,
@@ -829,7 +874,7 @@ fn a_purge_refuses_a_boundary_row_that_no_longer_matches_its_hash() {
 #[test]
 fn a_purge_refuses_a_boundary_the_next_row_does_not_continue() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
 
     assert_purge_rejected_and_nothing_changed(
         &fixture,
@@ -843,8 +888,8 @@ fn a_purge_refuses_a_boundary_the_next_row_does_not_continue() {
 #[test]
 fn an_anchor_moved_by_a_raw_write_is_reported_even_against_the_head() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 5);
-    let head = fixture.repo.chain_head().expect("head");
+    append_rows(&fixture.repository, 5);
+    let head = fixture.repository.chain_head().expect("head");
     let hash = anchor_hash_of(&fixture.path, 3);
 
     execute_batch_at(
@@ -856,17 +901,17 @@ fn an_anchor_moved_by_a_raw_write_is_reported_even_against_the_head() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(Some(&head)));
+    let found = expect_break(fixture.repository.verify_chain(Some(&head)));
     assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
 }
 
 #[test]
 fn deleting_every_row_and_anchoring_the_head_is_reported() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 4);
-    let head = fixture.repo.chain_head().expect("head");
+    append_rows(&fixture.repository, 4);
+    let head = fixture.repository.chain_head().expect("head");
 
     execute_batch_at(
         &fixture.path,
@@ -877,20 +922,23 @@ fn deleting_every_row_and_anchoring_the_head_is_reported() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(Some(&head)));
+    let found = expect_break(fixture.repository.verify_chain(Some(&head)));
     assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
 }
 
 #[test]
 fn purge_appends_a_chained_event_that_names_the_new_anchor() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 5);
+    append_rows(&fixture.repository, 5);
     let boundary_hash = anchor_hash_of(&fixture.path, 2);
 
-    fixture.repo.delete_older_than(2_500, 100).expect("purge");
+    fixture
+        .repository
+        .delete_older_than(2_500, 100)
+        .expect("purge");
 
     let newest = fixture
-        .repo
+        .repository
         .query_chained(&AuditQueryFilter {
             limit: Some(1),
             ..Default::default()
@@ -908,28 +956,31 @@ fn purge_appends_a_chained_event_that_names_the_new_anchor() {
     assert_eq!(details["anchor_hash"], boundary_hash.as_str());
     assert_eq!(details["deleted"], 2);
 
-    let verified = fixture.repo.verify_chain(None).expect("verifies");
+    let verified = fixture.repository.verify_chain(None).expect("verifies");
     assert_eq!(verified.anchor_event_seq, Some(6));
 }
 
 #[test]
 fn clear_appends_a_chained_event_and_a_purge_that_deletes_nothing_does_not() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
-    assert_eq!(fixture.repo.delete_older_than(0, 100).expect("purge"), 0);
-    assert_eq!(fixture.repo.chain_head().expect("head").seq, 2);
+    assert_eq!(
+        fixture.repository.delete_older_than(0, 100).expect("purge"),
+        0
+    );
+    assert_eq!(fixture.repository.chain_head().expect("head").seq, 2);
 
-    fixture.repo.clear().expect("clear");
+    fixture.repository.clear().expect("clear");
 
     let rows = fixture
-        .repo
+        .repository
         .query_chained(&AuditQueryFilter::default())
         .expect("query");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].event.action.as_deref(), Some("system_audit_clear"));
     assert_eq!(rows[0].chain_seq, Some(3));
-    let verified = fixture.repo.verify_chain(None).expect("verifies");
+    let verified = fixture.repository.verify_chain(None).expect("verifies");
     assert_eq!(
         (verified.anchor.seq, verified.anchor_event_seq),
         (2, Some(3))
@@ -959,26 +1010,26 @@ fn forge_event(path: &std::path::Path, action: &str, anchor_seq: i64, anchor_has
 #[test]
 fn a_purge_event_naming_another_anchor_than_the_stored_one_is_reported() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
     let hash = anchor_hash_of(&fixture.path, 1);
 
     forge_event(&fixture.path, "system_audit_purge", 1, &hash);
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(found.kind, ChainBreakKind::AnchorUnbacked);
 }
 
 #[test]
 fn an_older_event_naming_a_later_anchor_is_reported() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 3);
+    append_rows(&fixture.repository, 3);
     let later = anchor_hash_of(&fixture.path, 2);
     let earlier = anchor_hash_of(&fixture.path, 1);
 
     forge_event(&fixture.path, "system_audit_purge", 2, &later);
     forge_event(&fixture.path, "system_audit_purge", 1, &earlier);
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(
         (found.seq, found.kind),
         (5, ChainBreakKind::AnchorEventInvalid)
@@ -988,11 +1039,11 @@ fn an_older_event_naming_a_later_anchor_is_reported() {
 #[test]
 fn an_event_naming_an_anchor_that_is_not_older_than_itself_is_reported() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
     forge_event(&fixture.path, "system_audit_clear", 9, &"ab".repeat(32));
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(
         (found.seq, found.kind),
         (3, ChainBreakKind::AnchorEventInvalid)
@@ -1004,10 +1055,10 @@ fn audit_rows_cannot_be_deleted_one_by_one() {
     use crate::repositories::traits::Repository;
 
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
+    append_rows(&fixture.repository, 2);
 
-    assert!(Repository::delete(&fixture.repo, &1).is_err());
-    assert_eq!(fixture.repo.count().expect("count"), 2);
+    assert!(Repository::delete(&fixture.repository, &1).is_err());
+    assert_eq!(fixture.repository.count().expect("count"), 2);
 }
 
 #[test]
@@ -1027,12 +1078,12 @@ fn a_malformed_anchor_hash_is_refused_before_chaining() {
     execute_batch_at(&fixture.path, &set_anchor_sql(4, "abcd")).expect("tamper");
 
     let appended = fixture
-        .repo
+        .repository
         .append_extended(event(1_000, "after a bad anchor"));
 
     assert!(appended.is_err(), "a 2-byte hash is not a SHA-256 digest");
     assert_eq!(
-        fixture.repo.count().expect("count"),
+        fixture.repository.count().expect("count"),
         0,
         "the insert rolled back"
     );
@@ -1041,7 +1092,7 @@ fn a_malformed_anchor_hash_is_refused_before_chaining() {
 #[test]
 fn editing_only_prev_hash_is_reported_at_that_row() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 4);
+    append_rows(&fixture.repository, 4);
 
     execute_batch_at(
         &fixture.path,
@@ -1052,7 +1103,7 @@ fn editing_only_prev_hash_is_reported_at_that_row() {
     )
     .expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(None));
+    let found = expect_break(fixture.repository.verify_chain(None));
     assert_eq!(found.seq, 3);
 }
 
@@ -1090,40 +1141,48 @@ fn an_integer_and_the_same_digits_as_text_encode_differently() {
 #[test]
 fn the_public_append_refuses_the_reserved_anchor_event_actions() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 1);
+    append_rows(&fixture.repository, 1);
 
     for action in ["system_audit_purge", "system_audit_clear"] {
         let mut forged = event(2_000, "forged");
         forged.action = Some(action);
 
-        let refused = fixture.repo.append_extended(forged.clone());
+        let refused = fixture.repository.append_extended(forged.clone());
         assert!(
             matches!(&refused, Err(crate::error::RepositoryError::Validation(reason)) if reason.contains("reserved")),
             "{refused:?}"
         );
-        assert!(fixture.repo.try_record_panic(forged, "panic").is_err());
+        assert!(
+            fixture
+                .repository
+                .try_record_panic(forged, "panic")
+                .is_err()
+        );
     }
 
-    assert_eq!(fixture.repo.count().expect("count"), 1);
-    fixture.repo.verify_chain(None).expect("still verifies");
+    assert_eq!(fixture.repository.count().expect("count"), 1);
+    fixture
+        .repository
+        .verify_chain(None)
+        .expect("still verifies");
 }
 
 #[test]
 fn deleting_every_row_without_moving_the_anchor_is_truncation_against_a_known_head() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 2);
-    let head = fixture.repo.chain_head().expect("head");
+    append_rows(&fixture.repository, 2);
+    let head = fixture.repository.chain_head().expect("head");
 
     execute_batch_at(&fixture.path, "DELETE FROM aud_audit_events").expect("tamper");
 
-    let found = expect_break(fixture.repo.verify_chain(Some(&head)));
+    let found = expect_break(fixture.repository.verify_chain(Some(&head)));
     assert_eq!(found.kind, ChainBreakKind::Truncated);
     fixture
-        .repo
+        .repository
         .verify_chain(None)
         .expect("an empty log without a known head still verifies");
     fixture
-        .repo
+        .repository
         .verify_chain(Some(&ChainHead::genesis()))
         .expect("the genesis head matches an empty log");
 }
@@ -1131,17 +1190,17 @@ fn deleting_every_row_without_moving_the_anchor_is_truncation_against_a_known_he
 #[test]
 fn an_anchor_sequence_at_the_integer_limit_is_reported_not_overflowed() {
     let fixture = fixture();
-    append_rows(&fixture.repo, 1);
+    append_rows(&fixture.repository, 1);
     let hash = anchor_hash_of(&fixture.path, 1);
 
-    for seq in [i64::MAX, -1] {
-        execute_batch_at(&fixture.path, &set_anchor_sql(seq, &hash)).expect("tamper");
+    for sequence in [i64::MAX, -1] {
+        execute_batch_at(&fixture.path, &set_anchor_sql(sequence, &hash)).expect("tamper");
 
-        let found = expect_break(fixture.repo.verify_chain(None));
+        let found = expect_break(fixture.repository.verify_chain(None));
         assert_eq!(
             found.kind,
             ChainBreakKind::AnchorInvalid,
-            "anchor seq {seq}"
+            "anchor seq {sequence}"
         );
     }
 }
@@ -1150,7 +1209,7 @@ fn an_anchor_sequence_at_the_integer_limit_is_reported_not_overflowed() {
 fn a_hash_column_of_the_wrong_storage_class_is_a_chain_break() {
     for column in ["row_hash", "prev_hash"] {
         let fixture = fixture();
-        append_rows(&fixture.repo, 3);
+        append_rows(&fixture.repository, 3);
 
         execute_batch_at(
             &fixture.path,
@@ -1160,7 +1219,7 @@ fn a_hash_column_of_the_wrong_storage_class_is_a_chain_break() {
         )
         .expect("tamper");
 
-        let found = expect_break(fixture.repo.verify_chain(None));
+        let found = expect_break(fixture.repository.verify_chain(None));
         assert_eq!(found.seq, 2, "{column}");
         assert_eq!(found.kind, ChainBreakKind::Edited, "{column}");
     }

@@ -232,7 +232,9 @@ const CHAIN_COLUMNS: &[(&str, &str)] = &[
 
 /// Called by [`create_aud_audit_events`] so the standalone audit store and
 /// the full migration path end up with the same schema, and by migration 057
-/// for databases that already hold rows.
+/// for databases that already hold rows. A table that gets its chain columns
+/// here while it holds rows is registered in `aud_audit_chain_backfill`: those
+/// rows, and only those, are chained afterwards.
 pub(crate) fn ensure_chain_schema(connection: &Connection) -> rusqlite::Result<()> {
     serialized(connection, chain_schema_complete, add_chain_schema)
 }

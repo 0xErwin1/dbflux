@@ -93,7 +93,6 @@ pub struct ChainHead {
 }
 
 impl ChainHead {
-    /// The anchor of a log that never held a chained row.
     pub fn genesis() -> Self {
         Self {
             seq: 0,
@@ -102,14 +101,13 @@ impl ChainHead {
     }
 }
 
-/// `SELECT` list that reads the hashed columns, in hash order.
 pub(crate) fn hashed_select_list() -> String {
     HASHED_COLUMNS.join(", ")
 }
 
-fn push_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-    out.extend_from_slice(bytes);
+fn push_length_prefixed(output: &mut Vec<u8>, bytes: &[u8]) {
+    output.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    output.extend_from_slice(bytes);
 }
 
 /// Canonical encoding of one row, the exact input of the hash.
@@ -133,39 +131,38 @@ pub(crate) fn encode_row(
     chain_seq: i64,
     row: &Row<'_>,
 ) -> rusqlite::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(512);
+    let mut encoded = Vec::with_capacity(512);
 
-    push_length_prefixed(&mut out, ENCODING_TAG);
-    out.extend_from_slice(prev_hash);
-    out.extend_from_slice(&chain_seq.to_be_bytes());
-    out.extend_from_slice(&(HASHED_COLUMNS.len() as u32).to_be_bytes());
+    push_length_prefixed(&mut encoded, ENCODING_TAG);
+    encoded.extend_from_slice(prev_hash);
+    encoded.extend_from_slice(&chain_seq.to_be_bytes());
+    encoded.extend_from_slice(&(HASHED_COLUMNS.len() as u32).to_be_bytes());
 
     for index in 0..HASHED_COLUMNS.len() {
         match row.get_ref(index)? {
-            ValueRef::Null => out.push(0x00),
+            ValueRef::Null => encoded.push(0x00),
             ValueRef::Integer(value) => {
-                out.push(0x01);
-                out.extend_from_slice(&value.to_be_bytes());
+                encoded.push(0x01);
+                encoded.extend_from_slice(&value.to_be_bytes());
             }
             ValueRef::Real(value) => {
-                out.push(0x02);
-                out.extend_from_slice(&value.to_bits().to_be_bytes());
+                encoded.push(0x02);
+                encoded.extend_from_slice(&value.to_bits().to_be_bytes());
             }
             ValueRef::Text(bytes) => {
-                out.push(0x03);
-                push_length_prefixed(&mut out, bytes);
+                encoded.push(0x03);
+                push_length_prefixed(&mut encoded, bytes);
             }
             ValueRef::Blob(bytes) => {
-                out.push(0x04);
-                push_length_prefixed(&mut out, bytes);
+                encoded.push(0x04);
+                push_length_prefixed(&mut encoded, bytes);
             }
         }
     }
 
-    Ok(out)
+    Ok(encoded)
 }
 
-/// Decodes a stored hash and rejects anything that is not 32 bytes.
 pub(crate) fn decode_hash(hash_hex: &str) -> Result<Vec<u8>, RepositoryError> {
     let bytes = hex::decode(hash_hex).map_err(|error| {
         RepositoryError::Validation(format!("malformed chain hash {hash_hex:?}: {error}"))
@@ -181,27 +178,24 @@ pub(crate) fn decode_hash(hash_hex: &str) -> Result<Vec<u8>, RepositoryError> {
     Ok(bytes)
 }
 
-/// Raw SHA-256 of a row given the raw hash of its predecessor.
 fn digest_row(prev_hash: &[u8], chain_seq: i64, row: &Row<'_>) -> rusqlite::Result<Vec<u8>> {
     let encoded = encode_row(prev_hash, chain_seq, row)?;
 
     Ok(Sha256::digest(&encoded).to_vec())
 }
 
-/// Hex hash of a row given the hex hash of its predecessor.
 pub(crate) fn hash_row(
     prev_hash_hex: &str,
     chain_seq: i64,
     row: &Row<'_>,
 ) -> Result<String, RepositoryError> {
-    let prev = decode_hash(prev_hash_hex)?;
+    let previous_hash = decode_hash(prev_hash_hex)?;
 
-    Ok(hex::encode(digest_row(&prev, chain_seq, row)?))
+    Ok(hex::encode(digest_row(&previous_hash, chain_seq, row)?))
 }
 
-/// Reads the anchor, or the genesis anchor when none was recorded.
-pub(crate) fn read_anchor(conn: &Connection) -> Result<ChainHead, RepositoryError> {
-    let anchor = conn
+pub(crate) fn read_anchor(connection: &Connection) -> Result<ChainHead, RepositoryError> {
+    let anchor = connection
         .query_row(
             "SELECT anchor_seq, anchor_hash FROM aud_audit_chain_anchor WHERE id = 1",
             [],
@@ -217,8 +211,8 @@ pub(crate) fn read_anchor(conn: &Connection) -> Result<ChainHead, RepositoryErro
     Ok(anchor.unwrap_or_else(ChainHead::genesis))
 }
 
-fn write_anchor(conn: &Connection, anchor: &ChainHead) -> Result<(), RepositoryError> {
-    conn.execute(
+fn write_anchor(connection: &Connection, anchor: &ChainHead) -> Result<(), RepositoryError> {
+    connection.execute(
         "INSERT INTO aud_audit_chain_anchor (id, anchor_seq, anchor_hash, updated_at_epoch_ms)
          VALUES (1, ?1, ?2, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
          ON CONFLICT(id) DO UPDATE SET
@@ -231,8 +225,8 @@ fn write_anchor(conn: &Connection, anchor: &ChainHead) -> Result<(), RepositoryE
     Ok(())
 }
 
-fn has_rows(conn: &Connection, condition: &str) -> Result<bool, RepositoryError> {
-    Ok(conn.query_row(
+fn has_rows(connection: &Connection, condition: &str) -> Result<bool, RepositoryError> {
+    Ok(connection.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM aud_audit_events WHERE {condition})"),
         [],
         |row| row.get(0),
@@ -240,8 +234,8 @@ fn has_rows(conn: &Connection, condition: &str) -> Result<bool, RepositoryError>
 }
 
 /// The current head: the last chained row, or the anchor when none is left.
-pub(crate) fn read_head(conn: &Connection) -> Result<ChainHead, RepositoryError> {
-    let last = conn
+pub(crate) fn read_head(connection: &Connection) -> Result<ChainHead, RepositoryError> {
+    let last = connection
         .query_row(
             "SELECT chain_seq, row_hash FROM aud_audit_events
              WHERE chain_seq IS NOT NULL ORDER BY chain_seq DESC LIMIT 1",
@@ -257,25 +251,26 @@ pub(crate) fn read_head(conn: &Connection) -> Result<ChainHead, RepositoryError>
 
     match last {
         Some(head) => Ok(head),
-        None => read_anchor(conn),
+        None => read_anchor(connection),
     }
 }
 
 /// Chains the row `id` after the current head. Call inside the transaction
 /// that inserted the row.
-pub(crate) fn seal_row(conn: &Connection, id: i64) -> Result<(), RepositoryError> {
-    let head = read_head(conn)?;
-    let seq = head.seq + 1;
+pub(crate) fn seal_row(connection: &Connection, id: i64) -> Result<(), RepositoryError> {
+    let head = read_head(connection)?;
+    let sequence = head.seq + 1;
 
     let select = format!(
         "SELECT {} FROM aud_audit_events WHERE id = ?1",
         hashed_select_list()
     );
-    let row_hash = conn.query_row(&select, [id], |row| Ok(hash_row(&head.hash, seq, row)))??;
+    let row_hash =
+        connection.query_row(&select, [id], |row| Ok(hash_row(&head.hash, sequence, row)))??;
 
-    conn.execute(
+    connection.execute(
         "UPDATE aud_audit_events SET chain_seq = ?1, prev_hash = ?2, row_hash = ?3 WHERE id = ?4",
-        rusqlite::params![seq, head.hash, row_hash, id],
+        rusqlite::params![sequence, head.hash, row_hash, id],
     )?;
 
     Ok(())
@@ -532,16 +527,16 @@ fn validated_boundary(
 
 /// Deletes every row and moves the anchor to the head, so the chain goes on
 /// from where it was. Does nothing when the log is empty.
-pub(crate) fn clear_chain(conn: &Connection) -> Result<(), RepositoryError> {
-    let head = read_head(conn)?;
-    let deleted = conn.execute("DELETE FROM aud_audit_events", [])? as i64;
+pub(crate) fn clear_chain(connection: &Connection) -> Result<(), RepositoryError> {
+    let head = read_head(connection)?;
+    let deleted = connection.execute("DELETE FROM aud_audit_events", [])? as i64;
 
     if deleted == 0 {
         return Ok(());
     }
 
-    write_anchor(conn, &head)?;
-    append_anchor_event(conn, &actions::SYSTEM_AUDIT_CLEAR, &head, deleted)?;
+    write_anchor(connection, &head)?;
+    append_anchor_event(connection, &actions::SYSTEM_AUDIT_CLEAR, &head, deleted)?;
 
     Ok(())
 }
@@ -551,7 +546,7 @@ pub(crate) fn clear_chain(conn: &Connection) -> Result<(), RepositoryError> {
 /// such event names it, so moving the anchor needs an append that changes the
 /// head.
 fn append_anchor_event(
-    conn: &Connection,
+    connection: &Connection,
     action: &AuditAction,
     anchor: &ChainHead,
     deleted: i64,
@@ -600,16 +595,14 @@ fn append_anchor_event(
         correlation_id: None,
     };
 
-    let id = insert_event(conn, &event)?;
+    let id = insert_event(connection, &event)?;
 
-    seal_row(conn, id)
+    seal_row(connection, id)
 }
 
-/// Column names of `aud_audit_events` in table order, without the chain
-/// columns. Lets a test pin them against [`HASHED_COLUMNS`].
 #[cfg(test)]
-pub(crate) fn tests_support_table_columns(conn: &Connection) -> Vec<String> {
-    let mut statement = conn
+pub(crate) fn tests_support_table_columns(connection: &Connection) -> Vec<String> {
+    let mut statement = connection
         .prepare("SELECT name FROM pragma_table_info('aud_audit_events') ORDER BY cid")
         .expect("table info");
 
