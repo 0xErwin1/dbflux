@@ -747,7 +747,11 @@ impl ConnectedProfile {
 
 pub struct ConnectionManager {
     pub drivers: HashMap<String, Arc<dyn DbDriver>>,
-    pub connections: HashMap<Uuid, ConnectedProfile>,
+    connections: HashMap<Uuid, ConnectedProfile>,
+    /// Bumped on every mutable access to `connections`, so a cache built from
+    /// a connection's schema metadata can tell whether it may have changed.
+    /// See [`ConnectionManager::catalog_generation`].
+    catalog_generation: u64,
     pub active_connection_id: Option<Uuid>,
     /// Cached explicit database lists per profile, used by the shared object
     /// tree. Kept beside `ConnectedProfile` so its public layout stays stable.
@@ -794,10 +798,36 @@ pub struct ConnectionManager {
 }
 
 impl ConnectionManager {
+    pub fn connections(&self) -> &HashMap<Uuid, ConnectedProfile> {
+        &self.connections
+    }
+
+    /// Mutable access to the connected profiles. Every call advances
+    /// [`Self::catalog_generation`], whether or not the caller changes
+    /// anything, so a cache keyed on the generation can only rebuild too
+    /// often, never miss a change.
+    pub fn connections_mut(&mut self) -> &mut HashMap<Uuid, ConnectedProfile> {
+        self.bump_catalog_generation();
+        &mut self.connections
+    }
+
+    fn bump_catalog_generation(&mut self) {
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+    }
+
+    /// A counter that changes whenever any connected profile's schema
+    /// metadata (snapshot, per-database schemas, table details) may have
+    /// changed. Equal values mean nothing was handed out for mutation in
+    /// between.
+    pub fn catalog_generation(&self) -> u64 {
+        self.catalog_generation
+    }
+
     pub fn new(drivers: HashMap<String, Arc<dyn DbDriver>>) -> Self {
         Self {
             drivers,
             connections: HashMap::new(),
+            catalog_generation: 0,
             active_connection_id: None,
             database_lists: HashMap::new(),
             snapshot_authorities: HashMap::new(),
@@ -915,7 +945,7 @@ impl ConnectionManager {
         self.connect_failures.remove(&id);
         self.session_passwords.remove(&id);
 
-        self.connections.insert(
+        self.connections_mut().insert(
             id,
             ConnectedProfile {
                 profile,
@@ -999,7 +1029,7 @@ impl ConnectionManager {
         database: String,
         schema: DbSchemaInfo,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::DatabaseSchema { database, schema });
         }
     }
@@ -1036,7 +1066,7 @@ impl ConnectionManager {
         table: String,
         details: TableInfo,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::TableDetails {
                 database,
                 schema,
@@ -1054,7 +1084,7 @@ impl ConnectionManager {
         table: String,
         deps: Vec<RelationRef>,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.populate_dependents(database, schema, table, deps);
         }
     }
@@ -1079,7 +1109,7 @@ impl ConnectionManager {
         collection: String,
         page: CollectionChildrenPage,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::CollectionChildren {
                 database,
                 collection,
@@ -1145,7 +1175,7 @@ impl ConnectionManager {
         schema: Option<String>,
         types: Vec<CustomTypeInfo>,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::SchemaTypes {
                 database,
                 schema,
@@ -1173,7 +1203,7 @@ impl ConnectionManager {
         schema: Option<String>,
         columns: Vec<SchemaColumnInfo>,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::SchemaColumns {
                 database,
                 schema,
@@ -1201,7 +1231,7 @@ impl ConnectionManager {
         schema: Option<String>,
         indexes: Vec<SchemaIndexInfo>,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::SchemaIndexes {
                 database,
                 schema,
@@ -1229,7 +1259,7 @@ impl ConnectionManager {
         schema: Option<String>,
         foreign_keys: Vec<SchemaForeignKeyInfo>,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::SchemaForeignKeys {
                 database,
                 schema,
@@ -1257,7 +1287,7 @@ impl ConnectionManager {
         schema: Option<String>,
         routines: Vec<RoutineInfo>,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.cache_set(OwnedCacheEntry::SchemaRoutines {
                 database,
                 schema,
@@ -1310,7 +1340,7 @@ impl ConnectionManager {
     }
 
     pub fn set_active_database(&mut self, profile_id: Uuid, database: Option<String>) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.active_database = database;
         }
     }
@@ -1324,7 +1354,7 @@ impl ConnectionManager {
         connection: Arc<dyn Connection>,
         schema: Option<SchemaSnapshot>,
     ) {
-        if let Some(connected) = self.connections.get_mut(&profile_id) {
+        if let Some(connected) = self.connections_mut().get_mut(&profile_id) {
             connected.add_database_connection(
                 database.clone(),
                 DatabaseConnection { connection, schema },
@@ -1334,7 +1364,7 @@ impl ConnectionManager {
     }
 
     pub fn remove_database_connection(&mut self, profile_id: Uuid, database: &str) -> bool {
-        let Some(connected) = self.connections.get_mut(&profile_id) else {
+        let Some(connected) = self.connections_mut().get_mut(&profile_id) else {
             return false;
         };
 
@@ -1367,7 +1397,7 @@ impl ConnectionManager {
         profile_id: Uuid,
         database: &str,
     ) -> Option<DatabaseConnection> {
-        let connected = self.connections.get_mut(&profile_id)?;
+        let connected = self.connections_mut().get_mut(&profile_id)?;
         let taken = connected.remove_database_connection(database);
         if taken.is_some() {
             self.advance_slot_revision(profile_id, database);
@@ -1386,7 +1416,7 @@ impl ConnectionManager {
         database: String,
         entry: DatabaseConnection,
     ) -> bool {
-        let Some(connected) = self.connections.get_mut(&profile_id) else {
+        let Some(connected) = self.connections_mut().get_mut(&profile_id) else {
             return false;
         };
         connected.add_database_connection(database.clone(), entry);
@@ -1705,7 +1735,7 @@ impl ConnectionManager {
             return;
         }
 
-        let Some(connected) = self.connections.get_mut(&profile_id) else {
+        let Some(connected) = self.connections_mut().get_mut(&profile_id) else {
             return;
         };
 
@@ -1798,7 +1828,7 @@ impl ConnectionManager {
             .retain(|(profile, ..), _| *profile != profile_id);
         self.table_details_clear_epochs.remove(&profile_id);
 
-        self.connections.insert(
+        self.connections_mut().insert(
             profile_id,
             ConnectedProfile {
                 profile: original_profile,
@@ -2118,7 +2148,7 @@ impl ConnectionManager {
         profile_id: Uuid,
         database: &str,
     ) -> Option<DbSchemaInfo> {
-        let connected = self.connections.get_mut(&profile_id)?;
+        let connected = self.connections_mut().get_mut(&profile_id)?;
         let removed = connected.invalidate_database_schema(database);
         self.bump_invalidation_revision(profile_id);
         removed
@@ -2132,7 +2162,7 @@ impl ConnectionManager {
         profile_id: Uuid,
         database: &str,
     ) -> Option<DbSchemaInfo> {
-        let connected = self.connections.get_mut(&profile_id)?;
+        let connected = self.connections_mut().get_mut(&profile_id)?;
         let removed = connected.invalidate_database_schema(database);
         self.advance_slot_revision(profile_id, database);
         removed
@@ -2321,7 +2351,7 @@ impl ConnectionManager {
         schema: Option<&str>,
         table: &str,
     ) -> bool {
-        let Some(connected) = self.connections.get_mut(&profile_id) else {
+        let Some(connected) = self.connections_mut().get_mut(&profile_id) else {
             return false;
         };
         let key = (
@@ -2528,7 +2558,7 @@ impl ConnectionManager {
         ) {
             return ApplyFetchOutcome::Rejected(reason);
         }
-        let Some(connected) = self.connections.get_mut(&fetched.session.profile_id) else {
+        let Some(connected) = self.connections_mut().get_mut(&fetched.session.profile_id) else {
             return ApplyFetchOutcome::Rejected(StaleFetchReason::ProfileDisconnected);
         };
 
@@ -2634,7 +2664,7 @@ impl ConnectionManager {
         // connected and nothing removes entries in between, so this lookup
         // cannot fail; degrade to the same rejection instead of panicking if
         // that invariant is ever broken.
-        let Some(connected) = self.connections.get_mut(&request.session.profile_id) else {
+        let Some(connected) = self.connections_mut().get_mut(&request.session.profile_id) else {
             return ApplyFetchOutcome::Rejected(StaleFetchReason::ProfileDisconnected);
         };
         if let Some(db_schema) = connected.database_schemas.get_mut(&fetched.database) {
@@ -2707,6 +2737,7 @@ impl ConnectionManager {
             schema,
         } = installed;
         let profile_id = guard.profile_id;
+        self.bump_catalog_generation();
         let Some(connected) = self.connections.get_mut(&profile_id) else {
             return InstallDatabaseConnectionOutcome::Rejected(
                 StaleInstallReason::ProfileDisconnected,
@@ -4711,6 +4742,45 @@ mod tests {
 
         manager.clear_connect_failure(sibling.id);
         assert_eq!(manager.connect_failure(sibling.id), None);
+    }
+
+    #[test]
+    fn catalog_generation_advances_on_every_mutable_access_to_a_connection() {
+        let mut manager = ConnectionManager::new(HashMap::new());
+        let profile = ConnectionProfile::new("pg", DbConfig::default_postgres());
+        let profile_id = profile.id;
+
+        let mut last = manager.catalog_generation();
+        let mut assert_advanced = |manager: &ConnectionManager, step: &str| {
+            let current = manager.catalog_generation();
+            assert_ne!(
+                current, last,
+                "{step} did not advance the catalog generation"
+            );
+            last = current;
+        };
+
+        manager.add_connection(
+            profile,
+            make_connection(DbKind::Postgres, SchemaLoadingStrategy::SingleDatabase),
+            None,
+            None,
+            false,
+            WritePrivilege::Unknown,
+        );
+        assert_advanced(&manager, "add_connection");
+
+        manager.set_active_database(profile_id, Some("other".to_string()));
+        assert_advanced(&manager, "set_active_database");
+
+        if let Some(connected) = manager.connections_mut().get_mut(&profile_id) {
+            connected.database_schemas.clear();
+        }
+        assert_advanced(&manager, "connections_mut");
+
+        let before_reads = manager.catalog_generation();
+        assert!(manager.connections().contains_key(&profile_id));
+        assert_eq!(manager.catalog_generation(), before_reads);
     }
 
     #[test]

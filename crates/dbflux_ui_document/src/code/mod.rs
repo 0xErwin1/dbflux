@@ -396,6 +396,27 @@ pub(super) enum LanguageBinding {
     Pinned,
 }
 
+/// The inputs of a statement split other than the buffer text.
+#[derive(PartialEq)]
+pub(super) struct StatementsContext {
+    pub(super) language: QueryLanguage,
+    pub(super) options: dbflux_core::SqlSplitOptions,
+    pub(super) gutter_shown: bool,
+}
+
+/// What a document's completion provider was built for; a provider is kept
+/// across `sync_editor_language` calls while this stays the same.
+#[derive(PartialEq)]
+pub(super) struct CompletionProviderKey {
+    pub(super) query_language: QueryLanguage,
+    pub(super) connection_id: Option<Uuid>,
+    /// The connection manager's session generation for the profile, which
+    /// changes on every connect.
+    pub(super) session_generation: Option<u64>,
+    pub(super) database: Option<String>,
+    pub(super) schema: Option<String>,
+}
+
 /// Text editor entity, file-backing metadata, language mode, and diagnostic debounce.
 ///
 /// Groups the `InputState` entity and its subscription together with the fields
@@ -447,6 +468,12 @@ pub(super) struct EditorState {
     /// `cached_supports_connection_context` whenever the effective language can
     /// change (construction, connection change, query-mode switch).
     pub(super) cached_effective_language: QueryLanguage,
+    /// The completion provider installed by `sync_editor_language` and the
+    /// inputs it was built from; `None` until the first sync.
+    pub(super) completion_provider: Option<(CompletionProviderKey, Rc<QueryCompletionProvider>)>,
+    /// What the last statement split depended on besides the text; see
+    /// `refresh_statements_if_context_changed`.
+    pub(super) statements_context: Option<StatementsContext>,
     /// Byte ranges of the buffer's statements from the language's statement
     /// splitter, refreshed on every edit. `None` when the language has no
     /// splitter, which also hides the statement gutter.
@@ -1238,6 +1265,8 @@ impl CodeDocument {
                 completion_query_generation,
                 last_completion_generation: 0,
                 cached_effective_language: query_language.clone(),
+                completion_provider: None,
+                statements_context: None,
                 language_binding,
                 query_language,
                 statement_ranges: None,
