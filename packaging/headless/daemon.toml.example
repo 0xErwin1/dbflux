@@ -1,0 +1,30 @@
+# /etc/dbflux/daemon.toml  (owner root, group dbflux, mode 0640)
+#
+# scripts/setup-headless-server.sh writes this file on a first run and appends
+# one [[agents]] entry per agent it creates; it never rewrites an existing file.
+# Every refusal at startup is listed in docs/HEADLESS_SERVER.md.
+
+# C10': the directory systemd creates for the sockets (root:root, 0711).
+socket_directory = "/run/dbflux"
+
+# The encrypted store (S4). The unit's StateDirectory=dbflux holds it.
+store_path = "/var/lib/dbflux/store.db"
+
+# C10': the groups the unit gave the sockets. The daemon checks the inherited
+# descriptors against these names and refuses to start when they are equal.
+agents_group = "dbflux-agents"
+operator_group = "dbflux-operator"
+
+# C4: the uid of the `dbflux-operator` user, the only uid the operator socket
+# admits. It must differ from the daemon's uid, from every agent uid and from 0.
+operator_uid = 990
+
+# C9': leave this out on every VPS. Only on a physical TPM, with
+# physical-tpm.conf.example installed:
+# auto_unlock = "physical-tpm"
+
+# C2': exactly one client id per agent uid, and one uid per client id. Each
+# client_id must also be a trusted client in the daemon's governance settings.
+[[agents]]
+uid = 991
+client_id = "example-agent"

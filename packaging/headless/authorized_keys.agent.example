@@ -1,0 +1,19 @@
+# The agent's authorized-keys file in its SSH directory (root-owned, mode 0644).
+#
+# One OS user per agent (C2'): create `dbflux-agent-<name>`, a member of the
+# dbflux-agents group, and give it exactly one key. The key may run one
+# program, the forwarder, and nothing else.
+#
+#   restrict            turns off every SSH feature not re-enabled below (C2')
+#   no-pty, no-*-forwarding   spelled out so a reader sees them; `restrict`
+#                       already implies them (S6)
+#   from="..."          only this source can use the key. REPLACE the
+#                       placeholder with the agent host's address or CIDR;
+#                       a key with no from= is usable from anywhere.
+#   command="..."       the forced command. It carries no client id: the daemon
+#                       derives the agent's identity from this user's uid (C2').
+#                       The absolute path avoids a PATH lookup.
+#
+# One line, no line breaks. Replace <AGENT-PUBLIC-KEY> with the agent's
+# ed25519 public key (the "ssh-ed25519 AAAA..." part of its .pub file).
+restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="<AGENT-SOURCE-ADDRESS-OR-CIDR>",command="/usr/lib/dbflux/dbflux-agent" <AGENT-PUBLIC-KEY>

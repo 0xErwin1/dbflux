@@ -1,0 +1,24 @@
+# The operator's authorized-keys file in its SSH directory (root-owned, mode 0644).
+#
+# The operator is one OS user, distinct from the daemon and from every agent
+# (C4), whose uid is `operator_uid` in /etc/dbflux/daemon.toml and the only
+# uid the operator socket admits. The desktop's machine link logs in as it
+# with `ssh -F /dev/null ... dbflux-operator@<host>` (C7) and gets the
+# operator socket, nothing else.
+#
+# The forced command is the same forwarder agents use, pointed at the operator
+# socket. It checks, before writing a byte, that the socket sits in a
+# root-owned directory and that the peer is the socket's owner, which is the
+# daemon's uid (C10). Run `dbflux-agent --help` for what it verifies.
+#
+#   restrict, no-pty, no-*-forwarding   as for agents (S6)
+#   from="..."          REPLACE the placeholder with the desktop's address or
+#                       CIDR.
+#   command="..."       the operator socket, and no other. The key can reach
+#                       no shell and no other socket.
+#
+# Use a hardware-backed key (sk-ed25519-sk, FIDO2) when you can: the link keeps
+# one long-lived connection, so a touch is needed once per session (C11).
+#
+# One line, no line breaks.
+restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,from="<DESKTOP-SOURCE-ADDRESS-OR-CIDR>",command="/usr/lib/dbflux/dbflux-agent --socket /run/dbflux/operator.sock" <OPERATOR-PUBLIC-KEY>

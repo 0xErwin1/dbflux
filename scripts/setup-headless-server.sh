@@ -1,0 +1,384 @@
+#!/bin/bash
+#
+# Set up the DBFlux headless daemon on a Linux server (docs/HEADLESS_SERVER.md
+# § Deployment).
+#
+# It creates the OS users and groups, installs the two binaries behind a
+# digest check, installs the hardened systemd units, writes the daemon
+# configuration, registers each agent and the operator key, initialises the
+# encrypted store and enables the sockets. It is safe to run again: every step
+# checks what already exists and leaves it alone. It never overwrites the
+# configuration file, a key file or a store.
+#
+# Usage (as root):
+#   setup-headless-server.sh \
+#     --server-binary ./dbflux-server --server-sha256 <hex> \
+#     --agent-binary ./dbflux-agent   --agent-sha256 <hex> \
+#     --operator-key ./operator.pub --operator-from 203.0.113.7 \
+#     --agent claude=./claude.pub --agent-from 198.51.100.0/24
+#
+# The two digests come from the signed release's .sha256 files, after
+# verifying their GPG signatures (docs/RELEASE.md). The script checks the
+# binaries against them before it installs anything, and writes them to the
+# root-owned file the unit checks at every start (C11).
+
+set -euo pipefail
+
+# Names the units, the daemon configuration and the tests agree on. Keep these
+# in step with packaging/systemd/*; scripts/test_headless_packaging.py checks it.
+readonly DAEMON_USER="dbflux"
+readonly AGENTS_GROUP="dbflux-agents"
+readonly OPERATOR_GROUP="dbflux-operator"
+readonly OPERATOR_USER="dbflux-operator"
+readonly AGENT_USER_PREFIX="dbflux-agent-"
+
+readonly INSTALL_DIR="/usr/lib/dbflux"
+readonly CONFIG_DIR="/etc/dbflux"
+readonly CONFIG_FILE="${CONFIG_DIR}/daemon.toml"
+readonly DIGEST_FILE="${CONFIG_DIR}/dbflux.sha256"
+readonly STATE_DIR="/var/lib/dbflux"
+readonly STORE_FILE="${STATE_DIR}/store.db"
+readonly SSH_HOME_ROOT="/var/lib/dbflux-ssh"
+readonly UNIT_DIR="/etc/systemd/system"
+
+# The options every authorized key carries (C2', C4, S6). Keep identical to
+# packaging/headless/authorized_keys.*.example.
+readonly KEY_OPTIONS="restrict,no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc"
+readonly AGENT_COMMAND="${INSTALL_DIR}/dbflux-agent"
+readonly OPERATOR_COMMAND="${INSTALL_DIR}/dbflux-agent --socket /run/dbflux/operator.sock"
+
+SCRIPT_DIRECTORY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIRECTORY
+PACKAGING_DIRECTORY="${DBFLUX_PACKAGING_DIR:-${SCRIPT_DIRECTORY}/../packaging}"
+
+server_binary=""
+agent_binary=""
+server_sha256=""
+agent_sha256=""
+operator_key_file=""
+operator_from=""
+agent_from=""
+skip_store_init=false
+enable_sockets=true
+agent_specs=()
+
+usage() {
+    cat <<'USAGE'
+Usage: setup-headless-server.sh [options]    (run as root)
+
+Required:
+  --server-binary PATH     the dbflux-server binary to install
+  --server-sha256 HEX      its SHA-256 from the signed release
+  --agent-binary PATH      the dbflux-agent forwarder to install
+  --agent-sha256 HEX       its SHA-256 from the signed release
+
+Operator and agents (each needs a source address, never "anywhere"):
+  --operator-key FILE      the operator's SSH public key file
+  --operator-from PATTERN  sshd from= pattern for the operator key
+  --agent NAME=FILE        an agent: creates dbflux-agent-NAME and registers
+                           its public key; repeatable
+  --agent-from PATTERN     sshd from= pattern for every --agent key
+
+Other:
+  --skip-store-init        do not create the encrypted store
+  --no-enable              install everything but do not enable the sockets
+  -h, --help               show this help
+
+Without --operator-key and --agent the users are still created and the
+units installed; add keys later by running the script again.
+USAGE
+}
+
+die() {
+    echo "setup-headless-server: $*" >&2
+    exit 1
+}
+
+note() {
+    echo "setup-headless-server: $*"
+}
+
+require_value() {
+    [[ $# -ge 2 && -n "$2" ]] || die "$1 needs a value"
+}
+
+parse_arguments() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --server-binary) require_value "$@"; server_binary="$2"; shift 2 ;;
+            --agent-binary) require_value "$@"; agent_binary="$2"; shift 2 ;;
+            --server-sha256) require_value "$@"; server_sha256="$2"; shift 2 ;;
+            --agent-sha256) require_value "$@"; agent_sha256="$2"; shift 2 ;;
+            --operator-key) require_value "$@"; operator_key_file="$2"; shift 2 ;;
+            --operator-from) require_value "$@"; operator_from="$2"; shift 2 ;;
+            --agent) require_value "$@"; agent_specs+=("$2"); shift 2 ;;
+            --agent-from) require_value "$@"; agent_from="$2"; shift 2 ;;
+            --skip-store-init) skip_store_init=true; shift ;;
+            --no-enable) enable_sockets=false; shift ;;
+            -h | --help) usage; exit 0 ;;
+            *) usage >&2; die "unknown argument: $1" ;;
+        esac
+    done
+}
+
+require_root() {
+    if [[ "$(id -u)" -ne 0 ]]; then
+        die "must run as root: it creates users, installs root-owned files and enables systemd units"
+    fi
+}
+
+is_hex_digest() {
+    [[ "$1" =~ ^[0-9a-fA-F]{64}$ ]]
+}
+
+# An sshd from= value is a comma-separated list of patterns. Anything with a
+# quote, a space or a control character could end the option early and add
+# another, so only the characters a pattern needs are accepted.
+is_from_pattern() {
+    [[ "$1" =~ ^[A-Za-z0-9.:*?/!,_-]+$ ]]
+}
+
+is_agent_name() {
+    [[ "$1" =~ ^[a-z][a-z0-9-]{0,23}$ ]]
+}
+
+# One line, one key, no options: the key file is data, never allowed to carry
+# its own options (a command= or a no-restrict of its own).
+is_plain_public_key() {
+    local file="$1"
+    [[ -f "$file" ]] || return 1
+    [[ "$(grep -c . "$file")" -eq 1 ]] || return 1
+    grep -Eq '^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp[0-9]+|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]+( [^"]*)?$' "$file"
+}
+
+validate_arguments() {
+    local spec name file
+    [[ -n "$server_binary" ]] || die "--server-binary is required"
+    [[ -n "$agent_binary" ]] || die "--agent-binary is required"
+    [[ -f "$server_binary" ]] || die "not a file: $server_binary"
+    [[ -f "$agent_binary" ]] || die "not a file: $agent_binary"
+    is_hex_digest "$server_sha256" || die "--server-sha256 must be 64 hex characters from the signed release"
+    is_hex_digest "$agent_sha256" || die "--agent-sha256 must be 64 hex characters from the signed release"
+
+    if [[ -n "$operator_key_file" ]]; then
+        [[ -n "$operator_from" ]] || die "--operator-key needs --operator-from: a key with no source restriction works from anywhere"
+        is_from_pattern "$operator_from" || die "--operator-from is not a plain address pattern"
+        is_plain_public_key "$operator_key_file" || die "$operator_key_file is not a single plain public key line"
+    elif [[ -n "$operator_from" ]]; then
+        die "--operator-from needs --operator-key"
+    fi
+
+    if [[ ${#agent_specs[@]} -gt 0 ]]; then
+        [[ -n "$agent_from" ]] || die "--agent needs --agent-from: a key with no source restriction works from anywhere"
+        is_from_pattern "$agent_from" || die "--agent-from is not a plain address pattern"
+    elif [[ -n "$agent_from" ]]; then
+        die "--agent-from needs at least one --agent"
+    fi
+
+    for spec in ${agent_specs[@]+"${agent_specs[@]}"}; do
+        [[ "$spec" == *=* ]] || die "--agent expects NAME=FILE, got: $spec"
+        name="${spec%%=*}"
+        file="${spec#*=}"
+        is_agent_name "$name" || die "agent name '$name' must be lowercase letters, digits and hyphens, starting with a letter"
+        is_plain_public_key "$file" || die "$file is not a single plain public key line"
+    done
+}
+
+# Check a binary against the digest from the release before it goes anywhere.
+verify_binary() {
+    local file="$1" expected="$2" actual
+    actual="$(sha256sum "$file" | cut -d' ' -f1)"
+    if [[ "${actual,,}" != "${expected,,}" ]]; then
+        die "$file has digest $actual, expected $expected; refusing to install it"
+    fi
+}
+
+ensure_group() {
+    local name="$1"
+    if getent group "$name" >/dev/null; then
+        return 0
+    fi
+    groupadd --system "$name"
+    note "created group $name"
+}
+
+ensure_daemon_user() {
+    if id -u "$DAEMON_USER" >/dev/null 2>&1; then
+        return 0
+    fi
+    # No login shell and no home: the daemon user is never logged into. Its
+    # state directory is created by the unit's StateDirectory=.
+    useradd --system --gid "$DAEMON_USER" --no-create-home \
+        --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$DAEMON_USER"
+    note "created user $DAEMON_USER"
+}
+
+# A login user whose home is root-owned. sshd's StrictModes accepts a
+# root-owned home and key file, and the user cannot rewrite its own forced
+# command.
+ensure_ssh_user() {
+    local name="$1" group="$2" home="${SSH_HOME_ROOT}/$1"
+    if ! id -u "$name" >/dev/null 2>&1; then
+        useradd --system --gid "$group" --no-create-home \
+            --home-dir "$home" --shell /bin/sh "$name"
+        # useradd leaves a system account locked ("!"), and sshd refuses to
+        # log a locked account in even with a key. "*" is unlocked but has no
+        # password that could ever match, so only the key works.
+        usermod --password '*' "$name"
+        note "created user $name"
+    fi
+    install -d -m 0755 -o root -g root "$home" "${home}/.ssh"
+}
+
+ensure_users() {
+    ensure_group "$DAEMON_USER"
+    ensure_group "$AGENTS_GROUP"
+    ensure_group "$OPERATOR_GROUP"
+    ensure_daemon_user
+    install -d -m 0755 -o root -g root "$SSH_HOME_ROOT"
+    ensure_ssh_user "$OPERATOR_USER" "$OPERATOR_GROUP"
+}
+
+install_binaries() {
+    install -d -m 0755 -o root -g root "$INSTALL_DIR" "$CONFIG_DIR"
+    install -m 0755 -o root -g root "$server_binary" "${INSTALL_DIR}/dbflux-server"
+    install -m 0755 -o root -g root "$agent_binary" "${INSTALL_DIR}/dbflux-agent"
+    local temporary
+    temporary="$(mktemp "${CONFIG_DIR}/.dbflux.sha256.XXXXXX")"
+    {
+        printf '%s  %s\n' "${server_sha256,,}" "${INSTALL_DIR}/dbflux-server"
+        printf '%s  %s\n' "${agent_sha256,,}" "${INSTALL_DIR}/dbflux-agent"
+    } >"$temporary"
+    chmod 0644 "$temporary"
+    chown root:root "$temporary"
+    mv -f "$temporary" "$DIGEST_FILE"
+    sha256sum --check --strict --quiet "$DIGEST_FILE" || die "the installed binaries do not match $DIGEST_FILE"
+    note "installed binaries and $DIGEST_FILE"
+}
+
+install_units() {
+    local unit
+    for unit in dbflux-server.service dbflux-server-agent.socket dbflux-server-operator.socket; do
+        install -m 0644 -o root -g root "${PACKAGING_DIRECTORY}/systemd/${unit}" "${UNIT_DIR}/${unit}"
+    done
+    note "installed systemd units in $UNIT_DIR"
+}
+
+operator_uid() {
+    id -u "$OPERATOR_USER"
+}
+
+write_daemon_config() {
+    if [[ -e "$CONFIG_FILE" ]]; then
+        note "$CONFIG_FILE exists; leaving it as it is"
+        return 0
+    fi
+    local temporary
+    temporary="$(mktemp "${CONFIG_DIR}/.daemon.toml.XXXXXX")"
+    cat >"$temporary" <<CONFIG
+# Written by setup-headless-server.sh. See docs/HEADLESS_SERVER.md.
+socket_directory = "/run/dbflux"
+store_path = "${STORE_FILE}"
+agents_group = "${AGENTS_GROUP}"
+operator_group = "${OPERATOR_GROUP}"
+operator_uid = $(operator_uid)
+CONFIG
+    chown root:"$DAEMON_USER" "$temporary"
+    chmod 0640 "$temporary"
+    mv -f "$temporary" "$CONFIG_FILE"
+    note "wrote $CONFIG_FILE"
+}
+
+# The daemon refuses a configuration with no agent, so the entries are
+# appended as agents are created, never written as a placeholder.
+register_agent_in_config() {
+    local name="$1" uid="$2"
+    if grep -Eq "^client_id = \"${name}\"$" "$CONFIG_FILE"; then
+        return 0
+    fi
+    printf '\n[[agents]]\nuid = %s\nclient_id = "%s"\n' "$uid" "$name" >>"$CONFIG_FILE"
+    note "registered agent $name (uid $uid) in $CONFIG_FILE"
+}
+
+# Install one key file as the user's forced-command line. Root-owned, so the
+# account cannot change the command; replaced only when the content differs.
+install_authorized_key() {
+    local user="$1" source_file="$2" from="$3" command="$4"
+    local target="${SSH_HOME_ROOT}/${user}/.ssh/authorized_keys" key line
+    key="$(grep . "$source_file")"
+    line="${KEY_OPTIONS},from=\"${from}\",command=\"${command}\" ${key}"
+    if [[ -f "$target" ]] && [[ "$(cat "$target")" == "$line" ]]; then
+        return 0
+    fi
+    printf '%s\n' "$line" >"${target}.new"
+    chown root:root "${target}.new"
+    chmod 0644 "${target}.new"
+    mv -f "${target}.new" "$target"
+    note "installed the key of $user"
+}
+
+register_operator() {
+    [[ -n "$operator_key_file" ]] || return 0
+    install_authorized_key "$OPERATOR_USER" "$operator_key_file" "$operator_from" "$OPERATOR_COMMAND"
+}
+
+register_agents() {
+    local spec name file user
+    for spec in ${agent_specs[@]+"${agent_specs[@]}"}; do
+        name="${spec%%=*}"
+        file="${spec#*=}"
+        user="${AGENT_USER_PREFIX}${name}"
+        ensure_ssh_user "$user" "$AGENTS_GROUP"
+        register_agent_in_config "$name" "$(id -u "$user")"
+        install_authorized_key "$user" "$file" "$agent_from" "$AGENT_COMMAND"
+    done
+}
+
+init_store() {
+    [[ "$skip_store_init" == false ]] || return 0
+    install -d -m 0700 -o "$DAEMON_USER" -g "$DAEMON_USER" "$STATE_DIR"
+    if [[ -e "$STORE_FILE" ]]; then
+        note "$STORE_FILE exists; leaving it as it is"
+        return 0
+    fi
+    if [[ ! -t 0 ]]; then
+        note "no terminal: skipped the store. Run, as root on a terminal:"
+        note "  runuser -u $DAEMON_USER -- ${INSTALL_DIR}/dbflux-server store init --store $STORE_FILE"
+        return 0
+    fi
+    note "creating the encrypted store; choose its passphrase"
+    runuser -u "$DAEMON_USER" -- "${INSTALL_DIR}/dbflux-server" store init --store "$STORE_FILE"
+}
+
+enable_units() {
+    [[ "$enable_sockets" == true ]] || return 0
+    systemctl daemon-reload
+    systemctl enable --now dbflux-server-agent.socket dbflux-server-operator.socket
+    note "enabled dbflux-server-agent.socket and dbflux-server-operator.socket"
+}
+
+check_agent_configuration() {
+    if ! grep -q '^\[\[agents\]\]' "$CONFIG_FILE"; then
+        note "warning: $CONFIG_FILE has no agent yet; the daemon refuses to start until one is added (--agent NAME=FILE)"
+    fi
+}
+
+main() {
+    parse_arguments "$@"
+    require_root
+    validate_arguments
+    verify_binary "$server_binary" "$server_sha256"
+    verify_binary "$agent_binary" "$agent_sha256"
+    ensure_users
+    install_binaries
+    install_units
+    write_daemon_config
+    register_agents
+    register_operator
+    check_agent_configuration
+    init_store
+    enable_units
+    note "done. Next: unlock the store from the desktop, then see docs/HEADLESS_SERVER.md § Deployment"
+}
+
+main "$@"

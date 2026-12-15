@@ -1,0 +1,42 @@
+name: Headless packaging
+
+# Checks the deployment files of the headless server: the systemd units against
+# `systemd-analyze verify`, the socket modes and groups against the constants
+# the daemon adopts them with (C10'), and the setup script against ShellCheck.
+# The test reads the daemon's Rust sources as text; it builds nothing.
+on:
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - 'packaging/systemd/**'
+      - 'packaging/headless/**'
+      - 'scripts/setup-headless-server.sh'
+      - 'scripts/test_headless_packaging.py'
+      - 'crates/dbflux_ipc/src/daemon_socket/**'
+      - 'crates/dbflux_server/src/daemon/config.rs'
+      - 'crates/dbflux_agent/src/lib.rs'
+      - '.github/workflows/headless-packaging.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: headless-packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packaging:
+    name: Units, modes and setup script
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: ShellCheck the setup script
+        run: shellcheck -x scripts/setup-headless-server.sh
+
+      - name: Check units, socket modes and the setup script
+        run: python3 -m unittest discover -s scripts -p 'test_headless_packaging.py' -v
