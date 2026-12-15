@@ -308,6 +308,7 @@ impl CodeDocument {
     pub(super) fn refresh_statements(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.input_state.read(cx).value();
         let options = self.split_options(cx);
+        self.editor.statements_context = Some(self.statements_context(options));
         let ranges = self
             .effective_language()
             .statement_ranges_with(&text, options);
@@ -329,6 +330,25 @@ impl CodeDocument {
         self.editor.statement_ranges = ranges;
         self.editor.marker_offsets = marker_offsets;
         self.install_statement_gutter(cx);
+    }
+
+    /// Re-splits the buffer only when something other than its text that the
+    /// split depends on changed. Edits re-split through `refresh_statements`
+    /// themselves; this is for `AppStateChanged`, which reaches every open
+    /// code tab often and would otherwise copy and split each whole buffer.
+    pub(super) fn refresh_statements_if_context_changed(&mut self, cx: &mut Context<Self>) {
+        let context = self.statements_context(self.split_options(cx));
+        if self.editor.statements_context.as_ref() != Some(&context) {
+            self.refresh_statements(cx);
+        }
+    }
+
+    fn statements_context(&self, options: dbflux_core::SqlSplitOptions) -> StatementsContext {
+        StatementsContext {
+            language: self.effective_language().clone(),
+            options,
+            gutter_shown: self.shows_statement_gutter(),
+        }
     }
 
     /// Reinstalls the gutter when the theme changed since it was installed,
