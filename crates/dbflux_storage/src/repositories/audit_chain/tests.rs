@@ -1259,7 +1259,11 @@ fn an_append_after_a_head_at_the_integer_limit_is_refused_and_stores_nothing() {
 
     let rows = query_column_at(&fixture.path, "SELECT COUNT(*) FROM aud_audit_events", &[])
         .expect("count rows");
-    assert_eq!(rows, [SqlValue::Integer(1)], "the refused event left no row");
+    assert_eq!(
+        rows,
+        [SqlValue::Integer(1)],
+        "the refused event left no row"
+    );
 }
 
 #[test]
