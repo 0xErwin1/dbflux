@@ -183,8 +183,11 @@ pub struct StoreInitArgs {
 
 /// The defaults of the `--kdf-*` flags: the cost `store init` has always
 /// written, 64 MiB, 3 passes and 1 lane.
+#[cfg(unix)]
 const DEFAULT_KDF_MEMORY_MIB: u32 = 64;
+#[cfg(unix)]
 const DEFAULT_KDF_ITERATIONS: u32 = 3;
+#[cfg(unix)]
 const DEFAULT_KDF_PARALLELISM: u32 = 1;
 
 #[cfg(unix)]
