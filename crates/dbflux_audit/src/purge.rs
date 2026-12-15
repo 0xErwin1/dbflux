@@ -14,8 +14,9 @@ pub struct PurgeStats {
     /// Total number of events deleted.
     pub deleted_count: i64,
     /// Events older than the cutoff that are still stored because a newer
-    /// row comes before them in the hash chain.
-    pub held_back: i64,
+    /// row comes before them in the hash chain; `None` when counting them
+    /// failed after the purge had committed (the failure is logged).
+    pub held_back: Option<i64>,
     /// Number of batch iterations performed.
     pub batches: usize,
     /// Duration of the purge operation.
@@ -65,6 +66,30 @@ pub fn purge_old_events(
     retention_days: u32,
     batch_size: usize,
 ) -> Result<PurgeStats, AuditError> {
+    purge_with(store, retention_days, batch_size)
+}
+
+/// The two store operations a purge needs.
+trait PurgeStore {
+    fn delete_older_than(&self, cutoff_ms: i64, limit: usize) -> Result<i64, AuditError>;
+    fn count_older_than(&self, cutoff_ms: i64) -> Result<i64, AuditError>;
+}
+
+impl PurgeStore for SqliteAuditStore {
+    fn delete_older_than(&self, cutoff_ms: i64, limit: usize) -> Result<i64, AuditError> {
+        SqliteAuditStore::delete_older_than(self, cutoff_ms, limit)
+    }
+
+    fn count_older_than(&self, cutoff_ms: i64) -> Result<i64, AuditError> {
+        SqliteAuditStore::count_older_than(self, cutoff_ms)
+    }
+}
+
+fn purge_with(
+    store: &impl PurgeStore,
+    retention_days: u32,
+    batch_size: usize,
+) -> Result<PurgeStats, AuditError> {
     let start = std::time::Instant::now();
     let cutoff_ms = calculate_cutoff_ms(retention_days);
     let batch_size = batch_size.max(1);
@@ -84,7 +109,15 @@ pub fn purge_old_events(
 
     // The purge deletes a prefix of the hash chain only, so an expired row
     // that follows a row that is still retained stays until that row expires.
-    let held_back = store.count_older_than(cutoff_ms)?;
+    let held_back = match store.count_older_than(cutoff_ms) {
+        Ok(count) => Some(count),
+        Err(error) => {
+            eprintln!(
+                "[dbflux_audit] purge deleted {total_deleted} events but counting the held back ones failed: {error}"
+            );
+            None
+        }
+    };
 
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -99,6 +132,32 @@ pub fn purge_old_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DeletesThenCountFails {
+        deleted: std::cell::Cell<bool>,
+    }
+
+    impl PurgeStore for DeletesThenCountFails {
+        fn delete_older_than(&self, _cutoff_ms: i64, _limit: usize) -> Result<i64, AuditError> {
+            Ok(if self.deleted.replace(true) { 0 } else { 3 })
+        }
+
+        fn count_older_than(&self, _cutoff_ms: i64) -> Result<i64, AuditError> {
+            Err(AuditError::Sqlite("statistics read failed".to_string()))
+        }
+    }
+
+    #[test]
+    fn a_failed_statistics_read_keeps_the_committed_deletion_count() {
+        let store = DeletesThenCountFails {
+            deleted: std::cell::Cell::new(false),
+        };
+
+        let stats = purge_with(&store, 30, 3).expect("the purge itself succeeded");
+
+        assert_eq!(stats.deleted_count, 3);
+        assert_eq!(stats.held_back, None);
+    }
 
     #[test]
     fn test_calculate_cutoff_ms() {

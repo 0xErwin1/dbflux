@@ -430,46 +430,104 @@ fn backfill_batch(connection: &Connection) -> Result<bool, RepositoryError> {
 /// that is not old enough, even when a later row carries an older timestamp.
 /// The anchor update and the delete happen in the caller's transaction.
 pub(crate) fn purge_prefix(
-    conn: &Connection,
+    connection: &Connection,
     cutoff_ms: i64,
     limit: usize,
 ) -> Result<i64, RepositoryError> {
-    let mut last_purged: Option<ChainHead> = None;
+    let mut boundary_sequence: Option<i64> = None;
 
     {
-        let mut statement = conn.prepare(
-            "SELECT chain_seq, row_hash, created_at_epoch_ms FROM aud_audit_events
+        let mut statement = connection.prepare(
+            "SELECT chain_seq, created_at_epoch_ms FROM aud_audit_events
              WHERE chain_seq IS NOT NULL ORDER BY chain_seq ASC LIMIT ?1",
         )?;
         let mut rows = statement.query([limit as i64])?;
 
         while let Some(row) = rows.next()? {
-            let timestamp: i64 = row.get(2)?;
+            let timestamp: i64 = row.get(1)?;
 
             if timestamp >= cutoff_ms {
                 break;
             }
 
-            last_purged = Some(ChainHead {
-                seq: row.get(0)?,
-                hash: row.get(1)?,
-            });
+            boundary_sequence = Some(row.get(0)?);
         }
     }
 
-    let Some(boundary) = last_purged else {
+    let Some(boundary_sequence) = boundary_sequence else {
         return Ok(0);
     };
 
-    let deleted = conn.execute(
+    let boundary = validated_boundary(connection, boundary_sequence)?;
+
+    let deleted = connection.execute(
         "DELETE FROM aud_audit_events WHERE chain_seq IS NOT NULL AND chain_seq <= ?1",
         [boundary.seq],
     )? as i64;
 
-    write_anchor(conn, &boundary)?;
-    append_anchor_event(conn, &actions::SYSTEM_AUDIT_PURGE, &boundary, deleted)?;
+    write_anchor(connection, &boundary)?;
+    append_anchor_event(connection, &actions::SYSTEM_AUDIT_PURGE, &boundary, deleted)?;
 
     Ok(deleted)
+}
+
+/// The row at `sequence` as a new anchor, after checking that it can be one:
+/// its hash is well formed and matches its columns, and the row after it, if
+/// any, continues from that hash. A boundary that fails would be committed as
+/// an anchor no later verification can accept, with the evidence behind it
+/// deleted; the purge stops instead, leaving the rows and the anchor as they
+/// are for `verify_chain` to report.
+fn validated_boundary(
+    connection: &Connection,
+    sequence: i64,
+) -> Result<ChainHead, RepositoryError> {
+    let invalid = |detail: &str| {
+        RepositoryError::Validation(format!(
+            "purge stopped: the chain row at seq {sequence} cannot become the anchor ({detail}); \
+             run verify_chain and see Downgrades in docs/AUDIT.md"
+        ))
+    };
+
+    let select = format!(
+        "SELECT {}, chain_seq, prev_hash, row_hash FROM aud_audit_events WHERE chain_seq = ?1",
+        hashed_select_list()
+    );
+    let (stored_hash, stored_previous, computed) =
+        connection.query_row(&select, [sequence], |row| {
+            let stored_previous: Option<String> = row.get(HASHED_COLUMNS.len() + 1)?;
+            let stored_hash: Option<String> = row.get(HASHED_COLUMNS.len() + 2)?;
+            let computed = stored_previous
+                .as_deref()
+                .map(|previous| hash_row(previous, sequence, row).ok())
+                .unwrap_or_default();
+
+            Ok((stored_hash, stored_previous, computed))
+        })?;
+
+    let Some(stored_hash) = stored_hash.filter(|hash| decode_hash(hash).is_ok()) else {
+        return Err(invalid("its hash is not a SHA-256 hex digest"));
+    };
+
+    if stored_previous.is_none() || computed.as_deref() != Some(stored_hash.as_str()) {
+        return Err(invalid("it no longer matches its hash"));
+    }
+
+    let next_previous: Option<Option<String>> = connection
+        .query_row(
+            "SELECT prev_hash FROM aud_audit_events WHERE chain_seq = ?1",
+            [sequence + 1],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if next_previous.is_some_and(|previous| previous.as_deref() != Some(stored_hash.as_str())) {
+        return Err(invalid("the next row does not continue from it"));
+    }
+
+    Ok(ChainHead {
+        seq: sequence,
+        hash: stored_hash,
+    })
 }
 
 /// Deletes every row and moves the anchor to the head, so the chain goes on

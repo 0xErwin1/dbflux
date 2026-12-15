@@ -775,6 +775,71 @@ fn the_genesis_head_of_an_empty_log_is_confirmed() {
     assert_eq!(found.kind, ChainBreakKind::HeadMismatch);
 }
 
+fn assert_purge_rejected_and_nothing_changed(fixture: &Fixture, tamper_sql: &str) {
+    execute_batch_at(&fixture.path, tamper_sql).expect("tamper");
+
+    let error = fixture
+        .repo
+        .delete_older_than(1_500, 10)
+        .expect_err("the purge refuses the damaged boundary");
+    assert!(
+        matches!(error, crate::error::RepositoryError::Validation(_)),
+        "{error:?}"
+    );
+
+    let rows = query_column_at(&fixture.path, "SELECT COUNT(*) FROM aud_audit_events", &[])
+        .expect("count rows");
+    assert_eq!(
+        rows,
+        [SqlValue::Integer(3)],
+        "no row was deleted and no event appended"
+    );
+
+    let anchors = query_column_at(
+        &fixture.path,
+        "SELECT COUNT(*) FROM aud_audit_chain_anchor",
+        &[],
+    )
+    .expect("count anchors");
+    assert_eq!(anchors, [SqlValue::Integer(0)], "the anchor did not move");
+}
+
+#[test]
+fn a_purge_refuses_a_boundary_row_with_a_malformed_hash() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 3);
+
+    assert_purge_rejected_and_nothing_changed(
+        &fixture,
+        "UPDATE aud_audit_events SET row_hash = 'abcd' WHERE chain_seq = 1",
+    );
+}
+
+#[test]
+fn a_purge_refuses_a_boundary_row_that_no_longer_matches_its_hash() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 3);
+
+    assert_purge_rejected_and_nothing_changed(
+        &fixture,
+        "UPDATE aud_audit_events SET summary = 'edited' WHERE chain_seq = 1",
+    );
+}
+
+#[test]
+fn a_purge_refuses_a_boundary_the_next_row_does_not_continue() {
+    let fixture = fixture();
+    append_rows(&fixture.repo, 3);
+
+    assert_purge_rejected_and_nothing_changed(
+        &fixture,
+        &format!(
+            "UPDATE aud_audit_events SET prev_hash = '{}' WHERE chain_seq = 2",
+            "a".repeat(64)
+        ),
+    );
+}
+
 #[test]
 fn an_anchor_moved_by_a_raw_write_is_reported_even_against_the_head() {
     let fixture = fixture();

@@ -302,7 +302,8 @@ fn purge_reports_the_expired_rows_it_held_back() {
 
     assert_eq!(stats.deleted_count, 1);
     assert_eq!(
-        stats.held_back, 1,
+        stats.held_back,
+        Some(1),
         "the old row behind the future-dated one"
     );
 }
