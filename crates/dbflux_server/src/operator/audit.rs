@@ -183,10 +183,21 @@ pub(crate) fn copy_event(
     new_profile_id: &str,
     name: &str,
     entries: usize,
+    not_durable: Option<&str>,
 ) -> EventRecord {
+    let severity = if not_durable.is_some() {
+        EventSeverity::Warn
+    } else {
+        EventSeverity::Info
+    };
+    let durability_note = if not_durable.is_some() {
+        "; the store's directory could not be synced, so the copy is not durable"
+    } else {
+        ""
+    };
     EventRecord::new(
         chrono::Utc::now().timestamp_millis(),
-        EventSeverity::Info,
+        severity,
         EventCategory::Config,
         EventOutcome::Success,
     )
@@ -196,13 +207,15 @@ pub(crate) fn copy_event(
     .with_object_ref("connection_profile", new_profile_id)
     .with_summary(format!(
         "Operator uid {uid} copied profile '{name}' ({source_profile_id}) from the desktop \
-         as {new_profile_id}, with {entries} secret(s) written into the encrypted store"
+         as {new_profile_id}, with {entries} secret(s) written into the encrypted store\
+         {durability_note}"
     ))
     .with_details_json(
         serde_json::json!({
             "source_profile_id": source_profile_id,
             "new_profile_id": new_profile_id,
             "secrets_written": entries,
+            "durable": not_durable.is_none(),
         })
         .to_string(),
     )
@@ -231,6 +244,37 @@ pub(crate) fn copy_refused_event(
          it: {reason}"
     ))
     .with_error(code, "the copied profile was refused")
+}
+
+/// A copy that failed and whose rollback could not remove everything: secret
+/// entries may remain under `new_profile_id`.
+pub(crate) fn copy_rollback_failed_event(
+    uid: u32,
+    source_profile_id: &str,
+    new_profile_id: &str,
+    reason: &str,
+    cleanup_failures: &[String],
+) -> EventRecord {
+    EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Error,
+        EventCategory::Config,
+        EventOutcome::Failure,
+    )
+    .with_action("operator_copy_profile")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(operator_actor(uid))
+    .with_object_ref("connection_profile", new_profile_id)
+    .with_summary(format!(
+        "Operator uid {uid} tried to copy profile {source_profile_id} as {new_profile_id}; the \
+         copy failed ({reason}) and its rollback could not remove everything, so secret entries \
+         may remain under profile id {new_profile_id}: {}",
+        cleanup_failures.join("; ")
+    ))
+    .with_error(
+        "copy_rollback_failed",
+        "the failed copy left store entries behind",
+    )
 }
 
 /// One successful unlock of the encrypted store by an operator (C9').

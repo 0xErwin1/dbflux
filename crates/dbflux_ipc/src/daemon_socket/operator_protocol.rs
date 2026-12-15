@@ -335,6 +335,12 @@ pub enum OperatorReply {
     },
     ProfileCopied {
         profile_id: String,
+        /// Set when the copy is in place but may not survive a crash: the
+        /// store's directory could not be synced after it was replaced. The
+        /// copy is kept and audited; absent for a durable copy, and a client
+        /// that predates the field ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     PendingApprovals {
         pending: Vec<PendingApprovalSummary>,

@@ -332,3 +332,28 @@ fn a_redis_topology_alone_refuses_the_loopback_exception() {
         assert!(check_available(&profile).is_err(), "{topology}");
     }
 }
+
+#[test]
+fn hardening_leaves_the_pinned_bastion_key_intact() {
+    const PIN_KEY: &str = dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING;
+    const PIN: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut profile = postgres("db.example.com");
+    if let DbConfig::Postgres { ssh_tunnel, .. } = &mut profile.config {
+        *ssh_tunnel = Some(tunnel());
+    }
+    profile.connection_settings = Some(FormValues::from([
+        (PIN_KEY.to_string(), PIN.to_string()),
+        (EXCEPTION_KEY.to_string(), "true".to_string()),
+    ]));
+
+    harden_profile(&mut profile).expect("a pinned postgres profile is served");
+
+    let settings = profile.connection_settings.as_ref().expect("settings");
+    assert_eq!(settings.get(PIN_KEY).map(String::as_str), Some(PIN));
+    assert_eq!(settings.get(STRICT_KEY).map(String::as_str), Some("true"));
+    assert_eq!(
+        settings.get(EXCEPTION_KEY),
+        None,
+        "the waiver is still stripped"
+    );
+}
