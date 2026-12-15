@@ -15,11 +15,13 @@ use std::path::PathBuf;
 
 use super::form_nav::FormGridNav;
 use super::form_section::FormSection;
+use super::section_trait::SectionFocusEvent;
 use super::ssh_tunnels_section::{
     SshFocus, SshFormField, SshManualValues, SshTestStatus, SshTunnelsSection,
 };
 use crate::ssh_host_key_banner::HostKeyRefusal;
 
+pub(in crate::settings) mod host_key_filter;
 mod host_keys;
 mod keys;
 #[cfg(test)]
@@ -37,6 +39,9 @@ pub(super) struct SshFormNav {
     /// How many recorded host keys the group below the form lists; each
     /// row's Remove button is a ring stop.
     pub(super) host_key_count: usize,
+    /// Whether the recorded-host-keys search field is a ring stop, placed
+    /// before the key rows.
+    pub(super) host_key_search: bool,
     nav: FormGridNav<SshFormField>,
 }
 
@@ -53,8 +58,14 @@ impl SshFormNav {
             editing_id,
             host_key_trust_visible,
             host_key_count,
+            host_key_search: false,
             nav: FormGridNav::new(field),
         }
+    }
+
+    pub(super) fn with_host_key_search(mut self, visible: bool) -> Self {
+        self.host_key_search = visible;
+        self
     }
 
     pub(super) fn field(&self) -> SshFormField {
@@ -87,6 +98,9 @@ impl SshFormNav {
 
         if self.host_key_trust_visible {
             rows.push(vec![SshFormField::TrustButton]);
+        }
+        if self.host_key_search {
+            rows.push(vec![SshFormField::HostKeySearch]);
         }
         for index in 0..self.host_key_count {
             rows.push(vec![SshFormField::HostKeyRemove(index)]);
@@ -149,11 +163,25 @@ impl SshFormNav {
                 | SshFormField::KeyPath
                 | SshFormField::Passphrase
                 | SshFormField::Password
+                | SshFormField::HostKeySearch
         )
     }
 }
 
 impl SshTunnelsSection {
+    /// The ring the form walks now: the filtered recorded keys, and their
+    /// search field while any key is recorded.
+    pub(in crate::settings) fn form_nav(&self) -> SshFormNav {
+        SshFormNav::new(
+            self.ssh_auth_method,
+            self.editing_tunnel_id,
+            self.ssh_test_status == SshTestStatus::UnknownHostKey,
+            self.visible_host_key_count(),
+            self.ssh_form_field,
+        )
+        .with_host_key_search(!self.ssh_host_keys.is_empty())
+    }
+
     pub(super) fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Results of tasks the previous form started no longer belong to it.
         self.ssh_form_revision += 1;

@@ -534,6 +534,21 @@ impl SettingsCoordinator {
     pub(crate) fn shown_section(&self) -> SettingsSectionId {
         self.active_section
     }
+
+    /// The recorded host keys' search text and whether the arrival note
+    /// shows, when the SSH tunnels page is the active one.
+    pub(crate) fn ssh_host_key_filter(&self, cx: &App) -> Option<(String, bool)> {
+        match &self.active_section_entity {
+            ActiveSettingsSection::SshTunnels(section) => {
+                let section = section.read(cx);
+                Some((
+                    section.host_key_query.clone(),
+                    section.host_key_arrival_visible(),
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub struct SettingsCoordinator {
@@ -551,6 +566,9 @@ pub struct SettingsCoordinator {
     /// the Open Settings action of the Connection Manager's changed-key
     /// banner, taken once that page is the active one.
     pending_reveal_ssh_host_keys: bool,
+    /// The `host:port` the pending reveal pre-sets the recorded host keys'
+    /// search field to; the keys of the changed-key warning's host.
+    pending_ssh_host_key_filter: Option<String>,
     /// Shared confirmation modal; currently hosts the section-switch discard
     /// confirmation rendered by `render`.
     section_confirm: Entity<ModalConfirm>,

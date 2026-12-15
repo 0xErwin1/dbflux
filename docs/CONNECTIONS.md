@@ -169,6 +169,30 @@ own store in its data directory rather than your `~/.ssh/known_hosts`, so a
 host you have reached from a terminal for years still asks you to confirm its
 key the first time.
 
+### Recorded host keys
+
+A tunnel only connects to a host whose key DBFlux has pinned. **Settings → SSH
+tunnels → Recorded host keys** lists every key this desktop trusts, sorted by
+host and then port, with the total in the header (`· 1,284`).
+
+- **Search** — the field above the list keeps the keys whose `host:port` or
+  SHA256 fingerprint contains what you type, ignoring case; typing
+  `bastion.example.com:22` matches that host and port as written. While a query
+  filters, the header reads `· 3 of 1,284`. **Esc** or **Clear filter** empties
+  it.
+- **Long lists** — the list has its own scroll area that grows with the
+  window and draws only the rows in view, so thousands of keys stay as fast as
+  a few.
+- **Keyboard** — **↑ ↓** move, **PgUp PgDn** jump a page, **Enter** removes the
+  key under the cursor, and **↓** in the search field enters the list.
+- **From a changed-key warning** — **Open Settings** on the Connection Manager's
+  changed-key banner opens this list already filtered to that host and port.
+  Removing its key clears the filter, so you see the full list again and can
+  test the tunnel to compare the new fingerprint.
+
+Removing a key makes the next connection to that host refuse it until you trust
+it again.
+
 ### Where SSH secrets live
 
 Passphrases and passwords are stored in the **OS keyring**, never in the

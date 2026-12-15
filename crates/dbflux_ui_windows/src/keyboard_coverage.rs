@@ -285,6 +285,20 @@ pub(crate) const SETTINGS: SurfaceRegistry = SurfaceRegistry {
             "ssh-host-key-remove-*",
             KeyboardPath::Command(Command::Delete),
         ),
+        // Clearing the recorded-host-keys filter: Escape clears a query
+        // typed in the search field or left on a row, wherever the ring is.
+        (
+            "ssh-host-keys-clear-filter",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "ssh-host-keys-arrival-clear",
+            KeyboardPath::Command(Command::Cancel),
+        ),
+        (
+            "ssh-host-keys-no-match-clear",
+            KeyboardPath::Command(Command::Cancel),
+        ),
         (
             "toggle-ssh-passphrase",
             KeyboardPath::Command(Command::Execute),

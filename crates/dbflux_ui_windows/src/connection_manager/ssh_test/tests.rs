@@ -730,6 +730,35 @@ fn open_settings_reopens_the_settings_window_after_it_was_closed(cx: &mut TestAp
     );
 }
 
+/// Open Settings on a changed-key banner lands on the recorded host keys
+/// filtered to the host:port the banner names, with the arrival note.
+#[gpui::test]
+fn open_settings_on_a_changed_key_filters_the_recorded_keys_to_that_host(cx: &mut TestAppContext) {
+    let (manager, window) = open_inline_ssh_form(cx, "bastion.example.com", "22");
+    show_refusal(&manager, window, changed_refusal("bastion.example.com"));
+
+    window.update(|_, cx| {
+        manager.update(cx, |manager, cx| manager.open_ssh_host_keys_settings(cx));
+    });
+    window.run_until_parked();
+
+    let handle = window
+        .update(|_, cx| manager.read(cx).app_state.read(cx).settings_window)
+        .expect("the opened Settings window is recorded");
+    let filter = window.update(|_, cx| {
+        handle
+            .read_with(cx, |root, cx| {
+                root.view()
+                    .clone()
+                    .downcast::<crate::settings::SettingsCoordinator>()
+                    .ok()
+                    .and_then(|coordinator| coordinator.read(cx).ssh_host_key_filter(cx))
+            })
+            .expect("the Settings window is readable")
+    });
+    assert_eq!(filter, Some(("bastion.example.com:22".to_string(), true)));
+}
+
 /// A completion from an older SSH operation must not release the busy state
 /// a newer test owns: the spinner stays and the newer result still applies.
 #[gpui::test]
