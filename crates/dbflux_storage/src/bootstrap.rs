@@ -21,6 +21,7 @@ use crate::repositories::general_settings::GeneralSettingsRepository;
 use crate::repositories::governance_settings::GovernanceSettingsRepository;
 use crate::repositories::hook_definitions::HookDefinitionRepository;
 use crate::repositories::keybinding_overrides::KeybindingOverridesRepository;
+use crate::repositories::linked_machines::LinkedMachinesRepository;
 use crate::repositories::proxy_profiles::ProxyProfileRepository;
 use crate::repositories::qry_saved_document_queries::DocumentQueryRepo;
 use crate::repositories::qry_saved_queries::SavedQueryRepo;
@@ -376,6 +377,11 @@ impl StorageRuntime {
     /// Creates the repository of environments and their safety rules.
     pub fn environments(&self) -> EnvironmentsRepository {
         EnvironmentsRepository::new(self.dbflux_db())
+    }
+
+    /// Creates the repository of linked headless machines.
+    pub fn linked_machines(&self) -> LinkedMachinesRepository {
+        LinkedMachinesRepository::new(self.dbflux_db())
     }
 
     /// Creates the repository of external script folders.
