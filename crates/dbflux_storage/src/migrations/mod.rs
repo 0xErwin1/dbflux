@@ -33,6 +33,7 @@ use log::info;
 use rusqlite::{Connection, Transaction};
 
 use crate::error::StorageError;
+use crate::repositories::audit_chain;
 
 // ---------------------------------------------------------------------------
 // Migration trait and error types
@@ -227,6 +228,10 @@ impl MigrationRegistry {
     /// - A database error occurs while checking applied migrations
     /// - A migration's `run()` method returns an error
     pub(crate) fn run_all(&self, conn: &Connection) -> Result<(), MigrationError> {
+        if self.nothing_pending(conn)? {
+            return finish_audit_backfill(conn);
+        }
+
         let mut remaining_migrations = {
             let outer_tx = begin_immediate(conn).map_err(|source| MigrationError::Sqlite {
                 path: conn_path(conn),
@@ -324,7 +329,38 @@ impl MigrationRegistry {
             info!("MigrationRegistry: '{}' applied successfully", name);
         }
 
-        Ok(())
+        finish_audit_backfill(conn)
+    }
+
+    /// Whether every registered migration is recorded, read without the write
+    /// lock: opening a current database must not wait on, or fail because of,
+    /// a writer that holds the lock. A migration that is pending is checked
+    /// again once `run_all` holds the lock.
+    fn nothing_pending(&self, conn: &Connection) -> Result<bool, MigrationError> {
+        let sqlite_error = |source| MigrationError::Sqlite {
+            path: conn_path(conn),
+            source,
+        };
+
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'sys_migrations')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+
+        if !table_exists {
+            return Ok(false);
+        }
+
+        let applied = self.get_applied_migrations(conn).map_err(sqlite_error)?;
+
+        Ok(self
+            .migrations
+            .iter()
+            .all(|migration| applied.contains(migration.name())))
     }
 
     /// Returns a list of migrations that have not yet been applied.
@@ -385,8 +421,25 @@ impl MigrationRegistry {
 /// `database is locked` when another process committed in between, because
 /// SQLite cannot upgrade a stale WAL snapshot; migrations that inspect the
 /// schema before altering it (057) need the lock held across both steps.
-fn begin_immediate(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
-    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+fn begin_immediate(connection: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+}
+
+/// Chains the audit rows that predate the hash chain, a batch per write
+/// transaction, when migration 057 or an earlier run left that unfinished.
+fn finish_audit_backfill(conn: &Connection) -> Result<(), MigrationError> {
+    let failed = |details: String| MigrationError::Failed {
+        name: "057_aud_audit_hash_chain".to_string(),
+        details,
+    };
+
+    if !audit_chain::backfill_in_progress(conn).map_err(|error| failed(error.to_string()))? {
+        return Ok(());
+    }
+
+    info!("MigrationRegistry: chaining the audit rows that predate the hash chain");
+
+    audit_chain::finish_backfill(conn).map_err(|error| failed(error.to_string()))
 }
 
 impl Default for MigrationRegistry {

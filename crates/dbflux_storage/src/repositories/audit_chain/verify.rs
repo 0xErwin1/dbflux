@@ -61,6 +61,11 @@ pub enum ChainVerifyError {
     #[error("audit chain broken at seq {}: {:?}: {}", .0.seq, .0.kind, .0.detail)]
     Broken(ChainBreak),
 
+    /// Rows that predate the chain are still being chained (migration 057 or
+    /// the first audit write after it). Verify again when it finishes.
+    #[error("the audit hash chain backfill is in progress; verify again when it finishes")]
+    BackfillInProgress,
+
     #[error(transparent)]
     Storage(#[from] RepositoryError),
 }
@@ -535,6 +540,11 @@ fn verify_in_transaction(
     }
 
     let chained = has_rows(conn, "chain_seq IS NOT NULL")?;
+
+    if chained && super::backfill_in_progress(conn)? {
+        return Err(ChainVerifyError::BackfillInProgress);
+    }
+
     let anchored = anchor.seq != 0 || anchor.hash != super::GENESIS_HASH;
 
     if !chained && !anchored {

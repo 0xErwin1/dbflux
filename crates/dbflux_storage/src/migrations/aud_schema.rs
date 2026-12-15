@@ -153,9 +153,12 @@ fn chain_schema_complete(connection: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
 
+    let tables = schema_object_names(connection, "table")?;
+
     Ok(
         schema_object_names(connection, "index")?.contains(CHAIN_INDEX)
-            && schema_object_names(connection, "table")?.contains("aud_audit_chain_anchor"),
+            && tables.contains("aud_audit_chain_anchor")
+            && tables.contains("aud_audit_chain_backfill"),
     )
 }
 
@@ -241,6 +244,8 @@ fn add_chain_schema(connection: &Connection) -> rusqlite::Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     drop(statement);
 
+    let predates_chain = !existing.contains("chain_seq");
+
     for (column, column_type) in CHAIN_COLUMNS {
         if !existing.contains(*column) {
             connection.execute_batch(&format!(
@@ -257,8 +262,22 @@ fn add_chain_schema(connection: &Connection) -> rusqlite::Result<()> {
              anchor_seq INTEGER NOT NULL,
              anchor_hash TEXT NOT NULL,
              updated_at_epoch_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS aud_audit_chain_backfill (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             through_id INTEGER NOT NULL,
+             cursor_id INTEGER NOT NULL
          );",
-    )
+    )?;
+
+    if predates_chain {
+        connection.execute_batch(
+            "INSERT OR IGNORE INTO aud_audit_chain_backfill (id, through_id, cursor_id)
+             SELECT 1, id, 0 FROM aud_audit_events ORDER BY id DESC LIMIT 1;",
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Adds each of the 17 extended TEXT columns to `aud_audit_events` if they

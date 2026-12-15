@@ -810,9 +810,9 @@ fn append_chained(
     connection: &mut Connection,
     event: &AppendAuditEventExtended<'_>,
 ) -> Result<i64, RepositoryError> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    audit_chain::finish_backfill(connection)?;
 
-    audit_chain::prepare_append(&transaction)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let id = insert_event(&transaction, event)?;
 
@@ -832,7 +832,7 @@ const WRITE_LOCK_RETRY_PAUSE: Duration = Duration::from_millis(25);
 
 /// Runs `attempt` again while the database is locked by another connection.
 /// An attempt that fails leaves no transaction behind, so it is safe to rerun.
-fn retry_while_locked<T>(
+pub(crate) fn retry_while_locked<T>(
     mut attempt: impl FnMut() -> Result<T, RepositoryError>,
 ) -> Result<T, RepositoryError> {
     let started = Instant::now();

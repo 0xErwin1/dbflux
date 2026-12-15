@@ -40,6 +40,7 @@ fn existing_rows_are_chained_from_genesis_in_id_order() {
          ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
          ALTER TABLE aud_audit_events DROP COLUMN row_hash;
          DROP TABLE aud_audit_chain_anchor;
+         DROP TABLE IF EXISTS aud_audit_chain_backfill;
          DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';
          INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
              VALUES ('a', 't', 'allow', 10), ('b', 't', 'allow', 20), ('c', 't', 'allow', 30);",
@@ -93,23 +94,19 @@ fn rerunning_the_migration_keeps_the_chain() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("dbflux.db");
 
-    let conn = Connection::open(&path).unwrap();
+    let connection = Connection::open(&path).unwrap();
     let registry = MigrationRegistry::new();
-    registry.run_all(&conn).unwrap();
-    conn.execute_batch(
-        "INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
-             VALUES ('a', 't', 'allow', 10);
-         DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';",
-    )
-    .unwrap();
+    registry.run_all(&connection).unwrap();
 
-    registry.run_all(&conn).expect("rerun");
-    drop(conn);
+    let repository = AuditRepository::open_at(&path).unwrap();
+    repository.append_extended(plain_event(10)).unwrap();
+    connection
+        .execute_batch("DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';")
+        .unwrap();
 
-    let verified = AuditRepository::open_at(&path)
-        .unwrap()
-        .verify_chain(None)
-        .expect("verifies");
+    registry.run_all(&connection).expect("rerun");
+
+    let verified = repository.verify_chain(None).expect("verifies");
     assert_eq!(verified.verified_rows, 1);
 }
 
@@ -118,43 +115,41 @@ const PRE_057_SCHEMA: &str = "DROP INDEX idx_aud_audit_events_chain_seq;
      ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
      ALTER TABLE aud_audit_events DROP COLUMN row_hash;
      DROP TABLE aud_audit_chain_anchor;
+     DROP TABLE IF EXISTS aud_audit_chain_backfill;
      DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';
      INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
          VALUES ('a', 't', 'allow', 10), ('b', 't', 'allow', 20), ('c', 't', 'allow', 30);";
 
 #[test]
-fn an_interrupted_migration_rolls_back_and_a_retry_chains_every_row() {
+fn an_interrupted_backfill_is_resumed_by_the_next_run() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("dbflux.db");
 
-    let conn = Connection::open(&path).unwrap();
+    let connection = Connection::open(&path).unwrap();
     let registry = MigrationRegistry::new();
-    registry.run_all(&conn).unwrap();
-    conn.execute_batch(PRE_057_SCHEMA).unwrap();
-    // Abort when the third row is chained.
-    conn.execute_batch(
-        "CREATE TRIGGER abort_chaining BEFORE UPDATE ON aud_audit_events
-         WHEN NEW.actor_id = 'c' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
-    )
-    .unwrap();
-
-    assert!(registry.run_all(&conn).is_err(), "the migration must fail");
-    assert!(
-        !columns(&conn, "aud_audit_events").contains("chain_seq"),
-        "the failed migration rolled its DDL back"
-    );
-    let applied: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sys_migrations WHERE name = '057_aud_audit_hash_chain'",
-            [],
-            |row| row.get(0),
+    registry.run_all(&connection).unwrap();
+    connection.execute_batch(PRE_057_SCHEMA).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER abort_chaining BEFORE UPDATE ON aud_audit_events
+             WHEN NEW.actor_id = 'c' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
         )
         .unwrap();
-    assert_eq!(applied, 0);
 
-    conn.execute_batch("DROP TRIGGER abort_chaining;").unwrap();
-    registry.run_all(&conn).expect("retry");
-    drop(conn);
+    assert!(
+        registry.run_all(&connection).is_err(),
+        "the backfill must fail"
+    );
+    assert!(
+        columns(&connection, "aud_audit_events").contains("chain_seq"),
+        "the schema step committed before the backfill started"
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER abort_chaining;")
+        .unwrap();
+    registry.run_all(&connection).expect("resume");
+    drop(connection);
 
     let verified = AuditRepository::open_at(&path)
         .unwrap()
@@ -235,4 +230,263 @@ fn deleting_a_connection_profile_does_not_break_the_chain() {
 
     repo.verify_chain(None)
         .expect("a legitimate profile deletion is not tampering");
+}
+
+fn plain_event(created_at_epoch_ms: i64) -> AppendAuditEventExtended<'static> {
+    AppendAuditEventExtended {
+        actor_id: "writer",
+        tool_id: "t",
+        decision: "allow",
+        reason: None,
+        profile_id: None,
+        classification: None,
+        duration_ms: None,
+        created_at_epoch_ms,
+        level: None,
+        category: None,
+        action: None,
+        outcome: None,
+        actor_type: None,
+        source_id: None,
+        summary: None,
+        connection_id: None,
+        database_name: None,
+        driver_id: None,
+        object_type: None,
+        object_id: None,
+        details_json: None,
+        error_code: None,
+        error_message: None,
+        session_id: None,
+        correlation_id: None,
+    }
+}
+
+const LEGACY_ROWS: i64 = 12_000;
+
+/// A migrated database restored to its state before migration 057, holding
+/// `LEGACY_ROWS` audit rows.
+fn pre_057_database_with_legacy_rows(
+    directory: &tempfile::TempDir,
+) -> (std::path::PathBuf, Connection, MigrationRegistry) {
+    let path = directory.path().join("dbflux.db");
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "journal_mode", "WAL")
+        .unwrap();
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let registry = MigrationRegistry::new();
+    registry.run_all(&connection).unwrap();
+    connection
+        .execute_batch(
+            "DROP INDEX idx_aud_audit_events_chain_seq;
+             ALTER TABLE aud_audit_events DROP COLUMN chain_seq;
+             ALTER TABLE aud_audit_events DROP COLUMN prev_hash;
+             ALTER TABLE aud_audit_events DROP COLUMN row_hash;
+             DROP TABLE aud_audit_chain_anchor;
+             DROP TABLE IF EXISTS aud_audit_chain_backfill;
+             DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "WITH RECURSIVE sequence(value) AS (
+                 SELECT 1 UNION ALL SELECT value + 1 FROM sequence WHERE value < ?1)
+             INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+             SELECT 'legacy', 't', 'allow', value FROM sequence",
+            [LEGACY_ROWS],
+        )
+        .unwrap();
+
+    (path, connection, registry)
+}
+
+#[test]
+fn the_backfill_commits_each_batch_and_a_later_run_resumes_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+
+    connection
+        .execute_batch(
+            "CREATE TRIGGER abort_second_batch BEFORE UPDATE ON aud_audit_events
+             WHEN NEW.created_at_epoch_ms = 7000 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+
+    assert!(registry.run_all(&connection).is_err(), "the backfill stops");
+
+    let chained: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM aud_audit_events WHERE chain_seq IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(chained, 5_000, "the first batch committed on its own");
+
+    connection
+        .execute_batch("DROP TRIGGER abort_second_batch;")
+        .unwrap();
+    registry.run_all(&connection).expect("resume");
+    drop(connection);
+
+    let verified = AuditRepository::open_at(&path)
+        .unwrap()
+        .verify_chain(None)
+        .expect("the batches form one chain");
+    assert_eq!(verified.verified_rows, LEGACY_ROWS as u64);
+}
+
+#[test]
+fn a_writer_keeps_appending_while_the_backfill_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+
+    let writer_path = path.clone();
+    let migrating = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer_flag = std::sync::Arc::clone(&migrating);
+
+    let writer = std::thread::spawn(move || {
+        let repository = AuditRepository::open_at(&writer_path).expect("writer connection");
+        let mut appended = 0_usize;
+
+        while writer_flag.load(std::sync::atomic::Ordering::SeqCst) || appended < 5 {
+            repository
+                .append_extended(plain_event(1_000_000 + appended as i64))
+                .expect("an append during the backfill is stored");
+            appended += 1;
+        }
+
+        appended
+    });
+
+    registry.run_all(&connection).expect("migrate");
+    migrating.store(false, std::sync::atomic::Ordering::SeqCst);
+    let appended = writer.join().expect("writer finished");
+    drop(connection);
+
+    let repository = AuditRepository::open_at(&path).unwrap();
+    let verified = repository
+        .verify_chain(None)
+        .expect("legacy rows and appended rows form one chain");
+    assert_eq!(verified.verified_rows, LEGACY_ROWS as u64 + appended as u64);
+    assert_eq!(verified.unchained_rows, 0);
+}
+
+#[test]
+fn a_run_with_nothing_pending_does_not_wait_for_the_write_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dbflux.db");
+
+    let connection = Connection::open(&path).unwrap();
+    let registry = MigrationRegistry::new();
+    registry.run_all(&connection).unwrap();
+    connection
+        .busy_timeout(std::time::Duration::from_millis(200))
+        .unwrap();
+
+    let holder = Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    registry
+        .run_all(&connection)
+        .expect("a current database opens while another connection writes");
+
+    holder.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn a_row_written_without_chain_columns_after_the_chain_started_stays_unchained() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dbflux.db");
+
+    let connection = Connection::open(&path).unwrap();
+    let registry = MigrationRegistry::new();
+    registry.run_all(&connection).unwrap();
+
+    let repository = AuditRepository::open_at(&path).unwrap();
+    repository.append_extended(plain_event(10)).unwrap();
+
+    connection
+        .execute(
+            "INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+             VALUES ('older-build', 't', 'allow', 20)",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute_batch("DELETE FROM sys_migrations WHERE name = '057_aud_audit_hash_chain';")
+        .unwrap();
+
+    registry.run_all(&connection).expect("rerun");
+
+    match repository.verify_chain(None) {
+        Err(crate::repositories::audit_chain::ChainVerifyError::Broken(found)) => {
+            assert_eq!(
+                found.kind,
+                crate::repositories::audit_chain::ChainBreakKind::Inserted
+            );
+        }
+        other => panic!("the later unchained row must be reported as inserted, got {other:?}"),
+    }
+}
+
+/// Measurement, not a regression test: `cargo nextest run -p dbflux_storage
+/// --run-ignored only --no-capture backfill_of_a_million_rows`.
+///
+/// A probe connection takes and releases the write lock in a loop while the
+/// backfill runs; the longest time one `BEGIN IMMEDIATE` waited is the longest
+/// stretch the backfill kept the lock.
+#[test]
+#[ignore = "inserts a million rows and takes about a minute"]
+fn backfill_of_a_million_rows_reports_total_time_and_longest_lock_hold() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, connection, registry) = pre_057_database_with_legacy_rows(&directory);
+    connection
+        .execute(
+            "WITH RECURSIVE sequence(value) AS (
+                 SELECT 1 UNION ALL SELECT value + 1 FROM sequence WHERE value < ?1)
+             INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+             SELECT 'legacy', 't', 'allow', value FROM sequence",
+            [1_000_000 - LEGACY_ROWS],
+        )
+        .unwrap();
+
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let probe_flag = std::sync::Arc::clone(&running);
+    let probe = std::thread::spawn(move || {
+        let probe = Connection::open(&path).unwrap();
+        probe
+            .busy_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        let mut longest = std::time::Duration::ZERO;
+        let begin = std::time::Instant::now();
+
+        while probe_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            let started = std::time::Instant::now();
+            probe.execute_batch("BEGIN IMMEDIATE; COMMIT;").unwrap();
+            longest = longest.max(started.elapsed());
+            if started.elapsed() > std::time::Duration::from_millis(400) {
+                println!(
+                    "probe waited {:?} at {:?}",
+                    started.elapsed(),
+                    begin.elapsed()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        longest
+    });
+
+    let started = std::time::Instant::now();
+    registry.run_all(&connection).expect("migrate");
+    let total = started.elapsed();
+    running.store(false, std::sync::atomic::Ordering::SeqCst);
+    let longest = probe.join().unwrap();
+
+    println!("backfill of 1,000,000 rows: total {total:?}, longest lock wait {longest:?}");
 }

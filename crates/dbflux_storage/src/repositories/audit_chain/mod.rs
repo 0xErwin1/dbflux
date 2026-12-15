@@ -33,7 +33,7 @@ use dbflux_core::observability::AuditAction;
 use dbflux_core::observability::actions;
 
 use crate::error::RepositoryError;
-use crate::repositories::audit::{AppendAuditEventExtended, insert_event};
+use crate::repositories::audit::{AppendAuditEventExtended, insert_event, retry_while_locked};
 
 pub(crate) use verify::verify_chain_rows;
 pub use verify::{ChainBreak, ChainBreakKind, ChainVerification, ChainVerifyError};
@@ -231,14 +231,6 @@ fn write_anchor(conn: &Connection, anchor: &ChainHead) -> Result<(), RepositoryE
     Ok(())
 }
 
-fn anchor_recorded(conn: &Connection) -> Result<bool, RepositoryError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM aud_audit_chain_anchor WHERE id = 1)",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
 fn has_rows(conn: &Connection, condition: &str) -> Result<bool, RepositoryError> {
     Ok(conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM aud_audit_events WHERE {condition})"),
@@ -289,86 +281,150 @@ pub(crate) fn seal_row(conn: &Connection, id: i64) -> Result<(), RepositoryError
     Ok(())
 }
 
-/// Rows read, hashed and written per round of [`backfill_unchained`].
-const BACKFILL_CHUNK: usize = 5_000;
+/// Rows chained per batch of [`finish_backfill`]. A batch is one write
+/// transaction, so it bounds how long a writer in another process waits.
+const BACKFILL_BATCH: usize = 5_000;
 
-/// Chains every row that has no chain columns yet, in `id` order, after the
-/// current head.
+/// Pause between two batches. SQLite's busy handler polls a locked database
+/// at most every 100 ms and has no queue, so a shorter pause lets the next
+/// batch take the lock again before a waiting writer polls (measured: waits of
+/// two to three seconds at 10 ms, with a 150 ms batch).
+const BACKFILL_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether rows that predate the chain still wait to be chained.
 ///
-/// One ordered pass: the previous hash stays in memory, the statements are
-/// prepared once, and rows are read in keyset chunks by `id` so no cursor is
-/// open on the table while it is updated.
-///
-/// Migration 057 runs it over the rows that exist when the chain is
-/// introduced (the genesis anchor), and [`prepare_append`] runs it for a
-/// database whose schema was reconciled without that migration.
-pub(crate) fn backfill_unchained(conn: &Connection) -> Result<u64, RepositoryError> {
-    let head = read_head(conn)?;
-    let mut prev = decode_hash(&head.hash)?;
-    let mut seq = head.seq;
-    let mut last_id = i64::MIN;
-    let mut total = 0_u64;
-
-    let select = format!(
-        "SELECT {} FROM aud_audit_events WHERE chain_seq IS NULL AND id > ?1
-         ORDER BY id LIMIT {BACKFILL_CHUNK}",
-        hashed_select_list()
-    );
-
-    loop {
-        let mut sealed: Vec<(i64, i64, String, String)> = Vec::with_capacity(BACKFILL_CHUNK);
-
-        {
-            let mut statement = conn.prepare_cached(&select)?;
-            let mut rows = statement.query([last_id])?;
-
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                seq += 1;
-
-                let digest = digest_row(&prev, seq, row)?;
-                sealed.push((id, seq, hex::encode(&prev), hex::encode(&digest)));
-
-                prev = digest;
-                last_id = id;
-            }
-        }
-
-        if sealed.is_empty() {
-            return Ok(total);
-        }
-
-        let mut update = conn.prepare_cached(
-            "UPDATE aud_audit_events SET chain_seq = ?1, prev_hash = ?2, row_hash = ?3
-             WHERE id = ?4",
-        )?;
-
-        for (id, row_seq, prev_hex, hash_hex) in &sealed {
-            update.execute(rusqlite::params![row_seq, prev_hex, hash_hex, id])?;
-        }
-
-        total += sealed.len() as u64;
-    }
+/// The `aud_audit_chain_backfill` row exists from the moment the chain
+/// columns are added to a table that held rows until the last of those rows
+/// is chained. Rows written afterwards without chain columns (by an older
+/// build) are not part of it: they stay unchained and verification reports
+/// them as inserted.
+pub(crate) fn backfill_pending(connection: &Connection) -> Result<bool, RepositoryError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM aud_audit_chain_backfill)",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
-/// Brings a log that predates the chain under it before the first append.
+/// Like [`backfill_pending`], for a database that may not have the table yet.
+pub(crate) fn backfill_in_progress(connection: &Connection) -> Result<bool, RepositoryError> {
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+         WHERE type = 'table' AND name = 'aud_audit_chain_backfill')",
+        [],
+        |row| row.get(0),
+    )?;
+
+    if !table_exists {
+        return Ok(false);
+    }
+
+    backfill_pending(connection)
+}
+
+/// Chains the rows that predate the chain, in `id` order after the current
+/// head, one write transaction per batch.
 ///
-/// Once the chain has a row or an anchor, rows without chain columns are not
-/// legacy rows any more: they are insertions, and verification reports them.
-pub(crate) fn prepare_append(conn: &Connection) -> Result<(), RepositoryError> {
-    if has_rows(conn, "chain_seq IS NOT NULL")? || anchor_recorded(conn)? {
+/// Resumable: the state row records the last row chained, so a process that
+/// stops halfway, or another process that finds the backfill pending, goes on
+/// from there. The head is read again under the lock of every batch, which is
+/// what keeps the chain continuous when several processes take turns.
+pub(crate) fn finish_backfill(connection: &Connection) -> Result<(), RepositoryError> {
+    if !backfill_pending(connection)? {
         return Ok(());
     }
 
-    if has_rows(conn, "chain_seq IS NULL")? {
-        backfill_unchained(conn)?;
+    while retry_while_locked(|| backfill_batch(connection))? {
+        std::thread::sleep(BACKFILL_PAUSE);
     }
 
     Ok(())
 }
 
+/// Chains one batch. Returns whether more rows wait.
+fn backfill_batch(connection: &Connection) -> Result<bool, RepositoryError> {
+    let transaction =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+
+    let state: Option<(i64, i64)> = transaction
+        .query_row(
+            "SELECT through_id, cursor_id FROM aud_audit_chain_backfill WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let Some((through_id, cursor_id)) = state else {
+        return Ok(false);
+    };
+
+    let head = read_head(&transaction)?;
+    let mut previous_hash = decode_hash(&head.hash)?;
+    let mut sequence = head.seq;
+    let mut sealed: Vec<(i64, i64, String, String)> = Vec::with_capacity(BACKFILL_BATCH);
+
+    {
+        let select = format!(
+            "SELECT {} FROM aud_audit_events
+             WHERE id > ?1 AND id <= ?2 AND chain_seq IS NULL ORDER BY id LIMIT {BACKFILL_BATCH}",
+            hashed_select_list()
+        );
+        let mut statement = transaction.prepare_cached(&select)?;
+        let mut rows = statement.query([cursor_id, through_id])?;
+
+        while let Some(row) = rows.next()? {
+            sequence += 1;
+
+            let digest = digest_row(&previous_hash, sequence, row)?;
+            sealed.push((
+                row.get(0)?,
+                sequence,
+                hex::encode(&previous_hash),
+                hex::encode(&digest),
+            ));
+
+            previous_hash = digest;
+        }
+    }
+
+    {
+        let mut update = transaction.prepare_cached(
+            "UPDATE aud_audit_events SET chain_seq = ?1, prev_hash = ?2, row_hash = ?3
+             WHERE id = ?4",
+        )?;
+
+        for (row_id, row_sequence, previous_hex, hash_hex) in &sealed {
+            update.execute(rusqlite::params![
+                row_sequence,
+                previous_hex,
+                hash_hex,
+                row_id
+            ])?;
+        }
+    }
+
+    let finished = sealed.len() < BACKFILL_BATCH;
+
+    match sealed.last() {
+        Some((last_id, ..)) if !finished => {
+            transaction.execute(
+                "UPDATE aud_audit_chain_backfill SET cursor_id = ?1 WHERE id = 1",
+                [last_id],
+            )?;
+        }
+        _ => {
+            transaction.execute("DELETE FROM aud_audit_chain_backfill", [])?;
+        }
+    }
+
+    transaction.commit()?;
+
+    Ok(!finished)
+}
+
 /// Deletes the oldest chained rows whose timestamp is before `cutoff_ms`,
 /// at most `limit` of them, and moves the anchor to the last one deleted.
+/// Call [`finish_backfill`] before the transaction that runs it.
 ///
 /// Only a prefix of the chain is deleted: the scan stops at the first row
 /// that is not old enough, even when a later row carries an older timestamp.
@@ -378,8 +434,6 @@ pub(crate) fn purge_prefix(
     cutoff_ms: i64,
     limit: usize,
 ) -> Result<i64, RepositoryError> {
-    prepare_append(conn)?;
-
     let mut last_purged: Option<ChainHead> = None;
 
     {
@@ -421,8 +475,6 @@ pub(crate) fn purge_prefix(
 /// Deletes every row and moves the anchor to the head, so the chain goes on
 /// from where it was. Does nothing when the log is empty.
 pub(crate) fn clear_chain(conn: &Connection) -> Result<(), RepositoryError> {
-    prepare_append(conn)?;
-
     let head = read_head(conn)?;
     let deleted = conn.execute("DELETE FROM aud_audit_events", [])? as i64;
 

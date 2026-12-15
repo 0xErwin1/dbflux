@@ -466,6 +466,42 @@ fn clear_keeps_the_chain_going() {
 }
 
 #[test]
+fn verification_reports_a_backfill_in_progress_instead_of_a_break() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("audit.db");
+
+    {
+        let connection = rusqlite::Connection::open(&path).expect("legacy database");
+        connection
+            .execute_batch(
+                "CREATE TABLE aud_audit_events (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id TEXT NOT NULL,
+                     tool_id TEXT NOT NULL, decision TEXT NOT NULL,
+                     reason TEXT, profile_id TEXT, classification TEXT, duration_ms INTEGER,
+                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     created_at_epoch_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO aud_audit_events (actor_id, tool_id, decision, created_at_epoch_ms)
+                     VALUES ('old-1', 't', 'allow', 1), ('old-2', 't', 'allow', 2);",
+            )
+            .expect("legacy schema");
+    }
+
+    let repo = AuditRepository::open_at(&path).expect("open reconciles the schema");
+
+    let connection = rusqlite::Connection::open(&path).expect("second connection");
+    super::seal_row(&connection, 1).expect("the first legacy row is chained");
+
+    assert!(
+        matches!(
+            repo.verify_chain(None),
+            Err(ChainVerifyError::BackfillInProgress)
+        ),
+        "half-chained legacy rows are not a break"
+    );
+}
+
+#[test]
 fn the_first_append_chains_rows_that_predate_the_chain() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("legacy.db");
