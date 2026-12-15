@@ -9,8 +9,11 @@
 //!
 //! Delivery is best-effort, by design: the channel attempts every row within
 //! [`AUDIT_WRITE_BOUND`] and logs the ones it cannot write, but an action's
-//! outcome is reported to the operator whether or not its row landed, and a
-//! write that times out may still commit a moment later. The runtime's own
+//! outcome is reported to the operator whether or not its row landed. The
+//! storage layer gives up on a locked database after [`AUDIT_WRITE_DEADLINE`],
+//! before the bound, so a write held up by a locked database does not commit after
+//! the bound passed; one held up before it reached the database still might.
+//! The runtime's own
 //! approval and rejection rows are the exception — they are part of the
 //! decision itself, not this channel's accounting.
 //!
@@ -35,10 +38,14 @@ pub(crate) const REFUSAL_AUDIT_ROWS_PER_WINDOW: usize = 5;
 /// How long an allowance lasts.
 pub(crate) const REFUSAL_AUDIT_WINDOW: Duration = Duration::from_secs(60);
 
-/// How long the operator channel waits for one audit row to be written: the
-/// storage layer's own busy timeout is five seconds, so a row that can be
-/// written resolves within this bound.
+/// How long the operator channel waits for one audit row to be written.
 pub(crate) const AUDIT_WRITE_BOUND: Duration = Duration::from_secs(6);
+
+/// How long the storage layer retries a locked database for one audit row. It
+/// is shorter than [`AUDIT_WRITE_BOUND`], so a row is either committed before
+/// the bound or abandoned before it: a copy, approval or unlock reported as
+/// not done never gets its row afterwards.
+pub(crate) const AUDIT_WRITE_DEADLINE: Duration = Duration::from_secs(4);
 
 /// The actor id an operator's kernel-attested uid becomes in the audit trail.
 pub(crate) fn operator_actor(uid: u32) -> String {
@@ -49,7 +56,7 @@ pub(crate) fn operator_actor(uid: u32) -> String {
 /// bounded (C11).
 ///
 /// `record` reaches a blocking mutex and a SQLite `INSERT`, which under
-/// contention waits out the storage layer's busy timeout; inline it would
+/// contention waits for the lock up to [`AUDIT_WRITE_DEADLINE`]; inline it would
 /// block the executor thread the accept loop and the connection tasks share.
 /// The bound covers acquiring the runtime's read lock and the write itself, so
 /// a stalled runtime writer cannot hold a caller past it. A row that cannot
@@ -83,7 +90,11 @@ async fn write_bounded(state: &ServerState, event: EventRecord) -> Result<(), St
     let written = tokio::time::timeout(AUDIT_WRITE_BOUND, async {
         let sink: Arc<dyn EventSink> = {
             let runtime = state.runtime.read().await;
-            Arc::new(runtime.audit_service().clone())
+            Arc::new(
+                runtime
+                    .audit_service()
+                    .with_write_deadline(AUDIT_WRITE_DEADLINE),
+            )
         };
         tokio::task::spawn_blocking(move || sink.record(event)).await
     })

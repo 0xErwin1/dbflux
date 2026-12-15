@@ -7,11 +7,15 @@ pub mod store;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use dbflux_core::observability::{
     EventActorType, EventRecord, EventSink as CoreEventSink, EventSinkError, EventSourceId,
 };
 use dbflux_storage::error::RepositoryError;
+pub use dbflux_storage::{
+    ChainBreak, ChainBreakKind, ChainHead, ChainVerification, ChainVerifyError, GENESIS_HASH,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -203,6 +207,16 @@ impl AuditService {
         Ok(Self::new(SqliteAuditStore::new(path)?))
     }
 
+    /// A handle to the same service whose writes give up on a locked database
+    /// after `deadline`, so a caller that bounds a write by a longer time of
+    /// its own never finds the row committed after it gave up.
+    pub fn with_write_deadline(&self, deadline: Duration) -> Self {
+        Self {
+            store: self.store.with_write_deadline(deadline),
+            ..self.clone()
+        }
+    }
+
     /// Sets whether sensitive values should be redacted.
     pub fn set_redact_sensitive(&self, redact: bool) {
         self.redact_sensitive.store(redact, Ordering::SeqCst);
@@ -307,8 +321,46 @@ impl AuditService {
         filter: &AuditQueryFilter,
         format: AuditExportFormat,
     ) -> Result<String, AuditError> {
-        let events = self.query_extended(filter)?;
-        export::export_extended(&events, format).map_err(AuditError::from)
+        let mut events = self.store.query_chained(filter)?;
+        events.reverse();
+
+        export::export_extended_chained(&events, format).map_err(AuditError::from)
+    }
+
+    /// The head of the audit hash chain: the sequence number and hash of the
+    /// newest row (the purge anchor when no row is left).
+    ///
+    /// Copy it somewhere the database's writer cannot reach — a ticket, an
+    /// object store, a signed log — and pass it to
+    /// [`AuditService::verify_chain`] later: it is the only way to detect
+    /// that the newest rows were deleted. In a complete `export_extended` (no
+    /// filter, limit or pagination) the row with the greatest `chain_seq`
+    /// carries the same values; a partial export can leave out the newest
+    /// rows, and the newest timestamp does not identify the head, so prefer
+    /// this method.
+    pub fn chain_head(&self) -> Result<ChainHead, AuditError> {
+        self.store.chain_head()
+    }
+
+    /// Verifies the hash chain over `aud_audit_events`.
+    ///
+    /// Returns the verified range (`anchor` to `head`, with the rows it
+    /// covered) or the first broken sequence number and why: an edited,
+    /// missing, reordered or inserted row. Without `expected_head` a truncated
+    /// tail is indistinguishable from a log that never had those rows.
+    /// Hash-chaining does not stop someone who can write the database from
+    /// recomputing the whole chain. An `expected_head` kept outside the
+    /// database detects changes to the rows up to that head, as long as the
+    /// head can still be compared (it was not purged); it says nothing about
+    /// rows appended after it was recorded.
+    ///
+    /// The `dbflux-server` command that runs this verification is a
+    /// follow-up; until then call it from code or a test.
+    pub fn verify_chain(
+        &self,
+        expected_head: Option<&ChainHead>,
+    ) -> Result<ChainVerification, ChainVerifyError> {
+        self.store.verify_chain(expected_head)
     }
 
     /// Records an audit event using the extended schema.
@@ -355,9 +407,13 @@ impl AuditService {
     ///
     /// # Errors
     ///
-    /// Returns `EventSinkError::MissingRequiredField` if a required field is absent.
+    /// Returns `EventSinkError::MissingRequiredField` if a required field is absent,
+    /// and a validation error for the actions reserved for the purge and clear
+    /// anchor events (`system_audit_purge`, `system_audit_clear`).
     pub fn validate_event(event: &EventRecord) -> Result<(), AuditError> {
         use dbflux_core::observability::types::{EventActorType, EventCategory};
+
+        dbflux_storage::repositories::audit::refuse_reserved_action(Some(event.action.as_str()))?;
 
         // Universal required fields
         if !Self::has_required_text(Some(event.action.as_str())) {
@@ -677,6 +733,12 @@ impl AuditService {
     }
 
     /// Purges old audit events based on retention policy.
+    ///
+    /// Only the oldest prefix of the hash chain is deleted: the purge stops at
+    /// the first row that is newer than the cutoff. The chain anchor moves to
+    /// the last deleted row in the same transaction, so
+    /// [`AuditService::verify_chain`] keeps passing and starts from the purge
+    /// boundary.
     ///
     /// ## Arguments
     ///

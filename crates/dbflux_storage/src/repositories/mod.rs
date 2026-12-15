@@ -5,6 +5,7 @@
 
 pub mod app_meta;
 pub mod audit;
+pub mod audit_chain;
 pub mod audit_settings;
 pub mod saved_filters;
 pub mod traits;

@@ -16,7 +16,10 @@ pub use bootstrap::{SharedRepositories, StorageRuntime};
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{
     AppendAuditEvent, AppendAuditEventExtended, AuditAggregateParams, AuditEventDto,
-    AuditGroupColumn, AuditQueryFilter, AuditRepository,
+    AuditGroupColumn, AuditQueryFilter, AuditRepository, ChainedAuditEventDto,
+};
+pub use repositories::audit_chain::{
+    ChainBreak, ChainBreakKind, ChainHead, ChainVerification, ChainVerifyError, GENESIS_HASH,
 };
 pub use repositories::qry_saved_document_queries::{
     DOCUMENT_QUERY_FORMAT_VERSION, DocumentQueryRepo, DocumentQueryScope, SavedDocumentQuery,
