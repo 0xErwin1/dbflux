@@ -45,6 +45,7 @@ use dbflux_core::{
     SchemaSnapshot, TableInfo, TableRef, TaskId, TypeDefinition, ViewInfo,
 };
 use dbflux_ui_base::app_state_entity::{AppStateChanged, AppStateEntity};
+use dbflux_ui_base::async_ext::AsyncUpdateResultExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -424,6 +425,10 @@ pub enum SidebarEvent {
 /// Sentinel value for IDs that don't correspond to schema tree nodes
 /// (e.g., UI element IDs like "settings-btn" or "row-0").
 const NODE_KIND_NONE: SchemaNodeKind = SchemaNodeKind::Placeholder;
+
+/// How long the connections search waits after a keystroke before it
+/// rebuilds the tree.
+const CONNECTIONS_SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// Parse a tree item ID string into its typed `SchemaNodeKind`.
 ///
@@ -1110,6 +1115,8 @@ pub struct Sidebar {
     tree_rows: std::rc::Rc<std::cell::RefCell<tree_rows::TreeRows>>,
     connections_search_input: Entity<InputState>,
     connections_search_query: String,
+    /// The pending tree refresh of a connections-search edit.
+    connections_search_debounce: Option<Task<()>>,
     active_tab: SidebarTab,
     scripts_tree_state: Entity<TreeState>,
     scripts_search_input: Entity<InputState>,
@@ -1420,7 +1427,20 @@ impl Sidebar {
             |this, input_state, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
                     this.connections_search_query = input_state.read(cx).value().to_string();
-                    this.refresh_tree(cx);
+                    // Filtering rebuilds the whole tree, so wait for a pause
+                    // in typing; clearing the filter applies at once.
+                    if this.connections_search_query.trim().is_empty() {
+                        this.connections_search_debounce = None;
+                        this.refresh_tree(cx);
+                    } else {
+                        this.connections_search_debounce = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(CONNECTIONS_SEARCH_DEBOUNCE)
+                                .await;
+                            this.update(cx, |this, cx| this.refresh_tree(cx))
+                                .log_if_dropped();
+                        }));
+                    }
                 }
                 InputEvent::Focus => {
                     this.search_input_focused = true;
@@ -1520,6 +1540,7 @@ impl Sidebar {
             tree_rows: Default::default(),
             connections_search_input,
             connections_search_query: String::new(),
+            connections_search_debounce: None,
             active_tab: SidebarTab::Connections,
             scripts_tree_state,
             scripts_search_input,

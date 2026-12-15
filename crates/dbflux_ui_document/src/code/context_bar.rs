@@ -301,7 +301,7 @@ impl CodeDocument {
             }
         });
 
-        self.refresh_statements(cx);
+        self.refresh_statements_if_context_changed(cx);
     }
 
     pub(super) fn current_source_context_spec(
