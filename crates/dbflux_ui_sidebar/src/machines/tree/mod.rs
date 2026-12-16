@@ -52,7 +52,6 @@ pub(crate) fn detail_slices(machine: &MachineRow) -> usize {
 
 const DETAIL_PREFIX: &str = "machine-detail|";
 
-/// The tree item id of a machine row.
 pub(crate) fn machine_item_id(machine_id: &str) -> String {
     SchemaNodeId::Machine {
         machine_id: machine_id.to_string(),
@@ -60,12 +59,10 @@ pub(crate) fn machine_item_id(machine_id: &str) -> String {
     .to_string()
 }
 
-/// The tree item id of slice `slice` of a machine's block.
 pub(crate) fn detail_row_id(machine_id: &str, slice: usize) -> String {
     format!("{DETAIL_PREFIX}{machine_id}|{slice}")
 }
 
-/// The machine and slice of a block entry, or `None` for any other item.
 pub(crate) fn parse_detail_row_id(id: &str) -> Option<(String, usize)> {
     let rest = id.strip_prefix(DETAIL_PREFIX)?;
     let (machine_id, slice) = rest.split_once('|')?;

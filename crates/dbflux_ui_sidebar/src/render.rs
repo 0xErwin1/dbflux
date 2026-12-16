@@ -205,7 +205,7 @@ impl Sidebar {
                     .icon(AppIcon::Link)
                     .icon_size(ShellMetrics::SIDEBAR_FILTER_ICON)
                     .icon_only()
-                    .tab_stop(false)
+                    .tab_stop(true)
                     .on_click(move |_, _, cx| {
                         sidebar_for_link.update(cx, |this, cx| {
                             this.machines

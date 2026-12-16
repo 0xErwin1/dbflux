@@ -174,3 +174,30 @@ fn this_computer_wears_the_laptop_and_a_machine_the_server() {
     assert_eq!(icon(SchemaNodeKind::LocalGroup), Some(AppIcon::Laptop));
     assert_eq!(icon(SchemaNodeKind::Machine), Some(AppIcon::Server));
 }
+
+#[test]
+fn searching_for_a_machine_keeps_its_block_and_drops_the_others() {
+    let items = with_machines(
+        local(),
+        &[
+            row("m1", "vps-agents", None, false),
+            row("m2", "backup-box", None, false),
+        ],
+    );
+
+    let filtered = crate::Sidebar::apply_tree_filter(items, "agents");
+
+    let kept = ids(&filtered);
+    assert_eq!(kept[0], machine_item_id("m1"));
+    assert!(kept[1..].iter().all(|id| is_detail_row_id(id)));
+    assert!(
+        kept[1..]
+            .iter()
+            .all(|id| parse_detail_row_id(id).is_some_and(|(machine, _)| machine == "m1"))
+    );
+    assert_eq!(
+        kept.len(),
+        1 + detail_slices(&row("m1", "vps-agents", None, false))
+    );
+    assert!(filtered[1..].iter().all(|item| item.is_disabled()));
+}
