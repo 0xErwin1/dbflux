@@ -42,6 +42,15 @@ pub enum ServerCommand {
     #[cfg(not(unix))]
     Store,
 
+    /// Register, list or remove the trusted clients the daemon serves agents as.
+    #[cfg(unix)]
+    TrustClient(TrustClientArgs),
+
+    /// Manage the daemon's trusted clients. This platform cannot run it: the
+    /// daemon's identity checks use unix credentials.
+    #[cfg(not(unix))]
+    TrustClient,
+
     /// Run DBFlux as an MCP (Model Context Protocol) server for AI clients.
     #[cfg(feature = "mcp")]
     Mcp(McpArgs),
@@ -79,6 +88,16 @@ impl ServerCommand {
                 );
                 1
             }
+            #[cfg(unix)]
+            Self::TrustClient(arguments) => crate::trust::run(arguments.command),
+            #[cfg(not(unix))]
+            Self::TrustClient => {
+                eprintln!(
+                    "dbflux-server trust-client requires a unix system: the daemon identifies \
+                     agents by their unix credentials"
+                );
+                1
+            }
             #[cfg(feature = "mcp")]
             Self::Mcp(arguments) => crate::run_headless(Command::Mcp(arguments)),
             Self::Query(arguments) => crate::run_headless(Command::Query(arguments)),
@@ -100,6 +119,10 @@ impl ServerCommand {
             Self::Store(_) => None,
             #[cfg(not(unix))]
             Self::Store => None,
+            #[cfg(unix)]
+            Self::TrustClient(_) => None,
+            #[cfg(not(unix))]
+            Self::TrustClient => None,
             #[cfg(feature = "mcp")]
             Self::Mcp(arguments) => Some(Command::Mcp(arguments)),
             Self::Query(arguments) => Some(Command::Query(arguments)),
@@ -244,4 +267,50 @@ pub struct StoreSetArgs {
     /// Path of the store file.
     #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]
     pub store: PathBuf,
+}
+
+/// `dbflux-server trust-client`: the trusted clients in the daemon's `dbflux.db`.
+///
+/// Run it as the `dbflux` user. The daemon serves an agent only when the client
+/// id its uid maps to is registered here (C2').
+#[cfg(unix)]
+#[derive(Debug, Args)]
+pub struct TrustClientArgs {
+    #[command(subcommand)]
+    pub command: TrustClientCommand,
+}
+
+/// One command over the trusted clients.
+#[cfg(unix)]
+#[derive(Debug, Subcommand)]
+pub enum TrustClientCommand {
+    /// Register a client id as a trusted client, or update its name.
+    Add(TrustClientAddArgs),
+
+    /// List the trusted clients: client id, active or inactive, and name.
+    List,
+
+    /// Remove a trusted client.
+    Remove(TrustClientRemoveArgs),
+}
+
+/// Arguments of `dbflux-server trust-client add`.
+#[cfg(unix)]
+#[derive(Debug, Args)]
+pub struct TrustClientAddArgs {
+    /// The client id the daemon derives for the agent: the `client_id` of its
+    /// `[[agents]]` entry in daemon.toml.
+    pub client_id: String,
+
+    /// A display name; defaults to the client id.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+/// Arguments of `dbflux-server trust-client remove`.
+#[cfg(unix)]
+#[derive(Debug, Args)]
+pub struct TrustClientRemoveArgs {
+    /// The client id to remove.
+    pub client_id: String,
 }

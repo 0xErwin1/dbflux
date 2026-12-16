@@ -32,6 +32,11 @@ serde.workspace = true
 # service the daemon's state already owns; `dbflux_audit` is already in the
 # tree through `dbflux_mcp_server`.
 dbflux_audit.workspace = true
+# `trust-client` writes the trusted-client rows through the governance settings
+# repository, the same one the desktop's MCP settings use, and finds the
+# daemon's database with the same path function. Already in the tree through
+# `dbflux_mcp_server`.
+dbflux_storage.workspace = true
 # Audit rows carry their timestamps the way the rest of the daemon's do.
 chrono.workspace = true
 # Session ids and the copied profiles' new ids are UUIDs.
