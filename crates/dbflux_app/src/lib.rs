@@ -14,6 +14,7 @@ pub mod headless;
 pub mod history_manager_sqlite;
 pub mod hook_executor;
 pub mod keymap;
+pub mod machine_links;
 #[cfg(feature = "mcp")]
 pub mod mcp_command;
 pub mod metric_catalog_cache;

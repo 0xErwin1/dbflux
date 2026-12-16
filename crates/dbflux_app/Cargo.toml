@@ -16,6 +16,7 @@ dbflux_core.workspace = true
 dbflux_telemetry = { workspace = true, optional = true }
 dbflux_storage.workspace = true
 dbflux_ssh.workspace = true
+dbflux_machine_link = { path = "../dbflux_machine_link" }
 dbflux_proxy.workspace = true
 dbflux_audit.workspace = true
 dbflux_ipc.workspace = true
@@ -85,6 +86,7 @@ aws = ["dbflux_driver_mongodb?/aws", "dbflux_driver_postgres?/aws", "dbflux_aws"
 mcp = ["dbflux_approval", "dbflux_mcp", "dbflux_mcp_server", "dbflux_policy", "dbflux_core/mcp"]
 
 [dev-dependencies]
+tempfile = "3"
 dbflux_storage = { workspace = true, features = ["test-support"] }
 
 [lints]
