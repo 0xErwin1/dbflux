@@ -557,8 +557,59 @@ for the agent socket and `660 dbflux:dbflux-operator` for the operator socket.
 
 The desktop reaches a daemon's operator socket over SSH. The `dbflux_machine_link`
 crate is the core of that link: the machine records, the pinned host key, the `ssh`
-bridge and one supervised connection per machine. It has no window code; the views
-that show machines in the sidebar come later, from approved designs.
+bridge and one supervised connection per machine. It has no window code; the
+sidebar section and dialogs described in "In the sidebar" below sit on top of it.
+Querying through a link, copying a connection to a machine, unlocking its secrets
+and its approvals are not in the desktop yet.
+
+### In the sidebar
+
+The Connections tab has a **Linked machines** section under the tree. Its **+**
+button, and **Link a machine** in the sidebar's add menu, open the wizard:
+
+1. **Machine**: name, host, port, user, an optional identity file and the operator
+   socket (`/run/dbflux/operator.sock` by default). A field the core refuses is
+   marked with the core's own message. There is no jump host, and no field to edit
+   a machine later: to change one, unlink it and link it again.
+2. **Host key**: DBFlux asks the server for its `ssh-ed25519` key without
+   credentials and shows the fingerprint. Read the fingerprint on the server's
+   console (`ssh-keygen -lf` on its host key file), type it into the field and
+   choose **Pin host key and link**. A fingerprint that differs, or is not a
+   `SHA256:` fingerprint, writes nothing and the key is asked for again.
+
+The machine is saved when the host key is requested, because the enrollment starts
+from a stored record, and removed again by Back, Cancel, Esc and a failed scan, so
+a dialog that ends without a pin leaves no record. A machine that is saved without
+a pin (the app closed in between) shows as *not enrolled*, with **Enroll** to open
+the host key step.
+
+Every enrolled machine connects when the app starts, and each row shows what its
+link reports:
+
+| Row | Link state | Offers |
+|---|---|---|
+| not enrolled | no pin | Enroll, Unlink |
+| connecting, attempt N | connecting | menu: Disconnect, Unlink |
+| connected, `vX.Y.Z` | connected | menu: Disconnect, Unlink |
+| disconnected | link closed | Connect, Unlink |
+| unreachable | unreachable, with the reason and `attempt N · retry in S s` | Unlink; menu: Connect (restarts the backoff) |
+| host key changed | pin mismatch, host key refused | Details, Unlink |
+| no ed25519 key | the server offers no Ed25519 host key | Unlink |
+| keyring locked | the OS keyring is unavailable | Check again, Unlink |
+| pin altered | pin file and keyring copy disagree | Details, Unlink |
+| pin file unsafe | the pin file is not private, unreadable, malformed or disagrees with the record | Check again, Unlink |
+
+Red states (host key changed, no ed25519 key, pin altered) mean the key or the pin
+may be hostile; amber states mean DBFlux could not check. **Details** opens a
+dialog with no retry and no override: the link stays stopped until the machine is
+unlinked. There is no retry button on an unreachable machine because the retry is
+already scheduled.
+
+**Unlink machine…** asks first. It removes the record, the pinned host key and its
+keyring copy; the connections, secrets and audit on the machine are not touched.
+If the pin file or the record cannot be removed the machine stays linked and the
+dialog shows the error and offers **Try again**. Linking the machine again is a new
+enrollment, which is also how a changed server key is accepted.
 
 ### Machine records
 
@@ -676,7 +727,7 @@ answered after it; the probe then waits until it is answered, its own request ti
 passes, or the connection ends. The interval must stay below the daemon's
 `idle_timeout_seconds`. A daemon with a shorter timeout needs `MachineLinks` built with
 `LinkConfig::for_daemon_idle_timeout`. `MachineLinks::production` uses the 5-minute
-default; wiring it into the desktop comes with the linked-machines views.
+default, and the desktop uses it.
 Once a request has been sent, a reply that does not arrive within 5 minutes fails it
 with a timeout while the connection stays open; time spent waiting to send the
 request is not part of those 5 minutes. The server is not told to cancel it, so it may still run, and
