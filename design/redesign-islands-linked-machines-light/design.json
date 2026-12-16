@@ -1,19 +1,19 @@
 {
   "title": "DBFlux redesign: Linked machines · light",
-  "brief": "Headless VPS server, T8: a group per linked machine in the sidebar with connected/unreachable/locked states, the enrollment and host-key flow, copying a connection to a machine, the unlock prompt and the approvals a machine's agents raise. Every state is shown after the security design (C7, C9', C10, C11).",
+  "brief": "Headless VPS server, T8: a group per linked machine in the sidebar with connected/unreachable/locked states, the enrollment and host-key flow, copying a connection to a machine, the unlock prompt and the approvals a machine's agents raise. Every state is shown after the security design (C7, C9', C10, C11). Aligned with the dbflux_machine_link states (T7): connecting, connected, unreachable with backoff, pin problems, not enrolled and disconnected; enrollment confirms by typing the fingerprint back.",
   "feature": "odd/tasks/headless-server.md",
   "artboards": [
     {
       "file": "01-isl-machines-sidebar.html",
       "title": "Sidebar with linked machines and a remote query in the editor",
-      "tradeoff": "Machine state lives in the tree, so it is visible without opening anything; an unreachable or locked machine takes four rows and pushes local connections down.",
+      "tradeoff": "Machine state lives in the tree, so it is visible without opening anything; an unreachable or locked machine takes four rows and pushes local connections down. The machine row shows the server version, not a latency, because the link reports none.",
       "width": 1920,
       "height": 1040
     },
     {
       "file": "02-isl-link-machine.html",
-      "title": "Link a machine: details, host key, mismatch",
-      "tradeoff": "Two steps and a fingerprint read from the host console before the link exists: slower to enroll, and the only way to pin a key without trusting the channel.",
+      "title": "Link a machine: details, fingerprint confirmation, host key changed",
+      "tradeoff": "Two steps and a fingerprint typed back from the server console before the link exists: slower to enroll than a checkbox, and the only way to pin a key without trusting the channel. No jump host: the link uses ProxyJump=none.",
       "width": 1360,
       "height": 1340
     },
@@ -37,6 +37,27 @@
       "tradeoff": "The existing approvals view with the machine and the agent user named per item; one shared queue keeps it familiar, so a busy machine can bury another machine's calls.",
       "width": 1920,
       "height": 1040
+    },
+    {
+      "file": "06-isl-link-states.html",
+      "title": "Every link state in the sidebar",
+      "tradeoff": "All thirteen states on one board, with the link's own messages; it is long, and the retry is shown as a countdown in the text rather than a button because the link already schedules it.",
+      "width": 1920,
+      "height": 1830
+    },
+    {
+      "file": "07-isl-enrollment-states.html",
+      "title": "Host key enrollment states and failures",
+      "tradeoff": "Every way the host key step ends without a pin, each stating that nothing was written; thorough but dense, and the failures are shown as one banner shape instead of per-error layouts.",
+      "width": 1360,
+      "height": 2200
+    },
+    {
+      "file": "08-isl-unlink-machine.html",
+      "title": "Machine menu and unlinking",
+      "tradeoff": "A menu that changes with the machine's state and an explicit confirmation before the pin and record are removed; one extra click to unlink, in exchange for a pin that cannot be dropped by accident.",
+      "width": 1360,
+      "height": 830
     }
   ]
 }
