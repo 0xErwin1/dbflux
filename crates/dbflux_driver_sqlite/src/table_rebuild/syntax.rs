@@ -1144,59 +1144,86 @@ fn parse_numeric_default(cursor: &mut Cursor<'_>) -> Result<(), String> {
 }
 
 fn validate_default_atom(value: &str) -> Result<(), String> {
-    let not_a_literal = || {
-        format!(
-            "a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"
-        )
-    };
     let tokens = tokenize(value)?;
     let mut cursor = Cursor::new(value, &tokens);
-    let wrapper_count = consume_open_wrappers(&mut cursor);
-    if let Err(error) = parse_one_default_atom(&mut cursor) {
-        return Err(if starts_like_literal(value, &tokens) {
-            error
+    let outcome = parse_default_atom(&mut cursor).and_then(|()| {
+        if cursor.is_finished() {
+            Ok(())
         } else {
-            not_a_literal()
-        });
+            Err("DEFAULT must contain exactly one bounded atom".to_string())
+        }
+    });
+    match outcome {
+        Err(_) if is_default_expression(value, &tokens) => Err(format!(
+            "a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"
+        )),
+        outcome => outcome,
     }
-    for _ in 0..wrapper_count {
-        cursor.punctuation(')').map_err(|_| not_a_literal())?;
-    }
-    if !cursor.is_finished() {
-        return Err(not_a_literal());
-    }
-    Ok(())
 }
 
-fn starts_like_literal(source: &str, tokens: &[Token]) -> bool {
-    let Some(first) = tokens.iter().find(|token| !token.symbol('(')) else {
-        return true;
-    };
-    match first.kind {
-        TokenKind::String => true,
-        TokenKind::Symbol('+') | TokenKind::Symbol('-') | TokenKind::Symbol('.') => true,
-        TokenKind::Word => {
-            let word = first.text(source);
-            word.starts_with(|c: char| c.is_ascii_digit())
-                || [
-                    "NULL",
-                    "TRUE",
-                    "FALSE",
-                    "CURRENT_TIME",
-                    "CURRENT_DATE",
-                    "CURRENT_TIMESTAMP",
-                ]
-                .iter()
-                .any(|keyword| word.eq_ignore_ascii_case(keyword))
-                || (word.eq_ignore_ascii_case("X")
-                    && tokens
-                        .iter()
-                        .skip_while(|token| token.symbol('('))
-                        .nth(1)
-                        .is_some_and(|next| next.kind == TokenKind::String))
+/// Whether a rejected DEFAULT value is an expression rather than a malformed
+/// literal: it uses an operator, calls a function, or names a bare word.
+fn is_default_expression(source: &str, tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        let previous = index.checked_sub(1).and_then(|index| tokens.get(index));
+        let next = tokens.get(index + 1);
+        match token.kind {
+            TokenKind::Operator => true,
+            TokenKind::Symbol('+' | '-') => {
+                let leading = previous.is_none_or(|previous| previous.symbol('('));
+                if leading {
+                    next.is_some_and(|next| {
+                        next.symbol('(') || is_non_literal_word(source, tokens, index + 1)
+                    })
+                } else {
+                    !is_exponent_sign(source, tokens, index)
+                }
+            }
+            TokenKind::Word => {
+                next.is_some_and(|next| next.symbol('('))
+                    || is_non_literal_word(source, tokens, index)
+            }
+            _ => false,
         }
-        _ => false,
+    })
+}
+
+/// An unquoted word that is neither a literal keyword, a blob prefix, nor the
+/// tail of a numeric literal.
+fn is_non_literal_word(source: &str, tokens: &[Token], index: usize) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    if token.kind != TokenKind::Word {
+        return false;
     }
+    let text = token.text(source);
+    !(text.starts_with(|c: char| c.is_ascii_digit())
+        || [
+            "NULL",
+            "TRUE",
+            "FALSE",
+            "CURRENT_TIME",
+            "CURRENT_DATE",
+            "CURRENT_TIMESTAMP",
+        ]
+        .iter()
+        .any(|keyword| text.eq_ignore_ascii_case(keyword))
+        || is_blob_prefix(source, token, tokens.get(index + 1))
+        || is_glued_to_number(source, tokens, index))
+}
+
+/// The sign of `1e+5`: glued to a lone `e` that is glued to a number.
+fn is_exponent_sign(source: &str, tokens: &[Token], index: usize) -> bool {
+    let Some(sign) = tokens.get(index) else {
+        return false;
+    };
+    let Some(exponent) = index.checked_sub(1).and_then(|index| tokens.get(index)) else {
+        return false;
+    };
+    exponent.span.end == sign.span.start
+        && exponent.text(source).eq_ignore_ascii_case("e")
+        && is_glued_to_number(source, tokens, index - 1)
 }
 
 fn parse_references(cursor: &mut Cursor<'_>) -> Result<ForeignKeyFacts, String> {
@@ -1826,6 +1853,123 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_keeps_specific_messages_for_malformed_default_literals() {
+        let parsed =
+            parse_create_table("CREATE TABLE t (id INTEGER, d INTEGER DEFAULT 1)").expect("parse");
+        let expression_message = |value: &str| {
+            format!(
+                "a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"
+            )
+        };
+        let mut cases: Vec<(&str, String)> = Vec::new();
+        for value in [
+            "(1 + 2)",
+            "abs(-1)",
+            "random()",
+            "x",
+            "(x)",
+            "e5",
+            "CAST(1 AS TEXT)",
+            "date('now')",
+            "(abs(1))",
+            "1 + 2",
+            "'a' || 'b'",
+            "(7) + 1",
+            "true + 1",
+            "-x",
+            "-(1)",
+        ] {
+            cases.push((value, expression_message(value)));
+        }
+        for (messages, values) in [
+            (
+                "DEFAULT must use a bounded literal atom",
+                &["\"\"", "\"x\""][..],
+            ),
+            (
+                "DEFAULT must contain exactly one bounded atom",
+                &[
+                    "0x1F",
+                    "0X1f",
+                    "-0x10",
+                    "0x",
+                    "0x1G",
+                    "1.2.3",
+                    "1x",
+                    "7)",
+                    "7 7",
+                    "NULL NULL",
+                    "'a' 'b'",
+                    "(1)(2)",
+                ][..],
+            ),
+            ("expected punctuation )", &["(7", "((7)"][..]),
+            (
+                "blob DEFAULT requires an even number of hexadecimal digits",
+                &["X'0'", "X'ZZ'"][..],
+            ),
+            ("DEFAULT exponent requires digits", &["1e", "1e+"][..]),
+            (
+                "DEFAULT numeric literal requires digits",
+                &["-", ".", "+", "(-)"][..],
+            ),
+            ("DEFAULT requires an atom", &["", " "][..]),
+            ("unterminated quoted token", &["'unterminated", "X'0A"][..]),
+            (
+                "comments are outside the bounded rebuild grammar",
+                &["--1", "7 -- c", "7 /* c */"][..],
+            ),
+        ] {
+            for value in values {
+                cases.push((value, messages.to_string()));
+            }
+        }
+        for (value, expected) in cases {
+            let error = parsed
+                .rewrite(&[ColumnChange {
+                    name: "d".into(),
+                    new_type: None,
+                    nullable: None,
+                    default: Some(DefaultChange::Set(value.into())),
+                }])
+                .expect_err("invalid default");
+            assert_eq!(error, expected, "value {value:?}");
+        }
+        for literal in [
+            "7",
+            "-1.5",
+            "(7)",
+            "((7))",
+            "(NULL)",
+            "- 1",
+            "(+ 2)",
+            "X''",
+            "1.",
+            "'it''s'",
+            "X'0A'",
+            "NULL",
+            "TRUE",
+            "CURRENT_TIMESTAMP",
+            "1e5",
+            "1e+5",
+            "-.5",
+            "0",
+        ] {
+            assert!(
+                parsed
+                    .rewrite(&[ColumnChange {
+                        name: "d".into(),
+                        new_type: None,
+                        nullable: None,
+                        default: Some(DefaultChange::Set(literal.into())),
+                    }])
+                    .is_ok(),
+                "{literal} must stay accepted"
+            );
+        }
+    }
+
+    #[test]
     fn expression_keywords_cannot_name_a_column_that_a_check_resolves() {
         let connection = rusqlite::Connection::open_in_memory().expect("in-memory database");
         for keyword in super::EXPRESSION_KEYWORDS {
@@ -1857,48 +2001,6 @@ mod tests {
         assert_eq!(identifiers("x < y"), ["x", "y"]);
         assert_eq!(identifiers("start < end"), ["start", "end"]);
         assert_eq!(identifiers("x 'a'"), ["x"]);
-    }
-
-    #[test]
-    fn rewrite_keeps_specific_messages_for_malformed_default_literals() {
-        let parsed =
-            parse_create_table("CREATE TABLE t (id INTEGER, d INTEGER DEFAULT 1)").expect("parse");
-        let expression_message = |value: &str| {
-            format!(
-                "a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"
-            )
-        };
-        let mut cases = vec![
-            (
-                "X'0'",
-                "blob DEFAULT requires an even number of hexadecimal digits".to_string(),
-            ),
-            ("1e", "DEFAULT exponent requires digits".to_string()),
-            ("-", "DEFAULT numeric literal requires digits".to_string()),
-            ("", "DEFAULT requires an atom".to_string()),
-        ];
-        for expression in [
-            "(1 + 2)",
-            "abs(-1)",
-            "random()",
-            "1 + 2",
-            "'a' || 'b'",
-            "x",
-            "(1)(2)",
-        ] {
-            cases.push((expression, expression_message(expression)));
-        }
-        for (value, expected) in cases {
-            let error = parsed
-                .rewrite(&[ColumnChange {
-                    name: "d".into(),
-                    new_type: None,
-                    nullable: None,
-                    default: Some(DefaultChange::Set(value.into())),
-                }])
-                .expect_err("invalid default");
-            assert_eq!(error, expected, "value {value:?}");
-        }
     }
 
     #[test]
