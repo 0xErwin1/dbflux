@@ -56,7 +56,10 @@ use gpui_component::tree::{Tree, TreeItem, TreeState, tree};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-pub use machines::{LinkMachineClosed, LinkMachineDialog, MachinesPanel, MachinesPanelEvent};
+pub use machines::{
+    LinkMachineClosed, LinkMachineDialog, MachinesPanel, MachinesPanelEvent, PinProblemClosed,
+    PinProblemDialog, UnlinkMachineClosed, UnlinkMachineDialog,
+};
 pub use root_sections::{RootSectionActionConfirm, RootSectionActionRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
