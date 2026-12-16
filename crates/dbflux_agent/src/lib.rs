@@ -45,6 +45,7 @@
 #![cfg(unix)]
 
 mod args;
+mod hardening;
 mod verify;
 
 use std::io::{self, Read, Write};
@@ -53,8 +54,9 @@ use std::path::PathBuf;
 
 use args::{HELP, Invocation, Options, parse};
 
-/// The socket the daemon serves agents on. `--socket` overrides it for
-/// development only; the forced command passes no argument at all.
+/// The socket the daemon serves agents on. An agent's forced command passes no
+/// argument and uses this path; the operator's passes `--socket` with the
+/// operator socket's path.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/dbflux/agent.sock";
 
 /// How much of the daemon's stream is copied to stdout in one write. Small
@@ -105,6 +107,15 @@ fn print_on_stdout(text: &str) -> u8 {
 /// Connects to the daemon, verifies who it is, and copies until either side
 /// closes.
 fn forward(options: &Options) -> u8 {
+    // Before the first byte: the operator's passphrase passes through this
+    // process (C11), so a process that cannot be made undumpable does not run.
+    if let Err(error) = hardening::forbid_memory_dumps() {
+        eprintln!(
+            "dbflux-agent: cannot disable core dumps and memory reads for this process: {error}"
+        );
+        return EXIT_REFUSED;
+    }
+
     let stream = match connect_verified(options) {
         Ok(stream) => stream,
         Err(error) => {

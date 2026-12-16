@@ -17,9 +17,9 @@ name = "dbflux-agent"
 path = "src/main.rs"
 
 [dependencies]
-# Tokio is the whole dependency tree on purpose. This binary runs inside an
-# agent's login account and must not link storage, a driver, governance or the
-# desktop stack; `scripts/lint.py agent-deps` fails when a `dbflux_*` crate, an
+# Tokio, and the libc it already links, are the whole dependency tree on
+# purpose. This binary runs inside an agent's login account and must not link
+# storage, a driver, governance or the desktop stack; `scripts/lint.py agent-deps` fails when a `dbflux_*` crate, an
 # embedded engine or a GUI crate reaches it. The four features are what an
 # async connect plus a two-way copy needs.
 tokio = { version = "1", default-features = false, features = [
@@ -28,11 +28,9 @@ tokio = { version = "1", default-features = false, features = [
     "net",
     "macros",
 ] }
-
-[dev-dependencies]
-# Test-only: the forwarder's refusals include a FIFO at the socket path, and
-# creating one needs `mkfifo`. The shipped binary still links tokio and nothing
-# else, which `scripts/lint.py agent-deps` checks on the normal dependency tree.
+# `prctl(PR_SET_DUMPABLE)` and `setrlimit(RLIMIT_CORE)` keep the operator's
+# passphrase out of a core file (C11). Tokio already links it through mio, so the
+# tree gains no package; the tests also use it to create a FIFO.
 libc = "0.2"
 
 [lints]
