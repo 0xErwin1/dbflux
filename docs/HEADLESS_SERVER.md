@@ -564,8 +564,9 @@ and its approvals are not in the desktop yet.
 
 ### In the sidebar
 
-The Connections tab has a **Linked machines** section under the tree. Its **+**
-button, and **Link a machine** in the sidebar's add menu, open the wizard:
+Once a machine is linked, the Connections tree shows your local connections under a
+**This computer** group and each machine as a row below it, with the state its link
+reports. **Link a machine** in the sidebar's add menu opens the wizard:
 
 1. **Machine**: name, host, port, user, an optional identity file and the operator
    socket (`/run/dbflux/operator.sock` by default). A field the core refuses is
@@ -577,14 +578,16 @@ button, and **Link a machine** in the sidebar's add menu, open the wizard:
    choose **Pin host key and link**. A fingerprint that differs, or is not a
    `SHA256:` fingerprint, writes nothing and the key is asked for again.
 
-The machine is saved when the host key is requested, because the enrollment starts
-from a stored record, and removed again by Back, Cancel, Esc and a failed scan, so
-a dialog that ends without a pin leaves no record. A machine that is saved without
-a pin (the app closed in between) shows as *not enrolled*, with **Enroll** to open
-the host key step.
+Nothing is stored until the pin is: the record is saved in the same step as the pin
+and its keyring copy, so Back, Cancel, Esc, a failed scan and a wrong fingerprint
+leave nothing behind. A machine whose record exists without a pin (one linked by an
+earlier build) shows as *not enrolled*, with **Enroll** to open the host key step.
 
 Every enrolled machine connects when the app starts, and each row shows what its
-link reports:
+link reports. A row that has something to say or a button to offer carries a block
+under it; the same actions are in the row's menu (right click, the **⋯** button
+or `m`), which is how the keyboard reaches them, and Enter runs the action the state
+asks for:
 
 | Row | Link state | Offers |
 |---|---|---|
