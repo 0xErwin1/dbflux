@@ -15,6 +15,10 @@ fn machine(identity_file: Option<&str>, port: u16) -> MachineRecord {
     .expect("valid machine")
 }
 
+fn build(machine: &MachineRecord, pin_file: &Path) -> Vec<OsString> {
+    ssh_argv(machine, pin_file).expect("safe paths")
+}
+
 fn as_strings(argv: &[OsString]) -> Vec<String> {
     argv.iter()
         .map(|argument| argument.to_string_lossy().into_owned())
@@ -28,7 +32,7 @@ fn has_option(argv: &[String], option: &str) -> bool {
 
 #[test]
 fn the_argv_is_exactly_the_hardened_command_line() {
-    let argv = ssh_argv(
+    let argv = build(
         &machine(None, 22),
         Path::new("/data/machine-link/pins/m.known_hosts"),
     );
@@ -86,7 +90,7 @@ fn the_argv_is_exactly_the_hardened_command_line() {
         "-o",
         "LogLevel=ERROR",
         "-o",
-        "UserKnownHostsFile=/data/machine-link/pins/m.known_hosts",
+        "UserKnownHostsFile=\"/data/machine-link/pins/m.known_hosts\"",
         "-o",
         "HostName=vps.example.com",
         "-o",
@@ -95,17 +99,17 @@ fn the_argv_is_exactly_the_hardened_command_line() {
         "User=operator",
         "--",
         "vps.example.com",
-        "dbflux-operator --socket /run/dbflux/operator.sock",
+        "dbflux-agent --socket /run/dbflux/operator.sock",
     ];
     assert_eq!(as_strings(&argv), expected);
 }
 
 #[test]
 fn every_option_c7_lists_is_set_explicitly() {
-    let argv = as_strings(&ssh_argv(&machine(None, 22), Path::new("/pin")));
+    let argv = as_strings(&build(&machine(None, 22), Path::new("/pin")));
 
     for option in [
-        "UserKnownHostsFile=/pin",
+        "UserKnownHostsFile=\"/pin\"",
         "GlobalKnownHostsFile=/dev/null",
         "KnownHostsCommand=none",
         "StrictHostKeyChecking=yes",
@@ -129,7 +133,7 @@ fn every_option_c7_lists_is_set_explicitly() {
 
 #[test]
 fn no_jump_host_is_ever_configured() {
-    let argv = as_strings(&ssh_argv(&machine(None, 22), Path::new("/pin")));
+    let argv = as_strings(&build(&machine(None, 22), Path::new("/pin")));
 
     assert!(has_option(&argv, "ProxyJump=none"));
     assert!(!argv.iter().any(|argument| argument == "-J"));
@@ -137,7 +141,7 @@ fn no_jump_host_is_ever_configured() {
 
 #[test]
 fn a_non_default_port_and_an_identity_file_come_from_the_record() {
-    let argv = as_strings(&ssh_argv(
+    let argv = as_strings(&build(
         &machine(Some("/home/me/keys/id_dbflux"), 2222),
         Path::new("/pin"),
     ));
@@ -145,7 +149,7 @@ fn a_non_default_port_and_an_identity_file_come_from_the_record() {
     for option in [
         "Port=2222",
         "IdentitiesOnly=yes",
-        "IdentityFile=/home/me/keys/id_dbflux",
+        "IdentityFile=\"/home/me/keys/id_dbflux\"",
     ] {
         assert!(has_option(&argv, option), "missing -o {option}");
     }
@@ -153,7 +157,7 @@ fn a_non_default_port_and_an_identity_file_come_from_the_record() {
 
 #[test]
 fn the_destination_and_the_command_follow_the_option_terminator() {
-    let argv = as_strings(&ssh_argv(&machine(None, 22), Path::new("/pin")));
+    let argv = as_strings(&build(&machine(None, 22), Path::new("/pin")));
 
     let position = argv
         .iter()
@@ -163,7 +167,7 @@ fn the_destination_and_the_command_follow_the_option_terminator() {
         argv[position + 1..],
         [
             "vps.example.com",
-            "dbflux-operator --socket /run/dbflux/operator.sock"
+            "dbflux-agent --socket /run/dbflux/operator.sock"
         ]
     );
 }
@@ -177,7 +181,7 @@ fn the_destination_and_the_command_follow_the_option_terminator() {
 fn openssh_resolves_the_argv_to_the_hardened_configuration() {
     let directory = tempfile::tempdir().expect("temp dir");
     let pin_file = directory.path().join("pin.known_hosts");
-    let mut argv = ssh_argv(&machine(Some("/nonexistent/id"), 2222), &pin_file);
+    let mut argv = build(&machine(Some("/nonexistent/id"), 2222), &pin_file);
     argv.insert(0, "-G".into());
 
     let output = std::process::Command::new("ssh")
@@ -229,4 +233,67 @@ fn openssh_resolves_the_argv_to_the_hardened_configuration() {
         "userknownhostsfile {}",
         pin_file.display().to_string().to_lowercase()
     )));
+}
+
+/// The effective configuration `ssh -G` prints for this argv without
+/// connecting, or what it said when it rejected the argv.
+fn resolved_by_openssh(machine: &MachineRecord, pin_file: &Path) -> Result<Vec<String>, String> {
+    let mut argv = build(machine, pin_file);
+    argv.insert(0, "-G".into());
+    let output = std::process::Command::new("ssh")
+        .args(&argv)
+        .output()
+        .map_err(|error| format!("could not run ssh -G: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
+#[test]
+fn an_identity_file_and_a_pin_path_are_quoted_for_the_ssh_config_parser() {
+    let argv = as_strings(&build(
+        &machine(Some("/opt/keys/op key"), 22),
+        Path::new("/data/with space/pins/m.known_hosts"),
+    ));
+
+    assert!(has_option(&argv, "IdentityFile=\"/opt/keys/op key\""));
+    assert!(has_option(
+        &argv,
+        "UserKnownHostsFile=\"/data/with space/pins/m.known_hosts\""
+    ));
+}
+
+#[test]
+#[ignore = "needs an OpenSSH client on PATH"]
+fn an_accepted_identity_file_is_usable_by_openssh() {
+    let identity = "/opt/keys/op key";
+
+    let lines = resolved_by_openssh(
+        &machine(Some(identity), 22),
+        Path::new("/pin/m.known_hosts"),
+    )
+    .expect("ssh accepts the quoted identity file");
+
+    assert!(
+        lines.contains(&format!("identityfile {identity}")),
+        "identity file was not resolved to exactly the record's path:\n{lines:#?}"
+    );
+}
+
+#[test]
+#[ignore = "needs an OpenSSH client on PATH"]
+fn a_pin_path_with_a_space_is_one_known_hosts_file_for_openssh() {
+    let pin = "/home/me/Library/Application Support/dbflux/pins/m.known_hosts";
+
+    let lines = resolved_by_openssh(&machine(None, 22), Path::new(pin))
+        .expect("ssh accepts the quoted pin path");
+
+    assert!(
+        lines.contains(&format!("userknownhostsfile {pin}")),
+        "the pin path was split or altered:\n{lines:#?}"
+    );
 }

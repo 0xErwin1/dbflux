@@ -7,6 +7,7 @@
 use std::io;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use zeroize::Zeroizing;
 
 /// Why a frame could not be read.
 #[derive(Debug)]
@@ -32,8 +33,13 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 
     /// The next frame without its newline, or `None` at a clean end of stream.
-    pub(super) async fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
-        let mut frame: Vec<u8> = Vec::new();
+    ///
+    /// A reply can carry values a copy-profile or unlock flow touched, so the
+    /// frame is zeroized once the caller has parsed it. The buffer grows as
+    /// bytes arrive, and a growth leaves its old allocation behind: the cap
+    /// bounds how much, and the reader's own buffer is not zeroized either.
+    pub(super) async fn next_frame(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>, FrameError> {
+        let mut frame = Zeroizing::new(Vec::new());
         loop {
             let available = self.inner.fill_buf().await.map_err(FrameError::Io)?;
             if available.is_empty() {
@@ -63,58 +69,4 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn frames(input: &[u8], cap: usize) -> Vec<Result<Option<Vec<u8>>, String>> {
-        let mut reader = FrameReader::new(input, cap);
-        let mut results = Vec::new();
-        loop {
-            let result = reader.next_frame().await;
-            let stop = !matches!(result, Ok(Some(_)));
-            results.push(result.map_err(|error| format!("{error:?}")));
-            if stop {
-                return results;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn frames_split_on_newlines_and_end_cleanly() {
-        let results = frames(b"one\ntwo\n", 64).await;
-
-        assert_eq!(
-            results,
-            vec![
-                Ok(Some(b"one".to_vec())),
-                Ok(Some(b"two".to_vec())),
-                Ok(None)
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_frame_without_its_newline_at_the_end_is_truncated() {
-        let results = frames(b"one\npartial", 64).await;
-
-        assert_eq!(results.first(), Some(&Ok(Some(b"one".to_vec()))));
-        assert_eq!(results.get(1), Some(&Err("Truncated".to_string())));
-    }
-
-    #[tokio::test]
-    async fn a_frame_over_the_cap_is_refused_before_it_is_buffered() {
-        let results = frames(&[b'a'; 100], 10).await;
-
-        assert_eq!(results, vec![Err("TooLong".to_string())]);
-    }
-
-    #[tokio::test]
-    async fn a_frame_exactly_at_the_cap_is_accepted() {
-        let mut input = vec![b'a'; 10];
-        input.push(b'\n');
-
-        let results = frames(&input, 10).await;
-
-        assert_eq!(results.first(), Some(&Ok(Some(vec![b'a'; 10]))));
-    }
-}
+mod tests;

@@ -194,3 +194,111 @@ fn text_from_the_server_is_reduced_to_printable_ascii() {
     assert_eq!(printable("ok\u{1b}[31m\nred\u{202e}", 64), "ok?[31m?red?");
     assert_eq!(printable(&"x".repeat(500), 10), "xxxxxxxxxx");
 }
+
+#[test]
+fn an_outgoing_frame_is_built_in_one_exact_allocation_so_no_secret_bytes_are_left_behind() {
+    let request = OperatorRequest {
+        id: 2,
+        sequence: Some(1),
+        session_nonce: Some("fake-nonce-1".to_string()),
+        op: OperatorOp::OpenSession {
+            profile_id: "p".repeat(3000),
+        },
+    };
+
+    let frame = encode_frame(&request).expect("encodes");
+
+    assert_eq!(frame.last(), Some(&b'\n'));
+    assert_eq!(
+        frame.capacity(),
+        frame.len(),
+        "growing the buffer would copy the bytes and leave the old copy unzeroized"
+    );
+    let parsed: OperatorRequest =
+        serde_json::from_slice(&frame[..frame.len() - 1]).expect("valid json");
+    assert_eq!(parsed.id, 2);
+}
+
+#[test]
+fn a_request_over_the_frame_cap_is_refused_before_it_is_sent() {
+    let request = OperatorRequest {
+        id: 2,
+        sequence: Some(1),
+        session_nonce: Some("fake-nonce-1".to_string()),
+        op: OperatorOp::OpenSession {
+            profile_id: "p".repeat(MAX_FRAME_BYTES),
+        },
+    };
+
+    let error = encode_frame(&request).expect_err("too large");
+
+    assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
+}
+
+async fn connect_with_request_timeout(script: Script, request_timeout: Duration) -> OperatorClient {
+    let (stream, _log) = spawn(script);
+    let (reader, writer) = tokio::io::split(stream);
+    let config = ClientConfig {
+        request_timeout,
+        ..ClientConfig::default()
+    };
+    let (client, _hello) = OperatorClient::connect(reader, writer, &config)
+        .await
+        .expect("handshake");
+    client
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_the_server_never_answers_times_out_and_leaves_the_connection_open() {
+    let client = connect_with_request_timeout(Script::DeafAfterHello, Duration::from_secs(5)).await;
+
+    let error = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect_err("times out");
+
+    assert_eq!(
+        error,
+        ClientError::RequestTimeout {
+            after: Duration::from_secs(5)
+        }
+    );
+    assert!(!client.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_arrives_after_its_timeout_is_dropped_without_closing_the_connection() {
+    let client = connect_with_request_timeout(
+        Script::SlowFirstReply(Duration::from_secs(30)),
+        Duration::from_secs(5),
+    )
+    .await;
+    let error = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect_err("times out");
+    assert!(
+        matches!(error, ClientError::RequestTimeout { .. }),
+        "{error:?}"
+    );
+
+    tokio::time::sleep(Duration::from_secs(40)).await;
+
+    assert!(
+        !client.is_closed(),
+        "a late reply is not a protocol violation"
+    );
+    let reply = client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("the connection still works");
+    assert!(matches!(reply, OperatorReply::Profiles { .. }));
+}
+
+#[test]
+fn the_default_request_timeout_is_bounded() {
+    assert_eq!(
+        ClientConfig::default().request_timeout,
+        Duration::from_secs(300)
+    );
+}

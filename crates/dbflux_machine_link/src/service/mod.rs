@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use dbflux_core::SecretStore;
 
+use crate::argv::UnsafeSshPath;
 use crate::backoff::{Clock, TokioClock};
 use crate::connector::{Connector, SshConnector};
 use crate::enrollment::{EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment};
@@ -81,20 +82,21 @@ impl MachineLinks {
     }
 
     /// The real wiring: records in `database`, pins in `pin_directory` with
-    /// their integrity copy in `keyring`, the system `ssh`.
+    /// their integrity copy in `keyring`, the system `ssh`. A pin directory
+    /// OpenSSH could misread is refused here, not at the first connection.
     pub fn production(
         database: PathBuf,
         pin_directory: PathBuf,
         keyring: Arc<dyn SecretStore>,
-    ) -> Self {
-        Self::new(
+    ) -> Result<Self, UnsafeSshPath> {
+        Ok(Self::new(
             Arc::new(SqliteMachineStore::new(database)),
-            Arc::new(PinStore::new(pin_directory, keyring)),
+            Arc::new(PinStore::new(pin_directory, keyring)?),
             Arc::new(KeyscanProcess::new()),
             Arc::new(SshConnector::new()),
             Arc::new(TokioClock),
             LinkConfig::default(),
-        )
+        ))
     }
 
     pub fn list(&self) -> Result<Vec<MachineRecord>, LinksError> {
@@ -148,9 +150,22 @@ impl MachineLinks {
     /// Forgets a machine: its pin, the keyring copy and its record. Linking it
     /// again starts a new enrollment, which is how a changed server key is
     /// accepted after the user compares the new fingerprint.
+    ///
+    /// The pin file and the record go together: a failure removing the file
+    /// leaves both in place for a retry. The keyring copy is removed last and
+    /// a failure there is logged, not returned, because by then the machine is
+    /// already gone and a retry would find nothing; the leftover is a digest
+    /// under the machine's own id, which no later enrollment reuses (a new
+    /// link gets a new id), so it cannot vouch for anything.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
-        self.pins.remove(id).map_err(LinksError::Pin)?;
-        self.store.delete(id).map_err(LinksError::Store)
+        self.pins.remove_file(id).map_err(LinksError::Pin)?;
+        let deleted = self.store.delete(id).map_err(LinksError::Store)?;
+        if let Err(error) = self.pins.remove_keyring_copy(id) {
+            log::warn!(
+                "machine {id} was unlinked but its keyring copy of the pin remains: {error}"
+            );
+        }
+        Ok(deleted)
     }
 }
 

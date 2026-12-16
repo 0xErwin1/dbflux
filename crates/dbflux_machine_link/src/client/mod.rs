@@ -58,6 +58,12 @@ pub enum ClientError {
     },
     /// The server did not answer the hello in time.
     HelloTimeout,
+    /// The server did not answer a request within
+    /// [`ClientConfig::request_timeout`]. The connection stays open; a reply
+    /// that arrives later is discarded.
+    RequestTimeout {
+        after: Duration,
+    },
     /// The connection is closed, and why.
     Closed(String),
 }
@@ -78,6 +84,11 @@ impl fmt::Display for ClientError {
                 )
             }
             Self::HelloTimeout => write!(formatter, "the server did not answer the hello in time"),
+            Self::RequestTimeout { after } => write!(
+                formatter,
+                "the server did not answer within {} seconds",
+                after.as_secs()
+            ),
             Self::Closed(reason) => {
                 write!(formatter, "the operator connection is closed: {reason}")
             }
@@ -99,18 +110,32 @@ pub struct ServerHello {
 pub struct ClientConfig {
     pub client_name: String,
     pub hello_timeout: Duration,
+    /// How long one request waits for its reply before failing with
+    /// [`ClientError::RequestTimeout`]. Bounded so a server that accepts a
+    /// request and never answers cannot hold a caller forever. A statement
+    /// that legitimately runs longer fails on the client while the server may
+    /// still be running it: cancel it with `CancelStatement`, or raise this.
+    pub request_timeout: Duration,
 }
+
+/// Five minutes: longer than an interactive query is expected to take, short
+/// enough that a stuck server is noticed.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             client_name: format!("dbflux-desktop/{}", env!("CARGO_PKG_VERSION")),
             hello_timeout: Duration::from_secs(15),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 }
 
-type Pending = HashMap<u64, oneshot::Sender<OperatorReply>>;
+/// Requests still waiting. A `None` slot is a request that timed out: its
+/// late reply is expected and dropped, where a reply for an id not in the
+/// table at all is a protocol violation.
+type Pending = HashMap<u64, Option<oneshot::Sender<OperatorReply>>>;
 
 struct Writer {
     sink: Box<dyn AsyncWrite + Send + Unpin>,
@@ -123,6 +148,7 @@ struct Shared {
     pending: Mutex<Pending>,
     closed: watch::Sender<Option<String>>,
     nonce: String,
+    request_timeout: Duration,
 }
 
 impl Shared {
@@ -201,6 +227,7 @@ impl OperatorClient {
             pending: Mutex::new(HashMap::new()),
             closed,
             nonce,
+            request_timeout: config.request_timeout,
         });
         let reader_task = tokio::spawn(read_replies(frames, shared.clone()));
         Ok((
@@ -221,9 +248,17 @@ impl OperatorClient {
 
         let (sender, receiver) = oneshot::channel();
         let id = self.send(op, sender).await?;
-        match receiver.await {
-            Ok(reply) => Ok(reply),
+        match tokio::time::timeout(self.shared.request_timeout, receiver).await {
+            Ok(Ok(reply)) => Ok(reply),
             Err(_) => {
+                if let Some(slot) = self.shared.pending().get_mut(&id) {
+                    *slot = None;
+                }
+                Err(ClientError::RequestTimeout {
+                    after: self.shared.request_timeout,
+                })
+            }
+            Ok(Err(_)) => {
                 self.shared.pending().remove(&id);
                 Err(ClientError::Closed(
                     self.shared
@@ -253,7 +288,7 @@ impl OperatorClient {
         };
         let frame = encode_frame(&request)?;
 
-        self.shared.pending().insert(id, sender);
+        self.shared.pending().insert(id, Some(sender));
         let written = async {
             writer.sink.write_all(&frame).await?;
             writer.sink.flush().await
@@ -283,12 +318,37 @@ impl OperatorClient {
     }
 }
 
+/// Counts the bytes it is given and keeps none.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Requests can carry the store passphrase or copied secrets, so the frame is
+/// built in one buffer sized to fit and zeroized when dropped. Growing a
+/// buffer copies it and leaves the old allocation, secrets included, to be
+/// freed unzeroized; the size is measured first so the buffer never grows.
 fn encode_frame(request: &OperatorRequest) -> Result<Zeroizing<Vec<u8>>, ClientError> {
-    // Requests can carry the store passphrase or copied secrets, so the bytes
-    // are zeroized once written.
-    let mut bytes = Zeroizing::new(
-        serde_json::to_vec(request).map_err(|error| ClientError::Protocol(error.to_string()))?,
-    );
+    let protocol_error = |error: serde_json::Error| ClientError::Protocol(error.to_string());
+
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, request).map_err(protocol_error)?;
+    if counter.0 > MAX_FRAME_BYTES {
+        return Err(ClientError::Protocol(
+            "the request is larger than the frame cap".to_string(),
+        ));
+    }
+
+    let mut bytes = Zeroizing::new(Vec::with_capacity(counter.0.saturating_add(1)));
+    serde_json::to_writer(&mut *bytes, request).map_err(protocol_error)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -346,7 +406,9 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
             }
             if session_nonce.is_empty()
                 || session_nonce.chars().count() > MAX_NONCE_CHARS
-                || !session_nonce.chars().all(|c| c.is_ascii_graphic())
+                || !session_nonce
+                    .chars()
+                    .all(|character| character.is_ascii_graphic())
             {
                 return Err(ClientError::Protocol(
                     "the session nonce is not a short printable token".to_string(),
@@ -374,9 +436,9 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
 /// only, so a server cannot smuggle terminal escapes or bidi controls.
 pub(crate) fn printable(text: &str, max_chars: usize) -> String {
     text.chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
+        .map(|character| {
+            if character.is_ascii_graphic() || character == ' ' {
+                character
             } else {
                 '?'
             }
@@ -398,11 +460,12 @@ async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: 
         };
         let waiting = shared.pending().remove(&response.id);
         match waiting {
-            Some(sender) => {
+            Some(Some(sender)) => {
                 if sender.send(response.reply).is_err() {
                     log::debug!("a reply arrived for a request nobody waits for any more");
                 }
             }
+            Some(None) => log::debug!("dropped the late reply to a request that timed out"),
             None => break "the server sent a reply nobody asked for".to_string(),
         }
     };

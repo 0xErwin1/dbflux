@@ -9,7 +9,7 @@ use super::{ClientSlot, LinkConfig, LinkDeps};
 use crate::backoff::Backoff;
 use crate::client::{ClientError, OperatorClient};
 use crate::connector::{ExitReport, Failure, Transport, TransportProcess, classify_exit};
-use crate::pin::PinProblem;
+use crate::pin::{PinProblem, VerifiedPin};
 use crate::record::MachineRecord;
 use crate::state::{LinkState, UnreachableReason};
 
@@ -82,15 +82,17 @@ impl Runner {
     }
 
     async fn attempt(&mut self, backoff: &mut Backoff) -> Outcome {
-        let pin_file = match self.verify_pin().await {
-            Ok(path) => path,
+        // Held until the attempt ends: `ssh` reads this file, and dropping it
+        // removes it.
+        let pin = match self.verify_pin().await {
+            Ok(pin) => pin,
             Err(problem) => {
                 self.publish(LinkState::PinMismatch(problem));
                 return Outcome::Halt;
             }
         };
 
-        let transport = match self.deps.connector.open(&self.machine, &pin_file).await {
+        let transport = match self.deps.connector.open(&self.machine, pin.path()).await {
             Ok(transport) => transport,
             Err(reason) => return Outcome::Retry(UnreachableReason::Spawn(reason)),
         };
@@ -135,7 +137,7 @@ impl Runner {
         }
     }
 
-    async fn verify_pin(&self) -> Result<std::path::PathBuf, PinProblem> {
+    async fn verify_pin(&self) -> Result<VerifiedPin, PinProblem> {
         let pins = self.deps.pins.clone();
         let machine = self.machine.clone();
         // The keyring call can block for seconds.

@@ -12,13 +12,17 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use crate::argv::check_ssh_path;
+
 /// Where the operator socket lives on a server set up by the packaging.
 pub const DEFAULT_REMOTE_SOCKET: &str = "/run/dbflux/operator.sock";
 
-/// The forced command of the operator's SSH key on the server. The key's
-/// `restrict,command=` pins the real command; this name is what the desktop
-/// sends, so a server that is not forced runs the forwarder and nothing else.
-pub const REMOTE_COMMAND: &str = "dbflux-operator";
+/// The command the desktop sends, matching the server's forced command: the
+/// operator's `authorized_keys` entry runs `dbflux-agent --socket
+/// /run/dbflux/operator.sock` whatever the client asks for, so sshd ignores
+/// this request on a correctly set up server. On a server whose key is not
+/// forced it runs the same forwarder and nothing else.
+pub const REMOTE_COMMAND: &str = "dbflux-agent";
 
 const MAX_DISPLAY_NAME: usize = 80;
 const MAX_HOST: usize = 253;
@@ -279,17 +283,10 @@ fn validate_user(user: &str) -> Result<(), InvalidRecord> {
 }
 
 fn validate_identity_file(path: &Path) -> Result<(), InvalidRecord> {
-    let text = path.to_string_lossy();
     if !path.is_absolute() {
         return Err(invalid("identity file", "must be an absolute path"));
     }
-    if text.chars().any(char::is_control) {
-        return Err(invalid(
-            "identity file",
-            "must not contain control characters",
-        ));
-    }
-    Ok(())
+    check_ssh_path("identity file", path).map_err(|error| invalid("identity file", error.reason))
 }
 
 fn validate_socket_path(path: &str) -> Result<(), InvalidRecord> {

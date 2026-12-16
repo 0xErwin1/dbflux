@@ -70,9 +70,17 @@ const HOST_KEY_REFUSALS: [&str; 5] = [
     "Host key mismatch",
 ];
 
+/// What OpenSSH prints when the server offers no host key of the one type the
+/// bridge accepts. Retrying cannot fix it, so it stops the link with a clear
+/// state instead of looping as unreachable.
+const NO_ED25519_HOST_KEY: &str = "no matching host key type found";
+
 /// Reads `ssh`'s exit and stderr: a refused host key is a pin mismatch, every
 /// other failure is an unreachable machine.
 pub(crate) fn classify_exit(report: &ExitReport) -> Failure {
+    if report.stderr.contains(NO_ED25519_HOST_KEY) {
+        return Failure::Pin(PinProblem::HostKeyTypeUnsupported);
+    }
     if HOST_KEY_REFUSALS
         .iter()
         .any(|phrase| report.stderr.contains(phrase))

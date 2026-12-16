@@ -23,6 +23,16 @@ fn a_refused_host_key_is_a_pin_mismatch() {
 }
 
 #[test]
+fn a_server_without_an_ed25519_host_key_is_a_clear_stop_not_an_unreachable_retry() {
+    let stderr = "Unable to negotiate with 192.0.2.10 port 22: no matching host key type found. Their offer: rsa-sha2-512,rsa-sha2-256\n";
+
+    assert_eq!(
+        classify_exit(&report(Some(255), stderr)),
+        Failure::Pin(PinProblem::HostKeyTypeUnsupported)
+    );
+}
+
+#[test]
 fn every_other_ssh_failure_is_unreachable_with_its_reason() {
     let failure = classify_exit(&report(
         Some(255),

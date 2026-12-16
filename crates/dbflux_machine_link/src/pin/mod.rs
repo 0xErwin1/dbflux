@@ -10,6 +10,11 @@
 //! - **The file is private.** Mode `0600` inside a `0700` directory, owned by
 //!   the user, a regular file and never a symlink. Anything else is refused
 //!   before `ssh` reads it.
+//! - **`ssh` reads the verified bytes, not the path.** [`PinStore::verify`]
+//!   writes exactly the bytes it checked to a fresh file in a private
+//!   per-connection directory and returns it as a [`VerifiedPin`]. A process
+//!   that can replace only the stored pin file between the check and the
+//!   moment `ssh` opens it changes nothing `ssh` sees.
 //! - **A second copy lives in the OS keyring.** The keyring holds the SHA-256
 //!   of the file's bytes. A process that rewrites the file without also
 //!   unlocking the keyring is caught by [`PinStore::verify`], which fails
@@ -31,6 +36,7 @@ use dbflux_core::SecretStore;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
+use crate::argv::{UnsafeSshPath, check_ssh_path};
 use crate::host_key::{HOST_KEY_ALGORITHM, HostKey};
 use crate::record::MachineRecord;
 
@@ -61,6 +67,9 @@ pub enum PinProblem {
     /// `ssh` refused the server's key against the pin: the server presented a
     /// different key than the one the user confirmed.
     HostKeyRejected,
+    /// The server offers no `ssh-ed25519` host key, the only type the bridge
+    /// accepts, so it can never be verified against the pin.
+    HostKeyTypeUnsupported,
 }
 
 impl fmt::Display for PinProblem {
@@ -98,6 +107,10 @@ impl fmt::Display for PinProblem {
             Self::HostKeyRejected => write!(
                 formatter,
                 "the server's host key is not the pinned one; possible man-in-the-middle"
+            ),
+            Self::HostKeyTypeUnsupported => write!(
+                formatter,
+                "the server offers no ssh-ed25519 host key, the only type DBFlux pins; enable an Ed25519 HostKey in the server's sshd and enroll the machine again"
             ),
         }
     }
@@ -138,6 +151,42 @@ impl fmt::Display for PinWriteError {
 
 impl std::error::Error for PinWriteError {}
 
+/// The verified bytes of a pin, in a file only this process can write.
+///
+/// `ssh` is told to read [`VerifiedPin::path`]. The file and its per-connection
+/// directory are removed on drop, so keep it alive for as long as `ssh` may
+/// still read it: the whole connection attempt.
+#[derive(Debug)]
+pub struct VerifiedPin {
+    directory: PathBuf,
+    path: PathBuf,
+}
+
+impl VerifiedPin {
+    /// The file to give `ssh` as its `UserKnownHostsFile`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for VerifiedPin {
+    fn drop(&mut self) {
+        for (what, result) in [
+            ("file", fs::remove_file(&self.path)),
+            ("directory", fs::remove_dir(&self.directory)),
+        ] {
+            if let Err(error) = result
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "could not remove the verified pin {what} {}: {error}",
+                    self.directory.display()
+                );
+            }
+        }
+    }
+}
+
 /// The per-machine pin files and their keyring copies.
 pub struct PinStore {
     directory: PathBuf,
@@ -147,8 +196,19 @@ pub struct PinStore {
 impl PinStore {
     /// A store whose pin files live in `directory`, created `0700` on the
     /// first write.
-    pub fn new(directory: PathBuf, keyring: Arc<dyn SecretStore>) -> Self {
-        Self { directory, keyring }
+    ///
+    /// The directory must be absolute and free of the characters OpenSSH
+    /// would interpret in the `UserKnownHostsFile` it is given (see
+    /// [`ssh_argv`](crate::ssh_argv)); a space is fine. The error says which.
+    pub fn new(directory: PathBuf, keyring: Arc<dyn SecretStore>) -> Result<Self, UnsafeSshPath> {
+        if !directory.is_absolute() {
+            return Err(UnsafeSshPath {
+                what: "pin directory",
+                reason: "must be an absolute path",
+            });
+        }
+        check_ssh_path("pin directory", &directory)?;
+        Ok(Self { directory, keyring })
     }
 
     /// Where a machine's pin file lives.
@@ -160,10 +220,10 @@ impl PinStore {
         format!("machine-link-pin:{machine_id}")
     }
 
-    /// Checks everything that makes a pin trustworthy and returns the path
-    /// `ssh` should read. Run before every connection attempt, so a pin edited
-    /// while a link is retrying is caught on the next attempt.
-    pub fn verify(&self, machine: &MachineRecord) -> Result<PathBuf, PinProblem> {
+    /// Checks everything that makes a pin trustworthy and returns the verified
+    /// bytes in a file `ssh` should read. Run before every connection attempt,
+    /// so a pin edited while a link is retrying is caught on the next attempt.
+    pub fn verify(&self, machine: &MachineRecord) -> Result<VerifiedPin, PinProblem> {
         if !self.keyring.is_available() {
             return Err(PinProblem::KeyringUnavailable);
         }
@@ -185,7 +245,29 @@ impl PinStore {
         if machine.pinned_fingerprint() != Some(key.fingerprint().as_str()) {
             return Err(PinProblem::RecordDisagrees);
         }
-        Ok(path)
+        self.hand_over(&contents)
+    }
+
+    /// Writes the bytes that passed every check to a fresh private file, so
+    /// what `ssh` reads is what was verified and nothing a later writer of the
+    /// stored pin can change.
+    fn hand_over(&self, contents: &[u8]) -> Result<VerifiedPin, PinProblem> {
+        let unreadable = |error: String| {
+            PinProblem::FileUnreadable(format!("could not prepare the verified pin: {error}"))
+        };
+        let directory = self.directory.join(format!("run-{}", uuid::Uuid::new_v4()));
+        platform::create_private_directory(&directory).map_err(unreadable)?;
+        let pin = VerifiedPin {
+            path: directory.join("known_hosts"),
+            directory,
+        };
+
+        let mut file = platform::create_private_file(&pin.path)
+            .map_err(|error| unreadable(error.to_string()))?;
+        file.write_all(contents)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| unreadable(error.to_string()))?;
+        Ok(pin)
     }
 
     fn read_private_file(&self, path: &Path) -> Result<Vec<u8>, PinProblem> {
@@ -210,6 +292,7 @@ impl PinStore {
             .map_err(|error| PinProblem::FileUnreadable(error.to_string()))?;
         platform::check_private(&directory_metadata, "the pin directory")
             .map_err(PinProblem::FileInsecure)?;
+        platform::check_ancestors(&self.directory).map_err(PinProblem::FileInsecure)?;
 
         fs::read(path).map_err(|error| PinProblem::FileUnreadable(error.to_string()))
     }
@@ -254,11 +337,21 @@ impl PinStore {
     /// Removes a machine's pin file and keyring copy, as unlinking the
     /// machine or undoing a half-finished enrollment does.
     pub(crate) fn remove(&self, machine_id: &str) -> Result<(), PinWriteError> {
+        self.remove_file(machine_id)?;
+        self.remove_keyring_copy(machine_id)
+    }
+
+    /// Removes only the pin file. A missing file is already removed.
+    pub(crate) fn remove_file(&self, machine_id: &str) -> Result<(), PinWriteError> {
         match fs::remove_file(self.pin_path(machine_id)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(PinWriteError::Io(error.to_string())),
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(PinWriteError::Io(error.to_string())),
         }
+    }
+
+    /// Removes only the keyring copy.
+    pub(crate) fn remove_keyring_copy(&self, machine_id: &str) -> Result<(), PinWriteError> {
         self.keyring
             .delete(&Self::keyring_entry(machine_id))
             .map_err(|error| PinWriteError::Keyring(error.to_string()))
@@ -334,6 +427,40 @@ mod platform {
             .open(path)
     }
 
+    pub(super) fn create_private_directory(path: &Path) -> Result<(), String> {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Refuses a pin directory whose parents another user could rewrite: a
+    /// parent that group or others can write to (without the sticky bit) lets
+    /// them rename the pin directory away and put their own in its place.
+    /// Symlinks among the parents are followed, because a platform's own
+    /// layout may use them (`/var`, a relocated home).
+    pub(super) fn check_ancestors(path: &Path) -> Result<(), String> {
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            let metadata = fs::metadata(ancestor)
+                .map_err(|error| format!("{}: {error}", ancestor.display()))?;
+            let mode = metadata.mode() & 0o7777;
+            let sticky = mode & 0o1000 != 0;
+            if mode & 0o022 != 0 && !sticky {
+                return Err(format!(
+                    "{} has mode {mode:04o}; the pin directory's parent must not be writable by group or others",
+                    ancestor.display()
+                ));
+            }
+            if metadata.uid() != current_uid() && metadata.uid() != 0 {
+                return Err(format!("{} is owned by another user", ancestor.display()));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_private_directory(path: &Path) -> Result<(), String> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -370,6 +497,14 @@ mod platform {
 
     pub(super) fn ensure_private_directory(path: &Path) -> Result<(), String> {
         fs::create_dir_all(path).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn create_private_directory(path: &Path) -> Result<(), String> {
+        fs::create_dir(path).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn check_ancestors(_path: &Path) -> Result<(), String> {
+        Ok(())
     }
 
     /// Windows keeps a user's profile private through its ACLs; the mode

@@ -34,6 +34,9 @@ pub(crate) enum Script {
     ReverseTwo,
     /// Answers the hello, then never answers anything else.
     DeafAfterHello,
+    /// Answers the hello at once and the first request after it only after
+    /// this long.
+    SlowFirstReply(std::time::Duration),
 }
 
 #[derive(Default)]
@@ -84,6 +87,7 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
     let mut lines = BufReader::new(reader).lines();
     let mut handshake = Handshake::new("fake-nonce-1".to_string());
     let mut held: Vec<OperatorResponse> = Vec::new();
+    let mut slowed = false;
 
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(request) = serde_json::from_str::<OperatorRequest>(&line) else {
@@ -111,6 +115,14 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
                 }
             }
             continue;
+        }
+
+        if let Script::SlowFirstReply(delay) = &script
+            && !slowed
+            && !matches!(request.op, OperatorOp::Hello { .. })
+        {
+            slowed = true;
+            tokio::time::sleep(*delay).await;
         }
 
         write_response(&mut writer, &response).await;

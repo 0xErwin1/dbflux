@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::host_key::blob_for_tests;
 use crate::record::MachineRecord;
-use crate::test_support::{FakeKeyring, MemoryStore, sample_fields, sample_machine};
+use crate::test_support::{FakeKeyring, MemoryStore, new_pin_store, sample_fields, sample_machine};
 
 fn key(byte: u8) -> HostKey {
     HostKey::from_base64(&blob_for_tests([byte; 32])).expect("valid key")
@@ -59,7 +59,7 @@ impl Fixture {
         let directory = tempfile::tempdir().expect("temp dir");
         let store = MemoryStore::new();
         let keyring = FakeKeyring::new();
-        let pins = Arc::new(PinStore::new(
+        let pins = Arc::new(new_pin_store(
             directory.path().join("pins"),
             keyring.clone(),
         ));

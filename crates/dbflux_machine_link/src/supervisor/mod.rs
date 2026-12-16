@@ -32,27 +32,49 @@ use crate::pin::PinStore;
 use crate::record::MachineRecord;
 use crate::state::LinkState;
 
+/// The idle timeout a daemon applies unless its operator changed it (15
+/// minutes, `idle_timeout_seconds` in its configuration). A connection quiet
+/// for that long is closed by the daemon.
+pub const DAEMON_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// The keepalive is this fraction of the daemon's idle timeout, so a probe
+/// or two can be lost before the daemon would close the connection.
+const KEEPALIVE_DIVISOR: u32 = 3;
+
 /// How a link behaves.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
     pub backoff: BackoffPolicy,
     pub client: ClientConfig,
     /// How long a connected link stays silent before it probes the server.
-    /// `None` turns the probe off. Keep it well under the daemon's idle
-    /// timeout, 15 minutes unless the operator changed it.
+    /// `None` turns the probe off. It must stay below the daemon's
+    /// `idle_timeout`, or the daemon closes the quiet connection first and
+    /// the desktop authenticates again (a FIDO2 key asks for a touch each
+    /// time). [`LinkConfig::for_daemon_idle_timeout`] derives it from that
+    /// timeout; the default assumes the daemon's default.
     pub keepalive_interval: Option<Duration>,
     /// How long the server has to answer a probe.
     pub keepalive_timeout: Duration,
 }
 
-impl Default for LinkConfig {
-    fn default() -> Self {
+impl LinkConfig {
+    /// A configuration for a daemon whose `idle_timeout` is `idle_timeout`:
+    /// the keepalive is a third of it, at least one second.
+    pub fn for_daemon_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
             backoff: BackoffPolicy::default(),
             client: ClientConfig::default(),
-            keepalive_interval: Some(Duration::from_secs(5 * 60)),
+            keepalive_interval: Some(
+                (idle_timeout / KEEPALIVE_DIVISOR).max(Duration::from_secs(1)),
+            ),
             keepalive_timeout: Duration::from_secs(30),
         }
+    }
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self::for_daemon_idle_timeout(DAEMON_DEFAULT_IDLE_TIMEOUT)
     }
 }
 

@@ -33,7 +33,7 @@ mod supervisor;
 #[cfg(test)]
 mod test_support;
 
-pub use argv::ssh_argv;
+pub use argv::{UnsafeSshPath, ssh_argv};
 pub use backoff::{Backoff, BackoffPolicy, Clock, TokioClock};
 pub use client::{ClientConfig, ClientError, OperatorClient, ServerHello};
 pub use connector::{Connector, ExitReport, SshConnector, Transport, TransportProcess};
@@ -41,7 +41,7 @@ pub use enrollment::{
     EnrollmentError, HostKeyScanner, KeyscanProcess, PendingEnrollment, ScanError,
 };
 pub use host_key::{HOST_KEY_ALGORITHM, HostKey, InvalidHostKey};
-pub use pin::{PinProblem, PinStore, PinWriteError};
+pub use pin::{PinProblem, PinStore, PinWriteError, VerifiedPin};
 pub use record::{
     DEFAULT_REMOTE_SOCKET, EnrollmentState, InvalidRecord, MachineRecord, MachineStore, NewMachine,
     REMOTE_COMMAND, StoreError,
@@ -49,4 +49,4 @@ pub use record::{
 pub use service::{LinksError, MachineLinks};
 pub use state::{LinkState, UnreachableReason};
 pub use store::SqliteMachineStore;
-pub use supervisor::{LinkConfig, LinkDeps, LinkError, MachineLink};
+pub use supervisor::{DAEMON_DEFAULT_IDLE_TIMEOUT, LinkConfig, LinkDeps, LinkError, MachineLink};

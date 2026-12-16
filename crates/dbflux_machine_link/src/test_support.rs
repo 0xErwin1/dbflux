@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use dbflux_core::{DbError, SecretStore};
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::pin::PinStore;
 use crate::record::{
     DEFAULT_REMOTE_SOCKET, EnrollmentState, MachineRecord, MachineStore, NewMachine, StoreError,
 };
@@ -17,6 +18,7 @@ pub(crate) struct FakeKeyring {
     entries: Mutex<HashMap<String, String>>,
     unavailable: AtomicBool,
     refuse_writes: AtomicBool,
+    refuse_deletes: AtomicBool,
 }
 
 impl FakeKeyring {
@@ -34,6 +36,10 @@ impl FakeKeyring {
 
     pub(crate) fn set_refuse_writes(&self, refuse: bool) {
         self.refuse_writes.store(refuse, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_refuse_deletes(&self, refuse: bool) {
+        self.refuse_deletes.store(refuse, Ordering::SeqCst);
     }
 
     pub(crate) fn entry(&self, name: &str) -> Option<String> {
@@ -75,9 +81,17 @@ impl SecretStore for FakeKeyring {
     }
 
     fn delete(&self, secret_ref: &str) -> Result<(), DbError> {
+        if self.refuse_deletes.load(Ordering::SeqCst) {
+            return Err(DbError::IoError(std::io::Error::other("keyring locked")));
+        }
         self.guard().remove(secret_ref);
         Ok(())
     }
+}
+
+/// A pin store over `directory`, which a test builds from a temp dir.
+pub(crate) fn new_pin_store(directory: std::path::PathBuf, keyring: Arc<FakeKeyring>) -> PinStore {
+    PinStore::new(directory, keyring).expect("a test pin directory is safe for ssh")
 }
 
 #[derive(Default)]

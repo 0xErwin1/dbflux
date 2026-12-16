@@ -20,6 +20,7 @@
 //! pinned, the bridge allows none and fails closed.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::path::Path;
 
 use crate::record::MachineRecord;
@@ -53,12 +54,71 @@ const FIXED_OPTIONS: [&str; 24] = [
     "LogLevel=ERROR",
 ];
 
+/// A path that cannot be handed to `ssh -o` without OpenSSH reading something
+/// other than the path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsafeSshPath {
+    pub what: &'static str,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for UnsafeSshPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "the {} {}", self.what, self.reason)
+    }
+}
+
+impl std::error::Error for UnsafeSshPath {}
+
+/// Characters OpenSSH's config parser reads as something other than part of a
+/// path inside double quotes: `%` introduces a token (`%d`, `%h`), `$` an
+/// environment reference (`${HOME}`), quotes and the backslash end or escape
+/// the quoted value, and `#` starts a comment. Refusing them keeps the file
+/// `ssh` opens identical to the one the record names. A Windows path keeps its
+/// backslashes, which the quoted form passes through.
+#[cfg(not(windows))]
+const REFUSED_CHARACTERS: [char; 6] = ['%', '$', '"', '\'', '\\', '#'];
+#[cfg(windows)]
+const REFUSED_CHARACTERS: [char; 5] = ['%', '$', '"', '\'', '#'];
+
+/// Checks that `path` survives OpenSSH's option parsing unchanged once
+/// quoted by [`quoted_option`]. Spaces are fine: the quotes keep them in one
+/// value.
+pub(crate) fn check_ssh_path(what: &'static str, path: &Path) -> Result<(), UnsafeSshPath> {
+    let refuse = |reason| Err(UnsafeSshPath { what, reason });
+    let Some(text) = path.to_str() else {
+        return refuse("must be valid UTF-8");
+    };
+    if text.chars().any(char::is_control) {
+        return refuse("must not contain control characters or newlines");
+    }
+    if text.contains(REFUSED_CHARACTERS) {
+        return refuse(
+            "must not contain % $ \" ' \\ or #, which OpenSSH reads as tokens, quotes or comments",
+        );
+    }
+    Ok(())
+}
+
+/// `name="path"`, the one form in which OpenSSH keeps a path with a space as
+/// a single value (an unquoted `UserKnownHostsFile` is a whitespace-separated
+/// list and an unquoted `IdentityFile` with a space is a parse error).
+fn quoted_option(name: &str, what: &'static str, path: &Path) -> Result<OsString, UnsafeSshPath> {
+    check_ssh_path(what, path)?;
+    let mut option = OsString::from(format!("{name}=\""));
+    option.push(path);
+    option.push("\"");
+    Ok(option)
+}
+
 /// The arguments for `ssh`, without the program name.
 ///
 /// `host`, `port` and `user` come from the machine record only, and the
 /// record's validation guarantees none can be read as an option. The
-/// destination follows `--` as a second line of defence.
-pub fn ssh_argv(machine: &MachineRecord, pin_file: &Path) -> Vec<OsString> {
+/// destination follows `--` as a second line of defence. The two paths are
+/// quoted and checked with [`check_ssh_path`]; a path that fails is an error
+/// here rather than a different file at `ssh`.
+pub fn ssh_argv(machine: &MachineRecord, pin_file: &Path) -> Result<Vec<OsString>, UnsafeSshPath> {
     let mut argv: Vec<OsString> = Vec::new();
 
     argv.push("-F".into());
@@ -70,10 +130,8 @@ pub fn ssh_argv(machine: &MachineRecord, pin_file: &Path) -> Vec<OsString> {
         argv.push(option.into());
     }
 
-    let mut known_hosts = OsString::from("UserKnownHostsFile=");
-    known_hosts.push(pin_file);
     argv.push("-o".into());
-    argv.push(known_hosts);
+    argv.push(quoted_option("UserKnownHostsFile", "pin file", pin_file)?);
 
     for option in [
         format!("HostName={}", machine.host()),
@@ -87,16 +145,14 @@ pub fn ssh_argv(machine: &MachineRecord, pin_file: &Path) -> Vec<OsString> {
     if let Some(identity) = machine.identity_file() {
         argv.push("-o".into());
         argv.push("IdentitiesOnly=yes".into());
-        let mut identity_option = OsString::from("IdentityFile=");
-        identity_option.push(identity);
         argv.push("-o".into());
-        argv.push(identity_option);
+        argv.push(quoted_option("IdentityFile", "identity file", identity)?);
     }
 
     argv.push("--".into());
     argv.push(machine.host().into());
     argv.push(machine.remote_command().into());
-    argv
+    Ok(argv)
 }
 
 #[cfg(test)]

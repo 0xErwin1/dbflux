@@ -16,7 +16,7 @@ use crate::fake_server::{Script, ServerLog, spawn_abortable};
 use crate::host_key::{HostKey, blob_for_tests};
 use crate::pin::PinProblem;
 use crate::state::UnreachableReason;
-use crate::test_support::{FakeKeyring, sample_machine};
+use crate::test_support::{FakeKeyring, new_pin_store, sample_machine};
 
 /// A clock that only moves when the test lets it: every `sleep` is recorded
 /// and then waits for a permit, so the test reads the state the supervisor
@@ -182,7 +182,7 @@ fn start(steps: Vec<Step>) -> Fixture {
 fn start_with(steps: Vec<Step>, config: LinkConfig) -> Fixture {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = FakeKeyring::new();
-    let pins = Arc::new(PinStore::new(
+    let pins = Arc::new(new_pin_store(
         directory.path().join("pins"),
         keyring.clone(),
     ));
@@ -207,13 +207,29 @@ fn start_with(steps: Vec<Step>, config: LinkConfig) -> Fixture {
     }
 }
 
-async fn reaches(link: &MachineLink, wanted: impl Fn(&LinkState) -> bool) -> LinkState {
+/// Waits for a state the link must reach, and fails the test by assertion,
+/// naming the state the link was stuck in, rather than hanging when it never
+/// does. The deadline is real time in ordinary tests and virtual time in the
+/// paused-clock ones.
+async fn reaches_within(
+    link: &MachineLink,
+    deadline: Duration,
+    wanted: impl Fn(&LinkState) -> bool,
+) -> LinkState {
     let mut receiver = link.subscribe();
-    let state = tokio::time::timeout(Duration::from_secs(120), receiver.wait_for(|s| wanted(s)))
-        .await
-        .expect("the state is reached in time")
-        .expect("the link is alive");
-    state.clone()
+    let reached = tokio::time::timeout(deadline, receiver.wait_for(|state| wanted(state))).await;
+    match reached {
+        Ok(Ok(state)) => state.clone(),
+        Ok(Err(_)) => panic!("the link ended before reaching the state"),
+        Err(_) => panic!(
+            "the link did not reach the state within {deadline:?}; it is {:?}",
+            link.state()
+        ),
+    }
+}
+
+async fn reaches(link: &MachineLink, wanted: impl Fn(&LinkState) -> bool) -> LinkState {
+    reaches_within(link, Duration::from_secs(10), wanted).await
 }
 
 fn is_unreachable(state: &LinkState) -> bool {
@@ -376,7 +392,7 @@ async fn a_connection_that_lived_long_starts_the_backoff_over() {
 async fn a_pin_that_does_not_match_its_keyring_copy_stops_the_link_before_ssh_runs() {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = FakeKeyring::new();
-    let pins = Arc::new(PinStore::new(
+    let pins = Arc::new(new_pin_store(
         directory.path().join("pins"),
         keyring.clone(),
     ));
@@ -448,6 +464,53 @@ async fn a_refused_host_key_is_a_pin_mismatch_and_is_not_retried() {
     assert_eq!(fixture.clock.sleeps(), Vec::<Duration>::new());
     assert_eq!(fixture.connector.opened(), 1);
     fixture.link.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_without_an_ed25519_host_key_stops_the_link_with_its_own_state() {
+    let fixture = start(vec![
+        Step::SshEnds(ExitReport {
+            code: Some(255),
+            stderr: "Unable to negotiate with 192.0.2.10 port 22: no matching host key type found. Their offer: ssh-rsa\n".to_string(),
+        }),
+        Step::Serve(Script::Normal),
+    ]);
+
+    let state = reaches(&fixture.link, |state| {
+        matches!(state, LinkState::PinMismatch(_))
+    })
+    .await;
+
+    assert_eq!(
+        state,
+        LinkState::PinMismatch(PinProblem::HostKeyTypeUnsupported)
+    );
+    assert_eq!(fixture.clock.sleeps(), Vec::<Duration>::new());
+    assert_eq!(fixture.connector.opened(), 1);
+    fixture.link.shutdown().await;
+}
+
+#[test]
+fn the_default_keepalive_is_below_the_daemons_default_idle_timeout() {
+    let interval = LinkConfig::default()
+        .keepalive_interval
+        .expect("keepalive is on by default");
+
+    assert!(interval < DAEMON_DEFAULT_IDLE_TIMEOUT);
+    assert_eq!(interval, Duration::from_secs(300));
+}
+
+#[test]
+fn the_keepalive_follows_the_idle_timeout_the_daemon_is_configured_with() {
+    assert_eq!(
+        LinkConfig::for_daemon_idle_timeout(Duration::from_secs(60)).keepalive_interval,
+        Some(Duration::from_secs(20))
+    );
+    assert_eq!(
+        LinkConfig::for_daemon_idle_timeout(Duration::ZERO).keepalive_interval,
+        Some(Duration::from_secs(1)),
+        "never a busy loop"
+    );
 }
 
 #[tokio::test]
@@ -529,7 +592,7 @@ async fn shutting_down_a_connected_link_ends_in_stopped_and_drops_the_connection
 async fn a_connected_link_probes_the_server_so_an_idle_connection_stays_open() {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = FakeKeyring::new();
-    let pins = Arc::new(PinStore::new(
+    let pins = Arc::new(new_pin_store(
         directory.path().join("pins"),
         keyring.clone(),
     ));
@@ -567,7 +630,7 @@ async fn a_connected_link_probes_the_server_so_an_idle_connection_stays_open() {
 async fn a_server_that_stops_answering_is_dropped_and_retried() {
     let directory = tempfile::tempdir().expect("temp dir");
     let keyring = FakeKeyring::new();
-    let pins = Arc::new(PinStore::new(
+    let pins = Arc::new(new_pin_store(
         directory.path().join("pins"),
         keyring.clone(),
     ));
@@ -588,7 +651,7 @@ async fn a_server_that_stops_answering_is_dropped_and_retried() {
     );
     reaches(&link, LinkState::is_connected).await;
 
-    let state = reaches(&link, is_unreachable).await;
+    let state = reaches_within(&link, Duration::from_secs(300), is_unreachable).await;
 
     let LinkState::Unreachable { reason, .. } = state else {
         panic!("expected unreachable, got {state:?}");

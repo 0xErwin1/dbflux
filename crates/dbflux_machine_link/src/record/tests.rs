@@ -26,7 +26,7 @@ fn the_remote_command_names_the_forwarder_and_the_socket() {
 
     assert_eq!(
         record.remote_command(),
-        "dbflux-operator --socket /run/dbflux/operator.sock"
+        "dbflux-agent --socket /run/dbflux/operator.sock"
     );
 }
 
@@ -127,4 +127,31 @@ fn restoring_a_row_revalidates_it() {
     .expect_err("a tampered row is refused");
 
     assert_eq!(error.field, "host");
+}
+
+#[test]
+fn an_identity_file_openssh_would_interpret_or_split_wrongly_is_refused() {
+    for path in [
+        "/keys/%d/id",
+        "/keys/${HOME}/id",
+        "/keys/$HOME/id",
+        "/keys/\"id",
+        "/keys/'id",
+        "/keys/id\\x",
+        "/keys/id\nIdentityFile /etc/shadow",
+        "/keys/id#",
+    ] {
+        let mut machine = fields();
+        machine.identity_file = Some(PathBuf::from(path));
+        let error = MachineRecord::new(machine).expect_err(path);
+        assert_eq!(error.field, "identity file", "{path}");
+    }
+}
+
+#[test]
+fn an_identity_file_with_a_space_is_accepted_because_it_is_quoted() {
+    let mut machine = fields();
+    machine.identity_file = Some(PathBuf::from("/opt/keys/op key"));
+
+    MachineRecord::new(machine).expect("a space is safe once quoted");
 }

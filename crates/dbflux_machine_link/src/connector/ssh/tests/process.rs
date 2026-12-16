@@ -6,7 +6,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
-use super::*;
+use super::super::*;
 use crate::client::{ClientConfig, OperatorClient};
 use crate::test_support::sample_machine;
 
@@ -50,6 +50,7 @@ async fn the_spawned_process_gets_the_exact_argv_a_clean_environment_and_speaks_
         .map(str::to_string)
         .collect();
     let expected: Vec<String> = ssh_argv(&machine, &pin)
+        .expect("safe paths")
         .iter()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
@@ -100,4 +101,64 @@ async fn a_program_that_does_not_exist_is_a_spawn_error() {
         .expect("cannot spawn");
 
     assert!(!error.is_empty());
+}
+
+#[tokio::test]
+async fn ssh_gets_the_verified_pin_bytes_through_a_quoted_path_even_in_a_directory_with_a_space() {
+    use crate::host_key::{HostKey, blob_for_tests};
+    use crate::test_support::{FakeKeyring, new_pin_store};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let pins = new_pin_store(
+        directory.path().join("Application Support/pins"),
+        FakeKeyring::new(),
+    );
+    let key = HostKey::from_base64(&blob_for_tests([1; 32])).expect("key");
+    let machine = sample_machine();
+    pins.write(&machine, &key).expect("pin");
+    let machine = machine.with_pin(key.fingerprint());
+    let verified = pins.verify(&machine).expect("verified");
+    let verified_bytes = fs::read(verified.path()).expect("read");
+
+    // A process that can write only the pin file swaps it after the check
+    // and before `ssh` starts.
+    fs::write(pins.pin_path(machine.id()), "attacker ssh-ed25519 AAAA\n").expect("swap");
+
+    let log = directory.path().join("seen");
+    let program = stand_in(
+        directory.path(),
+        &format!(
+            "for argument in \"$@\"; do\ncase \"$argument\" in\nUserKnownHostsFile=*) value=${{argument#UserKnownHostsFile=}}; value=${{value%\\\"}}; value=${{value#\\\"}}; printf '%s' \"$value\" > {log}.path; cat \"$value\" > {log}.bytes;;\nesac\ndone",
+            log = log.display()
+        ),
+    );
+    let transport = SshConnector::with_program(program)
+        .open(&machine, verified.path())
+        .await
+        .expect("spawn");
+    transport.process.finish().await.expect("a report");
+
+    let seen_path = fs::read_to_string(format!("{}.path", log.display())).expect("path");
+    assert_eq!(seen_path, verified.path().to_string_lossy());
+    assert!(seen_path.contains("Application Support"));
+    assert_eq!(
+        fs::read(format!("{}.bytes", log.display())).expect("bytes"),
+        verified_bytes
+    );
+}
+
+#[tokio::test]
+async fn a_pin_path_openssh_would_expand_is_refused_before_ssh_starts() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let marker = directory.path().join("started");
+    let program = stand_in(directory.path(), &format!("touch {}", marker.display()));
+
+    let error = SshConnector::with_program(program)
+        .open(&sample_machine(), Path::new("/pins/%d/known_hosts"))
+        .await
+        .err()
+        .expect("refused");
+
+    assert!(error.contains("pin file"), "{error}");
+    assert!(!marker.exists(), "ssh was never started");
 }

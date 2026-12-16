@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::*;
 use crate::enrollment::ScanError;
 use crate::host_key::{HostKey, blob_for_tests};
-use crate::test_support::{FakeKeyring, MemoryStore, sample_fields};
+use crate::test_support::{FakeKeyring, MemoryStore, new_pin_store, sample_fields};
 
 struct FixedScanner(HostKey);
 
@@ -39,7 +39,7 @@ fn fixture() -> Fixture {
     let key = HostKey::from_base64(&blob_for_tests([4; 32])).expect("key");
     let links = MachineLinks::new(
         MemoryStore::new(),
-        Arc::new(PinStore::new(
+        Arc::new(new_pin_store(
             directory.path().join("pins"),
             keyring.clone(),
         )),
@@ -119,6 +119,33 @@ async fn enrolling_then_unlinking_leaves_no_pin_behind() {
 
     assert_eq!(fixture.keyring.len(), 0);
     assert_eq!(fixture.links.list().expect("list"), Vec::new());
+}
+
+#[tokio::test]
+async fn unlinking_still_forgets_the_machine_when_the_keyring_refuses_the_delete() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+    let pending = fixture
+        .links
+        .begin_enrollment(machine.id())
+        .await
+        .expect("begin");
+    let shown = pending.fingerprint().to_string();
+    pending.confirm(&shown).await.expect("confirm");
+    fixture.keyring.set_refuse_deletes(true);
+
+    let unlinked = fixture.links.unlink(machine.id()).expect("unlink succeeds");
+
+    assert!(unlinked);
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
+    assert!(
+        !fixture.links.pins.pin_path(machine.id()).exists(),
+        "the pin file is gone with the record"
+    );
+    assert!(
+        !fixture.links.unlink(machine.id()).expect("again"),
+        "a second unlink finds nothing to do instead of failing"
+    );
 }
 
 #[tokio::test]

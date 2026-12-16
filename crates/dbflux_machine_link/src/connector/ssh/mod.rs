@@ -84,9 +84,10 @@ pub(crate) fn bridge_environment(
 #[async_trait]
 impl Connector for SshConnector {
     async fn open(&self, machine: &MachineRecord, pin_file: &Path) -> Result<Transport, String> {
+        let argv = ssh_argv(machine, pin_file).map_err(|error| error.to_string())?;
         let mut command = Command::new(&self.program);
         command
-            .args(ssh_argv(machine, pin_file))
+            .args(argv)
             .env_clear()
             .envs(bridge_environment(std::env::vars_os()))
             .env("LC_ALL", "C")
@@ -172,7 +173,5 @@ impl TransportProcess for SshProcess {
     }
 }
 
-#[cfg(test)]
-mod process_tests;
 #[cfg(test)]
 mod tests;
