@@ -3,10 +3,11 @@ use crate::result_view::ResultViewMode;
 use dbflux_components::composites::control_shell;
 use dbflux_components::controls::{BadgeLabel, Button};
 use dbflux_components::icons::DriverIconTone;
+use dbflux_components::primitives::Chamfer;
 use dbflux_components::primitives::{
     FocusShape, Icon, Text, environment_definition_tag_text, environment_tone_badge, focus_ring,
 };
-use dbflux_components::tokens::{ChamferCut, EditorMetrics, Fields};
+use dbflux_components::tokens::{ChamferCut, ChromeColors, EditorMetrics, Fields};
 use dbflux_components::typography::AppFonts;
 use dbflux_core::{ConnectionEnvironment, EnvironmentDefinition, EnvironmentRef};
 use dbflux_ui_base::AsyncUpdateResultExt;
@@ -1523,6 +1524,102 @@ impl CodeDocument {
         )
     }
 
+    /// The machine the open connection runs on, `None` for a connection that
+    /// runs on this computer.
+    pub(super) fn connection_origin(&self, cx: &App) -> Option<dbflux_core::ConnectionOrigin> {
+        self.connected_profile(cx)?.runtime.origin.clone()
+    }
+
+    /// The machine chip that leads the context bar of a connection that runs
+    /// on a linked machine: the machine, then the connection, database and
+    /// schema it holds.
+    pub(super) fn render_machine_chip(&self, cx: &App) -> Option<AnyElement> {
+        let origin = self.connection_origin(cx)?;
+        let theme = cx.theme();
+        let tint = ChromeColors::tint(theme);
+
+        Some(
+            div()
+                .id("exec-machine-chip")
+                .debug_selector(|| "exec-machine-chip".to_string())
+                .flex_none()
+                .relative()
+                .h(Fields::HEIGHT)
+                .flex()
+                .items_center()
+                .gap(Fields::GAP)
+                .px(Fields::PADDING_X)
+                .child(
+                    Chamfer::new(ChamferCut::CONTROL)
+                        .fill(tint.opacity(EditorMetrics::BANNER_FILL_ALPHA * 2.0))
+                        .border(tint.opacity(EditorMetrics::BANNER_LINE_ALPHA)),
+                )
+                .child(
+                    Icon::new(AppIcon::Server)
+                        .size(EditorMetrics::SELECTOR_ICON)
+                        .color(tint),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tint)
+                        .child(origin.machine_name),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The banner under the context bar of a connection that runs on a linked
+    /// machine (AppByzEditor, linked machines): where the statements run, and
+    /// that nothing runs on this computer.
+    pub(super) fn render_origin_banner(&self, cx: &App) -> Option<AnyElement> {
+        let origin = self.connection_origin(cx)?;
+        let theme = cx.theme();
+        let tint = ChromeColors::tint(theme);
+
+        Some(
+            div()
+                .id("origin-banner")
+                .debug_selector(|| "origin-banner".to_string())
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(EditorMetrics::BANNER_GAP)
+                .h(EditorMetrics::BANNER_HEIGHT)
+                .px(EditorMetrics::BANNER_PADDING_X)
+                .bg(tint.opacity(EditorMetrics::BANNER_FILL_ALPHA))
+                .border_b_1()
+                .border_color(tint.opacity(EditorMetrics::BANNER_LINE_ALPHA))
+                .text_size(Fields::TEXT)
+                .child(
+                    Icon::new(AppIcon::Server)
+                        .size(EditorMetrics::BANNER_ICON)
+                        .color(tint),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tint)
+                        .child(dbflux_i18n::t!(
+                            "machines.editor.runs_on",
+                            machine = origin.machine_name.clone()
+                        )),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.foreground)
+                        .child(dbflux_i18n::t!(
+                            "machines.editor.runs_on_detail",
+                            machine = origin.machine_name
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The production banner under the context bar (AppByzEditor): a danger
     /// stripe warning that dangerous statements ask for confirmation.
     pub(super) fn render_production_banner(&self, cx: &App) -> Option<AnyElement> {
@@ -1802,6 +1899,12 @@ impl CodeDocument {
             .flex_wrap()
             .items_center()
             .gap(EditorMetrics::CONTEXT_GAP)
+            .children(
+                self.render_machine_chip(cx)
+                    .map(|chip| [chip, context_separator(theme).into_any_element()])
+                    .into_iter()
+                    .flatten(),
+            )
             .child(
                 div()
                     .flex_none()

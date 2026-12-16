@@ -1393,6 +1393,7 @@ impl Render for CodeDocument {
 
         let context_bar = self.render_context_bar(cx).into_any_element();
         let production_banner = self.render_production_banner(cx);
+        let origin_banner = self.render_origin_banner(cx);
 
         let editor_view = if self.routine_definition_pending {
             self.render_awaiting_connection(cx).into_any_element()
@@ -1428,6 +1429,7 @@ impl Render for CodeDocument {
             .bg(bg)
             .track_focus(&self.focus_handle)
             .child(context_bar)
+            .when_some(origin_banner, |el, banner| el.child(banner))
             .when_some(production_banner, |el, banner| el.child(banner))
             .child(
                 div()

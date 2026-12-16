@@ -302,6 +302,38 @@ impl StatusBar {
             .into_any_element()
     }
 
+    /// The machine the active connection runs on, beside the connection chip,
+    /// in the accent the linked machines carry in the tree and the editor.
+    /// `None` for a connection that runs on this computer.
+    fn render_machine(&self, cx: &App) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let machine = self
+            .app_state
+            .read(cx)
+            .active_connection()?
+            .profile
+            .runtime
+            .origin
+            .as_ref()?
+            .machine_name
+            .clone();
+        let tint = dbflux_components::tokens::ChromeColors::tint(theme);
+
+        Some(
+            StatusChip::new("status-bar-machine")
+                .tone(tint)
+                .wash(true)
+                .build(cx)
+                .child(
+                    Icon::new(AppIcon::Server)
+                        .size(ShellMetrics::STATUS_ICON)
+                        .color(tint),
+                )
+                .child(machine)
+                .into_any_element(),
+        )
+    }
+
     /// Color of the connection chip: the text color of the environment's
     /// tone, success for a connection without an environment.
     fn connection_accent(
@@ -483,6 +515,7 @@ impl Render for StatusBar {
             .text_color(cx.theme().muted_foreground)
             .overflow_hidden()
             .child(self.render_connection(cx))
+            .children(self.render_machine(cx))
             .child(Self::render_statement(summary, cx))
             // Read-only indicator — shown only for the active connection,
             // differentiating whether the profile or the server enforced it.
@@ -793,6 +826,63 @@ mod tests {
         });
 
         (app_state, window)
+    }
+
+    fn connect_fake(
+        app_state: &gpui::Entity<AppStateEntity>,
+        window: &mut gpui::VisualTestContext,
+        on_machine: bool,
+    ) {
+        let driver = dbflux_test_support::fake_driver::FakeDriver::new(dbflux_core::DbKind::SQLite);
+        let mut profile = dbflux_core::ConnectionProfile::new(
+            "shop-eu",
+            dbflux_core::DbConfig::SQLite {
+                path: ":memory:".into(),
+                connection_id: None,
+            },
+        );
+        if on_machine {
+            profile.runtime.origin = Some(dbflux_core::ConnectionOrigin {
+                machine_id: "m1".to_string(),
+                machine_name: "vps-agents".to_string(),
+                profile_id: "p1".to_string(),
+            });
+        }
+        let connection = driver.connect_arc(&profile).expect("fake connection");
+        app_state.update(window, |state, cx| {
+            state.apply_connect_profile(
+                profile,
+                connection,
+                None,
+                None,
+                false,
+                dbflux_core::WritePrivilege::Unknown,
+            );
+            cx.emit(AppStateChanged);
+        });
+        window.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_connection_on_a_machine_shows_the_machine_beside_it(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+        window.run_until_parked();
+        assert!(window.debug_bounds("status-bar-machine").is_none());
+
+        connect_fake(&app_state, window, true);
+
+        assert!(window.debug_bounds("status-bar-connection").is_some());
+        assert!(window.debug_bounds("status-bar-machine").is_some());
+    }
+
+    #[gpui::test]
+    fn a_local_connection_shows_no_machine(cx: &mut gpui::TestAppContext) {
+        let (app_state, window) = status_bar_window(cx);
+
+        connect_fake(&app_state, window, false);
+
+        assert!(window.debug_bounds("status-bar-connection").is_some());
+        assert!(window.debug_bounds("status-bar-machine").is_none());
     }
 
     #[gpui::test]
