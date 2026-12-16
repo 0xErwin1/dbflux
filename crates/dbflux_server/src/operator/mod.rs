@@ -32,6 +32,7 @@
 //! `refusals` bound and stop all of it.
 
 mod audit;
+mod confirmation;
 mod connect;
 mod copy;
 mod dispatch;
@@ -104,6 +105,7 @@ struct ConnectionIdentity {
 #[derive(Debug, Clone, Copy, Default)]
 struct ClientFeatures {
     result_paging: bool,
+    typed_confirmation: bool,
 }
 
 impl ClientFeatures {
@@ -111,6 +113,7 @@ impl ClientFeatures {
         use dbflux_ipc::daemon_socket::OperatorCapability;
         Self {
             result_paging: capabilities.contains(&OperatorCapability::ResultPaging),
+            typed_confirmation: capabilities.contains(&OperatorCapability::TypedConfirmation),
         }
     }
 }
@@ -119,6 +122,9 @@ impl ClientFeatures {
 struct ChannelError {
     code: &'static str,
     message: String,
+    /// The challenge that lets the operator answer this refusal, when it can
+    /// be answered.
+    confirmation: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
 }
 
 impl ChannelError {
@@ -126,6 +132,25 @@ impl ChannelError {
         Self {
             code,
             message: message.into(),
+            confirmation: None,
+        }
+    }
+
+    fn with_challenge(
+        mut self,
+        challenge: Option<dbflux_ipc::daemon_socket::ConfirmationChallenge>,
+    ) -> Self {
+        self.confirmation = challenge;
+        self
+    }
+
+    /// The reply that carries this refusal for request `id`.
+    fn into_response(self, id: u64) -> OperatorResponse {
+        match self.confirmation {
+            Some(challenge) => {
+                OperatorResponse::error_with_confirmation(id, self.code, self.message, challenge)
+            }
+            None => OperatorResponse::error(id, self.code, self.message),
         }
     }
 }

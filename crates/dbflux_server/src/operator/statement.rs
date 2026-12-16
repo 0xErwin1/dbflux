@@ -8,10 +8,11 @@ use dbflux_core::{
     Connection, ConnectionProfile, DangerousQueryKind, EnvironmentDecision,
     ExecutionClassification, QueryRequest, ReadOnlyEnforcement, classify_query_for_language,
 };
-use dbflux_ipc::daemon_socket::{MAX_RETAINED_ROWS, error_code};
+use dbflux_ipc::daemon_socket::{MAX_RETAINED_ROWS, StatementConfirmation, error_code};
 use dbflux_ipc::daemon_socket::{OperatorReply, OperatorResponse};
 use dbflux_ipc::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
 
+use super::confirmation::{ConfirmationGate, ConfirmationOutcome, statement_digest};
 use super::policy::{classification_rank, environment_decision_text, refuse_unenforceable_read};
 use super::sessions::{OperatorSession, SessionInFlight};
 use super::tasks::run_after_cancellable_stage;
@@ -47,6 +48,7 @@ struct Prepared {
     features: ClientFeatures,
     profile: ConnectionProfile,
     rating: Rating,
+    confirmation: ConfirmationOutcome,
     ready: Result<ReadyStatement, ChannelError>,
 }
 
@@ -66,6 +68,7 @@ impl OperatorServer {
         session_id: &str,
         request: QueryRequestDto,
         features: ClientFeatures,
+        confirmation: Option<StatementConfirmation>,
     ) -> OperatorResponse {
         let prepare = async {
             let session = self.session_of(identity.connection_id, session_id)?;
@@ -79,8 +82,10 @@ impl OperatorServer {
             // profile's read-only flag and its environment rules (S5), never
             // the MCP approval queue.
             let mut rating = self.rate_statement(&profile, &request.sql).await;
+            let mut gate =
+                ConfirmationGate::new(features, statement_digest(&profile, &request), confirmation);
             let ready = self
-                .prepare_rated_statement(&session, &profile, &mut rating, request)
+                .prepare_rated_statement(&session, &profile, &mut rating, &mut gate, request)
                 .await;
             Ok(Prepared {
                 _in_flight: in_flight,
@@ -88,6 +93,7 @@ impl OperatorServer {
                 features,
                 profile,
                 rating,
+                confirmation: gate.outcome,
                 ready,
             })
         };
@@ -97,7 +103,7 @@ impl OperatorServer {
             move |prepared: Result<Prepared, ChannelError>| async move {
                 match prepared {
                     Ok(prepared) => server.dispatch_statement(identity, id, prepared).await,
-                    Err(failure) => OperatorResponse::error(id, failure.code, failure.message),
+                    Err(failure) => failure.into_response(id),
                 }
             },
         )
@@ -120,6 +126,7 @@ impl OperatorServer {
             features,
             profile,
             rating,
+            confirmation,
             ready,
         } = prepared;
         let page_size = ready
@@ -152,6 +159,7 @@ impl OperatorServer {
                     audit::StatementOutcome {
                         classification: &classification,
                         environment,
+                        confirmation: confirmation.label(),
                         outcome: EventOutcome::Success,
                         error_code: None,
                         error_message: None,
@@ -177,13 +185,14 @@ impl OperatorServer {
                     audit::StatementOutcome {
                         classification: &classification,
                         environment,
+                        confirmation: confirmation.label(),
                         outcome: EventOutcome::Failure,
                         error_code: Some(failure.code),
                         error_message: Some(&failure.message),
                     },
                 )
                 .await;
-                OperatorResponse::error(id, failure.code, failure.message)
+                failure.into_response(id)
             }
         }
     }
@@ -204,22 +213,31 @@ impl OperatorServer {
 
     /// Checks the rules, opens the connection and re-rates at the driver's
     /// own rating. Nothing here reaches the driver's `execute`.
+    ///
+    /// The statement's confirmation requirements are known at two points —
+    /// from the shared heuristic before the connection opens, and from the
+    /// driver's own rating after — and the gate decides at both, so a
+    /// statement that needs a confirmation is refused before any connection is
+    /// made whenever the shared heuristic can already tell.
     async fn prepare_rated_statement(
         &self,
-        session: &super::sessions::OperatorSession,
+        session: &OperatorSession,
         profile: &ConnectionProfile,
         rating: &mut Rating,
+        gate: &mut ConfirmationGate,
         request: QueryRequestDto,
     ) -> Result<ReadyStatement, ChannelError> {
         let dangerous = self.dangerous_before_connect(profile, &request.sql);
-        self.check_profile_rules(
-            profile,
-            rating.classification,
-            &rating.environment,
-            dangerous,
-        )
-        .await?;
+        let reasons = self
+            .profile_requirement(
+                profile,
+                rating.classification,
+                &rating.environment,
+                dangerous,
+            )
+            .await?;
 
+        // Refusals no confirmation changes come before one is asked for.
         if let Some(driver) = self.state.driver_registry.get(&profile.driver_id()) {
             refuse_unenforceable_read(
                 &profile.driver_id(),
@@ -227,6 +245,7 @@ impl OperatorServer {
                 driver.metadata().enforces_read_only(),
             )?;
         }
+        self.require_confirmation(session, profile, gate, &reasons)?;
 
         // The connection opens here, on first use, so a refusal above never
         // touches an unreachable database.
@@ -254,13 +273,15 @@ impl OperatorServer {
         // the desktop and the headless gate use, is the last word: a
         // dialect the shared heuristic cannot read is judged here.
         let dangerous = connection.language_service().detect_dangerous(&request.sql);
-        self.check_profile_rules(
-            profile,
-            rating.classification,
-            &rating.environment,
-            dangerous,
-        )
-        .await?;
+        let reasons = self
+            .profile_requirement(
+                profile,
+                rating.classification,
+                &rating.environment,
+                dangerous,
+            )
+            .await?;
+        self.require_confirmation(session, profile, gate, &reasons)?;
 
         Ok(ReadyStatement {
             connection,

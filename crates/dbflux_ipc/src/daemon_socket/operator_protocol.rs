@@ -79,10 +79,14 @@ pub enum OperatorCapability {
     /// cursor for the rest. A client that declares it in its hello must read
     /// the `page` of a statement reply and fetch the pages it wants.
     ResultPaging,
+    /// Typed confirmation: a statement the profile's rules would refuse until
+    /// the operator confirms it is answered with a challenge, and
+    /// `execute_statement` takes the confirmation that answers it.
+    TypedConfirmation,
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 7] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 8] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -90,6 +94,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 7] = [
     OperatorCapability::Unlock,
     OperatorCapability::SchemaGranular,
     OperatorCapability::ResultPaging,
+    OperatorCapability::TypedConfirmation,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -192,6 +197,40 @@ pub struct ProfileSummary {
     pub secret_source: String,
 }
 
+/// What the daemon asks the operator to type before it runs a statement it
+/// would otherwise refuse, issued in a `confirmation_required` or
+/// `confirmation_refused` error to a client that declared
+/// [`OperatorCapability::TypedConfirmation`].
+///
+/// The token is the daemon's own record of this one statement on this one
+/// session: nothing in it is a decision, and the daemon recomputes every rule
+/// when the confirmation comes back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationChallenge {
+    /// Opaque, single-use, bound to the session, the statement and the
+    /// profile that were refused. Sent back in
+    /// [`StatementConfirmation::token`].
+    pub token: String,
+    /// The exact text the operator must type: the profile's name.
+    pub phrase: String,
+    /// Why the statement needs confirming, machine-readable:
+    /// `environment_confirm_typed` and `dangerous:<kind>`.
+    pub reasons: Vec<String>,
+    /// How long the token stays good, in milliseconds from this reply.
+    pub expires_in_ms: u64,
+}
+
+/// A confirmation sent with `execute_statement` to answer a
+/// [`ConfirmationChallenge`]. The statement must be the one that was refused,
+/// byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementConfirmation {
+    /// The challenge's token.
+    pub token: String,
+    /// What the operator typed.
+    pub phrase: String,
+}
+
 /// Where one page of a paged result sits, and what the daemon did to the rest.
 ///
 /// A statement reply carries it for a client that declared
@@ -287,6 +326,10 @@ pub enum OperatorOp {
         /// Boxed so this one heavyweight request does not widen every other
         /// variant of the enum; the wire shape is unchanged.
         request: Box<QueryRequestDto>,
+        /// The answer to a challenge from an earlier refusal of this same
+        /// statement. Needs [`OperatorCapability::TypedConfirmation`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<StatementConfirmation>,
     },
     /// The schema of a session's database.
     BrowseSchema {
@@ -377,6 +420,10 @@ impl OperatorOp {
             | Self::SchemaForDatabase { .. }
             | Self::TableDetails { .. } => Some(OperatorCapability::SchemaGranular),
             Self::FetchPage { .. } => Some(OperatorCapability::ResultPaging),
+            Self::ExecuteStatement {
+                confirmation: Some(_),
+                ..
+            } => Some(OperatorCapability::TypedConfirmation),
             _ => None,
         }
     }
@@ -483,6 +530,11 @@ pub enum OperatorReply {
     Error {
         code: String,
         message: String,
+        /// Present on `confirmation_required` and `confirmation_refused` for
+        /// a client that declared [`OperatorCapability::TypedConfirmation`]
+        /// and whose statement the operator can still confirm.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<ConfirmationChallenge>,
     },
 }
 
@@ -502,6 +554,25 @@ impl OperatorResponse {
             reply: OperatorReply::Error {
                 code: code.into(),
                 message: message.into(),
+                confirmation: None,
+            },
+        }
+    }
+
+    /// An error reply for `id` that carries a challenge the operator can
+    /// answer.
+    pub fn error_with_confirmation(
+        id: u64,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        confirmation: ConfirmationChallenge,
+    ) -> Self {
+        Self {
+            id,
+            reply: OperatorReply::Error {
+                code: code.into(),
+                message: message.into(),
+                confirmation: Some(confirmation),
             },
         }
     }
@@ -521,12 +592,18 @@ pub mod error_code {
     pub const READ_ONLY: &str = "read_only";
     /// The profile's environment rule refuses the statement.
     pub const ENVIRONMENT_REFUSED: &str = "environment_refused";
-    /// The statement needs a confirmation the channel cannot carry: the
-    /// environment asks for a typed confirmation or an approval, or the
-    /// statement is a dangerous one. There is no confirmation field in the
-    /// protocol yet (a typed-confirmation field is future work), so the
-    /// statement is refused before any connection is made.
+    /// The statement needs a confirmation: the environment asks for a typed
+    /// confirmation, or the statement is a dangerous one. A client that
+    /// declared [`OperatorCapability::TypedConfirmation`] gets a challenge to
+    /// answer; any other gets the refusal alone, and so does a statement that
+    /// needs an approval, which no confirmation replaces.
     pub const CONFIRMATION_REQUIRED: &str = "confirmation_required";
+    /// The confirmation sent with a statement was refused, and the statement
+    /// did not run: it was not issued for this session and statement, was
+    /// already used, had expired, or the phrase was not the one required. The
+    /// token is spent either way; the error carries a fresh challenge when the
+    /// statement can still be confirmed.
+    pub const CONFIRMATION_REFUSED: &str = "confirmation_refused";
     pub const CONNECT_FAILED: &str = "connect_failed";
     pub const EXECUTION_FAILED: &str = "execution_failed";
     /// The encrypted store is locked; the operator must unlock it first.
@@ -894,6 +971,7 @@ mod tests {
                     database: None,
                     execution_context: None,
                 }),
+                confirmation: None,
             },
         );
 
@@ -1079,6 +1157,92 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&OperatorCapability::ResultPaging).expect("serialize"),
             r#""result_paging""#
+        );
+    }
+
+    fn execute_line(confirmation: &str) -> String {
+        format!(
+            r#"{{"id":9,"sequence":4,"op":"execute_statement","session_id":"s","request":{{"sql":"DELETE FROM t","params":[],"limit":null,"offset":null,"statement_timeout_ms":null,"database":null,"execution_context":null}}{confirmation}}}"#
+        )
+    }
+
+    #[test]
+    fn an_execute_without_a_confirmation_is_the_frame_old_clients_send() {
+        let parsed: OperatorRequest =
+            serde_json::from_str(&execute_line("")).expect("the old shape parses");
+        match &parsed.op {
+            OperatorOp::ExecuteStatement { confirmation, .. } => assert_eq!(confirmation, &None),
+            other => panic!("unexpected operation: {other:?}"),
+        }
+        assert_eq!(parsed.op.required_capability(), None);
+        let again = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!again.contains("confirmation"), "{again}");
+    }
+
+    #[test]
+    fn an_execute_with_a_confirmation_needs_typed_confirmation() {
+        let line = execute_line(r#","confirmation":{"token":"abc","phrase":"prod"}"#);
+
+        let parsed: OperatorRequest = serde_json::from_str(&line).expect("parses");
+
+        match &parsed.op {
+            OperatorOp::ExecuteStatement { confirmation, .. } => assert_eq!(
+                confirmation,
+                &Some(StatementConfirmation {
+                    token: "abc".to_string(),
+                    phrase: "prod".to_string(),
+                })
+            ),
+            other => panic!("unexpected operation: {other:?}"),
+        }
+        assert_eq!(
+            parsed.op.required_capability(),
+            Some(OperatorCapability::TypedConfirmation)
+        );
+    }
+
+    #[test]
+    fn an_error_reply_carries_its_challenge_only_when_it_has_one() {
+        let plain = serde_json::to_string(&OperatorResponse::error(1, "read_only", "no"))
+            .expect("serialize");
+        assert!(!plain.contains("confirmation"), "{plain}");
+        let old_shape: OperatorResponse =
+            serde_json::from_str(r#"{"id":1,"type":"error","code":"c","message":"m"}"#)
+                .expect("an old error parses");
+        assert!(matches!(
+            old_shape.reply,
+            OperatorReply::Error {
+                confirmation: None,
+                ..
+            }
+        ));
+
+        let challenge = ConfirmationChallenge {
+            token: "t".to_string(),
+            phrase: "prod".to_string(),
+            reasons: vec!["environment_confirm_typed".to_string()],
+            expires_in_ms: 120_000,
+        };
+        let line = serde_json::to_string(&OperatorResponse::error_with_confirmation(
+            2,
+            error_code::CONFIRMATION_REQUIRED,
+            "confirm it",
+            challenge.clone(),
+        ))
+        .expect("serialize");
+        let parsed: OperatorResponse = serde_json::from_str(&line).expect("parse");
+        match parsed.reply {
+            OperatorReply::Error { confirmation, .. } => assert_eq!(confirmation, Some(challenge)),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_confirmation_is_advertised_and_named_in_snake_case() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::TypedConfirmation));
+        assert_eq!(
+            serde_json::to_string(&OperatorCapability::TypedConfirmation).expect("serialize"),
+            r#""typed_confirmation""#
         );
     }
 }

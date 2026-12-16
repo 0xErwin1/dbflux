@@ -4,6 +4,8 @@
 //! `tests/daemon_operator_socket.rs`.
 
 mod audit;
+#[cfg(feature = "postgres")]
+mod confirmation;
 mod copy;
 #[cfg(feature = "postgres")]
 mod harness;

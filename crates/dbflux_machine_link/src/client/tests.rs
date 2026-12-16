@@ -537,3 +537,65 @@ async fn the_hello_declares_every_capability_the_client_understands() {
         other => panic!("not a hello: {other:?}"),
     }
 }
+
+fn execute(confirmation: Option<dbflux_ipc::daemon_socket::StatementConfirmation>) -> OperatorOp {
+    OperatorOp::ExecuteStatement {
+        session_id: "session".to_string(),
+        request: Box::new(dbflux_ipc::driver_protocol::QueryRequestDto {
+            sql: "DELETE FROM t".to_string(),
+            params: Vec::new(),
+            limit: None,
+            offset: None,
+            statement_timeout_ms: None,
+            database: None,
+            execution_context: None,
+        }),
+        confirmation,
+    }
+}
+
+#[tokio::test]
+async fn a_confirmation_is_refused_locally_when_the_server_did_not_advertise_typed_confirmation() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    let error = client
+        .request(execute(Some(
+            dbflux_ipc::daemon_socket::StatementConfirmation {
+                token: "t".to_string(),
+                phrase: "prod".to_string(),
+            },
+        )))
+        .await
+        .expect_err("the capability is missing");
+
+    assert_eq!(
+        error,
+        ClientError::CapabilityUnavailable {
+            capability: OperatorCapability::TypedConfirmation
+        }
+    );
+    assert!(
+        !log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ExecuteStatement { .. })),
+        "a confirmation never reaches a daemon that does not know it"
+    );
+}
+
+#[tokio::test]
+async fn a_statement_without_a_confirmation_is_sent_to_a_server_without_the_capability() {
+    let (result, log) = connect(Script::Capabilities(vec![OperatorCapability::Sessions])).await;
+    let (client, _) = connected(result);
+
+    // The fake answers an unknown operation with an error reply; what matters
+    // is that the request went out: statements work against every daemon.
+    let reply = client.request(execute(None)).await.expect("a reply");
+
+    assert!(matches!(reply, OperatorReply::Error { .. }), "{reply:?}");
+    assert!(
+        log.requests()
+            .iter()
+            .any(|request| matches!(request.op, OperatorOp::ExecuteStatement { .. }))
+    );
+}

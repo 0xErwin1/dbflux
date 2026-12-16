@@ -218,16 +218,64 @@ daemon's own known-hosts file already holds the bastion's key.
 
 A statement through the operator channel follows the profile's read-only flag, its
 environment rule and the dangerous-query check, in the same order as the headless
-commands. The channel has no field to type a confirmation, so a statement that
-needs one is refused with `confirmation_required`: an environment rule of typed
-confirmation or approval, or a dangerous statement such as `DELETE` without
-`WHERE`. For SQL the refusal comes before any connection is made. For other
-languages (MongoDB) the environment rule is checked first, but a dangerous
-statement is judged by the driver's language service after the connection opens,
-so the tunnel and database session are used before the refusal; nothing runs. A typed-confirmation field is future work.
+commands. Two things can stand between the statement and the database that the
+operator can answer, and the rest are refusals nothing answers:
+
+- **A typed confirmation** is what the environment rule "typed confirmation" and a
+  dangerous statement (such as `DELETE` without `WHERE`) ask for. See "Typed
+  confirmation" below.
+- **No confirmation changes** a read-only profile (`read_only`), an environment that
+  refuses mutations or destructive statements (`environment_refused`), an
+  environment that requires an approval (`confirmation_required`, with no challenge:
+  a typed phrase is not an approval and the operator channel does not grant
+  approvals), or a read on a driver that cannot enforce read-only execution
+  (`read_only_unenforceable`). These are answered the same with or without a
+  confirmation attached.
+
+For SQL the refusal comes before any connection is made. For other languages
+(MongoDB) the environment rule is checked first, but a dangerous statement is judged
+by the driver's language service after the connection opens, so the tunnel and
+database session are used before the refusal; nothing runs.
 
 A read runs where the database itself refuses writes. A driver that cannot enforce
 that is refused for reads with `read_only_unenforceable`, naming the driver.
+
+### Typed confirmation
+
+A client that declares `typed_confirmation` is offered a way to run a statement the
+rules would otherwise refuse for a confirmation. The daemon decides everything; the
+client only answers.
+
+1. The statement is sent without a confirmation. The daemon refuses it with
+   `confirmation_required` and a `confirmation` challenge in the error:
+   `token` (128 random bits), `phrase` (the profile's name, which the operator must
+   type), `reasons` (`environment_confirm_typed`, `dangerous:<kind>`) and
+   `expires_in_ms` (120 s).
+2. The client shows the reasons and asks the operator to type the phrase, then sends
+   the same `execute_statement` with `confirmation: {token, phrase}`.
+3. The daemon recomputes the rules itself, from the statement, the profile and the
+   environment (nothing about the statement's class or the profile's rules is read
+   from the client), and looks the token up **in that session's store, removing it
+   whatever follows**: a token is single-use, so a wrong phrase, a guess or a replay
+   costs it. It accepts only a token that has not expired, was issued for exactly
+   this statement (a SHA-256 over the profile and every field of the request) and a
+   phrase equal to the profile's current name, byte for byte.
+4. A refused confirmation answers `confirmation_refused`, the statement does not run,
+   and the error carries a fresh challenge when the statement can still be confirmed.
+5. The reasons the daemon finds once the connection is open (the driver's own
+   dangerous-query detection, a higher classification) must be covered by what the
+   operator was shown. If the statement grew a requirement, it is challenged again
+   with the whole set.
+
+A session keeps at most 8 unspent challenges and drops the oldest. A client that did
+not declare the capability is never offered a challenge, gets the refusal it always
+got, and a confirmation it sends anyway is refused.
+
+Every statement row in the audit log names what confirmation did in
+`details_json.confirmation`: `not_required`, `challenge_issued` (the refusal that
+issued a challenge), `confirmed` (the execution), or `refused:<why>` (`unknown_or_used`,
+`expired`, `statement_mismatch`, `wrong_phrase`, `not_declared`). The token and the
+typed phrase are never written.
 
 ### Operator protocol capabilities
 
@@ -245,6 +293,7 @@ connection.
 | `sessions`, `copy_profile`, `approvals`, `audit`, `unlock` | The operations of the first version-2 daemons. |
 | `schema_granular` | `list_databases`, `schema_for_database` and `table_details`. |
 | `result_paging` | A statement's rows come back a page at a time, with `fetch_page` for the rest. |
+| `typed_confirmation` | `execute_statement` takes a `confirmation` that answers a challenge. |
 
 ### Granular schema calls
 
@@ -316,7 +365,8 @@ that produced the rows was audited, and it draws on the same request rate limit.
 
 | Code | Meaning |
 |---|---|
-| `confirmation_required` | The statement needs a confirmation the channel cannot carry. |
+| `confirmation_required` | The statement needs a typed confirmation (the error carries a challenge for a client that declared `typed_confirmation`), or needs an approval, which no confirmation replaces. |
+| `confirmation_refused` | The confirmation sent was refused and the statement did not run; its token is spent. |
 | `driver_unavailable` | The driver has no verified-TLS gate and no exception applies, or is not built in. |
 | `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
 | `too_many_statements` | 32 statements already in flight on the connection. |

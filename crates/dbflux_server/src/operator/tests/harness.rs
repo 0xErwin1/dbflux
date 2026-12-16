@@ -50,6 +50,9 @@ pub(super) struct FakeDatabase {
     pub(super) catalog_calls: AtomicUsize,
     /// Set to make every catalog call answer `NotSupported`.
     pub(super) catalog_unsupported: bool,
+    /// Set to make the driver declare that it cannot enforce read-only
+    /// execution.
+    pub(super) cannot_enforce_read_only: bool,
 }
 
 impl FakeDatabase {
@@ -62,6 +65,7 @@ impl FakeDatabase {
             executed: Mutex::new(Vec::new()),
             catalog_calls: AtomicUsize::new(0),
             catalog_unsupported: false,
+            cannot_enforce_read_only: false,
         }
     }
 
@@ -116,6 +120,7 @@ pub(super) fn column(name: &str, type_name: &str, is_primary_key: bool) -> Colum
 struct FakeDriver {
     real: dbflux_driver_postgres::PostgresDriver,
     database: Arc<FakeDatabase>,
+    metadata: DriverMetadata,
 }
 
 impl DbDriver for FakeDriver {
@@ -124,7 +129,7 @@ impl DbDriver for FakeDriver {
     }
 
     fn metadata(&self) -> &DriverMetadata {
-        self.real.metadata()
+        &self.metadata
     }
 
     fn form_definition(&self) -> &DriverFormDef {
@@ -156,6 +161,27 @@ impl DbDriver for FakeDriver {
 
     fn test_connection(&self, _profile: &ConnectionProfile) -> Result<(), DbError> {
         Ok(())
+    }
+}
+
+/// The marker a statement carries to be judged dangerous by the driver's own
+/// language service alone, which the shared heuristic before the connection
+/// cannot see.
+pub(super) const DRIVER_ONLY_DANGER: &str = "/*driver-dangerous*/";
+
+/// The shared SQL heuristic plus one dialect-only judgement.
+struct DriverLanguage;
+
+impl dbflux_core::LanguageService for DriverLanguage {
+    fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+        dbflux_core::ValidationResult::Valid
+    }
+
+    fn detect_dangerous(&self, query: &str) -> Option<dbflux_core::DangerousQueryKind> {
+        if query.contains(DRIVER_ONLY_DANGER) {
+            return Some(dbflux_core::DangerousQueryKind::Alter);
+        }
+        dbflux_core::detect_dangerous_query(query)
     }
 }
 
@@ -238,6 +264,10 @@ impl Connection for FakeConnection {
             .ok_or_else(|| DbError::object_not_found(format!("no table {table}")))
     }
 
+    fn language_service(&self) -> &dyn dbflux_core::LanguageService {
+        &DriverLanguage
+    }
+
     fn kind(&self) -> DbKind {
         DbKind::Postgres
     }
@@ -262,6 +292,9 @@ pub(super) struct ProfileSetup {
     /// The bytes all sessions may keep of paged results; the server's default
     /// when `None`.
     pub(super) retained_budget: Option<usize>,
+    /// How long a confirmation challenge lives; the server's default when
+    /// `None`.
+    pub(super) confirmation_ttl: Option<Duration>,
 }
 
 /// An operator server with one profile and the fake database behind it.
@@ -316,6 +349,15 @@ impl Harness {
             Arc::new(FakeDriver {
                 real: dbflux_driver_postgres::PostgresDriver::new(),
                 database: Arc::clone(&database),
+                metadata: {
+                    let mut metadata = dbflux_driver_postgres::METADATA.clone();
+                    if database.cannot_enforce_read_only
+                        && let Some(transactions) = metadata.transactions.as_mut()
+                    {
+                        transactions.supports_read_only = false;
+                    }
+                    metadata
+                },
             }),
         );
 
@@ -353,6 +395,9 @@ impl Harness {
         if let Some(ttl) = setup.cursor_ttl {
             server = server.with_cursor_ttl(ttl);
         }
+        if let Some(ttl) = setup.confirmation_ttl {
+            server = server.with_confirmation_ttl(ttl);
+        }
         if let Some(bytes) = setup.retained_budget {
             server = server.with_retained_budget(bytes);
         }
@@ -380,6 +425,7 @@ impl Harness {
             "unlock",
             "schema_granular",
             "result_paging",
+            "typed_confirmation",
         ])
         .await
     }

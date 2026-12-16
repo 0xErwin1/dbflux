@@ -116,6 +116,7 @@ impl OperatorServer {
                 OperatorOp::ExecuteStatement {
                     session_id,
                     request,
+                    confirmation,
                 } => {
                     let connection = ConnectionRefs {
                         writer,
@@ -124,7 +125,7 @@ impl OperatorServer {
                         identity,
                         features,
                     };
-                    self.spawn_statement(&connection, id, session_id, *request)
+                    self.spawn_statement(&connection, id, session_id, *request, confirmation)
                         .await;
                     true
                 }
@@ -163,6 +164,7 @@ impl OperatorServer {
         id: u64,
         session_id: String,
         request: dbflux_ipc::driver_protocol::QueryRequestDto,
+        confirmation: Option<dbflux_ipc::daemon_socket::StatementConfirmation>,
     ) {
         let ConnectionRefs {
             writer,
@@ -196,7 +198,7 @@ impl OperatorServer {
             // with the connection. The connection's end sends the driver's
             // own cancel first.
             let response = server
-                .execute_statement(identity, id, &session_id, request, features)
+                .execute_statement(identity, id, &session_id, request, features, confirmation)
                 .await;
             if !send(&writer, response).await {
                 // The reply could not be written; a later request must not
@@ -233,7 +235,7 @@ impl OperatorServer {
         };
         match result {
             Ok(reply) => OperatorResponse { id, reply },
-            Err(failure) => OperatorResponse::error(id, failure.code, failure.message),
+            Err(failure) => failure.into_response(id),
         }
     }
 

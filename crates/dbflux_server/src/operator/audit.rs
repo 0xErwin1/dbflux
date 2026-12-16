@@ -114,6 +114,9 @@ async fn write_bounded(state: &ServerState, event: EventRecord) -> Result<(), St
 pub(crate) struct StatementOutcome<'a> {
     pub classification: &'a str,
     pub environment: &'a str,
+    /// What typed confirmation did for the statement: `not_required`,
+    /// `confirmed`, `challenge_issued` or `refused:<why>`.
+    pub confirmation: &'a str,
     pub outcome: EventOutcome,
     pub error_code: Option<&'a str>,
     pub error_message: Option<&'a str>,
@@ -148,14 +151,15 @@ pub(crate) fn statement_event(
     .with_object_ref("connection_profile", &profile_id)
     .with_summary(format!(
         "Operator uid {uid} ran a statement on profile '{}' ({profile_id}) \
-         classified {} under environment decision {}",
-        profile.name, facts.classification, facts.environment
+         classified {} under environment decision {} (confirmation: {})",
+        profile.name, facts.classification, facts.environment, facts.confirmation
     ))
     .with_details_json(
         serde_json::json!({
             "profile_id": profile_id,
             "classification": facts.classification,
             "environment": facts.environment,
+            "confirmation": facts.confirmation,
         })
         .to_string(),
     );

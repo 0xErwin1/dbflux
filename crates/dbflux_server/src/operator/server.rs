@@ -16,6 +16,7 @@ use dbflux_mcp_server::state::ServerState;
 use tokio::net::UnixStream;
 
 use super::audit::RefusalAudit;
+use super::confirmation::DEFAULT_CONFIRMATION_TTL;
 use super::limits::UidRates;
 use super::paging::{DEFAULT_CURSOR_TTL, RETAINED_BYTES_BUDGET, RetainedBudget};
 use super::sessions::OperatorSession;
@@ -56,6 +57,8 @@ pub struct OperatorServer {
     pub(super) cursor_ttl: Duration,
     /// The bytes every session's retained results may take together.
     pub(super) retained_budget: Arc<RetainedBudget>,
+    /// How long a confirmation challenge stays good after it is issued.
+    pub(super) confirmation_ttl: Duration,
 }
 
 impl OperatorServer {
@@ -75,6 +78,7 @@ impl OperatorServer {
             request_rates: Arc::new(StdMutex::new(UidRates::production())),
             cursor_ttl: DEFAULT_CURSOR_TTL,
             retained_budget: RetainedBudget::new(RETAINED_BYTES_BUDGET),
+            confirmation_ttl: DEFAULT_CONFIRMATION_TTL,
         }
     }
 
@@ -83,6 +87,14 @@ impl OperatorServer {
     #[cfg(test)]
     pub(super) fn with_retained_budget(mut self, bytes: usize) -> Self {
         self.retained_budget = RetainedBudget::new(bytes);
+        self
+    }
+
+    /// The same server with another challenge lifetime, for the tests that
+    /// wait one out.
+    #[cfg(test)]
+    pub(super) fn with_confirmation_ttl(mut self, confirmation_ttl: Duration) -> Self {
+        self.confirmation_ttl = confirmation_ttl;
         self
     }
 
@@ -109,6 +121,7 @@ impl OperatorServer {
             request_rates: Arc::clone(&self.request_rates),
             cursor_ttl: self.cursor_ttl,
             retained_budget: Arc::clone(&self.retained_budget),
+            confirmation_ttl: self.confirmation_ttl,
         }
     }
 

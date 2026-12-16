@@ -543,7 +543,7 @@ fn parse_hello_reply(frame: &[u8]) -> Result<(String, ServerHello), ClientError>
                 },
             ))
         }
-        OperatorReply::Error { code, message } => Err(ClientError::Refused {
+        OperatorReply::Error { code, message, .. } => Err(ClientError::Refused {
             code: printable(&code, 64),
             message: printable(&message, 200),
         }),

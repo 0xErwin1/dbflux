@@ -32,6 +32,8 @@ pub(super) struct OperatorSession {
     /// The rows of paged results still to be fetched. Dropped with the
     /// session, so closing it or ending its connection frees them.
     pub(super) cursors: std::sync::Mutex<super::paging::CursorStore>,
+    /// The confirmation challenges issued on this session and not yet spent.
+    pub(super) challenges: std::sync::Mutex<super::confirmation::ChallengeStore>,
 }
 
 impl OperatorSession {
@@ -99,6 +101,7 @@ impl OperatorServer {
             connection: tokio::sync::Mutex::new(None),
             in_flight: AtomicUsize::new(0),
             cursors: std::sync::Mutex::new(Default::default()),
+            challenges: std::sync::Mutex::new(Default::default()),
         });
         // The caps are checked and the session inserted under one lock, so
         // two opens racing for the last slot cannot both take it.
