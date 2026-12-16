@@ -159,3 +159,24 @@ fn reconnecting_a_machine_without_a_pin_is_refused() {
         Err(LinksError::NotEnrolled)
     );
 }
+
+#[test]
+fn unlinking_waits_for_a_link_operation_in_flight() {
+    let fixture = fixture();
+    let added = fixture
+        .host
+        .add_machine(machine("vps-agents"))
+        .expect("add");
+
+    std::thread::scope(|scope| {
+        let in_flight = fixture.host.lifecycle();
+        let unlinking = scope.spawn(|| fixture.host.unlink(added.id()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !unlinking.is_finished(),
+            "unlink holds off while a reconnect or connect runs"
+        );
+        drop(in_flight);
+        assert_eq!(unlinking.join().expect("thread"), Ok(true));
+    });
+}

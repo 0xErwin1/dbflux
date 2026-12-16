@@ -49,6 +49,10 @@ pub struct MachinesHost {
     links: Arc<MachineLinks>,
     runtime: Option<Runtime>,
     live: Mutex<HashMap<String, LiveLink>>,
+    /// Held across every start, restart, stop and removal of a link, so an
+    /// unlink cannot interleave with a reconnect that is still replacing the
+    /// link it removes.
+    lifecycle: Mutex<()>,
 }
 
 impl MachinesHost {
@@ -79,6 +83,7 @@ impl MachinesHost {
             links,
             runtime: Some(runtime),
             live: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(()),
         })
     }
 
@@ -89,6 +94,10 @@ impl MachinesHost {
 
     fn live(&self) -> std::sync::MutexGuard<'_, HashMap<String, LiveLink>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Every linked machine. Blocks on the database.
@@ -118,6 +127,11 @@ impl MachinesHost {
 
     /// Starts the supervised link of an enrolled machine.
     pub fn connect(&self, id: &str) -> Result<(), LinksError> {
+        let _lifecycle = self.lifecycle();
+        self.connect_locked(id)
+    }
+
+    fn connect_locked(&self, id: &str) -> Result<(), LinksError> {
         let _entered = self.runtime().enter();
         let link = self.links.connect(id)?;
         let state = link.subscribe();
@@ -136,15 +150,17 @@ impl MachinesHost {
     /// Check again after a pin problem stopped the link. Blocks until the old
     /// link has ended.
     pub fn reconnect(&self, id: &str) -> Result<(), LinksError> {
+        let _lifecycle = self.lifecycle();
         let link = self.live().get_mut(id).and_then(|live| live.link.take());
         if let Some(link) = link {
             self.runtime().block_on(link.shutdown());
         }
-        self.connect(id)
+        self.connect_locked(id)
     }
 
     /// Closes a machine's link. Its state stays observable as `Stopped`.
     pub fn disconnect(&self, id: &str) {
+        let _lifecycle = self.lifecycle();
         let link = self.live().get_mut(id).and_then(|live| live.link.take());
         if let Some(link) = link {
             self.runtime().spawn(link.shutdown());
@@ -198,6 +214,7 @@ impl MachinesHost {
     /// When the removal fails the machine is still linked, so its link is
     /// started again.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
+        let _lifecycle = self.lifecycle();
         let live = self.live().remove(id);
         let had_link = live.as_ref().is_some_and(|live| live.link.is_some());
         if let Some(LiveLink {
@@ -209,7 +226,7 @@ impl MachinesHost {
         let result = self.links.unlink(id);
         if result.is_err()
             && had_link
-            && let Err(error) = self.connect(id)
+            && let Err(error) = self.connect_locked(id)
         {
             log::warn!("machine {id} could not be unlinked and its link did not restart: {error}");
         }
