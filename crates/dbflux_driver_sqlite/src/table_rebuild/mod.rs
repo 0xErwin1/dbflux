@@ -2196,7 +2196,7 @@ fn execute_rebuild(
             quote_identifier(&capture.replacement),
             quote_identifier(table),
         ))
-        .map_err(|error| rebuild_sqlite_execution_error("copy retained rows", &error))?;
+        .map_err(|error| rebuild_copy_error(table, &error))?;
     inject_rebuild_execution_fault(connection, RebuildExecutionStage::Copy)?;
     compare_rebuild_rows(connection, capture, cancelled)?;
     inject_rebuild_execution_fault(connection, RebuildExecutionStage::Compare)?;
@@ -2859,6 +2859,34 @@ fn rebuild_execution_error(message: &str) -> DbError {
             })
             .with_retriable(false),
     )
+}
+
+/// SQLite extended result code for a failed CHECK constraint.
+const SQLITE_CONSTRAINT_CHECK: i32 = 275;
+
+/// The copy runs the replacement table's CHECK constraints over every retained
+/// row, so a row that already violated one makes the rebuild fail here.
+fn rebuild_copy_error(table: &str, error: &rusqlite::Error) -> DbError {
+    if let rusqlite::Error::SqliteFailure(code, Some(detail)) = error
+        && code.extended_code == SQLITE_CONSTRAINT_CHECK
+        && let Some(constraint) = detail.strip_prefix("CHECK constraint failed: ")
+    {
+        return DbError::QueryFailed(
+            FormattedError::new(format!(
+                "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {constraint}"
+            ))
+            .with_code(code.extended_code.to_string())
+            .with_location(dbflux_core::ErrorLocation {
+                schema: Some("main".to_string()),
+                table: Some(table.to_string()),
+                column: None,
+                constraint: Some(constraint.to_string()),
+            })
+            .with_hint("Fix or remove the rows that violate the CHECK constraint, then retry")
+            .with_retriable(false),
+        );
+    }
+    rebuild_sqlite_execution_error("copy retained rows", error)
 }
 
 fn rebuild_sqlite_execution_error(action: &str, error: &rusqlite::Error) -> DbError {

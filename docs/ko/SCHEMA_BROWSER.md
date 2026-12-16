@@ -221,7 +221,7 @@ NULL 허용 여부, 기본값, 키로 이루어진 그리드이고, **제약 조
   main.{table}"). 생성 열이 있는 테이블은 여전히 거부됩니다("SQLite tables with generated
   columns cannot be rebuilt yet"). 테이블 이름으로 열을 한정하는 CHECK도
   거부됩니다("SQLite rebuild cannot safely reconstruct main.{table}: cannot carry a CHECK constraint that qualifies a column with a table name: {clause}"). 기본값을 식으로 설정하는 것도 거부됩니다("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}"). 설정할 수 있는 것은 단일 리터럴뿐이며, 기존 식 기본값은 그대로 유지됩니다. 이러한 거부는 아무것도 실행되기 전에
-  일어납니다. 단순 열 삭제는 다시 만들기 대신 SQLite의 네이티브 `DROP COLUMN`을 사용하며,
+  일어납니다. 기존 행이 이미 유지되는 CHECK 제약 조건을 위반하면 복사가 실패하고 다시 만들기는 "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" 오류(힌트: "Fix or remove the rows that violate the CHECK constraint, then retry")와 함께 롤백됩니다. 단순 열 삭제는 다시 만들기 대신 SQLite의 네이티브 `DROP COLUMN`을 사용하며,
   유지되는 CHECK가 그 열을 사용하면 아무것도 실행되기 전에 삭제를 거부합니다
   ("SQLite native DROP found known dependency: CHECK constraint on main.{table}.{owner} uses
   selected column {column}", 테이블 수준 제약 조건이면 "table CHECK constraint {clause} on

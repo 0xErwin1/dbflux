@@ -155,7 +155,7 @@ La reconstrucción copia las filas retenidas sin casts, conversión ni backfill.
 Preserva exactamente la identidad de fila comprobada y los valores almacenados;
 un valor predeterminado modificado solo se aplica a inserciones futuras. Por ello,
 hacer una columna obligatoria puede fallar si las filas existentes son
-incompatibles.
+incompatibles. Las filas que ya incumplen una CHECK (posible si se escribieron bajo `PRAGMA ignore_check_constraints`) hacen fallar la copia; la reconstrucción se revierte con «SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}» y la sugerencia «Fix or remove the rows that violate the CHECK constraint, then retry».
 
 La preparación es de solo lectura. La vista previa expuesta mediante la UI
 genérica y MCP es una descripción inmutable e ilustrativa del ciclo de vida, no

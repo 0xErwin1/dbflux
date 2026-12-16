@@ -79,7 +79,9 @@ column changes with drops.
 The rebuild copies retained rows without casts, conversion, or backfill. It
 preserves the proven row identity and stored values exactly; a changed default
 applies only to future inserts. Making a column required can therefore fail when
-existing rows are incompatible.
+existing rows are incompatible. Rows that already violate a CHECK (possible when
+they were written under `PRAGMA ignore_check_constraints`) fail the copy; the
+rebuild rolls back with "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" and the hint "Fix or remove the rows that violate the CHECK constraint, then retry".
 
 Preparation is read-only. The preview exposed through the generic UI and MCP is
 an immutable, illustrative lifecycle description, not executable apply SQL. The

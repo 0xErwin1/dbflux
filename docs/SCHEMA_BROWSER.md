@@ -278,7 +278,8 @@ Driver limits to know about:
   expression is refused as well ("SQLite rebuild cannot reconstruct main.{table}: a DEFAULT change must be a single literal value (number, string, blob, NULL, TRUE, FALSE, CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP), not an expression: {value}");
   only a single literal can be set, while an existing expression default is
   kept as it is. These refusals happen before anything
-  runs. A plain column drop uses SQLite's native `DROP COLUMN` instead of the
+  runs. If existing rows already violate a retained CHECK constraint, the copy
+  fails and the rebuild is rolled back with "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" (hint: "Fix or remove the rows that violate the CHECK constraint, then retry"). A plain column drop uses SQLite's native `DROP COLUMN` instead of the
   rebuild; when a retained CHECK uses that column, the drop is refused before
   anything runs ("SQLite native DROP found known dependency: CHECK constraint
   on main.{table}.{owner} uses selected column {column}", or "table CHECK

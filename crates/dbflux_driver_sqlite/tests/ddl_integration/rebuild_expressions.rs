@@ -603,6 +603,66 @@ fn sqlite_rebuild_still_sets_a_parenthesized_null_default() -> Result<(), DbErro
 }
 
 #[test]
+fn sqlite_rebuild_names_the_check_that_existing_rows_violate() -> Result<(), DbError> {
+    let (connection, _, _db_path) = connect_sqlite()?;
+    connection.execute(&QueryRequest::new(
+        "CREATE TABLE named (id INTEGER PRIMARY KEY, qty INTEGER, note TEXT, \
+         CONSTRAINT qty_positive CHECK (qty > 0)); \
+         CREATE TABLE unnamed (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty > 0), note TEXT); \
+         PRAGMA ignore_check_constraints = ON; \
+         INSERT INTO named VALUES (1, -5, 'a'); \
+         INSERT INTO unnamed VALUES (1, -5, 'a'); \
+         PRAGMA ignore_check_constraints = OFF",
+    ))?;
+
+    for (table, constraint) in [("named", "qty_positive"), ("unnamed", "qty > 0")] {
+        let sql_before = table_sql(&*connection, table)?;
+        let rows_before = all_rows(&*connection, &format!("SELECT * FROM {table}"))?;
+        let plan = connection
+            .table_alter_planner()
+            .expect("SQLite must opt into table alteration planning")
+            .prepare(&retype_column(table, "note", "VARCHAR(8)"))?;
+
+        let error = match plan.execute() {
+            Err(DbError::QueryFailed(error)) => error,
+            Err(other) => panic!("expected QueryFailed for {table}, got {other:?}"),
+            Ok(_) => panic!("{table}: the copy must fail on the violating row"),
+        };
+
+        assert_eq!(
+            error.message,
+            format!(
+                "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {constraint}"
+            )
+        );
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("Fix or remove the rows that violate the CHECK constraint, then retry")
+        );
+        assert_eq!(error.code.as_deref(), Some("275"));
+        let location = error.location.expect("the error must carry a location");
+        assert_eq!(location.schema.as_deref(), Some("main"));
+        assert_eq!(location.table.as_deref(), Some(table));
+        assert_eq!(location.constraint.as_deref(), Some(constraint));
+        assert!(!error.retriable);
+
+        assert_eq!(table_sql(&*connection, table)?, sql_before);
+        assert_eq!(
+            all_rows(&*connection, &format!("SELECT * FROM {table}"))?,
+            rows_before
+        );
+        assert_eq!(
+            all_rows(
+                &*connection,
+                "SELECT name FROM sqlite_master WHERE name LIKE '__dbflux_rebuild_%'"
+            )?,
+            Vec::<Vec<Value>>::new()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn sqlite_rebuild_accepts_default_expressions_padded_inside_their_parentheses()
 -> Result<(), DbError> {
     let (connection, _, _db_path) = connect_sqlite()?;

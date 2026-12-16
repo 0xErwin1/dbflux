@@ -68,7 +68,7 @@ ROLLBACK;  -- 문제가 생기면 롤백해도 안전합니다
 
 재구축은 캐스트, 변환, 백필 없이 유지되는 행을 복사합니다. 검증된 행 식별자와 저장된 값이 그대로 보존되며, 변경된
 기본값은 이후 삽입에만 적용됩니다. 따라서 기존 행이 호환되지 않으면 열을 필수로 만드는 작업이
-실패할 수 있습니다.
+실패할 수 있습니다. 이미 CHECK를 위반하는 행(`PRAGMA ignore_check_constraints` 상태에서 기록된 경우 가능)은 복사를 실패시키며, 재구축은 "SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}" 오류와 힌트 "Fix or remove the rows that violate the CHECK constraint, then retry"와 함께 롤백됩니다.
 
 준비는 읽기 전용입니다. 일반 UI와 MCP를 통해 노출되는 미리 보기는 실행 가능한 적용 SQL이 아니라 불변이고 예시를 위한
 수명 주기 설명입니다. 드라이버가 private 대체 테이블, 복사와 정확한 비교, 원본 교체, 검증된 명시적 인덱스 복원,

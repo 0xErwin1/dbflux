@@ -62,7 +62,7 @@ ROLLBACK;  -- 出现问题时可以安全回滚
 
 对于选定的类型、可空性或默认值变更，以及当链接的 SQLite 版本没有原生 `DROP COLUMN` 时的纯删除，DBFlux 会保守地重建 `main` schema 中的一张表。重建请求也可以将这些列变更与删除操作组合。
 
-重建会复制保留的行，不进行强制类型转换、数据转换或回填。它会精确保留已验证的行标识和存储值；变更后的默认值仅适用于未来插入。因此，当现有行不兼容时，将列改为必填可能失败。
+重建会复制保留的行，不进行强制类型转换、数据转换或回填。它会精确保留已验证的行标识和存储值；变更后的默认值仅适用于未来插入。因此，当现有行不兼容时，将列改为必填可能失败。已经违反 CHECK 的行（在 `PRAGMA ignore_check_constraints` 下写入时可能出现）会使复制失败；重建会回滚并返回“SQLite rebuild cannot copy existing rows: they violate CHECK constraint {name or expression}”，提示为“Fix or remove the rows that violate the CHECK constraint, then retry”。
 
 准备过程是只读的。通用 UI 和 MCP 中展示的预览是不可变、说明性的生命周期描述，不是可执行的应用 SQL。驱动程序负责私有替换表、复制和精确比较、源表替换、已验证显式索引的恢复以及最终验证。
 
