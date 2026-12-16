@@ -663,3 +663,99 @@ fn a_closed_stdout_before_the_first_reply_is_a_clean_end_not_a_daemon_close() {
         "the daemon did reply, so it must not be blamed: {stderr}"
     );
 }
+
+#[cfg(target_os = "linux")]
+/// The soft and hard core-file limits of a running process, from its
+/// `/proc/<pid>/limits` table, or `None` when a `hidepid` mount hides the
+/// process: a non-dumpable process belongs to root in `/proc`, so with
+/// `hidepid=1|2` its own owner can no longer read it.
+fn core_file_limits(pid: u32) -> Option<(String, String)> {
+    let table = match std::fs::read_to_string(format!("/proc/{pid}/limits")) {
+        Ok(table) => table,
+        Err(error) if is_hidden_by_proc_policy(&error) => return None,
+        Err(error) => panic!("read the forwarder's limits: {error}"),
+    };
+    let line = table
+        .lines()
+        .find(|line| line.starts_with("Max core file size"))
+        .unwrap_or_else(|| panic!("the limits table has no core file row:\n{table}"));
+    let columns: Vec<&str> = line.split_whitespace().skip(4).take(2).collect();
+    let [soft, hard] = columns[..] else {
+        panic!("the core file row has no soft and hard limit: {line}");
+    };
+    Some((soft.to_string(), hard.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_hidden_by_proc_policy(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+    )
+}
+
+#[cfg(target_os = "linux")]
+/// The uid the test itself runs as. `/proc/self` belongs to this process's
+/// owner, because the test process stays dumpable.
+fn test_process_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::metadata("/proc/self")
+        .expect("stat /proc/self")
+        .uid()
+}
+
+// C11: the operator's forced command carries the unlock passphrase through this
+// process, so it must not be dumpable or leave a core file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_forwarder_writes_no_core_file_and_is_not_dumpable() {
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = ScratchDir::new("hardening");
+    let socket = scratch.socket_path();
+    let _server = EchoServer::bind(&socket);
+
+    let mut child = spawn_agent(&socket, &["--dev"]);
+    let mut stdin = child.stdin.take().expect("the forwarder's stdin");
+    let mut stdout = child.stdout.take().expect("the forwarder's stdout");
+
+    // Once a byte has made the round trip the forwarder is past its startup.
+    stdin.write_all(b"x").expect("write to the forwarder");
+    stdin.flush().expect("flush the forwarder's stdin");
+    let mut echoed = [0u8; 1];
+    stdout
+        .read_exact(&mut echoed)
+        .expect("the daemon's byte comes back");
+
+    let limits = core_file_limits(child.id());
+    // The kernel gives the files under a non-dumpable process's /proc entry to root.
+    let owner = match std::fs::metadata(format!("/proc/{}/status", child.id())) {
+        Ok(metadata) => Some(metadata.uid()),
+        Err(error) if is_hidden_by_proc_policy(&error) => None,
+        Err(error) => panic!("stat the forwarder's /proc status file: {error}"),
+    };
+
+    drop(stdin);
+    let status = wait_for_exit(&mut child);
+    assert_eq!(status.code(), Some(0));
+    let (Some((soft, hard)), Some(owner)) = (limits, owner) else {
+        eprintln!(
+            "SKIPPED: /proc hides the non-dumpable forwarder (hidepid mount); \
+             the core limit and dumpable checks did not run"
+        );
+        return;
+    };
+    assert_eq!(
+        (soft.as_str(), hard.as_str()),
+        ("0", "0"),
+        "the core file limit is zero, soft and hard"
+    );
+    // Only meaningful when the test itself is not root.
+    if test_process_uid() != 0 {
+        assert_eq!(
+            owner, 0,
+            "PR_SET_DUMPABLE=0 makes the kernel give /proc/<pid>/status to root"
+        );
+    }
+}

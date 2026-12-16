@@ -59,6 +59,40 @@ craneLib.buildPackage (
     # desktop application.
     doCheck = false;
 
+    # The hardened systemd units and the example files for the daemon, under
+    # lib/systemd/system and share/dbflux (docs/HEADLESS_SERVER.md §
+    # Deployment). The units name the paths of the other packaging layouts
+    # (`/usr/lib/dbflux`, `/usr/bin/sha256sum`, `/etc/dbflux`); here they point
+    # into the store instead. The agent forwarder is another package and runs
+    # under an SSH forced command, not under this unit, so it is not listed.
+    postInstall = ''
+      unit_dir=$out/lib/systemd/system
+      share_dir=$out/share/dbflux
+      install -d "$unit_dir" "$share_dir"
+      for unit in dbflux-server.service dbflux-server-agent.socket dbflux-server-operator.socket; do
+        install -m 0644 ${../packaging/systemd}/$unit "$unit_dir/$unit"
+      done
+      install -m 0644 ${../packaging/systemd/physical-tpm.conf.example} "$share_dir/physical-tpm.conf.example"
+      for example in daemon.toml.example authorized_keys.agent.example authorized_keys.operator.example; do
+        install -m 0644 ${../packaging/headless}/$example "$share_dir/$example"
+      done
+      substituteInPlace "$unit_dir/dbflux-server.service" \
+        --replace-fail /usr/lib/dbflux/dbflux-server "$out/bin/dbflux-server" \
+        --replace-fail /usr/bin/sha256sum ${pkgs.coreutils}/bin/sha256sum \
+        --replace-fail /etc/dbflux/dbflux.sha256 "$share_dir/dbflux.sha256"
+    '';
+
+    # The digest the unit checks (C11) describes the binary as it is installed.
+    # crane removes the vendored-source references with `sed -i`, and the fixup
+    # phase strips the binary and shrinks its rpath, both after `postInstall`, so
+    # a digest taken there would fail `ExecStartPre` on every start. `postFixup`
+    # runs after every hook that rewrites `$out/bin/*`, and nothing below it
+    # touches the binary. The store is root-owned and read-only, so the digest
+    # file is a file in this output.
+    postFixup = ''
+      sha256sum "$out/bin/dbflux-server" > "$out/share/dbflux/dbflux.sha256"
+    '';
+
     meta = with pkgs.lib; {
       description = "DBFlux headless server: query, run, export and MCP without the desktop application";
       homepage = "https://github.com/0xErwin1/dbflux";

@@ -1,0 +1,57 @@
+# The agent socket of the DBFlux daemon (docs/HEADLESS_SERVER.md § Deployment).
+#
+# Socket activation is how the daemon starts at all (C10): root's systemd binds
+# the socket and hands the descriptor to the unprivileged daemon, so no process
+# an agent can reach ever creates, replaces or unlinks it. The daemon refuses
+# any descriptor whose owner, group or mode differ from what this file sets.
+#
+# The agent and operator sockets are two units because SocketUser=,
+# SocketGroup= and SocketMode= apply to every ListenStream= of a unit, and
+# C10' gives the two sockets different groups. Both name the same service.
+#
+# Keep the values below in step with dbflux-server-operator.socket,
+# /etc/dbflux/daemon.toml and scripts/setup-headless-server.sh;
+# scripts/test_headless_packaging.py fails when they drift apart.
+
+[Unit]
+Description=DBFlux daemon agent socket (MCP over SSH forced command)
+Documentation=https://github.com/0xErwin1/dbflux/blob/main/docs/HEADLESS_SERVER.md
+
+[Socket]
+# C10': the one path the dbflux-agent forwarder connects to. A filesystem
+# socket, never the abstract namespace (C6), so the kernel's file permissions
+# and SO_PEERCRED both apply.
+ListenStream=/run/dbflux/agent.sock
+
+# C10': the socket directory is created by systemd as root:root with mode
+# 0711, so a local user can traverse to a socket it may open but can neither
+# list nor create anything in it, and the daemon user cannot swap the socket.
+DirectoryMode=0711
+
+# C10': owner dbflux, group dbflux-agents, mode 0660. Only members of the
+# agents group can connect; the daemon still checks the peer uid against its
+# uid-to-client-id map (C2'), so the group is a first gate, not the only one.
+SocketUser=dbflux
+SocketGroup=dbflux-agents
+SocketMode=0660
+
+# C2', C6: one daemon process owns every connection and tells peers apart by
+# SO_PEERCRED. Accept=yes would start a process per connection and hand the
+# daemon no listening socket to adopt.
+Accept=no
+
+# C10': the daemon tells the two inherited descriptors apart only by this
+# name (LISTEN_FDNAMES) and refuses to guess; it must equal the daemon's
+# AGENT_SOCKET_NAME.
+FileDescriptorName=agent
+
+# C10': both sockets activate the one daemon, so it starts with both
+# descriptors and refuses to run with only one.
+Service=dbflux-server.service
+
+# C11: a socket that disappears with its unit leaves no stale file for a later
+# process to be mistaken for the daemon's.
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

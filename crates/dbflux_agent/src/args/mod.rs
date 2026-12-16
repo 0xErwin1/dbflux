@@ -79,7 +79,8 @@ identity from the kernel uid of this connection.
 Usage: dbflux-agent [--socket <path>] [--dev]
 
 Options:
-      --socket <path>  Agent socket to forward to [default: /run/dbflux/agent.sock]
+      --socket <path>  Socket to forward to [default: /run/dbflux/agent.sock]; the
+                       operator's key passes /run/dbflux/operator.sock
       --dev            DEVELOPMENT ONLY: trust a socket in a directory root does
                        not own, and a daemon owned by uid 0
   -h, --help           Print this help
